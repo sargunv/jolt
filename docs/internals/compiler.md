@@ -113,7 +113,10 @@ several named modules together are outside the supported subset.
    inline a constant from a later file. Generate bridge methods where callers
    use a different erased descriptor from the implementation. A bridge can cast
    arguments and results. For example, a superclass method can return `Object`
-   after erasure while its interface requires `String`.
+   after erasure while its interface requires `String`. Bridges copy method,
+   parameter and type annotations from source implementations in the batch.
+   Annotations on a bridge target in a binary dependency or a separate group of
+   local classes may be missing.
 4. **Check bodies and generate instructions.** After declaration checks and
    constant evaluation, workers can read the complete set of source symbols. A
    top-level type and all its nested classes stay on one worker. The compiler
@@ -181,7 +184,9 @@ package.
 Overload resolution considers functional arguments together. It uses lambda
 arity, explicit parameter types, return expressions and the signatures of exact
 method references to select a target before emitting code. A candidate check
-cannot capture a local or evaluate a receiver. Array constructor references
+cannot capture a local or evaluate a receiver. When one lambda returns another,
+the overload check compares the inner function types as well. A bound on nested
+checks limits the work spent trying overloads. Array constructor references
 allocate the requested length when called. A bound method reference evaluates
 its receiver once, including the null check. Some combinations of inexact
 references and generic methods still lack a unique inferred target.
@@ -199,7 +204,9 @@ compiler-generated names. The tests cover round trips within a single build.
 Avoid using them as a persistent data format.
 
 A generic call uses the receiver's inherited type arguments and constraints from
-the arguments and result context. Capture conversion keeps separate upper and
+the arguments and result context. For an inherited member of `Outer<T>.Inner`,
+the declaring type includes the enclosing instance's argument for `T`, even when
+`Inner` declares no type parameters. Capture conversion keeps separate upper and
 lower bounds for wildcard arguments. The compiler discards fresh captures after
 each nest. For a common type of several arguments, it finds the minimal shared
 supertypes and retains their intersection. It preserves identical type arguments
@@ -210,6 +217,13 @@ projections or sixteen branches in one join. Conditional expressions in an
 assignment or invocation context can pass the target type to both branches. A
 generic call returning a boxed number can then keep a null result without an
 implicit unboxing step.
+
+For nested unqualified calls such as `f(x, g(y, h(z)))`, the compiler evaluates
+the leading arguments in order and passes a target type down to the last
+argument. It then selects overloads from the innermost call out. The pending
+calls live in a vector. Each substitution can duplicate a type argument, so the
+compiler bounds the expanded type at each step to 4,096 nodes and 64 levels of
+generic nesting.
 
 Checked exceptions flow through each try body and its resource cleanup. Catch
 clauses consume matching exceptions in order. Rethrowing an effectively final

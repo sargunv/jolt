@@ -1,32 +1,33 @@
 # Java compiler measurements
 
-This run used revision `a18310dc` on an Apple M6 with 12 logical CPUs, macOS
+This run used revision `93102812` on an Apple M6 with 12 logical CPUs, macOS
 27.0.1 arm64 and the project's JDK 25.0.3. The [harness guide](README.md)
 describes input selection and verification.
 
 ## Correctness
 
-- The release binary matched all 1,287 cases at seed 2501. The suite included
-  1,254 local probes, eight Spring groups and 25 library builds. Both compilers
-  accepted 534 cases and rejected 753 at the expected file and line. Each
+- The release binary matched all 1,382 cases at seed 2501. The suite included
+  1,336 local probes, eight Spring groups and 38 library builds. Both compilers
+  accepted 588 cases and rejected 794 at the expected file and line. Each
   generator produced 512 methods. Both generated cases also passed at seed 15.
 - With Java executables off `PATH` and `JAVA_HOME` pointing to the pinned JDK,
-  Jolt compiled 1,392 sources in 25 library builds. Reversing and shuffling the
-  source order within each library reproduced all 1,903 class files byte for
+  Jolt compiled 2,267 sources in 38 library builds. Reversing and shuffling the
+  source order within each library reproduced all 3,149 class files byte for
   byte.
-- Fourteen library clients passed all 56 combinations of client and library
+- Twenty-seven library clients passed all 108 combinations of client and library
   compiler. They exercise generated source from JavaPoet, annotated records in
-  Gson, YAML aliases in SnakeYAML, stream collectors and reflective calls in
-  Commons Lang and other [library behavior](README.md#running-library-clients).
-  A separate named module test discovers service providers on the module path.
+  Gson, JSON record binding and Java time in Jackson, YAML aliases in SnakeYAML,
+  stream collectors and reflective calls in Commons Lang and other
+  [library behavior](README.md#running-library-clients). A separate named module
+  test discovers service providers on the module path.
 - The [library suite](README.md) verifies complete Java source sets. These
   include ANTLR, Apache Commons CLI, Codec, CSV and Lang, jopt-simple, lz4-java,
   Gson, JavaPoet, SnakeYAML, RE2/J, JSON-java, minimal-json, the Checker
-  Framework qualifiers and nine SLF4J artifacts. The SLF4J companions use pinned
-  binary dependencies. The inspector loads emitted classes without initializing
-  them. No upstream tests or build scripts run. An extra synthetic enum switch
-  helper accounts for the difference between 52 SLF4J API classes from Jolt and
-  53 from javac.
+  Framework qualifiers, thirteen Jackson modules and nine SLF4J artifacts. The
+  Jackson modules and SLF4J companions use pinned binary dependencies. The
+  inspector loads emitted classes without initializing them. No upstream tests
+  or build scripts run. An extra synthetic enum switch helper accounts for the
+  difference between 52 SLF4J API classes from Jolt and 53 from javac.
 - Of 5,000 Spring Framework sources at
   `9e8cea3ef8ae02efb7956b071cd7bbef7c22cb82`, javac accepted 231 with the JDK
   alone in isolation. Jolt matched the inspected APIs and passed JVM
@@ -44,21 +45,23 @@ is outside the agreement counts.
 ### Independent OpenJDK compiler tests
 
 The two [OpenJDK sweeps](langtools.md) compared 1,974 isolated tests from
-`jdk-25+36` with javac 25.0.3. Of these, 1,890 matched and 84 differed. Jolt
+`jdk-25+36` with javac 25.0.3. Of these, 1,918 matched and 56 differed. Jolt
 accepted none of the 867 invalid programs. Every class produced for a valid
 input passed JVM verification. Neither sweep runs the test programs.
 
 | Selection | Reference outcome | Matched | Unsupported |      Wrong decision | Diagnostic location mismatch | API mismatch |
 | --------- | ----------------- | ------: | ----------: | ------------------: | ---------------------------: | -----------: |
-| Compile   | 624 valid         |     612 |           3 |  8 false rejections |                            0 |            1 |
-| Compile   | 867 invalid       |     806 |           7 | 0 false acceptances |                           54 |            0 |
-| Main      | 483 valid         |     472 |           2 |  9 false rejections |                            0 |            0 |
+| Compile   | 624 valid         |     621 |           2 |  0 false rejections |                            0 |            1 |
+| Compile   | 867 invalid       |     814 |           0 | 0 false acceptances |                           53 |            0 |
+| Main      | 483 valid         |     483 |           0 |  0 false rejections |                            0 |            0 |
 
-Seven of the 12 unsupported cases involve overload resolution with functional
-arguments. Four hit class file limits and one reaches the expression nesting
-limit. A negative case matches if Jolt reports an error at the same file and
+Both unsupported programs nest calls to overloaded methods with lambda
+arguments. A negative case matches if Jolt reports an error at the same file and
 line as javac and emits no classes. That leaves the diagnostic wording and
-underlying cause unchecked.
+underlying cause unchecked. In particular, a source with several errors can hide
+a missed error or a rejection of valid code elsewhere. Tests that isolate each
+expression separately help distinguish these cases from differences in
+diagnostic order.
 
 The API mismatch is in
 `annotations/typeAnnotations/newlocations/AllLocations.java`. On two annotations
@@ -78,17 +81,18 @@ reads source files and writes a fresh directory on a warm filesystem cache.
 
 | Workload                           | Jolt CLI | javac CLI | Jolt API | javac API |
 | ---------------------------------- | -------: | --------: | -------: | --------: |
-| ANTLR runtime, 174 files           |   29.087 |   650.428 |   21.527 |    96.751 |
-| Commons Codec, 80 files            |   18.273 |   580.748 |   12.597 |    71.498 |
-| Commons Lang, 249 files            |   53.623 |  1100.428 |   43.741 |   237.833 |
-| Gson, 81 files                     |   23.550 |   612.064 |   16.767 |    82.147 |
-| SnakeYAML, 123 files               |   26.986 |   610.747 |   20.288 |    89.776 |
-| JavaPoet, 17 files                 |   11.914 |   422.640 |    6.324 |    49.094 |
-| SLF4J API, 47 files                |   10.402 |   384.064 |    5.650 |    39.050 |
-| Spring standalone batch, 231 files |   25.452 |   484.442 |   18.593 |    68.973 |
-| Checker qualifiers, 357 files      |   24.887 |   459.246 |   22.981 |    66.260 |
-| Generated, 1,000 files             |   39.724 |   533.837 |   35.191 |   108.807 |
-| Generated, 1 file                  |    3.068 |   147.008 |    0.094 |     5.536 |
+| ANTLR runtime, 174 files           |   27.056 |   649.973 |   20.604 |    94.162 |
+| Commons Codec, 80 files            |   18.247 |   587.490 |   12.907 |    67.787 |
+| Commons Lang, 249 files            |   53.915 |  1109.886 |   43.749 |   233.842 |
+| Jackson Databind, 478 files        |  152.076 |  1578.253 |  131.670 |   451.074 |
+| Gson, 81 files                     |   23.466 |   621.736 |   16.710 |    78.468 |
+| SnakeYAML, 123 files               |   26.955 |   606.781 |   21.036 |    87.355 |
+| JavaPoet, 17 files                 |   11.834 |   423.902 |    6.565 |    51.347 |
+| SLF4J API, 47 files                |   10.323 |   384.609 |    5.784 |    39.671 |
+| Spring standalone batch, 231 files |   25.216 |   488.672 |   18.226 |    66.859 |
+| Checker qualifiers, 357 files      |   30.957 |   459.295 |   20.500 |    69.847 |
+| Generated, 1,000 files             |   39.116 |   537.959 |   34.827 |   109.917 |
+| Generated, 1 file                  |    2.962 |   149.549 |    0.097 |     4.975 |
 
 The relative timings depend on source complexity, filesystem and JVM warmup.
 Jolt implements a subset of javac's checks. These measurements exclude
@@ -108,6 +112,7 @@ mise exec -- python tools/compiler/sweep.py
 mise run compiler:bench --library antlr --warmups 12 --runs 11
 mise run compiler:bench --library commons-codec --warmups 12 --runs 11
 mise run compiler:bench --library commons-lang3 --warmups 12 --runs 11
+mise run compiler:bench --library jackson-databind --warmups 12 --runs 11
 mise run compiler:bench --library gson --warmups 12 --runs 11
 mise run compiler:bench --library snakeyaml --warmups 12 --runs 11
 mise run compiler:bench --library javapoet --warmups 12 --runs 11
