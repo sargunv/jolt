@@ -5,6 +5,143 @@ from cases import Case, invalid, program
 
 def inner_cases():
     yield from member_qualifiers()
+    yield Case(
+        "inner-protected-type-visibility",
+        {
+            "base/Parent.java": """
+                package base;
+                public class Parent {
+                    protected interface Reader { int read(); }
+                    protected @interface Mark {}
+                }
+            """,
+        },
+        "Client",
+        client="""
+            public class Client extends base.Parent {
+                @Mark static Reader reader() { return () -> 42; }
+                public static void main(String[] args) {
+                    System.out.println(reader().read());
+                }
+            }
+        """,
+    )
+    yield Case(
+        "inner-protected-type-unrelated",
+        {
+            "p/Base.java": "package p; public class Base { protected interface Secret {} }",
+            "Other.java": "class Other { p.Base.Secret secret; }",
+        },
+        None,
+        "report.access",
+    )
+    yield Case(
+        "inner-protected-enclosing",
+        {
+            "base/Parent.java": """
+                package base;
+                public class Parent<T> {
+                    protected T value;
+                    protected static int count = 40;
+                }
+            """,
+        },
+        "Client",
+        client="""
+            public class Client extends base.Parent<String> {
+                class Inner {
+                    int read() {
+                        value = value.trim();
+                        return value.length() + count++;
+                    }
+                }
+                public static void main(String[] args) {
+                    Client owner = new Client();
+                    owner.value = " ab ";
+                    System.out.println(owner.new Inner().read());
+                    System.out.println(owner.value + count);
+                }
+            }
+        """,
+    )
+    yield Case(
+        "inner-protected-hidden-owner",
+        {
+            "base/Parent.java": """
+                package base;
+                class Hidden {
+                    protected String text = "value";
+                    protected static int count = 41;
+                }
+                public class Parent extends Hidden {}
+            """,
+            "Main.java": """
+                public class Main extends base.Parent {
+                    class Inner {
+                        String read() { return Main.this.text + ++count; }
+                    }
+                    public static void main(String[] args) {
+                        System.out.println(new Main().new Inner().read());
+                    }
+                }
+            """,
+        },
+    )
+    yield Case(
+        "inner-protected-foreign-receiver",
+        {
+            "base/Parent.java": "package base; public class Parent { protected int value; }",
+            "Bad.java": """
+                class Bad extends base.Parent {
+                    class Inner {
+                        int read(base.Parent p) { return p.value; }
+                    }
+                }
+            """,
+        },
+        None,
+        "report.access",
+    )
+    yield Case(
+        "inner-bridge-binary",
+        {
+            "base/Base.java": """
+                package base;
+                public class Base<T> {
+                    public T echo(T s) { return s; }
+                }
+            """,
+            "base/Text.java": """
+                package base;
+                public class Text extends Base<String> {
+                    @Override public String echo(String s) { return s + "!"; }
+                }
+            """,
+        },
+        "Client",
+        client="""
+            public class Client extends base.Text {
+                @Override public String echo(String s) { return super.echo(s) + "?"; }
+                public static void main(String[] args) {
+                    base.Base<String> ref = new Client();
+                    System.out.println(ref.echo("text"));
+                    try { ((base.Base) ref).echo(42); }
+                    catch (ClassCastException e) { System.out.println("checked"); }
+                }
+            }
+        """,
+    )
+    yield invalid(
+        "inner-bridge-erasure-clash",
+        "name.clash.same.erasure.no.override.1",
+        """
+        interface Sink<T> { void accept(T x); }
+        static class Parent { public void accept(Object x) {} }
+        static class Child extends Parent implements Sink<String> {
+            public void accept(String x) {}
+        }
+        """,
+    )
     yield program(
         "inner-local-early-receiver",
         "new Main();",

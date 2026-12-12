@@ -378,7 +378,9 @@ impl Symbols<'_> {
         }
         let mut outer = self.lexical_owner(caller);
         while let Some(owner) = outer {
-            if let Some(r) = self.field(caller, &owner, name, false, at)? {
+            // A protected field inherited by the enclosing subclass is
+            // accessible through that subclass (§6.6.2.1).
+            if let Some(r) = self.field(&owner, &owner, name, false, at)? {
                 return Ok(Some((r, Receiver::Enclosing(owner))));
             }
             outer = self.lexical_owner(&owner);

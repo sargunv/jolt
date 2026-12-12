@@ -476,6 +476,20 @@ impl Symbols<'_> {
             return Err(error(at, format!("inaccessible class {candidate}")));
         }
         if visibility & access::PUBLIC == 0 && package(candidate) != unit.package {
+            // Outside the package, access to a protected member type must
+            // occur in the body of a subclass of its declaring type (§6.6.2).
+            if visibility & access::PROTECTED != 0 {
+                for (owner, _) in unit.enclosing_scopes(at) {
+                    if self.hierarchy(owner, at, |class| {
+                        class
+                            .member_types
+                            .iter()
+                            .any(|(_, member)| member == candidate)
+                    })? {
+                        return Ok(());
+                    }
+                }
+            }
             return Err(error(at, format!("inaccessible class {candidate}")));
         }
         Ok(())

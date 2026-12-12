@@ -1008,7 +1008,12 @@ impl Declaration<'_> {
                         .iter()
                         .any(|other| key(&other.member) == key(inherited))
                         || parents.iter().any(|p| {
-                            key(&p.member) == key(inherited) && !matches(p) && !p.interface
+                            // A binary superclass may already forward the
+                            // erased signature via a compiler-generated bridge.
+                            !p.interface
+                                && p.member.access & a::BRIDGE == 0
+                                && key(&p.member) == key(inherited)
+                                && !matches(p)
                         }))
                 {
                     return Err(error(

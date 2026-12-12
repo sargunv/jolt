@@ -323,31 +323,40 @@ impl<'s> Unit<'s> {
         Ok(headers.classes)
     }
 
+    /// Enclosing source types whose member scope contains the use site,
+    /// innermost first. A member is not in scope in its own class header.
+    pub(super) fn enclosing_scopes(
+        &self,
+        site: Node<'_>,
+    ) -> impl Iterator<Item = (&str, jolt_syntax::TextRange)> {
+        let range = site.text_range();
+        let index = self
+            .classes
+            .partition_point(|h| h.node.text_range().start() <= range.start())
+            .checked_sub(1);
+        std::iter::successors(index, |&i| self.classes[i].outer).filter_map(move |i| {
+            let body = self.classes[i]
+                .member_scopes()
+                .map(Node::text_range)
+                .find(|r| r.start() <= range.start() && range.end() <= r.end())?;
+            Some((self.names[i].as_str(), body))
+        })
+    }
+
     pub(super) fn nested(
         &self,
         symbols: &mut Symbols<'_>,
         name: &str,
         site: Node<'_>,
     ) -> Result<Option<NestedType<'_>>> {
-        let range = site.text_range();
-        let mut index = self
-            .classes
-            .partition_point(|h| h.node.text_range().start() <= range.start())
-            .checked_sub(1);
-        while let Some(i) = index {
-            let owner = &self.names[i];
-            let mut scopes = self.classes[i].member_scopes().map(Node::text_range);
-            if let Some(body) =
-                scopes.find(|r| r.start() <= range.start() && range.end() <= r.end())
-                && let Some(member) = symbols.member_type_name(owner, name, site)?
-            {
+        for (scope, body) in self.enclosing_scopes(site) {
+            if let Some(binary) = symbols.member_type_name(scope, name, site)? {
                 return Ok(Some(NestedType {
-                    binary: member,
-                    scope: owner,
+                    binary,
+                    scope,
                     body,
                 }));
             }
-            index = self.classes[i].outer;
         }
         Ok(None)
     }
@@ -444,7 +453,7 @@ impl<'s> HeaderList<'s> {
             node: at,
             sealing,
             name,
-            flags: (flags & a::PUBLIC) | a::INTERFACE | a::ABSTRACT,
+            flags: class_visibility(flags) | a::INTERFACE | a::ABSTRACT,
             source_flags: flags
                 | a::INTERFACE
                 | a::ABSTRACT
@@ -467,17 +476,12 @@ impl<'s> HeaderList<'s> {
             class_modifiers(c.modifiers(), allowed | a::ABSTRACT | a::FINAL, c.permits())?;
         let name = self.lexical.text(c.name().at(at)?);
         let members = c.body().and_then(j::ClassBody::members).at(at)?;
-        let visibility = if flags & a::PROTECTED != 0 {
-            a::PUBLIC
-        } else {
-            flags & a::PUBLIC
-        };
         self.add_header(Header {
             node: at,
             sealing,
             name,
             source_flags: flags,
-            flags: visibility | (flags & (a::FINAL | a::ABSTRACT)) | a::SUPER,
+            flags: class_visibility(flags) | (flags & (a::FINAL | a::ABSTRACT)) | a::SUPER,
             outer,
             parent: c.extends(),
             interfaces: c.implements().and_then(j::ImplementsClause::types),
@@ -510,7 +514,7 @@ impl<'s> HeaderList<'s> {
             node: at,
             sealing: Sealing::Ordinary,
             name,
-            flags: source_flags & !(a::PRIVATE | a::PROTECTED | a::STATIC),
+            flags: class_visibility(source_flags) | a::ANNOTATION | a::INTERFACE | a::ABSTRACT,
             source_flags,
             outer,
             parent: None,
@@ -542,13 +546,7 @@ impl<'s> HeaderList<'s> {
         let source_flags = type_modifiers(e.modifiers(), allowed)?
             | kind
             | if outer.is_some() { a::STATIC } else { 0 };
-        let flags = kind
-            | a::SUPER
-            | if source_flags & (a::PUBLIC | a::PROTECTED) != 0 {
-                a::PUBLIC
-            } else {
-                0
-            };
+        let flags = kind | a::SUPER | class_visibility(source_flags);
         self.add_header(Header {
             node: at,
             sealing: Sealing::Ordinary,
@@ -574,13 +572,7 @@ impl<'s> HeaderList<'s> {
         let source_flags = type_modifiers(r.modifiers(), visibility | a::FINAL)?
             | a::FINAL
             | if outer.is_some() { a::STATIC } else { 0 };
-        let flags = a::FINAL
-            | a::SUPER
-            | if source_flags & (a::PUBLIC | a::PROTECTED) != 0 {
-                a::PUBLIC
-            } else {
-                0
-            };
+        let flags = a::FINAL | a::SUPER | class_visibility(source_flags);
         let members = r.body().and_then(j::RecordBody::members).at(at)?;
         self.add_header(Header {
             node: at,
@@ -593,6 +585,16 @@ impl<'s> HeaderList<'s> {
             interfaces: r.implements().and_then(j::ImplementsClause::types),
             members: members.syntax(),
         })
+    }
+}
+
+// A protected member type must be accessible to subclasses in other
+// packages. Its source visibility lives in InnerClasses (JVMS §4.7.6).
+fn class_visibility(flags: u16) -> u16 {
+    if flags & (a::PUBLIC | a::PROTECTED) != 0 {
+        a::PUBLIC
+    } else {
+        0
     }
 }
 

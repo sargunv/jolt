@@ -518,7 +518,7 @@ impl<'s> Body<'s, '_, '_> {
         for name in decl.field_sites.keys() {
             names.remove(name);
         }
-        let mut shadows: HashMap<_, [Option<TextRange>; 2]> = HashMap::new();
+        let mut shadows: HashMap<_, [Option<TextRange>; 3]> = HashMap::new();
         // Constructor arguments and fields follow first use, which need
         // not coincide with the declaration order of the enclosing locals.
         for t in body.tokens() {
@@ -543,7 +543,7 @@ impl<'s> Body<'s, '_, '_> {
                 if j::TypePattern::cast(t.parent()).is_some() {
                     shadows.insert(name, pattern_scopes(t.parent()));
                 } else if let Some(scope) = shadow_scope(t.parent()) {
-                    shadows.insert(name, [Some(scope.text_range()), None]);
+                    shadows.insert(name, [Some(scope.text_range()), None, None]);
                 }
                 continue;
             }
@@ -701,7 +701,7 @@ impl CaptureOrder {
 /// A pattern shadows an enclosing variable on its matching edge (§6.3).
 /// Its short-circuit operands and its branch can be disjoint, as in
 /// `if (!(x instanceof String s) || s.isEmpty()) ... else use(s)`.
-fn pattern_scopes(pattern: crate::Node<'_>) -> [Option<TextRange>; 2] {
+fn pattern_scopes(pattern: crate::Node<'_>) -> [Option<TextRange>; 3] {
     use j::JavaSyntaxKind as K;
     let mut parents = std::iter::successors(pattern.parent(), |n| n.parent());
     let Some(mut child) = parents.find(|n| {
@@ -710,7 +710,7 @@ fn pattern_scopes(pattern: crate::Node<'_>) -> [Option<TextRange>; 2] {
             K::InstanceofExpression | K::CasePattern
         )
     }) else {
-        return [None, None];
+        return [None; 3];
     };
     if j::CasePattern::cast(child).is_some() {
         let arm = parents.find(|n| {
@@ -719,11 +719,12 @@ fn pattern_scopes(pattern: crate::Node<'_>) -> [Option<TextRange>; 2] {
                 K::SwitchRule | K::SwitchBlockStatementGroup
             )
         });
-        return [arm.map(crate::Node::text_range), None];
+        return [arm.map(crate::Node::text_range), None, None];
     }
     let mut positive = true;
     let mut guard = None;
     let mut branch = None;
+    let mut following = None;
     for parent in parents {
         match K::from_raw(parent.kind()) {
             K::ParenthesizedExpression => (),
@@ -746,15 +747,29 @@ fn pattern_scopes(pattern: crate::Node<'_>) -> [Option<TextRange>; 2] {
                 guard = Some(parent.text_range());
             }
             K::IfStatement => {
-                branch = j::IfStatement::cast(parent)
-                    .and_then(|i| {
-                        if positive {
-                            i.then_branch()
-                        } else {
-                            i.else_branch()
-                        }
-                    })
-                    .map(|b| b.syntax().text_range());
+                let Some(condition) = j::IfStatement::cast(parent) else {
+                    break;
+                };
+                let (matching, other) = if positive {
+                    (condition.then_branch(), condition.else_branch())
+                } else {
+                    (condition.else_branch(), condition.then_branch())
+                };
+                branch = matching.map(|b| b.syntax().text_range());
+                // After a guard exits, only the matching edge reaches
+                // subsequent statements in this block (§6.3.2.2).
+                if other.is_some_and(guard_exits)
+                    && let Some(statement) = parent.parent().and_then(j::BlockStatement::cast)
+                    && let Some(list) = statement
+                        .syntax()
+                        .parent()
+                        .and_then(j::BlockStatementList::cast)
+                {
+                    following = Some(TextRange::new(
+                        parent.text_range().end(),
+                        list.syntax().text_range().end(),
+                    ));
+                }
                 break;
             }
             K::ConditionalExpression => {
@@ -778,7 +793,31 @@ fn pattern_scopes(pattern: crate::Node<'_>) -> [Option<TextRange>; 2] {
         }
         child = parent;
     }
-    [guard, branch]
+    [guard, branch, following]
+}
+
+fn guard_exits(statement: j::Statement<'_>) -> bool {
+    use j::Statement as S;
+    let last = match statement {
+        S::Block(block) => block
+            .statements()
+            .and_then(|list| list.syntax().children().next_back())
+            .and_then(jolt_syntax::SyntaxElement::as_node)
+            .and_then(j::BlockStatement::cast)
+            .and_then(j::BlockStatement::item)
+            .and_then(|item| S::cast(item.syntax())),
+        _ => Some(statement),
+    };
+    matches!(
+        last,
+        Some(
+            S::ReturnStatement(_)
+                | S::ThrowStatement(_)
+                | S::BreakStatement(_)
+                | S::ContinueStatement(_)
+                | S::YieldStatement(_)
+        )
+    )
 }
 
 /// A declaration inside an anonymous class can shadow a local at the

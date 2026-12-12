@@ -52,6 +52,19 @@ def flow():
         task.run();
         """,
     )
+    yield program(
+        "flow-anonymous-pattern-guard",
+        """
+        Object input = "matched";
+        Runnable task = new Runnable() {
+            public void run() {
+                if (!(input instanceof String task) || task.isEmpty()) { return; }
+                System.out.println(task.length());
+            }
+        };
+        task.run();
+        """,
+    )
     yield invalid(
         "flow-anonymous-pattern-unmatched",
         "var.might.not.have.been.initialized",
