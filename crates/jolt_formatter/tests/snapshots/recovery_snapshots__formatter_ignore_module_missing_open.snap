@@ -1,0 +1,20 @@
+---
+source: crates/jolt_formatter/tests/recovery_snapshots.rs
+expression: snapshot
+---
+input:
+module demo.missing /* @formatter:off */
+requires   raw.dependency;
+// @formatter:on
+requires formatted.dependency;
+}
+
+formatted:
+module demo.missing /* @formatter:off */
+  requires   raw.dependency;
+  // @formatter:on
+  requires formatted.dependency;
+}
+
+diagnostics:
+code=java.parse.expected_syntax range=41..49 message=expected module body

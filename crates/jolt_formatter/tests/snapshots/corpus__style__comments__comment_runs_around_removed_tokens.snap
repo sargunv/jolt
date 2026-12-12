@@ -1,0 +1,29 @@
+---
+source: crates/jolt_formatter/tests/corpus.rs
+expression: snapshot
+---
+formatted:
+enum OnlySeparator {
+  /* a */
+  // b
+}
+
+enum EmptyWithComments {
+  /* a */ /* b */
+}
+
+class CommentRunsAroundRemovedTokens {
+  void method() {
+    label:
+    {} /* a */ // b
+    for (/* a */ /* b */;;) {
+      break;
+    }
+    run(); /* a */ // b
+    try /* a */ // b
+    (var in = open()) {}
+  }
+}
+
+diagnostics:
+(none)

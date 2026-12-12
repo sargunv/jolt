@@ -57,12 +57,12 @@ run = 'INSTA_UPDATE="$([ "${usage_update:-false}" = "true" ] && printf always ||
 [tasks.hunt]
 description = "Sweep the fixtures and imported Java corpora for formatter bugs (idempotence, conservation, reparse validity), with comment probes and token deletions"
 raw_args = true
-run = "cargo run --release -p jolt_java_fmt --example jhunt --"
+run = "cargo run --release -p jolt_formatter --example jhunt --"
 
 [tasks.jref]
 description = "Compare formatter output with the reference outputs"
 raw_args = true
-run = "cargo run --release -p jolt_java_fmt --example jref --"
+run = "cargo run --release -p jolt_formatter --example jref --"
 
 [tasks.jolt]
 description = "Run the jolt CLI from local source"
@@ -98,6 +98,13 @@ case "${usage_mode?}" in
 esac
 '''
 
+[tasks."bench:engine"]
+description = "Measure in-memory formatting latency and heap traffic on Spring"
+run = """
+cargo run --release --example jbench
+cargo run --release --example jbench --features count-allocations
+"""
+
 [tasks.bench]
 description = "Time formatting the Spring corpus (with --compare, against other formatters, writing docs/bench.json)"
 usage = 'flag "--compare" help="Also time google-java-format and prettier-java"'
@@ -111,6 +118,14 @@ run = "pnpm docs:dev"
 [tasks."docs:build"]
 depends = ["build:dprint-plugin --mode release"]
 run = "pnpm docs:build"
+
+[tasks."docs:test"]
+description = "Type-check and test the production site in Chromium"
+depends = ["docs:build"]
+run = """
+pnpm docs:check
+pnpm docs:test
+"""
 
 [tasks."docs:preview"]
 depends = ["build:dprint-plugin --mode release"]

@@ -1,0 +1,16 @@
+---
+source: crates/jolt_formatter/tests/recovery_snapshots.rs
+expression: snapshot
+---
+input:
+class C { void m() { call(first, /* orphan */ , second); } }
+
+formatted:
+class C {
+  void m() {
+    call(first, /* orphan */ , second);
+  }
+}
+
+diagnostics:
+code=java.parse.expected_syntax range=46..47 message=expected expression

@@ -49,7 +49,11 @@ fn syntax_errors_fail_without_writing() {
     fs::write(project.file(), "class {\n").unwrap();
     let output = project.dprint("fmt");
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("1:7: java.parse.expected_syntax"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("1:7: java.parse.expected_syntax"),
+        "{stderr}"
+    );
     assert_eq!(project.read(), "class {\n");
 }
 

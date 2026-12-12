@@ -1,0 +1,17 @@
+---
+source: crates/jolt_formatter/tests/corpus.rs
+expression: snapshot
+---
+formatted:
+@interface Contract {
+  String value() default "x";
+
+  int[] flags() default { 1, 2 };
+
+  Nested nested() default @Nested;
+}
+
+@interface Nested {}
+
+diagnostics:
+(none)

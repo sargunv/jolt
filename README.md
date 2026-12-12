@@ -4,6 +4,11 @@ Jolt is a fast, opinionated Java formatter. It runs as a native CLI with no JVM,
 or as a [dprint](https://dprint.dev) WebAssembly plugin, and has three options:
 line width, indent width, and tabs or spaces.
 
+[Try Jolt in the playground](https://sargunv.github.io/jolt/#playground) or
+[explore the Java style guide](https://sargunv.github.io/jolt/guides/style).
+Formatting runs locally in a web worker. A shared link contains your source and
+settings.
+
 ## Install
 
 Download prebuilt binaries from the
@@ -42,4 +47,21 @@ jolt config init       # write a jolt.toml with the defaults
 
 ## Development
 
-See [AGENTS.md](./AGENTS.md) for the project map, commands, and invariants.
+Run `mise install` to get the pinned toolchain. `mise run test` runs the
+workspace tests, and `mise run check` checks lint, formatting, rustdoc and the
+WebAssembly build. See [AGENTS.md](./AGENTS.md) for the project map and
+formatter invariants.
+
+Use `mise run docs:dev` for the site. To exercise a production build with the
+same base path as GitHub Pages, install Chromium once and run the site tests.
+
+```sh
+mise exec -- pnpm exec playwright-core install chromium --no-shell
+VITEPRESS_BASE=/jolt/ mise run docs:test
+```
+
+`mise run bench:engine` measures warm in-memory formatting and heap use.
+`mise run bench` measures end-to-end CLI and dprint runs on Spring Framework.
+The
+[benchmark results](https://sargunv.github.io/jolt/guides/what-is-jolt#performance)
+include the corpus revision, machine and measurement method.

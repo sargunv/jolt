@@ -22,7 +22,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use jolt_fmt::FormatOptions;
+use jolt_formatter::FormatOptions;
 use jolt_syntax::Diagnostic;
 use rayon::prelude::*;
 

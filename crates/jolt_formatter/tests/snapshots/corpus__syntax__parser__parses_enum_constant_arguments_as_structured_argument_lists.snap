@@ -1,0 +1,11 @@
+---
+source: crates/jolt_formatter/tests/corpus.rs
+expression: snapshot
+---
+formatted:
+enum StructuredEnumArguments {
+  VALUE(1 + helper("x"), new Box()),
+}
+
+diagnostics:
+(none)

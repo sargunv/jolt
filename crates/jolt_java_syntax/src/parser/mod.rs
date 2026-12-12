@@ -1,5 +1,4 @@
-//! Parsing: the Java parser and grammar, and the build of the tree from
-//! their events.
+//! Java parsing and remapping of token and trivia ranges to raw source.
 
 mod grammar;
 mod source;

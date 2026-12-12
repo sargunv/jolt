@@ -7,13 +7,21 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-jolt_fmt = { path = "../jolt_fmt" }
-jolt_java_fmt = { path = "../jolt_java_fmt" }
 jolt_java_syntax = { path = "../jolt_java_syntax" }
 jolt_syntax = { path = "../jolt_syntax" }
+pulldown-cmark = { version = "0.13", default-features = false }
+serde = { version = "1.0", features = ["derive"], optional = true }
+unicode-general-category = "1.1"
+unicode-width = "0.2.2"
 
 [features]
-serde = ["jolt_fmt/serde"]
+serde = ["dep:serde"]
+count-allocations = []
+
+[dev-dependencies]
+allocation-counter = "0.8.1"
+insta = "1.48"
+jolt_test_support = { path = "../jolt_test_support" }
 
 [lints]
 workspace = true

@@ -1,0 +1,21 @@
+---
+source: crates/jolt_formatter/tests/recovery_snapshots.rs
+expression: snapshot
+---
+input:
+record sealed(int value) {}
+
+class RecoveredModifiers {
+    transient void method() {}
+}
+
+formatted:
+record sealed(int value) {}
+
+class RecoveredModifiers {
+  transient void method() {}
+}
+
+diagnostics:
+code=java.parse.restricted_type_identifier range=7..13 message=expected type name
+code=java.parse.unexpected_syntax range=60..69 message=invalid method modifier

@@ -1,0 +1,19 @@
+---
+source: crates/jolt_formatter/tests/corpus.rs
+expression: snapshot
+---
+formatted:
+abstract class TrailingMethodPerDimensionDims {
+  abstract int values() @A [] @B [];
+}
+
+@interface TrailingAnnotationElementPerDimensionDims {
+  int values() @A [] @B [];
+}
+
+@interface A {}
+
+@interface B {}
+
+diagnostics:
+(none)

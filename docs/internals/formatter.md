@@ -20,9 +20,8 @@ in the same change.
   pieces are formatted by the normal rules, a node the parser could not shape is
   printed as written, and no token is synthesized to repair an error.
 - Keep every phase linear or explicitly bounded (see [Overview](#overview)).
-- Keep the core multi-language-capable: the tree, parser infrastructure,
-  document IR, printer, comment placement and formatter-ignore are
-  language-agnostic crates. Only Java is built.
+- Keep Java layout decisions in the formatter and tree shape in the parser. Both
+  the CLI and the WebAssembly plugin call the same formatter.
 
 The formatter does not check source conservation at runtime (the tests and the
 debug [emission check](#emission-check) do), does not assign diagnostics to
@@ -31,7 +30,7 @@ owner nodes, and has no style options beyond line width, indent width and tabs.
 ## Overview
 
 ```text
-source ──lex──▶ tokens+trivia ──parse──▶ events ──build──▶ SyntaxTree (fixed slots)
+source ──lex──▶ tokens+trivia ──parse──▶ completed nodes ──build──▶ SyntaxTree (fixed slots)
                                                               │
                                      comment placement pass ◀─┤
                                      formatter-ignore regions ◀┘
@@ -41,43 +40,31 @@ source ──lex──▶ tokens+trivia ──parse──▶ events ──build�
                                               printer ──chunks──▶ Sink
 ```
 
-Every phase is a single linear pass, except two explicitly bounded searches: the
-printer's fit checks (at most `FIT_BUDGET` commands each: one per group or
-[hug](#hang-and-hug), at most three per [hang](#hang-and-hug)) and the parser's
-speculative lookahead (each scan capped by `MAX_DEPTH` nesting, balanced
-brackets answered by a table built once in linear time; see
-[Parser rules](#parser-rules)).
+The lexer, parser and tree builder make linear passes over the input. The parser
+limits speculative nesting to `MAX_DEPTH` and uses a table of matching brackets.
+The printer limits each fit check to `FIT_BUDGET` commands and uses at most
+three checks per hang. Looking past a doc comment costs at most `LOOKAHEAD`
+commands. Comment attachments and sortable declarations also incur sorting and
+lookup costs, detailed below.
 
 ## Crates
 
-| Crate               | Kind     | Owns                                                                                                                                                                     |
-| ------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `jolt_syntax`       | agnostic | Text sizes and ranges, line index, `Diagnostic`, the lossless arena tree and its builder, borrowed cursors, trivia, parser infrastructure (markers, guards, token sets). |
-| `jolt_fmt`          | agnostic | `FormatOptions`, `Sink`, the document IR, the printer, comment placement and printing, verbatim emission, item lists with formatter-ignore, the `Formatter` context.     |
-| `jolt_java_syntax`  | Java     | Lexer, recursive-descent parser, the Java schema and the code generated from it (kinds, factory, typed nodes, accessors).                                                |
-| `jolt_java_fmt`     | Java     | The Java `FormatLanguage` (tables and comment hooks), node dispatch, helpers, and the layout rules.                                                                      |
-| `jolt_markup`       | agnostic | Doc comment layout: a port of javac's doc comment reader (framing and `DocCommentParser`), and the layouts that fill a comment's text into docs.                         |
-| `jolt_formatter`    | facade   | Language detection and the single API the CLI and dprint plugin call.                                                                                                    |
-| `jolt_config`       | app      | The user-facing format options (`jolt.toml`, CLI flags, dprint config, JSON schemas).                                                                                    |
-| `jolt_test_support` | tests    | Fixture collection, the oracle (structure fingerprint, comment multiset, idempotence, reparse), the JDK doc comment oracle, and the corpus sweep with comment probes.    |
-| `jolt_cli`          | app      | The `jolt` binary.                                                                                                                                                       |
-| `jolt_fmt_dprint`   | app      | The dprint WASM plugin.                                                                                                                                                  |
-
-Dependency graph (arrows point at dependencies):
+The native CLI (`jolt_cli`) and the WebAssembly plugin (`jolt_fmt_dprint`) share
+`jolt_config` for user options and `jolt_formatter` for formatting.
+`jolt_java_syntax` implements the Java grammar over the borrowed tree and parser
+primitives in `jolt_syntax`. The test harness in `jolt_test_support` checks
+structure, tokens, comments and idempotence across the corpus.
 
 ```text
 jolt_cli ───────┬─▶ jolt_config ─┐
 jolt_fmt_dprint ┘                ▼
-                          jolt_formatter ─▶ jolt_java_fmt ─▶ jolt_markup ─▶ jolt_fmt ─▶ jolt_syntax
-                                                  │  │                        ▲             ▲
-                                                  │  └────────────────────────┘             │
-                                                  └──▶ jolt_java_syntax ────────────────────┘
-jolt_test_support ─▶ jolt_fmt, jolt_syntax
+                          jolt_formatter ─▶ jolt_java_syntax ─▶ jolt_syntax
+                                 └───────────────────────────────────▲
 ```
 
-`jolt_formatter` is a small facade because it is the only place that knows the
-set of languages and the stable boundary for the CLI and dprint; folding it into
-a language crate would invert the dependency direction.
+The formatter owns its layout document, printer, comment placement and markup
+reader. Only the Java rules and comment layout build documents. The executable
+and plugin supply options and receive output through a sink.
 
 ## `jolt_syntax`
 
@@ -150,10 +137,16 @@ around the comment and the line breaks between them (see
 
 ### Parser infrastructure
 
-The parser emits events through markers (`start`, `complete`, `precede`,
-`abandon`, forward parents). Diagnostics have no owner node: the parser reports
-a diagnostic at the current token, and the factory discovers missing required
-slots from the children.
+The parser counts pending children. Consuming a token adds one. A marker records
+that count at the start of a node. Completing the node replaces its children
+with one pending child and records the node kind, the marker's position and the
+number of tokens consumed. Children finish before their parents, so these
+records are already in postorder.
+
+`precede` uses the position of a completed node to wrap it in a larger
+expression. Abandoning a marker leaves its children in place. Diagnostics have
+no owner node. The parser reports errors at the current token, and the factory
+discovers missing required slots from the children.
 
 The pieces a grammar is written with:
 
@@ -171,7 +164,7 @@ The pieces a grammar is written with:
   tokens into a single `BOGUS` node up to a stop token at bracket depth zero.
 - `Parser::skip_balanced`, which skips tokens up to a stop token outside the
   brackets the skipped tokens open.
-- `Parser::split_current`, which splits a compound `>` token (see
+- `Parser::bump_prefix`, which splits a compound `>` token (see
   [Lexer](#lexer)).
 - `Parser::lookahead`, a read-only cursor for speculative lookahead.
 
@@ -188,11 +181,11 @@ parsed in a loop and takes one level however long it is.
 
 ### Tree building and the factory
 
-`jolt_syntax::build_tree` replays the parser's events into the arena and calls
-the language's generated `SyntaxFactory::make` for each node.
-
-The builder is infallible: the marker API cannot produce an unbalanced stream,
-so a malformed event stream is a parser bug and panics with a message.
+`jolt_syntax::build_tree` reads completed nodes in order. For each one it pushes
+the newly consumed tokens, passes all children from the recorded position to the
+generated `SyntaxFactory::make`, then replaces them with the resulting node.
+Each child is pushed and consumed once. A chain of 100,000 calls needs no
+recursion. The grammar must produce a single root covering every token.
 
 Factory rules (generated, see the Java schema):
 
@@ -228,11 +221,13 @@ and assignment operators are single tokens.
 
 Where a type argument or type parameter list expects its closing `>` and the
 current token is one of the compound kinds, the consuming parser calls
-`split_current(Gt, remainder)` (`>>` → `>` `>`; `>>>` → `>` `>>`; `>=` → `>`
-`=`; `>>=` → `>` `>=`; `>>>=` → `>` `>>=`) and eats the `>`. Speculative generic
+`bump_prefix(Gt, remainder)` (`>>` → `>` `>`; `>>>` → `>` `>>`; `>=` → `>` `=`;
+`>>=` → `>` `>=`; `>>>=` → `>` `>>=`) and consumes the `>`. Speculative generic
 lookahead runs on a forked cursor and counts the `>` characters of a compound
 token without splitting. The consuming parser never rewinds, so a split is never
-undone.
+undone. Prefixes are recorded with their input indices and merged with the
+remaining tokens at the end of the parse. Without splits, the tree takes the
+lexer's token buffer directly.
 
 ### Schema and generated code
 
@@ -320,70 +315,60 @@ diagnostics. Its root is always a `CompilationUnit`. Parser snapshots use
 `jolt_syntax::debug_tree`, an iterative, language-agnostic tree dump that names
 kinds with `Language::kind_name`.
 
-## `jolt_fmt`
+## `jolt_formatter`
 
-### Entry point and the language trait
+### Entry points
 
-`jolt_fmt::format` formats a tree into a `Sink`: comment placement, ignore
-regions, doc construction, the debug emission check, and printing, in that
-order. A `ByteOrderMark` trivia piece at the start of the source is written
-before everything else, and a `TrailingSubstitute` piece after the final
-newline; no rule sees either. The final newline is left out after an open
-literal that ends the file (Java: an unterminated text block), which would take
-it in. The only options are `FormatOptions::line_width`, `indent_width` and
-`use_tabs`.
+`format` parses Java and returns syntax errors before writing any output when
+`OnSyntaxError::Refuse` is set. `format_parsed` accepts a borrowed parse and
+writes to a `Sink`. It places comments, finds ignore regions, builds the
+document, checks emission in debug builds, and prints. A `ByteOrderMark` trivia
+piece at the start of the source is written before everything else, and a
+`TrailingSubstitute` piece after the final newline; no rule sees either. The
+final newline is left out after an open literal that ends the file (Java: an
+unterminated text block), which would take it in. The only options are
+`FormatOptions::line_width`, `indent_width` and `use_tabs`.
 
-A language provides `jolt_fmt::FormatLanguage`:
-
-- `format_node`, the rule dispatch, which only `Formatter::node` calls.
-- Token tables: `is_separator` (rule S1), `closer_for` and `is_closer` (rules G1
-  to G3 and unclosed openers), `hugs_next` (no space before an inline comment),
-  `is_open_literal`, and `joins`, which tells the printer where two texts need a
-  space so that they do not lex as one (`- -x`). The tables take a token, not a
-  kind, because the same kind can play two roles (Java's `<` and `>` delimit
-  type arguments or are operators).
-- `place_comment`, the [comment hooks](#java-comment-hooks), and `ignore_scope`,
-  the [item-list owner](#item-lists-blank-lines-formatter-ignore) of a
-  formatter-ignore marker.
-- `DOC_LINE_COMMENT`, the opener of a doc line comment (Java: `///`), and
-  `doc_comment`, the layout of a [doc comment](#doc-comments), which the printer
-  uses where the comment is alone on its output lines. `doc_file` finds once per
-  file the facts that `doc_comment` needs about the whole file (Java: whether it
-  declares a type or a module, so that the comment before `package` is a file
-  header), so that no doc comment rescans the file.
+`dispatch` selects a layout rule for each node. The `java` module owns separator
+and delimiter predicates, the [comment hooks](#java-comment-hooks) and
+formatter-ignore scopes. These predicates take tokens because the same kind can
+play several roles. For example, `<` opens a type argument list or compares two
+expressions. The printer asks `java::joins` where adjacent texts require a space
+to keep their token boundaries.
 
 ### Document IR
 
 A `Doc` is a `u32` handle into one append-only arena per format run. Text is
 always borrowed (`&'a str`: source slices and `&'static` punctuation), so no
-string is allocated during layout. Node size: 12 bytes; texts live in a side
-table with their precomputed display width (ASCII fast path) and flags. The
-arena is sized from the token count up front, so it rarely grows while a file is
-formatted.
+string is allocated during layout. Each 12-byte text node holds its display
+width, flags and a table index. Fit checks read the node alone. Rendering reads
+a borrowed string from the table, with a separate table for the few strings that
+need reindentation. The arena is sized from the token count up front, so it
+rarely grows while a file is formatted.
 
-| Constructor                     | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `text(&'a str)`                 | Literal text. A text containing a line break (a text block literal) is written raw (line breaks as `\n`) and cannot be flat.                                                                                                                                                                                                                                                                                                                                                                           |
-| `sticky(&'a str)`               | A synthesized separator (`,` `;`) that is printed before a pending line suffix instead of flushing it (see printer).                                                                                                                                                                                                                                                                                                                                                                                   |
-| `line_comment(&'a str, bool)`   | The last text of a run of doc line comments, for a `doc_comment` layout: the line ends after it, and a doc line comment that starts the next line gets a blank line first (see printer). The flag glues it as `glued` does.                                                                                                                                                                                                                                                                            |
-| `glued(&'a str)`                | Comment text written right after the text before it, without the space `joins` would add: the text of a laid-out doc comment, where `&` after `&` (two erroneous entities) must stay `&&` and `///**` is not `/// **`.                                                                                                                                                                                                                                                                                 |
-| `reindented(&'a str, Reindent)` | Inside `jolt_fmt` only (comment printing and verbatim output). A multi-line source slice (a block comment, or verbatim source) whose continuation lines the printer rewrites while writing them: `Reindent::Comment` lays out a block comment's lines (see Printing); `Reindent::Strip(prefix)` removes `prefix` from a line that starts with it. Each continuation line is then written after the indentation of the output line the text started on; blank lines get no indentation. Cannot be flat. |
-| `space()`                       | One space; dropped at line start and before a newline; consecutive spaces collapse into one.                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `line()`                        | Space when flat, newline when broken.                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `soft_line()`                   | Nothing when flat, newline when broken.                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| `hard_line()`                   | Newline; forces every enclosing group to break.                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `empty_line()`                  | Blank line (two newlines); forces enclosing groups to break.                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `line_break(blank)`             | `empty_line()` when `blank`, else `hard_line()`: a separator that keeps or adds a blank line.                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `concat([Doc])`                 | Sequence.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `group(Doc)`                    | Flat if the contents fit, else broken. Contents without a line of their own are returned unchanged (see below).                                                                                                                                                                                                                                                                                                                                                                                        |
-| `hang(line, value)`             | `line` (a `line` or `soft_line`), then `value`: flat if it fits; else `value` on the next line one indent deeper if it fits there flat; else `value` broken on this line if its first line fits; else the next line (see [Hang](#hang-and-hug)).                                                                                                                                                                                                                                                       |
-| `hug(hugged, broken)`           | `hugged` (a list's items with spaces for its lines, printed broken) if its first line fits up to a required line break outside its groups; else `broken`, which has a forced break (see [Hang](#hang-and-hug)).                                                                                                                                                                                                                                                                                        |
-| `indent(Doc)`                   | One more indentation level for newlines inside.                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `if_break(broken, flat)`        | Chooses by the mode of the enclosing group.                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `line_suffix(Doc)`              | Deferred until the next newline (or a non-sticky text; see printer).                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `break_parent()`                | Forces every enclosing group to break.                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `will_break(Doc)` (query)       | Whether the doc contains a forced break; a rule may choose a layout from it (qualified names break every segment when a comment forces a break inside).                                                                                                                                                                                                                                                                                                                                                |
-| `Doc::NIL`                      | Nothing.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| Constructor                     | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `text(&'a str)`                 | Literal text. A text containing a line break (a text block literal) is written raw (line breaks as `\n`) and cannot be flat.                                                                                                                                                                                                                                                                                                                                                                                 |
+| `sticky(&'a str)`               | A synthesized separator (`,` `;`) that is printed before a pending line suffix instead of flushing it (see printer).                                                                                                                                                                                                                                                                                                                                                                                         |
+| `line_comment(&'a str, bool)`   | The last text of a run of doc line comments, for a `doc_comment` layout: the line ends after it, and a doc line comment that starts the next line gets a blank line first (see printer). The flag glues it as `glued` does.                                                                                                                                                                                                                                                                                  |
+| `glued(&'a str)`                | Comment text written right after the text before it, without the space `joins` would add: the text of a laid-out doc comment, where `&` after `&` (two erroneous entities) must stay `&&` and `///**` is not `/// **`.                                                                                                                                                                                                                                                                                       |
+| `reindented(&'a str, Reindent)` | Inside `jolt_formatter` only (comment printing and verbatim output). A multi-line source slice (a block comment, or verbatim source) whose continuation lines the printer rewrites while writing them: `Reindent::Comment` lays out a block comment's lines (see Printing); `Reindent::Strip(prefix)` removes `prefix` from a line that starts with it. Each continuation line is then written after the indentation of the output line the text started on; blank lines get no indentation. Cannot be flat. |
+| `Doc::SPACE`                    | One space; dropped at line start and before a newline; consecutive spaces collapse into one.                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `Doc::LINE`                     | Space when flat, newline when broken.                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `Doc::SOFT_LINE`                | Nothing when flat, newline when broken.                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `Doc::HARD_LINE`                | Newline; forces every enclosing group to break.                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `Doc::EMPTY_LINE`               | Blank line (two newlines); forces enclosing groups to break.                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `Doc::line_break(blank)`        | `Doc::EMPTY_LINE` when `blank`, else `Doc::HARD_LINE`: a separator that keeps or adds a blank line.                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `concat([Doc])`                 | Sequence.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `group(Doc)`                    | Flat if the contents fit, else broken. Contents without a line of their own are returned unchanged (see below).                                                                                                                                                                                                                                                                                                                                                                                              |
+| `hang(line, value)`             | `line` (a `line` or `soft_line`), then `value`: flat if it fits; else `value` on the next line one indent deeper if it fits there flat; else `value` broken on this line if its first line fits; else the next line (see [Hang](#hang-and-hug)).                                                                                                                                                                                                                                                             |
+| `hug(hugged, broken)`           | `hugged` (a list's items with spaces for its lines, printed broken) if its first line fits up to a required line break outside its groups; else `broken`, which has a forced break (see [Hang](#hang-and-hug)).                                                                                                                                                                                                                                                                                              |
+| `indent(Doc)`                   | One more indentation level for newlines inside.                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `if_break(broken, flat)`        | Chooses by the mode of the enclosing group.                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `line_suffix(Doc)`              | Deferred until the next newline (or a non-sticky text; see printer).                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `Doc::BREAK_PARENT`             | Forces every enclosing group to break.                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `will_break(Doc)` (query)       | Whether the doc contains a forced break; a rule may choose a layout from it (qualified names break every segment when a comment forces a break inside).                                                                                                                                                                                                                                                                                                                                                      |
+| `Doc::NIL`                      | Nothing.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 
 There is no `align`: the Java style never aligns continuation lines, and all
 continuation is one indent level. Newline coalescing (below) handles blank lines
@@ -394,7 +379,7 @@ the constructors above (see [Doc comment layout](#doc-comment-layout)): between
 two words is a wrap point, `group(if_break(cat![soft_line, frame], line))`, one
 shared doc per comment and indentation, so a word costs one text and two child
 slots. The fit check of a wrap point measures the space, the next word and the
-words glued to it with `space()`, and then reaches the next wrap point in the
+words glued to it with `Doc::SPACE`, and then reaches the next wrap point in the
 rest of the stack, which is in break mode there, so its `soft_line` ends the
 check: a constant number of commands and one word's width. A dedicated printer
 kind could skip the group and `if_break` commands of each wrap point, but they
@@ -410,9 +395,9 @@ contents without that bit unchanged, since a group around them would only add a
 fit check. So every group has a line break of its own, which the
 [hang](#hang-and-hug)'s probe relies on.
 
-Text side-table flags: `sticky`, `line_comment` (set by the comment printer for
-line comments; see the printer's "line comments end their line"), `run_end` (the
-last text of a run of doc line comments, set with `line_comment` by
+Text node flags: `sticky`, `line_comment` (set by the comment printer for line
+comments; see the printer's "line comments end their line"), `run_end` (the last
+text of a run of doc line comments, set with `line_comment` by
 `DocBuilder::line_comment`; see the printer's "doc line runs stay apart"),
 `glued` (no `joins` check before the text), the multi-line mode (`raw` for
 `text`, the `Reindent` mode for `reindented`), and `verbatim_start` on the first
@@ -424,9 +409,9 @@ its first line's; after printing it, the column is the width of its last line
 (plus the indentation written before it, for `reindented`).
 
 Ergonomics: `Formatter` derefs to `DocBuilder`. Because building a doc needs
-`&mut`, `jolt_fmt` exports three macros that evaluate their arguments before
+`&mut`, the formatter uses three macros that evaluate their arguments before
 borrowing the builder: `cat!`, `group!` and `indent!`, each written
-`name![f; doc, doc, …]`. These are the only macros in the formatter crates.
+`name![f; doc, doc, …]`.
 
 ### Printer
 
@@ -608,7 +593,7 @@ visits the same commands. Total: `O(doc nodes × 3 × FIT_BUDGET)` worst case,
 #### Classification
 
 The placement pass walks every token's trivia once and records each comment as a
-`jolt_fmt::Comment`: its text and range, its kind (line, block or doc; an
+`jolt_formatter::Comment`: its text and range, its kind (line, block or doc; an
 unterminated comment is a block comment), `lines_before` and `lines_after` (the
 line breaks since the previous token or comment and until the next, capped at
 2), and its source layout:
@@ -638,7 +623,7 @@ breaks in the same gaps.
 
 #### Placement
 
-Every comment is attached exactly once, as a `jolt_fmt::Placement`:
+Every comment is attached exactly once, as a `jolt_formatter::Placement`:
 `Leading(element, layout)`, `Trailing(element, layout)` or `Dangling(node)`. A
 language hook sees a `CommentContext`: the comment, `prev`, `next`, and the
 queries `enclosing`, `is_unclosed` and `has_unclosed_child_until`.
@@ -753,10 +738,13 @@ comment, the tokens before and after its gap, its target, side and effective
 layout, and its place in a doc line run; attachments in a `Vec` sorted by
 `(target, side, source order)`; two bitsets (`NodeId`, `TokenId`) answer "has
 attached comments" in `O(1)`, so elements without comments never search.
-Placement is `O(tokens + trivia + Σ_comments a(c))`, where `a(c)` is the number
-of nodes that begin or end at the comment's adjacent tokens (the target walk
-stops as soon as a parent starts or ends elsewhere). That is bounded by tree
-depth and is large only at the head of a deep left-nested spine.
+Placement costs `O(tokens + trivia + C log C + Σ_comments a(c))` for `C`
+comments, where `a(c)` is the number of nodes that begin or end at the comment's
+adjacent tokens (the target walk stops as soon as a parent starts or ends
+elsewhere). That is bounded by tree depth and is large only at the head of a
+deep left-nested spine. Looking up an attachment for an element with comments
+uses two binary searches. Import, modifier and module ordering sorts each
+eligible run of `n` items in `O(n log n)` comparisons.
 
 #### Printing
 
@@ -836,13 +824,11 @@ See [Java style](../guides/style.md) for the resulting output.
 
 #### Doc comments
 
-A doc comment is laid out by the language's `FormatLanguage::doc_comment` hook
-when it returns a doc; `None` prints the comment as in the list above. A doc
-comment is a doc block comment (`DocCommentSource::Block`, `/** … */`) or a doc
-line run (`DocCommentSource::Lines`, one text per `///` line, trailing
-whitespace kept, with the source tokens printed around the run), with its
-placement target. The chokepoints build both the hook's layout and the comment
-as written, and the printer chooses (`DocBuilder::doc_comment`): it prints the
+The formatter sends `/** … */` comments to `markup::javadoc` and runs of `///`
+lines to `markup::markdown`. For a run it waits for the next token to determine
+which declaration the run documents. Both functions can return `None` to
+preserve the original. The formatter builds the layout and the comment as
+written, and the printer chooses (`DocBuilder::doc_comment`): it prints the
 layout where the comment starts its output line and the line ends after it,
 which it reads from what is left to print up to the first text or line
 (`Printer::line_ends_after`; a group it hasn't reached yet, an end-of-line
@@ -858,11 +844,11 @@ The comment must also lie outside every formatter-ignore region (the Javadoc of
 an ignored member is printed as written), and its target must be recovery-free
 (the target node, or a token target's parent): a comment layout is a
 normalization (N9), and normalizations apply only to recovery-free nodes. Rules
-never see doc comments. The Java hook lays out a doc block comment with
-`jolt_markup` (see [Doc comment layout](#doc-comment-layout)), except a file
-header: a comment that leads an import, or the package declaration of a file
-that declares a type or a module, which javac doesn't read as documentation and
-which is usually a licence.
+never see doc comments. The formatter lays out a doc block comment with `markup`
+(see [Doc comment layout](#doc-comment-layout)), except a file header: a comment
+that leads an import, or the package declaration of a file that declares a type
+or a module, which javac doesn't read as documentation and which is usually a
+licence.
 
 A doc line run is documentation only where it prints: JEP 467 makes a `///` run
 documentation when it is the last doc comment before a declaration, and
@@ -877,7 +863,7 @@ they emit one, a doc comment fills it with `after = None`, and so does the end
 of the tree. Rules emit tokens in output order, and `node` emits a node's
 leading comments before its body, so call order is output order there. Dangling
 and trailing runs never wait, since a rule may emit dangling comments after its
-closing token; they print as written. The Java hook lays out a run when its next
+closing token; they print as written. The formatter lays out a run when its next
 token is the first token printed of a declaration that javadoc documents (a
 module, a package without types in its file, a type that is not local, or a
 member): the innermost declaration around that token, which the token before the
@@ -903,7 +889,7 @@ in placement or printing, not with a special case in a rule.
 
 ### The `Formatter` context
 
-`jolt_fmt::Formatter` is the context every rule receives. It derefs to the
+`jolt_formatter::Formatter` is the context every rule receives. It derefs to the
 `DocBuilder` and holds the placed comments, the ignore regions and the emission
 counters. Its methods fall in three groups:
 
@@ -911,7 +897,7 @@ counters. Its methods fall in three groups:
   nodes), `token`, `element`, `leading_comments` and `trailing_comments`,
   `removed`, `verbatim`, `dangling` and `with_dangling`. `node` prints the
   leading comments, then the node (verbatim when it is malformed, otherwise
-  through `FormatLanguage::format_node`), then the trailing comments. For a node
+  through `dispatch::format_node`), then the trailing comments. For a node
   without comments that costs one flag read and one bitset probe.
 - **Queries**, which emit nothing: `has_comments` and its leading, trailing and
   dangling forms, `leading_comments_break` and `trailing_comments_break`
@@ -1012,14 +998,14 @@ taken at construction, so it catches duplicates and comments never reached, but
 not a doc that was built and then dropped by a rule; the oracle's comment
 multiset catches that.
 
-## `jolt_java_fmt`
+## Java rules
 
 ### Module layout and ownership
 
 ```text
-crates/jolt_java_fmt/
-  src/lib.rs                 pub fn format, JavaFormat, type JavaFormatter
-  src/language.rs            impl FormatLanguage: separator and delimiter tables, ignore scopes, hooks H1 to H5
+crates/jolt_formatter/
+  src/lib.rs                 format, format_parsed, FormatOptions, Sink
+  src/java.rs                separator and delimiter tables, ignore scopes, hooks H1 to H5
   src/dispatch.rs            total match: node kind → rule function
   src/helpers/lists.rs       delimited comma lists, one-element delimited nodes, parenthesized headers, list items
   src/helpers/mod.rs         `spaced`, `spaced_node`: a space before what follows, if anything does; `after_token`: the value after a keyword or arrow
@@ -1034,18 +1020,10 @@ crates/jolt_java_fmt/
 insta derives snapshot names from the test file names (`corpus__…`,
 `recovery_snapshots__…`), so renaming a test file renames all its snapshots.
 
-`JavaFormat` implements `FormatLanguage`, and `JavaFormatter<'a>` is
-`Formatter<'a, JavaFormat>`. Every rule function takes the formatter and its
-typed node and returns a `Doc`
-(`fn class_declaration<'a>(f: &mut JavaFormatter<'a>, node: ClassDeclaration<'a>) -> Doc`).
-It is named after the kind in `snake_case` and re-exported from its module's
-`mod.rs` (`declarations`, `statements`, `expressions`, `types`). `dispatch.rs`
-maps each kind to a small function that calls exactly these names (a table of
-function pointers rather than one large `match` frame, so the depth tests' 128
-nesting levels fit the 1 MiB stack in debug builds), so the files inside a
-module can be reorganized freely as long as the entry points keep their names
-and signatures. `Bogus` has no rule: it is always `MALFORMED`, so `node()`
-prints it verbatim before dispatch, and its dispatch arm is `unreachable!`.
+A rule takes `&mut Formatter` and a typed node and returns a `Doc`. The dispatch
+table gives each rule a small stack frame. Receiver expressions share one
+iterative rule that accepts the outer syntax node. A malformed node goes through
+`Formatter::verbatim` before dispatch.
 
 List kinds never carry comments (placement attaches to their items) and are
 never malformed (factory rule 3), so a parent may iterate a list's elements
@@ -1061,9 +1039,9 @@ that has no rule, panics there (`dispatch.rs`).
 
 ### Java comment hooks
 
-`JavaFormat::place_comment` implements only these exceptions to the generic
-rules. "Header end" below means the `)` closing the header of `if`, `while`,
-`for` (basic or enhanced), `switch` (statement or expression), `synchronized`,
+`java::place_comment` implements only these exceptions to the generic rules.
+"Header end" below means the `)` closing the header of `if`, `while`, `for`
+(basic or enhanced), `switch` (statement or expression), `synchronized`,
 `catch`, or the resource specification of a `try`, or the keyword `else` or
 `do`, and "the body" is the statement that follows it.
 
@@ -1218,20 +1196,20 @@ group, so a body with an error keeps its stray `;`s (an unclosed body that
 dropped one would move its comments out of the body on the next pass). Removed
 tokens print their comments through `removed`; N6 never removes parentheses that
 carry a comment. The structure fingerprint (`STRUCTURE_POLICY` in
-`jolt_java_fmt/tests/common`) ignores exactly these changes.
+`jolt_formatter/tests/common`) ignores exactly these changes.
 
-| #   | Normalization                                  | Where                                                                                                                                                                             | Extra condition                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| --- | ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| N1  | Import grouping and sorting                    | Imports of a compilation unit                                                                                                                                                     | Per import: recovery-free, not in an ignore region, name without interior comments; any other import is a barrier that stays in place and splits the section. An import with leading comments is an anchor: it starts a new sorted run and stays first in it. The comments of a stray `;` between imports lead the import after it, which then anchors. Duplicate imports are kept.                                                                                                                                                            |
-| N2  | Modifier ordering                              | Declaration `ModifierList`                                                                                                                                                        | Keyword runs between comment-carrying or bogus modifiers sort independently.                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| N3  | Module directive and `requires` modifier order | `ModuleDeclaration`                                                                                                                                                               | A directive with leading comments, recovery or in an ignore region is a barrier: it stays in place on its own, and the directives on each side sort separately. `requires` modifiers sort only in a recovery-free directive without comments on them.                                                                                                                                                                                                                                                                                          |
-| N4  | Brace promotion                                | Non-block bodies of `if`, `else`, `while`, `do`, `for`, enhanced `for`                                                                                                            | Body is not malformed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| N5  | Redundant `;` removal                          | `EmptyStatement` in blocks and switch groups and as a promoted body, `EmptyDeclaration` in compilation units and type bodies, trailing `;` of try resources, enum body separators | Without members, an enum's `;` is removed. With members, the `;` moves up to the last constant past a removed trailing comma, unless the comma or the `;` carries a comment: then both stay as written.                                                                                                                                                                                                                                                                                                                                        |
-| N6  | Redundant parenthesis removal                  | Parenthesized left operand of a same-precedence binary chain; switch guard `when (x)`; single untyped lambda parameter `(x) ->`                                                   | No comment on or inside the parentheses: `has_comments_within` is false for the parenthesized expression, and for a guard or lambda the parentheses carry no comments, it has no dangling comments, and `has_comments_within` is false for the condition or parameter.                                                                                                                                                                                                                                                                         |
-| N7  | Readability parentheses                        | Binary operands of `&`, `\|`, `^`, `<<`, `>>`, `>>>` that are themselves binary expressions                                                                                       | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| N8  | Trailing commas                                | Array and annotation array initializers (iff broken); the last enum constant of a body without members                                                                            | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| N9  | Comment text                                   | Trailing whitespace, re-indentation, star alignment; the whitespace and line breaks between words of a doc comment that starts its line, as `jolt_markup` reads it                | What javadoc reads: the JDK's doc comment tree is the same before and after (the hunt's doc oracle), and every character other than whitespace stays in order (the comment inventory). Trailing whitespace is Java's (space, tab, form feed) and is removed only outside the regions where javadoc keeps whitespace (`<pre>`, raw text elements, code, tag bodies); a doc comment that `jolt_markup` doesn't lay out keeps its text and all its trailing whitespace, and one with a line without `*`, or a banner, keeps its lines as written. |
-| N10 | Whitespace                                     | Line endings become `\n`; one final newline; BOM and trailing SUB preserved                                                                                                       | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| #   | Normalization                                  | Where                                                                                                                                                                             | Extra condition                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| --- | ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| N1  | Import grouping and sorting                    | Imports of a compilation unit                                                                                                                                                     | Per import: recovery-free, not in an ignore region, name without interior comments; any other import is a barrier that stays in place and splits the section. An import with leading comments is an anchor: it starts a new sorted run and stays first in it. The comments of a stray `;` between imports lead the import after it, which then anchors. Duplicate imports are kept.                                                                                                                                                       |
+| N2  | Modifier ordering                              | Declaration `ModifierList`                                                                                                                                                        | Keyword runs between comment-carrying or bogus modifiers sort independently.                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| N3  | Module directive and `requires` modifier order | `ModuleDeclaration`                                                                                                                                                               | A directive with leading comments, recovery or in an ignore region is a barrier: it stays in place on its own, and the directives on each side sort separately. `requires` modifiers sort only in a recovery-free directive without comments on them.                                                                                                                                                                                                                                                                                     |
+| N4  | Brace promotion                                | Non-block bodies of `if`, `else`, `while`, `do`, `for`, enhanced `for`                                                                                                            | Body is not malformed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| N5  | Redundant `;` removal                          | `EmptyStatement` in blocks and switch groups and as a promoted body, `EmptyDeclaration` in compilation units and type bodies, trailing `;` of try resources, enum body separators | Without members, an enum's `;` is removed. With members, the `;` moves up to the last constant past a removed trailing comma, unless the comma or the `;` carries a comment: then both stay as written.                                                                                                                                                                                                                                                                                                                                   |
+| N6  | Redundant parenthesis removal                  | Parenthesized left operand of a same-precedence binary chain; switch guard `when (x)`; single untyped lambda parameter `(x) ->`                                                   | No comment on or inside the parentheses: `has_comments_within` is false for the parenthesized expression, and for a guard or lambda the parentheses carry no comments, it has no dangling comments, and `has_comments_within` is false for the condition or parameter.                                                                                                                                                                                                                                                                    |
+| N7  | Readability parentheses                        | Binary operands of `&`, `\|`, `^`, `<<`, `>>`, `>>>` that are themselves binary expressions                                                                                       | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| N8  | Trailing commas                                | Array and annotation array initializers (iff broken); the last enum constant of a body without members                                                                            | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| N9  | Comment text                                   | Trailing whitespace, re-indentation, star alignment; the whitespace and line breaks between words of a doc comment that starts its line, as `markup` reads it                     | What javadoc reads: the JDK's doc comment tree is the same before and after (the hunt's doc oracle), and every character other than whitespace stays in order (the comment inventory). Trailing whitespace is Java's (space, tab, form feed) and is removed only outside the regions where javadoc keeps whitespace (`<pre>`, raw text elements, code, tag bodies); a doc comment that `markup` doesn't lay out keeps its text and all its trailing whitespace, and one with a line without `*`, or a banner, keeps its lines as written. |
+| N10 | Whitespace                                     | Line endings become `\n`; one final newline; BOM and trailing SUB preserved                                                                                                       | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 
 [Java style](../guides/style.md) shows the output of each.
 
@@ -1259,11 +1237,10 @@ a 1 MiB thread (the WASM stack).
 
 ## Doc comment layout
 
-The crate `jolt_markup` lays out a doc comment for the language's `doc_comment`
-hook. It depends on `jolt_fmt`, on `unicode-general-category` (for javac's
-character classes) and on pulldown-cmark (for Markdown), and builds for wasm32.
-One entry point per flavour (`javadoc` for `/** … */`, `markdown` for a `///`
-run) returns the comment's doc, or `None` to print it as written.
+The `markup` module uses `unicode-general-category` (for javac's character
+classes) and on pulldown-cmark (for Markdown), and builds for wasm32. One entry
+point per flavour (`javadoc` for `/** … */`, `markdown` for a `///` run) returns
+the comment's doc, or `None` to print it as written.
 
 A comment is read as javadoc reads it, by a port of javac's reader from the JDK
 that `mise.toml` pins (JDK 25: `openjdk/jdk25u` at `jdk-25.0.3+9`). The port
@@ -1356,10 +1333,10 @@ A comment is printed as written (N9) when:
   block ends inside a tag (at a blank line), which javadoc's HTML reads on into
   the paragraph after it.
 
-The Java hook also keeps file headers, and `jolt_fmt` keeps comments that share
-a line with code, lie in a formatter-ignore region, or have a target with
-recovery. Such a comment keeps all its trailing whitespace: its `<pre>`
-elements, code and tag bodies, where that whitespace is content, were not read.
+The formatter also keeps file headers and comments that share a line with code,
+lie in a formatter-ignore region, or have a target with recovery. Such a comment
+keeps all its trailing whitespace: its `<pre>` elements, code and tag bodies,
+where that whitespace is content, were not read.
 
 **HTML layout.** The tree of each part (the description, each block tag) is
 flattened, an inline tag's rich text in line between its head and its `}`. Then:
@@ -1547,7 +1524,7 @@ The docs:
 | Piece           | Doc                                                                                                                        | Fit-check cost                                                                  |
 | --------------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
 | Wrap point      | `group(if_break(cat![soft_line, frame], line))`, one shared doc per indentation                                            | The space, the next word and the words glued to it, up to the next wrap point.  |
-| Glued word      | `space()` before it                                                                                                        | None.                                                                           |
+| Glued word      | `Doc::SPACE` before it                                                                                                     | None.                                                                           |
 | Line start      | `hard_line`, then the frame: `" * "` and the indentation's spaces, one `'static` text, or the run's `///` frame (borrowed) | None (forced).                                                                  |
 | Blank line      | `hard_line`, `" *"` or `///`                                                                                               | None. Each blank line has its own text, so newline coalescing can't merge them. |
 | Line as written | `hard_line`, `" * "` (or `" *"`) and the line's text; or the source line from its `///`                                    | None.                                                                           |
@@ -1649,30 +1626,30 @@ only in `mise run hunt`, because it is too slow for the normal suite.
   upstream input parses losslessly; token soups, deep nestings and long
   unbalanced runs terminate and stay lossless.
 - `jolt_java_syntax/tests/codegen/`: generated code is current.
-- `jolt_java_fmt/tests/corpus.rs`: every fixture under `fixtures/java/` except
+- `jolt_formatter/tests/corpus.rs`: every fixture under `fixtures/java/` except
   `syntax/lexer/` and `syntax/recovery/` (so including `syntax/parser/`,
   `style/`, `trivia/`, `properties/` and `upstream-docs/`) is formatted, checked
   with the oracle at widths 40, 80 and 120, and snapshotted at 80
   (`corpus__<dir>__<file>.snap`). A fixture expected to carry diagnostics gets
   the oracle without a snapshot.
-- `jolt_java_fmt/tests/recovery_snapshots.rs`:
+- `jolt_formatter/tests/recovery_snapshots.rs`:
   `fixtures/java/syntax/recovery/**` with the oracle at width 80 and
   input/output/diagnostics snapshots. These pin how code with syntax errors
   formats; review their diffs for loss, duplication and stability.
-- `jolt_java_fmt/tests/corpus_fixtures.rs`: the oracle at width 80 over the
+- `jolt_formatter/tests/corpus_fixtures.rs`: the oracle at width 80 over the
   imported upstream fixture suites
   (`tools/import/.imports/{google-java-format,palantir-java-format,prettier-java}/input`)
   and the CommonMark spec examples (`commonmark-spec/input`, below). This is the
   only imported-corpus check `mise run test` runs.
-- `jolt_java_fmt/tests/probes.rs`: every comment probe shape at every token
+- `jolt_formatter/tests/probes.rs`: every comment probe shape at every token
   boundary of the fixtures under `fixtures/java/style/comments/` and
   `fixtures/java/trivia/`, plus a list of small constructs, with the full oracle
   at width 80. It is sized to run quickly in a debug build; the sweep covers
   everything else.
-- `jolt_java_fmt/tests/deep.rs`: the stack-depth tests (see
-  [Deep spines](#deep-spines)). A fit-budget test lives in `jolt_fmt`
+- `jolt_formatter/tests/deep.rs`: the stack-depth tests (see
+  [Deep spines](#deep-spines)). A fit-budget test lives in `jolt_formatter`
   (`printer.rs`).
-- `jolt_java_fmt/tests/style_guide.rs`: formats every `` ```java `` example in
+- `jolt_formatter/tests/style_guide.rs`: formats every `` ```java `` example in
   [Java style](../guides/style.md). Each block formats to itself, and a block
   titled `[Input]` formats to the `[Output]` block after it. A block that parses
   as a method body is formatted as one, with the width widened by the method's

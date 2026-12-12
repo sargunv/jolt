@@ -2,12 +2,9 @@
 members = [
   "crates/jolt_cli",
   "crates/jolt_config",
-  "crates/jolt_fmt",
   "crates/jolt_fmt_dprint",
   "crates/jolt_formatter",
-  "crates/jolt_java_fmt",
   "crates/jolt_java_syntax",
-  "crates/jolt_markup",
   "crates/jolt_syntax",
   "crates/jolt_test_support",
 ]

@@ -1,0 +1,14 @@
+---
+source: crates/jolt_formatter/tests/corpus.rs
+expression: snapshot
+---
+formatted:
+import z.Zed;
+// Used by generated adapters.
+import a.Adapter;
+import m.Middle;
+
+class A {}
+
+diagnostics:
+(none)

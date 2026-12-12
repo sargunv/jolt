@@ -20,16 +20,16 @@ What it promises:
   but it never renames, removes unused imports, or refactors.
 
 How it is built: a lossless syntax tree that borrows the source, comments placed
-once before layout, and a Wadler/Prettier-style document printer. The tree and
-printer crates know nothing about Java, so other languages can share them.
+once before layout, and a Wadler/Prettier-style document printer. The syntax
+crate supplies the tree and parser primitives. Java layout, markup and printing
+are private modules of the same formatter.
 
 ## Later
 
 These are directions, not commitments. None of them exist yet.
 
-- **More JVM languages.** Kotlin, and perhaps Scala, as formatters on the same
-  language-agnostic tree and printer crates, each with its own syntax and rule
-  crates and its own written style.
+- **More JVM languages.** Kotlin, and perhaps Scala, as formatters sharing the
+  syntax primitives and each with its own written style.
 - **Source tools beyond formatting.** A linter, and import cleanup that needs
   more semantic knowledge than sorting does.
 - **Project tooling.** Explaining, locking, and eventually building JVM projects

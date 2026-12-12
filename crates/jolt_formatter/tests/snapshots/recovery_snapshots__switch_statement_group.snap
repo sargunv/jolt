@@ -1,0 +1,21 @@
+---
+source: crates/jolt_formatter/tests/recovery_snapshots.rs
+expression: snapshot
+---
+input:
+class C { void m(int value) { switch (value) { case 1: /* group */ + ; use(); } } }
+
+formatted:
+class C {
+  void m(int value) {
+    switch (value) {
+      case 1:
+        /* group */ +;
+        use();
+    }
+  }
+}
+
+diagnostics:
+code=java.parse.expected_syntax range=69..70 message=expected expression
+code=java.parse.invalid_statement_expression range=69..70 message=expected statement expression

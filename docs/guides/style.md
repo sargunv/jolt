@@ -1,7 +1,20 @@
 # Java style
 
-This page describes the code Jolt writes. The examples use the default options
-(line width 80, two-space indentation); each one is what Jolt prints for it.
+When a record declaration exceeds the line width, Jolt puts each component on
+its own line. Select **Try in playground** and set the width to 90 columns to
+see this record fit on one line.
+
+```java
+record Playlist(
+  String title,
+  String author,
+  List<Track> tracks,
+  Duration totalLength
+) {}
+```
+
+The examples use 80 columns and two spaces per indent. The playground wraps
+standalone statements in a method when they need one to parse.
 
 ## Principles
 
@@ -224,7 +237,16 @@ synchronized native sealed non-sealed strictfp
   separately (`final /* stable */ public class C`).
 - Parameter modifiers (`final` and annotations) keep their order.
 - Element value arrays in annotations have a space inside the braces
-  (`{ 1, 2 }`). An argument list that doesn't fit breaks like a call's.
+  (`{ 1, 2 }`). An argument list that doesn't fit breaks like a call's. A long
+  named argument can break after `=`, like an [assignment](#assignment).
+
+```java
+@ImportConfig(
+  configurationClass =
+    TransactionalAnnotatedConfigClassesWithoutAtConfigurationTests.Config.class
+)
+class ServiceTest {}
+```
 
 ### Type declarations
 
@@ -543,11 +565,18 @@ try (
 ) {
   copy(input, output);
 }
+try (
+  AnnotationConfigApplicationContext context =
+    new AnnotationConfigApplicationContext(Config.class)
+) {
+  use(context);
+}
 ```
 
 - The resources stay on the `try` line if they fit. Otherwise they break like a
   list: `try (`, one resource per line, then `) {`. A `;` after the last
-  resource is removed.
+  resource is removed. Resource initializers wrap like
+  [assignments](#assignment).
 - A `catch` parameter that doesn't fit breaks inside the parentheses, before
   each `|`.
 

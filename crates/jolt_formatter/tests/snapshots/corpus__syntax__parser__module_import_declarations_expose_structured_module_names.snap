@@ -1,0 +1,11 @@
+---
+source: crates/jolt_formatter/tests/corpus.rs
+expression: snapshot
+---
+formatted:
+import module java.base;
+
+class ModuleImportName {}
+
+diagnostics:
+(none)

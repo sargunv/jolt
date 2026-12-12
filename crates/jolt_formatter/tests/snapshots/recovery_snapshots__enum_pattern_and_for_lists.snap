@@ -1,0 +1,31 @@
+---
+source: crates/jolt_formatter/tests/recovery_snapshots.rs
+expression: snapshot
+---
+input:
+enum E { A, /* enum */ , B }
+record Point(int x, int y) {}
+class C { void m(Object value) { if (value instanceof Point(int x, /* pattern */ , int y)) {} for (i = 0, /* init */ , j = 0; ; i++, /* update */ , j++) {} } }
+
+formatted:
+enum E {
+  A, /* enum */
+  ,
+  B
+}
+
+record Point(int x, int y) {}
+
+class C {
+  void m(Object value) {
+    if (value instanceof Point(int x, /* pattern */ , int y)) {}
+    for (i = 0, /* init */ , j = 0; ; i++, /* update */ , j++) {}
+  }
+}
+
+diagnostics:
+code=java.parse.expected_syntax range=23..24 message=expected enum constant name
+code=java.parse.expected_syntax range=140..141 message=expected type
+code=java.parse.expected_syntax range=140..141 message=expected pattern variable name
+code=java.parse.invalid_statement_expression range=176..177 message=expected statement expression
+code=java.parse.invalid_statement_expression range=205..206 message=expected statement expression

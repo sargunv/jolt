@@ -1,0 +1,15 @@
+---
+source: crates/jolt_formatter/tests/corpus.rs
+expression: snapshot
+---
+formatted:
+class ContextualYield {
+  void method() {
+    this.yield();
+  }
+
+  void yield() {}
+}
+
+diagnostics:
+(none)

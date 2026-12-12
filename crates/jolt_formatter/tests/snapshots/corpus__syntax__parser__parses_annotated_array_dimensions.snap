@@ -1,0 +1,13 @@
+---
+source: crates/jolt_formatter/tests/corpus.rs
+expression: snapshot
+---
+formatted:
+class AnnotatedDims {
+  String @Marker [] @Marker [] names;
+}
+
+@interface Marker {}
+
+diagnostics:
+(none)

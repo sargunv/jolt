@@ -1,0 +1,13 @@
+---
+source: crates/jolt_formatter/tests/recovery_snapshots.rs
+expression: snapshot
+---
+input:
+@Deprecated module com.example.annotated {}
+
+formatted:
+@Deprecated
+module com.example.annotated {}
+
+diagnostics:
+(none)

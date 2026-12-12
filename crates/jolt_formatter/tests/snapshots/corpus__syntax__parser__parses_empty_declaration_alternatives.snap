@@ -1,0 +1,13 @@
+---
+source: crates/jolt_formatter/tests/corpus.rs
+expression: snapshot
+---
+formatted:
+class EmptyDeclarations {}
+
+interface EmptyInterface {}
+
+@interface EmptyAnnotation {}
+
+diagnostics:
+(none)

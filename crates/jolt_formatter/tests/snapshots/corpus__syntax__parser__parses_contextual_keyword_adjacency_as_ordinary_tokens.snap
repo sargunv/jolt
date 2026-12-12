@@ -1,0 +1,16 @@
+---
+source: crates/jolt_formatter/tests/corpus.rs
+expression: snapshot
+---
+formatted:
+class varfilename {}
+
+class ContextualKeywordAdjacency {
+  void method(int non, int sealedclass) {
+    varfilename value = null;
+    int difference = non - sealedclass;
+  }
+}
+
+diagnostics:
+(none)

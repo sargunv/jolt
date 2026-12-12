@@ -1,0 +1,16 @@
+---
+source: crates/jolt_formatter/tests/corpus.rs
+expression: snapshot
+---
+formatted:
+class Bounds {
+  public <
+    T extends FirstBound
+      & SecondBound
+      & ThirdBound
+      & FourthBound
+  > void run() {}
+}
+
+diagnostics:
+(none)

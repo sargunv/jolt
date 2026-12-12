@@ -1,6 +1,5 @@
-//! Parser infrastructure: tokens, events, markers, and loop and depth guards.
+//! Parser infrastructure: tokens, markers, and loop and depth guards.
 
-use std::num::NonZeroU32;
 use std::ops::Range;
 
 use crate::{Diagnostic, Language, RawSyntaxKind, TextRange, TextSize, TokenData, Trivia};
@@ -8,22 +7,12 @@ use crate::{Diagnostic, Language, RawSyntaxKind, TextRange, TextSize, TokenData,
 /// Active `nested` calls allowed at once. Calibrated for the 1 MiB WASM stack.
 pub const MAX_DEPTH: u32 = 128;
 
-/// One step of a parse, in source order. [`build_tree`](crate::build_tree)
-/// turns the events into a tree.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Event {
-    /// Starts a node. `forward_parent` is the offset to a later start event
-    /// whose node wraps this one ([`Parser::precede`]).
-    Start {
-        kind: RawSyntaxKind,
-        forward_parent: Option<NonZeroU32>,
-    },
-    /// Consumes the next token into the open node.
-    Token,
-    /// Finishes the innermost open node.
-    Finish,
-    /// A reserved, abandoned, or already consumed start.
-    Tombstone,
+/// A completed node in postorder. Shift tokens up to `end`, then
+/// replace the pending children from `first_child` on with this node.
+pub(crate) struct Reduction {
+    pub(crate) kind: RawSyntaxKind,
+    pub(crate) first_child: u32,
+    pub(crate) end: u32,
 }
 
 /// A node start whose kind is not decided yet. Must be completed or
@@ -112,25 +101,28 @@ pub trait Lexer<'s, L: Language> {
 
 /// What a parse produced, for [`build_tree`](crate::build_tree).
 pub struct ParseOutput {
-    pub events: Vec<Event>,
+    pub(crate) reductions: Vec<Reduction>,
     pub tokens: Vec<TokenData>,
     pub trivia: Vec<Trivia>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
 /// The language-agnostic parser: the lexed tokens, a cursor over them, and
-/// the events and diagnostics recorded so far. A language's grammar drives
+/// the completed nodes and diagnostics recorded so far. A language's grammar drives
 /// it through markers ([`Parser::start`]) and token consumption.
 pub struct Parser<'s, L: Language> {
     source: &'s str,
-    /// Every lexed token, ending with `EOF`. Tokens before `pos` are dead.
+    /// Lexed tokens, ending with `EOF`. Splits leave the remaining suffix here.
     input: Vec<TokenData>,
     kinds: Vec<L::Kind>,
     pos: usize,
-    /// Consumed tokens, in event order.
-    tokens: Vec<TokenData>,
+    /// Prefixes split from compound tokens and their input indices.
+    /// Source order and lookahead indices stay stable until parsing finishes.
+    prefixes: Vec<(usize, TokenData)>,
     trivia: Vec<Trivia>,
-    events: Vec<Event>,
+    reductions: Vec<Reduction>,
+    /// Height of the tree builder's pending child stack.
+    pending: u32,
     diagnostics: Vec<Diagnostic>,
     depth: u32,
     consumed: u32,
@@ -161,16 +153,16 @@ impl<'s, L: Language> Parser<'s, L> {
                 break;
             }
         }
-        let tokens = Vec::with_capacity(input.len());
-        let events = Vec::with_capacity(input.len() * 3);
+        let reductions = Vec::with_capacity(input.len());
         Self {
             source,
             input,
             kinds,
             pos: 0,
-            tokens,
+            prefixes: Vec::new(),
             trivia,
-            events,
+            reductions,
+            pending: 0,
             diagnostics: lexer.finish(),
             depth: 0,
             consumed: 0,
@@ -240,12 +232,11 @@ impl<'s, L: Language> Parser<'s, L> {
 
     /// Consumes the current token. A no-op at the end of input.
     pub fn bump(&mut self) {
-        let Some(token) = self.input.get(self.pos) else {
+        if self.pos >= self.input.len() {
             debug_assert!(false, "bump past the end of input");
             return;
-        };
-        self.tokens.push(*token);
-        self.events.push(Event::Token);
+        }
+        self.pending += 1;
         self.pos += 1;
         self.consumed += 1;
     }
@@ -283,65 +274,49 @@ impl<'s, L: Language> Parser<'s, L> {
         });
     }
 
-    /// # Panics
-    ///
-    /// Panics when the event count exceeds `u32`.
-    pub fn start(&mut self) -> Marker {
-        let position = u32::try_from(self.events.len()).expect("event count fits in u32");
-        self.events.push(Event::Tombstone);
-        Marker { position }
+    /// Marks the first child of a node. Abandoning it leaves all its
+    /// children in place for the surrounding node.
+    pub const fn start(&self) -> Marker {
+        Marker {
+            position: self.pending,
+        }
     }
 
     pub fn complete(&mut self, marker: Marker, kind: L::Kind) -> CompletedMarker {
         let position = marker.position;
         std::mem::forget(marker);
+        debug_assert!(position <= self.pending);
         let kind = L::to_raw(kind);
-        self.events[position as usize] = Event::Start {
+        self.reductions.push(Reduction {
+            first_child: position,
+            end: self.consumed,
             kind,
-            forward_parent: None,
-        };
-        self.events.push(Event::Finish);
+        });
+        self.pending = position + 1;
         CompletedMarker { position, kind }
     }
 
-    pub fn abandon(&mut self, marker: Marker) {
-        let position = marker.position;
+    pub fn abandon(&self, marker: Marker) {
+        debug_assert!(marker.position <= self.pending);
         std::mem::forget(marker);
-        if position as usize + 1 == self.events.len() {
-            self.events.pop();
+    }
+
+    /// Starts a node with the completed node as its first child.
+    pub fn precede(&self, completed: CompletedMarker) -> Marker {
+        debug_assert!(completed.position < self.pending);
+        Marker {
+            position: completed.position,
         }
     }
 
-    /// Starts a node that will wrap the completed one.
-    pub fn precede(&mut self, completed: CompletedMarker) -> Marker {
-        let marker = self.start();
-        let Event::Start { forward_parent, .. } = &mut self.events[completed.position as usize]
-        else {
-            unreachable!("a completed marker points at its start event");
-        };
-        debug_assert!(
-            forward_parent.is_none(),
-            "a node can have one forward parent"
-        );
-        *forward_parent = NonZeroU32::new(marker.position - completed.position);
-        marker
-    }
-
-    /// Replaces the current token by a one-byte `first` token followed by
-    /// `rest` covering the remaining bytes. Leading trivia stays on `first`,
-    /// trailing trivia moves to `rest`. Used only by consuming grammar (never
-    /// by lookahead) for Java's `>` family, which always follows a consumed
-    /// token. The head takes that consumed token's slot, so token indices are
-    /// unchanged.
-    pub fn split_current(&mut self, first: L::Kind, rest: L::Kind) {
-        debug_assert!(self.pos > 0, "a split token follows a consumed token");
-        let mut remainder = self.input[self.pos];
-        let head = remainder.split_off_first(1, L::to_raw(first), L::to_raw(rest));
-        self.pos -= 1;
-        self.input[self.pos] = head;
-        self.kinds[self.pos] = first;
-        self.input[self.pos + 1] = remainder;
-        self.kinds[self.pos + 1] = rest;
+    /// Consumes a one-byte prefix (Java's `>`) and leaves the rest at the
+    /// same index so the grammar can consume another prefix there.
+    pub fn bump_prefix(&mut self, first: L::Kind, rest: L::Kind) {
+        let head = self.input[self.pos].split_off_first(1, L::to_raw(first), L::to_raw(rest));
+        self.kinds[self.pos] = rest;
+        self.prefixes.push((self.pos, head));
+        self.pending += 1;
+        self.consumed += 1;
     }
 
     #[must_use]
@@ -419,9 +394,23 @@ impl<'s, L: Language> Parser<'s, L> {
             self.input.len(),
             "the parser must consume every token"
         );
+        // Reuse the lexer's buffer unless the grammar split any tokens.
+        let tokens = if self.prefixes.is_empty() {
+            self.input
+        } else {
+            let mut tokens = Vec::with_capacity(self.input.len() + self.prefixes.len());
+            let mut start = 0;
+            for (index, prefix) in self.prefixes {
+                tokens.extend_from_slice(&self.input[start..index]);
+                tokens.push(prefix);
+                start = index;
+            }
+            tokens.extend_from_slice(&self.input[start..]);
+            tokens
+        };
         ParseOutput {
-            events: self.events,
-            tokens: self.tokens,
+            reductions: self.reductions,
+            tokens,
             trivia: self.trivia,
             diagnostics: self.diagnostics,
         }

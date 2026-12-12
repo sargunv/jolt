@@ -1,0 +1,17 @@
+---
+source: crates/jolt_formatter/tests/corpus.rs
+expression: snapshot
+---
+formatted:
+class PrimaryQualifiedCreation {
+  void method() {
+    Object inner = new Outer().new Inner();
+  }
+}
+
+class Outer {
+  class Inner {}
+}
+
+diagnostics:
+(none)

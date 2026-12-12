@@ -6,8 +6,8 @@ Fast, opinionated Java formatter.
 
 - `crates/`: Rust workspace crates for the formatter engine and wrappers.
   `jolt_cli` (the `jolt` binary) and `jolt_fmt_dprint` (the dprint plugin) use
-  only the `jolt_formatter` facade and `jolt_config`, the one definition of the
-  user-facing format options.
+  only `jolt_formatter` and `jolt_config`, the one definition of the user-facing
+  format options.
 - `tools/`: corpus import (`import/import.py`), the baseline outputs
   (`baseline.sh`), the profile-guided release build (`pgo.py`), the optimized
   plugin build (`wasm.sh`), and the benchmark (`bench.py`).
@@ -15,7 +15,7 @@ Fast, opinionated Java formatter.
   comment model, verification). Signatures and per-item contracts live in
   rustdoc, which `mise run check` builds with warnings denied.
 - `docs/guides/style.md`: the Java output, rule by rule. A test formats its
-  examples (`jolt_java_fmt/tests/style_guide.rs`).
+  examples (`jolt_formatter/tests/style_guide.rs`).
 
 ## Useful Commands
 
@@ -55,10 +55,19 @@ Fast, opinionated Java formatter.
   `jref --input <in> --expected <out>` checks `format(in) == out`).
 - `mise run dprint-with-jolt ...`: run the dprint cli with the jolt formatter
   plugin.
-- `mise run bench`: time formatting the Spring corpus with hyperfine and print
-  the medians; `mise run bench --compare` adds google-java-format and
-  prettier-java and writes `docs/bench.json`, which the docs show. Rerun it on a
-  quiet machine before committing the numbers.
+- `mise run bench:engine` measures warm single-threaded latency and heap traffic
+  on Spring with a separate allocation-counting build. It repeats both with
+  ordinary comments in place of doc comments in memory to estimate the cost of
+  doc comment handling.
+- `mise run bench` times Spring writes and checks, including one named file.
+  `mise run bench --compare` measures writes with Jolt, google-java-format and
+  prettier-java and writes `docs/bench.json`. Use a quiet machine.
+- `mise run docs:dev` starts the docs site.
+  `VITEPRESS_BASE=/jolt/ mise run
+  docs:test` builds, type-checks and exercises
+  the site and live examples in Chromium. Install it with
+  `mise exec -- pnpm exec playwright-core install
+  chromium --no-shell`.
 - `mise run build:jolt --mode release` and
   `mise run build:dprint-plugin --mode release`: the PGO-built CLI in
   `target/release/jolt` and the optimized, smoke-tested plugin in
@@ -118,7 +127,7 @@ the reviewer who knows the old behavior reads them.
   `leading_comments`/`trailing_comments` for the rules that build a node's doc
   themselves: spines, the `else if` chain, N7 parentheses and the declaration
   header). Rules never choose how a comment prints; comment placement is decided
-  once, before layout, by `jolt_fmt`'s placement pass, and rules ask it
+  once, before layout, by `jolt_formatter`'s placement pass, and rules ask it
   (`leading_comments_break` and the other queries) instead of reading trivia.
   Debug builds assert every comment is emitted exactly once.
 - Normalizations are the closed list N1–N10 in `docs/internals/formatter.md`,

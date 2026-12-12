@@ -1,15 +1,17 @@
 {
   "corpus": "spring-framework",
+  "revision": "9e8cea3ef8ae02efb7956b071cd7bbef7c22cb82",
+  "runs": 5,
   "files": 9206,
   "bytes": 52549613,
-  "machine": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S, 32 threads, Linux",
-  "commit": "cee7e64c",
-  "date": "2026-11-07",
+  "machine": "Apple M6, 12 threads, Darwin",
+  "commit": "3cc71f8a",
+  "date": "2026-12-12",
   "medianSeconds": {
-    "jolt": 0.0965,
-    "jolt, 1 thread": 1.0959,
-    "jolt (dprint)": 0.3415,
-    "google-java-format": 11.3807,
-    "prettier-java": 26.408
+    "jolt": 0.4086,
+    "jolt, 1 thread": 1.8958,
+    "jolt (dprint)": 0.7369,
+    "google-java-format": 10.5707,
+    "prettier-java": 19.3947
   }
 }

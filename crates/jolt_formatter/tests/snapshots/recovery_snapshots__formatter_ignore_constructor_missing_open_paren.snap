@@ -1,0 +1,31 @@
+---
+source: crates/jolt_formatter/tests/recovery_snapshots.rs
+expression: snapshot
+---
+input:
+class Example {
+Example) {
+  // @formatter:off
+  this( 1,2 );
+  int raw=1+2;
+  // @formatter:on
+int after=3;
+}
+Example(int a,int b){}
+}
+
+formatted:
+class Example {
+  Example) {
+    // @formatter:off
+    this( 1,2 );
+    int raw=1+2;
+    // @formatter:on
+  int after=3;
+  }
+
+  Example(int a, int b) {}
+}
+
+diagnostics:
+code=java.parse.unexpected_syntax range=16..23 message=unexpected token in type body

@@ -1,0 +1,16 @@
+---
+source: crates/jolt_formatter/tests/recovery_snapshots.rs
+expression: snapshot
+---
+input:
+import com.example + lost;
+
+class ImportTrailingTokens {}
+
+formatted:
+import com.example + lost;
+
+class ImportTrailingTokens {}
+
+diagnostics:
+code=java.parse.unexpected_syntax range=19..20 message=unexpected token in import declaration

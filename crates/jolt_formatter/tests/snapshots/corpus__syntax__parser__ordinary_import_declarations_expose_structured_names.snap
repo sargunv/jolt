@@ -1,0 +1,11 @@
+---
+source: crates/jolt_formatter/tests/corpus.rs
+expression: snapshot
+---
+formatted:
+import java.util.List;
+
+class OrdinaryImport {}
+
+diagnostics:
+(none)

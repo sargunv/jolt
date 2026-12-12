@@ -1,0 +1,23 @@
+---
+source: crates/jolt_formatter/tests/corpus.rs
+expression: snapshot
+---
+formatted:
+class DanglingElse {
+  void method(boolean first, boolean second) {
+    if (first) {
+      if (second) {
+        winner();
+      } else {
+        loser();
+      }
+    }
+  }
+
+  void winner() {}
+
+  void loser() {}
+}
+
+diagnostics:
+(none)

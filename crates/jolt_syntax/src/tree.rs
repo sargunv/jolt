@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use crate::{Diagnostic, Event, Language, ParseOutput, RawSyntaxKind, TextRange, TextSize};
+use crate::{Diagnostic, Language, ParseOutput, RawSyntaxKind, TextRange, TextSize};
 
 /// A node's index in its tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -610,100 +610,85 @@ pub trait SyntaxFactory {
 ///
 /// # Panics
 ///
-/// Panics when the event stream is unbalanced or does not consume every
-/// token. The marker API cannot produce such a stream, so this is a parser
-/// bug.
+/// Panics if the grammar fails to produce one root covering every token.
 pub fn build_tree<F: SyntaxFactory>(
     source: &str,
     output: ParseOutput,
     factory: &F,
 ) -> (SyntaxTree, Vec<Diagnostic>) {
     let ParseOutput {
-        mut events,
+        reductions,
         mut tokens,
         trivia,
         diagnostics,
     } = output;
-    let token_count = tokens.len();
-    let mut nodes = Vec::with_capacity(events.len().saturating_sub(token_count) / 2);
-    let mut slots = Vec::with_capacity(events.len());
+    let mut nodes: Vec<NodeData> = Vec::with_capacity(reductions.len());
+    let mut slots = Vec::with_capacity(tokens.len() + reductions.len() * 2);
     let mut pending: Vec<Child> = Vec::with_capacity(64);
-    let mut stack: Vec<OpenNode> = Vec::with_capacity(64);
-    let mut next_token = 0usize;
-    let mut root = None;
+    let mut next = 0;
     let mut mismatches = Mismatches::default();
     let mut scratch = Vec::new();
 
-    for position in 0..events.len() {
-        match events[position] {
-            Event::Start { .. } => {
-                open_nodes(&mut events, position, &mut stack, pending.len(), next_token);
-            }
-            Event::Token => {
-                assert!(!stack.is_empty(), "token outside of any node");
-                let id = TokenId(u32::try_from(next_token).expect("token count fits in u32"));
-                pending.push(Child {
-                    slot: PackedSlot::token(id),
-                    kind: tokens[next_token].kind,
-                });
-                next_token += 1;
-            }
-            Event::Finish => {
-                let OpenNode {
-                    kind,
-                    first_child,
-                    first_token,
-                } = stack.pop().expect("finish event without a start");
-                let input = &pending[first_child..];
-                let children = ParsedChildren {
-                    children: input,
-                    tokens: &tokens,
-                    source,
-                };
-                let mut sink = NodeSink {
-                    nodes: &mut nodes,
-                    slots: &mut slots,
-                    input,
-                    tokens: [
-                        u32::try_from(first_token).expect("token count fits in u32"),
-                        u32::try_from(next_token).expect("token count fits in u32"),
-                    ],
-                    token_data: &tokens,
-                    bogus: <F::Language as Language>::to_raw(<F::Language as Language>::BOGUS),
-                    mismatches: &mut mismatches,
-                    scratch: &mut scratch,
-                };
-                let id = factory.make(kind, children, &mut sink);
-                for child in input {
-                    if let Slot::Token(token) = child.slot.unpack() {
-                        tokens[token.index()].parent = id.0;
-                    }
-                }
-                if !mismatches.wrapped_tokens.is_empty() {
-                    for (token, wrapper) in mismatches.wrapped_tokens.drain(..) {
-                        tokens[token.index()].parent = wrapper.0;
-                    }
-                }
-                pending.truncate(first_child);
-                if stack.is_empty() {
-                    assert!(root.replace(id).is_none(), "event stream has two roots");
-                } else {
-                    pending.push(Child {
-                        slot: PackedSlot::node(id),
-                        kind,
-                    });
-                }
-            }
-            Event::Tombstone => {}
+    for crate::parser::Reduction {
+        kind,
+        first_child,
+        end,
+    } in reductions
+    {
+        for index in next..end {
+            pending.push(Child {
+                slot: PackedSlot::token(TokenId(index)),
+                kind: tokens[index as usize].kind,
+            });
         }
+        next = end;
+        let input = &pending[first_child as usize..];
+        let start = input
+            .first()
+            .map_or(end, |child| match child.slot.unpack() {
+                Slot::Node(node) => nodes[node.index()].tokens[0],
+                Slot::Token(token) => token.0,
+                Slot::Empty => unreachable!("parsed children are never empty"),
+            });
+        let children = ParsedChildren {
+            children: input,
+            tokens: &tokens,
+            source,
+        };
+        let mut sink = NodeSink {
+            nodes: &mut nodes,
+            slots: &mut slots,
+            input,
+            tokens: [start, end],
+            token_data: &tokens,
+            bogus: <F::Language as Language>::to_raw(<F::Language as Language>::BOGUS),
+            mismatches: &mut mismatches,
+            scratch: &mut scratch,
+        };
+        let id = factory.make(kind, children, &mut sink);
+        for child in input {
+            if let Slot::Token(token) = child.slot.unpack() {
+                tokens[token.index()].parent = id.0;
+            }
+        }
+        if !mismatches.wrapped_tokens.is_empty() {
+            for (token, wrapper) in mismatches.wrapped_tokens.drain(..) {
+                tokens[token.index()].parent = wrapper.0;
+            }
+        }
+        pending.truncate(first_child as usize);
+        pending.push(Child {
+            slot: PackedSlot::node(id),
+            kind,
+        });
     }
-    assert!(stack.is_empty(), "event stream leaves nodes open");
-    assert_eq!(
-        next_token, token_count,
-        "event stream leaves tokens unconsumed"
-    );
+    assert_eq!(next as usize, tokens.len(), "unconsumed tokens");
+    assert_eq!(pending.len(), 1, "expected one root");
+    let Slot::Node(root) = pending[0].slot.unpack() else {
+        unreachable!("the last reduction produced a node");
+    };
     let tree = SyntaxTree {
-        root: root.expect("event stream has no root"),
+        root,
         nodes,
         slots,
         tokens,
@@ -712,54 +697,6 @@ pub fn build_tree<F: SyntaxFactory>(
     };
     let diagnostics = report_unexpected::<F::Language>(diagnostics, mismatches.unexpected);
     (tree, diagnostics)
-}
-
-/// A node whose start event the build has passed and whose finish event it
-/// has not.
-struct OpenNode {
-    kind: RawSyntaxKind,
-    /// Its first child's index in the pending children.
-    first_child: usize,
-    first_token: usize,
-}
-
-/// Pushes the node started at `position` and its forward parents onto
-/// `stack`, outermost first, each starting at `first_child` and
-/// `first_token`.
-#[inline]
-fn open_nodes(
-    events: &mut [Event],
-    position: usize,
-    stack: &mut Vec<OpenNode>,
-    first_child: usize,
-    first_token: usize,
-) {
-    let stack_start = stack.len();
-    let mut current = position;
-    loop {
-        let Event::Start {
-            kind,
-            forward_parent,
-        } = events[current]
-        else {
-            panic!("forward parent must point at a start event");
-        };
-        if current != position {
-            events[current] = Event::Tombstone;
-        }
-        stack.push(OpenNode {
-            kind,
-            first_child,
-            first_token,
-        });
-        let Some(forward_parent) = forward_parent else {
-            break;
-        };
-        current += forward_parent.get() as usize;
-    }
-    // Forward parents are found innermost first; the stack needs the
-    // outermost first.
-    stack[stack_start..].reverse();
 }
 
 /// Adds an "unexpected" diagnostic for each factory mismatch that no parser

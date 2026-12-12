@@ -15,7 +15,7 @@ use dprint_core::{
     },
 };
 use jolt_config::{FormatConfig, option_name};
-use jolt_formatter::{FormatOptions, Language, OnSyntaxError, Outcome};
+use jolt_formatter::{FormatOptions, OnSyntaxError};
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -130,18 +130,16 @@ fn parse(
 fn format_file(path: &Path, bytes: &[u8], options: FormatOptions) -> FormatResult {
     let source = std::str::from_utf8(bytes)
         .map_err(|error| FormatError::from(format!("Jolt requires UTF-8 input: {error}")))?;
-    let language = Language::from_path(path)
-        .ok_or_else(|| FormatError::from(format!("Jolt does not format {}", path.display())))?;
-    let mut output = String::new();
-    match jolt_formatter::format(
-        source,
-        language,
-        &options,
-        OnSyntaxError::Refuse,
-        &mut output,
-    ) {
-        Outcome::Formatted { .. } => Ok((output != source).then(|| output.into_bytes())),
-        Outcome::Refused(errors) => {
+    if !jolt_formatter::supports(path) {
+        return Err(FormatError::from(format!(
+            "Jolt does not format {}",
+            path.display()
+        )));
+    }
+    let mut output = String::with_capacity(source.len());
+    match jolt_formatter::format(source, &options, OnSyntaxError::Refuse, &mut output) {
+        Ok(_) => Ok((output != source).then(|| output.into_bytes())),
+        Err(errors) => {
             let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();
             Err(FormatError::from(lines.join("\n")))
         }

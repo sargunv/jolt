@@ -1,0 +1,17 @@
+---
+source: crates/jolt_formatter/tests/recovery_snapshots.rs
+expression: snapshot
+---
+input:
+class C { void m() { value + /* rhs */ ; } }
+
+formatted:
+class C {
+  void m() {
+    value + /* rhs */;
+  }
+}
+
+diagnostics:
+code=java.parse.expected_syntax range=39..40 message=expected expression
+code=java.parse.invalid_statement_expression range=39..40 message=expected statement expression

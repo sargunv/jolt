@@ -1,0 +1,15 @@
+---
+source: crates/jolt_formatter/tests/corpus.rs
+expression: snapshot
+---
+formatted:
+class ConstructorReceiverOuter {
+  class ConstructorReceiverInner {
+    ConstructorReceiverInner(
+      ConstructorReceiverOuter ConstructorReceiverOuter.this
+    ) {}
+  }
+}
+
+diagnostics:
+(none)

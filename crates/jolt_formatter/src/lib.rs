@@ -1,45 +1,82 @@
-//! The formatter facade for the CLI and the dprint plugin: language detection
-//! and one `format` entry point.
+//! Java formatting shared by the native CLI and the dprint plugin.
 
-use std::{fmt, path::Path};
+mod comments;
+mod dispatch;
+mod doc;
+mod formatter;
+mod helpers;
+mod java;
+mod markup;
+mod printer;
+mod rules;
 
-pub use jolt_fmt::{FormatOptions, Sink};
-use jolt_syntax::LineIndex;
+use jolt_java_syntax::JavaParse;
+use jolt_syntax::{LineIndex, SyntaxToken, TriviaKind};
+use std::{fmt, ops::ControlFlow, path::Path};
 
-/// A source language Jolt formats.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Language {
-    Java,
+use comments::{
+    CommentContext, CommentKind, CommentLayout, Placement, is_unclosed, leading_target,
+    trailing_target,
+};
+use doc::{Doc, DocBuilder, cat, group, indent};
+use formatter::{Formatter, ListItem, Separator};
+
+/// Whether the CLI and plugin accept this file extension.
+#[must_use]
+pub fn supports(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "java")
 }
 
-impl Language {
-    /// Detects a language from a file extension (`.java`).
-    #[must_use]
-    pub fn from_path(path: &Path) -> Option<Self> {
-        match path.extension().and_then(|extension| extension.to_str()) {
-            Some("java") => Some(Self::Java),
-            _ => None,
+/// The options of one format run. The user-facing options, their names and
+/// their validation live in `jolt_config`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
+pub struct FormatOptions {
+    /// The width the printer fits lines into, in display columns. Default
+    /// 80.
+    pub line_width: u16,
+    /// Columns per indentation level. With `use_tabs`, the width a tab
+    /// counts for fitting. Default 2.
+    pub indent_width: u8,
+    /// Indent with one tab per level instead of `indent_width` spaces.
+    /// Default false.
+    pub use_tabs: bool,
+}
+
+impl Default for FormatOptions {
+    fn default() -> Self {
+        Self {
+            line_width: 80,
+            indent_width: 2,
+            use_tabs: false,
         }
+    }
+}
+
+/// Receives rendered output in chunks of about 1 KiB; `Break` stops
+/// rendering early, so a sink that compares the output with the source (check
+/// mode) stops the printer soon after the first difference.
+pub trait Sink {
+    /// Takes the next chunk of output.
+    fn write(&mut self, chunk: &str) -> ControlFlow<()>;
+}
+
+impl Sink for String {
+    fn write(&mut self, chunk: &str) -> ControlFlow<()> {
+        self.push_str(chunk);
+        ControlFlow::Continue(())
     }
 }
 
 /// What to do with a source that has syntax errors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OnSyntaxError {
-    /// Write nothing and return the errors ([`Outcome::Refused`]).
+    /// Write nothing and return the errors.
     Refuse,
     /// Format anyway: the parsed pieces get the normal rules, and what the
     /// parser could not shape prints as written.
     Format,
-}
-
-/// What [`format()`] did.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Outcome {
-    /// Output was written to the sink; `halted` when the sink broke early.
-    Formatted { halted: bool },
-    /// `Refuse` and the source has syntax errors; nothing was written.
-    Refused(Vec<SyntaxError>),
 }
 
 /// A syntax error in the source. Displays as `line:column: code: message`,
@@ -64,36 +101,73 @@ impl fmt::Display for SyntaxError {
     }
 }
 
-/// Formats `source` as `language` into `sink`.
-pub fn format<S: Sink + ?Sized>(
+/// Parses and formats Java. A sink can end printing early with `Break`.
+///
+/// # Errors
+///
+/// With [`OnSyntaxError::Refuse`], returns all syntax errors before writing
+/// any output.
+pub fn format(
     source: &str,
-    language: Language,
     options: &FormatOptions,
     on_error: OnSyntaxError,
-    sink: &mut S,
-) -> Outcome {
-    match language {
-        Language::Java => {
-            let parse = jolt_java_syntax::parse(source);
-            if on_error == OnSyntaxError::Refuse && !parse.diagnostics().is_empty() {
-                let lines = LineIndex::new(source);
-                let errors = parse
-                    .diagnostics()
-                    .iter()
-                    .map(|diagnostic| {
-                        let at = lines.line_col(diagnostic.range.start());
-                        SyntaxError {
-                            line: at.line + 1,
-                            column: at.col + 1,
-                            code: diagnostic.code,
-                            message: diagnostic.message.clone(),
-                        }
-                    })
-                    .collect();
-                return Outcome::Refused(errors);
-            }
-            let halted = jolt_java_fmt::format(&parse, options, sink).is_break();
-            Outcome::Formatted { halted }
-        }
+    sink: &mut impl Sink,
+) -> Result<ControlFlow<()>, Vec<SyntaxError>> {
+    let parse = jolt_java_syntax::parse(source);
+    if on_error == OnSyntaxError::Refuse && !parse.diagnostics().is_empty() {
+        let lines = LineIndex::new(source);
+        let errors = parse
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| {
+                let at = lines.line_col(diagnostic.range.start());
+                SyntaxError {
+                    line: at.line + 1,
+                    column: at.col + 1,
+                    code: diagnostic.code,
+                    message: diagnostic.message.clone(),
+                }
+            })
+            .collect();
+        return Err(errors);
     }
+    Ok(format_parsed(&parse, options, sink))
+}
+
+/// Formats the represented tree, including recovered pieces.
+pub fn format_parsed(
+    parse: &JavaParse<'_>,
+    options: &FormatOptions,
+    sink: &mut impl Sink,
+) -> ControlFlow<()> {
+    let root = parse.syntax();
+    let mut formatter = Formatter::new(root);
+    let doc = formatter.node(root);
+    if cfg!(debug_assertions) {
+        formatter.assert_emitted();
+    }
+    let builder = formatter.into_builder();
+    if let Some(bom) = special_trivia(root.first_token(), TriviaKind::ByteOrderMark) {
+        sink.write(bom)?;
+    }
+    let open_end = root
+        .last_token()
+        .and_then(SyntaxToken::prev)
+        .is_some_and(|last| {
+            last.text_range().end().get() == root.source().len() && java::is_open_literal(last)
+        });
+    printer::print(&builder, doc, *options, !open_end, sink)?;
+    if let Some(substitute) = special_trivia(root.last_token(), TriviaKind::TrailingSubstitute) {
+        sink.write(substitute)?;
+    }
+    ControlFlow::Continue(())
+}
+
+fn special_trivia(token: Option<SyntaxToken<'_>>, kind: TriviaKind) -> Option<&str> {
+    let token = token?;
+    token
+        .leading()
+        .chain(token.trailing())
+        .find(|piece| piece.kind == kind)
+        .map(|piece| piece.text)
 }

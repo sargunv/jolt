@@ -1,0 +1,16 @@
+---
+source: crates/jolt_formatter/tests/recovery_snapshots.rs
+expression: snapshot
+---
+input:
+class C { void m() { int value = /* keep */ ; } }
+
+formatted:
+class C {
+  void m() {
+    int value = /* keep */ ;
+  }
+}
+
+diagnostics:
+code=java.parse.expected_syntax range=44..45 message=expected expression

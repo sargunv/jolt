@@ -1,0 +1,16 @@
+---
+source: crates/jolt_formatter/tests/corpus.rs
+expression: snapshot
+---
+formatted:
+import a.A;
+
+import static b.B;
+import static c.C;
+/* comment travels with its import */
+import static d.D;
+
+class A {}
+
+diagnostics:
+(none)

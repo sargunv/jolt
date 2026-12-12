@@ -8,7 +8,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use jolt_fmt::FormatOptions;
+use jolt_formatter::FormatOptions;
 use jolt_syntax::TriviaKind;
 
 use crate::doc_oracle;
