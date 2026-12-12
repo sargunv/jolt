@@ -1,3 +1,30 @@
+/*
+ * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! Verification types, borrowed from the descriptors in the code.
 
 use super::{Constant, Kind};
@@ -37,8 +64,8 @@ impl<'a> Ty<'a> {
         }
     }
 
-    /// Source attribution supplies a common class at typed joins. Only
-    /// widen initialized references. A missing local stays Top and a new
+    /// Widen initialized references to the local's declared type.
+    /// A missing local stays Top and a new
     /// object remains tied to its allocation site until invokespecial.
     pub(super) fn declared(self, name: Option<&'a str>) -> Self {
         match (self, name) {
@@ -47,11 +74,16 @@ impl<'a> Ty<'a> {
         }
     }
 
-    pub(super) fn merge(self, other: Self) -> Self {
+    /// Code.State.commonSuperClass keeps equal types and treats null as
+    /// the bottom type. Use the common class from attribution only when
+    /// distinct references meet.
+    pub(super) fn merge(self, other: Self, common: Option<&'a str>) -> Self {
         match (self, other) {
             (left, right) if left == right => left,
             (Self::Null, obj @ Self::Object(_)) | (obj @ Self::Object(_), Self::Null) => obj,
-            (Self::Object(_), Self::Object(_)) => Self::Object("java/lang/Object"),
+            (Self::Object(_), Self::Object(_)) => {
+                Self::Object(common.unwrap_or("java/lang/Object"))
+            }
             _ => Self::Top,
         }
     }

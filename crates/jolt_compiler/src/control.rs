@@ -574,12 +574,14 @@ impl<'s> Body<'s, '_, '_> {
             }
             SwitchResult::Assignment(ty) => {
                 let ty = ty.clone();
-                self.expect(expr, &ty)?;
+                self.assignment_conversion(expr, &ty, None)?;
                 ty
             }
             SwitchResult::Argument(ty) => {
                 let ty = ty.clone();
-                let from = self.operand(expr, Some(&ty))?.ty;
+                let value = self.operand(expr, Some(&ty))?;
+                self.retype(&value, &value.ty, at)?;
+                let from = value.ty;
                 if !self.symbols.convertible(&from, &ty, at)? {
                     return Err(error(at, format!("cannot convert {from} to {ty}")));
                 }

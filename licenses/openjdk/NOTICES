@@ -1,4 +1,4 @@
-jvm/ClassWriter.java, tree/TreeInfo.java
+code/Type.java, comp/Infer.java, jvm/ClassWriter.java, tree/TreeInfo.java
 
 /*
  * Copyright (c) 1999, 2024, Oracle and/or its affiliates. All rights reserved.
@@ -52,7 +52,7 @@ comp/Annotate.java, comp/MemberEnter.java, comp/TypeEnter.java
  * questions.
  */
 
-comp/Attr.java, comp/Check.java, comp/Enter.java, comp/Flow.java, comp/Lower.java, comp/Resolve.java, comp/TransTypes.java, jvm/Code.java, jvm/Gen.java, main/JavaCompiler.java, parser/JavacParser.java, util/Log.java
+code/Symbol.java, comp/Attr.java, comp/Check.java, comp/Enter.java, comp/Flow.java, comp/Lower.java, comp/Resolve.java, comp/TransTypes.java, jvm/Code.java, jvm/Gen.java, main/JavaCompiler.java, parser/JavacParser.java, util/Log.java
 
 /*
  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.

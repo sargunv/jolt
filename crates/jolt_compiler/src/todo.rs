@@ -49,9 +49,10 @@ pub(super) fn generate(
         None => emit(&nests, symbols),
     };
 
-    if !outputs
-        .iter()
-        .any(|env| !env.diagnostics.messages.is_empty())
+    if result.diagnostics.messages.len() < 2
+        && !outputs
+            .iter()
+            .any(|env| !env.diagnostics.messages.is_empty())
     {
         for env in outputs {
             result.diagnostics.append(env.diagnostics);
@@ -62,7 +63,13 @@ pub(super) fn generate(
         return Ok(());
     }
     let mut queue = Queue::new(&nests, symbols);
-    for index in queue.order() {
+    let order = queue.order();
+    result.diagnostics.order_imports(
+        order
+            .iter()
+            .map(|&i| nests[i][0].unit.source.path.as_path()),
+    );
+    for index in order {
         // Attr.attribClass first attributes source superclasses. A failure
         // there prevents even the requesting subclass from being generated.
         for id in queue.parents_first(index) {

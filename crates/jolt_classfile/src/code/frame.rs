@@ -126,12 +126,12 @@ impl<'a> Frame<'a> {
             let next = locals
                 .get(i)
                 .map_or(next, |slot| slot.project(next, other.defined_at[i], target));
-            let merged = old.merge(next);
+            let merged = old.merge(next, None);
             changed |= merged != *old;
             *old = merged;
         }
         for (depth, (old, &next)) in self.stack.iter_mut().zip(&other.stack).rev().enumerate() {
-            let merged = old.merge(if depth == 0 { next.declared(top) } else { next });
+            let merged = old.merge(next, if depth == 0 { top } else { None });
             if merged == Ty::Top {
                 return Err("inconsistent stack types at branch target".into());
             }
@@ -545,15 +545,11 @@ impl<'a> Flow<'a> {
                 *budget = budget
                     .checked_sub(state.locals.len() + state.stack.len())
                     .ok_or("stack map analysis limit exceeded")?;
-                // Project even the first edge. Otherwise a transient
-                // subtype can propagate to a later temporary slot before
-                // this block sees its second incoming edge.
+                // Project locals on the first edge. Operand types come
+                // from the instructions until another edge joins them.
                 let mut first = Box::new(state.clone());
                 for (i, (ty, slot)) in first.locals.iter_mut().zip(&self.local_types).enumerate() {
                     *ty = slot.project(*ty, first.defined_at[i], index);
-                }
-                if let Some(ty) = first.stack.last_mut() {
-                    *ty = ty.declared(result);
                 }
                 *entry = Some(first);
                 work.push(index);

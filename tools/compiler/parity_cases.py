@@ -14,7 +14,554 @@ def slots(name, body):
     return Case(f"slots-{name}", {"Slots.java": source}, None)
 
 
+def retype():
+    yield Case(
+        "retype-explicit",
+        {
+            "Convert.java": """import java.util.List;
+class Convert {
+    interface Tag {}
+    java.util.Date convert(List<java.util.Date> dates) {
+        List<Tag> tags = (List<Tag>) (List<?>) dates;
+        return (java.util.Date) tags.get(0);
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "retype-stores",
+        {
+            "Store.java": """import java.util.List;
+class Store<T> {
+    T field;
+    void set(Store<String> a, Store<String> b) { a.field = b.field; }
+    Object assign(Store<String> a, List<String> xs) { return a.field = xs.get(0); }
+    String narrow(Store<String> a, List<String> xs) { return a.field = xs.get(0); }
+    Object select(int i, List<String> xs) {
+        return switch (i) { case 0 -> xs.get(0); default -> "x"; };
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "boolean-negation",
+        {
+            "Negate.java": """class Negate {
+    boolean flag(boolean f) { return !f; }
+    boolean boxed(Boolean b) { return !b; }
+    boolean guard(boolean f, int n) { return !(f && n < 0); }
+    boolean inverse(int n) { return !(n == 0); }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "retype-consumers",
+        {
+            "Read.java": """import java.util.List;
+class Read<T> {
+    T field;
+    Object get(List<String> xs) { return xs.get(0); }
+    Object field(Read<String> r) { return r.field; }
+    CharSequence widen(List<String> xs) { return xs.get(0); }
+    CharSequence cast(Read<String> r) { return (CharSequence) r.field; }
+    Object up(List<String> xs) { return (Object) xs.get(0); }
+    Object choose(boolean b, List<String> xs, Read<String> r) {
+        return b ? xs.get(0) : r.field;
+    }
+    boolean test(List<String> xs) { return xs.get(0) instanceof String; }
+    boolean same(List<String> xs, Read<String> r) { return xs.get(0) == r.field; }
+    boolean empty(List<String> xs) { return xs.get(0) == null; }
+    Object copy(String[] a) { return a.clone(); }
+    String[] copyTyped(String[] a) { return a.clone(); }
+    void ignore(List<String> xs) { xs.get(0); }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "retype-arguments",
+        {
+            "Args.java": """import java.util.List;
+class Args<T> {
+    T field;
+    static <U> Object pass(U value) { return value; }
+    static Object take(Object value) { return value; }
+    static Object take(Object x, CharSequence y) { return y; }
+    static Object first(Object... args) { return args[0]; }
+    static <U> U id(U u) { return u; }
+    Object plain(List<String> xs) { return take(xs.get(0)); }
+    Object many(List<String> xs, Args<String> a) { return take(a.field, xs.get(0)); }
+    Object generic(List<String> xs) { return pass(xs.get(0)); }
+    Object spread(List<String> xs, Args<String> a) { return first(xs.get(0), a.field); }
+    Object nested(String s) { return take(id(s)); }
+    int receiver(List<String> xs) { return xs.get(0).length(); }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "retype-operators",
+        {
+            "Ops.java": """import java.util.List;
+class Ops {
+    String text(List<String> xs) { return "s=" + xs.get(0); }
+    String number(List<Integer> xs) { return "i=" + xs.get(0); }
+    String reference(List<Runnable> xs) { return xs.get(0) + "!"; }
+    long wide(List<Integer> xs) { return xs.get(0); }
+    int sum(List<Integer> xs) { return xs.get(0) + xs.get(1); }
+    boolean equals(List<Integer> xs) { return xs.get(0) == 1; }
+}
+"""
+        },
+        None,
+    )
+
+
+def bridges():
+    yield Case(
+        "bridge-contract-order",
+        {
+            "Derived.java": """interface Top<T> { T first(); T second(); }
+interface Left<T> extends Top<T> { T left(); }
+interface Right<T> extends Top<T> { T right(); }
+abstract class Base<T> implements Left<T> { abstract T value(); }
+abstract class Mid<T> extends Base<T> implements Right<T> { abstract T middle(); }
+interface Extra<T> { T extra(); }
+@Deprecated
+final
+class Derived extends Mid<String> implements Extra<String> {
+    public String first() { return "a"; }
+    public String second() { return "b"; }
+    public String left() { return "c"; }
+    public String right() { return "d"; }
+    public String value() { return "e"; }
+    public String middle() { return "f"; }
+    public String extra() { return "g"; }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "bridge-super-qualifier",
+        {
+            "Visible.java": """interface Text { CharSequence text(); }
+class Grand {
+    public String text() { return ""; }
+    public int value() { return 1; }
+}
+interface Value { int value(); String text(); }
+class Mid extends Grand implements Value {}
+public class Visible extends Mid implements Text {}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "bridge-attributes",
+        {
+            "Source.java": """import java.lang.annotation.*;
+@Retention(RetentionPolicy.RUNTIME)
+@Target({ElementType.METHOD, ElementType.PARAMETER, ElementType.TYPE_USE})
+@interface Mark { int value(); }
+interface Source<T> { T copy(T input) throws Exception; }
+@Deprecated
+interface Words extends Source<String> {
+    @Deprecated @Mark(1)
+    default String copy(@Mark(2) final String input) { return input; }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "bridge-anonymous",
+        {
+            "Make.java": """interface Source<T> { T read(); }
+class Make {
+    Source<String> make() {
+        return new Source<String>()
+        {
+            public String read() { return ""; }
+        };
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "bridge-enum-methods",
+        {
+            "Compare.java": """enum Compare implements java.util.Comparator<String> {
+    INSTANCE;
+    public int compare(String a, String b) { return a.compareTo(b); }
+    Runnable task() { return () -> {}; }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "bridge-exception-order",
+        {
+            "Child.java": """interface Left<T> { T value() throws java.io.IOException; }
+interface Right<T> { T value() throws java.lang.ReflectiveOperationException; }
+abstract class Grand<T> implements Left<T> {}
+abstract class Mid<T> extends Grand<T> implements Right<T> {}
+class Child extends Mid<String> {
+    public String value() { return ""; }
+}
+"""
+        },
+        None,
+    )
+
+
+def loops():
+    yield Case(
+        "enhanced-for-lifetimes",
+        {
+            "Lifetimes.java": """import java.lang.annotation.*;
+import java.util.List;
+@Target(ElementType.TYPE_USE) @interface Mark {}
+class Lifetimes {
+    static int sum(List<Integer> list, int[] array) {
+        int n = 0;
+        for (@Mark int x : list) {
+            n += x;
+            if (n > 0) n--;
+        }
+        for (@Mark int x :
+                array) {
+            if (x < 0) continue;
+            n += x;
+            if (n > 0) n--;
+        }
+        return n;
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "enhanced-for-erasure",
+        {
+            "Elements.java": """import java.util.List;
+class Elements {
+    static int sum(List<List<String>> groups, List<Integer> values) {
+        int n = 0;
+        for (Object value : groups
+                .get(0)) n += value.hashCode();
+        for (Number value : values) n += value.intValue();
+        for (long value : values) n += value;
+        return n;
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "loop-header-frames",
+        {
+            "First.java": """import java.util.List;
+class First {
+    static int find(List<Integer> values, int[] defaults) {
+        for (int x : values) return x;
+        for (int x : defaults) return x;
+        return -1;
+    }
+    static int read(int n) {
+        while (n > 0) return n;
+        return 0;
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "loop-positions",
+        {
+            "Positions.java": """class Positions {
+    static int f(int n) {
+        int
+            a = n,
+            b = a;
+        for (int i = 0;
+                i
+                < b;
+                i++) n--;
+        while (
+                n > 0) {
+            int before = n;
+            n = before - 1;
+        }
+        do {
+            n--;
+        } while (
+                n > 0);
+        return n;
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "loop-pending-branches",
+        {
+            "Jumps.java": """class Jumps {
+    static int f(int n) {
+        while (n > 0) {
+            n--;
+            if (n > 2) n--;
+        }
+        while (n < 0) {
+            int before = n;
+            if (before < 0) n++;
+        }
+        return n;
+    }
+}
+"""
+        },
+        None,
+    )
+
+
+def warnings():
+    yield Case(
+        "warning-imports",
+        {
+            "Imports.java": """import java.security.AccessController;
+import java.lang.SecurityManager;
+import java.security.AccessController.*;
+import static java.security.AccessController.doPrivileged;
+import static java.security.AccessController.*;
+import sun.misc.Unsafe;
+import static sun.misc.Unsafe.getUnsafe;
+import sun.misc.Unsafe.*;
+import static sun.misc.Unsafe.*;
+import sun.reflect.ReflectionFactory;
+class Imports {}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "warning-internal-api",
+        {
+            "Warnings.java": """import java.security.AccessController;
+import java.security.PrivilegedAction;
+import sun.misc.Unsafe;
+
+@SuppressWarnings({"removal", "all"})
+class Warnings {
+    Unsafe raw;
+    Class<?> ref() { return Unsafe.class; }
+    Unsafe use(Unsafe u) { return (Unsafe) u; }
+}
+
+class Client {
+    Object privileged() {
+        return AccessController.doPrivileged(
+                (PrivilegedAction<Unsafe>) () -> Unsafe.getUnsafe());
+    }
+
+    int offset(sun.misc.Unsafe value) {
+        return value.arrayBaseOffset(byte[].class);
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "warning-generic-removal",
+        {
+            "Generic.java": """import java.util.Map;
+
+class API<A> {
+    @Deprecated(forRemoval = true)
+    <T, U> void consume(Map<? extends T, U> values, A arg, T... rest) {}
+}
+class Generic {
+    void consume(API<String> api, Map<Integer, String> map) {
+        api.consume(map, "value", 1);
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "warning-constructor-reference",
+        {
+            "Factory.java": """import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.function.Function;
+import java.util.stream.Collector;
+import java.util.stream.Collectors;
+
+class Factory {
+    static <T, K, V> Collector<T, ?, Map<K, V>> collect(
+            Function<? super T, ? extends K> keys, Function<? super T, ? extends V> values) {
+        return Collectors.collectingAndThen(
+                Collectors.toMap(keys, values, (first, second) -> first, LinkedHashMap::new),
+                Map::copyOf);
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "warning-functional-bound",
+        {
+            "Binding.java": """import java.util.List;
+class Binding {
+    interface Handler<T> { void run(T value); }
+    static <T extends List<String>> void submit(Handler<T> task) {}
+    static void test() { submit((List values) -> {}); }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "warning-reifiable-bound",
+        {
+            "Any.java": """import java.util.List;
+class Any {
+    interface Handler<T> { void run(T value); }
+    static <T extends List<?>> void submit(Handler<T> task) {}
+    static <T extends List<?>> void take(T value) {}
+    static void test(List raw) {
+        submit((List v) -> {});
+        take(raw);
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "warning-import-completion",
+        {
+            "First.java": """class First { Last field; }
+""",
+            "Middle.java": """import static java.security.AccessController.doPrivileged;
+class Middle {}
+""",
+            "Last.java": """import sun.misc.Unsafe;
+class Last {}
+""",
+        },
+        None,
+    )
+
+
+def line_numbers():
+    yield Case(
+        "invocation-positions",
+        {
+            "Calls.java": """class Parent {
+    Parent(int n) {}
+}
+class Calls extends Parent {
+    Calls(int n) {
+        super(
+            Math.abs(n));
+    }
+    static int f(int n) { return n; }
+    static int nested(int n) {
+        return f(
+            f(
+                f(n)
+            )
+        );
+    }
+    static int receivers(String s) {
+        return s
+            .trim()
+            .substring(
+                    f(2))
+            .length();
+    }
+    static int varargs(int n) {
+        return String.format("%s: %s", f(n),
+                      Math.abs(n)).length();
+    }
+    static int clone(int[] ns) {
+        return ns
+             .clone()
+             .length;
+    }
+    static int parens(int n) {
+        return f
+              (Math
+              .abs
+              (n));
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "conditional-positions",
+        {
+            "Choice.java": """class Choice {
+    static int select(int n) {
+        return
+            n
+                > 5 ?
+            n
+                + 3 :
+            n
+                - 2;
+    }
+    static int select(boolean b, int n) {
+        return
+            b
+                && n < 4 ?
+            n :
+            2;
+    }
+    static int pruned(int n) {
+        int y =
+            false ?
+            n :
+            n + 1;
+        return
+            true ?
+            y + 3 :
+            n;
+    }
+}
+"""
+        },
+        None,
+    )
+
+
 def parity():
+    yield from line_numbers()
+    yield from bridges()
+    yield from loops()
+    yield from warnings()
+    yield from retype()
     yield from deprecations()
     yield Case(
         "deprecated-use",
@@ -1047,6 +1594,7 @@ class Before {}
         },
         None,
     )
+    yield raw_bound("functional-raw-bound", "")
     yield raw_bound(
         "functional-raw-bound-suppressed", '@SuppressWarnings("unchecked") '
     )
@@ -1590,7 +2138,6 @@ class Resources {
 
 def extended():
     yield from parity()
-    yield raw_bound("functional-raw-bound", "")
     yield Case(
         "multiple-operands",
         {"Bad.java": "class Bad { int f() { return first + second; } }\n"},

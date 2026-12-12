@@ -37,6 +37,7 @@ use crate::{
     unsupported,
 };
 use jolt_classfile::access;
+use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
 use std::collections::{HashMap, HashSet};
 
@@ -85,9 +86,27 @@ fn merge(found: &mut Option<String>, candidate: String, name: &str, at: Node<'_>
 impl Symbols<'_> {
     // Once a prefix denotes a type, the rest must name its direct
     // members. A class with the same name as a package shadows it.
-    fn canonical(&mut self, unit: &Unit<'_>, name: &str, at: Node<'_>) -> Result<Option<String>> {
+    fn canonical(
+        &mut self,
+        unit: &Unit<'_>,
+        name: &str,
+        import: j::ImportDeclaration<'_>,
+    ) -> Result<Option<String>> {
+        let at = import.syntax();
         let mut ty = None;
-        for end in name.match_indices('/').map(|(i, _)| i).chain([name.len()]) {
+        // The first segment can only be a package. Retain the corresponding
+        // source segment for diagnostics on each type in a nested import.
+        let j::NameSyntax::QualifiedName(path) = import.name().at(at)? else {
+            return Ok(None);
+        };
+        let mut segments = path
+            .remaining_segments()
+            .at(at)?
+            .elements()
+            .filter_map(crate::item);
+        let ends = name.match_indices('/').map(|(i, _)| i).chain([name.len()]);
+        for end in ends.skip(1) {
+            let segment = segments.next().at(at)?;
             let prefix = &name[..end];
             let next = if let Some(owner) = ty.as_deref() {
                 let simple = prefix.rsplit('/').next().at(at)?;
@@ -97,9 +116,7 @@ impl Symbols<'_> {
                     .find(|(n, _)| n == simple)
                     .map(|(_, member)| member.clone())
                     .ok_or_else(|| error(at, format!("cannot resolve member type {prefix}")))?
-            } else if prefix.contains('/')
-                && let Some(c) = self.visible_class(prefix, at)?
-            {
+            } else if let Some(c) = self.visible_class(prefix, at)? {
                 if c.enclosing_class.is_some() || c.access & access::STATIC != 0 {
                     return Err(error(at, format!("expected canonical name for {prefix}")));
                 }
@@ -108,6 +125,24 @@ impl Symbols<'_> {
                 continue;
             };
             self.check_type_access(unit, &next, at)?;
+            let class = self.get(&next, at)?;
+            if class.proprietary || class.deprecation.is_some() {
+                // TypeEnter.doImport attributes the qualifier independently.
+                // Only the final name in a single-type import suppresses
+                // deprecation checks. Proprietary API warnings still apply.
+                let qualifier = end != name.len()
+                    || import.static_keyword().is_some()
+                    || import.star().is_some();
+                let dot = segment.identifier().at(at)?.prev().at(at)?;
+                crate::diagnostic::lint::import(
+                    unit,
+                    self,
+                    &next,
+                    dot.text_range().start(),
+                    qualifier,
+                    at,
+                )?;
+            }
             ty = Some(next);
         }
         Ok(ty)
@@ -205,14 +240,14 @@ impl Symbols<'_> {
                     (ty, Some(member.to_owned()))
                 };
                 let owner = self
-                    .canonical(unit, ty, at)?
+                    .canonical(unit, ty, *import)?
                     .ok_or_else(|| error(at, format!("cannot find class {ty}")))?;
                 imports.statics.push(StaticImport {
                     index,
                     owner,
                     member,
                 });
-            } else if let Some(ty) = self.canonical(unit, &name, at)? {
+            } else if let Some(ty) = self.canonical(unit, &name, *import)? {
                 if wildcard {
                     imports.members.push(ty);
                 } else {

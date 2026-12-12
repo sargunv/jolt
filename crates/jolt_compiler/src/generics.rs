@@ -1595,6 +1595,22 @@ impl Symbols<'_> {
         Ok(())
     }
 
+    /// Read a declaration for method diagnostics. Preserve both class and
+    /// method variables, independent of inference at the invocation.
+    pub(super) fn diagnostic_parameters(sig: &str) -> Option<(Vec<&str>, Vec<Ty>)> {
+        let mut reader = Signature::new(sig);
+        reader.mode = ReadMode::Preserve;
+        let names = reader.parameters()?;
+        if !reader.eat('(') {
+            return None;
+        }
+        let mut parameters = Vec::new();
+        while !reader.eat(')') {
+            parameters.push(reader.read(None, 0)?);
+        }
+        Some((names, parameters))
+    }
+
     /// Invariant type arguments in later parameters can supply equality
     /// constraints before the first poly expression has a type. A direct
     /// T or ? extends T contributes a lower bound and cannot pin T alone.
@@ -1917,7 +1933,10 @@ impl Symbols<'_> {
                 ..site
             },
             &boxed,
-            &mut call.spread,
+            inference::Parameters {
+                types: &mut call.params,
+                spread: &mut call.spread,
+            },
             at,
         )?;
         if let Some(ty) = ty {
@@ -2140,7 +2159,10 @@ impl Symbols<'_> {
                     ..Inference::default()
                 },
                 args,
-                &mut None,
+                inference::Parameters {
+                    types: &mut [],
+                    spread: &mut None,
+                },
                 at,
             )?
             .0)

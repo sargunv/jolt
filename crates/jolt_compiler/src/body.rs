@@ -703,6 +703,17 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             .parent()
             .is_some_and(|n| n.id() == self.method.node.id())
         {
+            // Gen.internalVisitBlock sets the closing brace position.
+            // Code.endScope commits it only when an initialized local
+            // has a range to close. The next statement may replace it.
+            if falls
+                && self.locals[start..]
+                    .iter()
+                    .any(|l| l.constant.is_none() && l.assigned == Assignment::Always)
+                && let Some(close) = block.close_brace()
+            {
+                self.line_at(close.text_range().start());
+            }
             self.end_scopes(first);
         }
         self.locals.truncate(start);
@@ -720,7 +731,6 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         }
         let entry = stmt.item().at(at)?;
         if let j::BlockItem::LocalVariableDeclaration(decl) = entry {
-            self.line(at);
             self.local(decl)?;
             return Ok(true);
         }
@@ -757,7 +767,8 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             return Err(error(at, "var requires a single declarator"));
         }
         for v in variables.elements().filter_map(item) {
-            let name = self.class.unit.text(v.name().at(at)?);
+            let token = v.name().at(at)?;
+            let name = self.class.unit.text(token);
             if declared.is_none() && v.dimensions().is_some() {
                 return Err(error(at, "var cannot have array dimensions"));
             }
@@ -785,6 +796,9 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 continue;
             }
             self.code.annotate(annotations);
+            if v.initializer().is_some() {
+                self.line_at(token.text_range().start());
+            }
             if let Some(ty) = ty {
                 let slot = self.declare(name, ty.clone(), is_final, false, v.syntax())?;
                 if let Some(value) = v.initializer() {
@@ -852,7 +866,10 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             S::YieldStatement(y) => self.yield_value(y.expression().at(at)?),
             S::DoStatement(d) => self.do_loop(d),
             S::IfStatement(i) => self.if_statement(i),
-            S::WhileStatement(w) => self.repeat(w.condition(), w.body().at(at)?, None),
+            S::WhileStatement(w) => {
+                self.line_at(w.open_paren().at(at)?.text_range().start());
+                self.repeat(w.condition(), w.body().at(at)?, None)
+            }
             S::ForStatement(f) => {
                 let form = match f.form().at(at)? {
                     j::ForStatementForm::BasicForStatement(form) => form,
@@ -865,7 +882,6 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 if let Some(init) = form.initializer().and_then(j::ForInitializer::value) {
                     match init {
                         j::ForInitializerValue::LocalVariableDeclaration(d) => {
-                            self.line(d.syntax());
                             self.local(d)?;
                         }
                         j::ForInitializerValue::StatementExpressionList(l) => {
@@ -874,6 +890,9 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                     }
                 }
                 let init_end = self.locals.len();
+                if let Some(cond) = form.condition() {
+                    self.expression_line(cond);
+                }
                 let falls = self.repeat(
                     form.condition(),
                     form.body().at(at)?,
@@ -1131,6 +1150,39 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         self.control.loop_writes.push(vec![None; count]);
     }
 
+    // Gen.genLoop and Gen.visitConditional use the expression's tree
+    // position. Lower also gives the iterable's position to the array step.
+    fn expression_line(&mut self, expr: j::Expression<'_>) {
+        use j::{Expression as E, MethodInvocationFormSyntax as Call};
+        let position = match expr {
+            E::BinaryExpression(b) => b.operator(),
+            E::ConditionalExpression(c) => c.question(),
+            E::AssignmentExpression(a) => a.operator(),
+            E::InstanceofExpression(i) => i.instanceof_keyword(),
+            E::FieldAccessExpression(f) => f.dot(),
+            E::MethodInvocationExpression(m) => m
+                .form()
+                .and_then(|call| match call {
+                    Call::QualifiedMethodInvocation(q) => q.arguments(),
+                    Call::UnqualifiedMethodInvocation(u) => u.arguments(),
+                    Call::Bogus(_) => None,
+                })
+                .and_then(j::ArgumentList::open_paren),
+            _ => None,
+        };
+        self.line_at(position.map_or_else(
+            || expr.syntax().text_range().start(),
+            |token| token.text_range().start(),
+        ));
+    }
+
+    // Even a loop whose body always returns has a stack-map entry at
+    // its header. A back edge is not required (Gen.genLoop).
+    fn loop_header(&mut self, top: Label) {
+        self.code.bind(top);
+        self.code.entry_point();
+    }
+
     /// A write that relied on definite unassignment at loop entry has to
     /// be legal on the next iteration too. Tracking those writes avoids
     /// lowering the body twice. A write under `if (false)` does not depend
@@ -1168,9 +1220,8 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         let top = self.code.label();
         let exit = self.code.label();
         let next = self.code.label();
-        self.code.bind(top);
+        self.loop_header(top);
         let negative = if let Some(cond) = condition {
-            self.line(cond.syntax());
             match self.constant_boolean(cond)? {
                 Some(false) => return Err(error(body.syntax(), "unreachable loop body")),
                 Some(true) => None,
@@ -1218,7 +1269,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         let top = self.code.label();
         let exit = self.code.label();
         let next = self.code.label();
-        self.code.bind(top);
+        self.loop_header(top);
         self.control.enter(exit, Some(next));
         let falls = self.scoped_statement(stmt.body().at(at)?)?;
         let state = self.leave(at, falls)?;
@@ -1228,7 +1279,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         if !repeats {
             self.impossible();
         }
-        self.line(cond.syntax());
+        self.line_at(stmt.open_paren().at(at)?.text_range().start());
         let constant = self.constant_boolean(cond)?;
         let edge = self.condition(cond, true, top)?;
         self.end_loop(repeats.then_some(&edge.assigned[..]), at)?;
@@ -1248,7 +1299,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             return Err(feature(at));
         };
         let iterable = stmt.iterable().at(at)?;
-        self.line(iterable.syntax());
+        self.expression_line(iterable);
         let source = self.expr(iterable)?;
         // Evaluate the sequence exactly once, before introducing the variable.
         let top = self.code.label();
@@ -1316,11 +1367,15 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         let body = stmt.body().at(at)?;
         let falls = self.scoped_statement(body)?;
         let state = self.leave(at, falls)?;
+        // Lower declares the element inside a synthetic block wrapping
+        // the body. Its range ends before the step and the back edge.
+        self.end_scopes(slot);
+        self.locals.pop();
         self.code.bind(next);
         if falls || state.continues.is_some() {
             self.end_loop(Some(&self.assigned()), at)?;
             if let Some(index) = index {
-                self.line(iterable.syntax());
+                self.expression_line(iterable);
                 self.code.iinc(index, 1);
             } else if let j::Statement::Block(block) = body
                 && let Some(close) = block.close_brace()
@@ -1333,7 +1388,6 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         }
         self.code.bind(exit);
         self.end_scopes(sequence);
-        self.locals.pop();
         self.restore(&before);
         if let Some(breaks) = state.breaks {
             self.merge(&breaks);
@@ -1360,7 +1414,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             let index = self.temp(&Ty::Int, at)?;
             self.code.int(0);
             self.code.store(Kind::Int, index);
-            self.code.bind(top);
+            self.loop_header(top);
             self.code.load(Kind::Int, index);
             self.code.load(Kind::Int, length);
             self.code.jump(Condition::IntGe, exit);
@@ -1396,7 +1450,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                     .reference_local(sequence, "java/util/Iterator".into());
             }
             self.code.store(Kind::Ref, sequence);
-            self.code.bind(top);
+            self.loop_header(top);
             self.code.load(Kind::Ref, sequence);
             self.code
                 .invoke(Invoke::Interface, "java/util/Iterator", "hasNext", "()Z");
@@ -1613,7 +1667,13 @@ impl<'s> Body<'s, '_, '_> {
         let base = self.locals.len();
         let otherwise = self.code.label();
         let done = self.code.label();
-        let mut negative = self.condition(c.condition().at(at)?, false, otherwise)?;
+        // Only a choice that survives Lower gets Gen.visitConditional's
+        // line numbers. Keep the guard separate until its value is known.
+        let condition = c.condition().at(at)?;
+        let region = self.code.region();
+        let parent = std::mem::replace(&mut self.code, region);
+        let mut negative = self.condition(condition, false, otherwise)?;
+        let guard = std::mem::replace(&mut self.code, parent);
         let positive = c.then_expression().at(at)?;
         let test = self.prune_choice(
             &mut negative,
@@ -1621,6 +1681,13 @@ impl<'s> Body<'s, '_, '_> {
             positive.syntax(),
             Some(alternative.syntax()),
         );
+        if test.is_none() {
+            self.expression_line(condition);
+        }
+        self.code.append(guard);
+        if test.is_none() {
+            self.expression_line(positive);
+        }
         let (yes, yes_item) = self.with_pruned_arm(test == Some(false), |body| {
             body.deferred_operand(positive, target)
         })?;
@@ -1628,6 +1695,9 @@ impl<'s> Body<'s, '_, '_> {
         let after = self.assigned();
         self.follow(negative);
         let outer = std::mem::take(&mut self.code);
+        if test.is_none() {
+            self.expression_line(alternative);
+        }
         let (no, no_item) = self.with_pruned_arm(test == Some(true), |body| {
             body.deferred_operand(alternative, target)
         })?;
@@ -1635,8 +1705,9 @@ impl<'s> Body<'s, '_, '_> {
         self.locals.truncate(base);
         self.merge(&after);
         let generic = yes.generic_result || no.generic_result;
-        let (yes, no) = (yes.ty, no.ty);
-        if yes == Ty::Void || no == Ty::Void {
+        let (left, right) = (yes, no);
+        let (yes, no) = (&left.ty, &right.ty);
+        if *yes == Ty::Void || *no == Ty::Void {
             return Err(error(at, "void conditional expression"));
         }
         let primitive_arm = (yes.kind() == Kind::Ref) != (no.kind() == Kind::Ref);
@@ -1649,12 +1720,12 @@ impl<'s> Body<'s, '_, '_> {
                 ty.wrapper()
                     .map_or_else(|| ty.clone(), |w| Ty::Class(w.into()))
             };
-            self.join_reference(&boxed(&yes), &boxed(&no), at)?
+            self.join_reference(&boxed(yes), &boxed(no), at)?
         } else if let Some(target) = target
             && target.kind() == Kind::Ref
-            && (generic || reference_conditional(&yes, &no))
-            && self.symbols.convertible(&yes, target, at)?
-            && self.symbols.convertible(&no, target, at)?
+            && (generic || reference_conditional(yes, no))
+            && self.symbols.convertible(yes, target, at)?
+            && self.symbols.convertible(no, target, at)?
         {
             if yes.kind() != Kind::Ref || no.kind() != Kind::Ref {
                 phase = Phase::Loose;
@@ -1673,16 +1744,18 @@ impl<'s> Body<'s, '_, '_> {
             // Gen.visitParens resets it to the conditional's own type.
             to.clone()
         } else if let Some(narrow) =
-            Self::narrow_choice(&yes, yes_item.as_ref(), &no, no_item.as_ref())
+            Self::narrow_choice(yes, yes_item.as_ref(), no, no_item.as_ref())
         {
             narrow
         } else {
-            self.join_type(&yes, &no, at)?
+            self.join_type(yes, no, at)?
         };
+        self.retype(&left, &ty, positive.syntax())?;
         yes.adapt_item(yes_item, &ty, &mut self.code);
         self.code.goto(done);
         self.code.bind(otherwise);
         self.code.append(fragment);
+        self.retype(&right, &ty, alternative.syntax())?;
         no.adapt_item(no_item, &ty, &mut self.code);
         self.bind_result(done, &ty);
         Ok((ty, phase))
@@ -1931,7 +2004,7 @@ impl<'s> Body<'s, '_, '_> {
         target: Label,
     ) -> Result<Guard<'s>> {
         let at = pattern.syntax();
-        let source = self.expr(expr)?;
+        let source = self.operand(expr, None)?.ty;
         if source.kind() != Kind::Ref {
             return Err(error(at, "instanceof requires a reference"));
         }

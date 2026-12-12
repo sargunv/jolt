@@ -104,6 +104,10 @@ pub(super) enum Detail {
         variadic: bool,
     },
     Strictfp,
+    Proprietary {
+        symbol: String,
+        order: jolt_syntax::TextSize,
+    },
     RecordModifiers {
         positioned: bool,
     },
@@ -205,6 +209,9 @@ impl fmt::Display for Detail {
                 f.write_str("compiler.err.record.cant.declare.field.modifiers")
             }
             Self::Strictfp => f.write_str("compiler.warn.strictfp"),
+            Self::Proprietary { symbol, .. } => {
+                write!(f, "compiler.warn.sun.proprietary: {symbol}")
+            }
             Self::MissingReturn => f.write_str("compiler.err.missing.ret.stmt"),
             Self::StringLimit => f.write_str("compiler.err.limit.string"),
             Self::Expected(token) => write!(f, "compiler.err.expected: '{token}'"),

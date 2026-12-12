@@ -894,6 +894,7 @@ impl<'s> Declaration<'s> {
             .map(str::to_owned);
         let is_inner = enclosing_class.is_some();
         let class = Class {
+            proprietary: false,
             deprecation: None,
             member_of: member_of.map(|owner| (owner.to_owned(), header.name.to_owned())),
             enclosing_class,
@@ -1708,6 +1709,9 @@ impl<'s> Declaration<'s> {
                 attributes,
             );
         }
+        // TransTypes enters bridges before Lower enters the enum array
+        // factory and LambdaToMethod enters synthetic lambda bodies.
+        self.emit_bridges(&mut out);
         if j::RecordDeclaration::cast(at).is_some() {
             let implicit = self.methods.first().is_some_and(|m| {
                 m.member.name == "<init>" && j::RecordDeclaration::cast(m.node).is_some()
@@ -1715,9 +1719,6 @@ impl<'s> Declaration<'s> {
             out.order_record_constructors(implicit);
         } else if j::EnumDeclaration::cast(at).is_some() {
             out.order_enum_methods();
-        }
-        for bridge in &self.bridges {
-            bridge.emit(&self.name, self.header.flags, &mut out);
         }
         lambdas.write(&mut out);
         // Gen.normalizeDefs appends <clinit> after the methods synthesized

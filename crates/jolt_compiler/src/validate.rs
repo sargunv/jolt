@@ -245,32 +245,29 @@ impl Inherited {
 
     /// Reflection must be able to reach a public implementation even
     /// when its declaring superclass is package-private.
-    fn visibility_bridge(&self, at: Node<'_>) -> Result<Option<Bridge>> {
+    fn visibility_bridge(&self, symbols: &mut Symbols<'_>, at: Node<'_>) -> Result<Option<Bridge>> {
         let m = &self.member;
         if m.access & (a::PUBLIC | a::ABSTRACT | a::FINAL | a::STATIC | a::BRIDGE) != a::PUBLIC
             || self.exposed
         {
             return Ok(None);
         }
-        Ok(Some(self.forward(m, at)?))
+        Ok(Some(self.forward(m, symbols, at)?))
     }
 
-    fn forward(&self, contract: &Member, at: Node<'_>) -> Result<Bridge> {
-        let m = &self.member;
-        let (params, result) = Ty::method(&contract.descriptor, at)?;
-        let (targets, actual) = Ty::method(&m.descriptor, at)?;
-        Ok(Bridge {
-            metadata: None,
-            name: m.name.clone(),
-            target: m.descriptor.clone(),
-            erased: contract.descriptor.clone(),
-            params: bridge_parameters(params, targets.iter()),
-            result: result.kind(),
-            result_cast: bridge_cast(&actual, &result),
-            super_owner: Some(self.owner.clone()),
-            access: m.access & (a::PUBLIC | a::PROTECTED),
-            exceptions: contract.exceptions.clone(),
-        })
+    fn forward(
+        &self,
+        contract: &Member,
+        symbols: &mut Symbols<'_>,
+        at: Node<'_>,
+    ) -> Result<Bridge> {
+        Bridge::new(
+            contract,
+            &self.member,
+            Some(self.owner.clone()),
+            symbols,
+            at,
+        )
     }
 
     /// An abstract superclass can inherit both declarations without
@@ -310,11 +307,13 @@ impl Inherited {
     ) -> Result<()> {
         let inherited = &self.member;
         if inherited.descriptor != m.member.descriptor || self.specialized.is_some() {
-            let (params, erased_result) = Ty::method(&inherited.descriptor, m.node)?;
-            let expected = self
-                .specialized
-                .as_ref()
-                .map_or(&erased_result, |(_, result)| result);
+            let erased_result;
+            let expected = if let Some((_, result)) = &self.specialized {
+                result
+            } else {
+                erased_result = Ty::method(&inherited.descriptor, m.node)?.1;
+                &erased_result
+            };
             if m.ret != *expected
                 && (expected.kind() != Kind::Ref
                     || !symbols.assignable(&m.ret, expected, m.node)?)
@@ -327,18 +326,7 @@ impl Inherited {
                     .iter()
                     .any(|b| b.name == m.member.name && b.erased == inherited.descriptor)
             {
-                bridges.push(Bridge {
-                    metadata: None,
-                    super_owner: None,
-                    exceptions: inherited.exceptions.clone(),
-                    name: m.member.name.clone(),
-                    erased: inherited.descriptor.clone(),
-                    target: m.member.descriptor.clone(),
-                    params: bridge_parameters(params, m.params.iter().map(|(_, ty, _)| ty)),
-                    result: erased_result.kind(),
-                    result_cast: None,
-                    access: m.member.access & (a::PUBLIC | a::PROTECTED),
-                });
+                bridges.push(Bridge::new(inherited, &m.member, None, symbols, m.node)?);
             }
         }
         Ok(())
@@ -362,33 +350,6 @@ impl Inherited {
                     || (b.signature() == b.descriptor() && a.descriptor() == b.descriptor())
             })
     }
-}
-
-// The VM sees erased types at both ends of a bridge. A superclass
-// implementation may return Object even when its specialized result
-// implements an interface method returning String or String[].
-fn bridge_cast(from: &Ty, to: &Ty) -> Option<String> {
-    (to.kind() == Kind::Ref
-        && to.class_name() != Some("java/lang/Object")
-        && from.descriptor() != to.descriptor())
-    .then(|| {
-        to.class_name()
-            .map_or_else(|| to.descriptor(), str::to_owned)
-    })
-}
-
-fn bridge_parameters<'a>(
-    params: Vec<Ty>,
-    targets: impl Iterator<Item = &'a Ty>,
-) -> Vec<(Ty, Option<String>)> {
-    params
-        .into_iter()
-        .zip(targets)
-        .map(|(ty, target)| {
-            let cast = bridge_cast(&ty, target);
-            (ty, cast)
-        })
-        .collect()
 }
 
 fn class_implementation<'a>(group: &[&'a Inherited]) -> Option<&'a Inherited> {
@@ -437,7 +398,7 @@ fn check_inherited<'a>(
         }) {
             implementation.check_contract(contract, symbols, at)?;
             if implementation.owner == superclass {
-                bridges.push(implementation.forward(&contract.member, at)?);
+                bridges.push(implementation.forward(&contract.member, symbols, at)?);
             }
         }
         let mut inherited = HashSet::new();
@@ -471,7 +432,7 @@ fn check_inherited<'a>(
                     .iter()
                     .any(|b| b.name == intf.member.name && b.erased == intf.member.descriptor)
             {
-                bridges.push(implementation.forward(&intf.member, at)?);
+                bridges.push(implementation.forward(&intf.member, symbols, at)?);
             }
         }
         return Ok(vec![]);
@@ -980,6 +941,7 @@ impl Declaration<'_> {
         let parents = Self::inherited(Some(self), symbols, roots, at)?;
         self.check_specializations(&parents, symbols, at)?;
         self.check_overrides(&parents, concrete, symbols)?;
+        self.order_bridges(symbols, &parents);
         for m in &self.methods {
             for exception in &m.member.exceptions {
                 if !symbols.assignable(
@@ -1133,14 +1095,14 @@ impl Declaration<'_> {
                         .iter()
                         .any(|b| b.name == m.name && b.erased == m.descriptor)
                 {
-                    self.bridges.push(implementation.forward(m, at)?);
+                    self.bridges.push(implementation.forward(m, symbols, at)?);
                 }
             }
         }
         if self.header.source_flags & a::PUBLIC != 0
             && self.header.flags & a::INTERFACE == 0
             && let Some(inherited) = group.iter().find(|m| !m.interface)
-            && let Some(bridge) = inherited.visibility_bridge(at)?
+            && let Some(bridge) = inherited.visibility_bridge(symbols, at)?
         {
             self.bridges.push(bridge);
         }
@@ -1186,7 +1148,7 @@ impl Declaration<'_> {
         };
         if self.extends_enclosing(symbols) {
             self.bridges
-                .push(implementation.forward(&contract.member, at)?);
+                .push(implementation.forward(&contract.member, symbols, at)?);
         }
         Ok(true)
     }
@@ -1356,9 +1318,167 @@ pub(super) fn bridge_metadata(
     Ok(())
 }
 
+impl Declaration<'_> {
+    /// TransTypes.addBridges visits each superclass and its interfaces
+    /// before moving up the superclass chain, then the direct interfaces.
+    /// Scope iteration is in reverse declaration order. A shared ancestor
+    /// can only supply a bridge on the first path that reaches it.
+    fn order_bridges(&mut self, symbols: &Symbols<'_>, parents: &[Inherited]) {
+        if self.bridges.is_empty() {
+            return;
+        }
+        // Even a single bridge can have multiple contracts with different
+        // throws clauses. Only then does traversal order affect it.
+        if let [bridge] = self.bridges.as_slice()
+            && !parents.iter().any(|p| {
+                p.member.name == bridge.name
+                    && p.member.descriptor == bridge.erased
+                    && p.member.exceptions != bridge.exceptions
+            })
+        {
+            return;
+        }
+        let mut positions = vec![usize::MAX; self.bridges.len()];
+        let mut pending: HashMap<_, _> = self
+            .bridges
+            .iter_mut()
+            .zip(&mut positions)
+            .map(|(b, position)| {
+                // A visibility bridge belongs to the declaring superclass.
+                // An interface can repeat its signature earlier in the walk.
+                let owner = b.super_owner.as_ref().filter(|_| b.erased == b.target);
+                (
+                    (b.name.as_str(), b.erased.as_str()),
+                    (owner, position, &mut b.exceptions),
+                )
+            })
+            .collect();
+        let mut next = 0;
+        let mut seen = HashSet::new();
+        let mut stack: Vec<_> = symbols.source[&self.name].interfaces.iter().rev().collect();
+        stack.push(&self.parent);
+        while let Some(name) = stack.pop() {
+            if !seen.insert(name) {
+                continue;
+            }
+            // inherited() has already resolved these declarations.
+            let Some(class) = symbols
+                .source
+                .get(name)
+                .or_else(|| symbols.path.cached(name))
+            else {
+                continue;
+            };
+            for m in class.methods.iter().rev() {
+                if m.access & (a::PRIVATE | a::STATIC | a::SYNTHETIC) != 0
+                    || (visibility(m.access) == 1 && package(name) != self.unit.package)
+                {
+                    continue;
+                }
+                let key = (m.name.as_str(), m.descriptor.as_str());
+                let Some((owner, position, exceptions)) = pending.get_mut(&key) else {
+                    continue;
+                };
+                if owner.is_some_and(|o| o != name) || **position != usize::MAX {
+                    continue;
+                }
+                **position = next;
+                exceptions.clone_from(&m.exceptions);
+                next += 1;
+            }
+            if next == pending.len() {
+                break;
+            }
+            if class.access & a::INTERFACE == 0 {
+                stack.extend(&class.super_name);
+            }
+            stack.extend(class.interfaces.iter().rev());
+        }
+        // Keep any unmatched synthetic contracts in validation order.
+        for pos in &mut positions {
+            if *pos == usize::MAX {
+                *pos = next;
+                next += 1;
+            }
+        }
+        for i in 0..positions.len() {
+            while positions[i] != i {
+                let j = positions[i];
+                positions.swap(i, j);
+                self.bridges.swap(i, j);
+            }
+        }
+    }
+
+    pub(super) fn emit_bridges(&self, out: &mut Class) {
+        if self.bridges.is_empty() {
+            return;
+        }
+        // Gen starts the method at the class declaration, including its
+        // modifiers. For anonymous declarations this is the opening brace.
+        let header = self.header;
+        let at = if header.name.is_empty() {
+            header.members.parent().unwrap_or(header.node)
+        } else {
+            header.node
+        };
+        let lines = &self.unit.lexical.lines;
+        let line = u16::try_from(lines.line_col(at.text_range().start()).line + 1).ok();
+        for bridge in &self.bridges {
+            bridge.emit(self, line, out);
+        }
+    }
+}
+
 impl Bridge {
-    pub(super) fn emit(&self, owner: &str, flags: u16, out: &mut Class) {
+    // TransTypes.addBridge coerces both ends using erased descriptors.
+    // A covariant result (String returned as CharSequence) needs no cast.
+    // A specialized inherited result (Object returned as String) does.
+    fn new(
+        contract: &Member,
+        implementation: &Member,
+        super_owner: Option<String>,
+        symbols: &mut Symbols<'_>,
+        at: Node<'_>,
+    ) -> Result<Self> {
+        let (params, result) = Ty::method(&contract.descriptor, at)?;
+        let (targets, actual) = Ty::method(&implementation.descriptor, at)?;
+        let mut cast = |from: &Ty, to: &Ty| -> Result<Option<String>> {
+            if to.kind() != Kind::Ref || symbols.assignable(from, to, at)? {
+                return Ok(None);
+            }
+            Ok(Some(
+                to.class_name()
+                    .map_or_else(|| to.descriptor(), str::to_owned),
+            ))
+        };
+        let params = params
+            .into_iter()
+            .zip(targets)
+            .map(|(ty, target)| {
+                let check = cast(&ty, &target)?;
+                Ok((ty, check))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            metadata: None,
+            name: implementation.name.clone(),
+            target: implementation.descriptor.clone(),
+            erased: contract.descriptor.clone(),
+            params,
+            result: result.kind(),
+            result_cast: cast(&actual, &result)?,
+            super_owner,
+            access: implementation.access & (a::PUBLIC | a::PROTECTED),
+            exceptions: contract.exceptions.clone(),
+        })
+    }
+
+    fn emit(&self, class: &Declaration<'_>, line: Option<u16>, out: &mut Class) {
         let mut code = Code::new();
+        if let Some(line) = line {
+            code.line(line);
+        }
         code.load(Kind::Ref, 0);
         let mut slot = 1;
         for (param, cast) in &self.params {
@@ -1368,19 +1488,17 @@ impl Bridge {
             }
             slot += 1 + u16::from(param.wide());
         }
-        let dispatch = if self.super_owner.is_some() {
-            Invoke::Special
-        } else if flags & a::INTERFACE == 0 {
-            Invoke::Virtual
-        } else {
-            Invoke::Interface
+        // Gen.binaryQualifier uses the direct superclass for super.impl(),
+        // except for methods declared by Object (JLS §13.1).
+        let (dispatch, owner) = match self.super_owner.as_deref() {
+            Some(owner @ "java/lang/Object") => (Invoke::Special, owner),
+            Some(_) => (Invoke::Special, class.parent.as_str()),
+            None if class.header.flags & a::INTERFACE != 0 => {
+                (Invoke::Interface, class.name.as_str())
+            }
+            None => (Invoke::Virtual, class.name.as_str()),
         };
-        code.invoke(
-            dispatch,
-            self.super_owner.as_deref().unwrap_or(owner),
-            &self.name,
-            &self.target,
-        );
+        code.invoke(dispatch, owner, &self.name, &self.target);
         if let Some(name) = &self.result_cast {
             code.checkcast(name);
         }

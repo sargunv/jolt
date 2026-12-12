@@ -199,8 +199,24 @@ impl<'s> Body<'s, '_, '_> {
                 } else if functional_operand(expr)
                     && let Some(inputs) = self.exact_inputs(expr, &open, &mut choice.inputs)?
                 {
-                    self.symbols
-                        .infer_inputs(inputs, &open, ty, &mut choice.inputs, at)?;
+                    let inferred =
+                        self.symbols
+                            .infer_inputs(inputs, &open, ty, &mut choice.inputs, at)?;
+                    if let Some(sam) = inferred
+                        && self.symbols.unchecked_input_bounds(
+                            sig,
+                            &sam.parameters,
+                            &choice.inputs,
+                            at,
+                        )?
+                    {
+                        crate::diagnostic::lint::unchecked(
+                            self.class,
+                            self.symbols,
+                            at,
+                            &self.locals,
+                        );
+                    }
                 }
             }
             if !lower.is_empty() {

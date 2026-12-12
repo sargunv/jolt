@@ -5,6 +5,62 @@ from cases import Case, invalid, program
 
 def cast_cases():
     yield program(
+        "cast-polluted-results",
+        """
+        java.util.List<String> xs = (java.util.List) java.util.List.of(1);
+        Box<String> box = (Box) new Box<Integer>(2);
+        xs.get(0);
+        Object value = xs.get(0);
+        System.out.println(value);
+        System.out.println((Object) box.value);
+        System.out.println(plain(xs.get(0)));
+        System.out.println(plain(box.value));
+        System.out.println(xs.get(0) instanceof String);
+        System.out.println(xs.get(0) == box.value);
+        System.out.println(null == xs.get(0));
+        System.out.println(choose(true, xs, box));
+        for (Object x : xs) System.out.println(x);
+        try { String s = box.value = xs.get(0); System.out.println(s); }
+        catch (ClassCastException expected) { System.out.println((Object) box.value); }
+        try {
+            Object s = switch (args.length) { case 0 -> xs.get(0); default -> "x"; };
+            System.out.println(s);
+        } catch (ClassCastException expected) { System.out.println("yield"); }
+        try { String s = xs.get(0); System.out.println(s); }
+        catch (ClassCastException expected) { System.out.println("narrow"); }
+        try { System.out.println(pass(xs.get(0))); }
+        catch (ClassCastException expected) { System.out.println("inferred"); }
+        try { System.out.println(box.value.length()); }
+        catch (ClassCastException expected) { System.out.println("receiver"); }
+        """,
+        """
+        static class Box<T> {
+            T value;
+            Box(T value) { this.value = value; }
+        }
+        static Object plain(Object x) { return x; }
+        static <T> Object pass(T x) { return x; }
+        static Object choose(boolean b, java.util.List<String> xs, Box<String> box) {
+            return b ? xs.get(0) : box.value;
+        }
+        """,
+    )
+    yield program(
+        "cast-polluted-widening",
+        """
+        java.util.List<String> xs = (java.util.List) java.util.List.of(new StringBuilder("ok"));
+        CharSequence s = xs.get(0);
+        System.out.println(s);
+        System.out.println((CharSequence) xs.get(0));
+        java.util.List<Integer> numbers = (java.util.List) java.util.List.of("text");
+        System.out.println("value=" + numbers.get(0));
+        try { long n = numbers.get(0); System.out.println(n); }
+        catch (ClassCastException expected) { System.out.println("unbox"); }
+        try { System.out.println("value=" + xs.get(0)); }
+        catch (ClassCastException expected) { System.out.println("string"); }
+        """,
+    )
+    yield program(
         "cast-lexical-shadow",
         """
         X<Integer> x = new X<>();

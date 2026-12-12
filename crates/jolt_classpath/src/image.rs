@@ -114,7 +114,8 @@ impl Image {
             let module = self.string(word(owner, 4)? as usize)?;
             let key = format!("/{module}/{name}.class");
             if let Some(row) = self.find(&key)? {
-                return Class::parse(&self.read(&row)?, name).map(Some);
+                let proprietary = module == crate::UNSUPPORTED_MODULE;
+                return Class::parse(&self.read(&row)?, name, proprietary).map(Some);
             }
         }
         Ok(None)

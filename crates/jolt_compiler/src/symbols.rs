@@ -583,10 +583,11 @@ impl Symbols<'_> {
                     name.push_str(&j::lexical_text(token));
                 }
             }
-            Ty::Class(
-                self.resolve(unit, &name, at)?
-                    .ok_or_else(|| error(at, format!("cannot resolve type {name}")))?,
-            )
+            let binary = self
+                .resolve(unit, &name, at)?
+                .ok_or_else(|| error(at, format!("cannot resolve type {name}")))?;
+            self.record_type_use(&binary, node)?;
+            Ty::Class(binary)
         };
         if matches!(ty, Ty::Variable(..)) {
             return Err(error(at, "type variables have no class literal"));
@@ -637,6 +638,27 @@ impl Symbols<'_> {
             }
             _ => Err(feature(at)),
         }
+    }
+
+    /// Signature completion needs all source dependencies. During body
+    /// attribution retain just the sites that can produce a use warning.
+    fn record_type_use(&mut self, binary: &str, at: Node<'_>) -> Result<()> {
+        if self.pending_bounds.is_some() {
+            if self.source.contains_key(binary) || self.has_type_warning(binary, at)? {
+                self.type_uses.push((binary.to_owned(), at.id()));
+            }
+        } else if self.body_type_uses.is_some()
+            && self.has_type_warning(binary, at)?
+            && let Some(uses) = &mut self.body_type_uses
+        {
+            uses.push((binary.to_owned(), at.id()));
+        }
+        Ok(())
+    }
+
+    fn has_type_warning(&mut self, binary: &str, at: Node<'_>) -> Result<bool> {
+        let class = self.get(binary, at)?;
+        Ok(class.proprietary || class.deprecation.is_some())
     }
 
     fn class_type(&mut self, unit: &Unit<'_>, c: j::ClassType<'_>) -> Result<Ty> {
@@ -691,17 +713,7 @@ impl Symbols<'_> {
                     owner,
                 })
             })?;
-        if self.pending_bounds.is_some()
-            && (self.source.contains_key(&binary) || self.get(&binary, at)?.deprecation.is_some())
-        {
-            self.type_uses.push((binary.clone(), at.id()));
-        } else if self.pending_bounds.is_none()
-            && self.body_type_uses.is_some()
-            && self.get(&binary, at)?.deprecation.is_some()
-            && let Some(uses) = &mut self.body_type_uses
-        {
-            uses.push((binary.clone(), at.id()));
-        }
+        self.record_type_use(&binary, at)?;
         let mut ty = if let Some(list) = args {
             self.applied_type(unit, binary, list, at)?
         } else {

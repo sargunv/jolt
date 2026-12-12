@@ -24,6 +24,8 @@ pub use class::{
 use hashbrown::hash_map::EntryRef;
 use modules::ModulePath;
 
+const UNSUPPORTED_MODULE: &str = "jdk.unsupported";
+
 /// Platform classes followed by class directories and JARs in command-line order.
 pub struct ClassPath {
     loader: Arc<Mutex<Loader>>,
@@ -141,7 +143,11 @@ impl Location {
                 (path.clone(), bytes)
             }
         };
-        match Class::parse(&bytes, name) {
+        let module = match self {
+            Self::Archive { jmod: true, .. } => path.file_stem().and_then(|s| s.to_str()),
+            _ => None,
+        };
+        match Class::parse(&bytes, name, module == Some(UNSUPPORTED_MODULE)) {
             Ok(class) => Ok(Some(class)),
             Err(_) if matches!(self, Self::Directory(root) if misspelled(root, &path)) => Ok(None),
             Err(e) => Err(at(&path, &e)),

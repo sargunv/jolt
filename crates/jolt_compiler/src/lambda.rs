@@ -622,7 +622,9 @@ impl<'s> Body<'s, '_, '_> {
             let ty = if self.method.ret.exception_bound()
                 && matches!(operand, j::Expression::MethodInvocationExpression(_))
             {
-                self.operand(operand, Some(&self.method.ret))?.ty
+                let value = self.operand(operand, Some(&self.method.ret))?;
+                self.retype(&value, &self.method.ret, at)?;
+                value.ty
             } else {
                 self.expr(value)?
             };

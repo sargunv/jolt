@@ -11,6 +11,7 @@ mise exec -- python tools/compiler/parity.py --self-test --suite extended
 mise run compiler:parity --suite core --count 512
 mise run compiler:parity --suite local --case 'flow-cleanup-*'
 mise run compiler:parity --suite langtools-multi
+mise run compiler:parity --suite library --case slf4j
 mise run compiler:parity --suite library --case guava
 mise run compiler:parity --suite library --case spring-combined
 ```
@@ -21,12 +22,18 @@ notes, diagnostic limits and partial output. The `slots-*` cases check slot
 reuse across nested blocks, loops and handlers, including stack maps and
 annotated locals. The `gen-finally-*` and `lower-resources-*` cases check
 cleanup instructions, handler ranges, line numbers and stack maps. Other cases
-cover inherited method qualifiers, enhanced loops, deprecation and removal
-warnings. CI generates 512 methods per family. `extended` combines `parity()`
-with probes for unchecked calls and expression recovery. `core` combines
-handwritten cases with seeded integer arithmetic, mixed numeric and lexical
-binding generators. `local` and `all` use the semantic suite selections below.
-`all` also includes the extended parity cases. `langtools-compile`,
+cover inherited method qualifiers, enhanced loops, line numbers and warnings for
+deprecated and internal APIs. The `bridge-*` cases check synthetic method order,
+invocation targets, exceptions and annotations. The `retype-*` cases check cast
+placement after erasure. Run the `cast-polluted-*` semantic cases to observe the
+corresponding reads, writes and exceptions on the JVM.
+
+CI generates 512 methods per family. A separate CI step downloads the pinned
+SLF4J API sources and checks the complete library with the same byte comparison.
+`extended` combines `parity()` with a probe for expression recovery. `core`
+combines handwritten cases with seeded integer arithmetic, mixed numeric and
+lexical binding generators. `local` and `all` use the semantic suite selections
+below. `all` also includes the extended parity cases. `langtools-compile`,
 `langtools-main` and `langtools-multi` use the
 [OpenJDK source selectors](langtools.md) separately and record every excluded
 path and reason. All parity suites are compile-only. Use the semantic suite for

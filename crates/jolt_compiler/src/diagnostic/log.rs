@@ -106,7 +106,7 @@ impl Diagnostics {
         // A deprecated selection denotes one source use in all of them.
         if matches!(
             error.detail.as_deref(),
-            Some(Detail::DeprecatedForRemoval { .. })
+            Some(Detail::DeprecatedForRemoval { .. } | Detail::Proprietary { .. })
         ) && !self
             .reported
             .insert((source.path.clone(), error.offset, true))
@@ -154,6 +154,20 @@ impl Diagnostics {
         self.warnings += other.warnings.saturating_sub(LIMIT);
     }
 
+    /// `TypeEnter` resolves each compilation unit's imports on the first
+    /// completion of one of its classes. Classless units are visited last.
+    pub(crate) fn order_imports<'a>(&mut self, paths: impl Iterator<Item = &'a Path>) {
+        if self.messages.len() < 2 {
+            return;
+        }
+        let mut ranks = std::collections::HashMap::new();
+        for (index, path) in paths.enumerate() {
+            ranks.entry(path).or_insert(index);
+        }
+        self.messages
+            .sort_by_key(|d| ranks.get(d.path.as_path()).copied().unwrap_or(usize::MAX));
+    }
+
     /// The front end can discover a flow error while attributing a body.
     /// Only an environment that reaches Flow can publish those diagnostics.
     pub(crate) fn finish_attr(&mut self, stopped: bool) {
@@ -164,6 +178,7 @@ impl Diagnostics {
             // Attr checks the type's own deprecation after its members.
             Some(
                 Detail::MissingDeprecatedAnnotation { order }
+                | Detail::Proprietary { order, .. }
                 | Detail::DeprecatedForRemoval { order, .. },
             ) => *order,
             _ => d.offset,

@@ -421,8 +421,8 @@ impl Code {
             .push(FrameHint::Local(self.insns.len(), slot, name));
     }
 
-    /// Bind a value-producing branch target with the common type of the
-    /// top operand. The incoming values must all be assignment-compatible
+    /// Bind a value-producing branch target with the common type to use
+    /// for distinct references. All incoming values must be assignment-compatible
     /// with this internal class name or array descriptor.
     pub fn bind_reference(&mut self, label: Label, name: String) {
         self.bind(label);
@@ -580,8 +580,8 @@ impl Code {
     }
 
     /// Code.branch merges pending forward jumps when emitting a goto.
-    /// Visit destinations first so a chain takes linear time. Back edges
-    /// and switch targets denote fixed entry points, not pending jumps.
+    /// Visit destinations first so a chain takes linear time. The last
+    /// goto can be a loop's back edge, absorbing pending forward jumps.
     /// Code.resolve also compacts a goto to the next instruction. Wait
     /// for result conversions so branches still enter their conversions.
     fn compact_jumps(&mut self) {
@@ -596,7 +596,7 @@ impl Code {
             // closing the variable's live range.
             fixed.resize(self.insns.len() + 1, false);
             for hint in &self.hints {
-                if let FrameHint::LocalEnd(pc, _) = *hint {
+                if let FrameHint::LocalEnd(pc, _) | FrameHint::Entry(pc) = *hint {
                     fixed[pc] = true;
                 }
             }
@@ -623,10 +623,6 @@ impl Code {
                 compact = true;
             } else if !fixed.get(target).copied().unwrap_or(false)
                 && let Some(&Insn::Jump(None, next)) = self.insns.get(target)
-                && self
-                    .labels
-                    .get(next.0)
-                    .is_some_and(|to| to.is_some_and(|pc| pc > target))
             {
                 self.insns[i] = Insn::Jump(condition, next);
             }

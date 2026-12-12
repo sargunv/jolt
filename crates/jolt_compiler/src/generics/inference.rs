@@ -32,6 +32,13 @@ use jolt_classfile::Kind;
 use jolt_classpath::Member;
 use std::collections::HashMap;
 
+/// Retain the instantiated formals for `TransTypes.visitApply`. A caller
+/// interested only in the result can supply an empty output slice.
+pub(super) struct Parameters<'a> {
+    pub types: &'a mut [Ty],
+    pub spread: &'a mut Option<(usize, Ty)>,
+}
+
 impl Symbols<'_> {
     /// With no equality or lower bound, a throws variable defaults to
     /// `RuntimeException` if its proper upper bounds allow it (JLS §18.4).
@@ -480,6 +487,48 @@ impl Symbols<'_> {
         Ok(())
     }
 
+    /// `Infer.CheckBounds` compares an equality from an explicit lambda
+    /// parameter to the method variable's upper bounds. This can require
+    /// unchecked conversion before the grounded descriptor is validated.
+    pub(crate) fn unchecked_input_bounds(
+        &mut self,
+        sig: &str,
+        parameters: &[Ty],
+        inputs: &HashMap<String, Ty>,
+        at: Node<'_>,
+    ) -> Result<bool> {
+        if sig
+            .split_once('(')
+            .is_none_or(|(vars, _)| vars.matches('<').nth(1).is_none())
+        {
+            return Ok(false);
+        }
+        let mut reader = Signature::new(sig);
+        // Only parameter equalities constrain the method variable here.
+        // A provisional result from a constructor reference can still
+        // acquire arguments during target typing.
+        for parameter in parameters {
+            if let Ty::Variable(key, _) = parameter
+                && let Some(name) = key.strip_prefix("#inv:")
+                && let Some(actual) = inputs.get(key)
+            {
+                reader.bindings.insert(name.to_owned(), actual.clone());
+            }
+        }
+        for (name, bounds) in reader.declarations().at(at)? {
+            if let Some(actual) = reader.bindings.get(name) {
+                for bound in bounds {
+                    if self.unchecked_conversion(actual, &bound, at)?
+                        && self.assignable(actual, &bound, at)?
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn check_method_bounds<'m>(
         &mut self,
         reader: &mut Signature<'m>,
@@ -601,13 +650,52 @@ impl Symbols<'_> {
         Ok(Ty::Array(Box::new(element)))
     }
 
+    /// Check the substituted parameter list and keep it for invocation
+    /// conversions. A variable-arity argument uses the instantiated component.
+    fn instantiate_parameters(
+        &mut self,
+        reader: &mut Signature<'_>,
+        fixed_args: &[Ty],
+        tail: &[Ty],
+        hint: Option<&Ty>,
+        Parameters { types, spread }: Parameters<'_>,
+        at: Node<'_>,
+    ) -> Result<bool> {
+        let mut unchecked = false;
+        for (index, arg) in fixed_args.iter().enumerate() {
+            let required = reader
+                .read(Some(arg), 0)
+                .ok_or_else(|| unsupported(at, "wildcard method signature"))?;
+            unchecked |= self.require_argument(arg, &required, at)?;
+            if let Some(formal) = types.get_mut(index) {
+                *formal = required;
+            }
+        }
+        if let Some((_, component)) = spread {
+            let Some(Ty::Array(required)) = reader.read(hint, 0) else {
+                return Err(error(at, "invalid generic variable-arity parameter"));
+            };
+            for arg in tail {
+                unchecked |= self.require_argument(arg, &required, at)?;
+            }
+            *component = required.read_type();
+            if let Some(varargs) = types.get_mut(fixed_args.len()..) {
+                varargs.fill(component.clone());
+            }
+        }
+        if !reader.eat(')') {
+            return Err(error(at, "invalid generic method signature"));
+        }
+        Ok(unchecked)
+    }
+
     pub(super) fn specialize_to(
         &mut self,
         owner: &str,
         member: &Member,
         site: Inference<'_>,
         args: &[Ty],
-        spread: &mut Option<(usize, Ty)>,
+        Parameters { types, spread }: Parameters<'_>,
         at: Node<'_>,
     ) -> Result<(Option<Ty>, Vec<Ty>, bool)> {
         let Some(sig) = member.signature.as_deref() else {
@@ -681,24 +769,14 @@ impl Symbols<'_> {
             });
             self.constrain_arguments(&mut reader, &class_vars, operands, &class_sig, lower, at)?;
         }
-        for arg in fixed_args {
-            let required = reader
-                .read(Some(arg), 0)
-                .ok_or_else(|| unsupported(at, "wildcard method signature"))?;
-            unchecked |= self.require_argument(arg, &required, at)?;
-        }
-        if let Some((_, component)) = spread {
-            let Some(Ty::Array(required)) = reader.read(hint.as_ref(), 0) else {
-                return Err(error(at, "invalid generic variable-arity parameter"));
-            };
-            for arg in tail {
-                unchecked |= self.require_argument(arg, &required, at)?;
-            }
-            *component = required.read_type();
-        }
-        if !reader.eat(')') {
-            return Err(error(at, "invalid generic method signature"));
-        }
+        unchecked |= self.instantiate_parameters(
+            &mut reader,
+            fixed_args,
+            tail,
+            hint.as_ref(),
+            Parameters { types, spread },
+            at,
+        )?;
         self.check_method_bounds(&mut reader, variables, sig, site.target, at)?;
         let ret = reader
             .read(None, 0)

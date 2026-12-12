@@ -27,9 +27,9 @@
 
 //! Declaration diagnostics and declaration-scoped lint suppression.
 use crate::{
-    Node,
+    Node, Source,
     body::{Body, Local},
-    declarations::Declaration,
+    declarations::{Declaration, Unit},
     item,
     symbols::{Resolved, Symbols, qualified},
     types::Ty,
@@ -37,7 +37,7 @@ use crate::{
 use jolt_classfile::Annotations;
 use jolt_classpath::{Constant, Deprecation};
 use jolt_java_syntax::{self as j, JavaSyntaxKind as K};
-use jolt_syntax::{AstNode, SyntaxToken};
+use jolt_syntax::{AstNode, SyntaxToken, TextSize};
 
 pub(crate) fn class(
     class: &Declaration<'_>,
@@ -383,11 +383,70 @@ pub(crate) fn type_use(
     at: Node<'_>,
     locals: &[Local<'_>],
 ) {
-    if let Ok(ty) = symbols.get(owner, at)
-        && let Some(status) = ty.deprecation
-    {
+    let Ok(ty) = symbols.get(owner, at) else {
+        return;
+    };
+    let proprietary = ty.proprietary;
+    if let Some(status) = ty.deprecation {
         check_deprecated(class, symbols, at, locals, owner, status, None);
     }
+    if proprietary {
+        warn_proprietary(
+            class.unit.source,
+            symbols,
+            owner,
+            use_position(at),
+            type_order(at),
+        );
+    }
+}
+
+pub(crate) fn import(
+    unit: &Unit<'_>,
+    symbols: &mut Symbols<'_>,
+    owner: &str,
+    offset: TextSize,
+    qualifier: bool,
+    at: Node<'_>,
+) -> crate::Result<()> {
+    let declaration = symbols.get(owner, at)?;
+    let proprietary = declaration.proprietary;
+    if qualifier {
+        match declaration.deprecation {
+            Some(Deprecation::Removal) => {
+                let (symbol, location) = type_location(declaration);
+                warn_removal(unit.source, symbols, offset, offset, symbol, location);
+            }
+            Some(Deprecation::Standard) => symbols.log.deprecated(unit.source),
+            None => (),
+        }
+    }
+    if proprietary {
+        warn_proprietary(unit.source, symbols, owner, offset, offset);
+    }
+    Ok(())
+}
+
+/// Check.checkSunAPI reports a mandatory warning regardless of lint suppression.
+fn warn_proprietary(
+    source: &Source,
+    symbols: &mut Symbols<'_>,
+    owner: &str,
+    offset: TextSize,
+    order: TextSize,
+) {
+    let symbol = owner.replace(['/', '$'], ".");
+    symbols.log.at(
+        source,
+        crate::Error {
+            offset,
+            kind: crate::DiagnosticKind::Warning,
+            message: format!(
+                "{symbol} is internal proprietary API and may be removed in a future release"
+            ),
+            detail: Some(Box::new(super::Detail::Proprietary { symbol, order })),
+        },
+    );
 }
 
 impl Body<'_, '_, '_> {
@@ -430,47 +489,101 @@ fn check_deprecated(
     if suppressed(class, symbols, at, locals, "removal") {
         return;
     }
-    let (symbol, location) = if let Some(m) = member {
-        let name = if m.name == "<init>" {
-            owner.rsplit(['/', '$']).next().unwrap_or(owner)
-        } else {
-            &m.name
-        };
-        let symbol = if let Ok((parameters, _)) = Ty::method(&m.descriptor, at) {
-            super::append_parameters(name.to_owned(), m, parameters.iter())
-        } else {
-            name.to_owned()
-        };
-        (symbol, owner.replace(['/', '$'], "."))
+    let (symbol, location, order) = if let Some(m) = member {
+        (
+            member_name(owner, m, at),
+            owner.replace(['/', '$'], "."),
+            at.text_range().end(),
+        )
+    } else if let Ok(c) = symbols.get(owner, at) {
+        let (name, location) = type_location(c);
+        (name, location, type_order(at))
     } else {
-        let location = if let Ok(c) = symbols.get(owner, at)
-            && let Some((outer, _)) = &c.member_of
-        {
-            outer.replace(['/', '$'], ".")
-        } else if let Some((pkg, _)) = owner.rsplit_once('/') {
-            pkg.replace('/', ".")
-        } else {
-            "compiler.misc.unnamed.package".to_owned()
-        };
-        (owner.replace(['/', '$'], "."), location)
+        return;
     };
-    symbols.log.at(
+    warn_removal(
         class.unit.source,
+        symbols,
+        use_position(at),
+        order,
+        symbol,
+        location,
+    );
+}
+
+fn type_location(class: &jolt_classpath::Class) -> (String, String) {
+    let location = if let Some((outer, _)) = &class.member_of {
+        outer.replace(['/', '$'], ".")
+    } else if let Some((pkg, _)) = class.name.rsplit_once('/') {
+        pkg.replace('/', ".")
+    } else {
+        "compiler.misc.unnamed.package".to_owned()
+    };
+    (class.name.replace(['/', '$'], "."), location)
+}
+
+fn member_name(owner: &str, m: &jolt_classpath::Member, at: Node<'_>) -> String {
+    let name = if m.name == "<init>" {
+        owner.rsplit(['/', '$']).next().unwrap_or(owner)
+    } else {
+        &m.name
+    };
+    if !m.descriptor.starts_with('(') {
+        return name.to_owned();
+    }
+    // MethodSymbol.toString uses the declaration's type variables and
+    // formal types even when the invocation has inferred concrete arguments.
+    if let Some((variables, parameters)) = m
+        .signature
+        .as_deref()
+        .and_then(Symbols::diagnostic_parameters)
+    {
+        let mut symbol = String::new();
+        if !variables.is_empty() {
+            symbol.push('<');
+            symbol.push_str(&variables.join(","));
+            symbol.push('>');
+        }
+        symbol.push_str(name);
+        return super::append_parameters(symbol, m, parameters.iter())
+            .replace(", ", ",")
+            .replace('$', ".");
+    }
+    if let Ok((parameters, _)) = Ty::method(&m.descriptor, at) {
+        return super::append_parameters(name.to_owned(), m, parameters.iter()).replace('$', ".");
+    }
+    name.to_owned()
+}
+
+fn warn_removal(
+    source: &Source,
+    symbols: &mut Symbols<'_>,
+    offset: TextSize,
+    order: TextSize,
+    symbol: String,
+    location: String,
+) {
+    symbols.log.at(
+        source,
         crate::Error {
-            offset: use_position(at),
+            offset,
             kind: crate::DiagnosticKind::Warning,
             message: format!("{symbol} in {location} has been deprecated and marked for removal"),
             detail: Some(Box::new(super::Detail::DeprecatedForRemoval {
-                order: if member.is_some() {
-                    at.text_range().end()
-                } else {
-                    use_position(at)
-                },
+                order,
                 symbol,
                 location,
             })),
         },
     );
+}
+
+// Attr.visitApply attributes the actual arguments before selecting the
+// method's declaring type. Keep the diagnostic anchored to the qualifier.
+fn type_order(at: Node<'_>) -> TextSize {
+    at.parent()
+        .and_then(j::QualifiedMethodInvocation::cast)
+        .map_or_else(|| use_position(at), |call| call.syntax().text_range().end())
 }
 
 // javac positions a qualified selection on the dot preceding its last name.

@@ -15,24 +15,24 @@ harness failures.
 
 | Selection                          | Exact cases | Javac classes | Identical | Changed | Missing |
 | ---------------------------------- | ----------: | ------------: | --------: | ------: | ------: |
-| Default parity                     |     134/134 |           548 |       548 |       0 |       0 |
-| Extended parity                    |     114/116 |           153 |       153 |       0 |       0 |
+| Default parity                     |     161/161 |           601 |       601 |       0 |       0 |
+| Extended parity                    |     141/142 |           206 |       206 |       0 |       0 |
 | Core                               |       20/20 |           395 |       395 |       0 |       0 |
 | Local `flow-cleanup-*`             |         3/6 |             7 |         5 |       2 |       0 |
 | OpenJDK multi-file compile actions |       17/30 |            80 |        80 |       0 |       0 |
-| SLF4J API 2.0.17, 47 sources       |         0/1 |            53 |        41 |      12 |       0 |
-| Guava 33.4.8-jre, 615 sources      |         0/1 |         1,914 |       838 |   1,076 |       0 |
-| Spring combined, 1,325 sources     |         0/1 |         1,758 |       985 |     773 |       0 |
+| SLF4J API 2.0.17, 47 sources       |         1/1 |            53 |        53 |       0 |       0 |
+| Guava 33.4.8-jre, 615 sources      |         0/1 |         1,914 |     1,721 |     193 |       0 |
+| Spring combined, 1,325 sources     |         0/1 |         1,758 |     1,329 |     429 |       0 |
 
-The default selection includes all of core and 35 rejected programs. The
-diagnostic streams match on 157 displayed errors, 32 warnings and 22 notes. One
+The default selection includes all of core and 36 rejected programs. The
+diagnostic streams match on 158 displayed errors, 54 warnings and 30 notes. One
 program triggers 103 errors and checks javac's summary at the display limit. CI
 also runs the independent semantic oracle. Neither selection establishes Java
 language conformance. The compiler checkpoint for comparison is `38f7f50c`.
 
 ## Independent checks
 
-The local semantic oracle agrees on 634 accepted and 925 rejected cases with
+The local semantic oracle agrees on 636 accepted and 925 rejected cases with
 seed 2501 and 64 generated methods per family. All 33 library clients and the
 module-path checks pass with both compilers in each producer and consumer role.
 The platform check agrees on 992 accessible and 959 inaccessible inputs.
@@ -51,9 +51,8 @@ reviewed set. These counts measure behavior separately from byte equality.
 
 ## What the differences mean
 
-- The two extended differences are diagnostic. Jolt omits unchecked invocation
-  notes for `functional-raw-bound` and reports only the first unresolved name in
-  `multiple-operands`. All generated class files match.
+- In `multiple-operands`, Jolt reports only the first unresolved name. This
+  accounts for the extended suite's one diagnostic mismatch.
 - All six `flow-cleanup-*` cases agree on acceptance and observable behavior.
   The generated matrix executes 216 nesting combinations on five inputs each.
   Some methods use a different temporary slot count and different jump targets.
@@ -65,13 +64,12 @@ reviewed set. These counts measure behavior separately from byte equality.
   named by selected actions. The report records the reason for each path. All 30
   acceptance decisions and output paths agree. Thirteen rejected batches have
   different diagnostic streams. All 80 generated class files match.
-- All nine SLF4J warnings match. In `LoggerFactory`, differences include loop
-  line numbers, stack maps for loop variables and a cast on a generic result
-  used in string concatenation.
-- All 13 Guava and 11 Spring switch mapping classes match javac. Guava has 46
-  warnings and four notes under javac. Jolt emits 23 warnings and four notes.
-  The missing warnings cover 21 references to internal APIs and two imports of
-  APIs marked for removal. Four warning messages render `Class<?>` as `Class`.
+- SLF4J matches on all files and all nine warnings. Guava's 46 warnings and four
+  notes match. All 13 Guava and 11 Spring switch mapping classes match javac.
+  Differences in the libraries include the source positions of annotated field
+  initializers in Guava's `Charsets` and an extra temporary for an `instanceof`
+  pattern in Spring's
+  `AbstractAspectJAdvice.AdviceExcludingMethodMatcher.equals`.
 
 ## Clean build timings
 
@@ -79,13 +77,13 @@ The [benchmark](README.md#measuring-clean-builds) used the release CLI and warm
 example on macOS 27.0.1 arm64 with 12 logical CPUs. Each row gives median
 milliseconds for 11 full builds after 12 warmups. The CLI timings include
 startup. Warm builds reuse a file manager or classpath and write to fresh
-directories. All 100 generated classes match byte for byte. SLF4J has the same
-12 class differences as the debug build.
+directories. All 100 generated classes and all 53 SLF4J classes match byte for
+byte.
 
 | Input             | javac CLI | Jolt CLI | javac warm | Jolt warm |
 | ----------------- | --------: | -------: | ---------: | --------: |
-| `--files 100`     |   243.518 |    6.853 |     20.060 |     3.671 |
-| `--library slf4j` |   417.152 |   10.594 |     56.288 |     6.357 |
+| `--files 100`     |   233.991 |    6.678 |     18.547 |     3.627 |
+| `--library slf4j` |   391.851 |   10.530 |     41.157 |     5.446 |
 
 These small inputs do not measure incremental builds or predict performance on
 large applications.

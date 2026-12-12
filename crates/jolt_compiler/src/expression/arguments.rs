@@ -47,14 +47,14 @@ use jolt_syntax::AstNode;
 
 /// Invocation conversions are known only after overload resolution.
 pub(super) enum Fragment {
-    Code(Code),
+    Code(Code, Option<Ty>),
     Immediate(Immediate),
 }
 
 impl Fragment {
     pub(super) fn load(self, from: &Ty, to: &Ty, code: &mut Code) {
         let item = match self {
-            Self::Code(fragment) => {
+            Self::Code(fragment, _) => {
                 code.append(fragment);
                 None
             }
@@ -371,13 +371,14 @@ impl<'s> Body<'s, '_, '_> {
             let resolved = self.finish_arguments(lookup, call.name, arguments, site, call.at)?;
             let previous = std::mem::take(&mut self.code);
             let result =
-                self.emit_call(&Receiver::Implicit, lookup, resolved, site.target, call.at)?;
+                self.emit_call(&Receiver::Implicit, lookup, resolved, call.args, call.at)?;
             check_chain_type(&result.ty, call.at)?;
             let parent = pending.last_mut().map_or(&mut *outer, |(_, _, args)| args);
             parent.types.push(result.ty);
-            parent
-                .fragments
-                .push(Fragment::Code(std::mem::replace(&mut self.code, previous)));
+            parent.fragments.push(Fragment::Code(
+                std::mem::replace(&mut self.code, previous),
+                result.erased,
+            ));
         }
         Ok(())
     }
@@ -410,7 +411,11 @@ impl<'s> Body<'s, '_, '_> {
                 continue;
             }
             let outer = std::mem::take(&mut self.code);
-            let ty = if functional_operand(arg) {
+            let nested = Inference {
+                prior: &types,
+                ..site
+            };
+            let value = if functional_operand(arg) {
                 let selected = match &mut targets {
                     Some(targets) => targets,
                     None => targets.insert(self.functional_targets(
@@ -429,7 +434,7 @@ impl<'s> Body<'s, '_, '_> {
                 let (mut actual, raw) = self.functional_argument(arg, target, formal)?;
                 unchecked |= raw;
                 selected.refine(types.len(), arg, &mut actual);
-                actual
+                super::Operand::plain(actual)
             } else if let j::Expression::MethodInvocationExpression(call) = arg
                 && let Some(j::MethodInvocationFormSyntax::QualifiedMethodInvocation(q)) =
                     call.form()
@@ -439,20 +444,9 @@ impl<'s> Body<'s, '_, '_> {
                 // outer overloads (§15.12.2).
                 self.nested_expression(call.syntax(), |body| {
                     body.qualified_call(q, call.syntax(), |body, receiver| {
-                        body.argument_target(
-                            lookup,
-                            name,
-                            &expressions,
-                            Some(receiver),
-                            Inference {
-                                prior: &types,
-                                ..site
-                            },
-                            at,
-                        )
+                        body.argument_target(lookup, name, &expressions, Some(receiver), nested, at)
                     })
                 })?
-                .ty
             } else if matches!(
                 arg,
                 j::Expression::MethodInvocationExpression(_)
@@ -460,10 +454,6 @@ impl<'s> Body<'s, '_, '_> {
                     | j::Expression::ConditionalExpression(_)
                     | j::Expression::SwitchExpression(_)
             ) {
-                let nested = Inference {
-                    prior: &types,
-                    ..site
-                };
                 let target = self.argument_target(lookup, name, &expressions, None, nested, at)?;
                 if types.len() + 1 == expressions.len()
                     && let Some(call) = self.implicit_invocation(arg)?
@@ -472,14 +462,17 @@ impl<'s> Body<'s, '_, '_> {
                     tail = Some((call, target));
                     break;
                 }
-                let (ty, first) = self.poly_argument(arg, target)?;
+                let (value, first) = self.poly_argument(arg, target)?;
                 phase = phase.max(first);
-                ty
+                value
             } else {
-                self.dynamic_expr(arg)?
+                self.dynamic_operand(arg)?
             };
-            types.push(ty);
-            fragments.push(Fragment::Code(std::mem::replace(&mut self.code, outer)));
+            types.push(value.ty);
+            fragments.push(Fragment::Code(
+                std::mem::replace(&mut self.code, outer),
+                value.erased,
+            ));
         }
         Ok((
             Arguments {
@@ -498,7 +491,7 @@ impl<'s> Body<'s, '_, '_> {
         name: &str,
         Arguments {
             types,
-            fragments,
+            mut fragments,
             phase,
             unchecked,
         }: Arguments,
@@ -546,11 +539,13 @@ impl<'s> Body<'s, '_, '_> {
                 self.check_throw(&exception, at)?;
             }
         }
+        // TransTypes.visitApply uses instantiated formal parameter types.
+        // Signature-polymorphic calls link the actual argument types.
         // JVMS §2.9.3. Overload resolution and checked exceptions still
         // use the declaration. The instruction instead links the original
         // operand types, with neither boxing nor a synthetic varargs array.
         let flags = access::NATIVE | access::VARARGS;
-        if method.member.access & flags == flags
+        let polymorphic = method.member.access & flags == flags
             && matches!(
                 method.owner.as_str(),
                 "java/lang/invoke/MethodHandle" | "java/lang/invoke/VarHandle"
@@ -558,8 +553,16 @@ impl<'s> Body<'s, '_, '_> {
             && method
                 .member
                 .descriptor
-                .starts_with("([Ljava/lang/Object;)")
-        {
+                .starts_with("([Ljava/lang/Object;)");
+        let targets = if polymorphic { &types } else { &params };
+        for ((fragment, from), to) in fragments.iter_mut().zip(&types).zip(targets) {
+            if let Fragment::Code(code, Some(erased)) = fragment
+                && let Some(name) = self.coercion(from, erased, to, at)?
+            {
+                code.checkcast(&name);
+            }
+        }
+        if polymorphic {
             if ret.class_name() == Some("java/lang/Object") {
                 ret = self.polymorphic_result(at)?;
             }

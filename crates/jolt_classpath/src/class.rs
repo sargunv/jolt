@@ -20,6 +20,8 @@ pub enum Deprecation {
 /// Binary declaration with JVM internal names, e.g. `java/util/Map$Entry`.
 #[derive(Debug, Clone)]
 pub struct Class {
+    /// Whether the defining platform module is `jdk.unsupported`.
+    pub proprietary: bool,
     /// Deprecation metadata, independent of the JVM access flags.
     pub deprecation: Option<Deprecation>,
     /// Annotation interface semantics used to check and emit annotation uses.
@@ -140,7 +142,7 @@ pub enum Constant {
 }
 
 impl Class {
-    pub(crate) fn parse(bytes: &[u8], expected: &str) -> Result<Self> {
+    pub(crate) fn parse(bytes: &[u8], expected: &str, proprietary: bool) -> Result<Self> {
         let mut input = Input(bytes);
         let (major, mut pool) = Pool::header(&mut input)?;
         let mut access = input.u16()?;
@@ -218,6 +220,7 @@ impl Class {
         }
         input.end()?;
         Ok(Self {
+            proprietary,
             deprecation,
             annotation,
             name,

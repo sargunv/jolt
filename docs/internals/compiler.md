@@ -52,10 +52,12 @@ report includes up to 100 errors and 100 warnings, deferred notes about
 unchecked operations and deprecated APIs, and counts of suppressed messages.
 Jolt reads deprecation metadata from source and binary declarations. It warns
 about uses of APIs marked for removal, Javadoc `@deprecated` tags without a
-matching annotation and redundant `strictfp` modifiers. It recognizes
-declaration-scoped `@SuppressWarnings`. Warning coverage and recovery after
-errors are incomplete. For example, a single expression with two unresolved
-names can report only the first.
+matching annotation and redundant `strictfp` modifiers. The platform loader
+identifies classes from `jdk.unsupported` by their defining module. Uses of
+these internal APIs can produce mandatory warnings even on an import. Jolt
+recognizes declaration-scoped `@SuppressWarnings`. Warning coverage and recovery
+after errors are incomplete. For example, a single expression with two
+unresolved names can report only the first.
 
 ## Compile a library and its client
 
@@ -204,9 +206,13 @@ readability and exports.
    Generate bridge methods where callers use a different erased descriptor from
    the implementation. A bridge can cast arguments and results. For example, a
    superclass method can return `Object` after erasure while its interface
-   requires `String`. Bridges copy method, parameter and type annotations from
-   source implementations in the batch. Annotations on a bridge target in a
-   binary dependency or a separate group of local classes may be missing.
+   requires `String`. The compiler walks each superclass and its interfaces,
+   then the direct interfaces, in javac's bridge order. The first matching
+   contract supplies the checked exceptions. A bridge that calls a superclass
+   implementation qualifies it through the direct superclass, except for methods
+   of `Object`. Bridges copy method, parameter and type annotations from source
+   implementations in the batch. Annotations on a bridge target in a binary
+   dependency or a separate group of local classes may be missing.
 4. **Check bodies and generate instructions.** After declaration checks and
    constant evaluation, workers can read the complete set of source symbols. A
    top-level type and all its nested classes stay on one worker. The compiler
@@ -240,11 +246,13 @@ readability and exports.
    temporaries. The largest allocation determines `max_locals` even when a
    declaration has no store. A stack map keeps a value only if the defining
    store and the branch target belong to the same lifetime of that slot. Local
-   type annotations use those same boundaries. A comparison can branch directly
-   or produce a boolean value. The constant pool assigns an index on first
-   reference, then processes that entry's dependencies in FIFO order. Equal
-   strings share one entry in modified UTF-8, including isolated UTF-16
-   surrogates.
+   type annotations use those same boundaries. The loop variable of an enhanced
+   `for` ends before the step and back edge. When branches meet, identical
+   reference types on the stack retain their type, even if the expression has a
+   wider assignment target. A comparison can branch directly or produce a
+   boolean value. The constant pool assigns an index on first reference, then
+   processes that entry's dependencies in FIFO order. Equal strings share one
+   entry in modified UTF-8, including isolated UTF-16 surrogates.
 6. **Write class files.** The writer enters class headers, fields, methods and
    attributes after instruction references. It writes compressed stack maps and
    line numbers with the corresponding method. Generation order and declaration
@@ -371,6 +379,16 @@ The compiler widens to `?` after two levels of nested projections or sixteen
 branches in one join. Conditional expressions in an assignment or invocation
 context can pass the target type to both branches. A generic call returning a
 boxed number can then keep a null result without an implicit unboxing step.
+
+The type used for overload selection can differ from the type a JVM instruction
+leaves on the stack. For `List<String> xs`, the source type of `xs.get(0)` is
+`String` and the JVM descriptor returns `Object`. The compiler retains both
+until the use is known. Assigning the result to `Object` needs no cast.
+Assigning it to `CharSequence` checks for `CharSequence`. Calling `.length()` on
+it checks for `String`. This distinction is observable when a raw reference has
+allowed a different object into the list. An invocation uses the instantiated
+parameter types for its argument conversions. A primitive destination first
+checks the wrapper required for unboxing.
 
 A result target can also constrain a generic call through a supertype. For
 example, assigning a call returning `ArrayList<T>` to a `List<String>` projects

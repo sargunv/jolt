@@ -141,21 +141,42 @@ impl<'s> Body<'s, '_, '_> {
         Ok(true)
     }
 
+    pub(super) fn reference_cast(
+        &mut self,
+        from: &Ty,
+        erased: Option<&Ty>,
+        to: &Ty,
+        at: Node<'_>,
+    ) -> Result<()> {
+        let source = self.cast_bound(from, at)?;
+        let target = self.cast_bound(to, at)?;
+        let narrow = !self.symbols.assignable(&source, &target, at)?;
+        if narrow {
+            self.symbols.check_cast(&source, &target, at)?;
+        }
+        // Gen.visitTypeCast compares erased types. A widening source
+        // cast may narrow the stack value. Conversely, casting List<?>
+        // to List<String> requires a warning but no instruction.
+        if narrow || erased.is_some() {
+            let source;
+            let erased = if let Some(erased) = erased {
+                erased
+            } else {
+                source = Ty::parse(&from.descriptor(), at)?;
+                &source
+            };
+            if let Some(name) = self.coercion(from, erased, to, at)? {
+                self.code.checkcast(&name);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn cast(&mut self, from: &Ty, to: &Ty, at: Node<'_>) -> Result<()> {
         if from.numeric() && to.numeric() {
             from.convert(to, &mut self.code);
         } else if from.kind() == Kind::Ref && to.kind() == Kind::Ref {
-            let source = self.cast_bound(from, at)?;
-            let target = self.cast_bound(to, at)?;
-            if !self.symbols.assignable(&source, &target, at)? {
-                self.symbols.check_cast(&source, &target, at)?;
-                let descriptor = to.descriptor();
-                let name = descriptor
-                    .strip_prefix('L')
-                    .and_then(|s| s.strip_suffix(';'))
-                    .unwrap_or(&descriptor);
-                self.code.checkcast(name);
-            }
+            self.reference_cast(from, None, to, at)?;
         } else if *to != Ty::Void && self.symbols.convertible(from, to, at)? {
             // JLS §5.5 permits boxing with reference widening, and
             // unboxing with primitive widening.
@@ -194,11 +215,6 @@ impl<'s> Body<'s, '_, '_> {
             self.expr(e)?
         };
         let ty = ty.unbox(&mut self.code);
-        if op == "!" && ty == Ty::Boolean {
-            self.code.int(1);
-            self.code.emit(Op::IXor);
-            return Ok(ty);
-        }
         let result = ty.promote(&Ty::Int, at)?;
         match (op, &result) {
             ("+", _) => (),
@@ -241,6 +257,14 @@ impl<'s> Body<'s, '_, '_> {
         self.compare(&left, value, op, b)
     }
 
+    fn operator_operand(&mut self, expr: j::Expression<'s>) -> Result<(Ty, Pending)> {
+        let value = self.dynamic_operand(expr)?;
+        Ok((
+            value.ty,
+            value.erased.map_or(Pending::Stack, Pending::Erased),
+        ))
+    }
+
     fn binary_chain(
         &mut self,
         b: j::BinaryExpression<'s>,
@@ -264,7 +288,7 @@ impl<'s> Body<'s, '_, '_> {
         } else if crate::body::null_arm(l) {
             (Ty::Null, Pending::Null)
         } else {
-            (self.dynamic_expr(l)?, Pending::Stack)
+            self.operator_operand(l)?
         };
         for inner in spine.into_iter().rev().chain(include_root.then_some(b)) {
             let at = inner.syntax();
@@ -340,7 +364,7 @@ impl<'s> Body<'s, '_, '_> {
         {
             self.nested_expression(rhs.syntax(), |body| body.binary_chain(b, true))?
         } else {
-            (self.dynamic_expr(rhs)?, Pending::Stack)
+            self.operator_operand(rhs)?
         };
         Ok((ty, pending, std::mem::replace(&mut self.code, outer)))
     }
@@ -425,7 +449,7 @@ impl<'s> Body<'s, '_, '_> {
         } else {
             x.promote(y, at)?
         };
-        lv.adapt(l, &ty, &mut self.code);
+        lv.adapt(l, &ty, self, at)?;
         if ty.kind() == Kind::Int
             && matches!(
                 rv,
@@ -438,7 +462,7 @@ impl<'s> Body<'s, '_, '_> {
             return Ok(unary);
         }
         self.code.append(fragment);
-        rv.adapt(&r, &ty, &mut self.code);
+        rv.adapt(&r, &ty, self, at)?;
         let lower = matches!(op, "<" | "<=");
         self.code.emit(match ty {
             Ty::Double => {
@@ -483,9 +507,9 @@ impl<'s> Body<'s, '_, '_> {
         } else {
             x.promote(y, at)?
         };
-        lv.adapt(l, &ty, &mut self.code);
+        lv.adapt(l, &ty, self, at)?;
         self.code.append(fragment);
-        rv.adapt(r, if shift { &Ty::Int } else { &ty }, &mut self.code);
+        rv.adapt(r, if shift { &Ty::Int } else { &ty }, self, at)?;
         self.code.emit(arithmetic(&ty, op, at)?);
         Ok(ty)
     }
@@ -510,6 +534,7 @@ pub(super) fn unparenthesized(mut expr: j::Expression<'_>) -> Result<j::Expressi
 /// and string additions until their enclosing operator is known.
 enum Pending {
     Stack,
+    Erased(Ty),
     Null,
     Constant(Immediate),
     Concat(Vec<Argument>),
@@ -518,43 +543,61 @@ enum Pending {
 impl Pending {
     fn load(self, code: &mut Code) {
         match self {
-            Self::Stack => (),
+            Self::Stack | Self::Erased(_) => (),
             Self::Null => code.emit(Op::AConstNull),
             Self::Constant(c) => c.load(code),
             Self::Concat(args) => emit_concat(code, args),
         }
     }
 
-    fn adapt(self, from: &Ty, to: &Ty, code: &mut Code) {
+    fn adapt(self, from: &Ty, to: &Ty, body: &mut Body<'_, '_, '_>, at: Node<'_>) -> Result<()> {
         if let Self::Constant(item) = self {
-            from.adapt_item(Some(item), to, code);
+            from.adapt_item(Some(item), to, &mut body.code);
         } else {
-            self.load(code);
-            from.adapt(to, code);
+            if let Self::Erased(erased) = &self
+                && let Some(name) = body.coercion(from, erased, to, at)?
+            {
+                body.code.checkcast(&name);
+            }
+            self.load(&mut body.code);
+            from.adapt(to, &mut body.code);
         }
+        Ok(())
     }
 
     fn collect(
         self,
         args: &mut Vec<Argument>,
         ty: &Ty,
-        fragment: Code,
+        mut fragment: Code,
         at: Node<'_>,
     ) -> Result<()> {
+        let mut actual = ty.clone();
         let text = match self {
             Self::Stack => None,
+            Self::Erased(erased) => {
+                // Only String operands select a String parameter. All other
+                // references use the Object concatenation operator.
+                if is_string(ty) {
+                    fragment.checkcast("java/lang/String");
+                } else {
+                    actual = erased;
+                }
+                None
+            }
             Self::Null => Some("null".encode_utf16().collect()),
             Self::Constant(c) => Some(constants::text((c.ty, c.value)).at(at)?),
             Self::Concat(mut nested) => {
                 // A grouped RHS was lowered in its own fragment. Its
                 // leftmost value belongs just before the remaining terms.
+                fragment.append(std::mem::take(&mut nested[0].fragment));
                 nested[0].fragment = fragment;
                 args.extend(nested);
                 return Ok(());
             }
         };
         args.push(Argument {
-            ty: ty.clone(),
+            ty: actual,
             text,
             fragment,
         });
