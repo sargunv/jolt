@@ -96,7 +96,8 @@ def conformance():
     yield invalid(
         "conformance-deferred-ambiguous",
         "ref.ambiguous",
-        methods + """
+        methods
+        + """
             static void log(Integer i) {}
             void test() { log(transform(s -> s)); }
         """,
@@ -120,7 +121,8 @@ def conformance():
         yield invalid(
             f"conformance-constraints-fixed-{method}",
             "prob.found.req",
-            projected + f"""
+            projected
+            + f"""
                 void run(java.util.List<Item<?>> items) {{
                     Item<String> item = {method}(items);
                 }}
@@ -195,7 +197,9 @@ def conformance():
     ]:
         yield Case(
             f"conformance-rules-extends-{base}",
-            {"Test.java": f"abstract class Test extends {base} {{ Test() {{ {ctor} }} }}"},
+            {
+                "Test.java": f"abstract class Test extends {base} {{ Test() {{ {ctor} }} }}"
+            },
             None,
             code,
         )
@@ -253,21 +257,28 @@ def conformance():
         """,
     )
     for name, members in [
-        ("direct", """
+        (
+            "direct",
+            """
             static void put(Bad receiver, Object x) {}
             void put(Bad receiver, String x) {}
             void put(String x) {}
-        """),
-        ("unbound", """
+        """,
+        ),
+        (
+            "unbound",
+            """
             static void put(Bad receiver, String x) {}
             void put(Object x) {}
             static void put(String x) {}
-        """),
+        """,
+        ),
     ]:
         yield invalid(
             f"conformance-rules-mixed-{name}",
             "prob.found.req",
-            members + "java.util.function.BiConsumer<Bad, String> fn = Bad::put;",
+            members
+            + "java.util.function.BiConsumer<Bad, String> fn = Bad::put;",
         )
     library = """
         class Service {
@@ -285,25 +296,31 @@ def conformance():
     ]:
         yield Case(
             f"conformance-rules-access-{name}",
-            {"Main.java": library + f"""
+            {
+                "Main.java": library
+                + f"""
                 class Main {{
                     static void work() {{}}
                     void send() {{ Service.submit({arg}); }}
                 }}
-            """},
+            """
+            },
             None,
             "report.access",
         )
     yield Case(
         "conformance-rules-access-diamond",
-        {"Main.java": library + """
+        {
+            "Main.java": library
+            + """
             class Main {
                 public static void main(String[] args) {
                     Service.submit(new java.util.ArrayList<>());
                     Service.submit(java.util.Collections.emptyList());
                 }
             }
-        """},
+        """
+        },
     )
     yield program(
         "conformance-lookup-enclosing",

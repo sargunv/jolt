@@ -4,6 +4,44 @@ from cases import Case, invalid, program
 
 
 def generic_cases():
+    yield program(
+        "infer-collection-constructor",
+        """
+        var words = new java.util.ArrayList<>(java.util.List.of("first", "second"));
+        String first = words.get(0);
+        var lengths = new java.util.HashMap<>(java.util.Map.of(first, first.length()));
+        int size = lengths.get("first");
+        System.out.println(first + size);
+        """,
+    )
+    yield invalid(
+        "infer-collection-constructor-write",
+        "cant.apply.symbols",
+        """void run() {
+            var words = new java.util.ArrayList<>(java.util.List.of("first"));
+            words.add(42);
+        }""",
+    )
+    yield program(
+        "infer-inner-constructor-context",
+        """
+        var owner = new Container<String>("ok");
+        owner.new Handler().send();
+        """,
+        """
+        static class Container<T> {
+            final T value;
+            Container(T value) { this.value = value; }
+            void print(T v) { System.out.println(v); }
+            class Handler {
+                java.util.function.Consumer<T> sink;
+                Handler() { this(Container.this::print); }
+                Handler(java.util.function.Consumer<T> sink) { this.sink = sink; }
+                void send() { sink.accept(value); }
+            }
+        }
+        """,
+    )
     yield from dependency_cases()
     yield from common_bounds()
     yield from projected_bounds()

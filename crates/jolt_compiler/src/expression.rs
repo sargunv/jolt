@@ -1501,25 +1501,24 @@ impl<'s> Body<'s, '_, '_> {
             j::ConstructorInvocation::cast(at).and_then(j::ConstructorInvocation::type_arguments),
             at,
         )?;
+        // A delegating constructor has the same enclosing type as
+        // its caller. A superclass can specialize that type further.
         let receiver = if owner == "java/lang/Object" {
-            Vec::new()
+            None
         } else {
-            let implicit = self.symbols.implicit_arguments(&self.class.name);
+            let this = self.this_type(&self.class.name);
             if owner == self.class.name {
-                implicit
+                Some(this)
             } else {
-                self.symbols.supertype_arguments(
-                    &Ty::Applied(self.class.name.clone(), implicit),
-                    owner,
-                    at,
-                )?
+                self.symbols.supertype(&this, owner, at)?
             }
         };
         self.construct_as(
             owner,
             args,
             Inference {
-                receiver: &receiver,
+                receiver: receiver.as_ref().map_or(&[], Ty::arguments),
+                enclosing: receiver.as_ref().and_then(Ty::enclosing_type),
                 explicit: &explicit,
                 ..Inference::default()
             },

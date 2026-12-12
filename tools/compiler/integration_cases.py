@@ -1,5 +1,7 @@
 """Cross-feature and binary-linkage probes against the Java 25 platform."""
 
+from pathlib import Path
+
 from cases import Case, invalid, program
 
 
@@ -144,6 +146,26 @@ def integration():
     from sealed_cases import sealed_cases
     from switch_cases import switch_cases
 
+    # The independent inspector in observe() is always built by javac.
+    # Exercise a second copy from the candidate output on the same sources.
+    helpers = {
+        name: Path(__file__).with_name(name).read_text(encoding="utf-8")
+        for name in (
+            "Inspect.java",
+            "Langtools.java",
+            "Sweep.java",
+            "Warm.java",
+        )
+    }
+    helpers["Main.java"] = """
+        public class Main {
+            public static void main(String[] args) throws Exception {
+                var location = Main.class.getProtectionDomain().getCodeSource().getLocation();
+                Inspect.main(new String[] {java.nio.file.Path.of(location.toURI()).toString()});
+            }
+        }
+    """
+    yield Case("compiler-tools", helpers)
     yield from annotations()
     yield from cast_cases()
     yield from flow()

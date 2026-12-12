@@ -509,6 +509,12 @@ impl<'a> Signature<'a> {
         let (tag, rest) = self.rest.split_at_checked(1)?;
         self.rest = rest;
         let hint = match (&mut self.mode, tag, hint) {
+            // An upper bound of Object adds no constraint. In particular,
+            // the still-open E in new ArrayList<>(List.of("x")) gives
+            // the inner call a provisional Collection<? extends Object>.
+            (ReadMode::Target(_), "T", Some(Ty::Extends(bound))) if matches!(bound.as_ref(), Ty::Class(name) if name == "java/lang/Object") => {
+                None
+            }
             (ReadMode::Target(ranges), "T", Some(Ty::Super(bound) | Ty::Extends(bound))) => {
                 let (name, _) = self.rest.split_once(';')?;
                 ranges.push((name.into(), *bound.clone()));
