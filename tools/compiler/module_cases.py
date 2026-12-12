@@ -260,3 +260,32 @@ def module_cases():
         None,
         "import.module.does.not.read",
     )
+    yield Case(
+        "module-import-self",
+        {
+            "module-info.java": "module self { exports p; requires transitive java.sql; }",
+            "p/Label.java": "package p; public record Label(String text) {}",
+            "q/Run.java": """package q;
+                import module self;
+                class Run {
+                    public static void main(String[] args) {
+                        System.out.println(new Label(Date.class.getName()));
+                    }
+                }
+            """,
+        },
+        "self/q.Run",
+    )
+    yield Case(
+        "module-import-self-qualified",
+        {
+            "module-info.java": "module self { exports p to java.sql; }",
+            "p/Label.java": "package p; public record Label(String text) {}",
+            "q/Run.java": """package q;
+                import module self;
+                class Run { Label label; }
+            """,
+        },
+        None,
+        "cant.resolve.location",
+    )

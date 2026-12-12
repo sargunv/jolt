@@ -1,4 +1,4 @@
-//! Single-module compilation (JLS §7.7). Resolve the platform graph before
+//! Single-module compilation (JLS §7.7). Resolve the dependency graph before
 //! imports, then check services once every source member has been entered.
 use crate::{
     ClassFile, ClassPath, Diagnostic, Node, Required, Result,
@@ -8,9 +8,10 @@ use crate::{
     unsupported,
 };
 use jolt_classfile::{Class, Exports, Module, Provides, Requires, access};
+use jolt_classpath::{BinaryModule, ModuleRequirement};
 use jolt_java_syntax::{self as j, ModuleDirective as D};
 use jolt_syntax::AstNode;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 pub(super) struct Named<'a> {
     unit: &'a Unit<'a>,
@@ -19,15 +20,19 @@ pub(super) struct Named<'a> {
 }
 
 pub(super) struct Readable {
-    target: String,
-    names: HashSet<String>,
-    pub packages: HashSet<String>,
+    modules: HashMap<String, BinaryModule>,
+    owners: HashMap<String, String>,
+}
+
+pub(super) struct Environment {
+    pub path: ClassPath,
+    pub readable: Readable,
 }
 
 pub(super) fn enter<'a>(
     units: &'a [Unit<'a>],
     path: &ClassPath,
-) -> std::result::Result<Option<(Named<'a>, Readable)>, Diagnostic> {
+) -> std::result::Result<Option<(Named<'a>, Environment)>, Diagnostic> {
     let mut modules = units
         .iter()
         .filter_map(|unit| unit.module.map(|m| (unit, m)));
@@ -44,7 +49,7 @@ pub(super) fn enter<'a>(
         .filter(|u| !u.classes.is_empty())
         .map(|u| u.package.as_str())
         .collect();
-    let (descriptor, exports) =
+    let (descriptor, environment) =
         resolve(syntax, path, &packages).map_err(|e| unit.source.diagnostic(e))?;
     for source in units {
         if let Some(h) = source.classes.first() {
@@ -53,7 +58,7 @@ pub(super) fn enter<'a>(
                     .source
                     .diagnostic(error(h.node, "unnamed package in named module")));
             }
-            if exports.packages.contains(&source.package) {
+            if environment.readable.exports(&source.package) {
                 return Err(source.source.diagnostic(error(
                     source.package_site.unwrap_or(h.node),
                     "package belongs to another readable module",
@@ -67,7 +72,7 @@ pub(super) fn enter<'a>(
             descriptor,
             syntax,
         },
-        exports,
+        environment,
     )))
 }
 
@@ -105,7 +110,7 @@ fn resolve(
     syntax: j::ModuleDeclaration<'_>,
     path: &ClassPath,
     packages: &HashSet<&str>,
-) -> Result<(Module, Readable)> {
+) -> Result<(Module, Environment)> {
     let at = syntax.syntax();
     let mut descriptor = Module {
         name: module_name(syntax.name().at(at)?),
@@ -122,15 +127,18 @@ fn resolve(
     let mut seen = HashSet::new();
     let mut exported = HashSet::new();
     let mut opened = HashSet::new();
-    let mut readable = HashSet::new();
-    let mut pending = Vec::new();
+    let mut sites = Vec::new();
     for directive in syntax.directives().at(at)?.items() {
         let node = directive.syntax();
         match directive {
             D::RequiresDirective(req) => {
-                let name = module_name(req.module().at(node)?);
+                let module = req.module().at(node)?;
+                let name = module_name(module);
                 if !seen.insert(name.clone()) || name == descriptor.name {
-                    return Err(error(node, "duplicate or cyclic requires directive"));
+                    return Err(error(
+                        module.syntax(),
+                        "duplicate or cyclic requires directive",
+                    ));
                 }
                 let mut flags = 0;
                 for token in req
@@ -149,13 +157,11 @@ fn resolve(
                     }
                     flags |= flag;
                 }
-                let dep = platform(path, &name, &descriptor.name, node)?;
-                pending.extend(dep.transitive);
-                readable.extend(dep.exports);
+                sites.push(module.syntax());
                 descriptor.requires.push(Requires {
                     name,
                     flags,
-                    version: dep.version,
+                    version: None,
                 });
             }
             D::ExportsDirective(e) => {
@@ -178,76 +184,191 @@ fn resolve(
         }
     }
     if seen.insert("java.base".into()) {
-        let base = platform(path, "java.base", &descriptor.name, at)?;
-        readable.extend(base.exports);
+        sites.insert(0, at);
         descriptor.requires.insert(
             0,
             Requires {
                 name: "java.base".into(),
                 flags: access::MANDATED,
-                version: base.version,
+                version: None,
             },
         );
     }
-    let mut graph = Readable {
-        target: descriptor.name.clone(),
-        names: seen,
-        packages: readable,
-    };
-    graph.follow(path, pending, at)?;
-    Ok((descriptor, graph))
+    let environment = dependencies(path, &mut descriptor, sites, at)?;
+    Ok((descriptor, environment))
 }
 
 impl Readable {
-    fn follow(&mut self, path: &ClassPath, mut pending: Vec<String>, at: Node<'_>) -> Result<()> {
-        while let Some(name) = pending.pop() {
-            if self.names.insert(name.clone()) {
-                let dep = platform(path, &name, &self.target, at)?;
-                self.packages.extend(dep.exports);
-                pending.extend(dep.transitive);
-            }
-        }
-        Ok(())
+    pub(super) fn exports(&self, package: &str) -> bool {
+        self.owners.contains_key(package)
     }
 }
 
-/// Module imports bring the packages of the specified module and of
-/// modules it reads transitively into scope (JLS §7.5.5).
+// The source module can import itself (JLS §7.5.5). Only exports to
+// itself and transitive requirements participate in that import.
+fn source_scope(source: &Module) -> BinaryModule {
+    BinaryModule {
+        version: None,
+        automatic: false,
+        exports: source
+            .exports
+            .iter()
+            .filter(|e| e.targets.is_empty() || e.targets.contains(&source.name))
+            .map(|e| e.package.clone())
+            .collect(),
+        requires: source
+            .requires
+            .iter()
+            .filter(|r| r.flags & access::TRANSITIVE != 0)
+            .map(|r| ModuleRequirement {
+                name: r.name.clone(),
+                transitive: true,
+                optional: r.flags & access::STATIC_PHASE != 0,
+            })
+            .collect(),
+    }
+}
+
+// Visit the readable closure first. Other dependencies can supply e.g.
+// a superclass of a library type, but never contribute source imports.
+// Both queues share a visited set, so a diamond or binary cycle costs
+// one descriptor read per vertex and one enqueue per edge.
+fn dependencies<'a>(
+    path: &ClassPath,
+    source: &mut Module,
+    sites: Vec<Node<'a>>,
+    at: Node<'a>,
+) -> Result<Environment> {
+    let mut visible: VecDeque<_> = source
+        .requires
+        .iter()
+        .map(|r| r.name.clone())
+        .zip(sites)
+        .collect();
+    let mut linkage = VecDeque::new();
+    let mut seen = HashSet::new();
+    let mut resolved = Vec::new();
+    let mut modules = HashMap::new();
+    let mut owners = HashMap::new();
+    let mut automatic = false;
+    while let Some((name, site, readable)) = visible
+        .pop_front()
+        .map(|(n, s)| (n, s, true))
+        .or_else(|| linkage.pop_front().map(|(n, s)| (n, s, false)))
+    {
+        if name == source.name {
+            return Err(error(site, format!("cyclic dependence on {name}")));
+        }
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let Some(module) = binary(path, &name, &source.name, site)? else {
+            if readable {
+                return Err(error(site, format!("module not found: {name}")));
+            }
+            continue;
+        };
+        for edge in &module.requires {
+            if readable && edge.transitive {
+                visible.push_back((edge.name.clone(), site));
+            } else {
+                linkage.push_back((edge.name.clone(), site));
+            }
+        }
+        if module.automatic && !automatic {
+            automatic = true;
+            // Automatic modules implicitly re-export one another.
+            let peers = path
+                .automatic_modules()
+                .iter()
+                .filter(|n| **n != source.name)
+                .map(|n| (n.clone(), site));
+            if readable {
+                visible.extend(peers);
+            } else {
+                linkage.extend(peers);
+            }
+        }
+        if readable {
+            for package in &module.exports {
+                if let Some(other) = owners.insert(package.clone(), name.clone()) {
+                    return Err(error(
+                        at,
+                        format!(
+                            "package {} is exported by both {other} and {name}",
+                            package.replace('/', ".")
+                        ),
+                    ));
+                }
+            }
+            modules.insert(name.clone(), module);
+        }
+        resolved.push(name);
+    }
+    for req in &mut source.requires {
+        req.version = modules.get(&req.name).at(at)?.version.clone();
+    }
+    modules.insert(source.name.clone(), source_scope(source));
+    let path = path
+        .named(&resolved, &owners)
+        .map_err(|e| unsupported(at, format!("opening module path: {e}")))?;
+    Ok(Environment {
+        path,
+        readable: Readable { modules, owners },
+    })
+}
+
+/// A module import brings in the exports of that module and its
+/// transitive requirements. Multiple imports share the traversal.
 pub(super) fn imported(
     path: &ClassPath,
     readable: Option<&Readable>,
-    names: Vec<(String, Node<'_>)>,
+    mut pending: Vec<(String, Node<'_>)>,
 ) -> Result<Vec<String>> {
-    let mut graph = Readable {
-        target: readable.map_or_else(String::new, |r| r.target.clone()),
-        names: HashSet::new(),
-        packages: HashSet::new(),
-    };
-    for (name, at) in names {
-        if let Some(r) = readable
-            && !r.names.contains(&name)
-        {
-            if name == r.target {
-                return Err(unsupported(at, "import of the source module"));
-            }
-            return Err(error(at, format!("module {name} is not readable")));
+    let mut visited = HashSet::new();
+    let mut packages = Vec::new();
+    let mut automatic = false;
+    pending.reverse();
+    while let Some((name, at)) = pending.pop() {
+        if !visited.insert(name.clone()) {
+            continue;
         }
-        graph.follow(path, vec![name], at)?;
+        let platform;
+        let module = if let Some(r) = readable {
+            r.modules.get(&name)
+        } else if path.is_application_module(&name) {
+            None
+        } else {
+            platform = binary(path, &name, "", at)?;
+            platform.as_ref()
+        }
+        .ok_or_else(|| error(at, format!("module {name} is not readable")))?;
+        packages.extend(module.exports.iter().cloned());
+        pending.extend(
+            module
+                .requires
+                .iter()
+                .filter(|e| e.transitive)
+                .map(|e| (e.name.clone(), at)),
+        );
+        if module.automatic && !automatic {
+            automatic = true;
+            pending.extend(path.automatic_modules().iter().map(|n| (n.clone(), at)));
+        }
     }
-    let mut packages: Vec<_> = graph.packages.into_iter().collect();
     packages.sort_unstable();
+    packages.dedup();
     Ok(packages)
 }
 
-fn platform(
+fn binary(
     path: &ClassPath,
     name: &str,
     target: &str,
     at: Node<'_>,
-) -> Result<jolt_classpath::PlatformModule> {
-    path.platform_module(name, target)
-        .map_err(|e| unsupported(at, format!("reading module {name}: {e}")))?
-        .ok_or_else(|| error(at, format!("module not found: {name}")))
+) -> Result<Option<BinaryModule>> {
+    path.module(name, target)
+        .map_err(|e| unsupported(at, format!("reading module {name}: {e}")))
 }
 
 fn service(unit: &Unit<'_>, symbols: &mut Symbols<'_>, name: j::NameSyntax<'_>) -> Result<String> {

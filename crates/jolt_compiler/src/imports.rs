@@ -65,6 +65,7 @@ impl Symbols<'_> {
                     .map(|(_, member)| member.clone())
                     .ok_or_else(|| error(at, format!("cannot resolve member type {prefix}")))?
             } else if prefix.contains('/')
+                && self.in_scope(prefix)
                 && let Some(c) = self.lookup(prefix, at)?
             {
                 if c.enclosing_class.is_some() || c.access & access::STATIC != 0 {
@@ -89,7 +90,7 @@ impl Symbols<'_> {
             let pkg = &unit.package;
             for end in pkg.match_indices('/').map(|(i, _)| i).chain([pkg.len()]) {
                 let prefix = &pkg[..end];
-                if self.lookup(prefix, at)?.is_some() {
+                if self.in_scope(prefix) && self.lookup(prefix, at)?.is_some() {
                     return Err(error(at, format!("package clashes with class {prefix}")));
                 }
             }
@@ -144,7 +145,7 @@ impl Symbols<'_> {
                 }
             } else if wildcard
                 && (packages.contains(name.as_str())
-                    || self.readable.is_none_or(|r| r.packages.contains(&name))
+                    || self.readable.is_none_or(|r| r.exports(&name))
                         && self
                             .path
                             .is_package(&name)
@@ -170,7 +171,18 @@ impl Symbols<'_> {
         only_static: bool,
         at: Node<'_>,
     ) -> Result<Option<String>> {
-        let Some(member) = self.member_type_name(owner, name, at)? else {
+        // An ordinary on-demand import requires canonical names (JLS
+        // §7.5.2). Static imports may also select inherited members.
+        let member = if only_static {
+            self.member_type_name(owner, name, at)?
+        } else {
+            self.get(owner, at)?
+                .member_types
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, binary)| binary.clone())
+        };
+        let Some(member) = member.filter(|n| self.in_scope(n)) else {
             return Ok(None);
         };
         let flags = self.get(&member, at)?.access;

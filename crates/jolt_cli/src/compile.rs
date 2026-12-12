@@ -16,6 +16,10 @@ pub(crate) struct CompileArgs {
     #[arg(long, value_name = "PATH", default_value = ".")]
     classpath: OsString,
 
+    /// Modular JARs, exploded modules or directories of modules, separated as for --classpath.
+    #[arg(short = 'p', long, value_name = "PATH")]
+    module_path: Option<OsString>,
+
     /// JDK 25 installation. Defaults to `JAVA_HOME`.
     #[arg(long, value_name = "DIR")]
     java_home: Option<PathBuf>,
@@ -30,11 +34,13 @@ pub(crate) fn run(args: CompileArgs) -> Result<Exit> {
         .java_home
         .or_else(|| env::var_os("JAVA_HOME").map(PathBuf::from))
         .ok_or("set JAVA_HOME or pass --java-home pointing to JDK 25")?;
-    let mut classpath = ClassPath::new(
+    let modules: Vec<_> = args.module_path.iter().flat_map(env::split_paths).collect();
+    let mut classpath = ClassPath::with_modules(
         &home,
         &env::split_paths(&args.classpath).collect::<Vec<_>>(),
+        &modules,
     )
-    .map_err(|error| format!("class path: {error}"))?;
+    .map_err(|error| format!("class or module path: {error}"))?;
     match jolt_compiler::compile_files(&args.files, &mut classpath, &args.output) {
         Ok(()) => Ok(Exit::Success),
         Err(CompileError::Source(diagnostic)) => {

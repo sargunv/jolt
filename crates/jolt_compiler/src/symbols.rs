@@ -67,7 +67,7 @@ impl<T> std::ops::Index<&str> for Table<'_, T> {
 }
 
 pub(super) struct Symbols<'a> {
-    /// Platform packages exported to this named module, if compiling one.
+    /// Readable modules and their package owners for a named compilation.
     pub readable: Option<&'a crate::modules::Readable>,
     /// Shared by methods compiled recursively for lambdas and anonymous classes.
     pub body_depth: usize,
@@ -234,8 +234,9 @@ impl Resolved {
         at: Node<'_>,
     ) -> Result<bool> {
         if self.owner != qualifier
-            && package(caller) != package(&self.owner)
-            && symbols.get(&self.owner, at)?.access & access::PUBLIC == 0
+            && (!symbols.in_scope(&self.owner)
+                || package(caller) != package(&self.owner)
+                    && symbols.get(&self.owner, at)?.access & access::PUBLIC == 0)
         {
             qualifier.clone_into(&mut self.owner);
             self.interface = symbols.get(qualifier, at)?.access & access::INTERFACE != 0;
@@ -366,10 +367,17 @@ impl Symbols<'_> {
         Ok(result)
     }
 
+    // Binary declarations used for linkage can live in an unreadable
+    // module, even in a package that also exists in our sources.
+    pub(super) fn in_scope(&self, name: &str) -> bool {
+        self.readable
+            .is_none_or(|r| r.exports(package(name)) || self.source.contains_key(name))
+    }
+
     /// A binary name containing `$` can denote a legal top-level class.
     /// Only the declaration, not the character, distinguishes member types.
     pub(super) fn top_level(&mut self, name: &str, at: Node<'_>) -> Result<Option<&Class>> {
-        if self.local_types.get(name).is_some() {
+        if self.local_types.get(name).is_some() || !self.in_scope(name) {
             return Ok(None);
         }
         Ok(self
@@ -424,7 +432,7 @@ impl Symbols<'_> {
             } else {
                 continue;
             };
-            self.check_type_access(unit, &next, at)?;
+            self.check_visibility(unit, &next, at)?;
             owner = Some(next);
             start = end + 1;
         }
@@ -437,15 +445,18 @@ impl Symbols<'_> {
         candidate: &str,
         at: Node<'_>,
     ) -> Result<()> {
-        if let Some(exports) = self.readable
-            && !self.source.contains_key(candidate)
-            && !exports.packages.contains(package(candidate))
-        {
+        if !self.in_scope(candidate) {
             return Err(error(
                 at,
                 format!("package of {candidate} is not visible to this module"),
             ));
         }
+        self.check_visibility(unit, candidate, at)
+    }
+
+    // A public member type can be selected through an accessible subclass
+    // even if the package of the declaring superclass is not exported.
+    fn check_visibility(&mut self, unit: &Unit<'_>, candidate: &str, at: Node<'_>) -> Result<()> {
         let visibility = self.get(candidate, at)?.access;
         if visibility & access::PRIVATE != 0
             && !unit.classes.iter().any(|h| {
@@ -617,7 +628,7 @@ impl Symbols<'_> {
                 let binary = self
                     .member_type_name(ty.class_name().at(at)?, name, at)?
                     .ok_or_else(|| error(at, format!("cannot resolve member type {name}")))?;
-                self.check_type_access(unit, &binary, at)?;
+                self.check_visibility(unit, &binary, at)?;
                 let args = part.type_arguments().filter(|_| names.peek().is_none());
                 let member = if let Some(list) = args {
                     self.applied_type(unit, binary, list, at)?

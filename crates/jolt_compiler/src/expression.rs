@@ -344,6 +344,9 @@ impl<'s> Body<'s, '_, '_> {
             (self.symbols.ty(self.class.unit, ty)?, None)
         };
         let name = allocated.class_name().at(at)?;
+        if !self.symbols.in_scope(name) {
+            return Err(error(at, format!("inaccessible constructor of {name}")));
+        }
         if allocated
             .arguments()
             .iter()
@@ -984,9 +987,7 @@ impl<'s> Body<'s, '_, '_> {
         let ty = self
             .symbols
             .field_type(self.class.unit, &member, source, at)?;
-        if !matches!(receiver, Receiver::Implicit) || member.member.access & access::STATIC == 0 {
-            member.qualify(self.symbols, &self.class.name, &owner, at)?;
-        }
+        member.qualify(self.symbols, &self.class.name, &owner, at)?;
         let accessor = if member.member.access & access::PROTECTED != 0
             && crate::symbols::package(&member.owner) != self.class.unit.package
         {

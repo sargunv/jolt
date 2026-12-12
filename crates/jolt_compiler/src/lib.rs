@@ -133,8 +133,11 @@ pub fn compile(
     for (source, (parse, lexical)) in sources.iter().zip(&parses) {
         units.push(Unit::new(source, parse.root(), lexical).map_err(|e| source.diagnostic(e))?);
     }
-    let (module, exports) = modules::enter(&units, path)?.unzip();
-    let mut symbols = Symbols::new(path, exports.as_ref());
+    let (module, mut environment) = modules::enter(&units, path)?.unzip();
+    let mut symbols = match &mut environment {
+        Some(env) => Symbols::new(&mut env.path, Some(&env.readable)),
+        None => Symbols::new(path, None),
+    };
     let mut classes = Vec::new();
     for unit in &units {
         for index in 0..unit.classes.len() {
