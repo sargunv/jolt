@@ -35,6 +35,7 @@ def functional_cases():
     yield from early_capture_cases()
     yield from conditional_cases()
     yield from input_inference_cases()
+    yield from collector_cases()
     yield from nested_function_cases()
     yield program(
         "functional-typed-parameters",
@@ -416,6 +417,77 @@ def nested_function_cases():
         """
         static String pick(Integer n, java.util.function.Supplier<Integer> s) { return "wrong"; }
         static String pick(Object n, java.util.function.Supplier<String> s) { return s.get(); }
+        """,
+    )
+
+
+def collector_cases():
+    yield program(
+        "functional-collector-characteristic",
+        """
+        java.util.stream.Collector<String, ?, String> join = java.util.stream.Collector.of(
+            StringBuilder::new, StringBuilder::append, StringBuilder::append,
+            StringBuilder::toString, java.util.stream.Collector.Characteristics.UNORDERED);
+        System.out.println(java.util.stream.Stream.of("a", "b").collect(join));
+        var count = java.util.stream.Collector.<String, StringBuilder, Integer>of(
+            StringBuilder::new, StringBuilder::append, StringBuilder::append,
+            StringBuilder::length, java.util.stream.Collector.Characteristics.UNORDERED);
+        System.out.println(java.util.stream.Stream.of("a", "bc").collect(count));
+        """,
+    )
+    yield program(
+        "functional-collector-invariant",
+        """
+        java.util.stream.Collector<String, ?, Integer> sizes = java.util.stream.Collector.of(
+            java.util.ArrayList::new, (items, s) -> items.add(s),
+            (a, b) -> { a.addAll(b); return a; },
+            (java.util.List<String> values) -> values.size());
+        System.out.println(java.util.stream.Stream.of("a", "b").collect(sizes));
+        """,
+    )
+    yield program(
+        "functional-collector-bounded-producer",
+        """
+        var map = make(() -> new java.util.TreeMap<String, String>());
+        map.put("a", "b");
+        System.out.println(map.firstKey());
+        """,
+        """
+        static <M extends java.util.Map<String, String>> M make(java.util.function.Supplier<M> s) {
+            return s.get();
+        }
+        """,
+    )
+    yield program(
+        "functional-collector-reference-overload",
+        "System.out.println(filter(String::isEmpty));",
+        """
+        static <T> boolean filter(Class<T> type) { return false; }
+        static boolean filter(java.util.function.Predicate<String> p) { return p.test(""); }
+        """,
+    )
+    yield program(
+        "functional-collector-nested-cast",
+        """
+        System.out.println(stream(java.util.List.of("ok").spliterator()).findFirst().get().length());
+        """,
+        """
+        static <I, O> java.util.Spliterator<O> map(I in,
+                java.util.function.Function<? super I, java.util.Spliterator<O>> fn) {
+            return fn.apply(in);
+        }
+        static <T> java.util.stream.Stream<T> stream(java.util.Spliterator<? extends T> input) {
+            return java.util.stream.StreamSupport.stream(
+                map(input, x -> (java.util.Spliterator<T>) x), false).onClose(() -> {});
+        }
+        """,
+    )
+    yield invalid(
+        "functional-collector-incompatible-input",
+        "cant.apply.symbol",
+        """
+        static <T> void use(java.util.function.Supplier<T> source, java.util.function.Consumer<T> sink) {}
+        void test() { use(() -> 1, (String text) -> {}); }
         """,
     )
 

@@ -37,17 +37,24 @@ impl Symbols<'_> {
     // Class<T> fixes T by equality and Class<? super T> can narrow
     // its upper bound. Class<? extends T> contributes only a lower bound,
     // which must not replace an already compatible result target.
-    pub(super) fn constrain_arguments(
+    pub(super) fn constrain_arguments<'a>(
         &mut self,
         reader: &mut Signature<'_>,
         variables: &Variables<'_>,
-        args: &[Ty],
-        lower: Vec<(String, Ty)>,
+        args: impl Iterator<Item = &'a Ty>,
+        signature: &str,
+        mut lower: Vec<(String, Ty)>,
         at: Node<'_>,
     ) -> Result<()> {
+        if let ReadMode::ResultLower(result) = &mut reader.mode {
+            lower.append(result);
+            reader.mode = ReadMode::Infer;
+        }
         if lower.is_empty()
             && !reader.rest.split_once(')').is_some_and(|(params, _)| {
-                params.contains('<') || (args.len() > 1 && params.matches('T').nth(1).is_some())
+                params.contains('<')
+                    || (args.size_hint().0 > 1 && params.matches('T').nth(1).is_some())
+                    || (params.starts_with('T') && !reader.bindings.is_empty())
             })
         {
             return Ok(());
@@ -71,24 +78,20 @@ impl Symbols<'_> {
             {
                 direct.push((name, actual));
             }
-            // A non-generic class (including an anonymous one) may fix the
-            // arguments of an inherited interface. A generic subclass may
-            // even reorder them. Infer from the matching supertype (§18.2.3).
-            let projected;
-            let hint = if input.rest.starts_with('L') && arg.class_name().is_some() {
-                let formal = Signature::new(input.rest).read(None, 0).at(at)?;
-                if !formal.arguments().is_empty() && formal.class_name() != arg.class_name() {
-                    let owner = formal.class_name().at(at)?;
-                    projected =
-                        Ty::Applied(owner.into(), self.supertype_arguments(arg, owner, at)?);
-                    Some(&projected)
-                } else {
-                    Some(arg)
-                }
-            } else {
-                None
-            };
+            let projected =
+                self.project_constraint(formal, actual, input.rest.len() - formal.len(), at)?;
+            let hint = projected
+                .as_ref()
+                .or_else(|| formal.starts_with('L').then_some(arg));
             input.read(hint, 0).at(at)?;
+        }
+        // Equality M = TreeMap<K,V> also fixes the invariant arguments
+        // of a bound M extends Map<A,B>, before solving lower bounds.
+        if signature
+            .split_once('(')
+            .is_some_and(|(header, _)| header.matches('<').nth(1).is_some())
+        {
+            self.incorporate_bounds(&mut input, variables, signature, at)?;
         }
         let ReadMode::Constraints { upper, lower } = input.mode else {
             unreachable!("argument constraints");
@@ -106,7 +109,7 @@ impl Symbols<'_> {
             .chain(input.bindings.iter().map(|(n, t)| (n.as_str(), t)))
         {
             if let Some(target) = reader.bindings.get(name)
-                && !target.arguments().is_empty()
+                && (!target.arguments().is_empty() || matches!(target, Ty::Array(_)))
                 && variables.iter().any(|(key, _)| *key == name)
                 && !self.assignable(arg, target, at)?
             {
@@ -140,6 +143,45 @@ impl Symbols<'_> {
             }
         }
         Ok(())
+    }
+
+    // A non-generic class (including an anonymous one) may fix the
+    // arguments of an inherited interface. A generic subclass may
+    // even reorder them. Infer from the matching supertype (§18.2.3).
+    fn project_constraint(
+        &mut self,
+        formal: &str,
+        actual: &Ty,
+        rank: usize,
+        at: Node<'_>,
+    ) -> Result<Option<Ty>> {
+        if !formal.starts_with('L') || actual.class_name().is_none() {
+            return Ok(None);
+        }
+        let pattern = Signature::new(formal).read(None, 0).at(at)?;
+        let nested = pattern
+            .arguments()
+            .iter()
+            .any(|t| matches!(t, Ty::Extends(b) if !b.arguments().is_empty()));
+        if pattern.arguments().is_empty()
+            || (!nested && pattern.class_name() == actual.class_name())
+        {
+            return Ok(None);
+        }
+        let owner = pattern.class_name().at(at)?;
+        let mut slots = self.supertype_arguments(actual, owner, at)?;
+        // For ? extends F<T>, reduce CAP <: F<T> using the
+        // captured upper bound. Invariant slots keep CAP itself.
+        for (slot, pattern) in slots.iter_mut().zip(pattern.arguments()) {
+            if let Ty::Extends(bound) = pattern
+                && !bound.arguments().is_empty()
+                && self.read_bounds(slot).is_some()
+                && let Some(projected) = self.supertype(slot, bound.class_name().at(at)?, at)?
+            {
+                *slot = projected;
+            }
+        }
+        Ok(Some(Ty::Applied(owner.into(), slots).array(rank, at)?))
     }
 
     fn constrain_upper(
@@ -180,7 +222,9 @@ impl Symbols<'_> {
                 candidate = Ty::Class("java/lang/RuntimeException".into());
             }
             for bound in bounds {
-                if matches!(candidate, Ty::Variable(..)) && matches!(bound, Ty::Class(_)) {
+                if matches!(candidate, Ty::Variable(..))
+                    && matches!(bound, Ty::Class(_) | Ty::Variable(..))
+                {
                     candidate = self.common_upper(candidate, bound.clone(), at)?;
                 }
             }
@@ -415,6 +459,20 @@ impl Symbols<'_> {
                 .or_insert_with(|| Ty::Class(wrapper.into()));
         }
         self.incorporate_bounds(reader, &variables, sig, at)?;
+        // The receiver or a different argument can have fixed C after
+        // the first read of <C, K extends C>. Resolve that dependency
+        // before defaulting K to Object in an applicability check.
+        let mut variables = variables;
+        if variables.len() > 1
+            && variables
+                .iter()
+                .any(|(name, _)| !reader.bindings.contains_key(*name))
+            && !reader.bindings.is_empty()
+        {
+            let saved = std::mem::replace(&mut reader.rest, sig);
+            variables = reader.declarations().at(at)?;
+            reader.rest = saved;
+        }
         let mut free = Vec::new();
         let parameterized = sig
             .split_once('(')
@@ -481,6 +539,23 @@ impl Symbols<'_> {
         Ok(())
     }
 
+    fn spread_hint(&mut self, tail: &[Ty], component: &Ty, at: Node<'_>) -> Result<Ty> {
+        // At the signature boundary a spread call has a single array
+        // parameter, including when no trailing arguments were supplied.
+        let mut elements = tail.iter().filter(|arg| **arg != Ty::Null);
+        let mut element = elements.next().unwrap_or(component).clone();
+        for arg in elements {
+            if element != *arg {
+                if element.kind() != Kind::Ref || arg.kind() != Kind::Ref {
+                    element = component.clone();
+                    break;
+                }
+                element = self.join_reference(&element, arg, at)?;
+            }
+        }
+        Ok(Ty::Array(Box::new(element)))
+    }
+
     pub(super) fn specialize_to(
         &mut self,
         owner: &str,
@@ -502,19 +577,32 @@ impl Symbols<'_> {
             || self.unchecked_invocation(sig, args, spread.as_ref().map(|(n, _)| *n), at)?;
         // Unchecked applicability disables target-type inference (§18.5.2).
         // Argument constraints still contribute to the inferred erasure.
-        let site = if unchecked {
-            Inference {
-                target: None,
-                ..site
-            }
-        } else {
-            site
+        let site = Inference {
+            target: site.target.filter(|_| !unchecked),
+            ..site
         };
         let (mut reader, variables) = self.method_signature(owner, sig, site, at)?;
         let fixed = spread.as_ref().map_or(args.len(), |(n, _)| *n);
         let (fixed_args, tail) = args.split_at(fixed);
+        // Variable arity contributes one array constraint, including
+        // when the same T appears in both (T head, T... rest).
+        let hint = if let Some((_, component)) = spread {
+            Some(self.spread_hint(tail, component, at)?)
+        } else {
+            None
+        };
+        let operands = fixed_args
+            .iter()
+            .chain(hint.as_ref().filter(|_| !tail.is_empty() && fixed > 0));
         if site.explicit.is_empty() && !variables.is_empty() {
-            self.constrain_arguments(&mut reader, &variables, fixed_args, Vec::new(), at)?;
+            self.constrain_arguments(
+                &mut reader,
+                &variables,
+                operands.clone(),
+                sig,
+                Vec::new(),
+                at,
+            )?;
         }
         // A target Box<? super X> contributes a lower bound alongside
         // constructor arguments. An invariant nested argument can instead
@@ -523,7 +611,7 @@ impl Symbols<'_> {
             && site
                 .receiver
                 .iter()
-                .any(|t| matches!(t, Ty::Wildcard | Ty::Super(_)))
+                .any(|t| matches!(t, Ty::Wildcard | Ty::Super(_) | Ty::Extends(_)))
         {
             let class_sig = self.get(owner, at)?.signature.as_ref().at(at)?.clone();
             let mut class_vars = Signature::new(&class_sig).declarations().at(at)?;
@@ -546,7 +634,7 @@ impl Symbols<'_> {
             class_vars.retain(|(name, _)| {
                 !reader.bindings.contains_key(*name) && !variables.iter().any(|(n, _)| n == name)
             });
-            self.constrain_arguments(&mut reader, &class_vars, fixed_args, lower, at)?;
+            self.constrain_arguments(&mut reader, &class_vars, operands, &class_sig, lower, at)?;
         }
         for arg in fixed_args {
             let required = reader
@@ -555,21 +643,7 @@ impl Symbols<'_> {
             self.require_argument(arg, &required, at)?;
         }
         if let Some((_, component)) = spread {
-            // At the signature boundary a spread call has a single array
-            // parameter, including when no trailing arguments were supplied.
-            let mut elements = tail.iter().filter(|arg| **arg != Ty::Null);
-            let mut element = elements.next().unwrap_or(component).clone();
-            for arg in elements {
-                if element != *arg {
-                    if element.kind() != Kind::Ref || arg.kind() != Kind::Ref {
-                        element = component.clone();
-                        break;
-                    }
-                    element = self.join_reference(&element, arg, at)?;
-                }
-            }
-            let hint = Ty::Array(Box::new(element));
-            let Some(Ty::Array(required)) = reader.read(Some(&hint), 0) else {
+            let Some(Ty::Array(required)) = reader.read(hint.as_ref(), 0) else {
                 return Err(error(at, "invalid generic variable-arity parameter"));
             };
             for arg in tail {

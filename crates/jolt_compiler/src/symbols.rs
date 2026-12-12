@@ -789,8 +789,8 @@ impl Symbols<'_> {
         {
             return Ok(ty.with_owner(outer_ty));
         }
-        let generic = self.raw_receiver(&outer, &[], at)?;
-        if !generic && qualifier.is_none() && self.implicit_owner(&outer).is_none() {
+        let generic = self.raw_member(&outer, &[], None, at)?;
+        if !generic && qualifier.is_none() {
             return Ok(ty);
         }
         // A simple name may be inherited. Project the lexical receiver onto
@@ -824,26 +824,20 @@ impl Symbols<'_> {
         if raw {
             return Ok(ty);
         }
-        let projected = if let Some(receiver) = qualifier {
-            if receiver.class_name() == Some(&outer) && receiver.enclosing_type().is_some() {
-                return Ok(ty.with_owner(receiver));
-            }
-            self.supertype_arguments(&receiver, &outer, at)?
-        } else {
-            vec![]
-        };
-        if projected.is_empty() && !generic {
-            return Ok(ty);
+        // An inherited member can be declared by a non-generic class
+        // that itself has a parameterized owner, e.g. Outer<T>.Base.Item.
+        if let Some(receiver) = qualifier
+            && let Some(projected) = self.supertype(&receiver, &outer, at)?
+            && !matches!(projected, Ty::Class(_))
+        {
+            return Ok(ty.with_owner(projected));
         }
-        if projected.is_empty() {
-            // The diamond still supplies type arguments even though
-            // inference has not populated them yet (JLS §4.8).
-            if args.is_some() {
-                return Err(error(at, "type arguments on a member of a raw type"));
-            }
-            return Ok(ty);
+        // The diamond still supplies type arguments even though
+        // inference has not populated them yet (JLS §4.8).
+        if generic && args.is_some() {
+            return Err(error(at, "type arguments on a member of a raw type"));
         }
-        Ok(ty.with_owner(Ty::Applied(outer, projected)))
+        Ok(ty)
     }
 
     pub(super) fn applied_type(
@@ -978,7 +972,7 @@ impl Symbols<'_> {
                 Ty::Super(inner) => self.widening(lower, inner, at, false),
                 _ => self.widening(lower, actual, at, false),
             },
-            _ => Ok(false),
+            _ => Ok(crate::validate::same_parameter(actual, required)),
         }
     }
 

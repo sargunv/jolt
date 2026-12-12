@@ -16,7 +16,7 @@ use crate::{
 use jolt_classfile::{Code, Field, Invoke, Kind, Op, TypeTarget, access};
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 
 /// A nested invocation can supply a type, require a target before its
 /// lambda arguments are checked, or offer no information to the caller.
@@ -1078,8 +1078,13 @@ impl<'s> Body<'s, '_, '_> {
                     self.code.emit(Op::Dup);
                 }
                 if let Some(v) = &r.member.constant
-                    && is_static
+                    && r.member.access & access::FINAL != 0
                 {
+                    // Inlining a constant variable (§13.1) still evaluates
+                    // the receiver and must preserve its null check (§15.11.1).
+                    if !is_static {
+                        crate::inner::discard_qualifier(&mut self.code);
+                    }
                     self.code.constant(literals::constant(v));
                 } else {
                     if let Some(outer) = accessor {
@@ -1314,45 +1319,6 @@ impl<'s> Body<'s, '_, '_> {
         }
     }
 
-    fn receiver_arguments<'a>(
-        &mut self,
-        receiver: &'a Receiver,
-        owner: &str,
-        at: Node<'_>,
-    ) -> Result<std::borrow::Cow<'a, [Ty]>> {
-        use std::borrow::Cow;
-        let mut args = match receiver {
-            Receiver::Implicit | Receiver::Enclosing(_) => {
-                Cow::Owned(self.symbols.implicit_arguments(owner))
-            }
-            Receiver::OuterSuper { outer, .. } => Cow::Owned(self.symbols.supertype_arguments(
-                &self.this_type(outer),
-                owner,
-                at,
-            )?),
-            Receiver::Super | Receiver::InterfaceSuper(_) => Cow::Owned(
-                self.symbols
-                    .supertype_arguments(&self.this_type(&self.class.name), owner, at)?,
-            ),
-            Receiver::Value(Ty::Variable(name, _)) => {
-                Cow::Owned(self.symbols.bound_arguments(self.class.unit, name, at)?)
-            }
-            Receiver::Value(t) => Cow::Borrowed(t.arguments()),
-            Receiver::Type(_) | Receiver::TypeVariable(..) | Receiver::Imported(_) => {
-                Cow::Borrowed(&[][..])
-            }
-        };
-        // Target typing and final applicability must share one capture
-        // for this receiver, including uses of it inside a SAM signature.
-        if args
-            .iter()
-            .any(|arg| matches!(arg, Ty::Wildcard | Ty::Extends(_) | Ty::Super(_)))
-        {
-            self.symbols.capture_parameters(owner, args.to_mut(), at)?;
-        }
-        Ok(args)
-    }
-
     fn secondary_receiver(
         &mut self,
         receiver: &Receiver,
@@ -1436,19 +1402,53 @@ impl<'s> Body<'s, '_, '_> {
         let secondary = self.secondary_receiver(receiver, name, at)?;
         let receiver = secondary.as_ref().unwrap_or(receiver);
         let owner = self.owner(receiver, at)?.to_owned();
-        let type_args = self.receiver_arguments(receiver, &owner, at)?;
+        // A super call can specialize both the member's own arguments
+        // and those of its declaring instance, e.g. Outer<T>.Base<U>.
+        let projected;
+        let outer;
+        let (mut type_args, enclosing) = match receiver {
+            Receiver::Implicit | Receiver::Enclosing(_) => {
+                outer = self.symbols.implicit_owner(&owner);
+                (
+                    Cow::Owned(self.symbols.implicit_arguments(&owner)),
+                    outer.as_ref(),
+                )
+            }
+            Receiver::Super | Receiver::InterfaceSuper(_) | Receiver::OuterSuper { .. } => {
+                let this = match receiver {
+                    Receiver::OuterSuper { outer, .. } => outer,
+                    _ => &self.class.name,
+                };
+                projected = self
+                    .symbols
+                    .supertype(&self.this_type(this), &owner, at)?
+                    .at(at)?;
+                (
+                    Cow::Borrowed(projected.arguments()),
+                    projected.enclosing_type(),
+                )
+            }
+            Receiver::Value(Ty::Variable(name, _)) => (
+                Cow::Owned(self.symbols.bound_arguments(self.class.unit, name, at)?),
+                None,
+            ),
+            Receiver::Value(t) => (Cow::Borrowed(t.arguments()), t.enclosing_type()),
+            Receiver::Type(_) | Receiver::TypeVariable(..) | Receiver::Imported(_) => {
+                (Cow::Borrowed(&[][..]), None)
+            }
+        };
+        // Target typing and final applicability must share one capture
+        // for this receiver, including uses of it inside a SAM signature.
+        if type_args
+            .iter()
+            .any(|arg| matches!(arg, Ty::Wildcard | Ty::Extends(_) | Ty::Super(_)))
+        {
+            self.symbols
+                .capture_parameters(&owner, type_args.to_mut(), at)?;
+        }
         let explicit = self
             .symbols
             .invocation_types(self.class.unit, explicit, at)?;
-        let outer;
-        let enclosing = match receiver {
-            Receiver::Value(t) => t.enclosing_type(),
-            Receiver::Implicit | Receiver::Enclosing(_) => {
-                outer = self.symbols.implicit_owner(&owner);
-                outer.as_ref()
-            }
-            _ => None,
-        };
         let site = Inference {
             receiver: &type_args,
             enclosing,

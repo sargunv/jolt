@@ -309,6 +309,11 @@ impl Declaration<'_> {
 
 pub(super) fn check_qualifier(code: &mut Code) {
     code.emit(Op::Dup);
+    discard_qualifier(code);
+}
+
+/// Consume an evaluated instance qualifier, throwing if it was null.
+pub(super) fn discard_qualifier(code: &mut Code) {
     code.invoke(
         Invoke::Static,
         "java/util/Objects",

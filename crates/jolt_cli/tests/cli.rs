@@ -508,6 +508,65 @@ fn compile_package_without_java_on_path() {
     }
 }
 
+/// JLS §13.1 and §13.4.9. Replace only the library. An unchanged client
+/// retains inlined instance constants and observes updated nonconstants.
+#[test]
+fn compile_instance_constants_across_library_replacement() {
+    for jolt_library in [true, false] {
+        let project = Project::new(&[(
+            "Client.java",
+            r#"class Client {
+                public static void main(String[] args) {
+                    Lib lib = new Lib();
+                    System.out.println(lib.value + "/" + lib.text + "/" + lib.dynamic);
+                }
+            }"#,
+        )]);
+        let run = |program: &str, args: &[&str]| {
+            let output = Command::new(program)
+                .current_dir(project.dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{program} {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        fs::create_dir(project.dir.path().join("out")).unwrap();
+        let compile = |source, jolt| {
+            if jolt {
+                run(
+                    env!("CARGO_BIN_EXE_jolt"),
+                    &["compile", "-d", "out", "--classpath", "out", source],
+                );
+            } else {
+                run("javac", &["-d", "out", "-classpath", "out", source]);
+            }
+        };
+        let library = |version| {
+            project.write(
+                "Lib.java",
+                &format!(
+                    r#"public class Lib {{
+                        public final int value = {version};
+                        public final String text = "v{version}";
+                        public final int dynamic = Integer.parseInt("{version}");
+                    }}"#
+                ),
+            );
+            compile("Lib.java", jolt_library);
+        };
+        library(1);
+        compile("Client.java", !jolt_library);
+        library(2);
+        let output = run("java", &["-Xverify:all", "-cp", "out", "Client"]);
+        assert_eq!(output.trim(), "1/v1/2", "Jolt library = {jolt_library}");
+    }
+}
+
 /// A constructor call keeps two uninitialized references plus a long and
 /// a double live across a switch expression with an exception handler.
 /// javac 25.0.3 crashes during generation, so check the JLS result directly.

@@ -85,11 +85,17 @@ impl Ty {
         bindings: Option<&HashMap<String, Self>>,
     ) {
         match (self, formal) {
-            (slot @ Self::Class(_), Self::Variable(name, bound))
-                if slot.class_name() == Some(bound) =>
-            {
-                if let Some(bound) = bindings.map_or(Some(formal), |b| b.get(name)) {
-                    slot.clone_from(bound);
+            (slot, Self::Variable(name, bound)) => {
+                // A producer's provisional ? extends bound becomes invariant
+                // when another functional argument fixes the result variable.
+                let current = match &*slot {
+                    Self::Extends(t) if bindings.is_some() => t.as_ref(),
+                    other => other,
+                };
+                if matches!(current, Self::Class(n) if n == bound)
+                    && let Some(input) = bindings.map_or(Some(formal), |b| b.get(name))
+                {
+                    slot.clone_from(input);
                 }
             }
             (Self::Array(t), Self::Array(f))
@@ -219,8 +225,28 @@ impl Symbols<'_> {
         check: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
         let mut variables = Vec::new();
-        for arg in args {
-            let Ty::Variable(name, _) = arg else { continue };
+        // A constraint can expose variables nested in an argument, e.g.
+        // passing Future<C> and Callback<AutoCloseable> to a method with
+        // parameters Future<T>, Callback<? super T> when C has that bound.
+        let mut args = args.into_iter();
+        let mut nested = Vec::new();
+        loop {
+            let indirect = !nested.is_empty();
+            let Some(arg) = nested.pop().or_else(|| args.next()) else {
+                break;
+            };
+            let Ty::Variable(name, _) = arg else {
+                match arg {
+                    Ty::Array(t) | Ty::Extends(t) | Ty::Super(t) => nested.push(t.as_ref()),
+                    Ty::Applied(_, args) => nested.extend(args),
+                    Ty::Inner(_, inner) => {
+                        nested.push(&inner.owner);
+                        nested.extend(&inner.arguments);
+                    }
+                    _ => {}
+                }
+                continue;
+            };
             if name.contains('#') || self.captures.read_bounds(name).is_some() {
                 continue;
             }
@@ -233,14 +259,17 @@ impl Symbols<'_> {
             let Some((list, _)) = declared_bounds(parameter)? else {
                 continue;
             };
-            // A single non-generic bound is already represented by erasure.
+            // Member lookup on a direct argument needs its parameterized
+            // first bound. For nested arguments only install intersection
+            // bounds, keeping recursive arguments like Enum<K> invariant.
             if let Some(j::TypeBound::ClassType(c)) = list.bounds()
-                && !c
-                    .segments()
-                    .at(at)?
-                    .elements()
-                    .filter_map(item)
-                    .any(|segment| segment.type_arguments().is_some())
+                && (indirect
+                    || !c
+                        .segments()
+                        .at(at)?
+                        .elements()
+                        .filter_map(item)
+                        .any(|segment| segment.type_arguments().is_some()))
             {
                 continue;
             }
@@ -340,6 +369,9 @@ enum ReadMode {
     // A wildcard target contributes an inequality. Resolve an exact
     // occurrence of the same variable first (JLS §18.2.3).
     Target(Vec<(String, Ty)>),
+    // A target such as Predicate<? super K> contributes K <: T. Keep
+    // it separate from equality until the operands have been attributed.
+    ResultLower(Vec<(String, Ty)>),
     References {
         names: std::collections::HashSet<String>,
         dependent: bool,
@@ -542,12 +574,12 @@ impl<'a> Signature<'a> {
             (ReadMode::Target(_), "T", Some(Ty::Extends(bound))) if matches!(bound.as_ref(), Ty::Class(name) if name == "java/lang/Object") => {
                 None
             }
-            (ReadMode::Target(ranges), "T", Some(Ty::Super(bound) | Ty::Extends(bound))) => {
+            (ReadMode::Target(ranges), "T", Some(Ty::Super(_) | Ty::Extends(_))) => {
                 let (name, _) = self.rest.split_once(';')?;
-                ranges.push((name.into(), *bound.clone()));
+                ranges.push((name.into(), hint?.clone()));
                 None
             }
-            (ReadMode::Constraints { lower, .. }, "+", arg) => {
+            (ReadMode::Constraints { lower, .. }, "+", arg) if self.rest.starts_with('T') => {
                 if let Some(arg) = arg
                     && *arg != Ty::Null
                     && let Some((name, _)) =
@@ -559,7 +591,9 @@ impl<'a> Signature<'a> {
             }
             (ReadMode::Constraints { upper, .. }, "-", Some(arg)) if self.rest.starts_with('T') => {
                 let (name, _) = self.rest[1..].split_once(';')?;
-                upper.push((name.into(), arg.clone()));
+                if *arg != Ty::Null {
+                    upper.push((name.into(), arg.clone()));
+                }
                 None
             }
             _ => hint,
@@ -1185,9 +1219,19 @@ impl Symbols<'_> {
             && !target.arguments().is_empty()
         {
             let projected = self.supertype_arguments(&declaration, name, at)?;
-            for (formal, actual) in projected.iter().zip(target.arguments()) {
+            // An inherited argument can contain the variable below
+            // another type constructor, e.g. Range<T> extends Box<List<T>>.
+            // Follow equal constructors only. Every pair is visited once.
+            let mut pending: Vec<_> = projected.iter().zip(target.arguments()).collect();
+            while let Some((formal, actual)) = pending.pop() {
                 if let Some(index) = variables.iter().position(|arg| arg == formal) {
                     args[index] = actual.clone();
+                } else if !formal.arguments().is_empty()
+                    && formal.class_name() == actual.class_name()
+                {
+                    pending.extend(formal.arguments().iter().zip(actual.arguments()));
+                } else if let (Ty::Array(f), Ty::Array(a)) = (formal, actual) {
+                    pending.push((f, a));
                 }
             }
         }
@@ -1202,12 +1246,10 @@ impl Symbols<'_> {
     ) -> Result<Vec<Ty>> {
         let mut args = self.projected_arguments(owner, target, at)?;
         for arg in &mut args {
-            if let Ty::Extends(upper) = arg {
-                *arg = if matches!(&**upper, Ty::Class(n) if n == "java/lang/Object") {
-                    Ty::Wildcard
-                } else {
-                    *upper.clone()
-                };
+            if let Ty::Extends(upper) = arg
+                && matches!(&**upper, Ty::Class(n) if n == "java/lang/Object")
+            {
+                *arg = Ty::Wildcard;
             }
         }
         Ok(args)
@@ -1229,7 +1271,7 @@ impl Symbols<'_> {
             .into_iter()
             .zip(receiver)
         {
-            let ty = if let Ty::Super(lower) = constraint {
+            let ty = if let Ty::Super(lower) | Ty::Extends(lower) = constraint {
                 bindings.get(name).unwrap_or(lower).clone()
             } else if *constraint != Ty::Wildcard {
                 constraint.clone()
@@ -1346,7 +1388,7 @@ impl Symbols<'_> {
                 .parameters()
                 .ok_or_else(|| unsupported(at, "generic bounds"))?;
             for (name, ty) in names.into_iter().zip(site.receiver) {
-                if !site.diamond || !matches!(ty, Ty::Wildcard | Ty::Super(_)) {
+                if !site.diamond || !matches!(ty, Ty::Wildcard | Ty::Super(_) | Ty::Extends(_)) {
                     reader.bindings.insert(name.to_owned(), ty.clone());
                 }
             }
@@ -1354,6 +1396,14 @@ impl Symbols<'_> {
         let failed = || unsupported(at, "generic method signature");
         let mut variables = reader.declarations().ok_or_else(failed)?;
         for (_, bounds) in &mut variables {
+            // A receiver binding substituted into <U extends T> is
+            // already a proper type. Erasing it loses lambda input types.
+            if bounds.len() == 1
+                && !bounds[0].arguments().is_empty()
+                && reader.bindings.values().any(|t| t == &bounds[0])
+            {
+                continue;
+            }
             // An intersection can itself become the target type. Erasing
             // Consumer<String> here would turn its input into Object.
             if bounds.len() > 1 {
@@ -1387,62 +1437,92 @@ impl Symbols<'_> {
             // a result, e.g. <T> T copy(T src, Supplier<T> allocator).
             && (site.functional || !matches!(target, Ty::Class(name) if name == "java/lang/Object"))
         {
-            // Traverse the self-delimiting parameters independently. A nested
-            // generic argument needs its target before its own attribution.
-            let mut output = Signature::new(reader.rest);
-            while !output.eat(')') {
-                output.read(None, 0).ok_or_else(failed)?;
-            }
-            output.mode = ReadMode::Target(Vec::new());
-            output.read(Some(target), 0).ok_or_else(failed)?;
-            if let ReadMode::Target(ranges) = output.mode {
-                for (name, bound) in ranges {
-                    output.bindings.entry(name).or_insert(bound);
+            self.constrain_result(&mut reader, &variables, target, at)?;
+        }
+        Ok((reader, variables))
+    }
+
+    fn constrain_result(
+        &mut self,
+        reader: &mut Signature<'_>,
+        variables: &Variables<'_>,
+        target: &Ty,
+        at: Node<'_>,
+    ) -> Result<()> {
+        let failed = || unsupported(at, "generic method signature");
+        // Traverse the self-delimiting parameters independently. A nested
+        // generic argument needs its target before its own attribution.
+        let mut output = Signature::new(reader.rest);
+        while !output.eat(')') {
+            output.read(None, 0).ok_or_else(failed)?;
+        }
+        output.mode = ReadMode::Target(Vec::new());
+        output.read(Some(target), 0).ok_or_else(failed)?;
+        if let ReadMode::Target(ranges) = output.mode {
+            let mut lower = Vec::new();
+            for (name, bound) in ranges {
+                match bound {
+                    Ty::Super(t) if !output.bindings.contains_key(&name) => {
+                        if let Some((_, bounds)) = variables.iter().find(|(n, _)| *n == name)
+                            && let [upper] = bounds.as_slice()
+                            && !self.assignable(&t, upper, at)?
+                        {
+                            continue;
+                        }
+                        lower.push((name, *t));
+                    }
+                    Ty::Extends(t) => {
+                        output.bindings.entry(name).or_insert(*t);
+                    }
+                    _ => (),
                 }
             }
-            for (name, bounds) in &variables {
-                if let Some(value) = output.bindings.remove(*name) {
-                    // A target for E is only an upper bound. Leave a throws
-                    // variable open for more precise argument constraints.
-                    if self.defaults_to_runtime(reader.rest, name, bounds, Some(&value), at)?
-                        && reader.rest.split_once(')').is_some_and(|(_, result)| {
-                            result
-                                .strip_prefix('T')
-                                .and_then(|ty| ty.split_once(';'))
-                                .is_some_and(|(var, _)| var == *name)
-                        })
-                    {
-                        continue;
+            if !lower.is_empty() {
+                reader.mode = ReadMode::ResultLower(lower);
+            }
+        }
+        for (name, bounds) in variables {
+            if let Some(value) = output.bindings.remove(*name) {
+                // A target for E is only an upper bound. Leave a throws
+                // variable open for more precise argument constraints.
+                if self.defaults_to_runtime(reader.rest, name, bounds, Some(&value), at)?
+                    && reader.rest.split_once(')').is_some_and(|(_, result)| {
+                        result
+                            .strip_prefix('T')
+                            .and_then(|ty| ty.split_once(';'))
+                            .is_some_and(|(var, _)| var == *name)
+                    })
+                {
+                    continue;
+                }
+                // A target List<?> supplies no element constraint on
+                // a result T extends List<T>. Its wildcard must not
+                // replace the recursive variable itself.
+                if !value.arguments().is_empty()
+                    && value.arguments().iter().all(|t| *t == Ty::Wildcard)
+                    && bounds.first().and_then(Ty::class_name) == value.class_name()
+                {
+                    continue;
+                }
+                // An intersection may contain the variable being
+                // inferred (e.g. R extends A & Comparable<? super R>).
+                // Its provisional Object substitution cannot constrain
+                // a source variable. Check the fully substituted bounds
+                // after attributing the arguments (§18.5.2).
+                let deferred =
+                    bounds.len() > 1 && matches!(&value, Ty::Variable(n, _) if !n.contains('#'));
+                let mut valid = true;
+                if !deferred {
+                    for upper in bounds {
+                        valid &= self.assignable(&value, upper, at)?;
                     }
-                    // A target List<?> supplies no element constraint on
-                    // a result T extends List<T>. Its wildcard must not
-                    // replace the recursive variable itself.
-                    if !value.arguments().is_empty()
-                        && value.arguments().iter().all(|t| *t == Ty::Wildcard)
-                        && bounds.first().and_then(Ty::class_name) == value.class_name()
-                    {
-                        continue;
-                    }
-                    // An intersection may contain the variable being
-                    // inferred (e.g. R extends A & Comparable<? super R>).
-                    // Its provisional Object substitution cannot constrain
-                    // a source variable. Check the fully substituted bounds
-                    // after attributing the arguments (§18.5.2).
-                    let deferred = bounds.len() > 1
-                        && matches!(&value, Ty::Variable(n, _) if !n.contains('#'));
-                    let mut valid = true;
-                    if !deferred {
-                        for upper in bounds {
-                            valid &= self.assignable(&value, upper, at)?;
-                        }
-                    }
-                    if valid {
-                        reader.bindings.insert((*name).to_owned(), value);
-                    }
+                }
+                if valid {
+                    reader.bindings.insert((*name).to_owned(), value);
                 }
             }
         }
-        Ok((reader, variables))
+        Ok(())
     }
 
     /// Invariant type arguments in later parameters can supply equality
@@ -1490,8 +1570,29 @@ impl Symbols<'_> {
         } else {
             site.hints
         };
-        if !known.is_empty() && site.explicit.is_empty() && !variables.is_empty() {
-            self.constrain_arguments(&mut reader, &variables, known, Vec::new(), at)?;
+        // In a poly call such as negate(in(values)), a lower bound on
+        // negate's result is still a lower bound on its nested operand.
+        // Don't force in(values) to choose the bound as an exact type.
+        if known.is_empty()
+            && matches!(reader.mode, ReadMode::ResultLower(_))
+            && let Some(target) = site.target
+            && reader
+                .rest
+                .split_once(')')
+                .is_some_and(|(parameters, result)| parameters == result)
+            && reader
+                .rest
+                .strip_prefix('L')
+                .and_then(|s| s.split_once('<'))
+                .is_some_and(|(owner, _)| target.class_name() == Some(owner))
+        {
+            return Ok(target.clone());
+        }
+        if (!known.is_empty() || matches!(reader.mode, ReadMode::ResultLower(_)))
+            && site.explicit.is_empty()
+            && !variables.is_empty()
+        {
+            self.constrain_arguments(&mut reader, &variables, known.iter(), sig, Vec::new(), at)?;
         }
         // As in final invocation inference, read the actual operands after
         // collecting constraints. A lower bound from ? extends T supplies
@@ -1608,7 +1709,7 @@ impl Symbols<'_> {
     pub(super) fn functional_formal(sig: &str, index: usize) -> Option<Ty> {
         let mut reader = Signature::new(sig);
         for (var, bounds) in reader.declarations()? {
-            if let [Ty::Class(bound)] = bounds.as_slice() {
+            if let [Ty::Class(bound) | Ty::Applied(bound, _)] = bounds.as_slice() {
                 reader.bindings.insert(
                     var.into(),
                     Ty::Variable(format!("#inv:{var}"), bound.clone()),

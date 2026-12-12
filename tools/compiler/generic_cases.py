@@ -214,7 +214,133 @@ def nested_inference():
     )
 
 
+def invocation_constraints():
+    yield Case(
+        "infer-capture-constraints",
+        {
+            "Main.java": """
+            import java.util.*;
+            import java.util.concurrent.Callable;
+            import java.util.function.*;
+            import java.util.stream.Collectors;
+            public class Main {
+                static <T> T read(Collection<? extends Callable<T>> inputs) throws Exception {
+                    return inputs.iterator().next().call();
+                }
+                static <T> T relay(Collection<? extends Callable<T>> inputs) throws Exception {
+                    return read(inputs);
+                }
+                static <T> Predicate<T> member(Collection<? extends T> items) {
+                    return items::contains;
+                }
+                static <T> Predicate<T> invert(Predicate<T> p) { return p.negate(); }
+                static <K> Predicate<? super K> absent(Collection<?> values) {
+                    return invert(member(values));
+                }
+                static <T> List<T> all(T first, T... more) {
+                    var values = new ArrayList<T>();
+                    values.add(first);
+                    values.addAll(Arrays.asList(more));
+                    return values;
+                }
+                static <K,V> Map<K,V> index(List<V> items, Comparator<? super K> order,
+                                             Function<? super V,? extends K> key) {
+                    var collector = Collectors.toMap(key, Function.<V>identity(),
+                            (a,b) -> a, () -> new TreeMap<K,V>(order));
+                    return items.stream().collect(collector);
+                }
+                public static void main(String[] args) throws Exception {
+                    Collection<Callable<String>> input = List.of(() -> "ok");
+                    System.out.println(relay(input).length());
+                    Predicate<? super String> test = absent(List.of(1));
+                    System.out.println(test.test("1"));
+                    List<?> a = List.of(1), b = List.of("two");
+                    var lists = all(a, b, a);
+                    System.out.println(lists);
+                    System.out.println(index(List.of("bb", "a"), Integer::compareTo, String::length));
+                }
+            }
+            """
+        },
+    )
+    yield invalid(
+        "infer-capture-invariance",
+        "cant.apply.symbol",
+        """
+        static <T> void pair(java.util.List<? extends java.util.List<T>> lists,
+                             java.util.List<T> items) {}
+        void test(java.util.List<? extends java.util.List<String>> lists,
+                  java.util.List<Object> objects) {
+            pair(lists, objects);
+        }
+        """,
+    )
+    yield invalid(
+        "infer-capture-super-target",
+        "prob.found.req",
+        """
+        static <T> java.util.List<T> same(java.util.List<T> xs) { return xs; }
+        java.util.List<? super Number> test(java.util.List<Integer> ints) {
+            return same(ints);
+        }
+        """,
+    )
+    yield program(
+        "infer-capture-nested-wildcards",
+        """
+        java.util.List<Class<?>> types = java.util.List.of(String.class);
+        java.util.List<Class<? extends Object>> values = types;
+        types = values;
+        System.out.println(types.get(0).getName());
+        System.out.println(new Box<>(java.util.Comparator.naturalOrder()).order != null);
+        """,
+        """
+        static class Box<E> {
+            final java.util.Comparator<? super E> order;
+            Box(java.util.Comparator<? super E> order) { this.order = order; }
+        }
+        """,
+    )
+    yield Case(
+        "invoke-signature-polymorphic",
+        {
+            "Main.java": """
+            import java.lang.invoke.*;
+            public class Main {
+                static void emit(int i, Void v) { System.out.println(i + ":" + v); }
+                public static void main(String[] args) throws Throwable {
+                    var lookup = MethodHandles.lookup();
+                    MethodHandle emit = lookup.findStatic(Main.class, "emit",
+                            MethodType.methodType(void.class, int.class, Void.class));
+                    emit.invokeExact(42, null);
+                    var twice = MethodHandles.identity(long.class);
+                    long value = (long)(twice.invokeExact(30L));
+                    System.out.println(value);
+                    Object result = twice.invoke(4);
+                    System.out.println(result.getClass().getName());
+                    var identity = MethodHandles.identity(Object[].class);
+                    Object[] data = (Object[])identity.invokeExact(new Object[] { "ok" });
+                    System.out.println(data[0]);
+                    VarHandle h = MethodHandles.arrayElementVarHandle(int[].class);
+                    int[] items = {7};
+                    h.setRelease(items, 0, 8);
+                    System.out.println(h.compareAndSet(items, 0, 8, 12));
+                    System.out.println((int)h.getAndAdd(items, 0, 3));
+                    System.out.println((int)h.getAcquire(items, 0));
+                }
+            }
+            """
+        },
+    )
+    yield invalid(
+        "invoke-signature-polymorphic-throws",
+        "unreported.exception.need.to.catch.or.throw",
+        "void test(java.lang.invoke.MethodHandle h) { h.invokeExact(3); }",
+    )
+
+
 def generic_cases():
+    yield from invocation_constraints()
     yield from nested_inference()
     yield from invocation_targets()
     yield program(

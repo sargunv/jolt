@@ -151,10 +151,11 @@ impl<'s> Body<'s, '_, '_> {
             return hints;
         };
         for ((i, &expr), formal) in expressions.iter().enumerate().skip(1).zip(parameters) {
-            if formal
-                .arguments()
-                .iter()
-                .any(|arg| matches!(arg, Ty::Variable(..)))
+            if (matches!(expr, j::Expression::MethodReferenceExpression(_))
+                || formal
+                    .arguments()
+                    .iter()
+                    .any(|arg| matches!(arg, Ty::Variable(..))))
                 && let Ok(Some(ty)) = self.invariant_operand(expr, &formal)
                 && !ty.arguments().is_empty()
                 && ty
@@ -190,6 +191,9 @@ impl<'s> Body<'s, '_, '_> {
                         .class_literal(self.class.unit, literal)?
                         .class_literal_argument();
                     break Ty::Applied("java/lang/Class".into(), vec![arg]);
+                }
+                E::MethodReferenceExpression(r) if projections.is_empty() => {
+                    return self.reference_hint(r, formal);
                 }
                 E::LambdaExpression(l) if projections.is_empty() => {
                     return self.lambda_hint(l, formal);
@@ -471,9 +475,9 @@ impl<'s> Body<'s, '_, '_> {
             },
         )?;
         let crate::symbols::Call {
-            method,
+            mut method,
             params,
-            ret,
+            mut ret,
             spread,
             ..
         } = call;
@@ -489,11 +493,75 @@ impl<'s> Body<'s, '_, '_> {
                 self.check_throw(&exception, at)?;
             }
         }
+        // JVMS §2.9.3. Overload resolution and checked exceptions still
+        // use the declaration. The instruction instead links the original
+        // operand types, with neither boxing nor a synthetic varargs array.
+        let flags = access::NATIVE | access::VARARGS;
+        if method.member.access & flags == flags
+            && matches!(
+                method.owner.as_str(),
+                "java/lang/invoke/MethodHandle" | "java/lang/invoke/VarHandle"
+            )
+            && method
+                .member
+                .descriptor
+                .starts_with("([Ljava/lang/Object;)")
+        {
+            if ret.class_name() == Some("java/lang/Object") {
+                ret = self.polymorphic_result(at)?;
+            }
+            let mut descriptor = String::from("(");
+            let mut code = Code::new();
+            let mut slots = 1;
+            for (arg, fragment) in types.iter().zip(fragments) {
+                slots += if arg.wide() { 2 } else { 1 };
+                if slots > 255 {
+                    return Err(crate::error(
+                        at,
+                        "too many argument slots for method handle",
+                    ));
+                }
+                if *arg == Ty::Null {
+                    descriptor.push_str("Ljava/lang/Void;");
+                } else {
+                    descriptor.push_str(&arg.descriptor());
+                }
+                code.append(fragment);
+            }
+            descriptor.push(')');
+            descriptor.push_str(&ret.descriptor());
+            method.member.descriptor = descriptor;
+            return Ok((method, code, ret));
+        }
         if let Some((_, component)) = &spread {
             self.symbols
                 .check_reference_access(self.class.unit, component, at)?;
         }
         let code = convert_arguments(fragments, types, params, spread, at)?;
         Ok((method, code, ret))
+    }
+
+    /// Only a cast or statement context changes the Object result of
+    /// a signature-polymorphic invocation (JLS §§15.12.3, 15.12.4.2).
+    fn polymorphic_result(&mut self, at: Node<'s>) -> Result<Ty> {
+        let mut context = at.parent();
+        while let Some(node) = context {
+            if j::ParenthesizedExpression::cast(node).is_some() {
+                context = node.parent();
+            } else if let Some(cast) = j::CastExpression::cast(node) {
+                let ty = cast.r#type().at(at)?;
+                if !matches!(ty, j::Type::IntersectionType(_)) {
+                    return self.symbols.ty(self.class.unit, ty);
+                }
+                break;
+            } else if j::ExpressionStatement::cast(node).is_some()
+                || j::StatementExpressionList::cast(node).is_some()
+            {
+                return Ok(Ty::Void);
+            } else {
+                break;
+            }
+        }
+        Ok(Ty::Class("java/lang/Object".into()))
     }
 }

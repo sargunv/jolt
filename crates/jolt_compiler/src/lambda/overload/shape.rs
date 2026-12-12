@@ -10,7 +10,7 @@ use crate::{
     item,
     lambda::statement_expression,
     literals,
-    symbols::{MethodLookup, Symbols, dimensions},
+    symbols::{MethodLookup, Resolved, Symbols, dimensions},
     types::Ty,
     unsupported,
 };
@@ -341,16 +341,26 @@ impl<'s> Body<'s, '_, '_> {
         match expr {
             E::LambdaExpression(l) => {
                 let inputs = self.lambda_bindings(l)?;
-                if inputs.is_empty()
-                    && let Some(o) = l
-                        .body()
-                        .and_then(|b| j::ObjectCreationExpression::cast(b.syntax()))
-                    && o.qualifier().is_none()
-                    && let Some(ty) = o.r#type().and_then(|t| j::Type::cast(t.syntax()))
-                {
+                // A cast fixes nested invariant arguments independently of
+                // the lambda input. A direct result T is only a lower bound.
+                let body = l.body().and_then(|b| E::cast(b.syntax()));
+                let written = match body {
+                    Some(E::ObjectCreationExpression(o))
+                        if inputs.is_empty() && o.qualifier().is_none() =>
+                    {
+                        o.r#type().and_then(|t| j::Type::cast(t.syntax()))
+                    }
+                    Some(E::CastExpression(c)) => c.r#type(),
+                    _ => None,
+                };
+                if let Some(ty) = written {
                     let result = self.symbols.ty(self.class.unit, ty)?;
                     let sam = self.symbols.functional(open, l.syntax())?;
-                    constrain_result(&sam.result, &result, bindings);
+                    if !matches!(body, Some(E::CastExpression(_)))
+                        || matches!(sam.result, Ty::Applied(..))
+                    {
+                        constrain_result(&sam.result, &result, bindings);
+                    }
                 }
                 Ok(if inputs.is_empty() {
                     None
@@ -464,6 +474,44 @@ impl<'s> Body<'s, '_, '_> {
         Ok(Some(Ty::Applied(formal.class_name().at(at)?.into(), args)))
     }
 
+    // A later exact reference can constrain a preceding poly expression,
+    // e.g. map(List.of("a"), String::length). Preserve the formal variance
+    // when the invocation solver reads the resulting input constraints.
+    pub(crate) fn reference_hint(
+        &mut self,
+        reference: j::MethodReferenceExpression<'s>,
+        formal: &Ty,
+    ) -> Result<Option<Ty>> {
+        let at = reference.syntax();
+        let shape = self.reference_shape(reference, &[])?;
+        let Some(inputs) = shape.inputs() else {
+            return Ok(None);
+        };
+        let sam = self.symbols.functional(formal, at)?;
+        if inputs.len() != sam.parameters.len() {
+            return Ok(None);
+        }
+        let mut slots = vec![Ty::Null; formal.arguments().len()];
+        for (parameter, actual) in sam.parameters.iter().zip(inputs) {
+            if !matches!(parameter, Ty::Variable(..)) {
+                continue;
+            }
+            for (slot, arg) in slots.iter_mut().zip(formal.arguments()) {
+                let bound = if let Ty::Super(t) = arg {
+                    t.as_ref()
+                } else {
+                    arg
+                };
+                if parameter == bound {
+                    *slot = actual
+                        .wrapper()
+                        .map_or_else(|| actual.clone(), |w| Ty::Class(w.into()));
+                }
+            }
+        }
+        Ok(Some(Ty::Applied(formal.class_name().at(at)?.into(), slots)))
+    }
+
     fn lambda_result(&mut self, expr: E<'s>, bindings: &[(&'s str, Option<Ty>)]) -> Result<Shape> {
         if functional_operand(expr) {
             // Charge one expression frame per nested function. Shape
@@ -550,6 +598,58 @@ impl<'s> Body<'s, '_, '_> {
         })
     }
 
+    /// Integer.compareTo(Integer) overrides Comparable<T>.compareTo(T).
+    /// For exactness (§15.13.1), count the inherited method in the
+    /// declaration's context, before applying use-site type arguments.
+    fn reference_candidates(
+        &mut self,
+        owner: &str,
+        name: &str,
+        at: Node<'_>,
+    ) -> Result<Vec<Resolved>> {
+        let methods = self
+            .symbols
+            .candidates(MethodLookup::Type(owner), name, at)?;
+        let mut candidates = vec![];
+        let mut seen = std::collections::HashSet::new();
+        let mut declaration = None;
+        for method in methods {
+            if !self.symbols.accessible(&self.class.name, &method, at)? {
+                continue;
+            }
+            let erased = crate::validate::key(&method.member).1;
+            if !seen.insert(erased.to_owned()) {
+                continue;
+            }
+            if method.owner != owner
+                && method
+                    .member
+                    .signature
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with('('))
+                && !candidates.is_empty()
+            {
+                let receiver = match &declaration {
+                    Some(ty) => ty,
+                    None if self.symbols.raw_receiver(owner, &[], at)? => {
+                        declaration.insert(self.symbols.generic_declaration(owner, at)?)
+                    }
+                    None => declaration.insert(Ty::Class(owner.into())),
+                };
+                if let Some(parent) = self.symbols.supertype(receiver, &method.owner, at)? {
+                    let (params, _) = self.symbols.member_signature(&parent, &method.member, at)?;
+                    let mut key = String::from("(");
+                    key.extend(params.iter().map(Ty::descriptor));
+                    if key != erased && seen.contains(&key) {
+                        continue;
+                    }
+                }
+            }
+            candidates.push(method);
+        }
+        Ok(candidates)
+    }
+
     fn reference_shape(
         &mut self,
         r: j::MethodReferenceExpression<'s>,
@@ -586,18 +686,7 @@ impl<'s> Body<'s, '_, '_> {
                 .invocation_types(self.class.unit, r.target_type_arguments(), at)?;
         let raw =
             is_type && matches!(ty, Ty::Class(_)) && self.symbols.raw_receiver(&owner, &[], at)?;
-        let mut seen = std::collections::HashSet::new();
-        let mut candidates = vec![];
-        for m in self
-            .symbols
-            .candidates(MethodLookup::Type(&owner), name, at)?
-        {
-            if self.symbols.accessible(&self.class.name, &m, at)?
-                && seen.insert(crate::validate::key(&m.member).1.to_owned())
-            {
-                candidates.push(m);
-            }
-        }
+        let candidates = self.reference_candidates(&owner, name, at)?;
         // Exactness depends on the number of accessible declarations,
         // before filtering by arity or staticness (§15.13.1).
         let unique = candidates.len() == 1;

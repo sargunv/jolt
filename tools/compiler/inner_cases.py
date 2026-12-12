@@ -5,6 +5,8 @@ from cases import Case, invalid, program
 
 def inner_cases():
     yield from member_qualifiers()
+    yield from instance_constants()
+    yield from inherited_contracts()
     yield Case(
         "inner-protected-type-visibility",
         {
@@ -1235,6 +1237,224 @@ def inner_cases():
             """
         },
         None,
+    )
+
+
+def instance_constants():
+    yield program(
+        "inner-instance-constant-initialization",
+        "new Child();",
+        """
+        static abstract class Parent {
+            Parent() { print(); }
+            abstract void print();
+        }
+        static class Child extends Parent {
+            final long number = 42L;
+            final String text = "hello";
+            final int dynamic = Integer.parseInt("7");
+            void print() {
+                System.out.println(this.number + ":" + this.text + ":" + this.dynamic);
+            }
+        }
+        """,
+    )
+    yield program(
+        "inner-instance-constant-receiver",
+        """
+        System.out.println(receiver(true).number);
+        try { System.out.println(receiver(false).text); }
+        catch (NullPointerException expected) { System.out.println("null"); }
+        System.out.println(receiver(false).shared);
+        System.out.println(calls);
+        """,
+        """
+        static int calls;
+        static class Value {
+            final double number = 2.5;
+            final String text = "constant";
+            static final int shared = 7;
+        }
+        static Value receiver(boolean valid) {
+            calls++;
+            return valid ? new Value() : null;
+        }
+        """,
+    )
+
+
+def inherited_contracts():
+    callback = """
+        interface Box<T> { T get(); }
+        interface Callback<T> { void call(T value); }
+        static <T> void use(Box<T> box, Callback<? super T> cb) {
+            cb.call(box.get());
+        }
+    """
+    yield program(
+        "inner-contract-nested-bound",
+        """
+        test(new Box<AutoCloseable>() {
+            public AutoCloseable get() { return null; }
+        });
+        """,
+        callback
+        + """
+        static <C extends Object & AutoCloseable> void test(Box<C> box) {
+            use(box, new Callback<AutoCloseable>() {
+                public void call(AutoCloseable value) {
+                    System.out.println(value == null);
+                }
+            });
+        }
+        """,
+    )
+    yield invalid(
+        "inner-contract-unrelated-bound",
+        "cant.apply.symbol",
+        callback
+        + """
+        static <C extends Object & AutoCloseable> void test(Box<C> box) {
+            use(box, new Callback<Runnable>() {
+                public void call(Runnable value) {}
+            });
+        }
+        """,
+    )
+    yield program(
+        "inner-contract-member-supertype",
+        """
+        Outer<String> outer = new Outer<>();
+        Source<String> source = outer.new Child().new Cursor();
+        System.out.println(source.read("hello").length());
+        System.out.println(source.getClass().getGenericSuperclass());
+        """,
+        """
+        interface Source<T> { T read(T value); }
+        static class Outer<T> {
+            class Base {
+                class Entry implements Source<T> {
+                    public T read(T value) { return value; }
+                }
+            }
+            class Child extends Base {
+                class Cursor extends Entry implements Source<T> {
+                    @Override public T read(T value) { return super.read(value); }
+                }
+            }
+        }
+        """,
+    )
+    yield invalid(
+        "inner-contract-conflict",
+        "cant.inherit.diff.arg",
+        """
+        interface Item<T> {}
+        class Outer<T> {
+            class Base { class Entry implements Item<T> {} }
+            class Child extends Base {
+                class Cursor extends Entry implements Item<String> {}
+            }
+        }
+        """,
+    )
+    yield program(
+        "inner-contract-qualified-super",
+        """
+        Outer<String> outer = new Outer<>();
+        Outer<String>.Child child = outer.new Child();
+        System.out.println(child.read("simple"));
+        System.out.println(child.new Reader().read("qualified"));
+        """,
+        """
+        static class Outer<T> {
+            class Base {
+                T get(T value) { return value; }
+            }
+            class Child extends Base {
+                T read(T value) { return super.get(value); }
+                class Reader {
+                    T read(T value) { return Child.super.get(value); }
+                }
+            }
+        }
+        """,
+    )
+    yield program(
+        "inner-contract-redeclared-bridge",
+        """
+        Extra<String> value = new Child();
+        System.out.println(value.read());
+        """,
+        """
+        interface Original<T> { Object read(); }
+        interface Extra<T> extends Original<T> { Object read(); }
+        public abstract static class Parent<T> implements Original<T> {
+            public String read() { return "ok"; }
+        }
+        public static class Child extends Parent<String> implements Extra<String> {}
+        """,
+    )
+    yield Case(
+        "inner-contract-visibility-bridge",
+        {
+            "api/Visible.java": """
+                package api;
+                interface Source<T> { T get(); }
+                class Hidden<T> implements Source<T> {
+                    private final T value;
+                    Hidden(T value) { this.value = value; }
+                    public T get() { return value; }
+                }
+                public class Visible<T> extends Hidden<T> {
+                    public Visible(T value) { super(value); }
+                }
+            """
+        },
+        "Client",
+        client="""
+            public class Client extends api.Visible<String> {
+                Client() { super("text"); }
+                public static void main(String[] args) {
+                    System.out.println(new Client().get().length());
+                }
+            }
+        """,
+    )
+    yield invalid(
+        "inner-contract-overload-conflict",
+        "concrete.inheritance.conflict",
+        """
+        static class Base<T> { public void f(T x) {} }
+        static class Parent<U extends Number> extends Base<Integer> {
+            public void f(U x) {}
+        }
+        static class Child extends Parent<Integer> {}
+        """,
+    )
+    yield Case(
+        "inner-contract-binary-overrides",
+        {
+            "Base.java": """
+                public class Base<T> {
+                    public String format(T x) { return "base"; }
+                }
+            """,
+            "NumberBase.java": """
+                public class NumberBase<U extends Number> extends Base<U> {
+                    @Override public String format(U x) { return x.toString(); }
+                }
+            """,
+        },
+        "Client",
+        client="""
+            public class Client extends NumberBase<Integer> {
+                public static void main(String[] args) {
+                    Base<Integer> ref = new Client();
+                    System.out.println(ref.format(42));
+                }
+            }
+        """,
     )
 
 

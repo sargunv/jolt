@@ -27,6 +27,7 @@ struct Choice {
     params: Vec<Ty>,
     result: Ty,
     spread: bool,
+    can_spread: bool,
     generic: Option<String>,
     inputs: HashMap<String, Ty>,
 }
@@ -39,10 +40,10 @@ impl Choice {
             return FunctionalTargets::new(self.params, self.generic);
         };
         for (i, param) in self.params.iter_mut().enumerate() {
-            let Some(open) = Symbols::open_functional_parameter(sig, i, param) else {
+            let Some(formal) = Symbols::functional_formal(sig, i) else {
                 continue;
             };
-            param.substitute_functional(&open, Some(&self.inputs));
+            param.substitute_functional(&formal, Some(&self.inputs));
         }
         FunctionalTargets::new(self.params, self.generic)
     }
@@ -73,6 +74,17 @@ impl Symbols<'_> {
         let arity = expressions.len();
         let mut choices = vec![];
         for method in self.candidates(lookup, name, at)? {
+            if !site.explicit.is_empty()
+                && let Some((n, _)) = method
+                    .member
+                    .signature
+                    .as_deref()
+                    .and_then(crate::generics::parameter_shape)
+                && n != 0
+                && n != site.explicit.len()
+            {
+                continue;
+            }
             if !self.accessible(lookup.caller(caller), &method, at)? {
                 continue;
             }
@@ -128,6 +140,7 @@ impl Symbols<'_> {
                 params,
                 result,
                 spread,
+                can_spread: varargs && !spread,
                 inputs: HashMap::new(),
                 generic: self.functional_signature(owner, method.member.signature, site, at)?,
             });
@@ -393,6 +406,18 @@ impl Symbols<'_> {
         shapes: &[Shape],
         at: Node<'_>,
     ) -> Result<Option<Applicable>> {
+        // A final ordinary operand can supply one vararg even when the
+        // argument and parameter counts match (§15.12.2.4). Prefer an
+        // array argument whenever fixed-arity invocation applies.
+        if choice.can_spread
+            && let Some(Shape::Argument(Some(actual))) = shapes.last()
+            && let Some(last) = choice.params.last_mut()
+            && !self.convertible(actual, last, at)?
+            && let Ty::Array(element) = last
+        {
+            *last = (**element).clone();
+            choice.spread = true;
+        }
         let mut phase = if choice.spread {
             Phase::Varargs
         } else {
@@ -418,7 +443,11 @@ impl Symbols<'_> {
                 && let Some(inputs) = shape.inputs()
                 && let Some(open) = Self::open_functional_parameter(sig, i, target)
             {
-                self.infer_inputs(inputs, &open, target, &mut choice.inputs, at)?
+                match self.infer_inputs(inputs, &open, target, &mut choice.inputs, at) {
+                    Ok(declared) => declared,
+                    Err(e) if e.kind == crate::DiagnosticKind::Error => return Ok(None),
+                    Err(e) => return Err(e),
+                }
             } else {
                 None
             };

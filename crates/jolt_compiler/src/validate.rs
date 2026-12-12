@@ -345,6 +345,30 @@ fn bridge_parameters<'a>(
         .collect()
 }
 
+fn class_implementation<'a>(group: &[&'a Inherited]) -> Option<&'a Inherited> {
+    // A visibility bridge has an erased descriptor and no generic
+    // signature. Its target still defines the source-level contract.
+    let nearest = group
+        .iter()
+        .copied()
+        .filter(|m| !m.interface)
+        .min_by_key(|m| m.member.access & a::BRIDGE)?;
+    // A binary bridge may delegate to an abstract covariant override.
+    // Prefer the source declarations in the nearest class, then choose
+    // a concrete overload when substitution makes two signatures equal.
+    group
+        .iter()
+        .copied()
+        .filter(|m| m.owner == nearest.owner)
+        .min_by_key(|m| {
+            (
+                m.member.access & a::BRIDGE != 0,
+                m.member.access & a::ABSTRACT != 0,
+            )
+        })
+        .filter(|m| m.member.access & a::ABSTRACT == 0)
+}
+
 /// Class declarations take precedence over defaults. For interfaces, a
 /// declaration hides only those from its own ancestors (JLS §8.4.8.4).
 /// Returns the abstract declarations that still require an implementation.
@@ -355,23 +379,7 @@ fn check_inherited<'a>(
     symbols: &mut Symbols<'_>,
     at: Node<'_>,
 ) -> Result<Vec<&'a Inherited>> {
-    let class = group.iter().copied().find(|m| !m.interface);
-    // A binary bridge may delegate to an abstract covariant override.
-    // Prefer the source declarations in the nearest class, then choose
-    // a concrete overload when substitution makes two signatures equal.
-    let implementation = class.and_then(|nearest| {
-        group
-            .iter()
-            .copied()
-            .filter(|m| m.owner == nearest.owner)
-            .min_by_key(|m| {
-                (
-                    m.member.access & a::BRIDGE != 0,
-                    m.member.access & a::ABSTRACT != 0,
-                )
-            })
-            .filter(|m| m.member.access & a::ABSTRACT == 0)
-    });
+    let implementation = class_implementation(group);
     // Only an inherited concrete method implements the interface. An
     // abstract superclass method contributes to the inherited function
     // type and suppresses competing defaults (JLS §8.4.8.4).
@@ -386,6 +394,7 @@ fn check_inherited<'a>(
                 bridges.push(implementation.forward(&contract.member, at)?);
             }
         }
+        let mut inherited = HashSet::new();
         for intf in group.iter().filter(|m| m.interface) {
             if !compatible_parameters(implementation, intf) {
                 return Err(error(
@@ -397,10 +406,18 @@ fn check_inherited<'a>(
                 ));
             }
             implementation.check_contract(intf, symbols, at)?;
-            // A newly implemented interface can introduce a different
-            // erased descriptor even if this class declares no methods.
             if implementation.member.descriptor != intf.member.descriptor
-                && !implementation.inherits_dispatch(intf, superclass, symbols, at)?
+                && implementation.inherits_dispatch(intf, superclass, symbols, at)?
+            {
+                inherited.insert(&intf.member.descriptor);
+            }
+        }
+        // A bridge supplied by the superclass serves every interface
+        // with the same erased descriptor, including redeclarations in
+        // a subinterface implemented here for the first time.
+        for intf in group.iter().filter(|m| m.interface) {
+            if implementation.member.descriptor != intf.member.descriptor
+                && !inherited.contains(&intf.member.descriptor)
                 && !group
                     .iter()
                     .any(|m| !m.interface && m.member.descriptor == intf.member.descriptor)
@@ -428,7 +445,9 @@ fn check_inherited<'a>(
         remaining.push(m);
     }
     if remaining.len() > 1 {
-        if class.is_none() && remaining.iter().any(|m| m.member.access & a::ABSTRACT == 0) {
+        if group.iter().all(|m| m.interface)
+            && remaining.iter().any(|m| m.member.access & a::ABSTRACT == 0)
+        {
             return Err(error(at, "conflicting inherited interface methods"));
         }
         let mut subsignature = false;
@@ -828,7 +847,13 @@ impl Declaration<'_> {
             if parent.owner != other.owner {
                 // The nearer declaration may already have overridden this
                 // method before substitution in the current class.
-                let declaring = symbols.implicit_type(&other.owner);
+                let declaring = if !symbols.source.contains_key(&other.owner)
+                    && symbols.raw_receiver(&other.owner, &[], at)?
+                {
+                    symbols.generic_declaration(&other.owner, at)?
+                } else {
+                    symbols.implicit_type(&other.owner)
+                };
                 let ty = symbols.supertype(&declaring, &parent.owner, at)?.at(at)?;
                 if parent
                     .member
@@ -837,9 +862,15 @@ impl Declaration<'_> {
                     .is_some_and(|s| s.starts_with('('))
                 {
                     let (params, _) = symbols.member_signature(&ty, &parent.member, at)?;
-                    let mut descriptor = String::from("(");
-                    descriptor.extend(params.iter().map(Ty::descriptor));
-                    if descriptor == key(&other.member).1 {
+                    let (overriding, _) =
+                        symbols.member_signature(&declaring, &other.member, at)?;
+                    if same_parameters(&overriding, &params)
+                        || (erased_parameters(&overriding)
+                            && overriding
+                                .iter()
+                                .map(Ty::descriptor)
+                                .eq(params.iter().map(Ty::descriptor)))
+                    {
                         continue;
                     }
                 }
