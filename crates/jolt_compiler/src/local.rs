@@ -380,10 +380,10 @@ impl<'s> Body<'s, '_, '_> {
         if capture.origin == self.class.header.node.id()
             && let Some(local) = self.locals.iter_mut().find(|l| l.name == capture.name)
         {
-            if !local.assigned.is_assigned() || local.reassigned || local.ty != capture.ty {
+            if local.ty != capture.ty {
                 return Err(error(at, format!("unavailable capture {}", capture.name)));
             }
-            local.is_final = true;
+            local.read(at, true)?;
             self.code.load(local.ty.kind(), local.slot);
             return Ok(());
         }

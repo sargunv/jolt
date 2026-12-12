@@ -120,7 +120,12 @@ impl Inherited {
         symbols: &mut Symbols<'_>,
         at: Node<'_>,
     ) -> Result<()> {
-        check_override(&contract.member, &self.member, symbols, at)?;
+        check_override(&contract.member, &self.member, symbols, at).map_err(|mut failure| {
+            if let Some(name) = j::ClassDeclaration::cast(at).and_then(j::ClassDeclaration::name) {
+                failure.offset = name.text_range().start();
+            }
+            failure
+        })?;
         if !return_subtype(self, contract, symbols, at)? {
             return Err(error(
                 at,

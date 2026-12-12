@@ -1554,14 +1554,17 @@ impl Symbols<'_> {
                     && (!self.more_specific(&choices[best], &choices[index], at)?
                         || imported && self.more_specific(&choices[index], &choices[best], at)?)
                 {
-                    return Err(error(at, format!("ambiguous call to {owner}.{name}")));
+                    return Err(crate::diagnostic::invocation(
+                        at,
+                        format!("ambiguous call to {owner}.{name}"),
+                    ));
                 }
             }
             let mut selected = choices.swap_remove(best);
             selected.mixed_dispatch = mixed_dispatch;
             return Ok(selected);
         }
-        Err(error(
+        Err(crate::diagnostic::invocation(
             at,
             format!(
                 "no applicable method {}.{name}({})",

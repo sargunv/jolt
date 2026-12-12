@@ -4,6 +4,70 @@ from cases import Case, invalid, program
 
 
 def conformance():
+    for name, kind, source in [
+        (
+            "lambda",
+            "cant.ref.non.effectively.final.var",
+            """
+            void test(int x) {
+                Runnable job = () -> System.out.println(x);
+                x++;
+            }
+            """,
+        ),
+        (
+            "anonymous",
+            "cant.ref.non.effectively.final.var",
+            """
+            void test(int x) {
+                x++;
+                Runnable job = new Runnable() {
+                    public void run() {
+                        System.out.println(x);
+                    }
+                };
+            }
+            """,
+        ),
+        (
+            "resource",
+            "try.with.resources.expr.effectively.final.var",
+            """
+            void close(AutoCloseable c) throws Exception {
+                try (c) {}
+                c = null;
+            }
+            """,
+        ),
+        (
+            "qualified",
+            "cant.resolve.location.args",
+            """
+            void test() {
+                "string".strip()
+                    .missing();
+            }
+            """,
+        ),
+        (
+            "dimensions",
+            "limit.dimensions",
+            "int " + "[]" * 255 + "\n        [] a;",
+        ),
+        (
+            "mixed",
+            "switch.mixing.case.types",
+            """
+            void test(int n) {
+                switch (n) {
+                    case 1 -> {}
+                    default: break;
+                }
+            }
+            """,
+        ),
+    ]:
+        yield invalid(f"conformance-location-{name}", kind, source)
     methods = """
         static <T> T transform(java.util.function.Function<String, T> fn) {
             return fn.apply("abc");

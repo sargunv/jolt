@@ -57,40 +57,43 @@ pub(super) struct Local<'s> {
     pub assigned: Assignment,
     pub is_final: bool,
     pub(super) blank: bool,
-    pub(super) reassigned: bool,
-    /// A later reassignment invalidates this use, even outside the switch.
-    guard_use: Option<jolt_syntax::TextSize>,
+    finality: Finality,
     pub constant: Option<jolt_classpath::Constant>,
 }
 
+/// A capture, resource or guard may precede the write that invalidates
+/// it. Remember the first use so either order reports the reference.
+enum Finality {
+    Unchanged,
+    Required(jolt_syntax::TextSize),
+    Reassigned,
+}
+
 impl Local<'_> {
-    pub(super) fn read(&mut self, at: Node<'_>, guard_start: Option<u16>) -> Result<()> {
+    pub(super) fn read(&mut self, at: Node<'_>, requires_final: bool) -> Result<()> {
         if !self.assigned.is_assigned() {
             return Err(error(at, format!("{} might not be initialized", self.name)));
         }
-        if guard_start.is_some_and(|start| self.slot < start) && !self.is_final {
-            if self.reassigned {
-                return Err(error(
-                    at,
-                    format!("{} is not effectively final in guard", self.name),
-                ));
+        if requires_final && !self.is_final {
+            match self.finality {
+                Finality::Unchanged => self.finality = Finality::Required(at.text_range().start()),
+                Finality::Reassigned => {
+                    return Err(error(at, format!("{} is not effectively final", self.name)));
+                }
+                Finality::Required(_) => {}
             }
-            self.guard_use.get_or_insert(at.text_range().start());
         }
         Ok(())
     }
 
     pub(super) fn reassign(&mut self, at: Node<'_>) -> Result<()> {
-        if let Some(offset) = self.guard_use {
+        if let Finality::Required(offset) = self.finality {
             return Err(crate::Error {
                 offset,
-                ..error(
-                    at,
-                    format!("{} is not effectively final in guard", self.name),
-                )
+                ..error(at, format!("{} is not effectively final", self.name))
             });
         }
-        self.reassigned = true;
+        self.finality = Finality::Reassigned;
         Ok(())
     }
 }
@@ -283,8 +286,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             ty,
             is_final,
             blank: !assigned,
-            reassigned: false,
-            guard_use: None,
+            finality: Finality::Unchanged,
             assigned: if assigned {
                 Assignment::Always
             } else {

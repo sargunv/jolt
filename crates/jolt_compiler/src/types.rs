@@ -78,7 +78,10 @@ impl Ty {
             rank += 1;
             element = inner;
         }
-        if rank > 255 || self == Self::Void {
+        if rank > 255 {
+            return Err(crate::diagnostic::array_rank(at));
+        }
+        if self == Self::Void {
             return Err(error(at, "invalid array type"));
         }
         for _ in 0..count {

@@ -552,13 +552,7 @@ impl<'s> Body<'s, '_, '_> {
                 continue;
             }
             if let Some(local) = self.locals.iter_mut().find(|l| l.name == name) {
-                if !local.assigned.is_assigned() || local.reassigned {
-                    return Err(error(
-                        body,
-                        format!("{} must be assigned and effectively final", local.name),
-                    ));
-                }
-                local.is_final = true;
+                local.read(t.parent(), true)?;
                 direct.push((
                     t.text_range().start(),
                     Capture {

@@ -1,5 +1,7 @@
 //! Source positions and the boundary between invalid and unsupported input.
-use super::{Error, Source, types::Ty};
+use super::{Error, Node, Source, error, item, types::Ty};
+use jolt_java_syntax as j;
+use jolt_syntax::AstNode;
 use std::{fmt, path::PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +57,39 @@ impl From<Diagnostic> for Error {
             message: d.message,
         }
     }
+}
+
+/// A qualified call can span many lines. Point at the method that
+/// failed resolution, even inside a chain of postfix expressions.
+pub(super) fn invocation(at: Node<'_>, message: String) -> Error {
+    let call =
+        j::QualifiedMethodInvocation::cast(at).or_else(
+            || match j::MethodInvocationExpression::cast(at)?.form()? {
+                j::MethodInvocationFormSyntax::QualifiedMethodInvocation(q) => Some(q),
+                _ => None,
+            },
+        );
+    let mut failure = error(at, message);
+    if let Some(name) = call.and_then(j::QualifiedMethodInvocation::name) {
+        failure.offset = name.element().text_range().start();
+    }
+    failure
+}
+
+/// Report the first excess dimension. A method can split dimensions
+/// across both sides of its name, in which case identify the method.
+pub(super) fn array_rank(at: Node<'_>) -> Error {
+    let mut failure = error(at, "array type exceeds 255 dimensions");
+    if let Some(dim) = j::ArrayType::cast(at)
+        .and_then(j::ArrayType::dimensions)
+        .and_then(|dims| dims.elements().nth(255))
+        .and_then(item)
+    {
+        failure.offset = dim.syntax().text_range().start();
+    } else if let Some(name) = j::MethodDeclaration::cast(at).and_then(j::MethodDeclaration::name) {
+        failure.offset = name.text_range().start();
+    }
+    failure
 }
 
 pub(super) fn encoding(at: super::Node<'_>, failure: jolt_classfile::Error) -> Error {

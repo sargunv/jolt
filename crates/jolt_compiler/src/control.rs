@@ -608,7 +608,7 @@ impl<'s> Body<'s, '_, '_> {
             let label = self.code.label();
             let rule = matches!(entry, j::SwitchEntrySyntax::SwitchRule(_));
             if arrow.replace(rule).is_some_and(|prior| prior != rule) {
-                return Err(error(at, "mixed switch label styles"));
+                return Err(error(entry.syntax(), "mixed switch label styles"));
             }
             let mut add =
                 |case| self.switch_label(case, label, entries.len(), selector, ty, &mut cases);

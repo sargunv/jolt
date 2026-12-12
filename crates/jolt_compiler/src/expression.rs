@@ -790,7 +790,7 @@ impl<'s> Body<'s, '_, '_> {
         let at = expr.syntax();
         let place = self.place(expr)?;
         match &place {
-            Place::Local(i) if !self.locals[*i].reassigned => self.locals[*i].is_final = true,
+            Place::Local(i) => self.locals[*i].read(at, true)?,
             Place::Capture(_) => (),
             Place::Field(r, ..) if r.member.access & access::FINAL != 0 => (),
             _ => return Err(error(at, "resource must be final or effectively final")),
@@ -1013,7 +1013,7 @@ impl<'s> Body<'s, '_, '_> {
             Place::Capture(i) => self.load_capture(*i, at)?,
             Place::Local(i) => {
                 let l = &mut self.locals[*i];
-                l.read(at, self.guard_start)?;
+                l.read(at, self.guard_start.is_some_and(|start| l.slot < start))?;
                 self.code.load(ty.kind(), l.slot);
             }
             Place::Field(r, _, accessor) => {

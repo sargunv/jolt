@@ -429,20 +429,7 @@ impl<'s> Body<'s, '_, '_> {
                 continue;
             };
             let local = &mut self.locals[index];
-            if !local.assigned.is_assigned() {
-                return Err(error(
-                    parent,
-                    format!("{} might not be initialized", local.name),
-                ));
-            }
-            if local.reassigned {
-                return Err(error(
-                    parent,
-                    format!("{} is not effectively final", local.name),
-                ));
-            }
-            // Any subsequent write to this local also invalidates the capture.
-            local.is_final = true;
+            local.read(parent, true)?;
             captured.push(Captured {
                 name,
                 ty: local.ty.clone(),
