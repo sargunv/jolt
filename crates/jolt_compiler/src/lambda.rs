@@ -197,10 +197,10 @@ impl<'s> Body<'s, '_, '_> {
         let sam = self
             .symbols
             .functional(explicit.as_ref().unwrap_or(target), at)?;
-        let locals = self.captures(expr)?;
+        let (locals, constants) = self.captures(expr)?;
         // A nested lambda plus its result invocation consumes six of the
         // 96 body-depth units. Switch to iteration before half are spent.
-        let deferred = if self.lambdas.depth >= 8 && locals.is_empty() {
+        let deferred = if self.lambdas.depth >= 8 && locals.is_empty() && constants.is_empty() {
             self.independent_child(expr, &sam, target)?
         } else {
             None
@@ -250,6 +250,9 @@ impl<'s> Body<'s, '_, '_> {
             self.initializing,
             Some(LambdaContext {
                 captures: &locals,
+                constants: &constants,
+                enclosing: &self.locals,
+                parent: self.lambda_context.as_ref(),
                 infer_result: sam.result.infer_lambda_result(target),
                 finals: self.lambda_context.map_or(&self.finals, |c| c.finals),
                 early: self.early_receiver(),
@@ -376,7 +379,13 @@ impl<'s> Body<'s, '_, '_> {
 
     // Traverse lexical references in source order, including those needed
     // by nested lambdas. A field after a dot is never a local reference.
-    fn captures(&mut self, expr: j::LambdaExpression<'s>) -> Result<Vec<Captured<'s>>> {
+    fn captures(
+        &mut self,
+        expr: j::LambdaExpression<'s>,
+    ) -> Result<(Vec<Captured<'s>>, Vec<usize>)> {
+        if self.locals.is_empty() && self.class.captures.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
         let mut by_name: HashMap<_, _> = self
             .locals
             .iter()
@@ -394,33 +403,14 @@ impl<'s> Body<'s, '_, '_> {
             .map(|(i, c)| (c.name.as_str(), i))
             .collect();
         let mut captured = Vec::new();
-        for token in expr.syntax().tokens() {
-            if token.kind() != K::Identifier.to_raw() {
-                continue;
-            }
-            let name = self.class.unit.text(token);
-            let parent = token.parent();
-            let kind = K::from_raw(parent.kind());
-            if matches!(
-                kind,
-                K::VariableDeclarator
-                    | K::CatchParameter
-                    | K::EnhancedForVariable
-                    | K::LambdaParameter
-            ) {
-                if by_name.contains_key(name) {
-                    return Err(error(parent, format!("lambda redeclares {name}")));
-                }
-                enclosing.remove(name);
-                continue;
-            }
-            if !crate::anonymous::value_reference(parent) {
-                continue;
-            }
+        let mut constants = Vec::new();
+        for (name, parent) in crate::anonymous::free_references(self.class.unit, expr.syntax()) {
             let Some(index) = by_name.get_mut(name) else {
                 if let Some(index) = enclosing.remove(name) {
                     captured.push(Captured {
-                        name,
+                        // A class capture can be shadowed by a lambda local.
+                        // Resolve its uses through the class's lexical index.
+                        name: "_",
                         ty: self.class.captures[index].ty.clone(),
                         source: Capture::Enclosing(index),
                     });
@@ -432,6 +422,10 @@ impl<'s> Body<'s, '_, '_> {
             };
             let local = &mut self.locals[index];
             local.read(parent, true)?;
+            if local.constant.is_some() {
+                constants.push(index);
+                continue;
+            }
             captured.push(Captured {
                 name,
                 ty: local.ty.clone(),
@@ -439,7 +433,7 @@ impl<'s> Body<'s, '_, '_> {
             });
         }
         self.forward_lambda_captures(expr, &mut by_name, &mut captured)?;
-        Ok(captured)
+        Ok((captured, constants))
     }
 
     fn forward_lambda_captures(

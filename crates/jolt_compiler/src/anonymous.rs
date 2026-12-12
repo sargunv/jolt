@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 
 /// An unqualified invocation has a `NameExpression` in the syntax tree,
 /// but its identifier belongs to the method namespace (JLS §6.5).
-pub(super) fn value_reference(node: crate::Node<'_>) -> bool {
+fn value_reference(node: crate::Node<'_>) -> bool {
     j::NameExpression::cast(node).is_some()
         && node
             .parent()
@@ -518,38 +518,17 @@ impl<'s> Body<'s, '_, '_> {
         for name in decl.field_sites.keys() {
             names.remove(name);
         }
-        let mut shadows: HashMap<_, [Option<TextRange>; 3]> = HashMap::new();
         // Constructor arguments and fields follow first use, which need
         // not coincide with the declaration order of the enclosing locals.
-        for t in body.tokens() {
+        for (name, site) in free_references(self.class.unit, body) {
             if names.is_empty() {
                 break;
             }
-            if t.kind() != j::JavaSyntaxKind::Identifier.to_raw() {
+            if !names.remove(name) {
                 continue;
             }
-            let name = self.class.unit.text(t);
-            if !names.contains(name)
-                || shadows.get(name).is_some_and(|ranges| {
-                    ranges.iter().flatten().any(|scope| {
-                        scope.start() <= t.text_range().start()
-                            && t.text_range().end() <= scope.end()
-                    })
-                })
-            {
-                continue;
-            }
-            if !value_reference(t.parent()) {
-                if j::TypePattern::cast(t.parent()).is_some() {
-                    shadows.insert(name, pattern_scopes(t.parent()));
-                } else if let Some(scope) = shadow_scope(t.parent()) {
-                    shadows.insert(name, [Some(scope.text_range()), None, None]);
-                }
-                continue;
-            }
-            names.remove(name);
             // Inherited fields shadow enclosing locals (JLS §6.4.1).
-            if let Some(field) = self.symbols.find_field(base, name, t.parent())?
+            if let Some(field) = self.symbols.find_field(base, name, site)?
                 && field.member.access & a::PRIVATE == 0
                 && (field.member.access & (a::PUBLIC | a::PROTECTED) != 0
                     || crate::symbols::package(&field.owner) == self.class.unit.package)
@@ -557,9 +536,9 @@ impl<'s> Body<'s, '_, '_> {
                 continue;
             }
             if let Some(local) = self.locals.iter_mut().find(|l| l.name == name) {
-                local.read(t.parent(), true)?;
+                local.read(site, true)?;
                 direct.push((
-                    t.text_range().start(),
+                    site.text_range().start(),
                     Capture {
                         name: local.name.into(),
                         lexical: true,
@@ -570,7 +549,10 @@ impl<'s> Body<'s, '_, '_> {
                     },
                 ));
             } else if let Some(index) = self.class.lexical_capture(name) {
-                direct.push((t.text_range().start(), self.class.captures[index].clone()));
+                direct.push((
+                    site.text_range().start(),
+                    self.class.captures[index].clone(),
+                ));
             }
         }
         // Both traversals follow source order. Merge only when a local
@@ -698,6 +680,60 @@ impl CaptureOrder {
     }
 }
 
+/// Lexical free references in source order. Class fields are in scope
+/// throughout their body, including methods written before the field. All
+/// other shadows start at the declaration or on a matching control edge.
+pub(super) fn free_references<'s>(
+    unit: &crate::declarations::Unit<'s>,
+    body: crate::Node<'s>,
+) -> impl Iterator<Item = (&'s str, crate::Node<'s>)> {
+    let hidden = |ranges: &[Option<TextRange>; 3], site: TextRange| {
+        ranges
+            .iter()
+            .flatten()
+            .any(|r| r.start() <= site.start() && site.end() <= r.end())
+    };
+    let mut shadows = HashMap::new();
+    body.descendants().filter_map(move |element| {
+        if let Some(list) = element.as_node().and_then(j::ClassBodyMemberList::cast) {
+            let range = list.syntax().text_range();
+            for field in list
+                .items()
+                .filter_map(|m| j::FieldDeclaration::cast(m.syntax()))
+            {
+                for var in field.declarators()?.elements().filter_map(crate::item) {
+                    let name = unit.text(var.name()?);
+                    let ranges = shadows.entry(name).or_default();
+                    if !hidden(ranges, range) {
+                        *ranges = [Some(range), None, None];
+                    }
+                }
+            }
+        }
+        let t = element.as_token()?;
+        if t.kind() != j::JavaSyntaxKind::Identifier.to_raw() {
+            return None;
+        }
+        let name = unit.text(t);
+        if shadows
+            .get(name)
+            .is_some_and(|ranges| hidden(ranges, t.text_range()))
+        {
+            return None;
+        }
+        let parent = t.parent();
+        if value_reference(parent) {
+            return Some((name, parent));
+        }
+        if j::TypePattern::cast(parent).is_some() {
+            shadows.insert(name, pattern_scopes(parent));
+        } else if let Some(scope) = shadow_scope(parent) {
+            shadows.insert(name, [Some(scope), None, None]);
+        }
+        None
+    })
+}
+
 /// A pattern shadows an enclosing variable on its matching edge (§6.3).
 /// Its short-circuit operands and its branch can be disjoint, as in
 /// `if (!(x instanceof String s) || s.isEmpty()) ... else use(s)`.
@@ -822,28 +858,42 @@ fn guard_exits(statement: j::Statement<'_>) -> bool {
 
 /// A declaration inside an anonymous class can shadow a local at the
 /// creation site. Its scope ends at the enclosing block or parameter body.
-fn shadow_scope(node: crate::Node<'_>) -> Option<crate::Node<'_>> {
+fn shadow_scope(node: crate::Node<'_>) -> Option<TextRange> {
     use j::JavaSyntaxKind as K;
     let scope = match K::from_raw(node.kind()) {
         K::FormalParameter => K::MethodDeclaration,
         K::LambdaParameter => K::LambdaExpression,
         K::CatchParameter => K::CatchClause,
+        K::ResourceVariableDeclaration => {
+            // A resource covers later resources and the try body, but
+            // neither catch nor finally (§6.3).
+            let body = std::iter::successors(node.parent(), |n| n.parent())
+                .find_map(j::TryWithResourcesStatement::cast)?
+                .body()?;
+            return Some(TextRange::new(
+                node.text_range().start(),
+                body.syntax().text_range().end(),
+            ));
+        }
         K::EnhancedForVariable => {
             // The sequence expression still sees the outer variable.
             return Some(
                 j::EnhancedForStatement::cast(node.parent()?)?
                     .body()?
-                    .syntax(),
+                    .syntax()
+                    .text_range(),
             );
         }
         K::VariableDeclarator => K::Block,
         _ => return None,
     };
-    std::iter::successors(node.parent(), |n| n.parent()).find(|n| {
-        n.kind() == scope.to_raw()
-            || scope == K::MethodDeclaration && n.kind() == K::ConstructorDeclaration.to_raw()
-            || scope == K::Block && n.kind() == K::BasicForStatement.to_raw()
-    })
+    std::iter::successors(node.parent(), |n| n.parent())
+        .find(|n| {
+            n.kind() == scope.to_raw()
+                || scope == K::MethodDeclaration && n.kind() == K::ConstructorDeclaration.to_raw()
+                || scope == K::Block && n.kind() == K::BasicForStatement.to_raw()
+        })
+        .map(crate::Node::text_range)
 }
 
 fn qualified(at: crate::Node<'_>) -> bool {

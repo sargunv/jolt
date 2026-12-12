@@ -282,6 +282,9 @@ impl Eval<'_, '_> {
                     return Some((local.ty.clone(), local.constant.clone()?));
                 }
                 if let Some(index) = scope.class.lexical_capture(name) {
+                    if scope.is_static {
+                        return None;
+                    }
                     let c = &scope.class.captures[index];
                     return Some((c.ty.clone(), c.constant.clone()?));
                 }

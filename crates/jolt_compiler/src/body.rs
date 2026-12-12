@@ -69,8 +69,34 @@ enum Finality {
     Reassigned,
 }
 
-impl Local<'_> {
+impl<'s> Local<'s> {
+    fn new(name: &'s str, ty: Ty, slot: u16, is_final: bool, assigned: bool) -> Self {
+        Self {
+            name,
+            slot,
+            ty,
+            is_final,
+            blank: !assigned,
+            finality: Finality::Unchanged,
+            assigned: if assigned {
+                Assignment::Always
+            } else {
+                Assignment::Never
+            },
+            constant: None,
+        }
+    }
+
     pub(super) fn read(&mut self, at: Node<'_>, requires_final: bool) -> Result<()> {
+        if self.ty == Ty::Null {
+            return Err(error(
+                at,
+                format!(
+                    "cannot infer type of self-referencing variable {}",
+                    self.name
+                ),
+            ));
+        }
         if !self.assigned.is_assigned() {
             return Err(error(at, format!("{} might not be initialized", self.name)));
         }
@@ -111,6 +137,9 @@ pub(super) struct LambdaInference {
 #[derive(Clone, Copy)]
 pub(super) struct LambdaContext<'a, 's> {
     pub captures: &'a [crate::lambda::Captured<'s>],
+    pub constants: &'a [usize],
+    pub enclosing: &'a [Local<'s>],
+    pub parent: Option<&'a Self>,
     pub infer_result: bool,
     pub finals: &'a Finals,
     pub early: bool,
@@ -170,7 +199,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         }
         if let Some(context) = lambda_context {
             for capture in context.captures {
-                b.declare(capture.name, capture.ty.clone(), true, true, method.node)?;
+                b.bind_local(capture.name, capture.ty.clone(), true, true, method.node)?;
             }
         }
         for (token, ty, is_final) in &method.params {
@@ -181,6 +210,19 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 true,
                 method.node,
             )?;
+        }
+        // A constant variable is a lexical binding, never a parameter of
+        // the synthetic method. Keep the JVM parameters contiguous.
+        if let Some(context) = lambda_context {
+            for &index in context.constants {
+                let outer = &context.enclosing[index];
+                b.bind_local(outer.name, outer.ty.clone(), true, true, method.node)?;
+                b.locals
+                    .last_mut()
+                    .at(method.node)?
+                    .constant
+                    .clone_from(&outer.constant);
+            }
         }
         let inferred = LambdaInference::default();
         let falls = match method.body {
@@ -267,30 +309,70 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         assigned: bool,
         at: Node<'_>,
     ) -> Result<u16> {
-        // An unnamed variable occupies its own JVM slot. The parser
-        // excludes '_' from expression names, so it never binds a use.
-        if name != "_" && self.locals.iter().any(|l| l.name == name) {
+        self.check_local_name(name, at)?;
+        self.bind_local(name, ty, is_final, assigned, at)
+    }
+
+    fn check_local_name(&self, name: &str, at: Node<'_>) -> Result<()> {
+        // Lambdas share the enclosing method's local namespace (§6.4).
+        // This includes unused variables with no runtime capture. Entering
+        // a class body starts a new chain, even inside a lambda.
+        if name != "_"
+            && (self.locals.iter().any(|l| l.name == name)
+                || std::iter::successors(self.lambda_context.as_ref(), |scope| scope.parent)
+                    .any(|scope| scope.enclosing.iter().any(|l| l.name == name)))
+        {
             return Err(error(at, format!("duplicate local variable {name}")));
         }
+        Ok(())
+    }
+
+    fn bind_local(
+        &mut self,
+        name: &'s str,
+        ty: Ty,
+        is_final: bool,
+        assigned: bool,
+        at: Node<'_>,
+    ) -> Result<u16> {
         let slot = self.temp(&ty, at)?;
         if let Some(name) = verification_type(&ty) {
             self.code.reference_local(slot, name);
         }
-        self.locals.push(Local {
-            name,
-            slot,
-            ty,
-            is_final,
-            blank: !assigned,
-            finality: Finality::Unchanged,
-            assigned: if assigned {
-                Assignment::Always
-            } else {
-                Assignment::Never
-            },
-            constant: None,
-        });
+        self.locals
+            .push(Local::new(name, ty, slot, is_final, assigned));
         Ok(slot)
+    }
+
+    /// The scope of a `var` starts in its own initializer (§6.3). Enter
+    /// an unreadable, unwritable binding before attributing the expression
+    /// so a same-named field or enclosing capture cannot supply its type.
+    pub(super) fn inferred_local(
+        &mut self,
+        name: &'s str,
+        expr: j::Expression<'s>,
+        is_final: bool,
+        at: Node<'_>,
+    ) -> Result<(Ty, u16)> {
+        self.check_local_name(name, at)?;
+        // The null type cannot be the inferred type of a local. Reserve
+        // its name only until the initializer determines the slot width.
+        self.locals
+            .push(Local::new(name, Ty::Null, self.next_slot, true, true));
+        let (ty, constant) =
+            if is_final && let Some((ty, value)) = crate::constants::expression(self, expr)? {
+                self.code.constant(crate::literals::constant(&value));
+                (ty, Some(value))
+            } else {
+                (self.expr(expr)?, None)
+            };
+        if matches!(ty, Ty::Void | Ty::Null) {
+            return Err(error(at, "cannot infer local type"));
+        }
+        self.locals.pop();
+        let slot = self.bind_local(name, ty.clone(), is_final, true, at)?;
+        self.locals.last_mut().at(at)?.constant = constant;
+        Ok((ty, slot))
     }
 
     fn constructor(&mut self, block: Option<j::ConstructorBody<'s>>) -> Result<bool> {
@@ -536,13 +618,8 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                     .and_then(j::VariableInitializer::value)
                     .and_then(|i| j::Expression::cast(i.syntax()))
                     .ok_or_else(|| error(at, "var needs an initializer"))?;
-                let ty = self.expr(expr)?;
-                if matches!(ty, Ty::Void | Ty::Null) {
-                    return Err(error(at, "cannot infer local type"));
-                }
-                let kind = ty.kind();
-                let slot = self.declare(name, ty, is_final, true, at)?;
-                self.code.store(kind, slot);
+                let (ty, slot) = self.inferred_local(name, expr, is_final, at)?;
+                self.code.store(ty.kind(), slot);
             }
         }
         Ok(())

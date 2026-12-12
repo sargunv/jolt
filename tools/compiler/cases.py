@@ -120,6 +120,45 @@ def generated_numeric(seed, count):
     return program("generated-numeric", "\n".join(calls), "\n".join(methods))
 
 
+def generated_bindings(seed, count):
+    """Cross lexical scopes with constant expressions and runtime controls."""
+    rng = random.Random(seed)
+    methods, calls = [], []
+    for i in range(count):
+        n, step = rng.randrange(50), rng.randrange(1, 50)
+        total = n + step
+        word = rng.choice(["a", "java", "x", "z"])
+        text = rng.choice([f'"{word}"', f'new String("{word}")'])
+        decl = rng.choice(["final String", "final var", "String", "var"])
+        number = rng.choice(["final int", "final var"])
+        body = f"""
+            byte b = start + {step};
+            boolean same = prefix + bSuffix == "{word}{total}";
+            return switch (value) {{
+                case start + {step} -> same ? b : -b;
+                default -> same ? 1 : 0;
+            }};"""
+        for j in range(rng.randrange(4)):
+            name = f"Local{i}_{j}"
+            if rng.choice([True, False]):
+                body = f"""
+                    class {name} {{ int read() {{ {body} }} }}
+                    return new {name}().read();"""
+            else:
+                body = f"""
+                    java.util.function.IntSupplier s{j} = () -> {{ {body} }};
+                    return s{j}.getAsInt();"""
+        methods.append(f"""
+            static int f{i}(int value) {{
+                {decl} prefix = {text};
+                {number} start = {n};
+                final var bSuffix = start + {step};
+                {body}
+            }}""")
+        calls.append(f"System.out.println(f{i}({total}) + f{i}(0));")
+    return program("generated-bindings", "\n".join(calls), "\n".join(methods))
+
+
 LIBRARY = {
     "library/Gate.java": """
         package library;
@@ -263,6 +302,7 @@ def core(seed, count):
     yield invalid("syntax", "illegal.start.of.expr", "int f() { return 1 + ; }")
     yield generated(seed, count)
     yield generated_numeric(seed, count)
+    yield generated_bindings(seed, count)
 
 
 def frontier():

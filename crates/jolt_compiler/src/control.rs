@@ -1243,9 +1243,7 @@ impl<'s> Body<'s, '_, '_> {
                     }
                     j::ResourceVariableType::Token(_) => {
                         let expr = j::Expression::cast(init.value().at(at)?.syntax()).at(at)?;
-                        let ty = self.expr(expr)?;
-                        let slot = self.declare(name, ty.clone(), true, true, at)?;
-                        (ty, slot)
+                        self.inferred_local(name, expr, true, at)?
                     }
                 }
             }

@@ -132,6 +132,7 @@ def lambda_cases():
 
 def integration():
     from annotation_cases import annotations
+    from binding_cases import binding_cases
     from cast_cases import cast_cases
     from conformance_cases import conformance
     from flow_cases import flow
@@ -168,6 +169,7 @@ def integration():
     """
     yield Case("compiler-tools", helpers)
     yield from annotations()
+    yield from binding_cases()
     yield from cast_cases()
     yield from flow()
     yield from conformance()

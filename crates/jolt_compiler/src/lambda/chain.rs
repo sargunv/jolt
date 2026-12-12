@@ -267,6 +267,9 @@ impl<'s> Body<'s, '_, '_> {
                 self.initializing,
                 Some(LambdaContext {
                     captures: &[],
+                    constants: &[],
+                    enclosing: &self.locals,
+                    parent: self.lambda_context.as_ref(),
                     infer_result: false,
                     finals: self.lambda_context.map_or(&self.finals, |c| c.finals),
                     early: false,

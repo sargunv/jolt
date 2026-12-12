@@ -195,7 +195,6 @@ impl<'s> Body<'s, '_, '_> {
         for decl in classes.iter_mut() {
             decl.validate(self.symbols)?;
         }
-        crate::constants::fields(classes, self.symbols)?;
         crate::validate::bridge_metadata(classes, Some(self.class), self.symbols)?;
         for i in start..classes.len() {
             if classes[i].header.source_flags & a::STATIC == 0 {
@@ -203,6 +202,9 @@ impl<'s> Body<'s, '_, '_> {
                 self.prepare_captures(&mut current[0], parents)?;
             }
         }
+        // A local class's own constant fields can depend on constant
+        // variables from the enclosing method, including a lambda body.
+        crate::constants::fields(classes, self.symbols)?;
         let mut lowered = Vec::with_capacity(classes.len());
         for decl in classes {
             lowered.push(decl.lower(self.symbols)?);
@@ -393,6 +395,12 @@ impl<'s> Body<'s, '_, '_> {
 
     pub(super) fn load_capture(&mut self, index: usize, at: Node<'_>) -> Result<()> {
         let c = &self.class.captures[index];
+        if self.is_static() {
+            return Err(error(
+                at,
+                format!("cannot reference {} from a static context", c.name),
+            ));
+        }
         if let Some(value) = &c.constant {
             self.code.constant(literals::constant(value));
         } else if let Some(context) = self.lambda_context
