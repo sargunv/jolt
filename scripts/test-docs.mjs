@@ -52,7 +52,9 @@ try {
       name + " overflows",
     );
     if (process.env.DOCS_SCREENSHOTS) {
-      await page.screenshot({ path: resolve(process.env.DOCS_SCREENSHOTS, name + ".png") });
+      await page.screenshot({
+        path: resolve(process.env.DOCS_SCREENSHOTS, name + ".png"),
+      });
     }
   };
   const button = (name) => page.getByRole("button", { name, exact: true });
@@ -62,10 +64,27 @@ try {
   };
   await page.goto(base.href);
   await waitForOutput();
+  await page.evaluate(() => document.fonts.ready);
+  await page.locator(".scale strong").waitFor();
   await capture("home");
   const output = page.locator(".output .cm-content");
-  assert.match(await output.innerText(), /int plays\) \{/);
-  await page.getByLabel("Example", { exact: true }).selectOption("Javadoc");
+  assert.match(await output.innerText(), /Duration length\) \{/);
+  const ruler = page.getByRole("slider");
+  const width = page.getByLabel("Line width", { exact: true });
+  const marker = await ruler.locator("strong").boundingBox();
+  const tick = await ruler.getByText("40", { exact: true }).boundingBox();
+  await page.mouse.move(marker.x + marker.width / 2, marker.y + 10);
+  await page.mouse.down();
+  await page.mouse.move(tick.x + tick.width / 2, tick.y + 5, { steps: 6 });
+  await page.mouse.up();
+  await waitForOutput();
+  assert.equal(await width.inputValue(), "40");
+  assert.match(await output.innerText(), /record Track\(\n/);
+  await ruler.press("Shift+ArrowRight");
+  await waitForOutput();
+  assert.equal(await width.inputValue(), "50");
+  assert.match(await output.innerText(), /record Track\(String/);
+  await button("Javadoc").click();
   await page.getByLabel("Line width", { exact: true }).fill("40");
   await page.getByLabel("Line width", { exact: true }).press("Enter");
   await page.getByLabel("Indent style").selectOption({ label: "Tabs" });
@@ -97,14 +116,51 @@ try {
   await capture("dark");
   await button("Toggle dark mode").click();
   await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(base.href);
+  await page.reload();
+  await page.waitForFunction(
+    () => +document.querySelector('[aria-label="Line width"]').value <= 40,
+  );
+  await waitForOutput();
   await page.evaluate(() => scrollTo(0, 0));
   await capture("mobile");
+  assert(
+    await page
+      .locator(".output .cm-scroller")
+      .evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+  );
+  await button("Input").click();
+  await editor.waitFor();
+  await button("Diff").click();
+  await page.locator(".added").first().waitFor();
+  await button("Output").click();
+  await waitForOutput();
+  for (const w of [320, 500, 768, 920, 1280, 390]) {
+    await page.setViewportSize({ width: w, height: 844 });
+    await page.waitForFunction(() => {
+      const ruler = document.querySelector(".ruler");
+      return parseFloat(ruler.style.getPropertyValue("--margin")) < ruler.clientWidth;
+    });
+    await waitForOutput();
+    await capture("home-" + w);
+  }
   await button("Documentation menu").click();
   await page.locator("#mobile-nav").getByText("Java style").click();
   await page.locator("article .try").first().waitFor();
   await capture("guide-mobile");
   await page.setViewportSize({ width: 1440, height: 1024 });
   await capture("guide");
+  await page
+    .getByRole("navigation", { name: "On this page" })
+    .getByText("Expressions", { exact: true })
+    .click();
+  await page.waitForFunction(() => {
+    const heading = document.getElementById("expressions").getBoundingClientRect();
+    return (
+      heading.top >= document.querySelector(".mast").getBoundingClientRect().bottom &&
+      heading.top < innerHeight / 3
+    );
+  });
   const examples = await page
     .locator("article .try")
     .evaluateAll((links) => links.map((link) => link.href));

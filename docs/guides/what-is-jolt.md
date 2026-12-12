@@ -3,7 +3,9 @@
 Jolt formats Java in your editor, in a pre-commit hook or in CI. It ships as a
 native executable and as a [dprint plugin](./integrations). Neither needs a JVM.
 The [playground](/#playground) runs the plugin in a web worker on your device.
-Sharing a link includes your code and settings in its URL fragment.
+Drag the ruler above the output to change the line width. The demo starts with
+up to 80 columns to fit your screen. Shared links keep your code and settings in
+the URL fragment.
 
 ## Try it on a project
 

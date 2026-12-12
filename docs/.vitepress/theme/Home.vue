@@ -3,13 +3,11 @@ import { onMounted, ref } from "vue";
 import { withBase } from "vitepress";
 import Benchmark from "./Benchmark.vue";
 import CopyButton from "./CopyButton.vue";
-import Sculpture from "./Sculpture.vue";
 import Playground from "./Playground.vue";
-import Icon from "./Icon.vue";
-import { defaults } from "./playground";
+import bench from "../../bench.json";
 
 const expanded = defineModel<boolean>("expanded", { required: true });
-const width = ref(defaults.lineWidth);
+
 const methods = {
   "macOS / Linux": "curl -fsSL https://sargunv.github.io/jolt/install.sh | sh",
   Windows:
@@ -25,24 +23,10 @@ onMounted(() => {
 
 <template>
   <div class="frame home">
-    <section class="intro" :inert="expanded">
-      <div>
-        <h1>Java, formatted.</h1>
-        <p>
-          A fast, opinionated Java formatter in Rust.<br />One native binary or a dprint plugin. No
-          JVM required.
-        </p>
-        <div class="actions">
-          <a class="primary" href="#install"><Icon name="download" />Install Jolt</a>
-          <a class="guide" :href="withBase('/guides/style.html')">Explore the style</a>
-        </div>
-      </div>
-      <Sculpture :width="width" />
-    </section>
-    <Playground v-model:expanded="expanded" @width="width = $event" />
+    <Playground v-model:expanded="expanded" />
     <div class="after" :inert="expanded">
       <section id="install">
-        <h2>Get started</h2>
+        <h2>Install Jolt</h2>
         <div class="choices" role="group" aria-label="Installation method">
           <button
             v-for="(_, name) in methods"
@@ -58,17 +42,22 @@ onMounted(() => {
           ><CopyButton :text="methods[method]" />
         </div>
         <p v-if="method === 'dprint'">
-          Add the plugin in a project with a dprint config, then run <code>dprint fmt</code>.
+          Add the plugin in a project with a dprint config, then run
+          <code>dprint fmt</code>.
           <a :href="withBase('/guides/integrations.html')">Set up dprint</a>.
         </p>
         <p v-else>
-          Check your project with <code>jolt fmt --check .</code> and apply changes with
-          <code>jolt fmt .</code>
-          <a :href="withBase('/guides/installation.html')">Installation guide</a>
+          Run <code>jolt fmt --check .</code> to list files that need formatting. Run
+          <code>jolt fmt .</code> to write the changes.
+          <a :href="withBase('/guides/installation.html')">Installation guide</a>.
         </p>
       </section>
       <section id="performance">
-        <h2>Formatting Spring</h2>
+        <h2>Formatting Spring Framework</h2>
+        <p>
+          Jolt formatted {{ bench.files.toLocaleString("en-US") }} Java files in
+          {{ bench.medianSeconds.jolt.toFixed(2) }} seconds.
+        </p>
         <Benchmark />
       </section>
     </div>

@@ -3,16 +3,26 @@ import type { Diagnostic } from "@codemirror/lint";
 export const defaults = { lineWidth: 80, indentWidth: 2, useTabs: false };
 export type Options = typeof defaults;
 export const samples = {
-  "Stream pipeline": `import java.util.List;
-import java.util.Comparator;
+  Streams: `import java.util.List;
+import java.time.Duration;
 
-record Track(String title,int plays) {
-    static List<String> titles(List<Track> tracks){
-      return tracks.stream()
-        .filter(t->t.plays()>0)
-        .sorted(Comparator.comparingInt(Track::plays))
-        .map(Track::title).limit(10).toList();
-    }
+record Track(String name,Duration length){
+  /// Find the first three songs long enough
+  /// to play during the break.
+  static List<String> picks(List<Track> tracks){
+    return tracks.stream()
+      .filter(t->t.length().toMinutes()>=3)
+      .map(Track::name).limit(3).toList();
+  }
+}`,
+  Records: `import java.util.List;
+import java.time.Duration;
+
+record Playlist(String title, String author,
+  List<Track> tracks, Duration totalLength) {
+  Playlist{
+    tracks=List.copyOf(tracks);
+  }
 }`,
   Javadoc: `class Playlist {
   /** Adds a track to the end of this playlist, keeping the order of the other tracks intact.
@@ -26,16 +36,7 @@ record Track(String title,int plays) {
 /// - Call \`play()\` to begin.
 /// - Call \`pause()\` to stop.
 interface Player{void play(); void pause();}`,
-  "Records and switch": `sealed interface Event {
- record Play(String title) implements Event{}
- record Pause() implements Event{}
- static String describe(Event e){
- return switch(e){
- case Play(var title)->"Playing "+title;
- case Pause p->"Paused";};
- }
-}`,
-  "Try with resources": `class Library {
+  Resources: `class Library {
  void load() throws IOException{
  try (BufferedReader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8); var output = openOutput()) {
  reader.lines().map(String::trim).forEach(output::add);
@@ -96,7 +97,11 @@ export function readLink(hash: string) {
 export function diagnostics(source: string, message: string): Diagnostic[] {
   const errors = Array.from(
     message.matchAll(/^(\d+):(\d+): [^:]+: (.*)$/gm),
-    ([, line, column, text]) => ({ line: Number(line), column: Number(column), text }),
+    ([, line, column, text]) => ({
+      line: Number(line),
+      column: Number(column),
+      text,
+    }),
   );
   errors.sort((a, b) => a.line - b.line || a.column - b.column);
   const marks: Diagnostic[] = [];

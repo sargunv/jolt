@@ -1,7 +1,19 @@
 # Java style
 
-These examples use 80 columns and two spaces per indent. Use **Try in
-playground** under any example to edit it or change the width. Jolt wraps
+When a record declaration exceeds the line width, Jolt puts each component on
+its own line. Select **Try in playground** and set the width to 90 columns to
+see this record fit on one line.
+
+```java
+record Playlist(
+  String title,
+  String author,
+  List<Track> tracks,
+  Duration totalLength
+) {}
+```
+
+The examples use 80 columns and two spaces per indent. The playground wraps
 standalone statements in a method when they need one to parse.
 
 ## Principles

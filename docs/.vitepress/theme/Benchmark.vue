@@ -23,8 +23,8 @@ const repo = "https://github.com/sargunv/jolt";
       >
       ({{ bench.files.toLocaleString("en-US") }} files, {{ (bench.bytes / 1e6).toFixed(1) }} MB).
       {{ bench.runs }} runs after warmup on {{ bench.machine }}. Lower is faster.
-      <a :href="repo + '/blob/' + bench.commit + '/tools/bench.py'">Method</a> at
-      {{ bench.commit }}, {{ bench.date }}.
+      <a :href="repo + '/blob/' + bench.commit + '/tools/bench.py'">Method</a>
+      at {{ bench.commit }}, {{ bench.date }}.
     </figcaption>
   </figure>
 </template>

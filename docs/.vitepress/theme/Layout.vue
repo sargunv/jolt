@@ -19,6 +19,7 @@ const links = [
 const index = computed(() =>
   links.findIndex(([, path]) => page.value.relativePath === path + ".md"),
 );
+const home = computed(() => frontmatter.value.layout === "home");
 const open = ref(false);
 const expanded = ref(false);
 watch(page, () => {
@@ -45,13 +46,36 @@ onContentUpdated(() => {
   <a :inert="expanded" href="#main" class="skip">Skip to content</a>
   <header :inert="expanded" class="mast" @keydown.esc="open = false">
     <div class="frame topbar">
-      <a :href="withBase('/')" class="wordmark"
-        ><img :src="withBase('/jolt.svg')" alt="" width="36" height="36" />Jolt</a
-      >
+      <a :href="withBase('/')" class="wordmark" aria-label="Jolt">
+        <svg viewBox="0 0 121 50" aria-hidden="true">
+          <g fill="currentColor" transform="translate(10 0) skewX(-12)">
+            <path d="M8 4h31v10h-6v19c0 11-7 16-18 16S-2 43-2 32v-3h12v3q0 7 5 7t5-7V14H8z" />
+            <path
+              fill-rule="evenodd"
+              d="M54 13c11 0 18 7 18 18s-7 18-18 18-18-7-18-18 7-18 18-18m0 9c-4 0-6 3-6 9s2 9 6 9 6-3 6-9-2-9-6-9"
+            />
+            <path d="M75 2h12v46H75zM95 5h12v9h9v9h-9v12q0 5 8 3v10q-20 4-20-10V23h-5v-9h5z" />
+          </g>
+          <path fill="var(--marker)" d="M5 4h12l-2 10-7 6-5-6z" />
+        </svg>
+      </a>
+      <div class="identity" v-if="home">
+        <h1>Java formatter</h1>
+        <p>Native CLI or dprint plugin. No JVM required.</p>
+      </div>
       <nav aria-label="Main">
-        <a :href="withBase('/#playground')">Playground</a>
-        <a :href="url('guides/what-is-jolt')">Docs</a>
-        <a :href="url('guides/style')">Java style</a>
+        <a v-if="home" href="#install">Install</a>
+        <a v-else :href="withBase('/#playground')">Playground</a>
+        <a
+          :href="url('guides/style')"
+          :aria-current="page.relativePath === 'guides/style.md' ? 'page' : undefined"
+          >Java style</a
+        >
+        <a
+          :href="url('guides/what-is-jolt')"
+          :aria-current="page.relativePath === 'guides/what-is-jolt.md' ? 'page' : undefined"
+          >Docs</a
+        >
       </nav>
       <VPNavBarSearch />
       <button
@@ -84,7 +108,7 @@ onContentUpdated(() => {
     </nav>
   </header>
   <main id="main" tabindex="-1">
-    <Home v-if="frontmatter.layout === 'home'" v-model:expanded="expanded" />
+    <Home v-if="home" v-model:expanded="expanded" />
     <div v-else-if="page.isNotFound" class="frame missing">
       <h1>Page not found</h1>
       <a :href="url('guides/what-is-jolt')">Browse the documentation</a>
@@ -116,9 +140,6 @@ onContentUpdated(() => {
         <h2>On this page</h2>
         <template v-for="heading in page.headers" :key="heading.slug">
           <a :href="heading.link">{{ heading.title }}</a>
-          <a v-for="child in heading.children" :key="child.slug" :href="child.link" class="sub">{{
-            child.title
-          }}</a>
         </template>
       </nav>
     </div>

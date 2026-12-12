@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { withBase } from "vitepress";
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import {
   defaults,
@@ -13,11 +14,18 @@ import Icon from "./Icon.vue";
 import CopyButton from "./CopyButton.vue";
 
 const Editor = defineAsyncComponent(() => import("./Editor.vue"));
-const emit = defineEmits<{ width: [width: number] }>();
-const example = ref<keyof typeof samples>("Stream pipeline");
+const rules = {
+  Streams: ["How member chains break", "member-chains"],
+  Records: ["How record components wrap", "records"],
+  Javadoc: ["How Javadoc wraps", "doc-comments"],
+  Markdown: ["How Markdown wraps", "markdown-doc-comments"],
+  Resources: ["How resources wrap", "try"],
+};
+const example = ref<keyof typeof samples>("Streams");
 const source = ref(samples[example.value]);
 const options = ref({ ...defaults });
-const diff = ref(false);
+const pane = ref<"Input" | "Output" | "Diff">("Output");
+const diff = computed(() => pane.value === "Diff");
 const full = defineModel<boolean>("expanded", { required: true });
 const busy = ref(true);
 const result = ref<Result>({ id: 0 });
@@ -35,14 +43,23 @@ const status = computed(() => {
   if (result.value.error)
     return errors.value.length ? "Check the highlighted code" : "Formatter unavailable";
   const t = result.value.elapsed ?? 0;
-  return "Formatted in " + (t < 0.1 ? "<0.1" : t.toFixed(1)) + " ms";
+  return "Formatted locally in " + (t < 0.1 ? "<0.1" : t.toFixed(1)) + " ms";
 });
 let id = 0;
 let timer: ReturnType<typeof setTimeout>;
 let worker: Worker | undefined;
 let snippet = false;
+let automatic = true;
+let capacity = defaults.lineWidth;
+function fit(columns: number) {
+  capacity = Math.min(defaults.lineWidth, Math.max(24, Math.floor(columns / 4) * 4));
+  if (automatic) options.value.lineWidth = capacity;
+}
+function setWidth(width: number) {
+  automatic = false;
+  options.value.lineWidth = width;
+}
 function schedule() {
-  emit("width", options.value.lineWidth);
   const request: Request = {
     id: ++id,
     source: source.value,
@@ -52,54 +69,64 @@ function schedule() {
   };
   busy.value = true;
   clearTimeout(timer);
-  timer = setTimeout(() => {
-    if (!worker) {
-      worker = new Worker(new URL("./format.worker.ts", import.meta.url), { type: "module" });
-      worker.onmessage = ({ data }: MessageEvent<Result>) => {
-        if (data.id !== id) return;
-        snippet = false;
-        result.value = data;
-        busy.value = false;
-        if (data.wrapped) source.value = data.wrapped;
-      };
-      worker.onerror = () => {
-        worker?.terminate();
-        worker = undefined;
-        result.value = {
-          id,
-          error: "The formatter could not start. Check your connection and retry.",
+  timer = setTimeout(
+    () => {
+      if (!worker) {
+        worker = new Worker(new URL("./format.worker.ts", import.meta.url), {
+          type: "module",
+        });
+        worker.onmessage = ({ data }: MessageEvent<Result>) => {
+          if (data.id !== id) return;
+          snippet = false;
+          result.value = data;
+          busy.value = false;
+          if (data.wrapped) source.value = data.wrapped;
         };
-        busy.value = false;
-      };
-    }
-    worker.postMessage(request);
-  }, 55);
+        worker.onerror = () => {
+          worker?.terminate();
+          worker = undefined;
+          result.value = {
+            id,
+            error: "The formatter could not start. Check your connection and retry.",
+          };
+          busy.value = false;
+        };
+      }
+      worker.postMessage(request);
+    },
+    request.source.length < 10000 ? 0 : 55,
+  );
 }
 function load() {
   const shared = readLink(location.hash);
   if (shared) {
+    automatic = false;
     snippet = shared.snippet;
     options.value = shared.options;
     source.value = shared.source;
     document.getElementById("playground")?.scrollIntoView();
   } else if (!worker) schedule();
 }
-function select(e: Event) {
-  example.value = (e.target as HTMLSelectElement).value as keyof typeof samples;
+function select(name: keyof typeof samples) {
+  example.value = name;
+  pane.value = "Output";
   snippet = false;
   source.value = samples[example.value];
 }
 function reset() {
   snippet = false;
   source.value = samples[example.value];
-  options.value = { ...defaults };
-  diff.value = false;
+  automatic = true;
+  options.value = { ...defaults, lineWidth: capacity };
+  pane.value = "Output";
   if (readLink(location.hash)) history.replaceState(history.state, "", location.pathname);
 }
 function number(e: Event, key: "lineWidth" | "indentWidth") {
   const input = e.target as HTMLInputElement;
-  if (input.value && input.validity.valid) options.value[key] = input.valueAsNumber;
-  else if (e.type === "blur") input.value = String(options.value[key]);
+  if (input.value && input.validity.valid) {
+    if (key === "lineWidth") setWidth(input.valueAsNumber);
+    else options.value.indentWidth = input.valueAsNumber;
+  } else if (e.type === "blur") input.value = String(options.value[key]);
 }
 function escape(e: KeyboardEvent) {
   if (e.key === "Escape") full.value = false;
@@ -119,52 +146,23 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section id="playground" aria-label="Java playground" class="workbench" :class="{ full }">
+  <section
+    id="playground"
+    aria-label="Java playground"
+    class="workbench"
+    :class="{ full }"
+    :data-pane="pane"
+  >
     <div class="tools">
-      <label class="samples">
-        <Icon name="file" />
-        <select aria-label="Example" :value="custom ? '' : example" @change="select">
-          <option v-if="custom" disabled value="">Custom Java</option>
-          <option v-for="(_, name) in samples" :key="name">{{ name }}</option>
-        </select>
-        <Icon name="down" />
-      </label>
-      <div class="settings">
-        <div class="setting">
-          Width
-          <input
-            type="range"
-            min="30"
-            max="140"
-            aria-label="Adjust line width"
-            v-model.number="options.lineWidth"
-          />
-          <input
-            type="number"
-            aria-label="Line width"
-            min="1"
-            max="65535"
-            :value="options.lineWidth"
-            @input="number($event, 'lineWidth')"
-            @blur="number($event, 'lineWidth')"
-          />
-        </div>
-        <label class="setting"
-          >Indent
-          <input
-            type="number"
-            aria-label="Indent width"
-            min="1"
-            max="255"
-            :value="options.indentWidth"
-            @input="number($event, 'indentWidth')"
-            @blur="number($event, 'indentWidth')"
-          />
-        </label>
-        <select aria-label="Indent style" v-model="options.useTabs">
-          <option :value="false">Spaces</option>
-          <option :value="true">Tabs</option>
-        </select>
+      <div class="samples" role="group" aria-label="Java examples">
+        <button
+          v-for="(_, name) in samples"
+          :key="name"
+          :aria-pressed="!custom && example === name"
+          @click="select(name)"
+        >
+          {{ name }}
+        </button>
       </div>
       <div class="utilities">
         <button
@@ -186,6 +184,55 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </div>
+    <div class="mobile-switch choices" role="group" aria-label="Code view">
+      <button
+        v-for="name in ['Input', 'Output', 'Diff'] as const"
+        :key="name"
+        :aria-pressed="pane === name"
+        @click="pane = name"
+      >
+        {{ name }}
+      </button>
+      <button
+        v-if="pane === 'Input'"
+        class="soft"
+        :disabled="busy || !result.output"
+        @click="source = result.output!"
+      >
+        Use output
+      </button>
+      <CopyButton v-else :text="busy ? '' : result.output || ''" />
+    </div>
+    <div class="settings">
+      <label class="setting">
+        Line width
+        <input
+          type="number"
+          aria-label="Line width"
+          min="1"
+          max="65535"
+          :value="options.lineWidth"
+          @input="number($event, 'lineWidth')"
+          @blur="number($event, 'lineWidth')"
+        />
+      </label>
+      <label class="setting"
+        >Indent
+        <input
+          type="number"
+          aria-label="Indent width"
+          min="1"
+          max="255"
+          :value="options.indentWidth"
+          @input="number($event, 'indentWidth')"
+          @blur="number($event, 'indentWidth')"
+        />
+      </label>
+      <select aria-label="Indent style" v-model="options.useTabs">
+        <option :value="false">Spaces</option>
+        <option :value="true">Tabs</option>
+      </select>
+    </div>
     <div class="panes">
       <section class="pane input">
         <div class="bar">
@@ -194,6 +241,7 @@ onBeforeUnmount(() => {
             Use output
           </button>
         </div>
+        <div class="source-info">Edit the Java or paste your own.</div>
         <ClientOnly
           ><Editor
             :text="source"
@@ -208,8 +256,8 @@ onBeforeUnmount(() => {
       <section class="pane output" :aria-busy="busy">
         <div class="bar">
           <div class="choices" role="group" aria-label="Output view">
-            <button :aria-pressed="!diff" @click="diff = false">Output</button>
-            <button :aria-pressed="diff" @click="diff = true">Diff</button>
+            <button :aria-pressed="!diff" @click="pane = 'Output'">Output</button>
+            <button :aria-pressed="diff" @click="pane = 'Diff'">Diff</button>
           </div>
           <CopyButton :text="busy ? '' : result.output || ''" />
         </div>
@@ -228,12 +276,23 @@ onBeforeUnmount(() => {
           ><span v-for="(part,i) in result.changes" :key="i" :class="{ added:part.added, removed:part.removed }">{{part.value.replace(/^(.+)$/gm, (part.added ? '+ ' : part.removed ? '− ' : '  ') + '$1')}}</span></pre>
         </div>
         <ClientOnly v-else
-          ><Editor readonly :text="result.output ?? ''" :indent="options.indentWidth"
+          ><Editor
+            readonly
+            :width="options.lineWidth"
+            @update:width="setWidth"
+            @capacity="fit"
+            :text="result.output?.replace(/\n$/, '') ?? ''"
+            :indent="options.indentWidth"
         /></ClientOnly>
       </section>
     </div>
     <div class="readout">
-      <span><Icon name="local" />Runs in your browser</span>
+      <a :href="withBase('/guides/style.html#' + (custom ? 'principles' : rules[example][1]))">{{
+        custom ? "Java style guide" : rules[example][0]
+      }}</a>
+      <span class="hint" v-if="!diff && !result.error"
+        >Drag the ruler to change the line width.</span
+      >
       <span role="status" :class="{ issue: result.error }">{{ status }}</span>
     </div>
   </section>
