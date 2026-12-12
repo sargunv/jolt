@@ -1,5 +1,5 @@
 //! Check ordered errors and isolation between batches sharing a binary classpath.
-use std::{env, path::PathBuf};
+use std::{env, fmt::Write, path::PathBuf};
 
 use jolt_compiler::{ClassPath, Source, compile};
 
@@ -61,6 +61,16 @@ fn class_generation_is_independent_of_batch_partitioning() {
             ),
         })
         .collect();
+
+    // Make different units dominate the parsing and lowering passes.
+    // Include an empty unit and multiple top-level nests in one file.
+    write!(sources[2].text, "/*{}*/", "x".repeat(100_000)).unwrap();
+    sources[23].text.clear();
+    sources[37].text.push_str("class Large {");
+    for index in 0..512 {
+        write!(sources[37].text, "int f{index}() {{ return {index}; }}").unwrap();
+    }
+    sources[37].text.push('}');
 
     let parallel = compile(&sources, &mut path).unwrap();
     let serial: Vec<_> = sources

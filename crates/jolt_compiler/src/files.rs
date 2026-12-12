@@ -46,13 +46,18 @@ pub fn compile_files(
     classpath: &mut ClassPath,
     output: &Path,
 ) -> Result<(), CompileError> {
-    let sources = crate::map_batch(paths, 16, |path| {
-        let text = fs::read_to_string(path).map_err(|e| file_error(path, &e))?;
-        Ok::<_, io::Error>(Source {
-            path: path.clone(),
-            text,
-        })
-    })?;
+    let sources = crate::batch::map(
+        paths,
+        16,
+        |_| 1,
+        |path| {
+            let text = fs::read_to_string(path).map_err(|e| file_error(path, &e))?;
+            Ok::<_, io::Error>(Source {
+                path: path.clone(),
+                text,
+            })
+        },
+    )?;
     let files = crate::compile(&sources, classpath).map_err(CompileError::Source)?;
     let mut directories = HashSet::new();
     for class in &files {
@@ -71,12 +76,17 @@ pub fn compile_files(
     // join the workers and replay the batch in source order.
     if files.len() >= 32 {
         let chunk = 16.max(files.len() / 4);
-        let result = crate::map_batch(&files, chunk, |class| {
-            let target = output.join(format!("{}.class", class.name));
-            fs::File::create_new(&target)
-                .and_then(|mut f| f.write_all(&class.bytes))
-                .map_err(|e| file_error(&target, &e))
-        });
+        let result = crate::batch::map(
+            &files,
+            chunk,
+            |_| 1,
+            |class| {
+                let target = output.join(format!("{}.class", class.name));
+                fs::File::create_new(&target)
+                    .and_then(|mut f| f.write_all(&class.bytes))
+                    .map_err(|e| file_error(&target, &e))
+            },
+        );
         match result {
             Ok(_) => return Ok(()),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),

@@ -3,6 +3,7 @@
 
 mod annotations;
 mod anonymous;
+mod batch;
 mod body;
 mod constants;
 mod control;
@@ -26,7 +27,7 @@ mod symbols;
 mod types;
 mod validate;
 
-use std::{collections::HashMap, path::PathBuf, thread};
+use std::{collections::HashMap, path::PathBuf};
 
 pub use diagnostic::{Diagnostic, DiagnosticKind};
 pub use files::{CompileError, compile_files};
@@ -95,6 +96,24 @@ fn item<T>(element: ListElement<'_, T>) -> Option<T> {
     }
 }
 
+fn parse(
+    source: &Source,
+) -> std::result::Result<(java::JavaParse<'_>, declarations::Lexical), Diagnostic> {
+    let parse = java::parse(&source.text);
+    if let Some(d) = parse.diagnostics().first() {
+        return Err(source.diagnostic(Error {
+            offset: d.range.start(),
+            kind: DiagnosticKind::Error,
+            message: d.message.clone(),
+        }));
+    }
+    if !parse.syntax().is_recovery_free() {
+        return Err(source.diagnostic(error(parse.syntax(), "malformed Java source")));
+    }
+    let lexical = declarations::Lexical::new(source, &parse).map_err(|e| source.diagnostic(e))?;
+    Ok((parse, lexical))
+}
+
 /// Compile a batch in memory. No compiler process or JVM is started.
 ///
 /// # Errors
@@ -105,24 +124,12 @@ pub fn compile(
     sources: &[Source],
     path: &mut ClassPath,
 ) -> std::result::Result<Vec<ClassFile>, Diagnostic> {
-    let parses = map_batch(sources, 16, |source| {
-        let parse = java::parse(&source.text);
-        if let Some(d) = parse.diagnostics().first() {
-            return Err(source.diagnostic(Error {
-                offset: d.range.start(),
-                kind: DiagnosticKind::Error,
-                message: d.message.clone(),
-            }));
-        }
-        if !parse.syntax().is_recovery_free() {
-            return Err(source.diagnostic(error(parse.syntax(), "malformed Java source")));
-        }
-        let names = declarations::translated_names(&parse).map_err(|e| source.diagnostic(e))?;
-        Ok((parse, names))
-    })?;
+    // Use source bytes until token counts are available. A floor on
+    // each weight accounts for fixed per-file work on tiny inputs.
+    let parses = batch::map(sources, 8192, |s| s.text.len().max(512), parse)?;
     let mut units = Vec::with_capacity(sources.len());
-    for (source, (parse, names)) in sources.iter().zip(&parses) {
-        units.push(Unit::new(source, parse.root(), names).map_err(|e| source.diagnostic(e))?);
+    for (source, (parse, lexical)) in sources.iter().zip(&parses) {
+        units.push(Unit::new(source, parse.root(), lexical).map_err(|e| source.diagnostic(e))?);
     }
     let (module, exports) = modules::enter(&units, path)?.unzip();
     let mut symbols = Symbols {
@@ -259,16 +266,18 @@ fn emit_classes(
     classes: &[Declaration<'_>],
     symbols: &mut Symbols<'_>,
 ) -> std::result::Result<Vec<ClassFile>, Diagnostic> {
-    const MIN_NESTS: usize = 12;
     let nests: Vec<_> = classes
         .chunk_by(|_, next| next.header.outer.is_some())
         .collect();
-    if nests.len() < 2 * MIN_NESTS {
+    // Body checks scale with tokens. Large comments cost little once
+    // parsing has finished. Include a fixed minimum per class nest.
+    let cost = |nest: &&[Declaration<'_>]| nest[0].header.node.tokens().size_hint().0.max(80);
+    let Some(chunks) = batch::partition(&nests, 1024, cost) else {
         return emit_nests(&nests, symbols);
-    }
+    };
     // Every named type and constant is complete. A worker only mutates
     // its own anonymous classes, enclosing-instance captures and output.
-    chunks(&nests, MIN_NESTS, |chunk| {
+    batch::run(chunks, |chunk| {
         let mut path = symbols.path.worker();
         let mut worker = Symbols {
             readable: symbols.readable,
@@ -308,58 +317,4 @@ fn emit_nests(
         symbols.finish_nest(&mut files);
     }
     Ok(files)
-}
-
-/// Reads and parses are independent. Keep results and diagnostics in input
-/// order, including on systems that cannot create additional worker threads.
-fn map_batch<'a, T: Sync, U: Send, E: Send>(
-    items: &'a [T],
-    min_chunk: usize,
-    map: impl Fn(&'a T) -> std::result::Result<U, E> + Sync,
-) -> std::result::Result<Vec<U>, E> {
-    chunks(items, min_chunk, |chunk| {
-        chunk
-            .iter()
-            .map(&map)
-            .collect::<std::result::Result<Vec<_>, _>>()
-    })
-}
-
-fn chunks<'a, T: Sync, U: Send, E: Send>(
-    items: &'a [T],
-    min_chunk: usize,
-    run: impl Fn(&'a [T]) -> std::result::Result<Vec<U>, E> + Sync,
-) -> std::result::Result<Vec<U>, E> {
-    if items.len() < 2 * min_chunk {
-        return run(items);
-    }
-    let workers = (items.len() / min_chunk)
-        .min(8)
-        .min(thread::available_parallelism().map_or(1, usize::from));
-    if workers == 1 {
-        return run(items);
-    }
-    thread::scope(|scope| {
-        let size = items.len().div_ceil(workers);
-        let (first, rest) = items.split_at(size);
-        let jobs: Vec<_> = rest
-            .chunks(size)
-            .map(|chunk| {
-                thread::Builder::new()
-                    .spawn_scoped(scope, || run(chunk))
-                    .map_err(|_| chunk)
-            })
-            .collect();
-        let mut results = Vec::with_capacity(items.len());
-        results.extend(run(first)?);
-        for job in jobs {
-            results.extend(match job {
-                Ok(handle) => handle
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-                Err(chunk) => run(chunk),
-            }?);
-        }
-        Ok(results)
-    })
 }

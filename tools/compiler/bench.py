@@ -140,6 +140,14 @@ def benchmark(work, jolt, warm_jolt, case, warmups, runs):
         name = f"{compiler} API (warm)"
         times[name] = elapsed[warmups:]
         fingerprints[name] = reference
+    # Perturb worker boundaries outside the timed rounds. Reordering the
+    # inputs must preserve every output name and byte, even for nested types.
+    if len(files) > 1:
+        reordered = work / "reversed"
+        reordered.mkdir()
+        run(compile_command(jolt, reordered, cp, reversed(files)))
+        if fingerprint(reordered) != fingerprints["jolt CLI"]:
+            raise RuntimeError("Jolt output changed with source order")
     print(
         f"Verified classes: javac {fingerprints['javac CLI'][2]}, Jolt {fingerprints['jolt CLI'][2]}"
     )

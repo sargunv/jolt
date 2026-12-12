@@ -211,8 +211,9 @@ measure a larger batch, replace `REPORT` with the directory printed by
 in one invocation. Selection uses the javac reference only, even if Jolt failed
 on some inputs. The first round compares APIs and verifies all classes.
 Generated programs also run and must produce identical output. Subsequent class
-files must match that compiler's validated output byte for byte. Generation and
-validation are outside the timed interval.
+files must match that compiler's validated output byte for byte. A final Jolt
+build reverses the source order and checks every class name and byte again.
+Generation and validation are outside the timed interval.
 
 The two CLI rows include process startup and shutdown. Their order alternates.
 The API rows exclude startup. Each process runs full compilations, sharing a

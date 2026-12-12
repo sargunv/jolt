@@ -424,9 +424,8 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
     }
 
     pub(super) fn line(&mut self, at: Node<'_>) {
-        if let Ok(n) =
-            u16::try_from(self.class.unit.lines.line_col(at.text_range().start()).line + 1)
-        {
+        let lines = &self.class.unit.lexical.lines;
+        if let Ok(n) = u16::try_from(lines.line_col(at.text_range().start()).line + 1) {
             self.code.line(n);
         }
     }

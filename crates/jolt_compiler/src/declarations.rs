@@ -14,36 +14,16 @@ use jolt_java_syntax as j;
 use jolt_syntax::{AstNode, LineIndex, NodeId, SyntaxToken, TokenId};
 use std::collections::{HashMap, HashSet};
 
-#[derive(Default)]
 pub(super) struct Lexical {
+    pub lines: LineIndex,
     names: HashMap<TokenId, String>,
     /// Only walk a signature for type paths if the parse contains annotations there.
     pub annotated: HashSet<NodeId>,
 }
 
-// Retain only changed spellings. Ordinary names continue to borrow source
-// text, while all references and declarations can borrow for the parse lifetime.
-pub(super) fn translated_names(parse: &j::JavaParse<'_>) -> Result<Lexical> {
-    let mut lexical = Lexical::default();
-    for token in parse.syntax().tokens() {
-        if token.kind() == j::JavaSyntaxKind::Identifier.to_raw()
-            && let std::borrow::Cow::Owned(name) = j::lexical_text(token)
-        {
-            lexical.names.insert(token.id(), name);
-        } else if token.kind() == j::JavaSyntaxKind::At.to_raw()
-            && let Some(ann) = j::Annotation::cast(token.parent())
-            && let Some(owner) = crate::annotations::check_site(ann)?
-        {
-            lexical.annotated.insert(owner);
-        }
-    }
-    Ok(lexical)
-}
-
 pub(super) struct Unit<'s> {
     pub lexical: &'s Lexical,
     pub source: &'s Source,
-    pub lines: LineIndex,
     pub module: Option<j::ModuleDeclaration<'s>>,
     pub package: String,
     pub package_site: Option<Node<'s>>,
@@ -77,6 +57,29 @@ pub(super) struct Header<'s> {
 }
 
 impl Lexical {
+    // Retain only changed spellings. Ordinary names continue to borrow source
+    // text, while all references and declarations can borrow for the parse lifetime.
+    pub(super) fn new(source: &Source, parse: &j::JavaParse<'_>) -> Result<Self> {
+        let mut lexical = Self {
+            lines: LineIndex::new(&source.text),
+            names: HashMap::new(),
+            annotated: HashSet::new(),
+        };
+        for token in parse.syntax().tokens() {
+            if token.kind() == j::JavaSyntaxKind::Identifier.to_raw()
+                && let std::borrow::Cow::Owned(name) = j::lexical_text(token)
+            {
+                lexical.names.insert(token.id(), name);
+            } else if token.kind() == j::JavaSyntaxKind::At.to_raw()
+                && let Some(ann) = j::Annotation::cast(token.parent())
+                && let Some(owner) = crate::annotations::check_site(ann)?
+            {
+                lexical.annotated.insert(owner);
+            }
+        }
+        Ok(lexical)
+    }
+
     fn text<'s>(&'s self, token: SyntaxToken<'s>) -> &'s str {
         self.names
             .get(&token.id())
@@ -98,7 +101,6 @@ impl<'s> Unit<'s> {
         let mut unit = Self {
             source,
             lexical,
-            lines: LineIndex::new(&source.text),
             module: None,
             package: String::new(),
             package_site: None,

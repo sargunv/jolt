@@ -92,10 +92,11 @@ several named modules together are outside the supported subset.
 
 1. **Parse.** `jolt_compiler::compile` keeps the source and parse buffers alive
    for the batch. Large batches use up to eight workers for file reads and
-   parsing. Diagnostics stay in input order within each phase. The compiler
-   rejects parser diagnostics and recovered syntax. Names borrow their source
-   spelling unless Unicode translation or Java's identifier comparison rules
-   change it.
+   parsing. Parsing workers split the inputs by source size and build line
+   indexes alongside the syntax trees. Diagnostics stay in input order within
+   each phase. The compiler rejects parser diagnostics and recovered syntax.
+   Names borrow their source spelling unless Unicode translation or Java's
+   identifier comparison rules change it.
 2. **Enter declarations.** Register every source type before resolving member
    types. Resolve imports and establish the superclass and interface graph for
    the batch before resolving fields and methods. This lets the first file refer
@@ -113,21 +114,22 @@ several named modules together are outside the supported subset.
    use a different erased descriptor from the implementation.
 4. **Check bodies and generate instructions.** After declaration checks and
    constant evaluation, workers can read the complete set of source symbols. A
-   top-level type and all its nested classes stay on one worker. Each worker
-   tracks local classes, anonymous classes and enclosing-instance captures. A
-   nested method may require an enclosing instance several levels up, so inner
-   constructors are finalized after checking the entire nest. Workers return
-   results in input order. Expression attribution determines types and emits
-   symbolic JVM instructions. Local flow tracks definite assignment,
-   reachability and pattern bindings. A constant condition can rule out one edge
-   for assignment analysis and bytecode generation. Both branches of an `if`
-   still undergo type checking. A loop records writes that depend on a variable
-   being unassigned when the loop starts. The compiler checks these writes
-   against the paths that can start another iteration. Argument fragments
-   preserve evaluation order while overload resolution chooses conversions.
-   Named transfers to an enclosing statement run intervening cleanup code.
-   Generic signatures describe source types. Descriptors describe the types used
-   at JVM linkage.
+   top-level type and all its nested classes stay on one worker. The compiler
+   divides these groups into contiguous ranges by token count. This keeps large
+   comments from skewing the division of work. Each worker tracks local classes,
+   anonymous classes and enclosing-instance captures. A nested method may
+   require an enclosing instance several levels up, so inner constructors are
+   finalized after checking the entire nest. Workers return results in input
+   order. Expression attribution determines types and emits symbolic JVM
+   instructions. Local flow tracks definite assignment, reachability and pattern
+   bindings. A constant condition can rule out one edge for assignment analysis
+   and bytecode generation. Both branches of an `if` still undergo type
+   checking. A loop records writes that depend on a variable being unassigned
+   when the loop starts. The compiler checks these writes against the paths that
+   can start another iteration. Argument fragments preserve evaluation order
+   while overload resolution chooses conversions. Named transfers to an
+   enclosing statement run intervening cleanup code. Generic signatures describe
+   source types. Descriptors describe the types used at JVM linkage.
 5. **Assemble.** `jolt_classfile` owns each constant pool and encodes modified
    UTF-8, including isolated surrogate code units. It resolves branch targets,
    propagates stack and local types through the control flow graph, and writes
