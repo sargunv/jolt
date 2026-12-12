@@ -1,7 +1,17 @@
 //! Check ordered errors and isolation between batches sharing a binary classpath.
 use std::{env, fmt::Write, path::PathBuf};
 
-use jolt_compiler::{ClassPath, Source, compile};
+use jolt_compiler::{ClassFile, ClassPath, Source, compile};
+
+fn successful(sources: &[Source], path: &mut ClassPath) -> Vec<ClassFile> {
+    let batch = compile(sources, path);
+    assert!(
+        !batch.diagnostics.has_errors(),
+        "{}",
+        batch.diagnostics.draw()
+    );
+    batch.files
+}
 
 #[test]
 fn parallel_batches_preserve_input_order_and_discard_source_symbols() {
@@ -17,13 +27,13 @@ fn parallel_batches_preserve_input_order_and_discard_source_symbols() {
     // the last source type. The enum's methods need not be entered yet.
     sources[255].text = "enum Unit255 { READY }".into();
 
-    let files = compile(&sources, &mut path).unwrap();
+    let files = successful(&sources, &mut path);
     assert_eq!(files.len(), sources.len());
     for (i, class) in files.iter().enumerate() {
         assert_eq!(class.name, format!("Unit{i}"));
     }
     sources.reverse();
-    let reversed = compile(&sources, &mut path).unwrap();
+    let reversed = successful(&sources, &mut path);
     sources.reverse();
     assert_eq!(reversed.len(), files.len());
     for (before, after) in files.iter().zip(reversed.iter().rev()) {
@@ -34,19 +44,22 @@ fn parallel_batches_preserve_input_order_and_discard_source_symbols() {
     // A source declaration from the previous call must not satisfy the
     // reference after it has been removed from the batch.
     sources.pop();
-    let Err(error) = compile(&sources, &mut path) else {
-        panic!("missing dependency")
-    };
-    assert_eq!(error.path, sources[0].path);
+    let failed = compile(&sources, &mut path);
+    assert!(failed.diagnostics.has_errors());
+    assert!(failed.files.is_empty());
+    assert_eq!(failed.diagnostics.messages[0].path, sources[0].path);
 
     // Two parse errors in different chunks. Make the first worker slower.
     sources[0].text.push_str(&" ".repeat(100_000));
     sources[52].text = "class {".into();
     sources[202].text = "class {".into();
-    let Err(error) = compile(&sources, &mut path) else {
-        panic!("syntax errors")
-    };
-    assert_eq!(error.path, sources[52].path);
+    let failed = compile(&sources, &mut path);
+    assert!(failed.files.is_empty());
+    assert_eq!(failed.diagnostics.messages[0].path, sources[52].path);
+    assert_eq!(
+        failed.diagnostics.messages.last().unwrap().path,
+        sources[202].path
+    );
 }
 
 #[test]
@@ -60,8 +73,8 @@ fn member_errors_keep_source_order_within_each_phase() {
         })
         .collect();
     sources[255].text = "interface Required<T extends Number> { T get(); }".into();
-    // Put errors in distinct workers. Each phase must finish before the
-    // next starts, even if a later phase fails in an earlier source.
+    // Missing field types fail in MemberEnter. Missing implementations
+    // and invalid type arguments are both Attr diagnostics in javac.
     for (first, last, declaration) in [
         (12, 160, "implements Required<Integer> {}"),
         (44, 190, "{ Required<String> field; }"),
@@ -70,16 +83,21 @@ fn member_errors_keep_source_order_within_each_phase() {
         for i in [first, last] {
             sources[i].text = format!("class Unit{i} {declaration}");
         }
-        let error = compile(&sources, &mut path)
-            .err()
-            .expect("invalid declaration");
-        assert_eq!(error.path, sources[first].path, "{error}");
+    }
+    for expected in [[72, 222, 12, 44, 160, 190], [222, 72, 190, 160, 44, 12]] {
+        let result = compile(&sources, &mut path);
+        assert!(result.files.is_empty());
+        let actual: Vec<_> = result
+            .diagnostics
+            .messages
+            .iter()
+            .map(|d| d.path.clone())
+            .collect();
+        assert_eq!(
+            actual,
+            expected.map(|i| PathBuf::from(format!("Unit{i}.java")))
+        );
         sources.reverse();
-        let error = compile(&sources, &mut path)
-            .err()
-            .expect("invalid declaration");
-        sources.reverse();
-        assert_eq!(error.path, sources[last].path, "{error}");
     }
 }
 
@@ -121,10 +139,10 @@ fn class_generation_is_independent_of_batch_partitioning() {
     }
     sources[37].text.push('}');
 
-    let parallel = compile(&sources, &mut path).unwrap();
+    let parallel = successful(&sources, &mut path);
     let serial: Vec<_> = sources
         .chunks(1)
-        .flat_map(|single| compile(single, &mut path).unwrap())
+        .flat_map(|single| successful(single, &mut path))
         .collect();
     assert_eq!(parallel.len(), serial.len());
     for (actual, expected) in parallel.iter().zip(serial) {
@@ -137,10 +155,15 @@ fn class_generation_is_independent_of_batch_partitioning() {
     for i in [14, 62] {
         sources[i].text = format!("class C{i} {{ int bad() {{ return missing; }} }}");
     }
-    let Err(error) = compile(&sources, &mut path) else {
-        panic!("invalid bodies compiled")
-    };
-    assert_eq!(error.path, sources[14].path);
+    let failed = compile(&sources, &mut path);
+    assert_eq!(failed.diagnostics.messages.len(), 2);
+    assert_eq!(failed.diagnostics.messages[0].path, sources[14].path);
+    assert_eq!(failed.diagnostics.messages[1].path, sources[62].path);
+    assert_eq!(
+        failed.files.len(),
+        successful(&sources[..14], &mut path).len()
+    );
+    assert!(failed.files.iter().all(|file| file.name != "C14"));
 }
 
 #[test]
@@ -160,8 +183,8 @@ fn wide_diamond_preserves_inherited_methods_on_cold_and_warm_lookups() {
         path: "Leaf.java".into(),
         text,
     }];
-    let cold = compile(&sources, &mut path).unwrap();
-    let warm = compile(&sources, &mut path).unwrap();
+    let cold = successful(&sources, &mut path);
+    let warm = successful(&sources, &mut path);
     assert_eq!(cold.len(), branches.len() + 3);
     assert_eq!(warm.len(), cold.len());
     for (a, b) in cold.iter().zip(warm) {

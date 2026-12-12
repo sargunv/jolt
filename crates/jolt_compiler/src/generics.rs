@@ -1,3 +1,30 @@
+/*
+ * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! Type arguments survive attribution and Signature emission. The operand
 //! stack and member references use erased descriptors (JVMS §4.7.9).
 use crate::{
@@ -781,7 +808,7 @@ impl Symbols<'_> {
         &mut self,
         unit: &Unit<'_>,
         owner: &str,
-        base: Option<Ty>,
+        base: Option<&Ty>,
         at: Node<'_>,
     ) -> Result<()> {
         let mut variables = HashMap::new();
@@ -803,7 +830,7 @@ impl Symbols<'_> {
                 break;
             }
         }
-        let base = base.filter(|ty| !ty.arguments().is_empty());
+        let base = base.filter(|ty| !ty.arguments().is_empty()).cloned();
         if !variables.is_empty() || base.is_some() {
             self.local_scopes
                 .insert(owner.into(), LocalScope { base, variables });
@@ -881,7 +908,7 @@ impl Symbols<'_> {
         field: &crate::symbols::Resolved,
         receiver: Option<&Ty>,
         at: Node<'_>,
-    ) -> Result<Ty> {
+    ) -> Result<(Ty, bool)> {
         let member = &field.member;
         // Read a field through its parameterized bound before substituting
         // the member's signature. Erasure alone loses e.g. Holder<String>.
@@ -913,7 +940,7 @@ impl Symbols<'_> {
         } else {
             receiver
         };
-        self.member_type(
+        self.member_with_erasure(
             &field.owner,
             &member.descriptor,
             member.signature.as_deref(),
@@ -931,8 +958,23 @@ impl Symbols<'_> {
         receiver: Option<&Ty>,
         at: Node<'_>,
     ) -> Result<Ty> {
+        Ok(self
+            .member_with_erasure(owner, descriptor, signature, receiver, at)?
+            .0)
+    }
+
+    /// A write through a raw receiver warns only if erasure changes
+    /// the declared field type. Reads use the same type without a warning.
+    fn member_with_erasure(
+        &mut self,
+        owner: &str,
+        descriptor: &str,
+        signature: Option<&str>,
+        receiver: Option<&Ty>,
+        at: Node<'_>,
+    ) -> Result<(Ty, bool)> {
         let Some(signature) = signature else {
-            return Ty::parse(descriptor, at);
+            return Ok((Ty::parse(descriptor, at)?, false));
         };
         let mut reader = self.member_reader(owner, signature);
         let mut substituted = false;
@@ -945,7 +987,7 @@ impl Symbols<'_> {
             } else {
                 projected = self.supertype(ty, owner, at)?;
                 let Some(ref declaring) = projected else {
-                    return Ty::parse(descriptor, at);
+                    return Ok((Ty::parse(descriptor, at)?, false));
                 };
                 declaring
             };
@@ -953,7 +995,7 @@ impl Symbols<'_> {
             substituted = declaring.enclosing_type().is_some();
             let arguments = declaring.arguments();
             if self.raw_member(owner, arguments, declaring.enclosing_type(), at)? {
-                return Ty::parse(descriptor, at);
+                return Ok((Ty::parse(descriptor, at)?, signature != descriptor));
             }
             if !arguments.is_empty() {
                 let sig = self.get(owner, at)?.signature.as_deref().at(at)?;
@@ -969,15 +1011,15 @@ impl Symbols<'_> {
             && variable(name, at).is_some()
             && let Ty::Class(bound) = Ty::parse(descriptor, at)?
         {
-            return Ok(Ty::Variable(name.into(), bound));
+            return Ok((Ty::Variable(name.into(), bound), false));
         }
         if let Some(ty) = reader.read(None, 0)
             && reader.rest.is_empty()
             && (substituted || ty.descriptor() == descriptor)
         {
-            return Ok(ty);
+            return Ok((ty, false));
         }
-        Ty::parse(descriptor, at)
+        Ok((Ty::parse(descriptor, at)?, false))
     }
 }
 
@@ -1170,10 +1212,27 @@ impl Symbols<'_> {
                     _ => self.assignable(arg, bound, at)?,
                 };
                 if !fits {
-                    return Err(error(
-                        at,
-                        format!("type argument {arg} violates bound {bound}"),
-                    ));
+                    let site = j::TypeArgumentList::cast(at)
+                        .and_then(j::TypeArgumentList::arguments)
+                        .and_then(|list| list.elements().nth(index))
+                        .and_then(item)
+                        .map_or(at, AstNode::syntax);
+                    let failure =
+                        error(site, format!("type argument {arg} violates bound {bound}"));
+                    let names = self
+                        .get(owner, at)?
+                        .signature
+                        .as_deref()
+                        .and_then(|signature| Signature::new(signature).parameters());
+                    let Some(parameter) = names.as_ref().and_then(|names| names.get(index)) else {
+                        return Err(failure);
+                    };
+                    return Err(
+                        failure.with_detail(crate::diagnostic::Detail::NotWithinBounds {
+                            argument: arg.to_string(),
+                            parameter: (*parameter).into(),
+                        }),
+                    );
                 }
             }
         }
@@ -1838,7 +1897,7 @@ impl Symbols<'_> {
             }
             self.capture_arguments(&mut boxed, at)?;
         }
-        let (ty, exceptions) = self.specialize_to(
+        let (ty, exceptions, unchecked) = self.specialize_to(
             &method.owner,
             &method.member,
             Inference {
@@ -1853,6 +1912,7 @@ impl Symbols<'_> {
         if let Some(ty) = ty {
             call.ret = ty;
         }
+        call.unchecked = unchecked;
         Ok(exceptions)
     }
 

@@ -1,3 +1,30 @@
+/*
+ * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! Resolve source and binary declarations through the same JVM symbols.
 mod casts;
 
@@ -70,6 +97,11 @@ pub(super) struct Symbols<'a> {
     pub readable: Option<&'a crate::modules::Readable>,
     /// Shared by methods compiled recursively for lambdas and anonymous classes.
     pub body_depth: usize,
+    pub log: crate::Diagnostics,
+    pub completions: Vec<String>,
+    // Check.validate reports an invalid type selection in Attr even when
+    // MemberEnter could resolve the declaration's type successfully.
+    pub pending_type_error: Option<crate::Error>,
     pub pending_bounds: Option<Vec<(jolt_syntax::NodeId, Ty)>>,
     pub headers: Headers,
     pub source: Table<'a, Class>,
@@ -94,23 +126,23 @@ pub(super) struct Symbols<'a> {
 #[derive(Default)]
 pub(super) struct Headers {
     pub pending: HashMap<String, HeaderState>,
-    pub dependency: Option<HeaderState>,
+    pub dependency: Option<(HeaderState, Option<String>)>,
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum HeaderState {
     Waiting(usize),
-    Active(usize),
+    Active { index: usize, check: usize },
 }
 
 impl Headers {
-    fn require(&mut self, owner: &str, qualifier: bool, at: Node<'_>) -> Result<()> {
+    fn require(&mut self, owner: &str, selected: Option<&str>, at: Node<'_>) -> Result<()> {
         // A superclass or superinterface depends on its qualifying
         // type too (JLS §8.1.4). Type arguments and bounds do not.
         if let Some(&state) = self.pending.get(owner)
-            && (qualifier || matches!(state, HeaderState::Waiting(_)))
+            && (selected.is_some() || matches!(state, HeaderState::Waiting(_)))
         {
-            self.dependency = Some(state);
+            self.dependency = Some((state, selected.map(str::to_owned)));
             return Err(unsupported(at, "too many forward member-type dependencies"));
         }
         Ok(())
@@ -118,6 +150,7 @@ impl Headers {
 }
 
 pub(super) struct Changes {
+    log: crate::Diagnostics,
     classes: NameMap<String, Class>,
     nests: NameMap<String, crate::inner::Nest>,
 }
@@ -130,6 +163,9 @@ impl<'a> Symbols<'a> {
         Self {
             readable,
             body_depth: 0,
+            log: crate::Diagnostics::default(),
+            completions: Vec::new(),
+            pending_type_error: None,
             pending_bounds: None,
             headers: Headers::default(),
             path,
@@ -161,12 +197,14 @@ impl Symbols<'_> {
     pub(super) fn changes(self) -> Changes {
         debug_assert!(self.type_parameters.local.is_empty());
         Changes {
+            log: self.log,
             classes: self.source.local,
             nests: self.nests.local,
         }
     }
 
     pub(super) fn apply(&mut self, changes: Changes) {
+        self.log.append(changes.log);
         // Replace existing headers without reserving space for new entries.
         for (name, class) in changes.classes {
             self.source.insert(name, class);
@@ -308,7 +346,7 @@ impl Symbols<'_> {
                 .iter()
                 .any(|(n, _)| n == name)
         {
-            self.headers.require(owner, false, at)?;
+            self.headers.require(owner, None, at)?;
         }
         self.lookup(owner, at)
     }
@@ -438,7 +476,7 @@ impl Symbols<'_> {
                 if !self.headers.pending.is_empty()
                     && at.parent().and_then(j::TypeList::cast).is_some()
                 {
-                    self.headers.require(binary, true, at)?;
+                    self.headers.require(binary, Some(&name[start..end]), at)?;
                 }
                 let Some(member) = self.member_type_name(binary, &name[start..end], at)? else {
                     return Ok(None);
@@ -638,7 +676,22 @@ impl Symbols<'_> {
         let from_variable = qualifier.is_some();
         let binary = self
             .resolve_from(unit, &name, qualifier, at)?
-            .ok_or_else(|| error(at, format!("cannot resolve type {name}")))?;
+            .ok_or_else(|| {
+                let e = error(at, format!("cannot resolve type {name}"));
+                if name.contains('/') {
+                    return e;
+                }
+                let Some(owner) = unit.source_name(at) else {
+                    return e;
+                };
+                e.with_detail(crate::diagnostic::Detail::MissingClass {
+                    name: name.clone(),
+                    owner,
+                })
+            })?;
+        if self.pending_bounds.is_some() && self.source.contains_key(&binary) {
+            self.completions.push(binary.clone());
+        }
         let mut ty = if let Some(list) = args {
             self.applied_type(unit, binary, list, at)?
         } else {
@@ -759,6 +812,39 @@ impl Symbols<'_> {
         Ok(Some(owner))
     }
 
+    /// Check.Validator visits both qualified and applied types during
+    /// attribution. A malformed selection still has a known member symbol.
+    fn invalid_selection(
+        &mut self,
+        at: Node<'_>,
+        args: Option<j::TypeArgumentList<'_>>,
+        message: &str,
+        detail: crate::diagnostic::Detail,
+    ) -> Result<()> {
+        let mut failure = error(at, message).with_detail(detail);
+        if let Some(args) = args {
+            failure.offset = args.syntax().text_range().start();
+        } else if let Some(dot) = j::ClassType::cast(at)
+            .and_then(j::ClassType::segments)
+            .and_then(|parts| {
+                parts
+                    .elements()
+                    .filter_map(|part| match part {
+                        crate::ListElement::Separator(dot) => Some(dot),
+                        _ => None,
+                    })
+                    .last()
+            })
+        {
+            failure.offset = dot.text_range().start();
+        }
+        if self.pending_bounds.is_none() {
+            return Err(failure);
+        }
+        self.pending_type_error.get_or_insert(failure);
+        Ok(())
+    }
+
     fn select_enclosing(
         &mut self,
         unit: &Unit<'_>,
@@ -775,7 +861,12 @@ impl Symbols<'_> {
         let class = self.get(member, at)?;
         let Some(outer) = class.enclosing_class.clone() else {
             if qualifier.is_some() && !args.is_some_and(crate::annotations::annotated_application) {
-                return Err(error(at, "static member of a parameterized type"));
+                self.invalid_selection(
+                    at,
+                    None,
+                    "static member of a parameterized type",
+                    crate::diagnostic::Detail::StaticFromParameterized,
+                )?;
             }
             return Ok(ty);
         };
@@ -785,7 +876,13 @@ impl Symbols<'_> {
                 .as_deref()
                 .is_some_and(|s| s.starts_with('<'));
         if raw && qualifier.is_some() {
-            return Err(error(at, "missing inner type arguments"));
+            self.invalid_selection(
+                at,
+                None,
+                "missing inner type arguments",
+                crate::diagnostic::Detail::MissingInnerArguments,
+            )?;
+            return Ok(ty);
         }
         if !raw
             && qualifier.is_none()
@@ -839,7 +936,12 @@ impl Symbols<'_> {
         // The diamond still supplies type arguments even though
         // inference has not populated them yet (JLS §4.8).
         if generic && args.is_some() {
-            return Err(error(at, "type arguments on a member of a raw type"));
+            self.invalid_selection(
+                at,
+                args,
+                "type arguments on a member of a raw type",
+                crate::diagnostic::Detail::RawEnclosingType,
+            )?;
         }
         Ok(ty)
     }
@@ -896,9 +998,9 @@ impl Symbols<'_> {
         }
         let ty = Ty::Applied(owner, types);
         if let Some(checks) = &mut self.pending_bounds {
-            checks.push((at.id(), ty.clone()));
+            checks.push((args.syntax().id(), ty.clone()));
         } else {
-            self.validate_source_arguments(unit, &ty, at, &mut HashMap::new())?;
+            self.validate_source_arguments(unit, &ty, args.syntax(), &mut HashMap::new())?;
         }
         Ok(ty)
     }
@@ -1606,6 +1708,7 @@ impl Symbols<'_> {
             }
             let choice = Call {
                 mixed_dispatch: false,
+                unchecked: false,
                 method: candidate,
                 params,
                 ret,
@@ -1698,6 +1801,7 @@ pub(super) struct Call {
     /// Both static and instance methods were applicable in the winning
     /// phase. A type-qualified method reference needs both searches.
     pub mixed_dispatch: bool,
+    pub unchecked: bool,
     pub method: Resolved,
     pub params: Vec<Ty>,
     pub ret: Ty,

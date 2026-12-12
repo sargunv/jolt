@@ -11,7 +11,16 @@ fn compile_members(members: &str) -> Result<Vec<ClassFile>, jolt_compiler::Diagn
         path: "Deep.java".into(),
         text: format!("class Deep {{ {members} }}"),
     };
-    compile(&[source], &mut path)
+    let compiled = compile(&[source], &mut path);
+    match compiled
+        .diagnostics
+        .messages
+        .into_iter()
+        .find(|d| d.kind != jolt_compiler::DiagnosticKind::Warning)
+    {
+        Some(diagnostic) => Err(diagnostic),
+        None => Ok(compiled.files),
+    }
 }
 
 #[test]

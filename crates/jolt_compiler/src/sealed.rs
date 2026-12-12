@@ -1,3 +1,30 @@
+/*
+ * Copyright (c) 2003, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! Permitted direct subtypes (JLS §§8.1.6 and 9.1.4). Keep declaration
 //! order for reflection and index permission checks separately.
 use crate::{
@@ -98,7 +125,7 @@ type Permissions = HashMap<String, HashSet<String>>;
 /// Resolve every parent first, since a child can precede its parent or be
 /// in another compilation unit. Only inferred lists are limited to one unit.
 pub(super) fn validate(
-    classes: &[Declaration<'_>],
+    classes: &mut [Declaration<'_>],
     symbols: &mut Symbols<'_>,
 ) -> std::result::Result<(), Diagnostic> {
     let mut children: HashMap<_, _> = classes
@@ -107,7 +134,7 @@ pub(super) fn validate(
         .map(|d| (d.name.as_str(), Vec::new()))
         .collect();
     if !children.is_empty() {
-        for child in classes {
+        for child in classes.iter() {
             let c = &symbols.source[&child.name];
             for parent in c.super_name.iter().chain(&c.interfaces) {
                 if let Some(subtypes) = children.get_mut(parent.as_str()) {
@@ -117,7 +144,7 @@ pub(super) fn validate(
         }
     }
     let mut permits = Permissions::new();
-    for decl in classes {
+    for decl in classes.iter() {
         let Sealing::Sealed(clause) = decl.header.sealing else {
             continue;
         };
@@ -152,7 +179,11 @@ pub(super) fn validate(
         {
             continue;
         }
-        check_child(child, symbols, &mut permits).map_err(|e| child.unit.source.diagnostic(e))?;
+        // Permission lists are completed for all classes by TypeEnter.
+        // Attr checks a subtype against those lists when visiting it.
+        if let Err(error) = check_child(child, symbols, &mut permits) {
+            child.attr_error.get_or_insert_with(|| Box::new(error));
+        }
     }
     Ok(())
 }

@@ -1,3 +1,30 @@
+/*
+ * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! A native Java-to-JVM compiler. Enter all source declarations before
 //! resolving bodies so that input order never affects symbol visibility.
 
@@ -26,13 +53,14 @@ mod patterns;
 mod records;
 mod sealed;
 mod symbols;
+mod todo;
 mod types;
 mod validate;
 
 use std::{collections::HashMap, path::PathBuf};
 
-pub use diagnostic::{Diagnostic, DiagnosticKind};
-pub use files::{CompileError, compile_files};
+pub use diagnostic::{Diagnostic, DiagnosticKind, Diagnostics};
+pub use files::compile_files;
 pub use jolt_classpath::ClassPath;
 use jolt_java_syntax as java;
 use jolt_syntax::{ListElement, SyntaxNode, TextSize};
@@ -51,6 +79,7 @@ pub struct ClassFile {
     pub bytes: Vec<u8>,
 }
 
+#[derive(Clone)]
 struct Error {
     offset: TextSize,
     kind: DiagnosticKind,
@@ -102,33 +131,68 @@ fn item<T>(element: ListElement<'_, T>) -> Option<T> {
 
 fn parse(
     source: &Source,
-) -> std::result::Result<(java::JavaParse<'_>, declarations::Lexical), Diagnostic> {
+) -> std::result::Result<(java::JavaParse<'_>, declarations::Lexical), Diagnostics> {
     let parse = java::parse(&source.text);
-    if let Some(d) = parse.diagnostics().first() {
-        let error = annotations::syntax_error(parse.syntax(), d.range.start())
-            .unwrap_or_else(|| diagnostic::syntax(d));
-        return Err(source.diagnostic(error));
+    let mut log = Diagnostics::default();
+    if let Some(first) = parse.diagnostics().first()
+        && let Some(earlier) = annotations::syntax_error(parse.syntax(), first.range.start())
+    {
+        log.at(source, earlier);
     }
-    if !parse.syntax().is_recovery_free() {
-        return Err(source.diagnostic(error(parse.syntax(), "malformed Java source")));
+    for d in parse.diagnostics() {
+        log.at(source, diagnostic::syntax(parse.syntax(), d));
     }
-    let lexical = declarations::Lexical::new(source, &parse).map_err(|e| source.diagnostic(e))?;
-    Ok((parse, lexical))
+    if !log.has_errors() && !parse.syntax().is_recovery_free() {
+        log.at(source, error(parse.syntax(), "malformed Java source"));
+    }
+    if log.has_errors() {
+        return Err(log);
+    }
+    match declarations::Lexical::new(source, &parse) {
+        Ok(lexical) => Ok((parse, lexical)),
+        Err(e) => {
+            log.at(source, e);
+            Err(log)
+        }
+    }
+}
+
+/// The files generated before the first failed environment and the
+/// diagnostics for the entire batch, including later attribution errors.
+#[derive(Default)]
+pub struct Compilation {
+    pub files: Vec<ClassFile>,
+    pub diagnostics: Diagnostics,
 }
 
 /// Compile a batch in memory. No compiler process or JVM is started.
-///
-/// # Errors
-///
-/// Returns a source diagnostic on invalid or unsupported input, including
-/// failures to resolve dependencies. No partial batch is returned.
-pub fn compile(
+#[must_use]
+pub fn compile(sources: &[Source], path: &mut ClassPath) -> Compilation {
+    let mut result = Compilation::default();
+    if let Err(error) = run(sources, path, &mut result) {
+        result.diagnostics.report(error);
+    }
+    result
+}
+
+fn run(
     sources: &[Source],
     path: &mut ClassPath,
-) -> std::result::Result<Vec<ClassFile>, Diagnostic> {
-    // Use source bytes until token counts are available. A floor on
-    // each weight accounts for fixed per-file work on tiny inputs.
-    let parses = batch::map(sources, 8192, |s| s.text.len().max(512), parse)?;
+    result: &mut Compilation,
+) -> std::result::Result<(), Diagnostic> {
+    // Parse every input before Enter. Keep worker partitions invisible
+    // to both error order and the decision to begin symbol completion.
+    let batch = batch::map(sources, 8192, |s| s.text.len().max(512), |s| Ok(parse(s)))?;
+    let mut parses = Vec::with_capacity(batch.len());
+    for parsed in batch {
+        match parsed {
+            Ok(tree) => parses.push(tree),
+            Err(log) => result.diagnostics.append(log),
+        }
+    }
+    if result.diagnostics.has_errors() {
+        return Ok(());
+    }
     let mut units = Vec::with_capacity(sources.len());
     for (source, (parse, lexical)) in sources.iter().zip(&parses) {
         units.push(Unit::new(source, parse.root(), lexical).map_err(|e| source.diagnostic(e))?);
@@ -164,21 +228,39 @@ pub fn compile(
             .map_err(|e| unit.source.diagnostic(e))?;
     }
     annotations::check(&units, &classes, &mut symbols)?;
-    annotations::validate(&classes)?;
-    visit_classes(&mut classes, &mut symbols, Declaration::validate)?;
+    // Check overrides in parallel, retaining each failure for the
+    // corresponding attribution environment in the compiler queue.
+    visit_classes(&mut classes, &mut symbols, |class, symbols| {
+        if !class.cyclic && class.attr_error.is_none() {
+            class.attr_error = class.validate(symbols).err().map(Box::new);
+        }
+        Ok(())
+    })?;
     constants::fields(&mut classes, &mut symbols)?;
+    visit_classes(&mut classes, &mut symbols, annotations::enter)?;
+    annotations::defer_cycles(&mut classes);
     validate::bridge_metadata(&mut classes, None, &mut symbols)?;
     let descriptor = module.map(|m| m.finish(&mut symbols)).transpose()?;
-    let mut files = emit_classes(&classes, &mut symbols)?;
-    files.extend(descriptor);
-    // Synthetic package descriptors aren't package members. Enter their
-    // annotation scopes only after ordinary source types have been resolved.
-    for unit in &units {
-        files.extend(
-            annotations::package(unit, &mut symbols).map_err(|e| unit.source.diagnostic(e))?,
-        );
+    // Package annotations are checked before attribution. A package-info
+    // symbol supplies the annotation scope but is not a package member.
+    let mut packages = Vec::new();
+    if units.iter().any(|unit| unit.package_site.is_some()) {
+        let mut path = symbols.path.worker();
+        let mut scope = symbols.worker(&mut path);
+        for unit in &units {
+            packages.extend(
+                annotations::package(unit, &mut scope).map_err(|e| unit.source.diagnostic(e))?,
+            );
+        }
     }
-    Ok(files)
+    result.diagnostics.append(std::mem::take(&mut symbols.log));
+    todo::generate(&classes, &mut symbols, result)?;
+    if result.diagnostics.has_errors() {
+        return Ok(());
+    }
+    result.files.extend(descriptor);
+    result.files.extend(packages);
+    Ok(())
 }
 
 fn enter_members(
@@ -188,51 +270,16 @@ fn enter_members(
     // A bound may depend on any other source class's superclass or
     // interfaces. Check it once every source declaration is complete.
     symbols.pending_bounds = Some(Vec::new());
-    let mut pending = vec![];
-    // A header such as "extends Derived.Member" may require an inherited
-    // member of a later class. Complete that dependency first and discard
-    // the interrupted header's provisional bound checks. Each suspension
-    // starts one new class, with at most 64 retries of any one header.
-    for (index, class) in classes.iter().enumerate() {
-        symbols
-            .headers
-            .pending
-            .insert(class.name.clone(), symbols::HeaderState::Waiting(index));
-    }
-    let mut stack = Vec::new();
-    for index in 0..classes.len() {
-        if !symbols.headers.pending.contains_key(&classes[index].name) {
-            continue;
+    let mut pending = enter_headers(classes, symbols)?;
+    symbols.completions.clear();
+    pending.extend(visit_classes(classes, symbols, |class, symbols| {
+        class.declare(symbols)?;
+        if let Some(error) = symbols.pending_type_error.take() {
+            class.attr_error.get_or_insert_with(|| Box::new(error));
         }
-        stack.push((index, 0));
-        while let Some((index, retries)) = stack.pop() {
-            let class = &mut classes[index];
-            *symbols.headers.pending.get_mut(&class.name).unwrap() =
-                symbols::HeaderState::Active(index);
-            let result = class.supertypes(symbols);
-            match symbols.headers.dependency.take() {
-                Some(symbols::HeaderState::Active(start)) => {
-                    let root = &classes[start];
-                    return Err(root.unit.source.diagnostic(error(
-                        root.header.node,
-                        format!("cyclic inheritance involving {}", root.name),
-                    )));
-                }
-                Some(symbols::HeaderState::Waiting(next)) if retries < 64 => {
-                    symbols.pending_bounds = Some(Vec::new());
-                    stack.push((index, retries + 1));
-                    stack.push((next, 0));
-                    continue;
-                }
-                _ => (),
-            }
-            result.map_err(|e| class.unit.source.diagnostic(e))?;
-            symbols.headers.pending.remove(&class.name);
-            save_bounds(index, symbols, &mut pending);
-        }
-    }
-    symbols.headers = symbols::Headers::default();
-    pending.extend(visit_classes(classes, symbols, Declaration::declare)?);
+        class.completions = std::mem::take(&mut symbols.completions);
+        Ok(())
+    })?);
     symbols.pending_bounds = None;
     // A meta-annotation may use a statically imported enum constant.
     // Resolve it against every declared field, independent of partitioning.
@@ -245,19 +292,118 @@ fn enter_members(
     }
     sealed::validate(classes, symbols)?;
     for (index, checks) in pending {
-        let class = &classes[index];
+        let class = &mut classes[index];
+        if class.cyclic || class.attr_error.is_some() {
+            continue;
+        }
         let mut declared = HashMap::new();
         for (id, ty) in checks {
             let at = class.header.node.node(id);
-            symbols
-                .validate_source_arguments(class.unit, &ty, at, &mut declared)
-                .map_err(|e| class.unit.source.diagnostic(e))?;
+            if let Err(error) =
+                symbols.validate_source_arguments(class.unit, &ty, at, &mut declared)
+            {
+                class.attr_error = Some(Box::new(error));
+                break;
+            }
         }
     }
     Ok(())
 }
 
 type BoundChecks = Vec<(usize, Vec<(jolt_syntax::NodeId, types::Ty)>)>;
+
+fn enter_headers(
+    classes: &mut [Declaration<'_>],
+    symbols: &mut Symbols<'_>,
+) -> std::result::Result<BoundChecks, Diagnostic> {
+    let mut pending = Vec::new();
+    // A header such as "extends Derived.Member" may require an inherited
+    // member of a later class. Complete that dependency first and discard
+    // the interrupted header's provisional bound checks. Each suspension
+    // starts one new class, with at most 64 retries of any one header.
+    for (index, class) in classes.iter().enumerate() {
+        symbols
+            .headers
+            .pending
+            .insert(class.name.clone(), symbols::HeaderState::Waiting(index));
+    }
+    let mut stack = Vec::new();
+    let mut completed = Vec::with_capacity(classes.len());
+    for index in 0..classes.len() {
+        if !symbols.headers.pending.contains_key(&classes[index].name) {
+            continue;
+        }
+        stack.push((index, 0));
+        while let Some((index, retries)) = stack.pop() {
+            let class = &mut classes[index];
+            *symbols.headers.pending.get_mut(&class.name).unwrap() = symbols::HeaderState::Active {
+                index,
+                check: index,
+            };
+            let result = class.supertypes(symbols);
+            let dependency = symbols.headers.dependency.take();
+            if dependency.is_some() {
+                symbols.pending_bounds = Some(Vec::new());
+                symbols.pending_type_error = None;
+            }
+            match dependency {
+                Some((
+                    symbols::HeaderState::Active {
+                        index: start,
+                        check,
+                    },
+                    _,
+                )) => {
+                    // A qualified supertype needs an owner whose own header
+                    // is waiting on this path. Discard only the cycle, so
+                    // the caller can still resume and use its member types.
+                    let mut current = index;
+                    loop {
+                        let member = &mut classes[current];
+                        symbols.headers.pending.remove(&member.name);
+                        diagnostic::cycles::repair(member, symbols);
+                        if current == start {
+                            break;
+                        }
+                        current = stack.pop().expect("active header").0;
+                    }
+                    completed.push(check);
+                    continue;
+                }
+                Some((symbols::HeaderState::Waiting(next), selected)) if retries < 64 => {
+                    // CycleChecker can visit a declared member through its
+                    // owner immediately. Inherited selection stays partial
+                    // until the owner completes and this header resumes.
+                    let declared = selected.is_some_and(|name| {
+                        symbols.source[&classes[next].name]
+                            .member_types
+                            .iter()
+                            .any(|(member, _)| *member == name)
+                    });
+                    if declared {
+                        *symbols
+                            .headers
+                            .pending
+                            .get_mut(&classes[index].name)
+                            .unwrap() = symbols::HeaderState::Active { index, check: next };
+                    }
+                    stack.push((index, retries + 1));
+                    stack.push((next, 0));
+                    continue;
+                }
+                _ => (),
+            }
+            result.map_err(|e| class.unit.source.diagnostic(e))?;
+            class.attr_error = symbols.pending_type_error.take().map(Box::new);
+            completed.push(index);
+            symbols.headers.pending.remove(&class.name);
+            save_bounds(index, symbols, &mut pending);
+        }
+    }
+    symbols.headers = symbols::Headers::default();
+    diagnostic::cycles::check(classes, symbols, &completed);
+    Ok(pending)
+}
 
 fn save_bounds(index: usize, symbols: &mut Symbols<'_>, pending: &mut BoundChecks) {
     if let Some(checks) = &mut symbols.pending_bounds
@@ -322,48 +468,4 @@ fn visit_classes<'s>(
         pending.extend(checks);
     }
     Ok(pending)
-}
-
-fn emit_classes(
-    classes: &[Declaration<'_>],
-    symbols: &mut Symbols<'_>,
-) -> std::result::Result<Vec<ClassFile>, Diagnostic> {
-    let nests: Vec<_> = classes
-        .chunk_by(|_, next| next.header.outer.is_some())
-        .collect();
-    let Some(chunks) = batch::partition(&nests, 1024, |nest| nest_cost(nest)) else {
-        return emit_nests(&nests, symbols);
-    };
-    // Every named type and constant is complete. A worker only mutates
-    // its own anonymous classes, enclosing-instance captures and output.
-    batch::run(chunks, |chunk| {
-        let mut path = symbols.path.worker();
-        let mut worker = symbols.worker(&mut path);
-        emit_nests(chunk, &mut worker)
-    })
-}
-
-fn emit_nests(
-    nests: &[&[Declaration<'_>]],
-    symbols: &mut Symbols<'_>,
-) -> std::result::Result<Vec<ClassFile>, Diagnostic> {
-    let mut files = Vec::with_capacity(nests.len());
-    let mut pending = Vec::new();
-    for &nest in nests {
-        // Check bodies in declaration order. Delay constructor prefixes
-        // and nest attributes until all enclosing-instance uses are known.
-        let source = nest[0].unit.source;
-        symbols.begin_cache(&nest[0]);
-        for class in nest {
-            pending.push(class.lower(symbols).map_err(|e| source.diagnostic(e))?);
-        }
-        symbols
-            .emit_cache(&nest[0])
-            .map_err(|e| source.diagnostic(e))?;
-        for lowered in pending.drain(..) {
-            files.push(lowered.finish(symbols).map_err(|e| source.diagnostic(e))?);
-        }
-        symbols.finish_nest(&mut files);
-    }
-    Ok(files)
 }

@@ -382,7 +382,10 @@ impl<'s> Body<'s, '_, '_> {
             {
                 self.lambda_return(expr)?;
             }
-            (Some(expr), ret) => self.expect(expr, ret)?,
+            (Some(expr), ret) => {
+                let value = self.expect(expr, ret);
+                self.check_value(value)?;
+            }
         }
         self.line(at);
         // A finally block may still initialize blank final fields, or
@@ -1102,6 +1105,7 @@ impl<'s> Body<'s, '_, '_> {
             true,
             node,
         )?;
+        self.line(node);
         self.code.store(Kind::Ref, slot);
         let body = clause.body().at(node)?;
         let name = self.class.unit.text(param.name().at(node)?);
@@ -1130,6 +1134,16 @@ impl<'s> Body<'s, '_, '_> {
             let (count, ty) = self.catch_types(clause, &mut declared)?;
             groups.push((clause, count, ty));
         }
+        // Gen.genTry attributes branches past the handlers to the end of
+        // the whole try statement, including the last catch or finally.
+        let exit = finally
+            .and_then(j::FinallyClause::body)
+            .or_else(|| groups.last()?.0.body())
+            .unwrap_or(body)
+            .close_brace()
+            .at(at)?
+            .text_range()
+            .start();
         let outer = self.control.exceptions.replace(Effects::default());
         if finally.is_some() {
             self.prepare_cleanup();
@@ -1148,6 +1162,7 @@ impl<'s> Body<'s, '_, '_> {
         self.code.bind(end);
         if falls {
             intersect(&mut success, self.assigned());
+            self.line_at(exit);
             self.code.goto(done);
         }
         let before = self.control.protected.pop().at(at)?;
@@ -1164,6 +1179,9 @@ impl<'s> Body<'s, '_, '_> {
             let (group, rest) = handlers.split_at(count);
             if self.catch_body(catch, group, ty, start, end)? {
                 intersect(&mut success, self.assigned());
+                if !rest.is_empty() || finally.is_some() {
+                    self.line_at(exit);
+                }
                 self.code.goto(done);
             }
             handlers = rest;

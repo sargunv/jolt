@@ -1,5 +1,6 @@
 ---
 source: crates/jolt_cli/tests/cli.rs
+assertion_line: 477
 expression: "project.run(&args, \"\")"
 ---
 $ jolt compile -d out First.java Second.java
@@ -8,3 +9,4 @@ status: 1
 Second.java:2:18: error: cannot resolve variable missing
   |   int x = /*🚀*/ missing;
   |                  ^
+--- wrote out/First.class

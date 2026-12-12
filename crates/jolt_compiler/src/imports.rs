@@ -22,6 +22,12 @@ pub(super) struct Imports {
     statics: Vec<StaticImport>,
 }
 
+impl Imports {
+    pub(super) fn completions(&self) -> impl Iterator<Item = &str> {
+        self.statics.iter().map(|import| import.owner.as_str())
+    }
+}
+
 struct StaticImport {
     index: usize,
     owner: String,

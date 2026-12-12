@@ -20,10 +20,12 @@ from oracle import (
     DIAGNOSTIC,
     HERE,
     REFERENCE,
+    class_paths,
     compile_command,
     difference,
     observe,
     prepare,
+    rejected_output_difference,
     run,
 )
 
@@ -73,7 +75,11 @@ def reference_case(work, index, test, row):
         return "excluded", "positive failed in isolation: " + error[0]
     if error.groups() != test.diagnostic:
         return "excluded", "different isolated diagnostic: " + error[0]
-    return "rejected", error[0]
+    # The manifest is hashed and copied on --reference. Reused runs need
+    # the paths even when the original javac output tree is unavailable.
+    return "rejected", json.dumps(
+        {"error": error[0], "classes": class_paths(root / "javac")}
+    )
 
 
 def reference(work, tests, previous, jobs):
@@ -140,7 +146,7 @@ def reference(work, tests, previous, jobs):
     return results
 
 
-def compare(work, jolt, index, test, expected):
+def compare(work, jolt, index, test, expected, detail):
     root = work / str(index)
     output = root / "jolt"
     sources = [work / "src" / path for path in test.sources]
@@ -158,8 +164,6 @@ def compare(work, jolt, index, test, expected):
     if result.returncode not in (0, 1):
         return "compiler failure", f"exit {result.returncode}\n{message}"
     if result.returncode == 1:
-        if any(output.rglob("*.class")):
-            return "output after error", message
         error = DIAGNOSTIC.search(message)
         if not error:
             return "compiler failure", f"missing diagnostic\n{message}"
@@ -167,6 +171,9 @@ def compare(work, jolt, index, test, expected):
             return "unsupported", message
         if expected == "accepted":
             return "false rejection", message
+        paths = json.loads(detail)["classes"]
+        if mismatch := rejected_output_difference(output, paths):
+            return "output after error", f"{mismatch}\n{message}"
         if error.groups()[:2] != test.diagnostic[:2] or int(error[3]) < 1:
             return "diagnostic mismatch", message
         return "rejected", message
@@ -186,8 +193,8 @@ def compare(work, jolt, index, test, expected):
 
 def sweep(work, jolt, tests, reference_rows, jobs):
     entries = [
-        (i, test, status)
-        for i, (test, (status, _)) in enumerate(
+        (i, test, status, detail)
+        for i, (test, (status, detail)) in enumerate(
             zip(tests, reference_rows, strict=True)
         )
         if status != "excluded"
@@ -215,7 +222,7 @@ def sweep(work, jolt, tests, reference_rows, jobs):
         for n, (entry, (result, detail)) in enumerate(
             zip(entries, pool.map(check, entries), strict=True), 1
         ):
-            i, test, expected = entry
+            i, test, expected, _ = entry
             counts[expected][result] += 1
             if result not in ("verified", "rejected"):
                 (work / str(i) / "failure.txt").write_text(

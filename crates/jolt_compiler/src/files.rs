@@ -1,34 +1,11 @@
 //! Whole-batch file I/O shared by the command and clean build benchmarks.
-use crate::{ClassPath, Diagnostic, Source};
+use crate::{ClassPath, Diagnostics, Source};
 use std::{
     collections::HashSet,
     fs, io,
     io::Write,
     path::{Path, PathBuf},
 };
-
-#[derive(Debug)]
-pub enum CompileError {
-    Source(Diagnostic),
-    Io(io::Error),
-}
-
-impl std::fmt::Display for CompileError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(e) => e.fmt(f),
-            Self::Source(e) => e.fmt(f),
-        }
-    }
-}
-
-impl std::error::Error for CompileError {}
-
-impl From<io::Error> for CompileError {
-    fn from(e: io::Error) -> Self {
-        Self::Io(e)
-    }
-}
 
 fn file_error(path: &Path, e: &io::Error) -> io::Error {
     io::Error::new(e.kind(), format!("{}: {e}", path.display()))
@@ -38,14 +15,14 @@ fn file_error(path: &Path, e: &io::Error) -> io::Error {
 ///
 /// # Errors
 ///
-/// Source diagnostics leave all output untouched. A write failure may
-/// leave partial output. Reuse the class path only while dependencies
-/// are unchanged.
+/// Input and output failures are I/O errors. Source failures are reported
+/// in the returned diagnostics. Earlier completed classes can be written
+/// even when a later class is rejected.
 pub fn compile_files(
     paths: &[PathBuf],
     classpath: &mut ClassPath,
     output: &Path,
-) -> Result<(), CompileError> {
+) -> io::Result<Diagnostics> {
     let sources = crate::batch::map(
         paths,
         16,
@@ -58,7 +35,7 @@ pub fn compile_files(
             })
         },
     )?;
-    let files = crate::compile(&sources, classpath).map_err(CompileError::Source)?;
+    let crate::Compilation { files, diagnostics } = crate::compile(&sources, classpath);
     let mut directories = HashSet::new();
     for class in &files {
         let package = class
@@ -88,9 +65,9 @@ pub fn compile_files(
             },
         );
         match result {
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(diagnostics),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(e),
         }
     }
     for class in &files {
@@ -98,5 +75,5 @@ pub fn compile_files(
         fs::write(&target, &class.bytes).map_err(|e| file_error(&target, &e))?;
     }
 
-    Ok(())
+    Ok(diagnostics)
 }

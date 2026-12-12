@@ -26,7 +26,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         let dir = output.join(i.to_string());
         fs::create_dir(&dir)?;
         let start = Instant::now();
-        compile_files(&files, &mut path, &dir)?;
+        let diagnostics = compile_files(&files, &mut path, &dir)?;
+        if diagnostics.has_errors() {
+            return Err(diagnostics.draw().into());
+        }
         println!("{}", start.elapsed().as_nanos());
     }
     Ok(())

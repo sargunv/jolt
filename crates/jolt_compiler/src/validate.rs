@@ -1,3 +1,30 @@
+/*
+ * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! Linkage checks that need the complete set of source declarations.
 use crate::{
     Node, Required, Result,
@@ -93,6 +120,7 @@ fn check_override(
 /// package may have overridden it, even with a wider abstract declaration
 /// whose implementation is checked by the ordinary inheritance rules.
 fn check_hidden_abstract(
+    class: &Declaration<'_>,
     owner: &str,
     method: &Member,
     seen: &HashMap<String, Ty>,
@@ -135,21 +163,34 @@ fn check_hidden_abstract(
             }
         }
     }
-    let mut failure = error(
-        at,
-        format!(
-            "missing implementation of package-private method {}.{}{}",
-            owner.replace('/', "."),
-            method.name,
-            method.descriptor
-        ),
+    let (params, _) = symbols.member_signature(&seen[owner], method, at)?;
+    Err(missing_implementation(class, owner, method, &params))
+}
+
+fn missing_implementation(
+    class: &Declaration<'_>,
+    owner: &str,
+    method: &Member,
+    params: &[Ty],
+) -> crate::Error {
+    let at = class.header.node;
+    let name = crate::diagnostic::append_parameters(method.name.clone(), method, params.iter());
+    let mut failure = error(at, format!("missing implementation of {name}")).with_detail(
+        crate::diagnostic::Detail::MissingImplementation {
+            class: class
+                .unit
+                .source_name(at)
+                .unwrap_or_else(|| class.name.replace('/', ".")),
+            method: name,
+            owner: owner.replace('/', "."),
+        },
     );
     if let Some(keyword) =
         j::ClassDeclaration::cast(at).and_then(j::ClassDeclaration::class_keyword)
     {
         failure.offset = keyword.text_range().start();
     }
-    Err(failure)
+    failure
 }
 
 /// The inherited method as seen from the source class and the erased
@@ -306,6 +347,11 @@ impl Inherited {
     fn matches(&self, method: &crate::declarations::Method<'_>) -> bool {
         if self.member.name != method.member.name || self.member.access & a::BRIDGE != 0 {
             return false;
+        }
+        // A reordering of interface bounds changes the JVM erasure
+        // without changing the generic method signature (JLS §8.4.4).
+        if let (Some(parent), Some(child)) = (&self.generic_key, method.generic_key.as_deref()) {
+            return parent == child;
         }
         let Some((params, _)) = &self.specialized else {
             return key(&self.member) == key(&method.member);
@@ -751,7 +797,7 @@ impl Declaration<'_> {
                 }
             }
             for method in hidden {
-                check_hidden_abstract(&name, &method, &seen, symbols, at)?;
+                check_hidden_abstract(declaration.at(at)?, &name, &method, &seen, symbols, at)?;
             }
         }
         inherited
@@ -933,7 +979,7 @@ impl Declaration<'_> {
         symbols.direct_supertypes(&receiver, &mut roots, &mut 4096, at)?;
         let parents = Self::inherited(Some(self), symbols, roots, at)?;
         self.check_specializations(&parents, symbols, at)?;
-        self.check_overrides(&parents, &receiver, concrete, symbols)?;
+        self.check_overrides(&parents, concrete, symbols)?;
         for m in &self.methods {
             for exception in &m.member.exceptions {
                 if !symbols.assignable(
@@ -948,62 +994,28 @@ impl Declaration<'_> {
         Ok(())
     }
 
-    fn override_key(
-        &self,
-        method: &crate::declarations::Method<'_>,
-        receiver: &Ty,
-        parents: &[Inherited],
-        symbols: &mut Symbols<'_>,
-    ) -> Result<Option<String>> {
-        let Some(sig) = method
-            .member
-            .signature
-            .as_deref()
-            .filter(|s| s.starts_with('<'))
-        else {
-            return Ok(None);
-        };
-        self.check_bounds(method.node, symbols)?;
-        let signature = symbols.method_key(receiver, sig, method.node)?;
-        if parents.iter().any(|p| {
-            key(&p.member) == key(&method.member)
-                && p.generic_key.as_ref().is_some_and(|key| *key != signature)
-        }) {
-            return Err(error(
-                method.node,
-                "generic method clashes with an inherited method after erasure",
-            ));
-        }
-        Ok(Some(signature))
-    }
-
     fn check_overrides(
         &mut self,
         parents: &[Inherited],
-        receiver: &Ty,
         concrete: bool,
         symbols: &mut Symbols<'_>,
     ) -> Result<()> {
         let diamond = self.anonymous.as_ref().is_some_and(|a| a.diamond);
         let mut implemented = HashSet::new();
-        let mut generic_methods = HashSet::new();
         for m in &self.methods {
             if m.member.name.starts_with('<') {
                 continue;
             }
-            let generic_key = self.override_key(m, receiver, parents, symbols)?;
-            // Reordering interface bounds changes the JVM erasure
-            // without changing the generic method signature (§8.4.4).
-            let matches = |p: &Inherited| {
-                p.matches(m) || (generic_key.is_some() && generic_key == p.generic_key)
-            };
+            if m.generic_key.is_some() {
+                self.check_bounds(m.node, symbols)?;
+            }
             let mut overrides = false;
             for parent in parents
                 .iter()
                 .filter(|p| p.member.name == m.member.name && p.member.access & a::BRIDGE == 0)
             {
                 let inherited = &parent.member;
-                if !matches(parent) {
+                if !parent.matches(m) {
                     if key(inherited) == key(&m.member) {
                         return Err(error(
                             m.node,
@@ -1012,7 +1024,7 @@ impl Declaration<'_> {
                     }
                     continue;
                 }
-                if generic_key.is_some()
+                if m.generic_key.is_some()
                     && !inherited
                         .signature
                         .as_deref()
@@ -1044,7 +1056,7 @@ impl Declaration<'_> {
                             !p.interface
                                 && p.member.access & a::BRIDGE == 0
                                 && key(&p.member) == key(inherited)
-                                && !matches(p)
+                                && !p.matches(m)
                         }))
                 {
                     return Err(error(
@@ -1054,11 +1066,6 @@ impl Declaration<'_> {
                 }
                 parent.check_result(m, symbols, &mut self.bridges)?;
                 overrides = true;
-            }
-            if let Some(signature) = generic_key
-                && !generic_methods.insert((&m.member.name, signature))
-            {
-                return Err(error(m.node, "duplicate generic method signature"));
             }
             // Anonymous diamond treats every non-private method as if
             // it carried @Override (JLS §15.9.5).
@@ -1199,12 +1206,18 @@ impl Declaration<'_> {
         // separately. Its anonymous class is validated at the allocation.
         let class = symbols.source.get_mut(&self.name).at(at)?;
         if self.header.flags & a::ENUM == 0 || class.permitted_subclasses.is_empty() {
-            return Err(error(
-                at,
-                format!(
-                    "missing implementation of {}{}",
-                    method.name, method.descriptor
-                ),
+            let erased;
+            let params = if let Some((params, _)) = &group[0].specialized {
+                params
+            } else {
+                erased = Ty::method(&method.descriptor, at)?.0;
+                &erased
+            };
+            return Err(missing_implementation(
+                self,
+                &group[0].owner,
+                method,
+                params,
             ));
         }
         self.header.flags |= a::ABSTRACT;

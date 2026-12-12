@@ -327,6 +327,15 @@ impl<'s> Unit<'s> {
         })
     }
 
+    /// Source type names retain literal dollar signs in each identifier.
+    pub(super) fn source_name(&self, at: Node<'s>) -> Option<String> {
+        let mut parts: Vec<_> = std::iter::successors(Some(at), |n| n.parent())
+            .filter_map(|n| self.declared_name(n))
+            .collect();
+        parts.reverse();
+        (!parts.is_empty()).then(|| self.qualify(&parts.join(".")).replace('/', "."))
+    }
+
     pub(super) fn declared_name(&self, node: Node<'s>) -> Option<&'s str> {
         let name = j::ClassDeclaration::cast(node)
             .and_then(j::ClassDeclaration::name)
@@ -783,6 +792,10 @@ pub(super) struct Declaration<'s> {
     pub(super) assertions: std::sync::OnceLock<String>,
     pub(super) anonymous: Option<crate::anonymous::Enclosing>,
     pub(super) captures: Vec<crate::anonymous::Capture>,
+    pub completions: Vec<String>,
+    pub cyclic: bool,
+    pub(super) annotations: Option<Box<crate::annotations::Metadata<'s>>>,
+    pub attr_error: Option<Box<crate::Error>>,
     pub constant_refs: Vec<crate::constants::References>,
     pub initializers: Vec<Initializer<'s>>,
     pub(super) field_sites: HashMap<&'s str, (Node<'s>, bool)>,
@@ -806,6 +819,8 @@ pub(super) struct Method<'s> {
     pub ret: Ty,
     /// Source-level throws clause when erasure loses a type variable.
     pub generic_throws: Vec<Ty>,
+    /// Alpha-equivalent signature for generic method identity (JLS §8.4.2).
+    pub generic_key: Option<Box<str>>,
     pub delegates_to: std::sync::OnceLock<String>,
     pub body: Implementation<'s>,
 }
@@ -919,6 +934,10 @@ impl<'s> Declaration<'s> {
             assertions: std::sync::OnceLock::new(),
             anonymous: None,
             captures: vec![],
+            completions: Vec::new(),
+            cyclic: false,
+            annotations: None,
+            attr_error: None,
             constant_refs: vec![],
             initializers: vec![],
             field_sites: HashMap::new(),
@@ -1032,11 +1051,8 @@ impl<'s> Declaration<'s> {
             let owner = ty
                 .class_name()
                 .ok_or_else(|| error(h.node, "expected superclass"))?;
-            if owner == self.name {
-                return Err(error(
-                    h.node,
-                    format!("cyclic inheritance involving {}", self.name),
-                ));
+            if owner == self.name && symbols.local_types.get(&self.name).is_some() {
+                return Err(crate::diagnostic::cycles::failure(self));
             }
             if matches!(ty, Ty::Variable(..))
                 || types.next().is_some()
@@ -1086,11 +1102,8 @@ impl<'s> Declaration<'s> {
             let name = ty
                 .class_name()
                 .ok_or_else(|| error(h.node, "expected interface"))?;
-            if name == self.name {
-                return Err(error(
-                    h.node,
-                    format!("cyclic inheritance involving {}", self.name),
-                ));
+            if name == self.name && symbols.local_types.get(&self.name).is_some() {
+                return Err(crate::diagnostic::cycles::failure(self));
             }
             if matches!(ty, Ty::Variable(..))
                 || symbols.get(name, h.node)?.access & a::INTERFACE == 0
@@ -1267,7 +1280,18 @@ impl<'s> Declaration<'s> {
         if flags & a::FINAL != 0 && flags & a::VOLATILE != 0 {
             return Err(error(at, "final volatile field"));
         }
-        let base = symbols.ty(self.unit, field.r#type().at(at)?)?;
+        let base = match symbols.ty(self.unit, field.r#type().at(at)?) {
+            Err(e)
+                if matches!(
+                    e.detail.as_deref(),
+                    Some(crate::diagnostic::Detail::MissingClass { .. })
+                ) && symbols.body_depth == 0 =>
+            {
+                symbols.log.at(self.unit.source, e);
+                return Ok(());
+            }
+            other => other?,
+        };
         for var in field.declarators().at(at)?.elements().filter_map(item) {
             let ty = base.clone().array(dimensions(var.dimensions()), at)?;
             let name = self.unit.text(var.name().at(at)?);
@@ -1483,6 +1507,18 @@ impl<'s> Declaration<'s> {
             }
             method.generic_throws = exceptions;
         }
+        // Check.checkUnique compares signatures during member entry. Two
+        // equivalent lists of bounds need not have the same first erasure.
+        if signature.starts_with('<') && method.member.name != "<init>" {
+            let receiver = symbols.implicit_type(&self.name);
+            let key = symbols.method_key(&receiver, &signature, node)?;
+            if self.methods.iter().any(|m| {
+                m.member.name == method.member.name && m.generic_key.as_deref() == Some(&key)
+            }) {
+                return Err(error(node, "duplicate generic method signature"));
+            }
+            method.generic_key = Some(key.into_boxed_str());
+        }
         method.member.signature = (signature != desc).then_some(signature);
         method.member.descriptor = desc;
         self.methods.push(method);
@@ -1554,9 +1590,12 @@ impl<'s> Declaration<'s> {
         out.nest(host, &entries);
     }
 
-    pub(super) fn lower(&self, symbols: &mut Symbols<'_>) -> Result<Lowered<'_, 's>> {
+    fn class_writer(
+        &self,
+        symbols: &Symbols<'_>,
+        metadata: &crate::annotations::Metadata<'_>,
+    ) -> Result<Writer> {
         let at = self.header.node;
-        let mut metadata = crate::annotations::prepare(self, symbols)?;
         let c = &symbols.source[&self.name];
         let mut out = Writer::new(self.header.flags, &self.name, &self.parent);
         out.permitted_subclasses(&c.permitted_subclasses);
@@ -1567,7 +1606,6 @@ impl<'s> Declaration<'s> {
             out.source_file(file);
         }
         out.annotations(&metadata.class);
-        let first_generated = symbols.generated.len();
         for i in &c.interfaces {
             out.interface(i);
         }
@@ -1596,15 +1634,35 @@ impl<'s> Declaration<'s> {
         if is_enum {
             crate::enums::emit_values_array(self, c, &mut out)?;
         }
+        Ok(out)
+    }
+
+    pub(super) fn lower(&self, symbols: &mut Symbols<'_>) -> Result<Lowered<'_, 's>> {
+        let at = self.header.node;
+        crate::diagnostic::lint::strictfp(self, symbols);
+        let metadata = crate::annotations::prepare(self, symbols)?;
+        let mut out = self.class_writer(symbols, &metadata)?;
+        let first_generated = symbols.generated.len();
         let mut lambdas = crate::lambda::Lambdas::default();
         let mut initializer = None;
         for m in &self.methods {
-            let (code, _) = Body::compile(self, m, symbols, &mut lambdas, None, None)?;
+            let mut attributes = crate::annotations::method(self, m, symbols)?;
+            crate::diagnostic::lint::varargs(self, m, &attributes.annotations, symbols);
+            let code = match Body::compile(self, m, symbols, &mut lambdas, None, None) {
+                Ok((code, _)) => code,
+                Err(e) if symbols.body_depth == 0 => {
+                    // Resume attribution at the next member. No method in
+                    // this environment can reach ClassWriter after failure.
+                    symbols.log.at(self.unit.source, e);
+                    symbols.outer_cache.pruned = false;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             if matches!(m.body, Implementation::StaticInit) {
                 initializer = code;
                 continue;
             }
-            let mut attributes = crate::annotations::method(self, m, symbols)?;
             if self.is_inner && m.member.name == "<init>" {
                 self.inner_parameters(m, &mut attributes)?;
             }
@@ -1638,7 +1696,7 @@ impl<'s> Declaration<'s> {
                 m.member.name == "<init>" && j::RecordDeclaration::cast(m.node).is_some()
             });
             out.order_record_constructors(implicit);
-        } else if is_enum {
+        } else if j::EnumDeclaration::cast(at).is_some() {
             out.order_enum_methods();
         }
         for bridge in &self.bridges {
@@ -1731,6 +1789,7 @@ impl<'s> Method<'s> {
             params: vec![],
             ret,
             generic_throws: vec![],
+            generic_key: None,
             body,
             delegates_to: std::sync::OnceLock::new(),
         }

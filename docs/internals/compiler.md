@@ -35,18 +35,24 @@ The compiler writes `out/demo/Main.class`. The second command prints
 every source file in the batch as an argument. Use `--classpath` for directories
 and JARs, separated by `:` on Unix or `;` on Windows.
 
-The first source diagnostic gives the file, one-based line, and one-based UTF-16
-column. The CLI shows the surrounding source with a caret under the error. It
-exits with status 1 for a source error or an explicit `unsupported` diagnostic,
-2 for an invocation or I/O failure, and 0 on success. A source diagnostic leaves
-the output directory untouched. Existing class files remain there, so use a
-clean directory when checking a build. An I/O failure during writing can leave
-partial output.
+Each diagnostic gives the file, one-based line and one-based UTF-16 column. The
+CLI shows the surrounding source with a caret. It exits with status 1 for a
+source error or an explicit `unsupported` diagnostic, 2 for an invocation or I/O
+failure, and 0 on success. Warnings alone do not fail a build.
 
-`--draw-diagnostics` renders supported errors with javac diagnostic keys,
-arguments and source positions. An error without a mapped key retains its Jolt
-message. The compiler stops at the first error and lacks javac's warning and
-note reporting.
+Use a clean output directory. An error during parsing or declaration entry
+prevents all output. A later error can leave class files for completed top-level
+types, even for an earlier type in the same file. The compiler keeps existing
+files for types it does not generate. An I/O failure can also leave partial
+output.
+
+`--draw-diagnostics` renders supported errors and warnings with javac keys,
+arguments and source positions. Unmapped errors retain their Jolt messages. The
+report includes up to 100 errors and 100 warnings, deferred notes about
+unchecked operations and counts of suppressed messages. Jolt reports redundant
+`strictfp` modifiers and recognizes declaration-scoped `@SuppressWarnings`.
+Warning coverage and recovery after errors are incomplete. For example, a single
+expression with two unresolved names can report only the first.
 
 ## Compile a library and its client
 
@@ -160,10 +166,10 @@ readability and exports.
 1. **Parse.** `jolt_compiler::compile` keeps the source and parse buffers alive
    for the batch. Large batches use up to eight workers for file reads and
    parsing. Parsing workers split the inputs by source size and build line
-   indexes alongside the syntax trees. Diagnostics stay in input order within
-   each phase. The compiler rejects parser diagnostics and recovered syntax.
-   Names borrow their source spelling unless Unicode translation or Java's
-   identifier comparison rules change it.
+   indexes alongside the syntax trees. The compiler collects parser diagnostics
+   from all inputs in order before deciding whether to enter declarations. Names
+   borrow their source spelling unless Unicode translation or Java's identifier
+   comparison rules change it.
 2. **Enter declarations.** Register every source type before resolving member
    types. Resolve imports and establish the superclass and interface graph for
    the batch before resolving fields and methods. This lets the first file refer
@@ -171,30 +177,33 @@ readability and exports.
    field and method signatures in parallel. Each worker handles whole top-level
    types with their nested declarations so inner constructors can use the
    enclosing instance depth. The compiler merges the results in source order
-   before checking bounds or resolving meta-annotations. Source and binary
-   symbols share the same member representation. `jolt_classpath` looks up
-   platform types in the JDK runtime image or JMODs, then searches class
-   directories and JARs in order. Workers share a loader that caches hits and
-   misses. Each worker keeps local references to the binary classes it uses so
-   repeated lookups need no lock. A breadth-first search for inherited members
-   can borrow up to 16 names from these declarations on the stack. A cache miss
-   or a larger hierarchy moves the pending names to a growable queue and
-   preserves the set of visited types. Once headers are complete, this walk can
-   rule out an inherited member type. If it finds the name, the compiler checks
-   hiding, access and ambiguity along each inheritance path. Create a fresh
-   classpath after changing a dependency.
-3. **Check declarations.** Resolve declaration annotations. Workers use the
-   completed signatures to check inherited methods and overrides in parallel.
-   Type annotations on signatures carry a target and a path to the annotated
-   part of the type, such as an array component or a wildcard bound. Evaluate
-   constant fields across the batch so a client can inline a constant from a
-   later file. Generate bridge methods where callers use a different erased
-   descriptor from the implementation. A bridge can cast arguments and results.
-   For example, a superclass method can return `Object` after erasure while its
-   interface requires `String`. Bridges copy method, parameter and type
-   annotations from source implementations in the batch. Annotations on a bridge
-   target in a binary dependency or a separate group of local classes may be
-   missing.
+   before checking bounds or resolving meta-annotations. A cycle in the source
+   hierarchy breaks the invalid inheritance edges so the compiler can continue
+   checking independent types. Source and binary symbols share the same member
+   representation. `jolt_classpath` looks up platform types in the JDK runtime
+   image or JMODs, then searches class directories and JARs in order. Workers
+   share a loader that caches hits and misses. Each worker keeps local
+   references to the binary classes it uses so repeated lookups need no lock. A
+   breadth-first search for inherited members can borrow up to 16 names from
+   these declarations on the stack. A cache miss or a larger hierarchy moves the
+   pending names to a growable queue and preserves the set of visited types.
+   Once headers are complete, this walk can rule out an inherited member type.
+   If it finds the name, the compiler checks hiding, access and ambiguity along
+   each inheritance path. Create a fresh classpath after changing a dependency.
+3. **Check declarations.** Workers use the completed signatures to check
+   inherited methods and overrides in parallel. Each declaration retains an
+   attribution failure until its top-level type reaches the compiler queue. The
+   compiler resolves declaration annotations after evaluating constant fields.
+   Bridges and the class writer share the resulting metadata. Type annotations
+   on signatures carry a target and a path to the annotated part of the type,
+   such as an array component or a wildcard bound. Evaluate constant fields
+   across the batch so a client can inline a constant from a later file.
+   Generate bridge methods where callers use a different erased descriptor from
+   the implementation. A bridge can cast arguments and results. For example, a
+   superclass method can return `Object` after erasure while its interface
+   requires `String`. Bridges copy method, parameter and type annotations from
+   source implementations in the batch. Annotations on a bridge target in a
+   binary dependency or a separate group of local classes may be missing.
 4. **Check bodies and generate instructions.** After declaration checks and
    constant evaluation, workers can read the complete set of source symbols. A
    top-level type and all its nested classes stay on one worker. The compiler
@@ -234,12 +243,19 @@ readability and exports.
    generates code first, while source constructors precede it in the class file.
    Ordinary lambda methods share a counter per source method name, including
    overloads. Their bodies finish from the inside out and enter the class in
-   reverse completion order. The static initializer follows them. The CLI starts
-   writing only after every class has assembled successfully. Batches of at
-   least 32 class files use up to four writers. Each creates files exclusively.
-   If an output already exists, the workers finish before the CLI writes the
-   batch in order. This serializes writes through aliases on case-insensitive
-   filesystems.
+   reverse completion order. The static initializer follows them.
+7. **Publish results.** The in-memory `Compilation` holds both class files and
+   diagnostics. Workers can assemble classes ahead of the compiler queue. When
+   there are diagnostics, Jolt follows javac's `BY_TODO` policy to decide which
+   results to publish. Imports, supertypes, explicit permits and member
+   signatures can bring another top-level type forward in the queue. Attribution
+   visits a source superclass before its subclass. An error prevents publication
+   of the failing type, its nest and all later types. Attribution can still
+   report errors for those later types. The CLI writes the selected files.
+   Batches of at least 32 class files use up to four writers. Each creates files
+   exclusively. If an output already exists, the workers finish before the CLI
+   writes the batch in order. This serializes writes through aliases on
+   case-insensitive filesystems.
 
 ## Coverage and limits
 
@@ -431,7 +447,7 @@ harness compiles the same sources with the pinned javac and with Jolt in
 separate directories, verifies generated classes on the JVM, and compares class
 metadata. It compares output bytes for local test programs, including clients
 compiled against each compiler's output. Invalid inputs must fail at the
-expected source location without writing classes.
+expected source location and leave the same class paths as javac.
 
 `mise run compiler:oracle --suite all --count 512` includes pinned third-party
 sources. The harness verifies imported classes without executing their

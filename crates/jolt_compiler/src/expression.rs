@@ -90,9 +90,17 @@ impl Update {
 enum Place {
     Local(usize),
     Capture(usize),
-    Field(Resolved, Ty, Option<String>),
+    Field(Resolved, Ty, FieldAccess, bool),
     Element(Ty),
     Length,
+}
+
+/// The symbolic reference uses the qualifying type (§13.1). Keep the
+/// declaring type in Resolved for final-field and initialization checks.
+enum FieldAccess {
+    Declared,
+    Qualified(Box<str>),
+    Accessor(Box<str>),
 }
 
 pub(super) enum Receiver {
@@ -346,6 +354,21 @@ impl<'s> Body<'s, '_, '_> {
                         .checkcast(target.class_name().unwrap_or(&target.descriptor()));
                 } else {
                     self.cast(&from, &target, at)?;
+                    if from != target
+                        && !target.reifiable()
+                        && !(matches!(target, Ty::Variable(..))
+                            && self.symbols.widening(&from, &target, at, false)?)
+                    {
+                        let source = self.cast_bound(&from, at)?;
+                        if !self.symbols.checked_test(&source, &target, at)? {
+                            crate::diagnostic::lint::unchecked(
+                                self.class,
+                                self.symbols,
+                                at,
+                                &self.locals,
+                            );
+                        }
+                    }
                 }
                 return Ok(target);
             }
@@ -535,6 +558,9 @@ impl<'s> Body<'s, '_, '_> {
             self.symbols.convertible(&ty, target, at)?
         };
         if converts {
+            if self.symbols.unchecked_conversion(&ty, target, at)? {
+                crate::diagnostic::lint::unchecked(self.class, self.symbols, at, &self.locals);
+            }
             ty.adapt_item(item, target, &mut self.code);
             return Ok(ty);
         }
@@ -962,10 +988,10 @@ impl<'s> Body<'s, '_, '_> {
         if !is_static {
             self.code.load(Kind::Ref, 0);
         }
-        let ty =
+        let (ty, raw) =
             self.symbols
                 .field_type(self.class.unit, &member, Some(&self.this_type(owner)), at)?;
-        Ok(Place::Field(member, ty, None))
+        Ok(Place::Field(member, ty, FieldAccess::Declared, raw))
     }
 
     fn place(&mut self, mut expr: j::Expression<'s>) -> Result<Place> {
@@ -1032,7 +1058,11 @@ impl<'s> Body<'s, '_, '_> {
                 .ok_or_else(|| {
                     missing().with_detail(crate::diagnostic::Detail::MissingVariable {
                         name: name.into(),
-                        owner: self.class.name.replace('/', "."),
+                        owner: self
+                            .class
+                            .unit
+                            .source_name(self.class.header.node)
+                            .unwrap_or_else(|| self.class.name.replace('/', ".")),
                     })
                 })?;
             lexical = resolved;
@@ -1051,7 +1081,6 @@ impl<'s> Body<'s, '_, '_> {
             };
             (field.ok_or_else(missing)?, receiver)
         };
-        let owner = self.owner(receiver, at)?.to_owned();
         // Enum constants precede static field initialization. Constructors
         // and instance initializers may only access constant variables here.
         if self.class.header.flags & access::ENUM != 0
@@ -1089,29 +1118,78 @@ impl<'s> Body<'s, '_, '_> {
                     Receiver::Type(_) | Receiver::TypeVariable(..) | Receiver::Imported(_) => None,
                 }
             };
-        let ty = self
+        let (ty, raw) = self
             .symbols
             .field_type(self.class.unit, &member, source, at)?;
-        // Protected access depends on the declaring package, even if
-        // bytecode must link through a more accessible subclass.
-        let accessor = if member.member.access & access::PROTECTED != 0
+        let link = self.field_access(receiver, &mut member, at)?;
+        Ok(Place::Field(member, ty, link, raw))
+    }
+
+    fn field_access(
+        &mut self,
+        receiver: &Receiver,
+        member: &mut Resolved,
+        at: Node<'_>,
+    ) -> Result<FieldAccess> {
+        let flags = member.member.access;
+        if flags & access::PROTECTED != 0
             && crate::symbols::package(&member.owner) != self.class.unit.package
+            && let Some(outer) = receiver.enclosing(self.symbols, &self.class.name)
         {
-            receiver
-                .enclosing(self.symbols, &self.class.name)
-                .map(str::to_owned)
-        } else {
-            None
+            let owner = self.owner(receiver, at)?.to_owned();
+            member.qualify(self.symbols, &self.class.name, &owner, at)?;
+            return Ok(FieldAccess::Accessor(outer.into()));
+        }
+        let owner = self.owner(receiver, at)?;
+        if member.owner == owner {
+            return Ok(FieldAccess::Declared);
+        }
+        let owner: Box<str> = owner.into();
+        // Lower qualifies an enclosing static access by its declaration.
+        // A type variable's erasure may omit a secondary interface bound.
+        if flags & access::STATIC != 0
+            && (flags & access::SYNTHETIC != 0 || matches!(receiver, Receiver::Enclosing(_)))
+            || receiver.variable().is_some()
+                && !self
+                    .symbols
+                    .hierarchy(&owner, at, |c| c.name == member.owner)?
+        {
+            member.qualify(self.symbols, &self.class.name, &owner, at)?;
+            return Ok(FieldAccess::Declared);
+        }
+        Ok(FieldAccess::Qualified(owner))
+    }
+
+    fn emit_field(
+        &mut self,
+        field: &Resolved,
+        link: &FieldAccess,
+        op: Field,
+        at: Node<'_>,
+    ) -> Result<()> {
+        let owner = match link {
+            FieldAccess::Declared => &field.owner,
+            FieldAccess::Qualified(owner) => owner.as_ref(),
+            FieldAccess::Accessor(outer) => {
+                let access = match op {
+                    Field::GetField | Field::GetStatic => Access::Read,
+                    Field::PutField | Field::PutStatic => Access::Write,
+                };
+                return self
+                    .symbols
+                    .access_outer(outer, field, access, &mut self.code, at);
+            }
         };
-        member.qualify(self.symbols, &self.class.name, &owner, at)?;
-        Ok(Place::Field(member, ty, accessor))
+        self.code
+            .field(op, owner, &field.member.name, &field.member.descriptor);
+        Ok(())
     }
 
     fn place_type(&self, p: &Place) -> Ty {
         match p {
             Place::Local(i) => self.locals[*i].ty.clone(),
             Place::Capture(i) => self.class.captures[*i].ty.clone(),
-            Place::Field(_, ty, _) | Place::Element(ty) => ty.clone(),
+            Place::Field(_, ty, ..) | Place::Element(ty) => ty.clone(),
             Place::Length => Ty::Int,
         }
     }
@@ -1128,7 +1206,7 @@ impl<'s> Body<'s, '_, '_> {
                     self.code.load(ty.kind(), slot);
                 }
             }
-            Place::Field(r, _, accessor) => {
+            Place::Field(r, _, link, _) => {
                 let is_static = r.member.access & access::STATIC != 0;
                 if r.member.access & access::ENUM != 0
                     && r.owner == self.class.name
@@ -1187,21 +1265,12 @@ impl<'s> Body<'s, '_, '_> {
                     }
                     self.code.constant(literals::constant(v));
                 } else {
-                    if let Some(outer) = accessor {
-                        self.symbols
-                            .access_outer(outer, r, Access::Read, &mut self.code, at)?;
+                    let op = if is_static {
+                        Field::GetStatic
                     } else {
-                        self.code.field(
-                            if is_static {
-                                Field::GetStatic
-                            } else {
-                                Field::GetField
-                            },
-                            &r.owner,
-                            &r.member.name,
-                            &r.member.descriptor,
-                        );
-                    }
+                        Field::GetField
+                    };
+                    self.emit_field(r, link, op, at)?;
                     if r.member.signature.is_some()
                         && ty.kind() == Kind::Ref
                         && ty.descriptor() != r.member.descriptor
@@ -1247,7 +1316,7 @@ impl<'s> Body<'s, '_, '_> {
                 let slot = self.write_local(*i, at)?;
                 self.code.store(ty.kind(), slot);
             }
-            Place::Field(r, _, accessor) => {
+            Place::Field(r, _, link, raw) => {
                 if self.guard_start.is_some() {
                     return Err(error(at, "cannot assign to a field in a guard"));
                 }
@@ -1259,21 +1328,15 @@ impl<'s> Body<'s, '_, '_> {
                     let (index, before) = self.finals.write(&r.member.name, at)?;
                     self.control.wrote(index, before, at);
                 }
-                if let Some(outer) = accessor {
-                    return self
-                        .symbols
-                        .access_outer(outer, r, Access::Write, &mut self.code, at);
+                if *raw {
+                    crate::diagnostic::lint::unchecked(self.class, self.symbols, at, &self.locals);
                 }
-                self.code.field(
-                    if is_static {
-                        Field::PutStatic
-                    } else {
-                        Field::PutField
-                    },
-                    &r.owner,
-                    &r.member.name,
-                    &r.member.descriptor,
-                );
+                let op = if is_static {
+                    Field::PutStatic
+                } else {
+                    Field::PutField
+                };
+                self.emit_field(r, link, op, at)?;
             }
             Place::Element(t) => self.code.emit(t.array_ops().1),
             Place::Capture(_) => return Err(error(at, "cannot assign to captured variable")),
@@ -1427,7 +1490,7 @@ impl<'s> Body<'s, '_, '_> {
                 .0
             }
             (E::LambdaExpression(lambda), Some(target)) => {
-                self.nested_expression(at, |body| body.lambda(lambda, target))?;
+                self.nested_expression(at, |body| body.lambda(lambda, target, None))?;
                 target.clone()
             }
             (E::MethodReferenceExpression(reference), Some(target)) => {
@@ -1767,12 +1830,16 @@ impl<'s> Body<'s, '_, '_> {
 
     /// A poly expression contributes its ground target type to inference.
     /// It does not introduce fresh wildcard captures.
-    fn functional_argument(&mut self, arg: j::Expression<'s>, target: Ty) -> Result<(Ty, bool)> {
+    fn functional_argument(
+        &mut self,
+        arg: j::Expression<'s>,
+        target: Ty,
+        formal: Option<&Ty>,
+    ) -> Result<(Ty, bool)> {
         use j::Expression as E;
         let (refined, unchecked) = match arg {
-            E::LambdaExpression(lambda) => {
-                self.nested_expression(lambda.syntax(), |body| body.lambda(lambda, &target))?
-            }
+            E::LambdaExpression(lambda) => self
+                .nested_expression(lambda.syntax(), |body| body.lambda(lambda, &target, formal))?,
             E::MethodReferenceExpression(reference) => {
                 (self.method_reference(reference, &target)?, false)
             }

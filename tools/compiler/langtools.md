@@ -93,8 +93,9 @@ diagnostics, API listings and `failure.txt` when applicable.
   classes and members without initializing the classes. The sweep cannot detect
   incorrect runtime behavior that preserves these observations.
 - **Rejected** requires Jolt to exit with status 1, report an error on the
-  expected file and line with a positive column, and leave no class files. An
-  error elsewhere counts as a diagnostic mismatch. Matching the line alone
+  expected file and line with a positive column, and leave the same class file
+  paths as javac. The reference manifest records those paths for each rejection.
+  An error elsewhere counts as a diagnostic mismatch. Matching the line alone
   cannot establish that the error has the same cause.
 - **Unsupported** records an explicit feature limitation on either kind of
   input. It never counts as a correct rejection.

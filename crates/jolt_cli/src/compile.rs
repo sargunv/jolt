@@ -1,7 +1,7 @@
 use std::{env, ffi::OsString, path::PathBuf};
 
 use clap::Args;
-use jolt_compiler::{ClassPath, CompileError, Diagnostic};
+use jolt_compiler::{ClassPath, Diagnostic};
 use unicode_width::UnicodeWidthStr;
 
 use crate::{Exit, Result};
@@ -24,7 +24,7 @@ pub(crate) struct CompileArgs {
     #[arg(long, value_name = "DIR")]
     java_home: Option<PathBuf>,
 
-    /// Print javac diagnostic keys for supported errors.
+    /// Print javac diagnostic keys and counts.
     #[arg(long)]
     draw_diagnostics: bool,
 
@@ -45,18 +45,23 @@ pub(crate) fn run(args: CompileArgs) -> Result<Exit> {
         &modules,
     )
     .map_err(|error| format!("class or module path: {error}"))?;
-    match jolt_compiler::compile_files(&args.files, &mut classpath, &args.output) {
-        Ok(()) => Ok(Exit::Success),
-        Err(CompileError::Source(diagnostic)) => {
-            if args.draw_diagnostics {
-                eprintln!("{}\n1 error", diagnostic.draw());
-            } else {
-                report(&diagnostic);
-            }
-            Ok(Exit::Failure)
+    let diagnostics = jolt_compiler::compile_files(&args.files, &mut classpath, &args.output)
+        .map_err(|e| e.to_string())?;
+    if args.draw_diagnostics {
+        eprint!("{}", diagnostics.draw());
+    } else {
+        for d in &diagnostics.messages {
+            report(d);
         }
-        Err(CompileError::Io(e)) => Err(e.to_string()),
+        if let Some(note) = diagnostics.note() {
+            eprintln!("note: {note}");
+        }
     }
+    Ok(if diagnostics.has_errors() {
+        Exit::Failure
+    } else {
+        Exit::Success
+    })
 }
 
 /// Preserve UTF-16 positions for editors. Align the caret to terminal cells,

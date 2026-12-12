@@ -26,13 +26,20 @@
 // See licenses/openjdk for source files and additional notices.
 
 //! Source positions and the boundary between invalid and unsupported input.
+pub(super) mod cycles;
+pub(super) mod lint;
+mod parse;
+pub(super) use parse::syntax;
+mod log;
 use super::{Error, Node, Source, error, item, types::Ty};
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
+pub use log::Diagnostics;
 use std::{fmt, path::PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagnosticKind {
+    Warning,
     /// A source error, including unresolved symbols or a JVM encoding limit.
     Error,
     /// An unimplemented feature or a compiler resource limit.
@@ -58,8 +65,26 @@ pub struct Diagnostic {
 
 /// Arguments to javac's diagnostic resources, captured where resolution or
 /// attribution fails. The CLI never has to parse a human-readable message.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) enum Detail {
+    CyclicInheritance(String),
+    CyclicAnnotation(String),
+    StaticFromParameterized,
+    MissingInnerArguments,
+    RawEnclosingType,
+    MissingImplementation {
+        class: String,
+        method: String,
+        owner: String,
+    },
+    NotWithinBounds {
+        argument: String,
+        parameter: String,
+    },
+    MissingClass {
+        name: String,
+        owner: String,
+    },
     MissingVariable {
         name: String,
         owner: String,
@@ -73,6 +98,11 @@ pub(super) enum Detail {
         required: String,
         lossy: bool,
     },
+    InvalidSafeVarargs {
+        method: String,
+        variadic: bool,
+    },
+    Strictfp,
     MissingReturn,
     StringLimit,
     Expected(&'static str),
@@ -83,6 +113,35 @@ pub(super) enum Detail {
 impl fmt::Display for Detail {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::MissingImplementation {
+                class,
+                method,
+                owner,
+            } => write!(
+                f,
+                "compiler.err.does.not.override.abstract: {class}, {method}, {owner}"
+            ),
+            Self::NotWithinBounds {
+                argument,
+                parameter,
+            } => write!(f, "compiler.err.not.within.bounds: {argument}, {parameter}"),
+            Self::CyclicAnnotation(name) => {
+                write!(f, "compiler.err.cyclic.annotation.element: {name}")
+            }
+            Self::StaticFromParameterized => {
+                f.write_str("compiler.err.cant.select.static.class.from.param.type")
+            }
+            Self::MissingInnerArguments => {
+                f.write_str("compiler.err.improperly.formed.type.param.missing")
+            }
+            Self::RawEnclosingType => {
+                f.write_str("compiler.err.improperly.formed.type.inner.raw.param")
+            }
+            Self::CyclicInheritance(name) => write!(f, "compiler.err.cyclic.inheritance: {name}"),
+            Self::MissingClass { name, owner } => write!(
+                f,
+                "compiler.err.cant.resolve.location: kindname.class, {name}, , , (compiler.misc.location: kindname.class, {owner}, null)"
+            ),
             Self::MissingVariable { name, owner } => write!(
                 f,
                 "compiler.err.cant.resolve.location: kindname.variable, {name}, , , (compiler.misc.location: kindname.class, {owner}, null)"
@@ -106,6 +165,18 @@ impl fmt::Display for Detail {
                     "compiler.err.prob.found.req: (compiler.misc.{reason}: {found}, {required})"
                 )
             }
+            Self::InvalidSafeVarargs { method, variadic } => {
+                let reason = if *variadic {
+                    "virtual.varargs"
+                } else {
+                    "non.varargs.meth"
+                };
+                write!(
+                    f,
+                    "compiler.err.varargs.invalid.trustme.anno: java.lang.SafeVarargs, (compiler.misc.varargs.trustme.on.{reason}: {method})"
+                )
+            }
+            Self::Strictfp => f.write_str("compiler.warn.strictfp"),
             Self::MissingReturn => f.write_str("compiler.err.missing.ret.stmt"),
             Self::StringLimit => f.write_str("compiler.err.limit.string"),
             Self::Expected(token) => write!(f, "compiler.err.expected: '{token}'"),
@@ -142,6 +213,7 @@ impl Diagnostic {
 impl fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let label = match self.kind {
+            DiagnosticKind::Warning => "warning",
             DiagnosticKind::Error => "error",
             DiagnosticKind::Unsupported => "unsupported",
         };
@@ -169,44 +241,6 @@ impl From<Diagnostic> for Error {
             detail: d.detail,
         }
     }
-}
-
-pub(super) fn syntax(d: &jolt_syntax::Diagnostic) -> Error {
-    use j::JavaSyntaxKind as K;
-    use jolt_syntax::Expected;
-    let mut failure = Error {
-        offset: d.range.start(),
-        kind: DiagnosticKind::Error,
-        message: d.message.clone(),
-        detail: None,
-    };
-    // JavacParser.accept points at the previous token's end, while
-    // illegal() points at the token that cannot start an expression.
-    if let Some(Expected::Token { offset, .. }) = d.expected {
-        failure.offset = offset;
-    }
-    let detail = match d.expected {
-        None => return failure,
-        Some(_) if d.range.is_empty() => Detail::PrematureEof,
-        Some(Expected::Expression) => Detail::IllegalStartOfExpression,
-        Some(Expected::Token { kind, .. }) => Detail::Expected(match K::from_raw(kind) {
-            K::Semicolon => ";",
-            K::Comma => ",",
-            K::Colon => ":",
-            K::Dot => ".",
-            K::LParen => "(",
-            K::RParen => ")",
-            K::LBrace => "{",
-            K::RBrace => "}",
-            K::LBracket => "[",
-            K::RBracket => "]",
-            K::Assign => "=",
-            K::Gt => ">",
-            K::Lt => "<",
-            _ => return failure,
-        }),
-    };
-    failure.with_detail(detail)
 }
 
 /// A qualified call can span many lines. Point at the method that
@@ -277,6 +311,67 @@ impl Source {
             detail: e.detail,
         }
     }
+}
+
+/// The source signature used by javac's method diagnostics, without
+/// synthetic constructor parameters or an erased return type.
+pub(super) fn method_name(
+    class: &crate::Declaration<'_>,
+    method: &crate::declarations::Method<'_>,
+) -> String {
+    let mut text = String::new();
+    if let Some(params) =
+        crate::generics::parameters(method.node).and_then(j::TypeParameterList::parameters)
+    {
+        text.push('<');
+        for (index, name) in params
+            .elements()
+            .filter_map(item)
+            .filter_map(j::TypeParameter::name)
+            .enumerate()
+        {
+            if index != 0 {
+                text.push(',');
+            }
+            text.push_str(class.unit.text(name));
+        }
+        text.push('>');
+    }
+    text.push_str(if method.member.name == "<init>" {
+        class.header.name
+    } else {
+        &method.member.name
+    });
+    append_parameters(
+        text,
+        &method.member,
+        method.params.iter().map(|(_, ty, _)| ty),
+    )
+}
+
+pub(super) fn append_parameters<'a>(
+    mut text: String,
+    method: &jolt_classpath::Member,
+    params: impl ExactSizeIterator<Item = &'a Ty>,
+) -> String {
+    let count = params.len();
+    text.push('(');
+    for (index, ty) in params.enumerate() {
+        if index != 0 {
+            text.push(',');
+        }
+        if method.access & jolt_classfile::access::VARARGS != 0
+            && index + 1 == count
+            && let Ty::Array(element) = ty
+        {
+            text.push_str(&element.to_string());
+            text.push_str("...");
+        } else {
+            text.push_str(&ty.to_string());
+        }
+    }
+    text.push(')');
+    text
 }
 
 pub(super) fn arguments(types: &[Ty]) -> String {

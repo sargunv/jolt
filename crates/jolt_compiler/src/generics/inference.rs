@@ -1,3 +1,30 @@
+/*
+ * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! Collect and solve invocation constraints, then check the specialized signature.
 use super::{Inference, ReadMode, Signature, Variables};
 use crate::{Node, Required, Result, error, symbols::Symbols, types::Ty, unsupported};
@@ -282,13 +309,27 @@ impl Symbols<'_> {
         Ok(self.intersection(first))
     }
 
-    fn require_argument(&mut self, actual: &Ty, required: &Ty, at: Node<'_>) -> Result<()> {
+    /// JLS §5.1.9. A raw-to-parameterized conversion requires a warning
+    /// unless every type argument is an unbounded wildcard. The caller has
+    /// already established that the assignment or invocation is allowed.
+    pub(crate) fn unchecked_conversion(
+        &mut self,
+        source: &Ty,
+        target: &Ty,
+        at: Node<'_>,
+    ) -> Result<bool> {
+        Ok(matches!(source, Ty::Class(_) | Ty::Array(_))
+            && !target.reifiable()
+            && !self.widening(source, target, at, false)?)
+    }
+
+    fn require_argument(&mut self, actual: &Ty, required: &Ty, at: Node<'_>) -> Result<bool> {
         // The erased overload may already have required loose invocation
         // conversion, e.g. List.get(Integer) unboxes its index (JLS §5.3).
         if !self.convertible(actual, required, at)? {
             return Err(error(at, format!("expected {required}, got {actual}")));
         }
-        Ok(())
+        self.unchecked_conversion(actual, required, at)
     }
 
     /// Propagate direct dependencies before defaulting unbound method
@@ -564,16 +605,16 @@ impl Symbols<'_> {
         args: &[Ty],
         spread: &mut Option<(usize, Ty)>,
         at: Node<'_>,
-    ) -> Result<(Option<Ty>, Vec<Ty>)> {
+    ) -> Result<(Option<Ty>, Vec<Ty>, bool)> {
         let Some(sig) = member.signature.as_deref() else {
-            return Ok((None, Vec::new()));
+            return Ok((None, Vec::new(), false));
         };
         if member.access & jolt_classfile::access::STATIC == 0
             && self.raw_member(owner, site.receiver, site.enclosing, at)?
         {
-            return Ok((None, Vec::new()));
+            return Ok((None, Vec::new(), erased_parameters(member, sig, at)?));
         }
-        let unchecked = site.unchecked
+        let mut unchecked = site.unchecked
             || self.unchecked_invocation(sig, args, spread.as_ref().map(|(n, _)| *n), at)?;
         // Unchecked applicability disables target-type inference (§18.5.2).
         // Argument constraints still contribute to the inferred erasure.
@@ -640,14 +681,14 @@ impl Symbols<'_> {
             let required = reader
                 .read(Some(arg), 0)
                 .ok_or_else(|| unsupported(at, "wildcard method signature"))?;
-            self.require_argument(arg, &required, at)?;
+            unchecked |= self.require_argument(arg, &required, at)?;
         }
         if let Some((_, component)) = spread {
             let Some(Ty::Array(required)) = reader.read(hint.as_ref(), 0) else {
                 return Err(error(at, "invalid generic variable-arity parameter"));
             };
             for arg in tail {
-                self.require_argument(arg, &required, at)?;
+                unchecked |= self.require_argument(arg, &required, at)?;
             }
             *component = required.read_type();
         }
@@ -673,7 +714,7 @@ impl Symbols<'_> {
         } else {
             ret
         };
-        Ok((Some(result), exceptions))
+        Ok((Some(result), exceptions, unchecked))
     }
 
     /// An unchecked argument conversion erases the invocation result
@@ -731,4 +772,17 @@ impl Symbols<'_> {
         }
         Ok(false)
     }
+}
+
+/// Attr.checkMethod (JLS §4.8). Erasing only a return or throws type is
+/// harmless. The VM may prepend enclosing parameters to a constructor.
+fn erased_parameters(member: &Member, sig: &str, at: Node<'_>) -> Result<bool> {
+    let (_, signature) = sig.split_once('(').at(at)?;
+    let (inputs, _) = signature.split_once(')').at(at)?;
+    let (erased, _) = member.descriptor.split_once(')').at(at)?;
+    Ok(if member.name == "<init>" {
+        !erased.ends_with(inputs)
+    } else {
+        erased.strip_prefix('(') != Some(inputs)
+    })
 }

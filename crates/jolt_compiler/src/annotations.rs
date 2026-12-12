@@ -1,3 +1,30 @@
+/*
+ * Copyright (c) 2003, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! Annotation interfaces and annotation uses (JLS §§9.6–9.7).
 mod code;
 mod early;
@@ -17,17 +44,20 @@ use jolt_classfile::{Annotation, Annotations, ElementValue as Value, MethodMetad
 use jolt_classfile::{TypeAnnotation, TypeTarget as Target};
 use jolt_classpath::{AnnotationType, Retention};
 use jolt_java_syntax as j;
-use jolt_syntax::AstNode;
+use jolt_syntax::{AstNode, NodeId};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 pub(super) use early::{Checks, check, syntax_error};
 pub(super) use qualified::{annotated_application, check_prefix_type};
 pub(super) use signature::check_site;
 
+#[derive(Clone)]
 pub(super) struct Metadata<'s> {
     pub class: Annotations,
     pub fields: HashMap<&'s str, Annotations>,
     components: HashMap<&'s str, records::Component>,
+    methods: HashMap<NodeId, MethodMetadata>,
 }
 
 const PACKAGE_FLAGS: u16 = a::INTERFACE | a::ABSTRACT | a::SYNTHETIC;
@@ -98,6 +128,25 @@ pub(super) fn element<'s>(
     let at = elem.syntax();
     let name = d.unit.text(elem.name().at(at)?);
     modifiers(elem.modifiers(), a::PUBLIC | a::ABSTRACT)?;
+    let ret = symbols
+        .ty(d.unit, elem.r#type().at(at)?)?
+        .array(dimensions(elem.dimensions()), at)?;
+    let mut method = Method::new(
+        at,
+        name,
+        a::PUBLIC | a::ABSTRACT,
+        ret,
+        Implementation::Abstract,
+    );
+    let signature = format!("(){}", method.ret.signature());
+    method.member.signature = (signature != method.member.descriptor).then_some(signature);
+    Ok(method)
+}
+
+fn check_element(method: &Method<'_>, symbols: &mut Symbols<'_>) -> Result<()> {
+    let at = method.node;
+    let name = method.member.name.as_str();
+    let ret = &method.ret;
     // JLS §9.6.1 forbids signatures override-equivalent to public or
     // protected methods of Object or Annotation. Elements take no arguments.
     for parent in ["java/lang/Object", "java/lang/annotation/Annotation"] {
@@ -112,13 +161,10 @@ pub(super) fn element<'s>(
             ));
         }
     }
-    let ret = symbols
-        .ty(d.unit, elem.r#type().at(at)?)?
-        .array(dimensions(elem.dimensions()), at)?;
-    let scalar = if let Ty::Array(t) = &ret {
+    let scalar = if let Ty::Array(t) = ret {
         t.as_ref()
     } else {
-        &ret
+        ret
     };
     let valid = if let Some(owner) = scalar.class_name() {
         matches!(owner, "java/lang/String" | "java/lang/Class")
@@ -129,16 +175,7 @@ pub(super) fn element<'s>(
     if !valid {
         return Err(error(at, "invalid annotation element type"));
     }
-    let mut method = Method::new(
-        at,
-        name,
-        a::PUBLIC | a::ABSTRACT,
-        ret,
-        Implementation::Abstract,
-    );
-    let signature = format!("(){}", method.ret.signature());
-    method.member.signature = (signature != method.member.descriptor).then_some(signature);
-    Ok(method)
+    Ok(())
 }
 
 const REPEATABLE: &str = "java/lang/annotation/Repeatable";
@@ -229,18 +266,78 @@ pub(super) fn annotation_type(
     Ok(ty)
 }
 
-pub(super) fn prepare<'s>(d: &Declaration<'s>, symbols: &mut Symbols<'_>) -> Result<Metadata<'s>> {
+/// Declaration annotations are attributed after constants are available,
+/// before any top-level class can be emitted. Keep the result for bridges
+/// and for the writer. Executable uses belong to their enclosing class.
+pub(super) fn enter(d: &mut Declaration<'_>, symbols: &mut Symbols<'_>) -> Result<()> {
+    let annotated = &d.unit.lexical.annotated;
+    if d.cyclic || (annotated.is_empty() && d.header.flags & (a::ANNOTATION | a::ENUM) == 0) {
+        return Ok(());
+    }
+    let mut metadata = declaration_metadata(d, symbols)?;
+    if d.attr_error.is_none() {
+        d.attr_error = check_class(d, &metadata, symbols).err().map(Box::new);
+    }
+    for m in &d.methods {
+        if (j::AnnotationElementDeclaration::cast(m.node).is_some() && d.attr_error.is_none())
+            || (annotated.contains(&m.node.id())
+                && (j::MethodDeclaration::cast(m.node).is_some()
+                    || j::ConstructorDeclaration::cast(m.node).is_some()
+                    || j::CompactConstructorDeclaration::cast(m.node).is_some()))
+        {
+            metadata.methods.insert(m.node.id(), method(d, m, symbols)?);
+        }
+    }
+    d.annotations = Some(Box::new(metadata));
+    if d.attr_error.is_none() {
+        d.attr_error = early::initializers(d, symbols).err().map(Box::new);
+    }
+    Ok(())
+}
+
+pub(super) fn prepare<'d, 's>(
+    d: &'d Declaration<'s>,
+    symbols: &mut Symbols<'_>,
+) -> Result<Cow<'d, Metadata<'s>>> {
+    if let Some(metadata) = d.annotations.as_deref() {
+        return Ok(Cow::Borrowed(metadata));
+    }
+    // Local classes are entered in the lexical scope of their body.
+    let metadata = declaration_metadata(d, symbols)?;
+    check_class(d, &metadata, symbols)?;
+    Ok(Cow::Owned(metadata))
+}
+
+/// Validate the declaration itself during class attribution. This is distinct
+/// from attributing an annotation use and its arguments during member entry.
+fn check_class(
+    d: &Declaration<'_>,
+    metadata: &Metadata<'_>,
+    symbols: &mut Symbols<'_>,
+) -> Result<()> {
     let at = d.header.node;
     let mut uses = Uses {
         d,
         symbols,
         locals: &[],
     };
-    let target = if j::AnnotationInterfaceDeclaration::cast(at).is_some() {
-        "ANNOTATION_TYPE"
-    } else {
-        "TYPE"
-    };
+    if j::InterfaceDeclaration::cast(at).is_some()
+        && metadata
+            .class
+            .visible
+            .iter()
+            .any(|a| a.descriptor == "Ljava/lang/FunctionalInterface;")
+    {
+        for ann in mods(at).into_iter().flat_map(annotations) {
+            if uses.owner(ann)? == "java/lang/FunctionalInterface" {
+                uses.symbols.check_functional(&d.name, ann.syntax())?;
+                break;
+            }
+        }
+    }
+    if d.header.flags & a::ANNOTATION == 0 {
+        return Ok(());
+    }
     if let Some(ty) = uses.symbols.source[&d.name]
         .annotation
         .as_deref()
@@ -255,6 +352,29 @@ pub(super) fn prepare<'s>(d: &Declaration<'s>, symbols: &mut Symbols<'_>) -> Res
             }
         }
     }
+    for m in &d.methods {
+        if j::AnnotationElementDeclaration::cast(m.node).is_some() {
+            check_element(m, uses.symbols)?;
+        }
+    }
+    Ok(())
+}
+
+fn declaration_metadata<'s>(
+    d: &Declaration<'s>,
+    symbols: &mut Symbols<'_>,
+) -> Result<Metadata<'s>> {
+    let at = d.header.node;
+    let mut uses = Uses {
+        d,
+        symbols,
+        locals: &[],
+    };
+    let target = if j::AnnotationInterfaceDeclaration::cast(at).is_some() {
+        "ANNOTATION_TYPE"
+    } else {
+        "TYPE"
+    };
     let mut class = uses.declaration(at, mods(at), target, None)?;
     if uses.annotated(at) {
         uses.class_signature(&mut class)?;
@@ -305,6 +425,7 @@ pub(super) fn prepare<'s>(d: &Declaration<'s>, symbols: &mut Symbols<'_>) -> Res
         class,
         fields,
         components: HashMap::new(),
+        methods: HashMap::new(),
     };
     uses.components(&mut metadata)?;
     Ok(metadata)
@@ -316,6 +437,11 @@ pub(super) fn method(
     symbols: &mut Symbols<'_>,
 ) -> Result<MethodMetadata> {
     let at = m.node;
+    if let Some(metadata) = &d.annotations
+        && let Some(attrs) = metadata.methods.get(&at.id())
+    {
+        return Ok(attrs.clone());
+    }
     let mut uses = Uses {
         d,
         symbols,
@@ -444,7 +570,9 @@ impl Uses<'_, '_, '_> {
         for ann in mods.into_iter().flat_map(annotations) {
             let at = ann.syntax();
             let owner = self.owner(ann)?;
-            if owner == "java/lang/FunctionalInterface" {
+            if owner == "java/lang/FunctionalInterface"
+                && j::InterfaceDeclaration::cast(self.d.header.node).is_none()
+            {
                 self.symbols.check_functional(&self.d.name, at)?;
             }
             let value = self.annotation(&owner, ann, 0)?;
@@ -469,6 +597,11 @@ impl Uses<'_, '_, '_> {
                     .as_deref()
                     .ok_or_else(|| error(at, format!("duplicate annotation {owner}")))?
                     .to_owned();
+                // Annotate.getContainingType excludes the original type.
+                // Check reports the cycle at its element declaration.
+                if container == owner {
+                    continue;
+                }
                 if let Some(&(_, explicit)) = indices.get(&container) {
                     return Err(error(
                         explicit,
@@ -716,9 +849,24 @@ impl Uses<'_, '_, '_> {
     }
 }
 
+pub(super) fn defer_cycles(classes: &mut [Declaration<'_>]) {
+    for (index, e) in cycles(classes) {
+        classes[index].attr_error.get_or_insert_with(|| Box::new(e));
+    }
+}
+
+/// Local classes are already inside the enclosing attribution environment.
+pub(super) fn validate(classes: &[Declaration<'_>]) -> std::result::Result<(), crate::Diagnostic> {
+    if let Some((index, e)) = cycles(classes).into_iter().next() {
+        return Err(classes[index].unit.source.diagnostic(e));
+    }
+    Ok(())
+}
+
 /// JLS §9.6.1 forbids cycles, even through array components. Visit each
 /// source annotation and element once, without recursing on the Rust stack.
-pub(super) fn validate(classes: &[Declaration<'_>]) -> std::result::Result<(), crate::Diagnostic> {
+fn cycles(classes: &[Declaration<'_>]) -> Vec<(usize, crate::Error)> {
+    let mut errors = Vec::new();
     let annotations: HashMap<_, _> = classes
         .iter()
         .filter(|d| d.header.source_flags & a::ANNOTATION != 0)
@@ -727,9 +875,10 @@ pub(super) fn validate(classes: &[Declaration<'_>]) -> std::result::Result<(), c
     let mut active = HashSet::new();
     let mut done = HashSet::new();
     let mut stack = Vec::new();
-    for start in classes
+    for (index, start) in classes
         .iter()
-        .filter(|d| d.header.source_flags & a::ANNOTATION != 0)
+        .enumerate()
+        .filter(|(_, d)| d.header.source_flags & a::ANNOTATION != 0)
     {
         if done.contains(start.name.as_str()) {
             continue;
@@ -761,15 +910,26 @@ pub(super) fn validate(classes: &[Declaration<'_>]) -> std::result::Result<(), c
             // into the cycle, even across several annotation interfaces.
             let site = first.unwrap_or(m.node);
             if !active.insert(name) {
-                return Err(start
-                    .unit
-                    .source
-                    .diagnostic(error(site, "cyclic annotation element")));
+                if errors.last().is_none_or(|(i, _)| *i != index) {
+                    let name = next
+                        .unit
+                        .source_name(next.header.node)
+                        .unwrap_or_else(|| next.name.replace('/', "."));
+                    let mut failure = error(site, "cyclic annotation element")
+                        .with_detail(crate::diagnostic::Detail::CyclicAnnotation(name));
+                    if let Some(token) = j::AnnotationElementDeclaration::cast(site)
+                        .and_then(j::AnnotationElementDeclaration::name)
+                    {
+                        failure.offset = token.text_range().start();
+                    }
+                    errors.push((index, failure));
+                }
+                continue;
             }
             stack.push((next, next.methods.iter(), Some(site)));
         }
     }
-    Ok(())
+    errors
 }
 
 /// A modifier can annotate the declaration, its type, or both (JLS §9.7.4).

@@ -425,8 +425,8 @@ impl<'s> Body<'s, '_, '_> {
                         at,
                     )?),
                 };
-                let target = selected.target(types.len());
-                let (mut actual, raw) = self.functional_argument(arg, target)?;
+                let (target, formal) = selected.target(types.len());
+                let (mut actual, raw) = self.functional_argument(arg, target, formal)?;
                 unchecked |= raw;
                 selected.refine(types.len(), arg, &mut actual);
                 actual
@@ -522,6 +522,11 @@ impl<'s> Body<'s, '_, '_> {
                 Ok((call, thrown))
             },
         )?;
+        // Candidate applicability also specializes signatures. Only
+        // the selected invocation contributes an unchecked operation.
+        if call.unchecked {
+            crate::diagnostic::lint::unchecked(self.class, self.symbols, at, &self.locals);
+        }
         let crate::symbols::Call {
             mut method,
             params,

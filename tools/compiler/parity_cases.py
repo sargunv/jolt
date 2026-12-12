@@ -555,9 +555,6 @@ class Tagged {}
         None,
     )
 
-
-def extended():
-    yield from parity()
     yield Case(
         "strictfp",
         {
@@ -583,4 +580,369 @@ def extended():
         },
         None,
         "prob.found.req",
+    )
+
+    # JavaCompiler's BY_TODO policy generates complete top-level classes,
+    # including their nests, until the first error. Keep source order distinct
+    # from filename order and vary the phase in which the error is found.
+    missing = "class Bad { int f() { return missing; } }\n"
+    yield Case(
+        "batch-files",
+        {
+            "Zed.java": "class Zed {}\n",
+            "Bad.java": missing,
+            "After.java": "class After {}\n",
+        },
+        None,
+        "cant.resolve.location",
+    )
+    yield Case(
+        "batch-siblings",
+        {"All.java": "class Zed {}\n" + missing + "class After {}\n"},
+        None,
+        "cant.resolve.location",
+    )
+    yield Case(
+        "batch-nests",
+        {
+            "Outer.java": "class Outer { class Member {} }\n",
+            "Host.java": """class Host {
+    class Good {}
+    class Broken { int f() { return missing; } }
+}
+""",
+        },
+        None,
+        "cant.resolve.location",
+    )
+
+    # Completing a signature can enqueue another top-level class before
+    # the next input. A body-only reference is resolved after that queue
+    # has been built. The back edge must never enqueue First twice.
+    for kind, member in (
+        ("signature", "Last value;"),
+        ("body", "void f() { new Last(); }"),
+    ):
+        yield Case(
+            "batch-cycle-" + kind,
+            {
+                "First.java": f"class First {{ {member} }}\n",
+                "Bad.java": missing,
+                "Last.java": "class Last { First value; }\n",
+            },
+            None,
+            "cant.resolve.location",
+        )
+    yield Case(
+        "batch-superclass",
+        {
+            "Child.java": "class Child extends Base { int f() { return true; } }\n",
+            "Other.java": "class Other { int g() { return false; } }\n",
+            "Base.java": "class Base { int h() { return missing; } }\n",
+        },
+        None,
+        "cant.resolve.location",
+    )
+    yield Case(
+        "batch-cyclic-inheritance",
+        {
+            "First.java": "class First {}\n",
+            "Left.java": "class Left extends Right {}\n",
+            "Right.java": "class Right extends Left {}\n",
+            "Bad.java": missing,
+        },
+        None,
+        "cyclic.inheritance",
+    )
+
+    # Parse errors halt member entry. Errors in member signatures prevent
+    # generation but allow attribution of the bodies. A flow error prevents
+    # later flow checks while leaving attribution active.
+    yield Case(
+        "batch-parse-recovery",
+        {
+            "First.java": "class First {}\n",
+            "Broken.java": "class Broken { int x = 1\n int y = 2\n }\n",
+            "Bad.java": missing,
+        },
+        None,
+        "expected",
+    )
+    yield Case(
+        "batch-member-entry",
+        {
+            "First.java": "class First { int f() { return true; } }\n",
+            "Second.java": "class Second { Missing field; }\n",
+            "Bad.java": missing,
+        },
+        None,
+        "cant.resolve.location",
+    )
+    yield Case(
+        "batch-flow",
+        {
+            "First.java": "class First { int f() {} }\n",
+            "Second.java": "class Second { int g() {} }\n",
+            "Bad.java": missing,
+        },
+        None,
+        "missing.ret.stmt",
+    )
+    yield Case(
+        "batch-branch-recovery",
+        {
+            "Branches.java": """class Branches {
+    int f(boolean b) {
+        int x = missing;
+        if (b) {
+            return absent;
+        } else {
+            return false;
+        }
+    }
+    int g() { return true; }
+}
+"""
+        },
+        None,
+        "cant.resolve.location",
+    )
+
+    # Warnings can appear between errors. Mandatory unchecked notes appear
+    # at the end, before the counts, even when compilation fails.
+    yield Case(
+        "batch-mixed-diagnostics",
+        {
+            "Zed.java": """class Zed {
+    strictfp void f(java.util.List xs) { xs.add(1); }
+}
+""",
+            "Broken.java": """class Broken {
+    int g() { return false; }
+    strictfp void f() {}
+}
+""",
+            "After.java": """class After {
+    strictfp void f() {}
+    int g() { return missing; }
+}
+""",
+        },
+        None,
+        "prob.found.req",
+    )
+    raw = "void add(java.util.List xs) { xs.add(1); xs.add(2); }"
+    yield Case(
+        "batch-notes-one-file",
+        {"Both.java": f"class A {{ {raw} }}\nclass B {{ {raw} }}\n"},
+        None,
+    )
+    yield Case(
+        "batch-notes-two-files",
+        {
+            "A.java": f"class A {{ {raw} }}\n",
+            "B.java": f"class B {{ {raw} }}\n",
+        },
+        None,
+    )
+    yield Case(
+        "batch-notes-after-error",
+        {
+            "Zed.java": f"class Zed {{ {raw} }}\n",
+            "Bad.java": missing,
+            "After.java": f"class After {{ {raw} }}\n",
+        },
+        None,
+        "cant.resolve.location",
+    )
+    yield Case(
+        "batch-suppression",
+        {
+            "Quiet.java": f"""@SuppressWarnings({{"unchecked", "strictfp"}})
+class Quiet {{
+    strictfp {raw}
+}}
+""",
+            "Scoped.java": f"""class Scoped {{
+    @SuppressWarnings("unchecked") {raw}
+    @SuppressWarnings("strictfp") strictfp void f() {{}}
+}}
+""",
+        },
+        None,
+    )
+    yield Case(
+        "batch-suppression-scope",
+        {
+            "Quiet.java": f'@SuppressWarnings("unchecked") class Quiet {{ {raw} }}\n',
+            "Loud.java": f"class Loud {{ {raw} }}\n",
+        },
+        None,
+    )
+
+    # Suppression counts include diagnostics past the display limit.
+    methods = "".join(
+        f"    int m{i}() {{ return missing; }}\n" for i in range(103)
+    )
+    yield Case(
+        "batch-error-limit",
+        {"Many.java": "class Many {\n" + methods + "}\n"},
+        None,
+        "cant.resolve.location",
+    )
+    yield Case(
+        "batch-member-cycles",
+        {
+            "All.java": """class First extends First {}
+class Second implements Second.Inner { interface Inner {} }
+class Later { int f() { return missing; } }
+"""
+        },
+        None,
+        "cyclic.inheritance",
+    )
+
+    yield Case(
+        "unchecked-varargs",
+        {"Args.java": "class Args { static <T> void call(T... args) {} }\n"},
+        None,
+    )
+    yield Case(
+        "safe-varargs",
+        {
+            "Trust.java": """class Trust {
+    @SafeVarargs private <T> void direct(T... args) {}
+    @SafeVarargs static void take(String... args) {}
+    @SafeVarargs <T> Trust(T... args) {}
+    @SuppressWarnings("unchecked") <T> void use(T... args) {}
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "invalid-safe-varargs",
+        {
+            "Trust.java": """class Prefix {}
+class Trust {
+    @SafeVarargs <T> void virtual(T... args) {}
+    @SafeVarargs static void fixed(int arg) {}
+    @SafeVarargs Trust(int value) {}
+}
+"""
+        },
+        None,
+        "varargs.invalid.trustme.anno",
+    )
+
+    for missing, first_error in (
+        ("class BadType { Missing field; }", "cant.resolve.location"),
+        ("", "does.not.override.abstract"),
+    ):
+        yield Case(
+            "batch-bound-" + ("entry" if missing else "attribution"),
+            {
+                "All.java": f"""class OK {{}}
+class NoMethod implements Required<Integer> {{}}
+class BadBound {{ Required<String> field; }}
+{missing}
+interface Required<T extends Number> {{ T get(); }}
+"""
+            },
+            None,
+            first_error,
+        )
+
+    yield Case(
+        "anonymous-generic-override",
+        {
+            "Factory.java": """abstract class Factory<T> {
+    abstract <K extends T> K copy(K key);
+    static <E> Factory<E> make() {
+        return new Factory<E>() {
+            @Override <U extends E> U copy(U key) { return key; }
+        };
+    }
+}
+"""
+        },
+        None,
+    )
+
+    for kind, member in (("inherited", ""), ("declared", "interface Tag {}")):
+        yield Case(
+            "qualified-cycle-" + kind,
+            {
+                "All.java": f"""class Root {{ interface Tag {{}} }}
+class First extends Root implements Second.Tag {{}}
+class Second extends Root implements First.Tag {{ {member} }}
+"""
+            },
+            None,
+            "cyclic.inheritance",
+        )
+
+    yield Case(
+        "batch-nested-order",
+        {
+            "Outer.java": """class Outer {
+    int before() { return first; }
+    class Inner { int inside() { return second; } }
+    int after() { return third; }
+}
+"""
+        },
+        None,
+        "cant.resolve.location",
+    )
+    yield Case(
+        "batch-inner-types",
+        {
+            "Outer.java": """class Outer<T> { static class Static<T> {} class Inner<T> {} }
+class StaticUse { Outer<String>.Static<String> bad; }
+class RawMember { Outer<String>.Inner bad; }
+class RawOuter { Outer.Inner<String> bad; }
+"""
+        },
+        None,
+        "cant.select.static.class.from.param.type",
+    )
+    yield Case(
+        "batch-annotation-cycle",
+        {
+            "All.java": """import java.lang.annotation.Repeatable;
+class Before {}
+@Repeatable(Tag.class)
+@interface Tag { Tag[] value() default {}; }
+@Tag @Tag class Tagged {}
+"""
+        },
+        None,
+        "cyclic.annotation.element",
+    )
+
+
+def extended():
+    yield from parity()
+    yield Case(
+        "deprecated-use",
+        {
+            "Old.java": "@Deprecated class Old {}\n",
+            "Client.java": "class Client { Old value; }\n",
+        },
+        None,
+    )
+    yield Case(
+        "removal-use",
+        {
+            "Old.java": "@Deprecated(forRemoval = true) class Old {}\n",
+            "Client.java": "class Client { Old value; }\n",
+        },
+        None,
+    )
+    yield Case(
+        "multiple-operands",
+        {"Bad.java": "class Bad { int f() { return first + second; } }\n"},
+        None,
+        "cant.resolve.location",
     )

@@ -209,6 +209,9 @@ impl<'s> Body<'s, '_, '_> {
             crate::annotations::validate(classes)?;
         }
         for decl in classes.iter_mut() {
+            if let Some(error) = decl.attr_error.take() {
+                return Err(*error);
+            }
             decl.validate(self.symbols)?;
         }
         crate::validate::bridge_metadata(classes, Some(self.class), self.symbols)?;

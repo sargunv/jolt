@@ -15,15 +15,17 @@ harness failures.
 
 | Selection                          | Exact cases | Javac classes | Identical | Changed | Missing |
 | ---------------------------------- | ----------: | ------------: | --------: | ------: | ------: |
-| Default parity                     |       52/52 |           451 |       451 |       0 |       0 |
-| Extended parity                    |       32/35 |            58 |        58 |       0 |       0 |
+| Default parity                     |       85/85 |           480 |       480 |       0 |       0 |
+| Extended parity                    |       65/68 |            89 |        89 |       0 |       0 |
 | Core                               |       20/20 |           395 |       395 |       0 |       0 |
-| OpenJDK multi-file compile actions |       15/30 |            80 |        69 |       1 |      10 |
-| Guava 33.4.8-jre, 615 sources      |         0/1 |         1,914 |       641 |   1,273 |       0 |
-| Spring combined, 1,325 sources     |         0/1 |         1,758 |       766 |     992 |       0 |
+| OpenJDK multi-file compile actions |       16/30 |            80 |        79 |       1 |       0 |
+| Guava 33.4.8-jre, 615 sources      |         0/1 |         1,914 |       683 |   1,231 |       0 |
+| Spring combined, 1,325 sources     |         0/1 |         1,758 |       782 |     976 |       0 |
 
-The default selection includes ten single-error rejections and all of core. CI
-also runs the independent semantic oracle. Neither selection establishes Java
+The default selection includes all of core and 34 rejected programs. The
+diagnostic streams match on 156 displayed errors, four warnings and 14 notes.
+One program triggers 103 errors and checks javac's summary at the display limit.
+CI also runs the independent semantic oracle. Neither selection establishes Java
 language conformance. The compiler checkpoint for comparison is `38f7f50c`.
 
 ## Independent checks
@@ -33,25 +35,38 @@ seed 2501 and 64 generated methods per family. All 33 library clients and the
 module-path checks pass with both compilers in each producer and consumer role.
 The platform check agrees on 992 accessible and 959 inaccessible inputs.
 
+The [OpenJDK compile sweep](langtools.md) selects 1,517 of 5,554 paths and
+excludes 25 more actions whose isolated javac results differ from the upstream
+expectations. Of 625 positive programs, 623 pass verification and API
+comparison. Jolt rejects `generics/inference/8159680/T8159680.java` and differs
+on type annotations in `AllLocations.java`. Of 867 negative programs, 843 match
+on rejection, diagnostic file and line, and class paths. There are 19 diagnostic
+location differences. Four programs leave different class paths because the
+shared parser rejects constructs that javac checks during attribution. Jolt
+accepts the invalid lambda in
+`lambda/T8038182/CrashFunctionDescriptorExceptionTest.java`.
+
 The [OpenJDK execution suite](langtools-runtime.md) passes all 151 reviewed
 programs. It excludes 5,403 paths, including helpers and programs outside the
 reviewed set. These counts measure behavior separately from byte equality.
 
 ## What the differences mean
 
-- The extended cases expose a missing `strictfp` warning, two missing
-  unchecked-operation notes and a second error in a different method.
+- The extended cases expose missing deprecation notes, a missing removal warning
+  and a second unresolved name in one addition expression. All 89 class files
+  match, including those produced by rejected batches.
 - The multi-file selector uses 30 descriptions from 5,554 Java files at OpenJDK
   tag `jdk-25+36`. It excludes 5,524 paths as descriptions. Some are sources
   named by selected actions. The report records the reason for each path. All 30
-  acceptance decisions agree. Javac can write classes from valid files in a
-  rejected batch, while Jolt withholds all output. Fourteen rejected batches
-  have different diagnostic streams. The successful build of
-  `flow/T8042741/PositionTest.java` differs in inferred lambda exceptions, field
-  owners, local slots and line numbers.
-- All 13 Guava and 11 Spring switch mapping classes match javac. Guava also
-  produces 46 javac warnings and four notes. Use the per-class offsets and
-  decoded diffs to investigate changed files independently.
+  acceptance decisions and output paths agree. Thirteen rejected batches have
+  different diagnostic streams. In `flow/T8042741/PositionTest.java`, javac
+  reuses the first catch parameter's slot. Jolt allocates a second slot. This
+  changes two bytes, the local variable count and the second store instruction.
+- All 13 Guava and 11 Spring switch mapping classes match javac. For Guava,
+  javac reports 46 warnings and four notes. Jolt reports the two
+  unchecked-operation notes and omits the deprecation notes and removal
+  warnings. Use the per-class offsets and decoded diffs to investigate changed
+  files independently.
 
 ## Limits of constant and lambda lowering
 

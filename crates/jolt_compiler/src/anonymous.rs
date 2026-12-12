@@ -282,6 +282,10 @@ impl<'s> Body<'s, '_, '_> {
             self.allocate_anonymous(&name, &descriptor, call, &captures, at)?;
             return Ok(ty);
         }
+        // Generic method signatures can refer to the surrounding method's
+        // variables. Bind them before entering any anonymous members.
+        self.symbols
+            .enter_local_scope(self.class.unit, &name, Some(&base), at)?;
         let (mut classes, class) = self.enter_anonymous(at, body, &name, &base, flags)?;
         let decl = &mut classes[0];
         let ctor =
@@ -293,8 +297,6 @@ impl<'s> Body<'s, '_, '_> {
             &decl.captures,
             at,
         )?;
-        self.symbols
-            .enter_local_scope(self.class.unit, &decl.name, Some(base), at)?;
         self.finish_anonymous(classes, class, ctor)?;
         Ok(ty)
     }

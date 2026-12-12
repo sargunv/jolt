@@ -27,7 +27,10 @@ pub(crate) fn syntax_error(root: Node<'_>, before: jolt_syntax::TextSize) -> Opt
 }
 
 #[derive(Default)]
-pub(crate) struct Checks(Vec<Site>);
+pub(crate) struct Checks {
+    signatures: Vec<Site>,
+    initializers: HashMap<NodeId, Vec<Site>>,
+}
 
 struct Site {
     list: NodeId,
@@ -51,23 +54,43 @@ impl Checks {
         }
         // Within a block or local type a new declaration can shadow a
         // source or imported annotation. Resolve those during lowering.
-        if std::iter::successors(list.parent(), |n| n.parent()).any(|n| {
-            j::Block::cast(n).is_some()
-                || j::ConstructorBody::cast(n).is_some()
-                || j::LambdaExpression::cast(n).is_some()
-                || j::ClassBody::cast(n).is_some_and(|body| {
-                    body.syntax().parent().is_some_and(|p| {
-                        j::ObjectCreationExpression::cast(p).is_some()
-                            || j::EnumConstant::cast(p).is_some()
-                    })
-                })
-        }) {
-            return Ok(());
-        }
-        self.0.push(Site {
+        let site = Site {
             list: list.id(),
             anonymous_base,
-        });
+        };
+        let mut initializer = false;
+        let mut enclosing = None;
+        for n in std::iter::successors(list.parent(), |n| n.parent()) {
+            use j::JavaSyntaxKind as K;
+            match K::from_raw(n.kind()) {
+                K::Block | K::ConstructorBody | K::LambdaExpression => return Ok(()),
+                K::ClassBody
+                    if n.parent().is_some_and(|p| {
+                        j::ObjectCreationExpression::cast(p).is_some()
+                            || j::EnumConstant::cast(p).is_some()
+                    }) =>
+                {
+                    return Ok(());
+                }
+                K::VariableInitializer | K::EnumConstant => initializer = true,
+                K::ClassDeclaration
+                | K::InterfaceDeclaration
+                | K::EnumDeclaration
+                | K::RecordDeclaration
+                | K::AnnotationInterfaceDeclaration
+                | K::CompilationUnit
+                    if initializer =>
+                {
+                    enclosing.get_or_insert(n.id());
+                }
+                _ => {}
+            }
+        }
+        if let Some(owner) = enclosing {
+            self.initializers.entry(owner).or_default().push(site);
+        } else {
+            self.signatures.push(site);
+        }
         Ok(())
     }
 }
@@ -81,9 +104,22 @@ pub(crate) fn check(
         let Some(root) = unit.classes.first() else {
             continue;
         };
-        for site in &unit.lexical.checks.0 {
+        for site in &unit.lexical.checks.signatures {
             site.check(root.node.node(site.list), unit, classes, symbols)
                 .map_err(|e| unit.source.diagnostic(e))?;
+        }
+    }
+    Ok(())
+}
+
+/// Anonymous supertypes and duplicate annotation lists in initializers
+/// are checked before method bodies, during attribution of this class.
+/// An empty @Repeatable is already rejected on its own declaration.
+pub(super) fn initializers(d: &Declaration<'_>, symbols: &mut Symbols<'_>) -> Result<()> {
+    let root = d.header.node;
+    if let Some(sites) = d.unit.lexical.checks.initializers.get(&root.id()) {
+        for site in sites {
+            site.check(root.node(site.list), d.unit, &[], symbols)?;
         }
     }
     Ok(())

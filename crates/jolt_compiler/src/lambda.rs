@@ -241,6 +241,7 @@ impl<'s> Body<'s, '_, '_> {
         &mut self,
         expr: j::LambdaExpression<'s>,
         target: &Ty,
+        formal: Option<&Ty>,
     ) -> Result<(Option<Ty>, bool)> {
         let at = expr.syntax();
         // Each nested body needs its own capture walk over the references
@@ -268,20 +269,7 @@ impl<'s> Body<'s, '_, '_> {
             sam
         };
         let name = self.synthetic_name(at, sam.serializable)?;
-        let mut method = Method::new(
-            at,
-            &name,
-            access::PRIVATE | access::SYNTHETIC,
-            sam.result.clone(),
-            Implementation::Lambda(expr),
-        );
-        method.member.exceptions = sam
-            .throws
-            .iter()
-            .filter_map(Ty::class_name)
-            .map(str::to_owned)
-            .collect();
-        method.generic_throws.clone_from(&sam.throws);
+        let mut method = sam.implementation(expr, &name);
         if self.is_static() {
             method.member.access |= access::STATIC;
         }
@@ -340,7 +328,19 @@ impl<'s> Body<'s, '_, '_> {
         } else {
             None
         };
-        self.refine_throws(target, &sam, &inferred.thrown, &mut refinement, at)?;
+        // LambdaToMethod emits the throws types of the instantiated
+        // descriptor. Only an invocation can infer an open throws variable.
+        if let Some((slot, index, ty)) =
+            self.refine_throws(target, &sam, &inferred.thrown, &mut refinement, at)?
+            && matches!(
+                formal.and_then(|t| t.arguments().get(slot)),
+                Some(Ty::Variable(..))
+            )
+            && let Some(class) = ty.class_name()
+            && let Some(entry) = method.member.exceptions.get_mut(index)
+        {
+            class.clone_into(entry);
+        }
         self.bind_lambda(sam, &method, name, &captures)?;
         self.lambdas
             .methods
@@ -400,17 +400,17 @@ impl<'s> Body<'s, '_, '_> {
 
     /// JLS §§18.2.5 and 18.4. Concrete throws clauses cover their own
     /// exceptions. Remaining checked exceptions constrain the open variable.
-    fn refine_throws(
+    fn refine_throws<'a>(
         &mut self,
         target: &Ty,
         sam: &Functional,
         thrown: &[Ty],
-        refinement: &mut Option<Ty>,
+        refinement: &'a mut Option<Ty>,
         at: Node<'_>,
-    ) -> Result<()> {
+    ) -> Result<Option<(usize, usize, &'a Ty)>> {
         let Some((slot, variable)) = self.symbols.lambda_throws_slot(target, &sam.method, at)?
         else {
-            return Ok(());
+            return Ok(None);
         };
         let mut inferred = None;
         'exception: for ty in thrown {
@@ -430,8 +430,9 @@ impl<'s> Body<'s, '_, '_> {
         }
         if let Ty::Applied(_, args) = refinement.get_or_insert_with(|| target.clone()) {
             args[slot] = inferred.unwrap_or_else(|| Ty::Class("java/lang/RuntimeException".into()));
+            return Ok(Some((slot, variable, &args[slot])));
         }
-        Ok(())
+        Ok(None)
     }
 
     // Traverse lexical references in source order, including those needed
@@ -682,6 +683,26 @@ struct Functional {
     method: Member,
     parameters: Vec<Ty>,
     result: Ty,
+}
+
+impl Functional {
+    fn implementation<'s>(&self, expr: j::LambdaExpression<'s>, name: &str) -> Method<'s> {
+        let mut method = Method::new(
+            expr.syntax(),
+            name,
+            access::PRIVATE | access::SYNTHETIC,
+            self.result.clone(),
+            Implementation::Lambda(expr),
+        );
+        method.member.exceptions = self
+            .throws
+            .iter()
+            .filter_map(Ty::class_name)
+            .map(str::to_owned)
+            .collect();
+        method.generic_throws.clone_from(&self.throws);
+        method
+    }
 }
 
 impl Symbols<'_> {

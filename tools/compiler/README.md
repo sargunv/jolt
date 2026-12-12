@@ -14,16 +14,17 @@ mise run compiler:parity --suite library --case guava
 mise run compiler:parity --suite library --case spring-combined
 ```
 
-The default CI suite covers the ordinary classes and negative cases in
-`parity_cases.py` and the full `core` suite. CI generates 512 methods per
-family. `extended` runs the cases in `parity_cases.py` including warnings, notes
-and multiple errors. `core` combines handwritten cases with seeded integer
-arithmetic, mixed numeric and lexical binding generators. `local` and `all` use
-the semantic suite selections below. `all` also includes the extended parity
-cases. `langtools-compile`, `langtools-main` and `langtools-multi` use the
-[OpenJDK source selectors](langtools.md) separately and record every excluded
-path and reason. All parity suites are compile-only. Use the semantic suite for
-client compilation, JVM verification and execution.
+The default CI suite includes the `parity()` cases in `parity_cases.py` and the
+full `core` suite. It checks multiple errors, warning suppression, unchecked
+notes, diagnostic limits and partial output. CI generates 512 methods per
+family. `extended` combines `parity()` with additional diagnostic probes for
+deprecation, removal and expression recovery. `core` combines handwritten cases
+with seeded integer arithmetic, mixed numeric and lexical binding generators.
+`local` and `all` use the semantic suite selections below. `all` also includes
+the extended parity cases. `langtools-compile`, `langtools-main` and
+`langtools-multi` use the [OpenJDK source selectors](langtools.md) separately
+and record every excluded path and reason. All parity suites are compile-only.
+Use the semantic suite for client compilation, JVM verification and execution.
 
 The [source and license inventory](../../licenses/openjdk/README.md) identifies
 the compiler source. The runner checks the JDK release fields and a digest over
@@ -40,6 +41,21 @@ diagnostic keys and positions, changed paths and first byte offsets. The raw
 files determine the verdict. For the first changed class, compare the two full
 `javap.txt` files or read the bounded `candidate.javap.diff`. The
 [parity ledger](PARITY.md) reports the wider gaps.
+
+Use two report paths to check whether a change loses previously exact results,
+even when the total number of matches goes up.
+
+```sh
+mise exec -- python tools/compiler/parity_diff.py BEFORE/summary.json AFTER/summary.json
+```
+
+The comparison checks the JDK, javac commands, input digests and reference
+observations for each shared case. Only the scratch directory in command
+arguments can vary. The generated dependency JAR uses a fixed entry date. The
+report lists added and removed cases and changes in agreement on each output
+file, exit code and raw stream. It exits with 1 for a regression or removed case
+and 2 for an invalid or incomparable report. A successful comparison can still
+contain unresolved differences with javac.
 
 ## Enum switches and binary compatibility
 
@@ -235,10 +251,12 @@ twice, once with the JVM defaults and once with `-ea`.
 
 Negative cases pin javac's first diagnostic code. Jolt must exit with status 1,
 identify the same source file and line, provide a positive column and an error
-message, and leave no class files. Wording and exact columns can differ.
-Unsupported features, crashes, timeouts, and mismatches all fail the run.
-Passing a suite establishes agreement on these observations for these programs.
-It does not establish Java conformance.
+message, and leave the same relative class file paths as javac. A rejected batch
+can include classes for earlier top-level declarations. Wording and exact
+columns can differ. The parity runner also compares the contents of these files
+and the complete diagnostic stream. Unsupported features, crashes, timeouts, and
+mismatches all fail the run. Passing a suite establishes agreement on these
+observations for these programs. It does not establish Java conformance.
 
 ## Testing the module path
 

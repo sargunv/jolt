@@ -32,12 +32,14 @@ pub(crate) struct FunctionalTargets {
 impl FunctionalTargets {
     pub(crate) fn new(params: Vec<Ty>, sig: Option<String>) -> Self {
         let mut formals = vec![];
-        // A lone direct producer needs no propagation table.
+        // A lone direct producer needs no propagation table. An exception
+        // bound needs its formal to distinguish an inferred throws variable
+        // from a wildcard written in the declaration.
         let shared = |(i, ty): (usize, &Ty)| {
             let later = i + 1 < params.len();
             ty.arguments()
                 .iter()
-                .any(|arg| matches!(arg, Ty::Extends(t) if later || t.has_open_argument()))
+                .any(|arg| matches!(arg, Ty::Extends(t) if later || t.has_open_argument() || t.exception_bound()))
         };
         if let Some(sig) = sig
             && params.iter().enumerate().any(shared)
@@ -62,10 +64,10 @@ impl FunctionalTargets {
         }
     }
 
-    pub(crate) fn target(&self, i: usize) -> Ty {
+    pub(crate) fn target(&self, i: usize) -> (Ty, Option<&Ty>) {
         let mut target = self.params[i].clone();
         self.apply(i, &mut target);
-        target
+        (target, self.formals.get(i))
     }
 
     fn apply(&self, i: usize, target: &mut Ty) {

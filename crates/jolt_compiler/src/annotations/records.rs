@@ -13,6 +13,7 @@ use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
 use std::collections::HashSet;
 
+#[derive(Clone)]
 pub(super) struct Component {
     declared: Annotations,
     accessor: Annotations,
@@ -169,21 +170,16 @@ impl Metadata<'_> {
 
     /// Called only for `Implementation::Record` bodies. Explicit accessors
     /// and normal canonical constructors keep their own annotations.
-    pub(crate) fn record_method(
-        &mut self,
-        unit: &Unit<'_>,
-        m: &Method<'_>,
-        out: &mut MethodMetadata,
-    ) {
+    pub(crate) fn record_method(&self, unit: &Unit<'_>, m: &Method<'_>, out: &mut MethodMetadata) {
         if self.components.is_empty() {
             return;
         }
         if m.member.name == "<init>" {
             for (i, (name, _, _)) in m.params.iter().enumerate() {
-                let Some(component) = self.components.get_mut(unit.text(*name)) else {
+                let Some(component) = self.components.get(unit.text(*name)) else {
                     continue;
                 };
-                let mut parameter = std::mem::take(&mut component.parameter);
+                let mut parameter = component.parameter.clone();
                 out.annotations.types.append(&mut parameter.types);
                 if !parameter.visible.is_empty() || !parameter.invisible.is_empty() {
                     out.parameters
@@ -192,9 +188,9 @@ impl Metadata<'_> {
                 }
             }
         } else if m.member.access & access::FINAL == 0
-            && let Some(component) = self.components.get_mut(m.member.name.as_str())
+            && let Some(component) = self.components.get(m.member.name.as_str())
         {
-            out.annotations = std::mem::take(&mut component.accessor);
+            out.annotations.clone_from(&component.accessor);
         }
     }
 }

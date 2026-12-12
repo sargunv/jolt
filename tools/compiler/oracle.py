@@ -109,6 +109,22 @@ def compile_command(jolt, output, classpath, files, module_path=""):
     ]
 
 
+def class_paths(output):
+    """A rejected batch can still contain fully generated top-level classes."""
+    return sorted(
+        path.relative_to(output).as_posix()
+        for path in output.rglob("*.class")
+        if path.is_file()
+    )
+
+
+def rejected_output_difference(output, expected):
+    actual = class_paths(output)
+    if actual != expected:
+        return f"expected class paths {expected}, got {actual}"
+    return None
+
+
 def fingerprint(output):
     files = sorted(output.rglob("*.class"))
     if not files:
@@ -228,7 +244,19 @@ def dependency_paths(case: Case, root):
     if case.dependency != "jar":
         raise ValueError(f"unknown local dependency: {case.dependency}")
     jar = root / "library.jar"
-    run(["jar", "--create", "--file", jar, "-C", classes, "."])
+    # Keep the dependency byte-identical across independent parity reports.
+    run(
+        [
+            "jar",
+            "--create",
+            "--date=2000-01-01T00:00:00Z",
+            "--file",
+            jar,
+            "-C",
+            classes,
+            ".",
+        ]
+    )
     return jar, "", jar
 
 
@@ -257,12 +285,14 @@ def compare(case: Case, root, work, jolt):
     if result.returncode:
         if result.returncode != 1 or not diagnostic:
             return "compiler failure", f"exit {result.returncode}\n{stderr}"
-        if jolt and any(candidate.rglob("*.class")):
-            return "output after error", stderr
         if jolt and diagnostic[4] == "unsupported":
             return "unsupported", stderr
         if not case.error:
             return "false rejection", stderr
+        if mismatch := rejected_output_difference(
+            candidate, class_paths(reference)
+        ):
+            return "output after error", f"{mismatch}\n{stderr}"
         if (
             diagnostic.groups()[:2] != reason.groups()[:2]
             or int(diagnostic[3]) < 1

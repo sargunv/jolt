@@ -465,7 +465,7 @@ fn config_schemas() {
 }
 
 #[test]
-fn compile_diagnostics_do_not_write_partial_batches() {
+fn compile_keeps_completed_classes_before_a_body_error() {
     let project = Project::new(&[
         ("First.java", "class First { int x = 1; }"),
         (
@@ -475,7 +475,9 @@ fn compile_diagnostics_do_not_write_partial_batches() {
     ]);
     let args = ["compile", "-d", "out", "First.java", "Second.java"];
     insta::assert_snapshot!(project.run(&args, ""));
-    assert!(!project.dir.path().join("out").exists());
+    let output = project.dir.path().join("out");
+    assert!(output.join("First.class").is_file());
+    assert!(!output.join("Second.class").exists());
 }
 
 #[test]

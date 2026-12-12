@@ -411,18 +411,11 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 || std::iter::successors(self.lambda_context.as_ref(), |scope| scope.parent)
                     .any(|scope| scope.enclosing.iter().any(|l| l.name == name)))
         {
-            let params = self
-                .method
-                .params
-                .iter()
-                .map(|(_, ty, _)| ty.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
             return Err(
                 error(at, format!("duplicate local variable {name}")).with_detail(
                     crate::diagnostic::Detail::DuplicateLocal {
                         name: name.into(),
-                        method: format!("{}({params})", self.method.member.name),
+                        method: crate::diagnostic::method_name(self.class, self.method),
                     },
                 ),
             );
@@ -793,7 +786,8 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 let slot = self.declare(name, ty.clone(), is_final, false, v.syntax())?;
                 if let Some(value) = v.initializer() {
                     self.locals.last_mut().at(at)?.blank = false;
-                    self.initializer(value, &ty)?;
+                    let init = self.initializer(value, &ty);
+                    self.check_value(init)?;
                     self.code.store(ty.kind(), slot);
                     self.locals.last_mut().at(at)?.assigned = Assignment::Always;
                 }
@@ -804,6 +798,28 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             }
         }
         Ok(())
+    }
+
+    /// An erroneous value in a known assignment context does not
+    /// invalidate the declared type or the enclosing statement. Continue
+    /// attribution with that type. The environment cannot reach Gen.
+    /// Lambda and local-class probes must instead propagate the failure.
+    pub(super) fn check_value(&mut self, value: Result<()>) -> Result<()> {
+        use crate::diagnostic::Detail;
+        match value {
+            Err(e)
+                if self.lambda_context.is_none()
+                    && self.symbols.local_types.get(&self.class.name).is_none()
+                    && matches!(
+                        e.detail.as_deref(),
+                        Some(Detail::MissingVariable { .. } | Detail::Incompatible { .. })
+                    ) =>
+            {
+                self.symbols.log.at(self.class.unit.source, e);
+                Ok(())
+            }
+            other => other,
+        }
     }
 
     pub(super) fn statement(&mut self, s: j::Statement<'s>) -> Result<bool> {
