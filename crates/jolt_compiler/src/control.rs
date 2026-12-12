@@ -27,6 +27,8 @@ pub(super) struct Control<'s> {
     targets: Vec<Target<'s>>,
     expressions: Vec<SwitchValue>,
     cleanups: Vec<Vec<Pending>>,
+    /// Locals already initialized on every entry to the enclosing finally.
+    prepared_locals: usize,
     exceptions: Option<Effects<'s>>,
     pub(super) lambda_throws: Vec<Ty>,
     pub(super) lambda_result: Option<Ty>,
@@ -1178,8 +1180,7 @@ impl<'s> Body<'s, '_, '_> {
         // A shared finally joins abrupt paths where a local was still
         // unassigned and normal ones where a subsequent read is legal.
         // Give those slots a verifier type without changing source flow.
-        for i in 0..self.locals.len() {
-            let local = &self.locals[i];
+        for local in &self.locals[self.control.prepared_locals..] {
             if !local.assigned.is_assigned() {
                 Self::default_value(&mut self.code, local.ty.kind(), local.slot);
             }
@@ -1300,6 +1301,16 @@ impl<'s> Body<'s, '_, '_> {
         Ok(())
     }
 
+    /// Source flow into a finally block includes exceptional edges. A local
+    /// carrying a value on a normal or pending exit can look unassigned.
+    /// Nested cleanups may initialize only slots declared inside this block.
+    fn finally_block(&mut self, block: j::Block<'s>) -> Result<bool> {
+        let outer = std::mem::replace(&mut self.control.prepared_locals, self.locals.len());
+        let falls = self.block(block);
+        self.control.prepared_locals = outer;
+        falls
+    }
+
     /// Route normal completion, exceptional exit, and nonlocal jumps through
     /// one copy of the finally block. Return whether the cleanup itself
     /// can complete normally, even if all protected paths throw or return.
@@ -1368,7 +1379,7 @@ impl<'s> Body<'s, '_, '_> {
         self.code.bind(enter);
         self.code.store(Kind::Int, action);
         match cleanup {
-            Cleanup::Block(block) if !self.block(block)? => return Ok(false),
+            Cleanup::Block(block) if !self.finally_block(block)? => return Ok(false),
             Cleanup::Block(_) => (),
             Cleanup::Resource(slot) => self.close_resource(slot, exception, at)?,
             Cleanup::Monitor(slot) => {

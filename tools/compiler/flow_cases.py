@@ -304,6 +304,52 @@ def flow():
         """,
     )
     yield program(
+        "flow-cleanup-nested-locals",
+        """
+        int outer;
+        try { outer = 42; }
+        finally {
+            int inner;
+            try { inner = 13; }
+            finally { synchronized (args) { System.out.println(Thread.holdsLock(args)); } }
+            System.out.println(inner);
+        }
+        System.out.println(outer);
+        System.out.println(Thread.holdsLock(args));
+        """,
+    )
+    yield program(
+        "flow-cleanup-pending-locals",
+        """
+        String text;
+        done: {
+            try { text = "saved"; break done; }
+            finally { try { System.out.println("cleanup"); } finally {} }
+        }
+        System.out.println(text);
+        long value;
+        int offset = switch (args.length) {
+            default -> {
+                try { value = 37L; yield 2; }
+                finally { if (switch (args.length) { default -> true; }) System.out.println("yield"); }
+            }
+        };
+        System.out.println(value + offset);
+        """,
+    )
+    yield invalid(
+        "flow-cleanup-unassigned",
+        "var.might.not.have.been.initialized",
+        """
+        int f(boolean b) {
+            int value;
+            try { if (b) value = 3; }
+            finally { synchronized (this) {} }
+            return value;
+        }
+        """,
+    )
+    yield program(
         "flow-shared-interface",
         """
         var item = args.length == 0 ? new Left() : new Right();
