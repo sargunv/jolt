@@ -19,6 +19,7 @@ from oracle import DEFAULT_JOLT, HERE, compare, prepare
 
 # A missing client must fail the suite, even when running offline.
 CLIENTS = {
+    "guava": "Guava",
     "spring-expression": "SpringExpression",
     "spring-beans": "SpringBeans",
     "spring-aop": "SpringAop",

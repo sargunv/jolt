@@ -96,7 +96,7 @@ def write_sources(root, sources):
     return paths
 
 
-def compile_command(jolt, output, classpath, files):
+def compile_command(jolt, output, classpath, files, module_path=""):
     compiler = [jolt, "compile"] if jolt else JAVAC
     return [
         *compiler,
@@ -104,6 +104,7 @@ def compile_command(jolt, output, classpath, files):
         output,
         "--class-path" if not jolt else "--classpath",
         classpath,
+        *(["--module-path", module_path] if module_path else []),
         *files,
     ]
 
@@ -122,7 +123,7 @@ def fingerprint(output):
     return digest.digest(), size, len(files)
 
 
-def check_order(root, jolt, classpath, files, expected):
+def check_order(root, jolt, classpath, files, expected, module_path=""):
     """Perturb parallel worker boundaries outside any timed runs."""
     if len(files) < 2:
         return
@@ -131,7 +132,7 @@ def check_order(root, jolt, classpath, files, expected):
     for name, order in (("reversed", reversed(files)), ("shuffled", shuffled)):
         output = root / name
         run(
-            compile_command(jolt, output, classpath, order),
+            compile_command(jolt, output, classpath, order, module_path),
             env={**os.environ, "PATH": str(root / "no-tools")},
         )
         if fingerprint(output) != expected:
@@ -204,36 +205,39 @@ def difference(expected, actual):
     return None
 
 
-def classpath_for(case: Case, root):
-    """Use one explicit classpath for compilation, inspection and any client."""
-    if case.classpath:
+def dependency_paths(case: Case, root):
+    """Return the compiler classpath, module path and inspection/client classpath."""
+    empty = root / "empty"
+    empty.mkdir()
+    if case.classpath or case.module_path:
         if case.dependency or (case.main is not None) != bool(case.client):
             raise ValueError(
                 "external dependencies require compile-only sources or a local client"
             )
-        return os.pathsep.join(map(str, case.classpath))
-    empty = root / "empty"
-    empty.mkdir()
+        cp = os.pathsep.join(map(str, case.classpath)) or empty
+        mp = os.pathsep.join(map(str, case.module_path))
+        runtime = os.pathsep.join(map(str, case.classpath + case.module_path))
+        return cp, mp, runtime
     if not case.dependency:
-        return empty
+        return empty, "", empty
     files = write_sources(root / "dependency", LIBRARY)
     classes = root / "library"
     run(compile_command(None, classes, empty, files))
     if case.dependency == "directory":
-        return classes
+        return classes, "", classes
     if case.dependency != "jar":
         raise ValueError(f"unknown local dependency: {case.dependency}")
     jar = root / "library.jar"
     run(["jar", "--create", "--file", jar, "-C", classes, "."])
-    return jar
+    return jar, "", jar
 
 
 def compare(case: Case, root, work, jolt):
     files = write_sources(root / "src", case.sources)
-    classpath = classpath_for(case, root)
+    cp, mp, classpath = dependency_paths(case, root)
     reference = root / "javac"
     candidate = root / "candidate"
-    ref = run(compile_command(None, reference, classpath, files), check=False)
+    ref = run(compile_command(None, reference, cp, files, mp), check=False)
     reason = REFERENCE.search(ref.stderr.decode(errors="replace"))
     if case.error:
         if ref.returncode != 1 or not reason or reason[4] != case.error:
@@ -244,7 +248,7 @@ def compare(case: Case, root, work, jolt):
         raise RuntimeError(f"invalid positive fixture: {ref.stderr!r}")
 
     result = run(
-        compile_command(jolt, candidate, classpath, files),
+        compile_command(jolt, candidate, cp, files, mp),
         check=False,
         env={**os.environ, "PATH": str(root / "no-tools")} if jolt else None,
     )
@@ -286,7 +290,7 @@ def compare(case: Case, root, work, jolt):
     if mismatch := difference(expected, actual):
         return "mismatch", mismatch
     if jolt and len(files) > 1:
-        check_order(root, jolt, classpath, files, fingerprint(candidate))
+        check_order(root, jolt, cp, files, fingerprint(candidate), mp)
     if case.client and jolt:
         for output in (reference, candidate):
             linked = observe(

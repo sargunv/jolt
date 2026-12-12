@@ -93,6 +93,11 @@ JACKSON_DATABIND = Jar(
 )
 JACKSON_DEPS = (JACKSON_CORE, JACKSON_ANNOTATIONS, JACKSON_DATABIND)
 
+JSPECIFY = Jar(
+    "org.jspecify:jspecify:1.0.0",
+    "1fad6e6be7557781e4d33729d49ae1cdc8fdda6fe477bb0cc68ce351eafdfbab",
+)
+
 # Spring compiles its Kotlin integration from Java sources.
 # The Spring Framework v7.0.8 build pins Kotlin in gradle.properties.
 SPRING_CORE = Jar(
@@ -102,10 +107,6 @@ SPRING_CORE = Jar(
 COMMONS_LOGGING = Jar(
     "commons-logging:commons-logging:1.3.5",
     "6d7a744e4027649fbb50895df9497d109f98c766a637062fe8d2eabbb3140ba4",
-)
-JSPECIFY = Jar(
-    "org.jspecify:jspecify:1.0.0",
-    "1fad6e6be7557781e4d33729d49ae1cdc8fdda6fe477bb0cc68ce351eafdfbab",
 )
 KOTLIN_REFLECT = Jar(
     "org.jetbrains.kotlin:kotlin-reflect:2.2.21",
@@ -253,8 +254,28 @@ SPRING_CONTEXT_DEPS = (
 )
 
 # Library hashes cover the sources JAR. Jar hashes cover the binary JARs
-# in classpath order, including any required transitive dependencies.
+# in class or module path order, including required transitive dependencies.
 LIBRARIES = {
+    "guava": Library(
+        "com.google.guava:guava:33.4.8-jre",
+        "9d3c6aad893daac9d4812eb9fa4c3f7956a9f2e472eb7df2fea0e467fed7e766",
+        (
+            # The POM also lists listenablefuture:9999, an empty placeholder.
+            Jar(
+                "com.google.guava:failureaccess:1.0.3",
+                "cbfc3906b19b8f55dd7cfd6dfe0aa4532e834250d7f080bd8d211a3e246b59cb",
+            ),
+            JSPECIFY,
+            Jar(
+                "com.google.errorprone:error_prone_annotations:2.36.0",
+                "77440e270b0bc9a249903c5a076c36a722c4886ca4f42675f2903a1c53ed61a5",
+            ),
+            Jar(
+                "com.google.j2objc:j2objc-annotations:3.0.0",
+                "88241573467ddca44ffd4d74aa04c2bbfd11bf7c17e0c342c94c9de7a70a7c64",
+            ),
+        ),
+    ),
     "spring-expression": Library(
         SPRING_EXPRESSION.coordinate,
         "35517249c504d1d4550186808665587c8bb5be953cb6cbbb3856804194e790e9",

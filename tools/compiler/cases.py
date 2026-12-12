@@ -20,6 +20,7 @@ class Case:
     dependency: str | None = None  # directory or jar
     client: str | None = None  # separately compiled Client.java
     classpath: tuple[Path, ...] = ()  # pinned binary dependencies, in order
+    module_path: tuple[Path, ...] = ()  # named dependencies for compilation
     assertions: bool = False  # run this program again with -ea
 
 
@@ -701,9 +702,15 @@ def library(pattern):
         )
     for name, spec in LIBRARIES.items():
         if fnmatchcase(name, pattern):
+            sources = spec.sources()
+            dependencies = tuple(jar.fetch() for jar in spec.dependencies)
+            modular = any(
+                Path(file).name == "module-info.java" for file in sources
+            )
             yield Case(
                 name,
-                spec.sources(),
+                sources,
                 None,
-                classpath=tuple(jar.fetch() for jar in spec.dependencies),
+                classpath=() if modular else dependencies,
+                module_path=dependencies if modular else (),
             )

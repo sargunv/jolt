@@ -17,8 +17,8 @@ from oracle import (
     DEFAULT_JOLT,
     HERE,
     check_order,
-    classpath_for,
     compile_command,
+    dependency_paths,
     difference,
     fingerprint,
     observe,
@@ -67,9 +67,11 @@ public class C{i} {{
 def benchmark(work, jolt, warm_jolt, case, warmups, runs):
     files = write_sources(work / "src", case.sources)
     count = len(files)
-    cp = classpath_for(case, work)
+    cp, mp, classpath = dependency_paths(case, work)
     if case.classpath:
-        print("Binary dependencies:", ", ".join(p.name for p in case.classpath))
+        print("Class path:", ", ".join(p.name for p in case.classpath))
+    if case.module_path:
+        print("Module path:", ", ".join(p.name for p in case.module_path))
     print(f"{platform.platform()}, {os.cpu_count()} CPUs")
     print(
         f"{case.name}, {count} Java files, {sum(p.stat().st_size for p in files)} bytes"
@@ -85,7 +87,7 @@ def benchmark(work, jolt, warm_jolt, case, warmups, runs):
         for name in reversed(commands) if i % 2 else commands:
             output = work / f"{name}-{i}"
             output.mkdir()
-            command = compile_command(commands[name], output, cp, files)
+            command = compile_command(commands[name], output, cp, files, mp)
             start = time.perf_counter_ns()
             run(command)
             elapsed = time.perf_counter_ns() - start
@@ -93,7 +95,7 @@ def benchmark(work, jolt, warm_jolt, case, warmups, runs):
                 times[name].append(elapsed)
             digest = fingerprint(output)
             if i == 0:
-                actual = observe(work, output, cp, case.main)
+                actual = observe(work, output, classpath, case.main)
                 if expected is None:
                     expected = actual
                 if error := difference(expected, actual):
@@ -113,7 +115,7 @@ def benchmark(work, jolt, warm_jolt, case, warmups, runs):
         warm = work / f"warm-{compiler}"
         warm.mkdir()
         result = run(
-            [*command, str(rounds), warm, cp, *files],
+            [*command, str(rounds), warm, cp, mp, *files],
             timeout=120,
         )
         elapsed = [int(line) for line in result.stdout.splitlines()]
@@ -128,7 +130,7 @@ def benchmark(work, jolt, warm_jolt, case, warmups, runs):
         name = f"{compiler} API (warm)"
         times[name] = elapsed[warmups:]
         fingerprints[name] = reference
-    check_order(work, jolt, cp, files, fingerprints["jolt CLI"])
+    check_order(work, jolt, cp, files, fingerprints["jolt CLI"], mp)
     print(
         f"Verified classes: javac {fingerprints['javac CLI'][2]}, Jolt {fingerprints['jolt CLI'][2]}"
     )

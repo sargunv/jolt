@@ -1,5 +1,6 @@
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import javax.tools.ToolProvider;
@@ -11,12 +12,13 @@ public class Warm {
         var compiler = ToolProvider.getSystemJavaCompiler();
         int rounds = Integer.parseInt(args[0]);
         var outputs = Path.of(args[1]);
-        var names = Arrays.copyOfRange(args, 3, args.length);
+        var names = Arrays.copyOfRange(args, 4, args.length);
         try (var files = compiler.getStandardFileManager(null, null, null)) {
             for (int i = 0; i < rounds; i++) {
                 var output = Files.createDirectory(outputs.resolve(Integer.toString(i)));
-                var options = List.of("-proc:none", "-encoding", "UTF-8",
-                        "--class-path", args[2], "-d", output.toString());
+                var options = new ArrayList<>(List.of("-proc:none", "-encoding", "UTF-8",
+                        "--class-path", args[2], "-d", output.toString()));
+                if (!args[3].isEmpty()) options.addAll(List.of("--module-path", args[3]));
                 long start = System.nanoTime();
                 var units = files.getJavaFileObjects(names);
                 var task = compiler.getTask(null, files, null, options, null, units);
