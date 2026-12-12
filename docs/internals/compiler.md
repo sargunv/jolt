@@ -60,6 +60,22 @@ mise exec -- java -Xverify:all -cp out/app:out/lib Client
 The client prints `42` and `0`. The zero multiplier guard returns before
 evaluating a null operand. On Windows use `"out/app;out/lib"` for the classpath.
 
+## Compile package annotations
+
+Declare annotations on the package in `package-info.java`. The file's imports
+apply to those annotations. For example, compile the following file alongside
+`Main.java` to mark package `demo` as deprecated.
+
+```java
+@Deprecated
+package demo;
+```
+
+An annotated package declaration produces a synthetic interface in
+`demo/package-info.class`. Only annotations with class or runtime retention
+appear on the interface. An annotation with source retention alone still causes
+the compiler to write the file. An unannotated package produces no descriptor.
+
 ## Compile a named module
 
 Include one `module-info.java` alongside the sources in their named packages.
@@ -158,8 +174,10 @@ readability and exports.
    repeated lookups need no lock. A breadth-first search for inherited members
    can borrow up to 16 names from these declarations on the stack. A cache miss
    or a larger hierarchy moves the pending names to a growable queue and
-   preserves the set of visited types. Create a fresh classpath after changing a
-   dependency.
+   preserves the set of visited types. Once headers are complete, this walk can
+   rule out an inherited member type. If it finds the name, the compiler checks
+   hiding, access and ambiguity along each inheritance path. Create a fresh
+   classpath after changing a dependency.
 3. **Check declarations.** Resolve declaration annotations. Workers use the
    completed signatures to check inherited methods and overrides in parallel.
    Type annotations on signatures carry a target and a path to the annotated
@@ -194,13 +212,15 @@ readability and exports.
    cleanup code. Generic signatures describe source types. Descriptors describe
    the types used at JVM linkage.
 5. **Assemble.** `jolt_classfile` owns each constant pool and encodes modified
-   UTF-8, including isolated surrogate code units. It resolves branch targets,
-   propagates stack and local types through the control flow graph, and writes
-   stack maps, exception tables and class metadata. The CLI starts writing only
-   after every class has assembled successfully. Batches of at least 32 class
-   files use up to four writers. Each creates files exclusively. If an output
-   already exists, the workers finish before the CLI writes the batch in order.
-   This serializes writes through aliases on case-insensitive filesystems.
+   UTF-8, including isolated surrogate code units. The pool indexes strings by
+   offset and length in its encoded bytes, so equal strings share one entry even
+   when one came from UTF-16. It resolves branch targets, propagates stack and
+   local types through the control flow graph, and writes stack maps, exception
+   tables and class metadata. The CLI starts writing only after every class has
+   assembled successfully. Batches of at least 32 class files use up to four
+   writers. Each creates files exclusively. If an output already exists, the
+   workers finish before the CLI writes the batch in order. This serializes
+   writes through aliases on case-insensitive filesystems.
 
 ## Coverage and limits
 
@@ -236,10 +256,13 @@ initializes a synthetic flag before user static initializers and skips both
 expressions when assertions are disabled. For interface methods a synthetic
 class holds the flag so it stays out of the public interface.
 
-Calls to a default method through `Interface.super` name the direct
-superinterface in the JVM instruction. A method inherited from an ancestor can
-therefore run without dispatching back to the override. The compiler rejects a
-qualifier that would bypass a more specific override. A nested class calls
+A call to `super.method()` uses the direct superclass as the owner of the
+`invokespecial` instruction. A superclass implementation takes precedence over
+an interface default, even when an ancestor declares the implementation. Calls
+to a default method through `Interface.super` name the direct superinterface in
+the JVM instruction. A method inherited from an ancestor can therefore run
+without dispatching back to the override. The compiler rejects a qualifier that
+would bypass a more specific override. A nested class calls
 `Outer.super.method()` through a private static helper on `Outer`. This lets the
 JVM dispatch directly to the superclass implementation. The same mechanism gives
 nested code access to protected members inherited by `Outer` from a different
@@ -283,6 +306,13 @@ projections or sixteen branches in one join. Conditional expressions in an
 assignment or invocation context can pass the target type to both branches. A
 generic call returning a boxed number can then keep a null result without an
 implicit unboxing step.
+
+A result target can also constrain a generic call through a supertype. For
+example, assigning a call returning `ArrayList<T>` to a `List<String>` projects
+the return type onto `List<T>` to infer `T`. A nested call can receive its
+target from an enclosing invocation. The compiler evaluates a qualified receiver
+once before the arguments. An unchecked conversion during invocation can erase
+the result type, including when the conversion occurs in a lambda result.
 
 For nested unqualified calls such as `f(x, g(y, h(z)))`, the compiler evaluates
 the leading arguments in order and passes a target type down to the last
@@ -366,7 +396,10 @@ checks single-file and multi-file compile actions and main programs from the JDK
 false rejections, unsupported inputs, diagnostic locations, verification
 failures and differences in the generated APIs separately.
 
-`mise run compiler:bench --library slf4j` times clean builds of the SLF4J API.
-It reports fresh CLI processes and warmed API calls for both compilers. The
+`mise run compiler:bench --library spring-combined` times clean builds of the
+Java sources of Spring Context, Beans, AOP, Expression, Instrument and Context
+Indexer together. Spring Core and other dependencies are binary JARs. The
+benchmark reports fresh CLI processes and warmed API calls for both compilers.
+The
 [compiler harness guide](https://github.com/sargunv/jolt/tree/main/tools/compiler)
 describes the measurements, the Spring sweep and how to reproduce failures.

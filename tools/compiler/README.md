@@ -89,6 +89,17 @@ class files and failure report under `target/compiler-oracle/`.
   types and Parameter Names module use all three published JARs. YAML also needs
   SnakeYAML 2.3, XML needs Stax2 API 4.2.2 and Woodstox 7.0.0, and JSR 353 uses
   GlassFish JSON-P 1.1.4. Each module's own binary stays off its classpath.
+
+  [Spring Framework 7.0.8](https://repo.maven.apache.org/maven2/org/springframework/)
+  (Apache-2.0) supplies six Java source sets. The individual builds use pinned
+  binary dependencies. For example, `spring-context` uses the published AOP,
+  Beans, Expression and Instrument JARs. The `spring-combined` case builds all
+  six sets together, including Context Indexer. It removes every binary of those
+  six artifacts from the classpath. The 27 remaining dependencies include Spring
+  Core, JSpecify and the Kotlin standard library. The harness includes every
+  Java file in the six sources JARs, including 98 `package-info.java` files. It
+  excludes the ten Kotlin files. It compiles the indexer without running it as
+  an annotation processor.
 - `all` runs all suites, including `library`. Add `--self-test` to use javac on
   both sides to check the fixtures and environment. The oracle runs up to four
   cases concurrently by default. Use `--jobs 1` to serialize them.
@@ -119,21 +130,28 @@ Every class file name and byte must be identical across these three Jolt builds.
 
 `Inspect.java` loads every emitted class without initializing it, resolves
 declared members with `java -Xverify:all`, and compares sorted Java 25 class
-signatures. These include version, hierarchy, flags, ordered record components
+signatures. The output and its dependencies use a separate class loader with the
+platform loader as its parent. This keeps the verifier's own classes out of the
+program. The JVM may defer linking instructions and dynamic call sites until
+execution. The library clients exercise a selection of these paths.
+
+The API comparison covers version, hierarchy, flags, ordered record components
 and permitted subclasses, generic signatures, non-private method and field
 descriptors, constant values, declared exceptions, deprecation, and visible and
 invisible declaration and parameter annotations with their values and defaults.
-Synthetic helper classes such as javac’s enum switch maps are verified but
-excluded from API comparison. The inspector also omits package-private synthetic
-static accessors named `access$` followed by digits. For example, javac can
-generate one for a qualified superclass field update. Bridge methods and
-source-declared methods with similar names remain in the comparison. The
-inspector compares type annotation targets and paths in class, field and method
-signatures. Debug tables, private implementation details, type annotations
-inside code and bytecode identity are outside the general comparison. The
-`annotation-code` case uses a separate Java Class-File API client to check code
-annotations, including retention, type paths, opcodes, catch targets and local
-ranges.
+The inspector compares string constants by UTF-16 code unit so that lone
+surrogates remain distinct. Synthetic helper classes such as javac’s enum switch
+maps are verified but excluded from API comparison. The synthetic interface in
+`package-info.class` carries package annotations and stays in the comparison.
+The inspector also omits package-private synthetic static accessors named
+`access$` followed by digits. For example, javac can generate one for a
+qualified superclass field update. Bridge methods and source-declared methods
+with similar names remain in the comparison. The inspector compares type
+annotation targets and paths in class, field and method signatures. Debug
+tables, private implementation details, type annotations inside code and
+bytecode identity are outside the general comparison. The `annotation-code` case
+uses a separate Java Class-File API client to check code annotations, including
+retention, type paths, opcodes, catch targets and local ranges.
 
 The inspector reads `module-info.class` with `ModuleDescriptor.read`. It
 compares the module name and flags, versions, dependencies, exports, opens, uses
@@ -203,10 +221,11 @@ inputs, commands and javac results under `target/compiler-platform/`.
 mise run compiler:clients
 mise exec -- python tools/compiler/clients.py --case 'commons-*' --jolt target/release/jolt
 mise exec -- python tools/compiler/clients.py --case 'jackson-*' --jolt target/release/jolt
+mise exec -- python tools/compiler/clients.py --case 'spring-*' --jolt target/release/jolt
 ```
 
 This separate suite **runs code from pinned third-party libraries**. Each
-[local client](clients/) exercises a library built from its sources JAR. The
+[local client](clients/) exercises one or more libraries built from source. The
 harness builds and runs the client with all four pairings of javac and Jolt as
 the library and client compilers. The same pinned dependencies are on the
 classpath for each pairing. It checks class APIs, JVM verification, exit status,
@@ -224,6 +243,13 @@ Jackson clients exercise annotation reflection, streaming JSON, record binding,
 generic types and parameter names. The format clients read and write CBOR, CSV,
 Java properties, Smile, XML and YAML. The data type clients cover Java optionals
 and streams, dates and times, and JSON-P values.
+
+The Spring clients exercise SpEL compilation, bean scopes and lifecycle, JDK and
+CGLIB proxies, and exception handling. The Context client runs against both
+`spring-context` and `spring-combined`. It checks dependency injection into a
+record, conditional event delivery and leap-day scheduling. It also checks that
+the cache retries failed loads and reuses successful results for both
+`CompletableFuture` and Reactor's `Flux`.
 
 No upstream test suites or build scripts run. The `library` and `all` oracle
 suites keep third-party classes uninitialized.
@@ -253,7 +279,8 @@ first javac diagnostic for each exclusion. `jolt.tsv` lists the input index,
 relative path, result and a short diagnostic for each javac success. Use the
 index to find the class files and any `failure.txt`. Rerun with
 `--reference <report-directory>` to reuse the javac outputs after checking the
-source, compiler helper and JDK fingerprints. Use `--jolt <binary>` to test a
+sources, compiler helper, JDK release and modules, diagnostic manifest and javac
+class files against the recorded fingerprint. Use `--jolt <binary>` to test a
 different compiler build.
 
 The sweep exits 1 for a compiler failure, timeout, verification error or API
@@ -268,6 +295,7 @@ machine.
 
 ```sh
 mise run compiler:bench --files 1
+mise run compiler:bench --library spring-combined --warmups 12 --runs 11
 mise exec -- python tools/compiler/bench.py --library slf4j-reload4j
 mise exec -- python tools/compiler/bench.py --spring-reference target/compiler-sweep/REPORT
 mise exec -- python tools/compiler/bench.py --files 1000 --warmups 5 --runs 10
@@ -278,14 +306,19 @@ Each build reads identical sources and writes every class to an empty directory.
 exercises every method. `--library` selects any library case by name or the ten
 `spring` sources from the oracle. Fetching and checking the dependencies happen
 before timing. The CLI and warm API builds use the same ordered classpath. To
-measure a larger batch, replace `REPORT` with the directory printed by
-`sweep.py`. This builds all the sources accepted by javac in isolation together
-in one invocation. Selection uses the javac reference only, even if Jolt failed
-on some inputs. The first round compares APIs and verifies all classes.
-Generated programs also run and must produce identical output. Subsequent class
-files must match that compiler's validated output byte for byte. Final Jolt
-builds reverse and shuffle the source order and check every class name and byte
-again. Generation and validation are outside the timed interval.
+measure the standalone Spring batch, replace `REPORT` with the directory printed
+by `sweep.py`. This builds all the sources accepted by javac in isolation
+together in one invocation. Selection uses the javac reference only, even if
+Jolt failed on some inputs. The first round compares APIs and verifies all
+classes. Generated programs also run and must produce identical output.
+Subsequent class files must match that compiler's validated output byte for
+byte. Final Jolt builds reverse and shuffle the source order and check every
+class name and byte again. Generation and validation are outside the timed
+interval.
+
+With a custom `--jolt` path, pass the corresponding `--warm-jolt` binary from
+the same build. The benchmark prints both executable digests and checks that
+neither binary changed during the run.
 
 The two CLI rows include process startup and shutdown. Their order alternates.
 The API rows exclude startup. Each process runs full compilations, sharing a

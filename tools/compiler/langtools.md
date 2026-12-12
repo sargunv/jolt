@@ -62,12 +62,13 @@ A positive case needs a successful build and inspectable classes. A negative
 case needs the same first error key, source name, line and column as its
 upstream reference. This catches accidental failures from missing helper
 classes. In the default sweep with javac 25.0.3, 14 positive cases fail alone,
-11 negative cases report a different first error and one `package-info.java`
-emits only a synthetic descriptor. That leaves **624 positive and 867 negative
-cases**. In the main selection, 25 files fail to compile alone, leaving **483
-positive cases**. The multi-source selection has **16 positive and 14 negative
-cases**. Selection and exclusions depend only on the upstream metadata and the
-javac reference. Each report accounts for all 5,554 files.
+and 11 negative cases report a different first error. That leaves **625 positive
+and 867 negative cases**, including a `package-info.java` whose only output is a
+synthetic package descriptor. In the main selection, 25 files fail to compile
+alone, leaving **483 positive cases**. The multi-source selection has **16
+positive and 14 negative cases**. Selection and exclusions depend only on the
+upstream metadata and the javac reference. Each report accounts for all 5,554
+files.
 
 ## Reading a report
 
