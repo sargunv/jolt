@@ -1,12 +1,9 @@
 //! Guard behavior that a correct grammar never triggers, checked with a toy
 //! language whose "grammar" is deliberately broken.
 
-use std::num::NonZeroU32;
-
 use jolt_syntax::{
-    Diagnostic, Event, FactorySlot, Language, LexedToken, Lexer, NodeId, NodeSink, ParseOutput,
-    ParsedChildren, Parser, RawSyntaxKind, SyntaxFactory, SyntaxNode, TextRange, TextSize, Trivia,
-    build_tree,
+    Diagnostic, FactorySlot, Language, LexedToken, Lexer, NodeId, NodeSink, ParsedChildren, Parser,
+    RawSyntaxKind, SyntaxFactory, SyntaxNode, TextRange, TextSize, Trivia, build_tree,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -163,31 +160,19 @@ fn nesting_stops_at_the_depth_limit() {
 }
 
 #[test]
-fn deep_forward_parent_chains_build_iteratively() {
-    const DEPTH: u32 = 100_000;
-    let mut events: Vec<Event> = (0..DEPTH)
-        .map(|index| Event::Start {
-            kind: Toy::to_raw(Kind::Root),
-            forward_parent: NonZeroU32::new(u32::from(index + 1 < DEPTH)),
-        })
-        .collect();
-    events.push(Event::Token);
-    events.extend((0..DEPTH).map(|_| Event::Finish));
-    let output = ParseOutput {
-        events,
-        tokens: vec![jolt_syntax::TokenData::new(
-            Toy::to_raw(Kind::Eof),
-            TextSize::default(),
-            TextRange::default(),
-            0..0,
-            0..0,
-        )],
-        trivia: Vec::new(),
-        diagnostics: Vec::new(),
-    };
-    let (tree, _) = build_tree("", output, &ToyFactory);
+fn deep_parent_chains_build_iteratively() {
+    const DEPTH: usize = 100_000;
+    let mut p = parser("");
+    let marker = p.start();
+    p.bump();
+    let mut completed = p.complete(marker, Kind::Root);
+    for _ in 1..DEPTH {
+        let parent = p.precede(completed);
+        completed = p.complete(parent, Kind::Root);
+    }
+    let (tree, _) = build_tree("", p.finish(), &ToyFactory);
     let root = SyntaxNode::root(&tree, "");
-    assert_eq!(root.descendants().count(), DEPTH as usize + 1);
+    assert_eq!(root.descendants().count(), DEPTH + 1);
 }
 
 #[test]
@@ -220,6 +205,7 @@ fn separated_lists_fill_missing_items_and_separators() {
     // `i , , i ,` → item sep (missing item) sep item sep (missing item).
     let source = "i,,i,";
     let mut p = parser(source);
+    let root = p.start();
     let list = p.start();
     for _ in 0..source.len() {
         p.bump();
@@ -229,18 +215,8 @@ fn separated_lists_fill_missing_items_and_separators() {
     // The wrapper must own EOF; reuse the list kind's sibling.
     p.bump();
     p.complete(wrapper, Kind::Bogus);
+    p.complete(root, Kind::Word);
     let output = p.finish();
-    let mut events = output.events;
-    // Make both nodes children of one root.
-    events.insert(
-        0,
-        Event::Start {
-            kind: Toy::to_raw(Kind::Word),
-            forward_parent: None,
-        },
-    );
-    events.push(Event::Finish);
-    let output = ParseOutput { events, ..output };
     let (tree, _) = build_tree(source, output, &ListFactory);
     let root = SyntaxNode::root(&tree, source);
     let list = root

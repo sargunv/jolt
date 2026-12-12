@@ -14,8 +14,8 @@ pub use debug_tree::debug_tree;
 pub use diagnostic::Diagnostic;
 pub use language::{Language, RawSyntaxKind};
 pub use parser::{
-    CompletedMarker, Event, LexedToken, Lexer, Lookahead, LoopGuard, MAX_DEPTH, Marker,
-    ParseOutput, Parser, TokenSet,
+    CompletedMarker, LexedToken, Lexer, Lookahead, LoopGuard, MAX_DEPTH, Marker, ParseOutput,
+    Parser, TokenSet,
 };
 pub use text::{LineCol, LineIndex, TextRange, TextSize};
 #[doc(hidden)]

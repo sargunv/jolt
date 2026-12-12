@@ -30,7 +30,7 @@ owner nodes, and has no style options beyond line width, indent width and tabs.
 ## Overview
 
 ```text
-source ──lex──▶ tokens+trivia ──parse──▶ events ──build──▶ SyntaxTree (fixed slots)
+source ──lex──▶ tokens+trivia ──parse──▶ completed nodes ──build──▶ SyntaxTree (fixed slots)
                                                               │
                                      comment placement pass ◀─┤
                                      formatter-ignore regions ◀┘
@@ -137,10 +137,16 @@ around the comment and the line breaks between them (see
 
 ### Parser infrastructure
 
-The parser emits events through markers (`start`, `complete`, `precede`,
-`abandon`, forward parents). Diagnostics have no owner node: the parser reports
-a diagnostic at the current token, and the factory discovers missing required
-slots from the children.
+The parser counts pending children. Consuming a token adds one. A marker
+records that count at the start of a node. Completing the node replaces its
+children with one pending child and records the node kind, the marker's
+position and the number of tokens consumed. Children finish before their
+parents, so these records are already in postorder.
+
+`precede` uses the position of a completed node to wrap it in a larger
+expression. Abandoning a marker leaves its children in place. Diagnostics
+have no owner node. The parser reports errors at the current token, and
+the factory discovers missing required slots from the children.
 
 The pieces a grammar is written with:
 
@@ -175,11 +181,12 @@ parsed in a loop and takes one level however long it is.
 
 ### Tree building and the factory
 
-`jolt_syntax::build_tree` replays the parser's events into the arena and calls
-the language's generated `SyntaxFactory::make` for each node.
-
-The builder is infallible: the marker API cannot produce an unbalanced stream,
-so a malformed event stream is a parser bug and panics with a message.
+`jolt_syntax::build_tree` reads completed nodes in order. For each one it
+pushes the newly consumed tokens, passes all children from the recorded
+position to the generated `SyntaxFactory::make`, then replaces them with
+the resulting node. Each child is pushed and consumed once. A chain of
+100,000 calls needs no recursion. The grammar must produce a single root
+covering every token.
 
 Factory rules (generated, see the Java schema):
 
