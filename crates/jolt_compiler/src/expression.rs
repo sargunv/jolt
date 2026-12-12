@@ -16,6 +16,7 @@ use crate::{
 use jolt_classfile::{Code, Field, Invoke, Kind, Op, TypeTarget, access};
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
+use std::borrow::Borrow;
 
 /// A nested invocation can supply a type, require a target before its
 /// lambda arguments are checked, or offer no information to the caller.
@@ -108,18 +109,17 @@ impl Receiver {
         }
     }
 
-    fn invocation<'a>(&'a self, method: &'a Resolved) -> (Invoke, &'a str) {
-        // Special interface references must name the direct superinterface,
-        // even for a method inherited from its parent.
-        if let Self::InterfaceSuper(interface) = self {
-            return (Invoke::SpecialInterface, interface);
+    fn invocation<'a>(&'a self, method: &'a Resolved, owner: &'a str) -> (Invoke, &'a str) {
+        // A super call names the direct supertype (§13.1), even when
+        // the method is a default inherited from an indirect interface.
+        match self {
+            Self::InterfaceSuper(interface) => (Invoke::SpecialInterface, interface),
+            Self::Super if method.member.access & access::STATIC == 0 => (Invoke::Special, owner),
+            _ => (
+                invocation(method.member.access, method.interface),
+                &method.owner,
+            ),
         }
-        let kind = if matches!(self, Self::Super) && method.member.access & access::STATIC == 0 {
-            Invoke::Special
-        } else {
-            invocation(method.member.access, method.interface)
-        };
-        (kind, &method.owner)
     }
 }
 
@@ -1249,41 +1249,59 @@ impl<'s> Body<'s, '_, '_> {
         })
     }
 
+    fn qualified_call<T: Borrow<Ty>>(
+        &mut self,
+        call: j::QualifiedMethodInvocation<'s>,
+        at: Node<'s>,
+        target: impl FnOnce(&mut Self, &Receiver) -> Result<Option<T>>,
+    ) -> Result<Operand> {
+        self.annotate_invocation(call.type_arguments())?;
+        let receiver = self.receiver(call.receiver().at(at)?)?;
+        let target = target(self, &receiver)?;
+        let name = self
+            .class
+            .unit
+            .text(call.name().at(at)?.element().first_token().at(at)?);
+        self.method_call(
+            &receiver,
+            name,
+            call.arguments(),
+            call.type_arguments(),
+            target.as_ref().map(Borrow::borrow),
+            at,
+        )
+    }
+
     fn call(
         &mut self,
         m: j::MethodInvocationExpression<'s>,
         target: Option<&Ty>,
     ) -> Result<Operand> {
         let at = m.syntax();
-        let (receiver, name, args, explicit) = match m.form().at(at)? {
+        match m.form().at(at)? {
             j::MethodInvocationFormSyntax::QualifiedMethodInvocation(q) => {
-                self.annotate_invocation(q.type_arguments())?;
-                (
-                    self.receiver(q.receiver().at(at)?)?,
-                    q.name().at(at)?.element(),
-                    q.arguments(),
-                    q.type_arguments(),
-                )
+                self.qualified_call(q, at, |_, _| Ok(target))
             }
             j::MethodInvocationFormSyntax::UnqualifiedMethodInvocation(u) => {
                 self.annotate_invocation(u.type_arguments())?;
-                (
-                    Receiver::Implicit,
-                    u.name().at(at)?.element(),
+                let name = self
+                    .class
+                    .unit
+                    .text(u.name().at(at)?.element().first_token().at(at)?);
+                let receiver =
+                    self.symbols
+                        .lexical_method(self.class.unit, &self.class.name, name, at)?;
+                self.method_call(
+                    &receiver,
+                    name,
                     u.arguments(),
                     u.type_arguments(),
+                    target,
+                    at,
                 )
             }
-            j::MethodInvocationFormSyntax::Bogus(_) => return Err(feature(at)),
-        };
-        let name = self.class.unit.text(name.first_token().at(at)?);
-        let receiver = if matches!(receiver, Receiver::Implicit) {
-            self.symbols
-                .lexical_method(self.class.unit, &self.class.name, name, at)?
-        } else {
-            receiver
-        };
-        self.method_call(&receiver, name, args, explicit, target, at)
+            j::MethodInvocationFormSyntax::Bogus(_) => Err(feature(at)),
+        }
     }
 
     fn receiver_arguments<'a>(
@@ -1370,7 +1388,7 @@ impl<'s> Body<'s, '_, '_> {
             self.symbols
                 .access_outer(outer, method, op, &mut self.code, at)?;
         } else {
-            let (kind, link) = receiver.invocation(method);
+            let (kind, link) = receiver.invocation(method, owner);
             self.code
                 .invoke(kind, link, &method.member.name, &method.member.descriptor);
         }
@@ -1588,7 +1606,7 @@ impl<'s> Body<'s, '_, '_> {
         lookup: MethodLookup<'_>,
         name: &str,
         expressions: &[j::Expression<'s>],
-        arg: j::Expression<'s>,
+        receiver: Option<&Receiver>,
         site: Inference<'_>,
         at: Node<'_>,
     ) -> Result<Option<Ty>> {
@@ -1597,11 +1615,16 @@ impl<'s> Body<'s, '_, '_> {
         let prior = site.prior;
         let index = prior.len();
         let candidates = self.symbols.candidates(lookup, name, at)?;
+        let arg = expressions[index];
         let result = match arg {
             // The return type of a nested invocation can rule out a
             // parameter even while its type arguments are unresolved.
             j::Expression::MethodInvocationExpression(call) if candidates.len() > 1 => {
-                let result = self.argument_result(call)?;
+                let ty = match receiver {
+                    Some(Receiver::Value(ty)) => Some(ty),
+                    _ => None,
+                };
+                let result = self.argument_result(call, ty)?;
                 if matches!(result, CallResult::Deferred)
                     && arity == 1
                     && name != "<init>"
@@ -1695,7 +1718,9 @@ impl<'s> Body<'s, '_, '_> {
             }
             target = Some(param);
         }
-        Ok(target.filter(|t| t.class_name() != Some("java/lang/Object")))
+        // A type variable still constrains a nested invocation even if
+        // its erasure is Object, e.g. new Box<T>(genericFactory()).
+        Ok(target.filter(|t| !matches!(t, Ty::Class(name) if name == "java/lang/Object")))
     }
 
     fn poly_argument(&mut self, arg: j::Expression<'s>, target: Option<Ty>) -> Result<(Ty, Phase)> {

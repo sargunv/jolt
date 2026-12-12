@@ -77,7 +77,7 @@ impl Ty {
         }
     }
 
-    /// Open unresolved Object slots with their formal variable, or
+    /// Open slots still at their declared bound with the formal variable, or
     /// fill those same slots with the inferred types.
     pub(super) fn substitute_functional(
         &mut self,
@@ -85,8 +85,8 @@ impl Ty {
         bindings: Option<&HashMap<String, Self>>,
     ) {
         match (self, formal) {
-            (slot @ Self::Class(_), Self::Variable(name, _))
-                if slot.class_name() == Some("java/lang/Object") =>
+            (slot @ Self::Class(_), Self::Variable(name, bound))
+                if slot.class_name() == Some(bound) =>
             {
                 if let Some(bound) = bindings.map_or(Some(formal), |b| b.get(name)) {
                     slot.clone_from(bound);
@@ -1553,12 +1553,7 @@ impl Symbols<'_> {
     /// including nested slots such as `IntFunction<T[]>`. Keep concrete
     /// constraints from the invocation target and previous operands.
     pub(super) fn open_functional_parameter(sig: &str, index: usize, target: &Ty) -> Option<Ty> {
-        if target.class_name() != Some("java/lang/Object")
-            && !target.arguments().iter().any(|arg| {
-                matches!(arg, Ty::Array(_) | Ty::Applied(..) | Ty::Super(_))
-                    || arg.class_name() == Some("java/lang/Object")
-            })
-        {
+        if !matches!(target, Ty::Class(_) | Ty::Applied(..) | Ty::Array(_)) {
             return None;
         }
         let mut open = target.clone();
@@ -1571,9 +1566,7 @@ impl Symbols<'_> {
     pub(super) fn functional_formal(sig: &str, index: usize) -> Option<Ty> {
         let mut reader = Signature::new(sig);
         for (var, bounds) in reader.declarations()? {
-            if let [Ty::Class(bound)] = bounds.as_slice()
-                && bound == "java/lang/Object"
-            {
+            if let [Ty::Class(bound)] = bounds.as_slice() {
                 reader.bindings.insert(
                     var.into(),
                     Ty::Variable(format!("#inv:{var}"), bound.clone()),

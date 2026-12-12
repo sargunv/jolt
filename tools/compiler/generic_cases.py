@@ -3,7 +3,98 @@
 from cases import Case, invalid, program
 
 
+def invocation_targets():
+    yield program(
+        "infer-bounded-method-reference",
+        """
+        var small = bind(Small::size);
+        var wide = bind(Object::toString);
+        System.out.println(small.apply(new Small()));
+        System.out.println(wide.apply(new Small()));
+        System.out.println(bind((Small s) -> s.size()).apply(new Small()));
+        """,
+        """
+        interface Item {}
+        static class Small implements Item {
+            int size() { return 7; }
+            public String toString() { return "small"; }
+        }
+        static <B extends Item, T> java.util.function.Function<B,T> bind(
+                java.util.function.Function<B,T> getter) {
+            return getter;
+        }
+        """,
+    )
+    yield invalid(
+        "infer-bounded-reference-unrelated",
+        "cant.apply.symbol",
+        """
+        static <T extends Number> void use(java.util.function.Function<T,Integer> f) {}
+        void test() { use(String::length); }
+        """,
+    )
+    yield invalid(
+        "infer-bounded-reference-conflict",
+        "cant.apply.symbol",
+        """
+        static <T extends Number> void use(T n, java.util.function.Function<T,Integer> f) {}
+        void test(Number n) { use(n, Integer::intValue); }
+        """,
+    )
+    yield program(
+        "infer-overloaded-chain-target",
+        """
+        collect(java.util.Arrays.stream(words()).map(String::length));
+        collect((java.util.Arrays.stream(words()).map(w -> w.length())));
+        System.out.println(count);
+        """,
+        """
+        static int count;
+        static String[] words() { count++; return new String[]{"one", "four"}; }
+        static void collect(Number... numbers) { throw new AssertionError(); }
+        static void collect(java.util.stream.Stream<Number> numbers) {
+            System.out.println(numbers.toList());
+        }
+        """,
+    )
+    yield invalid(
+        "infer-overloaded-chain-incompatible",
+        "cant.apply.symbols",
+        """
+        static void collect(java.util.stream.Stream<Number> numbers) {}
+        static void collect(Number... numbers) {}
+        void test(String[] xs) { collect(java.util.Arrays.stream(xs).map(String::trim)); }
+        """,
+    )
+    yield program(
+        "infer-diamond-variable-target",
+        """
+        Holder<String> value = make("text");
+        System.out.println(value.item.length());
+        """,
+        """
+        static class Holder<T> {
+            final T item;
+            Holder(T item) { this.item = item; }
+        }
+        @SuppressWarnings("unchecked")
+        static <V> V adapt(Object item) { return (V) item; }
+        static <T> Holder<T> make(Object item) { return new Holder<>(adapt(item)); }
+        """,
+    )
+    yield invalid(
+        "infer-diamond-variable-constraint",
+        "prob.found.req",
+        """
+        static class Holder<T> { Holder(T item) {} }
+        static <V> V identity(V item) { return item; }
+        static <T> Holder<T> make(Object item) { return new Holder<>(identity(item)); }
+        """,
+    )
+
+
 def generic_cases():
+    yield from invocation_targets()
     yield program(
         "infer-collection-constructor",
         """
@@ -1477,6 +1568,22 @@ def capture_cases():
 
 
 def inheritance_cases():
+    yield program(
+        "inherited-default-super-call",
+        """
+        var value = new Child();
+        System.out.println(value.read());
+        System.out.println(value.reference().get());
+        """,
+        """
+        interface Read<T> { default String read() { return "interface"; } }
+        static class Base implements Read<String> {}
+        static class Child extends Base {
+            public String read() { return "child:" + super.read(); }
+            java.util.function.Supplier<String> reference() { return super::read; }
+        }
+        """,
+    )
     yield Case(
         "infer-inheritance-invocation",
         {

@@ -1365,13 +1365,29 @@ impl Symbols<'_> {
     /// Variable arity specificity includes the element type even when
     /// no arguments were packed. Distinct declarations can expand to the
     /// same parameter list and still be ambiguous (JLS §15.12.2.5).
-    fn more_specific(&mut self, left: &Call, right: &Call, at: Node<'_>) -> Result<bool> {
+    fn more_specific(
+        &mut self,
+        owner: &str,
+        left: &Call,
+        right: &Call,
+        at: Node<'_>,
+    ) -> Result<bool> {
         if !self.applicable(&left.params, &right.params, Phase::Strict, at)? {
             return Ok(false);
         }
         if left.params == right.params && left.spread.is_none() && right.spread.is_none() {
             let a = &left.method;
             let b = &right.method;
+            // For a class receiver the inherited superclass implementation
+            // wins over an interface contract (§8.4.8). Breadth-first lookup
+            // can encounter a direct interface before a distant superclass.
+            if a.interface != b.interface
+                && a.member.descriptor == b.member.descriptor
+                && (a.member.access | b.member.access) & access::STATIC == 0
+                && self.get(owner, at)?.access & access::INTERFACE == 0
+            {
+                return Ok(!a.interface);
+            }
             // Distinct overloads on one class can acquire identical parameter
             // types on substitution. If only one implementation is concrete
             // it is the most specific method (§15.12.2.5).
@@ -1602,8 +1618,8 @@ impl Symbols<'_> {
             // every rival. Specificity is only a partial order.
             let mut best = first;
             for &index in rest {
-                if self.more_specific(&choices[index], &choices[best], at)?
-                    && !self.more_specific(&choices[best], &choices[index], at)?
+                if self.more_specific(owner, &choices[index], &choices[best], at)?
+                    && !self.more_specific(owner, &choices[best], &choices[index], at)?
                 {
                     best = index;
                 }
@@ -1615,8 +1631,9 @@ impl Symbols<'_> {
                     & access::STATIC
                     != 0;
                 if index != best
-                    && (!self.more_specific(&choices[best], &choices[index], at)?
-                        || imported && self.more_specific(&choices[index], &choices[best], at)?)
+                    && (!self.more_specific(owner, &choices[best], &choices[index], at)?
+                        || imported
+                            && self.more_specific(owner, &choices[index], &choices[best], at)?)
                 {
                     return Err(crate::diagnostic::invocation(
                         at,

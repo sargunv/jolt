@@ -338,22 +338,23 @@ impl<'s> Body<'s, '_, '_> {
         site: Inference<'_>,
         at: Node<'s>,
     ) -> Result<(Arguments, Tail<'s>)> {
-        let expressions: Vec<_> = args
+        let mut expressions: Vec<_> = args
             .and_then(j::ArgumentList::arguments)
             .into_iter()
             .flat_map(j::ExpressionList::elements)
             .filter_map(item)
             .collect();
+        for expr in &mut expressions {
+            while let j::Expression::ParenthesizedExpression(p) = *expr {
+                *expr = p.expression().at(p.syntax())?;
+            }
+        }
         let mut types = Vec::with_capacity(expressions.len());
         let mut fragments = Vec::with_capacity(expressions.len());
         let mut targets = None;
         let mut phase = Phase::Strict;
         let mut tail = None;
-        for &expr in &expressions {
-            let mut arg = expr;
-            while let j::Expression::ParenthesizedExpression(p) = arg {
-                arg = p.expression().at(p.syntax())?;
-            }
+        for &arg in &expressions {
             let outer = std::mem::take(&mut self.code);
             let ty = if functional_operand(arg) {
                 let selected = match &mut targets {
@@ -374,6 +375,29 @@ impl<'s> Body<'s, '_, '_> {
                 let mut actual = self.functional_argument(arg, target)?;
                 selected.refine(types.len(), arg, &mut actual);
                 actual
+            } else if let j::Expression::MethodInvocationExpression(call) = arg
+                && let Some(j::MethodInvocationFormSyntax::QualifiedMethodInvocation(q)) =
+                    call.form()
+            {
+                // The receiver is standalone. Evaluate it once before using
+                // the called method's result class to eliminate incompatible
+                // outer overloads (§15.12.2).
+                self.nested_expression(call.syntax(), |body| {
+                    body.qualified_call(q, call.syntax(), |body, receiver| {
+                        body.argument_target(
+                            lookup,
+                            name,
+                            &expressions,
+                            Some(receiver),
+                            Inference {
+                                prior: &types,
+                                ..site
+                            },
+                            at,
+                        )
+                    })
+                })?
+                .ty
             } else if matches!(
                 arg,
                 j::Expression::MethodInvocationExpression(_)
@@ -385,7 +409,7 @@ impl<'s> Body<'s, '_, '_> {
                     prior: &types,
                     ..site
                 };
-                let target = self.argument_target(lookup, name, &expressions, arg, nested, at)?;
+                let target = self.argument_target(lookup, name, &expressions, None, nested, at)?;
                 if types.len() + 1 == expressions.len()
                     && let Some(call) = self.implicit_invocation(arg)?
                 {

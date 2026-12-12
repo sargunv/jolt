@@ -19,8 +19,8 @@ use jolt_java_syntax::{self as j, Expression as E, JavaSyntaxKind as K};
 use jolt_syntax::AstNode;
 
 #[derive(Clone, Copy)]
-enum CallMode {
-    Argument,
+enum CallMode<'a> {
+    Argument(Option<&'a Ty>),
     Standalone,
     LambdaResult,
 }
@@ -833,21 +833,27 @@ impl<'s> Body<'s, '_, '_> {
     pub(crate) fn argument_result(
         &mut self,
         call: j::MethodInvocationExpression<'s>,
+        receiver: Option<&Ty>,
     ) -> Result<CallResult> {
-        self.call_result(call, &[], CallMode::Argument)
+        self.call_result(call, &[], CallMode::Argument(receiver))
     }
 
     fn call_result(
         &mut self,
         m: j::MethodInvocationExpression<'s>,
         bindings: &[(&'s str, Option<Ty>)],
-        mode: CallMode,
+        mode: CallMode<'_>,
     ) -> Result<CallResult> {
         let at = m.syntax();
         let (owner, name, args) = match m.form().at(at)? {
             j::MethodInvocationFormSyntax::QualifiedMethodInvocation(q) => {
-                let receiver = q.receiver().at(at)?;
-                let Some((owner, _)) = self.probe_receiver(receiver.syntax(), bindings)? else {
+                let owner = if let CallMode::Argument(Some(ty)) = mode {
+                    ty.clone()
+                } else if let Some((owner, _)) =
+                    self.probe_receiver(q.receiver().at(at)?.syntax(), bindings)?
+                {
+                    owner
+                } else {
                     return Ok(CallResult::Unknown);
                 };
                 (owner, q.name().at(at)?.element(), q.arguments())
@@ -896,13 +902,13 @@ impl<'s> Body<'s, '_, '_> {
                 }
                 if unique
                     && output.starts_with('T')
-                    && matches!(mode, CallMode::Argument)
+                    && matches!(mode, CallMode::Argument(_))
                     && implicit_operands(m, args)
                     && Symbols::free_result(sig)
                 {
                     return Ok(CallResult::Deferred);
                 }
-                if !(matches!(mode, CallMode::Argument) && output.starts_with('L'))
+                if !(matches!(mode, CallMode::Argument(_)) && output.starts_with('L'))
                     && output.split('^').next()
                         != method.member.descriptor.split_once(')').map(|(_, r)| r)
                 {

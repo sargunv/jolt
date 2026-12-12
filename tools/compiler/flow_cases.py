@@ -14,6 +14,59 @@ def flow():
     yield from unnamed_variables()
     yield from definite_assignment()
     yield program(
+        "flow-super-concrete-ancestor",
+        """
+        Leaf leaf = new Leaf();
+        System.out.println(leaf.name());
+        System.out.println(leaf.parent().get());
+        """,
+        """
+        interface Contract { String name(); }
+        static class Base { public String name() { return "base"; } }
+        static class Middle extends Base {}
+        static abstract class Branch extends Middle implements Contract {}
+        static class Leaf extends Branch {
+            public String name() { return super.name() + "-leaf"; }
+            java.util.function.Supplier<String> parent() { return super::name; }
+        }
+        """,
+    )
+    yield program(
+        "flow-anonymous-pattern-shadow",
+        """
+        Object input = "match";
+        String label = args.length == 0 ? "outer" : args[0];
+        Runnable task = new Runnable() {
+            public void run() {
+                if (args.length == 0 && input instanceof String task) {
+                    System.out.println(task);
+                }
+                if (!(input instanceof String label) || label.isEmpty()) {
+                    System.out.println(label);
+                } else {
+                    System.out.println(label);
+                }
+                System.out.println(label);
+            }
+        };
+        task.run();
+        """,
+    )
+    yield invalid(
+        "flow-anonymous-pattern-unmatched",
+        "var.might.not.have.been.initialized",
+        """
+        void test(Object input) {
+            Runnable task = new Runnable() {
+                public void run() {
+                    if (input instanceof String task) System.out.println(task);
+                    else System.out.println(task);
+                }
+            };
+        }
+        """,
+    )
+    yield program(
         "flow-switch-target",
         """
         for (int n = 0; n < 3; n++) {

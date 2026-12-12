@@ -345,7 +345,7 @@ impl Symbols<'_> {
         }
         let mut inferred = false;
         for (formal, actual) in sam.parameters.iter().zip(inputs) {
-            let Ty::Variable(name, _) = formal else {
+            let Ty::Variable(name, bound) = formal else {
                 continue;
             };
             // For an inference variable, compatibility with a primitive
@@ -358,8 +358,11 @@ impl Symbols<'_> {
                     (Ty::Super(s), Ty::Super(a)) => (&**s, &mut **a),
                     pair => pair,
                 };
+                // An exact reference may narrow the declared input bound.
+                // A method accepting a wider receiver provides no new bound.
                 if source == formal
-                    && (primitive.is_some() || matches!(arg, Ty::Class(n) if n=="java/lang/Object"))
+                    && (primitive.is_some() || matches!(arg, Ty::Class(n) if n == bound))
+                    && (bound == "java/lang/Object" || self.assignable(&actual, arg, at)?)
                 {
                     arg.clone_from(&actual);
                     bindings

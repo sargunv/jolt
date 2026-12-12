@@ -11,7 +11,7 @@ use crate::{
 use jolt_classfile::{Code, Invoke, Kind, Op, access as a};
 use jolt_classpath::Member;
 use jolt_java_syntax as j;
-use jolt_syntax::{AstNode, TextSize};
+use jolt_syntax::{AstNode, TextRange, TextSize};
 use std::collections::{HashMap, HashSet};
 
 /// An unqualified invocation has a `NameExpression` in the syntax tree,
@@ -518,7 +518,7 @@ impl<'s> Body<'s, '_, '_> {
         for name in decl.field_sites.keys() {
             names.remove(name);
         }
-        let mut shadows: HashMap<_, jolt_syntax::TextRange> = HashMap::new();
+        let mut shadows: HashMap<_, [Option<TextRange>; 2]> = HashMap::new();
         // Constructor arguments and fields follow first use, which need
         // not coincide with the declaration order of the enclosing locals.
         for t in body.tokens() {
@@ -530,15 +530,20 @@ impl<'s> Body<'s, '_, '_> {
             }
             let name = self.class.unit.text(t);
             if !names.contains(name)
-                || shadows.get(name).is_some_and(|scope| {
-                    scope.start() <= t.text_range().start() && t.text_range().end() <= scope.end()
+                || shadows.get(name).is_some_and(|ranges| {
+                    ranges.iter().flatten().any(|scope| {
+                        scope.start() <= t.text_range().start()
+                            && t.text_range().end() <= scope.end()
+                    })
                 })
             {
                 continue;
             }
             if !value_reference(t.parent()) {
-                if let Some(scope) = shadow_scope(t.parent()) {
-                    shadows.insert(name, scope.text_range());
+                if j::TypePattern::cast(t.parent()).is_some() {
+                    shadows.insert(name, pattern_scopes(t.parent()));
+                } else if let Some(scope) = shadow_scope(t.parent()) {
+                    shadows.insert(name, [Some(scope.text_range()), None]);
                 }
                 continue;
             }
@@ -691,6 +696,89 @@ impl CaptureOrder {
         self.fields.insert(capture.field.clone(), 0);
         self.values.push(capture);
     }
+}
+
+/// A pattern shadows an enclosing variable on its matching edge (§6.3).
+/// Its short-circuit operands and its branch can be disjoint, as in
+/// `if (!(x instanceof String s) || s.isEmpty()) ... else use(s)`.
+fn pattern_scopes(pattern: crate::Node<'_>) -> [Option<TextRange>; 2] {
+    use j::JavaSyntaxKind as K;
+    let mut parents = std::iter::successors(pattern.parent(), |n| n.parent());
+    let Some(mut child) = parents.find(|n| {
+        matches!(
+            K::from_raw(n.kind()),
+            K::InstanceofExpression | K::CasePattern
+        )
+    }) else {
+        return [None, None];
+    };
+    if j::CasePattern::cast(child).is_some() {
+        let arm = parents.find(|n| {
+            matches!(
+                K::from_raw(n.kind()),
+                K::SwitchRule | K::SwitchBlockStatementGroup
+            )
+        });
+        return [arm.map(crate::Node::text_range), None];
+    }
+    let mut positive = true;
+    let mut guard = None;
+    let mut branch = None;
+    for parent in parents {
+        match K::from_raw(parent.kind()) {
+            K::ParenthesizedExpression => (),
+            K::UnaryExpression
+                if j::UnaryExpression::cast(parent)
+                    .and_then(j::UnaryExpression::operator)
+                    .is_some_and(|op| j::lexical_text(op) == "!") =>
+            {
+                positive = !positive;
+            }
+            K::BinaryExpression => {
+                let Some(op) =
+                    j::BinaryExpression::cast(parent).and_then(j::BinaryExpression::operator)
+                else {
+                    break;
+                };
+                if j::lexical_text(op) != if positive { "&&" } else { "||" } {
+                    break;
+                }
+                guard = Some(parent.text_range());
+            }
+            K::IfStatement => {
+                branch = j::IfStatement::cast(parent)
+                    .and_then(|i| {
+                        if positive {
+                            i.then_branch()
+                        } else {
+                            i.else_branch()
+                        }
+                    })
+                    .map(|b| b.syntax().text_range());
+                break;
+            }
+            K::ConditionalExpression => {
+                branch = j::ConditionalExpression::cast(parent)
+                    .filter(|c| c.condition().is_some_and(|e| e.syntax().id() == child.id()))
+                    .and_then(|c| {
+                        if positive {
+                            c.then_expression()
+                        } else {
+                            c.else_expression()
+                        }
+                    })
+                    .map(|b| b.syntax().text_range());
+                break;
+            }
+            K::WhileStatement | K::BasicForStatement if positive => {
+                branch = Some(parent.text_range());
+                break;
+            }
+            _ => break,
+        }
+        child = parent;
+    }
+    [guard, branch]
 }
 
 /// A declaration inside an anonymous class can shadow a local at the
