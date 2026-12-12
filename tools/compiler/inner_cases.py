@@ -4,6 +4,7 @@ from cases import Case, invalid, program
 
 
 def inner_cases():
+    yield from member_qualifiers()
     yield program(
         "inner-local-early-receiver",
         "new Main();",
@@ -1031,4 +1032,111 @@ def inner_cases():
             """
         },
         None,
+    )
+
+
+def member_qualifiers():
+    yield program(
+        "inner-qualifier-diamond",
+        'new Outer<String>("key").check();',
+        """
+        static class Outer<T> {
+            T key;
+            Outer(T key) { this.key = key; }
+            class Entry<U> {
+                U value;
+                Entry(U value) { this.value = value; }
+                T key() { return key; }
+            }
+            void check() {
+                Entry<Integer> a = new Outer<T>.Entry<>(3);
+                Entry<Integer> b = new Main.Outer<T>.Entry<>(7) {};
+                Entry<String> c = new Outer<T>.Entry<String>("text");
+                System.out.println(a.key());
+                System.out.println(a.value + b.value + c.value.length());
+            }
+        }
+        """,
+    )
+    yield program(
+        "inner-qualifier-variable",
+        """
+        Parent p = new Parent();
+        Scope<Parent> s = new Scope<>();
+        System.out.println(s.new Child(p).read());
+        """,
+        """
+        static class Parent {
+            long n = 42;
+            class Inner { long read() { return n; } }
+        }
+        static class Scope<X extends Parent> {
+            class Child extends X.Inner {
+                Child(Parent p) { p.super(); }
+            }
+        }
+        """,
+    )
+    yield program(
+        "inner-qualifier-owner-erasure",
+        """
+        System.out.println(new Scope<Parent<String>>().read(null));
+        """,
+        """
+        static class Parent<T> {
+            class Entry<U> { U value; }
+        }
+        static class Scope<X extends Parent<String>> {
+            Integer read(X.Entry<Integer> entry) { return entry == null ? 1 : entry.value; }
+        }
+        """,
+    )
+    yield invalid(
+        "inner-qualifier-owner-diamond",
+        "illegal.start.of.type",
+        "class Outer<T> { class Inner {} Object x = new Outer<>.Inner(); }",
+    )
+    yield invalid(
+        "inner-qualifier-missing-member",
+        "cant.resolve.location",
+        "class Outer {} class Scope<X extends Outer> { X.Missing x; }",
+    )
+    yield invalid(
+        "inner-qualifier-erased-read",
+        "prob.found.req",
+        """
+        class Outer<T> { class Inner { T value; } }
+        class Scope<X extends Outer<String>> { String read(X.Inner x) { return x.value; } }
+        """,
+    )
+    yield invalid(
+        "inner-qualifier-own-supertype",
+        "type.var.cant.be.deref",
+        """
+        class Outer { class Inner {} }
+        class Base<T> {}
+        class Scope<X extends Outer> extends Base<X.Inner> {}
+        """,
+    )
+    yield invalid(
+        "inner-qualifier-intersection-ambiguous",
+        "ref.ambiguous",
+        """
+        static class Base { static class Item {} }
+        interface Other { class Item {} }
+        class Scope<X extends Base & Other> { X.Item x; }
+        """,
+    )
+    yield program(
+        "inner-qualifier-intersection",
+        "System.out.println(new Scope<Both>().value());",
+        """
+        static class Base {}
+        interface Tagged { class Item { int n = 7; } }
+        interface More extends Tagged {}
+        static class Both extends Base implements More {}
+        static class Scope<X extends Base & Tagged & More> {
+            int value() { X.Item item = new Tagged.Item(); return item.n; }
+        }
+        """,
     )

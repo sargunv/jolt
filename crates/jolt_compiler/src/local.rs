@@ -215,7 +215,7 @@ impl<'s> Body<'s, '_, '_> {
             };
             let mut decl = Declaration::enter_as(unit, header, name.clone(), parent, self.symbols)?;
             let (region, start) = if let Some(index) = header.outer {
-                let region = headers[index].members;
+                let region = headers[index].member_scope();
                 (Some(region), region.text_range().start())
             } else {
                 self.symbols.enter_nest(&name, owner);

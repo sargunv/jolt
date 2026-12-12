@@ -325,13 +325,25 @@ impl Symbols<'_> {
         name: &str,
         at: Node<'_>,
     ) -> Result<Option<String>> {
+        self.resolve_from(unit, name, None, at)
+    }
+
+    fn resolve_from(
+        &mut self,
+        unit: &Unit<'_>,
+        name: &str,
+        mut owner: Option<String>,
+        at: Node<'_>,
+    ) -> Result<Option<String>> {
         let Some((head, _)) = name.split_once('/') else {
             return self.simple_type(unit, name, at);
         };
         // Once a prefix names a type, select its actual member types. A
         // guessed '$' name misses inherited members and can alias a field
         // with a differently cased class on case-insensitive filesystems.
-        let mut owner = self.simple_type(unit, head, at)?;
+        if owner.is_none() {
+            owner = self.simple_type(unit, head, at)?;
+        }
         let mut start = head.len() + 1;
         for end in name
             .match_indices('/')
@@ -488,7 +500,8 @@ impl Symbols<'_> {
         let at = c.syntax();
         // Resolve the package/type prefix once. Each suffix following a
         // parameterized type selects a member on the preceding receiver.
-        let mut parts = c.segments().at(at)?.elements().filter_map(item).peekable();
+        let segments = c.segments().at(at)?;
+        let mut parts = segments.elements().filter_map(item).peekable();
         let mut name = String::new();
         let args = loop {
             let segment = parts.next().at(at)?;
@@ -504,20 +517,33 @@ impl Symbols<'_> {
                 break segment.type_arguments();
             }
         };
-        if args.is_none()
-            && let Some(ty) = self.variable_type(unit, &name, at)?
-        {
-            return Ok(ty);
-        }
+        // A type variable can qualify a member type (JLS §4.4). Lookup
+        // starts at its erasure. X.Inner is not a selection from the
+        // parameterized enclosing instance Outer<T>.Inner, even if X
+        // extends Outer<T>. Keep the member's own arguments, if any.
+        let qualifier = if let Some((head, tail)) = name.split_once('/') {
+            let member = tail.split('/').next().at(at)?;
+            self.variable_qualifier(unit, head, member, segments.syntax())?
+        } else {
+            if args.is_none()
+                && let Some(ty) = self.variable_type(unit, &name, at)?
+            {
+                return Ok(ty);
+            }
+            None
+        };
+        let from_variable = qualifier.is_some();
         let binary = self
-            .resolve(unit, &name, at)?
+            .resolve_from(unit, &name, qualifier, at)?
             .ok_or_else(|| error(at, format!("cannot resolve type {name}")))?;
-        let ty = if let Some(list) = args {
+        let mut ty = if let Some(list) = args {
             self.applied_type(unit, binary, list, at)?
         } else {
             Ty::Class(binary)
         };
-        let mut ty = self.select_enclosing(unit, &name, ty, args, None, at)?;
+        if !from_variable {
+            ty = self.select_enclosing(unit, &name, ty, args, None, at)?;
+        }
         let mut depth = 1;
         for part in parts {
             let suffix = qualified(part.name().at(at)?);
@@ -544,6 +570,70 @@ impl Symbols<'_> {
             }
         }
         Ok(ty)
+    }
+
+    fn variable_qualifier(
+        &mut self,
+        unit: &Unit<'_>,
+        name: &str,
+        member: &str,
+        at: Node<'_>,
+    ) -> Result<Option<String>> {
+        let Some(Ty::Variable(_, primary)) = self.variable_type(unit, name, at)? else {
+            return Ok(None);
+        };
+        let parameter = crate::generics::variable(name, at).at(at)?;
+        // The declaration's own type variables have no members while
+        // javac resolves its direct supertypes. Enclosing variables do.
+        for ancestor in std::iter::successors(at.parent(), |n| n.parent()) {
+            if j::ExtendsClause::cast(ancestor).is_some()
+                || j::ImplementsClause::cast(ancestor).is_some()
+            {
+                if let Some(list) = ancestor.parent().and_then(crate::generics::parameters)
+                    && list.parameters()
+                        == parameter
+                            .syntax()
+                            .parent()
+                            .and_then(j::TypeParameterSeparatedList::cast)
+                {
+                    return Err(error(
+                        at,
+                        "cannot select a member of this type variable in a supertype",
+                    ));
+                }
+                break;
+            }
+        }
+        let Some(j::TypeBound::IntersectionType(bounds)) =
+            parameter.bounds().and_then(j::TypeBoundList::bounds)
+        else {
+            return Ok(Some(primary));
+        };
+        // All intersection components contribute member types. A shared
+        // inherited declaration is one member, two different ones conflict.
+        let mut owner = primary;
+        let mut selected = self.member_type_name(&owner, member, at)?;
+        for bound in bounds.remaining_types().at(at)?.elements().filter_map(item) {
+            let j::Type::ClassType(bound) = bound else {
+                return Err(feature(at));
+            };
+            let mut path = String::new();
+            for segment in bound.segments().at(at)?.elements().filter_map(item) {
+                if !path.is_empty() {
+                    path.push('/');
+                }
+                path.push_str(&qualified(segment.name().at(at)?));
+            }
+            let binary = self.resolve(unit, &path, bound.syntax())?.at(at)?;
+            if let Some(next) = self.member_type_name(&binary, member, at)? {
+                if selected.as_ref().is_some_and(|prev| *prev != next) {
+                    return Err(error(at, format!("ambiguous member type {member}")));
+                }
+                owner = binary;
+                selected = Some(next);
+            }
+        }
+        Ok(Some(owner))
     }
 
     fn select_enclosing(

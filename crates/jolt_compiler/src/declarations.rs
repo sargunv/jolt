@@ -57,6 +57,19 @@ pub(super) struct Header<'s> {
     pub(super) source_flags: u16,
 }
 
+impl<'s> Header<'s> {
+    /// Enum members are declared after the semicolon, but their scope
+    /// also includes the constants and their class bodies (JLS §6.3).
+    pub(super) fn member_scope(self) -> Node<'s> {
+        if self.flags & a::ENUM != 0
+            && let Some(body) = self.members.parent().and_then(j::EnumBody::cast)
+        {
+            return body.syntax();
+        }
+        self.members
+    }
+}
+
 impl Lexical {
     // Retain only changed spellings. Ordinary names continue to borrow source
     // text, while all references and declarations can borrow for the parse lifetime.
@@ -315,17 +328,18 @@ impl<'s> Unit<'s> {
         let range = site.text_range();
         let mut index = self
             .classes
-            .partition_point(|h| h.members.text_range().start() <= range.start())
+            .partition_point(|h| h.member_scope().text_range().start() <= range.start())
             .checked_sub(1);
         while let Some(i) = index {
             let owner = &self.names[i];
-            if range.end() <= self.classes[i].members.text_range().end()
+            let body = self.classes[i].member_scope().text_range();
+            if range.end() <= body.end()
                 && let Some(member) = symbols.member_type_name(owner, name, site)?
             {
                 return Ok(Some(NestedType {
                     binary: member,
                     scope: owner,
-                    body: self.classes[i].members.text_range(),
+                    body,
                 }));
             }
             index = self.classes[i].outer;
