@@ -102,7 +102,16 @@ def compile_command(jolt, output, classpath, files):
     ]
 
 
-def observe(work, output, classpath, main, client=None, client_compiler=None):
+def observe(
+    work,
+    output,
+    classpath,
+    main,
+    client=None,
+    client_compiler=None,
+    *,
+    assertions=False,
+):
     """Verify every class, then compare API and exact observable output."""
     cp = os.pathsep.join(map(str, [output, classpath]))
     java = ["java", "-Xverify:all", "-cp"]
@@ -114,16 +123,17 @@ def observe(work, output, classpath, main, client=None, client_compiler=None):
         root = output.with_name(output.name + suffix)
         paths = write_sources(root / "src", {"Client.java": client})
         run(compile_command(client_compiler, root, cp, paths))
-        result = observe(work, root, cp, main)
+        result = observe(work, root, cp, main, assertions=assertions)
         result["client_api"] = result.pop("api")
         result["api"] = api.stdout
         return result
-    executed = run([*java, cp, main], timeout=5)
-    return {
-        "api": api.stdout,
-        "stdout": executed.stdout,
-        "stderr": executed.stderr,
-    }
+    results = {"api": api.stdout}
+    for options in ((), ("-ea",)) if assertions else ((),):
+        executed = run([*java, cp, *options, main], timeout=5)
+        suffix = " -ea" if options else ""
+        results["stdout" + suffix] = executed.stdout
+        results["stderr" + suffix] = executed.stderr
+    return results
 
 
 def difference(expected, actual):
@@ -202,14 +212,34 @@ def compare(case: Case, root, work, jolt):
         return "rejected", ""
     if case.error:
         return "false acceptance", f"expected {reason[0]}"
-    expected = observe(work, reference, classpath, case.main, case.client)
-    actual = observe(work, candidate, classpath, case.main, case.client)
+    expected = observe(
+        work,
+        reference,
+        classpath,
+        case.main,
+        case.client,
+        assertions=case.assertions,
+    )
+    actual = observe(
+        work,
+        candidate,
+        classpath,
+        case.main,
+        case.client,
+        assertions=case.assertions,
+    )
     if mismatch := difference(expected, actual):
         return "mismatch", mismatch
     if case.client and jolt:
         for output in (reference, candidate):
             linked = observe(
-                work, output, classpath, case.main, case.client, jolt
+                work,
+                output,
+                classpath,
+                case.main,
+                case.client,
+                jolt,
+                assertions=case.assertions,
             )
             if mismatch := difference(expected, linked):
                 return (

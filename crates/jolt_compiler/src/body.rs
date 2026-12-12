@@ -77,10 +77,12 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             before_super: false,
             initializing,
         };
-        if class.header.flags & access::ENUM != 0 && method.member.name == "<init>" {
+        if class.header.flags & access::ENUM != 0
+            && matches!(method.body, Implementation::Constructor(_))
+        {
             b.next_slot += 2; // Enum name and ordinal precede source parameters.
         }
-        if class.inner.is_some() && method.member.name == "<init>" {
+        if class.is_inner && method.member.name == "<init>" {
             b.next_slot += 1; // JLS §8.8.1. The enclosing instance is slot 1.
         }
         for (token, ty, is_final) in &method.params {
@@ -247,7 +249,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             if let Some(q) = qualifier {
                 self.qualified_super(owner, q)?;
             } else {
-                self.implicit_outer(owner, self.method.node)?;
+                self.implicit_outer(owner, true, self.method.node)?;
             }
             self.construct(owner, args, self.method.node)?;
         }
@@ -402,6 +404,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         match s {
             S::Block(b) => self.block(b),
             S::EmptyStatement(_) => Ok(true),
+            S::AssertStatement(a) => self.assert_statement(a),
             S::ExpressionStatement(stmt) => {
                 self.discard(stmt.expression().at(at)?)?;
                 Ok(true)
@@ -450,8 +453,68 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             S::ContinueStatement(c) => {
                 self.branch(true, c.label().map(|t| self.class.unit.text(t)), at)
             }
-            _ => Err(feature(at)),
+            S::Bogus(_) => Err(feature(at)),
         }
+    }
+
+    /// JLS §§14.10 and 16.2.8. Disabled assertions evaluate neither
+    /// expression. Only the false branch sees the message and throws.
+    fn assert_statement(&mut self, statement: j::AssertStatement<'s>) -> Result<bool> {
+        let at = statement.syntax();
+        let test = statement.condition().at(at)?;
+        let always = matches!(
+            crate::constants::expression(self, test)?,
+            Some((Ty::Boolean, jolt_classpath::Constant::Integer(1)))
+        );
+        let skip = self.code.label();
+        if !always {
+            let holder = self.class.assertions.get_or_init(|| {
+                if self.class.header.flags & access::INTERFACE != 0 {
+                    self.class.next_anonymous_name()
+                } else {
+                    self.class.name.clone()
+                }
+            });
+            self.code
+                .field(Field::GetStatic, holder, ASSERTIONS_DISABLED, "Z");
+            self.code.jump(Condition::Ne, skip);
+        }
+        let before = self.assigned();
+        let base = self.locals.len();
+        let success = self.condition(test, true, skip)?;
+        self.code.new_object("java/lang/AssertionError");
+        self.code.emit(Op::Dup);
+        let descriptor = if let Some(message) = statement.message() {
+            match self.expr(message)? {
+                Ty::Void => {
+                    return Err(error(
+                        message.syntax(),
+                        "an assertion message cannot be void",
+                    ));
+                }
+                Ty::Boolean => "(Z)V",
+                Ty::Char => "(C)V",
+                Ty::Byte | Ty::Short | Ty::Int => "(I)V",
+                Ty::Long => "(J)V",
+                Ty::Float => "(F)V",
+                Ty::Double => "(D)V",
+                _ => "(Ljava/lang/Object;)V",
+            }
+        } else {
+            "()V"
+        };
+        self.code.invoke(
+            Invoke::Special,
+            "java/lang/AssertionError",
+            "<init>",
+            descriptor,
+        );
+        self.code.emit(Op::AThrow);
+        self.code.bind(skip);
+        self.locals.truncate(base);
+        self.restore(&before);
+        self.merge(&success.assigned);
+        Ok(true)
     }
 
     fn expressions(&mut self, list: j::StatementExpressionList<'s>) -> Result<()> {
@@ -1180,19 +1243,7 @@ impl<'s> Body<'s, '_, '_> {
             .array(dimensions(pattern.dimensions()), at)?;
         let name =
             verification_type(&ty).ok_or_else(|| unsupported(at, "primitive type pattern"))?;
-        let mut component = &ty;
-        while let Ty::Array(element) = component {
-            component = element;
-        }
-        if matches!(component, Ty::Variable(..))
-            || component
-                .arguments()
-                .iter()
-                .any(|arg| !matches!(arg, Ty::Wildcard))
-        {
-            return Err(unsupported(at, "non-reifiable type pattern"));
-        }
-        self.symbols.check_cast(source, &ty, at)?;
+        self.check_type_test(source, &ty, at)?;
         self.code.load(Kind::Ref, temp);
         self.code.instance_of(&name);
         self.code.jump(Condition::Eq, miss);
@@ -1209,5 +1260,93 @@ impl<'s> Body<'s, '_, '_> {
 
     pub(super) fn guard_condition(&mut self, expr: j::Expression<'s>, miss: Label) -> Result<()> {
         self.condition(expr, false, miss).map(drop)
+    }
+}
+
+const ASSERTIONS_DISABLED: &str = "$assertionsDisabled";
+
+/// The default value enables assertions during recursive initialization
+/// (JLS §14.10). The first active use fixes the flag for this class.
+fn assertion_flag(out: &mut jolt_classfile::Class, host: &str, holder: &str) -> Code {
+    out.field(
+        access::STATIC | access::FINAL | access::SYNTHETIC,
+        ASSERTIONS_DISABLED,
+        "Z",
+        None,
+    );
+    let mut code = Code::new();
+    code.class_literal(host);
+    code.invoke(
+        Invoke::Virtual,
+        "java/lang/Class",
+        "desiredAssertionStatus",
+        "()Z",
+    );
+    code.int(1);
+    code.emit(Op::IXor);
+    code.field(Field::PutStatic, holder, ASSERTIONS_DISABLED, "Z");
+    code
+}
+
+impl Declaration<'_> {
+    pub(super) fn emit_initializer(
+        &self,
+        out: &mut jolt_classfile::Class,
+        initializer: Option<Code>,
+        symbols: &mut Symbols<'_>,
+    ) -> Result<()> {
+        let Some(holder) = self.assertions.get() else {
+            if let Some(body) = initializer {
+                out.method(access::STATIC, "<clinit>", "()V", Some(body));
+            }
+            return Ok(());
+        };
+        let host = symbols.nest_host(&self.name);
+        let mut code = if self.header.flags & access::INTERFACE == 0 {
+            if symbols.source[holder]
+                .fields
+                .iter()
+                .any(|f| f.name == ASSERTIONS_DISABLED && f.descriptor == "Z")
+            {
+                return Err(error(
+                    self.header.node,
+                    "field conflicts with generated assertion flag",
+                ));
+            }
+            assertion_flag(out, host, holder)
+        } else {
+            // Interface fields are public. Keep this compiler detail out of
+            // the interface API and force initialization before user code.
+            if symbols.source.contains_key(holder) {
+                return Err(error(self.header.node, "duplicate assertion holder class"));
+            }
+            let mut helper = jolt_classfile::Class::new(
+                access::SUPER | access::SYNTHETIC,
+                holder,
+                "java/lang/Object",
+            );
+            let mut init = assertion_flag(&mut helper, host, holder);
+            init.return_value(Kind::Void);
+            helper.method(access::STATIC, "<clinit>", "()V", Some(init));
+            helper.enclosing_method(&self.name, None);
+            helper.nest(host, &[(holder, "", "", access::STATIC)]);
+            symbols.generated.push(crate::ClassFile {
+                name: holder.clone(),
+                bytes: helper
+                    .finish()
+                    .map_err(|e| unsupported(self.header.node, format!("assertion holder: {e}")))?,
+            });
+            let mut code = Code::new();
+            code.field(Field::GetStatic, holder, ASSERTIONS_DISABLED, "Z");
+            code.emit(Op::Pop);
+            code
+        };
+        if let Some(init) = initializer {
+            code.append(init);
+        } else {
+            code.return_value(Kind::Void);
+        }
+        out.method(access::STATIC, "<clinit>", "()V", Some(code));
+        Ok(())
     }
 }

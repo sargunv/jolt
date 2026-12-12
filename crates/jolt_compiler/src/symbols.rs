@@ -1,4 +1,6 @@
 //! Resolve source and binary declarations through the same JVM symbols.
+mod casts;
+
 use crate::{
     Node, Required, Result, declarations::Unit, error, feature, item, types::Ty, unsupported,
 };
@@ -17,7 +19,7 @@ pub(super) struct Symbols<'a> {
     /// of dependent bounds such as U extends T where T extends Number.
     pub type_parameters: HashMap<String, Vec<Ty>>,
     pub generated: Vec<crate::ClassFile>,
-    pub nests: HashMap<String, String>,
+    pub nests: HashMap<String, crate::inner::Nest>,
     /// Anonymous classes can use type variables from the enclosing class
     /// or method that are absent from their own type parameter list.
     pub anonymous_bases: HashMap<String, Ty>,
@@ -225,7 +227,7 @@ impl Symbols<'_> {
         if visibility & access::PRIVATE != 0
             && !unit.classes.iter().any(|h| {
                 h.outer.is_none()
-                    && self.nests.get(candidate) == Some(&unit.qualify(h.name))
+                    && self.nest_host(candidate) == unit.qualify(h.name)
                     && h.node.text_range().start() <= at.text_range().start()
                     && h.node.text_range().end() >= at.text_range().end()
             })
@@ -314,48 +316,60 @@ impl Symbols<'_> {
 
     fn class_type(&mut self, unit: &Unit<'_>, c: j::ClassType<'_>) -> Result<Ty> {
         let at = c.syntax();
+        // Resolve the package/type prefix once. Each suffix following a
+        // parameterized type selects a member on the preceding receiver.
+        let mut parts = c.segments().at(at)?.elements().filter_map(item).peekable();
         let mut name = String::new();
-        let mut args = None;
-        let mut qualifier = None;
-        for segment in c.segments().at(at)?.elements().filter_map(item) {
-            if let Some(list) = args {
-                if qualifier.is_some() {
-                    return Err(unsupported(at, "multiple generic enclosing types"));
-                }
-                let outer = self
-                    .resolve(unit, &name, at)?
-                    .ok_or_else(|| error(at, format!("cannot resolve type {name}")))?;
-                qualifier = Some(self.applied_type(unit, outer, list, at)?);
-                name.clear();
-            }
-            args = segment.type_arguments();
+        let args = loop {
+            let segment = parts.next().at(at)?;
             if !name.is_empty() {
                 name.push('/');
             }
             name.push_str(&qualified(segment.name().at(at)?));
-        }
-        if qualifier.is_none()
-            && args.is_none()
+            if segment.type_arguments().is_some() || parts.peek().is_none() {
+                break segment.type_arguments();
+            }
+        };
+        if args.is_none()
             && let Some(ty) = self.variable_type(unit, &name, at)?
         {
             return Ok(ty);
         }
-        let binary = if let Some(outer) = &qualifier {
-            let member = self
-                .member_type_name(outer.class_name().at(at)?, &name, at)?
-                .ok_or_else(|| error(at, format!("cannot resolve member type {name}")))?;
-            self.check_type_access(unit, &member, at)?;
-            member
-        } else {
-            self.resolve(unit, &name, at)?
-                .ok_or_else(|| error(at, format!("cannot resolve type {name}")))?
-        };
+        let binary = self
+            .resolve(unit, &name, at)?
+            .ok_or_else(|| error(at, format!("cannot resolve type {name}")))?;
         let ty = if let Some(list) = args {
             self.applied_type(unit, binary, list, at)?
         } else {
             Ty::Class(binary)
         };
-        self.select_enclosing(unit, &name, ty, args.is_some(), qualifier, at)
+        let mut ty = self.select_enclosing(unit, &name, ty, args.is_some(), None, at)?;
+        let mut depth = 1;
+        for part in parts {
+            let suffix = qualified(part.name().at(at)?);
+            let mut names = suffix.split('/').peekable();
+            while let Some(name) = names.next() {
+                depth += 1;
+                if depth > 32 {
+                    return Err(unsupported(
+                        at,
+                        "generic member type nesting exceeds 32 levels",
+                    ));
+                }
+                let binary = self
+                    .member_type_name(ty.class_name().at(at)?, name, at)?
+                    .ok_or_else(|| error(at, format!("cannot resolve member type {name}")))?;
+                self.check_type_access(unit, &binary, at)?;
+                let args = part.type_arguments().filter(|_| names.peek().is_none());
+                let member = if let Some(list) = args {
+                    self.applied_type(unit, binary, list, at)?
+                } else {
+                    Ty::Class(binary)
+                };
+                ty = self.select_enclosing(unit, name, member, args.is_some(), Some(ty), at)?;
+            }
+        }
+        Ok(ty)
     }
 
     fn select_enclosing(
@@ -386,12 +400,8 @@ impl Symbols<'_> {
         if raw && qualifier.is_some() {
             return Err(error(at, "missing inner type arguments"));
         }
-        if !self
-            .get(&outer, at)?
-            .signature
-            .as_deref()
-            .is_some_and(|s| s.starts_with('<'))
-        {
+        let generic = self.raw_receiver(&outer, &[], at)?;
+        if !generic && qualifier.is_none() && self.implicit_owner(&outer).is_none() {
             return Ok(ty);
         }
         // A simple name may be inherited. Project the lexical receiver onto
@@ -400,8 +410,8 @@ impl Symbols<'_> {
             && !name.contains('/')
             && let Some(nested) = unit.nested(self, name, at)?
         {
-            let implicit = self.implicit_arguments(nested.scope);
-            if !implicit.is_empty()
+            let implicit = self.implicit_type(nested.scope);
+            if !matches!(implicit, Ty::Class(_))
                 && std::iter::successors(at.parent(), |n| n.parent())
                     .take_while(|n| n.text_range() != nested.body)
                     .any(crate::generics::static_boundary)
@@ -411,16 +421,22 @@ impl Symbols<'_> {
                     "inner type requires a parameterized enclosing type",
                 ));
             }
-            qualifier = Some(Ty::Applied(nested.scope.into(), implicit));
+            qualifier = Some(implicit);
         }
         if raw {
             return Ok(ty);
         }
         let projected = if let Some(receiver) = qualifier {
+            if receiver.class_name() == Some(&outer) && receiver.enclosing_type().is_some() {
+                return Ok(ty.with_owner(receiver));
+            }
             self.supertype_arguments(&receiver, &outer, at)?
         } else {
             vec![]
         };
+        if projected.is_empty() && !generic {
+            return Ok(ty);
+        }
         if projected.is_empty() {
             if !ty.arguments().is_empty() {
                 return Err(error(at, "type arguments on a member of a raw type"));
@@ -512,7 +528,35 @@ impl Symbols<'_> {
         Ok(false)
     }
 
+    /// Check the written arguments first. Only consult declaration
+    /// bounds when these do not suffice to prove containment.
+    fn contains_argument(&mut self, actual: &Ty, required: &Ty, at: Node<'_>) -> Result<bool> {
+        if actual == required {
+            return Ok(true);
+        }
+        match required {
+            Ty::Wildcard => Ok(true),
+            Ty::Extends(upper) => match actual {
+                Ty::Extends(inner) => self.widening(inner, upper, at, false),
+                Ty::Wildcard | Ty::Super(_) => Ok(upper.class_name() == Some("java/lang/Object")),
+                _ => self.widening(actual, upper, at, false),
+            },
+            Ty::Super(lower) => match actual {
+                Ty::Super(inner) => self.widening(lower, inner, at, false),
+                _ => self.widening(lower, actual, at, false),
+            },
+            _ => Ok(false),
+        }
+    }
+
     pub(super) fn assignable(&mut self, from: &Ty, to: &Ty, at: Node<'_>) -> Result<bool> {
+        self.widening(from, to, at, true)
+    }
+
+    /// Unchecked conversion from a raw class to a parameterized class is
+    /// allowed in an assignment. Wildcard containment requires a genuine
+    /// subtype, even for the erased receiver of Object.getClass (§4.5.1).
+    fn widening(&mut self, from: &Ty, to: &Ty, at: Node<'_>, unchecked: bool) -> Result<bool> {
         if from.widens_to(to) {
             return Ok(true);
         }
@@ -528,7 +572,7 @@ impl Symbols<'_> {
                 }
                 if let (Ty::Inner(_, a), Ty::Inner(_, b)) = (from, to)
                     && f == t
-                    && !self.assignable(&a.owner, &b.owner, at)?
+                    && !self.widening(&a.owner, &b.owner, at, false)?
                 {
                     return Ok(false);
                 }
@@ -544,43 +588,52 @@ impl Symbols<'_> {
                         .as_deref()
                         .is_some_and(|sig| sig.starts_with('<'))
                 {
-                    return Ok(true);
+                    return Ok(unchecked);
                 }
                 let args = self.supertype_arguments(from, t, at)?;
                 if args.is_empty() {
-                    return Ok(true);
+                    return Ok(unchecked);
                 }
                 if args.len() != to.arguments().len() {
                     return Ok(false);
                 }
-                for (actual, required) in args.iter().zip(to.arguments()) {
-                    if actual == required {
+                let mut bounds = None;
+                for (index, (actual, required)) in args.iter().zip(to.arguments()).enumerate() {
+                    if self.contains_argument(actual, required, at)? {
                         continue;
                     }
-                    let fits = match required {
-                        Ty::Wildcard => true,
-                        Ty::Extends(upper) => match actual {
-                            Ty::Extends(inner) => self.assignable(inner, upper, at)?,
-                            Ty::Wildcard | Ty::Super(_) => {
-                                upper.class_name() == Some("java/lang/Object")
-                            }
-                            _ => self.assignable(actual, upper, at)?,
-                        },
-                        Ty::Super(lower) => match actual {
-                            Ty::Super(inner) => self.assignable(lower, inner, at)?,
-                            _ => self.assignable(lower, actual, at)?,
-                        },
-                        _ => false,
+                    let Ty::Extends(upper) = required else {
+                        return Ok(false);
                     };
+                    if !matches!(actual, Ty::Wildcard | Ty::Super(_) | Ty::Extends(_)) {
+                        return Ok(false);
+                    }
+                    if bounds.is_none() {
+                        bounds = Some(self.wildcard_bounds(from, t, at)?);
+                    }
+                    let mut fits = false;
+                    for bound in bounds
+                        .as_ref()
+                        .and_then(|b| b.get(index))
+                        .into_iter()
+                        .flatten()
+                    {
+                        if self.widening(bound, upper, at, false)? {
+                            fits = true;
+                            break;
+                        }
+                    }
                     if !fits {
                         return Ok(false);
                     }
                 }
                 Ok(true)
             }
-            (Ty::Extends(upper), _) => self.assignable(upper, to, at),
-            (_, Ty::Super(lower)) => self.assignable(from, lower, at),
-            (Ty::Array(f), Ty::Array(t)) if f.kind() == Kind::Ref => self.assignable(f, t, at),
+            (Ty::Extends(upper), _) => self.widening(upper, to, at, unchecked),
+            (_, Ty::Super(lower)) => self.widening(from, lower, at, unchecked),
+            (Ty::Array(f), Ty::Array(t)) if f.kind() == Kind::Ref => {
+                self.widening(f, t, at, unchecked)
+            }
             (Ty::Array(_), Ty::Class(t)) => Ok(matches!(
                 t.as_str(),
                 "java/lang/Cloneable" | "java/io/Serializable"
@@ -589,63 +642,13 @@ impl Symbols<'_> {
         }
     }
 
-    /// Reference casts, instanceof and reference equality require types
-    /// that can share an instance (JLS §§5.5, 15.20.2 and 15.21.3).
-    pub(super) fn check_cast(&mut self, from: &Ty, to: &Ty, at: Node<'_>) -> Result<()> {
-        if from.kind() == Kind::Ref && to.kind() == Kind::Ref {
-            if self.assignable(from, to, at)? || self.assignable(to, from, at)? {
-                return Ok(());
-            }
-            match (from, to) {
-                (Ty::Array(x), Ty::Array(y)) => return self.check_cast(x, y, at),
-                (Ty::Variable(_, bound), _) => {
-                    return self.check_cast(&Ty::Class(bound.clone()), to, at);
-                }
-                (_, Ty::Variable(_, bound)) => {
-                    return self.check_cast(from, &Ty::Class(bound.clone()), at);
-                }
-                _ => (),
-            }
-            if let (Some(a), Some(b)) = (from.class_name(), to.class_name()) {
-                let flags = self.get(a, at)?.access | self.get(b, at)?.access;
-                if a == b
-                    && from.arguments().iter().zip(to.arguments()).all(|(x, y)| {
-                        x == y
-                            || matches!(
-                                x,
-                                Ty::Variable(..) | Ty::Wildcard | Ty::Extends(_) | Ty::Super(_)
-                            )
-                            || matches!(
-                                y,
-                                Ty::Variable(..) | Ty::Wildcard | Ty::Extends(_) | Ty::Super(_)
-                            )
-                    })
-                {
-                    return Ok(());
-                }
-                if flags & access::INTERFACE != 0
-                    && flags & access::FINAL == 0
-                    && a != b
-                    && crate::sealed::can_overlap(self, a, b, at)?
-                {
-                    return Ok(());
-                }
-            }
-        }
-        Err(error(at, format!("incompatible types {from} and {to}")))
-    }
-
     fn accessible(&mut self, caller: &str, r: &Resolved, at: Node<'_>) -> Result<bool> {
         let flags = r.member.access;
         if caller == r.owner || flags & access::PUBLIC != 0 {
             return Ok(true);
         }
         if flags & access::PRIVATE != 0 {
-            return Ok(self.nests.get(caller).map_or(caller, String::as_str)
-                == self
-                    .nests
-                    .get(&r.owner)
-                    .map_or(r.owner.as_str(), String::as_str));
+            return Ok(self.nest_host(caller) == self.nest_host(&r.owner));
         }
         if package(caller) == package(&r.owner) {
             return Ok(true);
@@ -689,6 +692,11 @@ impl Symbols<'_> {
             }
             let class = self.get(&current, at)?;
             if let Some(f) = class.fields.iter().find(|f| f.name == name) {
+                // A private member is accessible within its nest but never
+                // inherited, even by another member of the nest (JLS §8.2).
+                if current != owner && f.access & access::PRIVATE != 0 {
+                    continue;
+                }
                 if found.is_some() {
                     return Err(error(at, format!("ambiguous field {name}")));
                 }
@@ -860,6 +868,13 @@ impl Symbols<'_> {
         self.overload(caller, MethodLookup::Type(owner), name, args, at)
     }
 
+    pub(super) fn method_visible_on(owner: &str, class: &Class, m: &Member) -> bool {
+        m.access & access::BRIDGE == 0
+            && (class.name == owner
+                || m.access & access::PRIVATE == 0
+                    && (class.access & access::INTERFACE == 0 || m.access & access::STATIC == 0))
+    }
+
     fn candidates(
         &mut self,
         lookup: MethodLookup<'_>,
@@ -873,13 +888,7 @@ impl Symbols<'_> {
         let mut candidates = Vec::new();
         self.hierarchy(owner, at, |class| {
             for m in &class.methods {
-                if class.name != owner
-                    && class.access & access::INTERFACE != 0
-                    && m.access & access::STATIC != 0
-                {
-                    continue;
-                }
-                if m.name == name && m.access & access::BRIDGE == 0 {
+                if m.name == name && Self::method_visible_on(owner, class, m) {
                     candidates.push(Resolved {
                         owner: class.name.clone(),
                         member: m.clone(),
@@ -903,13 +912,17 @@ impl Symbols<'_> {
         let owner = lookup.owner(at)?;
         let imported = matches!(lookup, MethodLookup::Imported(_));
         let candidates = self.candidates(lookup, name, at)?;
+        let overloaded = candidates.len() > 1;
         let mut choices = vec![];
         for candidate in candidates {
             if !self.accessible(caller, &candidate, at)? {
                 continue;
             }
-            let (params, ret) =
+            let (mut params, ret) =
                 self.source_parameters(owner, name, &candidate.member.descriptor, at)?;
+            if overloaded && let Some(sig) = candidate.member.signature.as_deref() {
+                crate::generics::closed_parameters(sig, &mut params);
+            }
             if !imported && params == args {
                 return Ok(Call {
                     method: candidate,

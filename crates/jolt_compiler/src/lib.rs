@@ -134,8 +134,8 @@ pub fn compile(
     };
     let mut classes = Vec::new();
     for unit in &units {
-        for decl in &unit.classes {
-            let class = Declaration::enter(unit, *decl, &mut symbols)
+        for index in 0..unit.classes.len() {
+            let class = Declaration::enter(unit, index, &mut symbols)
                 .map_err(|e| unit.source.diagnostic(e))?;
             classes.push(class);
         }
@@ -186,14 +186,27 @@ pub fn compile(
     }
     constants::fields(&mut classes, &mut symbols)?;
     let mut files = Vec::with_capacity(classes.len());
-    for class in &classes {
-        files.push(
-            class
-                .emit(&mut symbols)
-                .map_err(|e| class.unit.source.diagnostic(e))?,
-        );
+    let mut pending = Vec::new();
+    for nest in classes.chunk_by(|_, next| next.header.outer.is_some()) {
+        // Check bodies in declaration order. Delay constructor prefixes
+        // and nest attributes until all enclosing-instance uses are known.
+        let source = nest[0].unit.source;
+        for class in nest {
+            pending.push(
+                class
+                    .lower(&mut symbols)
+                    .map_err(|e| source.diagnostic(e))?,
+            );
+        }
+        for lowered in pending.drain(..) {
+            files.push(
+                lowered
+                    .finish(&mut symbols)
+                    .map_err(|e| source.diagnostic(e))?,
+            );
+        }
+        files.append(&mut symbols.generated);
     }
-    files.extend(symbols.generated);
     Ok(files)
 }
 

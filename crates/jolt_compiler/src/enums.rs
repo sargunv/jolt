@@ -2,11 +2,14 @@
 //! the name and ordinal. `values()` builds a fresh array on every invocation.
 use crate::{
     Required, Result,
+    anonymous::Enclosing,
     body::Body,
     declarations::{Declaration, Implementation, Method},
-    error, item,
+    error,
+    generics::Inference,
+    item,
+    symbols::MethodLookup,
     types::Ty,
-    unsupported,
 };
 use jolt_classfile::{Code, Field, Invoke, Kind, Op, access as a};
 use jolt_classpath::{Class, Member};
@@ -50,7 +53,7 @@ pub(super) fn declare(decl: &mut Declaration<'_>, class: &mut Class) -> Result<(
         .filter_map(item)
     {
         if value.body().is_some() {
-            return Err(unsupported(value.syntax(), "enum constant with body"));
+            class.permitted_subclasses.push(decl.next_anonymous_name());
         }
         let name = decl.unit.text(value.name().at(at)?);
         if decl
@@ -68,6 +71,17 @@ pub(super) fn declare(decl: &mut Declaration<'_>, class: &mut Class) -> Result<(
             signature: None,
             exceptions: vec![],
         });
+    }
+    if let Some(m) = decl
+        .methods
+        .iter()
+        .find(|m| m.member.access & a::ABSTRACT != 0)
+    {
+        if class.permitted_subclasses.is_empty() {
+            return Err(error(at, format!("enum must implement {}", m.member.name)));
+        }
+        decl.header.flags |= a::ABSTRACT;
+        class.access |= a::ABSTRACT;
     }
     let public = a::PUBLIC | a::STATIC;
     for (name, access, ret, desc) in [
@@ -147,15 +161,75 @@ pub(super) fn initialize(b: &mut Body<'_, '_, '_>) -> Result<()> {
         .into_iter()
         .flat_map(j::EnumConstantList::elements)
         .filter_map(item);
+    let mut subclass = 0;
     for (i, value) in (0_i32..).zip(constants) {
         let name = b.class.unit.text(value.name().at(at)?);
-        b.code.new_object(owner);
+        let target = if value.body().is_some() {
+            let binary = b.symbols.source[owner].permitted_subclasses[subclass].clone();
+            subclass += 1;
+            binary
+        } else {
+            if b.class.header.flags & a::ABSTRACT != 0 {
+                return Err(error(
+                    value.syntax(),
+                    "abstract enum constant requires a class body",
+                ));
+            }
+            owner.clone()
+        };
+        b.code.new_object(&target);
         b.code.emit(Op::Dup);
         b.code.string(name);
         b.code.int(i);
-        b.construct(owner, value.arguments(), value.syntax())?;
+        if let Some(body) = value.body() {
+            constant_body(b, value, body, target)?;
+        } else {
+            b.construct(owner, value.arguments(), value.syntax())?;
+        }
         b.code
             .field(Field::PutStatic, owner, name, &format!("L{owner};"));
     }
     Ok(())
+}
+
+/// A constant-specific body is an anonymous final subclass. Its private
+/// constructor forwards the name, ordinal and resolved source arguments.
+fn constant_body<'s>(
+    b: &mut Body<'s, '_, '_>,
+    value: j::EnumConstant<'s>,
+    body: j::ClassBody<'s>,
+    name: String,
+) -> Result<()> {
+    let at = value.syntax();
+    let owner = &b.class.name;
+    let (resolved, arguments, _) = b.arguments(
+        MethodLookup::Type(owner),
+        "<init>",
+        value.arguments(),
+        Inference::default(),
+        at,
+    )?;
+    let mut parent = resolved.member;
+    parent.descriptor = descriptor(&parent.descriptor);
+    b.code.append(arguments);
+    b.code
+        .invoke(Invoke::Special, &name, "<init>", &parent.descriptor);
+    let (mut decl, class) =
+        b.enter_anonymous(at, body, name, &Ty::Class(owner.clone()), a::ENUM)?;
+    let mut ctor = Method::new(
+        at,
+        "<init>",
+        a::PRIVATE,
+        Ty::Void,
+        Implementation::Anonymous,
+    );
+    ctor.member.descriptor.clone_from(&parent.descriptor);
+    decl.anonymous = Some(Enclosing {
+        owner: owner.clone(),
+        parent,
+        diamond: false,
+        method: None,
+        captures: Vec::new(),
+    });
+    b.finish_anonymous(decl, class, ctor)
 }

@@ -1,6 +1,6 @@
 //! Linkage checks that need the complete set of source declarations.
 use crate::{
-    Node, Result,
+    Node, Required, Result,
     declarations::Declaration,
     error,
     symbols::{Symbols, package, qualified},
@@ -10,7 +10,10 @@ use jolt_classfile::{Class, Code, Invoke, Kind, access as a};
 use jolt_classpath::Member;
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
-use std::collections::{HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 pub(super) fn key(method: &Member) -> (&str, &str) {
     (
@@ -94,6 +97,20 @@ struct Inherited {
 }
 
 impl Inherited {
+    /// Java groups methods by their parameter types after substitution.
+    /// The VM still links against each declaration's erased descriptor.
+    fn dispatch_key(&self) -> (&str, Cow<'_, str>) {
+        let (name, erased) = key(&self.member);
+        if let Some((params, _)) = &self.specialized
+            && !params.is_empty()
+        {
+            let mut descriptor = String::from("(");
+            descriptor.extend(params.iter().map(Ty::descriptor));
+            return (name, Cow::Owned(descriptor));
+        }
+        (name, Cow::Borrowed(erased))
+    }
+
     /// Reflection must be able to reach a public implementation even
     /// when its declaring superclass is package-private.
     fn visibility_bridge(&self, symbols: &mut Symbols<'_>, at: Node<'_>) -> Result<Option<Bridge>> {
@@ -109,11 +126,12 @@ impl Inherited {
     fn forward(&self, contract: &Member, at: Node<'_>) -> Result<Bridge> {
         let m = &self.member;
         let (params, result) = Ty::method(&contract.descriptor, at)?;
+        let (targets, _) = Ty::method(&m.descriptor, at)?;
         Ok(Bridge {
             name: m.name.clone(),
             target: m.descriptor.clone(),
             erased: contract.descriptor.clone(),
-            params: params.into_iter().map(|ty| (ty, None)).collect(),
+            params: bridge_parameters(params, targets.iter()),
             result: result.kind(),
             super_owner: Some(self.owner.clone()),
             access: a::PUBLIC,
@@ -152,20 +170,7 @@ impl Inherited {
                     name: m.member.name.clone(),
                     erased: inherited.descriptor.clone(),
                     target: m.member.descriptor.clone(),
-                    params: params
-                        .into_iter()
-                        .zip(&m.params)
-                        .map(|(ty, (_, target, _))| {
-                            let cast = (ty.descriptor() != target.descriptor()).then(|| {
-                                let desc = target.descriptor();
-                                desc.strip_prefix('L')
-                                    .and_then(|s| s.strip_suffix(';'))
-                                    .unwrap_or(&desc)
-                                    .to_owned()
-                            });
-                            (ty, cast)
-                        })
-                        .collect(),
+                    params: bridge_parameters(params, m.params.iter().map(|(_, ty, _)| ty)),
                     result: erased_result.kind(),
                     access: m.member.access & (a::PUBLIC | a::PROTECTED),
                 });
@@ -183,45 +188,60 @@ impl Inherited {
         };
         params.len() == method.params.len()
             && params.iter().zip(&method.params).all(|(a, (_, b, _))| {
-                a == b || (b.signature() == b.descriptor() && a.descriptor() == b.descriptor())
+                same_parameter(a, b)
+                    || (b.signature() == b.descriptor() && a.descriptor() == b.descriptor())
             })
     }
 }
 
+fn bridge_parameters<'a>(
+    params: Vec<Ty>,
+    targets: impl Iterator<Item = &'a Ty>,
+) -> Vec<(Ty, Option<String>)> {
+    params
+        .into_iter()
+        .zip(targets)
+        .map(|(ty, target)| {
+            let cast = (ty.descriptor() != target.descriptor()).then(|| {
+                let desc = target.descriptor();
+                desc.strip_prefix('L')
+                    .and_then(|s| s.strip_suffix(';'))
+                    .unwrap_or(&desc)
+                    .to_owned()
+            });
+            (ty, cast)
+        })
+        .collect()
+}
+
 /// Class declarations take precedence over defaults. For interfaces, a
 /// declaration hides only those from its own ancestors (JLS §8.4.8.4).
+/// Returns whether a concrete subclass must supply an implementation.
 fn check_inherited(
     group: &[&Inherited],
-    concrete: bool,
     superclass: &str,
     bridges: &mut Vec<Bridge>,
     symbols: &mut Symbols<'_>,
     at: Node<'_>,
-) -> Result<()> {
+) -> Result<bool> {
     let class = group.iter().copied().find(|m| !m.interface);
-    let missing = || {
-        error(
-            at,
-            format!(
-                "missing implementation of {}{}",
-                group[0].member.name, group[0].member.descriptor
-            ),
-        )
-    };
     if let Some(implementation) = class {
-        if concrete && implementation.member.access & a::ABSTRACT != 0 {
-            return Err(missing());
-        }
         for intf in group.iter().filter(|m| m.interface) {
             if !compatible_parameters(implementation, intf) {
-                return Err(error(at, "inherited methods clash after erasure"));
+                return Err(error(
+                    at,
+                    format!(
+                        "inherited methods named {} clash after erasure",
+                        implementation.member.name
+                    ),
+                ));
             }
             check_override(&intf.member, &implementation.member, symbols, at)?;
             if !return_subtype(implementation, intf, symbols, at)? {
                 return Err(error(at, "incompatible inherited return type"));
             }
-            // A newly implemented interface can introduce a wider return
-            // descriptor even when the source class declares no methods.
+            // A newly implemented interface can introduce a different
+            // erased descriptor even if this class declares no methods.
             if implementation.member.descriptor != intf.member.descriptor
                 && implementation.member.access & a::ABSTRACT == 0
                 && !symbols.hierarchy(superclass, at, |c| c.name == intf.owner)?
@@ -235,7 +255,7 @@ fn check_inherited(
                 bridges.push(implementation.forward(&intf.member, at)?);
             }
         }
-        return Ok(());
+        return Ok(implementation.member.access & a::ABSTRACT != 0);
     }
     let mut remaining = Vec::new();
     'candidate: for &m in group {
@@ -268,17 +288,40 @@ fn check_inherited(
             return Err(error(at, "incompatible inherited return types"));
         }
     }
-    if concrete && remaining.iter().any(|m| m.member.access & a::ABSTRACT != 0) {
-        return Err(missing());
+    Ok(remaining.iter().any(|m| m.member.access & a::ABSTRACT != 0))
+}
+
+/// JLS §4.5.1. Keep the written wildcard in class-file signatures,
+/// but compare an unbounded wildcard as `? extends Object` in overrides.
+fn same_parameter(a: &Ty, b: &Ty) -> bool {
+    match (a, b) {
+        (Ty::Wildcard, Ty::Extends(t)) | (Ty::Extends(t), Ty::Wildcard) => {
+            matches!(t.as_ref(), Ty::Class(name) if name == "java/lang/Object")
+        }
+        (Ty::Applied(x, left), Ty::Applied(y, right)) => x == y && same_parameters(left, right),
+        (Ty::Inner(x, left), Ty::Inner(y, right)) => {
+            x == y
+                && same_parameter(&left.owner, &right.owner)
+                && same_parameters(&left.arguments, &right.arguments)
+        }
+        (Ty::Array(x), Ty::Array(y))
+        | (Ty::Extends(x), Ty::Extends(y))
+        | (Ty::Super(x), Ty::Super(y)) => same_parameter(x, y),
+        _ => a == b,
     }
-    Ok(())
+}
+
+fn same_parameters(a: &[Ty], b: &[Ty]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_parameter(x, y))
 }
 
 /// The erased descriptor alone cannot distinguish `List<String>` from
 /// `List<Integer>`. Raw subsignatures remain valid for migration (JLS §8.4.2).
 fn compatible_parameters(child: &Inherited, parent: &Inherited) -> bool {
     match (&child.specialized, &parent.specialized) {
-        (Some((a, _)), Some((b, _))) => a == b || a.iter().all(|t| t.signature() == t.descriptor()),
+        (Some((a, _)), Some((b, _))) => {
+            same_parameters(a, b) || a.iter().all(|t| t.signature() == t.descriptor())
+        }
         (Some((a, _)), None) => a.iter().all(|t| t.signature() == t.descriptor()),
         _ => true,
     }
@@ -366,8 +409,6 @@ impl Declaration<'_> {
                     .signature
                     .as_ref()
                     .is_some_and(|sig| sig.starts_with('('))
-                    && (symbols.source.contains_key(&owner)
-                        || self.methods.iter().any(|m| m.member.name == member.name))
                 {
                     let args = match arguments.entry(owner.clone()) {
                         std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -395,7 +436,6 @@ impl Declaration<'_> {
         symbols: &mut Symbols<'_>,
         at: Node<'_>,
     ) -> Result<()> {
-        use std::borrow::Cow;
         if !parents
             .iter()
             .any(|p| !p.interface && p.specialized.is_some())
@@ -559,18 +599,16 @@ impl Declaration<'_> {
         for inherited in parents {
             let method = &inherited.member;
             if !implemented.contains(&key(method)) {
-                unresolved.entry(key(method)).or_default().push(inherited);
+                unresolved
+                    .entry(inherited.dispatch_key())
+                    .or_default()
+                    .push(inherited);
             }
         }
         for group in unresolved.values() {
-            check_inherited(
-                group,
-                concrete,
-                &self.parent,
-                &mut self.bridges,
-                symbols,
-                at,
-            )?;
+            if check_inherited(group, &self.parent, &mut self.bridges, symbols, at)? && concrete {
+                self.missing_implementation(&group[0].member, symbols)?;
+            }
             if self.header.flags & a::PUBLIC != 0
                 && self.header.flags & a::INTERFACE == 0
                 && let Some(inherited) = group.iter().find(|m| !m.interface)
@@ -579,6 +617,25 @@ impl Declaration<'_> {
                 self.bridges.push(bridge);
             }
         }
+        Ok(())
+    }
+
+    fn missing_implementation(&mut self, method: &Member, symbols: &mut Symbols<'_>) -> Result<()> {
+        let at = self.header.node;
+        // Each constant of a sealed enum can implement the contract
+        // separately. Its anonymous class is validated at the allocation.
+        let class = symbols.source.get_mut(&self.name).at(at)?;
+        if self.header.flags & a::ENUM == 0 || class.permitted_subclasses.is_empty() {
+            return Err(error(
+                at,
+                format!(
+                    "missing implementation of {}{}",
+                    method.name, method.descriptor
+                ),
+            ));
+        }
+        self.header.flags |= a::ABSTRACT;
+        class.access |= a::ABSTRACT;
         Ok(())
     }
 

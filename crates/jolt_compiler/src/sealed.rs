@@ -69,9 +69,8 @@ fn explicit(
             {
                 return Err(error(at, "expected a source type name in permits"));
             }
-            let host = decl.header.outer.unwrap_or(decl.header.name);
             if member.header.source_flags & access::PRIVATE != 0
-                && member.header.outer != Some(host)
+                && symbols.nest_host(&member.name) != symbols.nest_host(&decl.name)
             {
                 return Err(error(at, "private permitted subtype is inaccessible"));
             }
@@ -251,10 +250,9 @@ fn check_child(
             at,
             "non-sealed declaration requires a direct sealed supertype",
         )),
-        Sealing::Ordinary if restricted && c.access & access::FINAL == 0 => Err(error(
-            at,
-            "direct subtype must be final, sealed or non-sealed",
-        )),
+        Sealing::Ordinary if restricted && c.access & (access::FINAL | access::ENUM) == 0 => Err(
+            error(at, "direct subtype must be final, sealed or non-sealed"),
+        ),
         _ => Ok(()),
     }
 }

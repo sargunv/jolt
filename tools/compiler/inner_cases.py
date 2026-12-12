@@ -396,3 +396,244 @@ def inner_cases():
         None,
         "report.access",
     )
+    yield program(
+        "inner-deep-chain",
+        """
+        Main m = new Main();
+        Middle mid = m.new Middle();
+        Middle.Leaf leaf = mid.new Leaf();
+        System.out.println(leaf.next());
+        System.out.println(leaf.task(5).getAsInt());
+        System.out.println(leaf.owner() == m);
+        System.out.println(leaf.middle() == mid);
+        """,
+        """
+        private int n = 20;
+        private int step() { return ++n; }
+        class Middle {
+            private int n = 8;
+            class Leaf {
+                Leaf(Main.Middle Middle.this) {}
+                int next() { return step() + n++ + Main.this.n; }
+                Main owner() { return Main.this; }
+                Middle middle() { return Main.Middle.this; }
+                java.util.function.IntSupplier task(int d) {
+                    return () -> d + n + Main.this.n;
+                }
+            }
+        }
+        """,
+    )
+    yield program(
+        "inner-deep-initialization",
+        """
+        Main m = new Main();
+        M.N.P p = m.new M().new N().new P();
+        System.out.println(p.answer);
+        System.out.println(p.copy().answer);
+        """,
+        """
+        private int value = 20;
+        class Base {
+            int answer;
+            Base(int v) { answer = read() + v; }
+            int read() { return 0; }
+        }
+        class M {
+            class N {
+                class P extends Base {
+                    P() { this(value); }
+                    P(int v) { super(v + 1); }
+                    int read() { return ++value; }
+                    P copy() { return new P(); }
+                }
+            }
+        }
+        """,
+    )
+    yield program(
+        "inner-deep-static",
+        """
+        System.out.println(new Scope().new Member().get());
+        System.out.println(new Other().new Member().get());
+        System.out.println(Other.Member.class.getDeclaringClass().getName());
+        System.out.println(Scope.Member.class.getNestHost().getName());
+        """,
+        """
+        private static int n = 20;
+        private static int f() { return ++n; }
+        private static class Scope {
+            private int value = 21;
+            class Member {
+                int get() { return f() + value + new Other().new Member().get(); }
+            }
+        }
+        static class Other {
+            private static int n = 7;
+            private class Member { private int get() { return n; } }
+        }
+        """,
+    )
+    yield program(
+        "inner-deep-anonymous",
+        """
+        new Main().new Outer().new Inner().make(2).run();
+        """,
+        """
+        private int n = 40;
+        class Outer {
+            class Inner {
+                Runnable make(int delta) {
+                    return new Runnable() {
+                        public void run() { System.out.println(n + delta); }
+                    };
+                }
+            }
+        }
+        """,
+    )
+    yield program(
+        "inner-deep-private-inheritance",
+        """
+        Main m = new Main();
+        m.n = 21;
+        System.out.println(m.new Child().read());
+        """,
+        """
+        private int n;
+        private int get() { return n; }
+        class Child extends Main { int read() { return n + get(); } }
+        """,
+    )
+    yield Case(
+        "inner-deep-binary",
+        {
+            "lib/Library.java": """
+                package lib;
+                public class Library {
+                    public interface API {
+                        class Outer {
+                            private int n = 34;
+                            public class Middle {
+                                public class Leaf {
+                                    public int plus(int k) { return n + k; }
+                                }
+                            }
+                        }
+                    }
+                }
+            """
+        },
+        "Client",
+        client="""
+        import lib.Library.API.Outer;
+        import lib.Library.API.Outer.Middle.Leaf;
+        public class Client {
+            public static void main(String[] args) {
+                Outer.Middle middle = new Outer().new Middle();
+                Leaf leaf = middle.new Leaf();
+                System.out.println(leaf.plus(8));
+                System.out.println(Leaf.class.getCanonicalName());
+                System.out.println(Leaf.class.getNestHost().getName());
+            }
+        }
+        """,
+    )
+    for name, reason, source in [
+        (
+            "static-field",
+            "non-static.cant.be.ref",
+            "int n; static class M { class I { int f() { return n; } } }",
+        ),
+        (
+            "static-this",
+            "non-static.cant.be.ref",
+            "class M { static class I { Bad f() { return Bad.this; } } }",
+        ),
+        (
+            "static-new",
+            "non-static.cant.be.ref",
+            "class S {} static class M { class I { S f(){return new S();} } }",
+        ),
+        (
+            "name",
+            "already.defined",
+            "class M { class Bad {} }",
+        ),
+        (
+            "before-super",
+            "cant.ref.before.ctor.called",
+            "Bad(Object o) {} class M extends Bad { M(){ super(new M()); } }",
+        ),
+    ]:
+        yield invalid(f"inner-deep-bad-{name}", reason, source)
+    yield Case(
+        "inner-deep-generic",
+        {
+            "lib/Box.java": """
+                package lib;
+                public class Box<T> {
+                    private final T t;
+                    public Box(T t) { this.t = t; }
+                    public class Slot<U> {
+                        private final U u;
+                        public Slot(U u) { this.u = u; }
+                        public class Entry {
+                            public T key() { return t; }
+                            public U value() { return u; }
+                        }
+                        public Entry entry() { return new Entry(); }
+                    }
+                }
+            """
+        },
+        "Client",
+        client="""
+        import lib.Box;
+        public class Client {
+            public static void main(String[] args) {
+                Box<String> b = new Box<>("key");
+                Box<String>.Slot<Integer> s = b.new Slot<>(42);
+                Box<String>.Slot<Integer>.Entry e = s.new Entry();
+                System.out.println(e.key().length() + e.value().intValue());
+                System.out.println(s.entry().value().longValue());
+            }
+        }
+        """,
+    )
+    yield program(
+        "inner-deep-reifiable",
+        """
+        Box<?>.Middle.Leaf<?>[] items = new Box<?>.Middle.Leaf<?>[2];
+        System.out.println(items.length);
+        """,
+        """
+        static class Box<T> { class Middle { class Leaf<U> {} } }
+        """,
+    )
+    yield invalid(
+        "inner-deep-bad-array",
+        "generic.array.creation",
+        """
+        static class Box<T> { class Middle { class Leaf<U> {} } }
+        Object f() { return new Box<String>.Middle.Leaf<?>[1]; }
+        """,
+    )
+    yield Case(
+        "inner-deep-annotations",
+        {
+            "Top.java": """
+                import java.lang.annotation.*;
+                @Target(ElementType.TYPE_USE) @interface Mark {}
+                class Top<T> {
+                    class Middle {
+                        class Leaf<U> {
+                            @Mark Leaf() {}
+                        }
+                    }
+                    Top<String>.@Mark Middle.@Mark Leaf<@Mark Integer> item;
+                }
+            """
+        },
+        None,
+    )

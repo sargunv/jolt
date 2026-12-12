@@ -99,12 +99,22 @@ evaluating a null operand. On Windows use `"out/app;out/lib"` for the classpath.
 
 The oracle exercises packages, inheritance, overloaded calls, generics, arrays,
 boxing, varargs, annotations, records, enums, lambdas, method references, member
-and anonymous classes, labeled loops, switches, synchronized blocks and
-exception handling. A non-static member class constructor receives the enclosing
-instance as its first JVM argument. Anonymous classes can also capture
-effectively final locals. The compiler supports a single level of named member
-classes. Anonymous subclasses of inner classes and some combinations of
-enclosing generic types remain unsupported.
+and anonymous classes, labeled loops, switches, assertions, synchronized blocks
+and exception handling.
+
+A non-static member class constructor receives its immediate enclosing instance
+as the first JVM argument. Class files retain the nesting chain, including
+intermediate member types. Anonymous classes can also capture effectively final
+locals. An enum with constant-specific class bodies is implicitly sealed. Each
+body supplies a final anonymous subclass.
+
+Assertions use the assertion status of the top-level type. The compiler
+initializes a synthetic flag before user static initializers and skips both
+expressions when assertions are disabled. For interface methods a synthetic
+class holds the flag so it stays out of the public interface.
+
+Anonymous subclasses of inner classes, some combinations of enclosing generic
+types and deeply nested declarations remain unsupported.
 
 Generic records support implicit and compact constructors. Explicit canonical
 constructors and annotated components are unsupported. Other gaps include module

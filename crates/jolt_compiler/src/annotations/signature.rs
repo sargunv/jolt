@@ -129,9 +129,10 @@ impl Uses<'_, '_, '_> {
             self.return_type(elem.r#type().at(at)?, elem.dimensions(), anns)?;
             None
         } else {
-            if self.d.inner.is_some() {
+            if self.d.is_inner {
+                let depth = self.symbols.instance_depth(&self.d.name);
                 for ann in &mut anns.types {
-                    ann.path.push(Step::Inner);
+                    ann.path.extend(std::iter::repeat_n(Step::Inner, depth));
                 }
             }
             j::ConstructorDeclaration::cast(at).and_then(j::ConstructorDeclaration::throws)
@@ -361,11 +362,14 @@ impl Uses<'_, '_, '_> {
                     } else {
                         // Further segments follow a parameterized owner.
                         // Java only permits non-static members in that position.
-                        if !matches!(segment.name(), Some(j::NameSyntax::Name(_))) {
-                            return Err(unsupported(at, "multi-level parameterized member type"));
-                        }
                         path.push(Step::Inner);
                         attach(out, path, std::mem::take(&mut leading));
+                        if let Some(j::NameSyntax::QualifiedName(q)) = segment.name() {
+                            for part in q.remaining_segments().at(at)?.elements().filter_map(item) {
+                                path.push(Step::Inner);
+                                attach(out, path, self.explicit(part.annotations(), target)?);
+                            }
+                        }
                     }
                     if let Some(args) = segment
                         .type_arguments()

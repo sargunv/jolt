@@ -106,6 +106,7 @@ impl<'s> Body<'s, '_, '_> {
                     self.expect(operand, &target)?;
                 } else {
                     let from = self.expr(operand)?;
+                    self.check_catch_cast(operand, &target, at)?;
                     self.cast(&from, &target, at)?;
                 }
                 Ok(target)
@@ -134,31 +135,48 @@ impl<'s> Body<'s, '_, '_> {
         }
         let t = j::Type::cast(i.target().at(at)?.syntax()).ok_or_else(|| feature(at))?;
         let target = self.symbols.ty(self.class.unit, t)?;
-        self.symbols.check_cast(&ty, &target, at)?;
-        let mut component = &target;
-        while let Ty::Array(element) = component {
-            component = element;
-        }
-        if matches!(component, Ty::Variable(..)) && !self.symbols.assignable(&ty, &target, at)? {
-            return Err(error(at, "unchecked type variable in instanceof"));
-        }
-        if component
-            .arguments()
-            .iter()
-            .any(|arg| !matches!(arg, Ty::Wildcard))
-            && !self.symbols.assignable(&ty, &target, at)?
-            && (ty.arguments().is_empty()
-                || ty
-                    .arguments()
-                    .iter()
-                    .any(|arg| matches!(arg, Ty::Wildcard | Ty::Extends(_) | Ty::Super(_)))
-                || !self.symbols.assignable(&target, &ty, at)?)
-        {
-            return Err(error(at, "unchecked parameterized type in instanceof"));
-        }
+        self.check_catch_cast(i.expression().at(at)?, &target, at)?;
+        self.check_type_test(&ty, &target, at)?;
         self.code
             .instance_of(target.class_name().unwrap_or(&target.descriptor()));
         Ok(Ty::Boolean)
+    }
+
+    fn check_catch_cast(
+        &mut self,
+        mut operand: j::Expression<'s>,
+        target: &Ty,
+        at: Node<'_>,
+    ) -> Result<()> {
+        if self.control.catches.is_empty() || target.arguments().is_empty() {
+            return Ok(());
+        }
+        while let j::Expression::ParenthesizedExpression(p) = operand {
+            operand = p.expression().at(at)?;
+        }
+        if let j::Expression::NameExpression(n) = operand {
+            let name = self.class.unit.text(n.identifier().at(at)?);
+            if let Some((_, alternatives)) = self.control.catches.iter().find(|(id, _)| *id == name)
+            {
+                self.symbols.check_catch_cast(alternatives, target, at)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_type_test(&mut self, source: &Ty, target: &Ty, at: Node<'_>) -> Result<()> {
+        let bounded = self.cast_bound(source, at)?;
+        self.symbols.check_cast(&bounded, target, at)?;
+        if source != target
+            && *source != Ty::Null
+            && !self.symbols.checked_test(&bounded, target, at)?
+        {
+            return Err(error(
+                at,
+                format!("unchecked type test from {source} to {target}"),
+            ));
+        }
+        Ok(())
     }
 
     fn create_object(
@@ -231,7 +249,7 @@ impl<'s> Body<'s, '_, '_> {
         if let Some(code) = qualifier {
             self.code.append(code);
         } else {
-            self.implicit_outer(name, at)?;
+            self.implicit_outer(name, false, at)?;
         }
         let result = self.construct_as(
             name,
@@ -589,7 +607,7 @@ impl<'s> Body<'s, '_, '_> {
         }
         match (receiver, member.member.access & access::STATIC != 0) {
             (Receiver::Implicit, false) => self.load_this(at)?,
-            (Receiver::Enclosing(_), false) => self.load_outer(at)?,
+            (Receiver::Enclosing(owner), false) => self.load_outer(owner, at)?,
             (Receiver::Type(_), false) => {
                 return Err(error(at, "instance member requires an object"));
             }
@@ -687,17 +705,7 @@ impl<'s> Body<'s, '_, '_> {
     }
 
     pub(super) fn this_type(&self, owner: &str) -> Ty {
-        let args = self.symbols.implicit_arguments(owner);
-        let ty = if args.is_empty() {
-            Ty::Class(owner.to_owned())
-        } else {
-            Ty::Applied(owner.to_owned(), args)
-        };
-        if let Some(outer) = self.symbols.implicit_owner(owner) {
-            ty.with_owner(outer)
-        } else {
-            ty
-        }
+        self.symbols.implicit_type(owner)
     }
 
     fn field_place(&mut self, receiver: &Receiver, name: &str, at: Node<'_>) -> Result<Place> {
@@ -726,7 +734,8 @@ impl<'s> Body<'s, '_, '_> {
         // Enum constants precede static field initialization. Constructors
         // and instance initializers may only access constant variables here.
         if self.class.header.flags & access::ENUM != 0
-            && member.owner == self.class.name
+            && (member.owner == self.class.name
+                || self.class.anonymous.is_some() && member.owner == self.class.parent)
             && member.member.access & access::STATIC != 0
             && member.member.constant.is_none()
             && (self.method.member.name == "<init>" || self.initializing == Some(false))
@@ -1018,7 +1027,7 @@ impl<'s> Body<'s, '_, '_> {
         let outer;
         let enclosing = match receiver {
             Receiver::Value(t) => t.enclosing_type(),
-            Receiver::Implicit => {
+            Receiver::Implicit | Receiver::Enclosing(_) => {
                 outer = self.symbols.implicit_owner(&owner);
                 outer.as_ref()
             }
@@ -1278,16 +1287,8 @@ fn convert_arguments(
 }
 
 /// Array creation requires a reifiable component type (JLS §§4.7, 15.10).
-fn check_array_element(mut element: &Ty, at: Node<'_>) -> Result<()> {
-    while let Ty::Array(inner) = element {
-        element = inner;
-    }
-    if matches!(element, Ty::Variable(..))
-        || element
-            .arguments()
-            .iter()
-            .any(|arg| !matches!(arg, Ty::Wildcard))
-    {
+fn check_array_element(element: &Ty, at: Node<'_>) -> Result<()> {
+    if !element.reifiable() {
         return Err(error(at, "generic array creation"));
     }
     Ok(())

@@ -44,9 +44,9 @@ These priorities guide the work toward broader use.
    [OpenJDK sweep](../../tools/compiler/langtools.md). Minimize disagreements on
    casts, generic bounds, definite assignment and linkage into regression tests.
    Distinguish unsupported features from source errors.
-2. Compile larger dependency-backed libraries, including multiple levels of
-   member classes, method-body type annotations and module descriptors. Track
-   the full input set and explain any exclusions.
+2. Compile larger dependency-backed libraries, including method-body type
+   annotations and module descriptors. Track the full input set and explain any
+   exclusions.
 3. Profile successful clean builds and common edits separately. Protect
    deterministic output, source order for errors and isolation between builds
    when adding parallelism or reuse.

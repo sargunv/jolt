@@ -130,14 +130,16 @@ def lambda_cases():
 
 def integration():
     from annotation_cases import annotations
-    from flow_cases import flow
+    from cast_cases import cast_cases
     from conformance_cases import conformance
-    from inner_cases import inner_cases
-    from import_cases import import_cases
+    from flow_cases import flow
     from generic_cases import generic_cases
+    from import_cases import import_cases
+    from inner_cases import inner_cases
     from sealed_cases import sealed_cases
 
     yield from annotations()
+    yield from cast_cases()
     yield from flow()
     yield from conformance()
     yield from inner_cases()

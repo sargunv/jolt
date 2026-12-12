@@ -24,6 +24,9 @@ pub(super) struct Control<'s> {
     expressions: Vec<SwitchValue>,
     cleanups: Vec<Vec<(Transfer, Label)>>,
     handlers: Vec<Handler>,
+    /// Multi-catch locals have the verifier's common superclass plus
+    /// intersection constraints from the source alternatives (JLS §14.20).
+    pub(super) catches: Vec<(&'s str, Vec<Ty>)>,
     protected: Vec<Vec<Assignment>>,
 }
 
@@ -853,7 +856,19 @@ impl<'s> Body<'s, '_, '_> {
             node,
         )?;
         self.code.store(Kind::Ref, slot);
+        if alternatives.len() > 1 {
+            self.control.catches.push((
+                self.class.unit.text(param.name().at(node)?),
+                alternatives
+                    .iter()
+                    .map(|handler| handler.ty.clone())
+                    .collect(),
+            ));
+        }
         let completes = self.block(clause.body().at(node)?)?;
+        if alternatives.len() > 1 {
+            self.control.catches.pop();
+        }
         self.locals.pop();
         Ok(completes)
     }

@@ -20,9 +20,10 @@ class Case:
     dependency: str | None = None  # directory or jar
     client: str | None = None  # separately compiled Client.java
     classpath: tuple[Path, ...] = ()  # pinned binary dependencies, in order
+    assertions: bool = False  # run this program again with -ea
 
 
-def program(name, body, members="", *, dependency=None):
+def program(name, body, members="", *, dependency=None, assertions=False):
     return Case(
         name,
         {
@@ -35,6 +36,7 @@ def program(name, body, members="", *, dependency=None):
 """
         },
         dependency=dependency,
+        assertions=assertions,
     )
 
 

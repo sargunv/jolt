@@ -82,6 +82,18 @@ SLF4J_API = Jar(
 # Library hashes cover the sources JAR. Jar hashes cover the binary JARs
 # in classpath order, including any required transitive dependencies.
 LIBRARIES = {
+    "antlr": Library(
+        "org.antlr:antlr4-runtime:4.13.2",
+        "4100b1df2f38152d8502e89195b94654d9aa22f5b6c47aca7b6a7f3194b5fbb0",
+    ),
+    "jopt-simple": Library(
+        "net.sf.jopt-simple:jopt-simple:5.0.4",
+        "06b283801a5a94ef697b7f2c79a048c4e2f848b3daddda61cab74d882bdd97a5",
+    ),
+    "lz4-java": Library(
+        "org.lz4:lz4-java:1.8.0",
+        "53ac09a2d80ba5d0b7078f9cbc572dd4a5377a37d08b3333dd4b2ffe2143650f",
+    ),
     "checker-qual": Library(
         "org.checkerframework:checker-qual:3.49.2",
         "4eb3d30ab38fda99c5c9fbd3ae0c97eff2e71195e2726a01c115d9ed661fbdd6",

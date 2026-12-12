@@ -54,3 +54,21 @@ fn nested_expressions_fail_with_diagnostics() {
         );
     }
 }
+
+#[test]
+fn deeply_nested_members_fail_with_diagnostics() {
+    use std::fmt::Write;
+    let mut nested = String::new();
+    for i in 0..48 {
+        write!(nested, "class C{i} {{").unwrap();
+    }
+    nested.push_str(&"}".repeat(48));
+    let diagnostic = compile_members(&nested)
+        .err()
+        .expect("excessive member nesting");
+    assert!(
+        diagnostic.kind == jolt_compiler::DiagnosticKind::Unsupported
+            && diagnostic.message.contains("nesting"),
+        "{diagnostic}"
+    );
+}

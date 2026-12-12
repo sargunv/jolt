@@ -41,6 +41,12 @@ class files and failure report under `target/compiler-oracle/`.
   (MIT),
   [Murmur 1.0.0](https://repo.maven.apache.org/maven2/com/sangupta/murmur/1.0.0/)
   (Apache-2.0),
+  [ANTLR runtime 4.13.2](https://repo.maven.apache.org/maven2/org/antlr/antlr4-runtime/4.13.2/)
+  (BSD-3-Clause),
+  [jopt-simple 5.0.4](https://repo.maven.apache.org/maven2/net/sf/jopt-simple/jopt-simple/5.0.4/)
+  (MIT),
+  [lz4-java 1.8.0](https://repo.maven.apache.org/maven2/org/lz4/lz4-java/1.8.0/)
+  (Apache-2.0),
   [Checker Framework qualifiers 3.49.2](https://repo.maven.apache.org/maven2/org/checkerframework/checker-qual/3.49.2/)
   (MIT),
   [RE2/J 1.8](https://repo.maven.apache.org/maven2/com/google/re2j/re2j/1.8/)
@@ -60,7 +66,8 @@ class files and failure report under `target/compiler-oracle/`.
   `slf4j-ext`, `slf4j-reload4j`, `jcl-over-slf4j`, `jul-to-slf4j` and
   `log4j-over-slf4j` cases each build against its published binary JAR.
   `slf4j-reload4j` also uses reload4j 1.2.22. `slf4j-ext` uses cal10n-api 0.8.1
-  and Javassist 3.4.GA.
+  and Javassist 3.4.GA. The lz4-java sources JAR omits generated compressors.
+  Its case covers the published sources only.
 - `all` runs all suites, including `library`. Add `--self-test` to use javac on
   both sides to check the fixtures and environment. The oracle runs up to four
   cases concurrently by default. Use `--jobs 1` to serialize them.
@@ -94,7 +101,8 @@ comparison. The inspector compares type annotation targets and paths in class,
 field and method signatures. Type annotations inside code, debug tables, private
 implementation details and bytecode identity are outside the comparison. Only
 local and generated test programs run a main method. Both runs must exit
-successfully and produce identical stdout and stderr bytes.
+successfully and produce identical stdout and stderr bytes. Assertion probes run
+twice, once with the JVM defaults and once with `-ea`.
 
 Negative cases pin javac's first diagnostic code. Jolt must exit with status 1,
 identify the same source file and line, provide a positive column and an error

@@ -543,7 +543,7 @@ impl<'s> Body<'s, '_, '_> {
                 if self.symbols.get(owner, at)?.access & (access::ABSTRACT | access::ENUM) != 0 {
                     return Err(error(at, "cannot instantiate abstract type"));
                 }
-                if let Some(outer) = self.implicit_outer(owner, at)? {
+                if let Some(outer) = self.implicit_outer(owner, false, at)? {
                     captures = format!("L{outer};");
                 }
                 let mut call = self

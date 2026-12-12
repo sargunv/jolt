@@ -2,10 +2,25 @@
 use jolt_classfile::{Code, Condition as C, Invoke, Kind, Op};
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
+use std::borrow::Cow;
 
 use crate::{Node, Required, Result, body::Body, error, types::Ty};
 
 impl<'s> Body<'s, '_, '_> {
+    /// Retain the arguments of the first bound when comparing a type
+    /// variable to a concrete type. Its JVM erasure alone loses, for example,
+    /// the `T` in `T extends Comparable<T>`.
+    pub(super) fn cast_bound<'t>(&mut self, ty: &'t Ty, at: Node<'_>) -> Result<Cow<'t, Ty>> {
+        if let Ty::Variable(name, owner) = ty {
+            let args = self.symbols.bound_arguments(self.class.unit, name, at)?;
+            if !args.is_empty() {
+                return Ok(Cow::Owned(Ty::Applied(owner.clone(), args)));
+            }
+            return Ok(Cow::Owned(Ty::Class(owner.clone())));
+        }
+        Ok(Cow::Borrowed(ty))
+    }
+
     pub(super) fn cast(&mut self, from: &Ty, to: &Ty, at: Node<'_>) -> Result<()> {
         if from.numeric() && to.numeric() {
             from.convert(to, &mut self.code);
@@ -16,8 +31,10 @@ impl<'s> Body<'s, '_, '_> {
                 _ => (),
             }
         } else if from.kind() == Kind::Ref && to.kind() == Kind::Ref {
-            if !self.symbols.assignable(from, to, at)? {
-                self.symbols.check_cast(from, to, at)?;
+            let source = self.cast_bound(from, at)?;
+            let target = self.cast_bound(to, at)?;
+            if !self.symbols.assignable(&source, &target, at)? {
+                self.symbols.check_cast(&source, &target, at)?;
                 let descriptor = to.descriptor();
                 let name = descriptor
                     .strip_prefix('L')
@@ -36,7 +53,15 @@ impl<'s> Body<'s, '_, '_> {
             // A cast from Object to int checks specifically for Integer.
             // Calling Number.intValue() would incorrectly accept Long.
             let boxed = Ty::Class(wrapper.into());
-            self.symbols.check_cast(from, &boxed, at)?;
+            let source = self.cast_bound(from, at)?;
+            if !self.symbols.assignable(&boxed, &source, at)?
+                || source
+                    .arguments()
+                    .iter()
+                    .any(|a| matches!(a, Ty::Wildcard | Ty::Extends(_) | Ty::Super(_)))
+            {
+                return Err(error(at, format!("invalid cast from {from} to {to}")));
+            }
             self.code.checkcast(wrapper);
             boxed.unbox(&mut self.code);
         } else {
@@ -145,7 +170,9 @@ impl<'s> Body<'s, '_, '_> {
             return Ok(Ty::string());
         }
         if matches!(op, "==" | "!=") && l.kind() == Kind::Ref && r.kind() == Kind::Ref {
-            self.symbols.check_cast(l, r, at)?;
+            let left = self.cast_bound(l, at)?;
+            let right = self.cast_bound(r, at)?;
+            self.symbols.check_cast(&left, &right, at)?;
             self.code.append(fragment);
             self.boolean(if op == "==" { C::RefEq } else { C::RefNe });
             return Ok(Ty::Boolean);

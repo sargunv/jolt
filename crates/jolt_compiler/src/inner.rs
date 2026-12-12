@@ -13,56 +13,89 @@ use jolt_classfile::{Class as Writer, Code, Field, Invoke, Kind, Op, access};
 use jolt_classpath::Member;
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
-use std::cell::Cell;
 
-pub(super) struct Inner {
-    owner: String,
-    field: String,
-    retained: Cell<bool>,
+/// Lexical lookup follows the direct owner, private access the nest host.
+/// Only an inner class has an edge to an enclosing instance.
+pub(super) struct Nest {
+    host: String,
+    pub owner: String,
+    capture: Option<Capture>,
 }
 
-impl Inner {
-    pub(super) fn new(owner: String) -> Self {
-        Self {
-            owner,
-            field: "this$0".into(),
-            retained: Cell::new(false),
-        }
+struct Capture {
+    level: usize,
+    field: String,
+    retained: bool,
+}
+
+impl Symbols<'_> {
+    pub(super) fn nest_host<'a>(&'a self, name: &'a str) -> &'a str {
+        self.nests.get(name).map_or(name, |n| &n.host)
     }
 
-    pub(super) fn prepare(&mut self, methods: &mut [Method<'_>], fields: &[Member]) {
-        while fields.iter().any(|f| f.name == self.field) {
-            self.field.push('$');
+    pub(super) fn enter_nest(&mut self, name: &str, owner: &str) {
+        self.nests.insert(
+            name.into(),
+            Nest {
+                owner: owner.into(),
+                host: self.nest_host(owner).into(),
+                capture: None,
+            },
+        );
+    }
+
+    pub(super) fn instance_depth(&self, name: &str) -> usize {
+        self.nests
+            .get(name)
+            .and_then(|n| n.capture.as_ref())
+            .map_or(0, |c| c.level + 1)
+    }
+
+    /// Parent declarations precede children, so the enclosing instance
+    /// depth is known even before we know which captures survive lowering.
+    pub(super) fn prepare_inner(
+        &mut self,
+        name: &str,
+        fields: &[Member],
+        methods: &mut [Method<'_>],
+    ) {
+        let owner = &self.nests[name].owner;
+        let level = self.instance_depth(owner);
+        let mut field = format!("this${level}");
+        while fields.iter().any(|f| f.name == field) {
+            field.push('$');
         }
-        let descriptor = format!("L{};", self.owner);
+        let descriptor = format!("L{owner};");
         for m in methods {
             if m.member.name == "<init>" {
                 m.member.descriptor.insert_str(1, &descriptor);
             }
         }
+        self.nests.get_mut(name).unwrap().capture = Some(Capture {
+            level,
+            field,
+            retained: false,
+        });
     }
+}
 
-    pub(super) fn emit(
+impl Declaration<'_> {
+    pub(super) fn emit_inner(
         &self,
-        class: &Declaration<'_>,
         symbols: &mut Symbols<'_>,
         out: &mut Writer,
         constructors: Vec<(&Method<'_>, Code)>,
     ) -> Result<()> {
         // javac preserves this field for serialization compatibility, even
         // if the class only needs its enclosing instance during construction.
-        let retain = self.retained.get()
-            || symbols.hierarchy(&class.name, class.header.node, |c| {
-                c.name == "java/io/Serializable"
-            })?;
-        let descriptor = format!("L{};", self.owner);
+        let at = self.header.node;
+        let retain = symbols.nests[&self.name].capture.as_ref().at(at)?.retained
+            || symbols.hierarchy(&self.name, at, |c| c.name == "java/io/Serializable")?;
+        let nest = &symbols.nests[&self.name];
+        let descriptor = format!("L{};", nest.owner);
+        let field = &nest.capture.as_ref().at(at)?.field;
         if retain {
-            out.field(
-                access::FINAL | access::SYNTHETIC,
-                &self.field,
-                &descriptor,
-                None,
-            );
+            out.field(access::FINAL | access::SYNTHETIC, field, &descriptor, None);
         }
         for (m, body) in constructors {
             let mut code = Code::new();
@@ -74,7 +107,8 @@ impl Inner {
                 check_qualifier(&mut code);
                 if retain {
                     // Must precede super(): it may call an overridden method.
-                    code.field(Field::PutField, &class.name, &self.field, &descriptor);
+                    let field = &symbols.nests[&self.name].capture.as_ref().at(at)?.field;
+                    code.field(Field::PutField, &self.name, field, &descriptor);
                 } else {
                     code.emit(Op::Pop);
                 }
@@ -86,7 +120,7 @@ impl Inner {
                 &m.member.descriptor,
                 Some(code),
                 &m.member.exceptions,
-                &crate::annotations::method(class, m, symbols)?,
+                &crate::annotations::method(self, m, symbols)?,
             );
         }
         Ok(())
@@ -166,6 +200,10 @@ impl<'s> Body<'s, '_, '_> {
         } else {
             Ty::Class(name)
         };
+        if owner == enclosing && value.enclosing_type().is_some() {
+            check_qualifier(&mut code);
+            return Ok((allocated.with_owner(value), code));
+        }
         let projected = self.symbols.supertype_arguments(&value, &enclosing, at)?;
         let allocated = if projected.is_empty() {
             if segment.type_arguments().is_some()
@@ -181,68 +219,100 @@ impl<'s> Body<'s, '_, '_> {
         Ok((allocated, code))
     }
 
-    /// The constructor's implicit first argument is available before `super()`.
-    /// Initializers, ordinary methods and lambda bodies need a field instead.
-    pub(super) fn load_outer(&mut self, at: Node<'_>) -> Result<()> {
-        let inner = self
-            .class
-            .inner
-            .as_ref()
-            .ok_or_else(|| error(at, "no enclosing instance"))?;
+    /// Only the first hop can use a constructor's hidden parameter.
+    /// Every further hop needs a field, including before `super()`.
+    pub(super) fn load_outer(&mut self, owner: &str, at: Node<'_>) -> Result<()> {
         if self.is_static() {
             return Err(error(at, "instance member in static context"));
         }
+        let mut current = self.class.name.as_str();
         if self.method.member.name == "<init>" && self.initializing.is_none() {
             self.code.load(Kind::Ref, 1);
+            current = self.symbols.source[current]
+                .enclosing_class
+                .as_deref()
+                .ok_or_else(|| error(at, "no enclosing instance"))?;
         } else {
-            inner.retained.set(true);
-            self.code.load(Kind::Ref, 0);
+            self.load_this(at)?;
+        }
+        while current != owner {
+            let capture = self
+                .symbols
+                .nests
+                .get_mut(current)
+                .and_then(|n| n.capture.as_mut())
+                .ok_or_else(|| error(at, "no enclosing instance"))?;
+            let parent = self.symbols.source[current]
+                .enclosing_class
+                .as_deref()
+                .at(at)?;
+            capture.retained = true;
             self.code.field(
                 Field::GetField,
-                &self.class.name,
-                &inner.field,
-                &format!("L{};", inner.owner),
+                current,
+                &capture.field,
+                &format!("L{parent};"),
             );
+            current = parent;
         }
         Ok(())
     }
 
-    pub(super) fn implicit_outer(&mut self, owner: &str, at: Node<'_>) -> Result<Option<String>> {
+    /// An explicit `this()` or `super()` invocation passes a surrounding
+    /// instance. A new-expression instead selects the nearest matching
+    /// receiver, even when using it would violate early construction.
+    pub(super) fn implicit_outer(
+        &mut self,
+        owner: &str,
+        constructor_chain: bool,
+        at: Node<'_>,
+    ) -> Result<Option<String>> {
         let Some(outer) = self.symbols.get(owner, at)?.enclosing_class.clone() else {
             return Ok(None);
         };
-        if !self.before_super
+        if !constructor_chain
             && self
                 .symbols
                 .hierarchy(&self.class.name, at, |c| c.name == outer)?
         {
             self.load_this(at)?;
-        } else if let Some(inner) = &self.class.inner
-            && self
-                .symbols
-                .hierarchy(&inner.owner, at, |c| c.name == outer)?
-        {
-            self.load_outer(at)?;
-        } else {
-            return Err(error(at, format!("no enclosing instance of {outer}")));
+            return Ok(Some(outer));
         }
-        Ok(Some(outer))
+        let mut next = self.symbols.source[&self.class.name]
+            .enclosing_class
+            .clone();
+        while let Some(name) = next.take() {
+            if self.symbols.hierarchy(&name, at, |c| c.name == outer)? {
+                self.load_outer(&name, at)?;
+                return Ok(Some(outer));
+            }
+            next.clone_from(&self.symbols.source[&name].enclosing_class);
+        }
+        Err(error(at, format!("no enclosing instance of {outer}")))
     }
 
     pub(super) fn qualified_this(&mut self, t: j::ThisExpression<'s>) -> Result<Ty> {
         let at = t.syntax();
-        let Some(j::Expression::NameExpression(q)) = t.qualifier() else {
+        let mut q = t.qualifier().at(at)?;
+        let mut parts = vec![];
+        while let j::Expression::FieldAccessExpression(f) = q {
+            parts.push(self.class.unit.text(f.name().at(at)?));
+            q = f.receiver().at(at)?;
+        }
+        let j::Expression::NameExpression(n) = q else {
             return Err(feature(at));
         };
-        let name = self.class.unit.text(q.identifier().at(at)?);
-        if self.class.header.name == name {
+        parts.push(self.class.unit.text(n.identifier().at(at)?));
+        parts.reverse();
+        let name = self
+            .symbols
+            .resolve(self.class.unit, &parts.join("/"), at)?
+            .ok_or_else(|| error(at, "no such enclosing instance"))?;
+        if self.class.name == name {
             self.load_this(at)?;
-            return Ok(self.this_type(&self.class.name));
+        } else {
+            self.load_outer(&name, at)?;
         }
-        if self.class.header.outer != Some(name) {
-            return Err(error(at, "no such enclosing instance"));
-        }
-        self.load_outer(at)?;
-        Ok(self.this_type(&self.class.inner.as_ref().at(at)?.owner))
+        Ok(self.this_type(&name))
     }
 }

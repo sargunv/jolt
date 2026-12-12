@@ -245,15 +245,7 @@ impl Symbols<'_> {
     }
 
     fn lexical_owner(&self, caller: &str) -> Option<String> {
-        let host = self.nests.get(caller)?;
-        Some(
-            self.source
-                .get(caller)?
-                .enclosing_class
-                .as_ref()
-                .unwrap_or(host)
-                .clone(),
-        )
+        self.nests.get(caller).map(|n| n.owner.clone())
     }
 
     pub(super) fn simple_field(
@@ -278,10 +270,12 @@ impl Symbols<'_> {
         if let Some(r) = self.field(caller, caller, name, at)? {
             return Ok(Some((r, Receiver::Implicit)));
         }
-        if let Some(owner) = self.lexical_owner(caller)
-            && let Some(r) = self.field(caller, &owner, name, at)?
-        {
-            return Ok(Some((r, Receiver::Enclosing(owner))));
+        let mut outer = self.lexical_owner(caller);
+        while let Some(owner) = outer {
+            if let Some(r) = self.field(caller, &owner, name, at)? {
+                return Ok(Some((r, Receiver::Enclosing(owner))));
+            }
+            outer = self.lexical_owner(&owner);
         }
         let statics = &unit.bindings.get().at(at)?.statics;
         let mut found: Option<(Resolved, Receiver)> = None;
@@ -316,16 +310,25 @@ impl Symbols<'_> {
         at: Node<'_>,
     ) -> Result<Receiver> {
         let statics = &unit.bindings.get().at(at)?.statics;
-        let outer = self.lexical_owner(caller);
+        let mut outer = self.lexical_owner(caller);
         if statics.is_empty() && outer.is_none()
-            || self.hierarchy(caller, at, |c| c.methods.iter().any(|m| m.name == name))?
+            || self.hierarchy(caller, at, |c| {
+                c.methods
+                    .iter()
+                    .any(|m| m.name == name && Self::method_visible_on(caller, c, m))
+            })?
         {
             return Ok(Receiver::Implicit);
         }
-        if let Some(owner) = outer
-            && self.hierarchy(&owner, at, |c| c.methods.iter().any(|m| m.name == name))?
-        {
-            return Ok(Receiver::Enclosing(owner));
+        while let Some(owner) = outer {
+            if self.hierarchy(&owner, at, |c| {
+                c.methods
+                    .iter()
+                    .any(|m| m.name == name && Self::method_visible_on(&owner, c, m))
+            })? {
+                return Ok(Receiver::Enclosing(owner));
+            }
+            outer = self.lexical_owner(&owner);
         }
         // The same method can be inherited through multiple imports.
         // Deduplicate declarations, not signatures: two unrelated owners

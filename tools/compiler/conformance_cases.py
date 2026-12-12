@@ -301,3 +301,237 @@ def conformance():
         interface Both extends Text, Numbers { int count(java.util.List xs); }
         """,
     )
+    yield Case(
+        "conformance-inherited-generic-dispatch",
+        {
+            "Main.java": """
+                interface Sink<T> { void add(T t); }
+                class Parent { public void add(String value) { System.out.println(value); } }
+                class Adapter extends Parent implements Sink<String> {}
+                class Child extends Adapter {}
+                public class Main {
+                    public static void main(String[] args) {
+                        Sink<String> out = new Child();
+                        out.add("inherited");
+                    }
+                }
+            """
+        },
+    )
+    yield program(
+        "conformance-reinherited-generic-dispatch",
+        """
+        Action<String> f = new Child();
+        System.out.println(f.run("hello"));
+        """,
+        """
+        interface Action<T> { int run(T x); }
+        static class Parent implements Action<String> {
+            public int run(String x) { return x.length(); }
+        }
+        static class Child extends Parent {}
+        """,
+    )
+    yield program(
+        "conformance-assert-effects",
+        """
+        System.out.println(count);
+        try {
+            assert ++count == 10 : "failed at " + ++count;
+        } catch (AssertionError ex) {
+            System.out.println(ex.getMessage());
+        }
+        assert ++count > 0 : ++count;
+        System.out.println(count);
+        """,
+        """
+        static int count;
+        static { assert ++count == 1; }
+        """,
+        assertions=True,
+    )
+    yield program(
+        "conformance-assert-enclosing",
+        """
+        ClassLoader loader = Main.class.getClassLoader();
+        loader.setClassAssertionStatus("Main$Inner", !Main.class.desiredAssertionStatus());
+        Inner.check();
+        """,
+        """
+        static class Inner {
+            static void check() {
+                try {
+                    assert false;
+                    System.out.println("off");
+                } catch (AssertionError e) {
+                    System.out.println("on");
+                }
+            }
+        }
+        """,
+        assertions=True,
+    )
+    yield program(
+        "conformance-assert-message",
+        """
+        try { assert false : 'a'; } catch (AssertionError e) { System.out.println(e.getMessage()); }
+        try { assert false : 42L; } catch (AssertionError e) { System.out.println(e.getMessage()); }
+        try { assert false : (short) 7; } catch (AssertionError e) { System.out.println(e.getMessage()); }
+        try { assert false : 5.5; } catch (AssertionError e) { System.out.println(e.getMessage()); }
+        try { assert false : 0.25f; } catch (AssertionError e) { System.out.println(e.getMessage()); }
+        try { assert false : true; } catch (AssertionError e) { System.out.println(e.getMessage()); }
+        try { assert false : new Exception("cause"); }
+        catch (AssertionError e) { System.out.println(e.getCause().getMessage()); }
+        System.out.println("done");
+        """,
+        assertions=True,
+    )
+    yield program(
+        "conformance-assert-lambda",
+        """
+        int[] data = {0};
+        Runnable run = () -> { assert ++data[0] > 0; };
+        run.run();
+        System.out.println(data[0]);
+        """,
+        assertions=True,
+    )
+    yield program(
+        "conformance-assert-always-true",
+        'assert true; System.out.println("ok");',
+        assertions=True,
+    )
+    for suffix, code, stmt in [
+        ("type", "prob.found.req", "assert 1;"),
+        (
+            "void",
+            "void.not.allowed.here",
+            "assert false : System.out.println();",
+        ),
+        (
+            "assignment",
+            "var.might.not.have.been.initialized",
+            "int i; assert (i = 1) > 0; System.out.println(i);",
+        ),
+        (
+            "unassignment",
+            "var.might.already.be.assigned",
+            "final int i; try { assert false : (i = 1); } catch (AssertionError err) {} i = 2;",
+        ),
+    ]:
+        yield invalid(
+            "conformance-assert-" + suffix, code, "void f() { " + stmt + " }"
+        )
+    yield program(
+        "conformance-enum-bodies",
+        """
+        for (Op op : Op.values()) {
+            System.out.println(op + "=" + op.apply(5) + "/" + op.ordinal());
+            System.out.println(op.getClass().isAnonymousClass());
+            System.out.println(op.getDeclaringClass() == Op.class);
+        }
+        System.out.println(Op.class.getPermittedSubclasses().length);
+        """,
+        """
+        enum Op {
+            PLUS(2) { @Override long apply(int x) { return x + n; } },
+            TIMES(3) { @Override long apply(int x) { return x * n; } };
+            final long n;
+            Op(long value) { n = value; }
+            abstract long apply(int x);
+        }
+        """,
+    )
+    yield program(
+        "conformance-enum-interface",
+        """
+        for (Runnable task : Task.values()) task.run();
+        """,
+        """
+        enum Task implements Runnable {
+            A { public void run() { System.out.println(name()); } },
+            B { public void run() { A.run(); System.out.println(ordinal()); } }
+        }
+        """,
+    )
+    yield program(
+        "conformance-enum-partial",
+        """
+        System.out.println(Mode.A.score() + Mode.B.score());
+        System.out.println(Mode.class.isSealed());
+        """,
+        """
+        sealed interface Setting permits Mode {}
+        enum Mode implements Setting {
+            A, B { int extra = 5; int score() { return super.score() + extra; } };
+            int score() { return 7; }
+        }
+        """,
+    )
+    for suffix, code, declaration in [
+        (
+            "abstract",
+            "abstract.cant.be.instantiated",
+            "A, B { void f() {} }; abstract void f();",
+        ),
+        ("missing", "does.not.override.abstract", "A {}; abstract void f();"),
+        ("final", "override.meth", "A { void f() {} }; final void f() {}"),
+        ("empty", "does.not.override.abstract", "; abstract void f();"),
+    ]:
+        yield invalid(
+            "conformance-enum-" + suffix, code, "enum E { " + declaration + " }"
+        )
+    yield program(
+        "conformance-assert-interface",
+        """
+        try { new Worker().check(); } catch (AssertionError ex) { System.out.println(ex.getMessage()); }
+        try { Check.checkStatic(); } catch (AssertionError ex) { System.out.println(ex.getMessage()); }
+        System.out.println(Check.class.getFields().length);
+        """,
+        """
+        interface Check {
+            default void check() { assert false : "default"; }
+            static void checkStatic() { assert false : "static"; }
+        }
+        static class Worker implements Check {}
+        """,
+        assertions=True,
+    )
+    yield Case(
+        "conformance-assert-conflict",
+        {
+            "Bad.java": "class Bad { boolean $assertionsDisabled; void f() { assert false; } }"
+        },
+        None,
+        "cannot.generate.class",
+    )
+    yield program(
+        "conformance-inherited-wildcard",
+        """
+        System.out.println(new Settings().getProperty("k", "v"));
+        new Handler().handle(java.util.List.of(7));
+        """,
+        """
+        static class Settings extends java.util.Properties {}
+        interface Consumer { void handle(java.util.List<? extends Object> x); }
+        static class Handler implements Consumer {
+            @Override public void handle(java.util.List<?> x) { System.out.println(x); }
+        }
+        """,
+    )
+    yield invalid(
+        "conformance-enum-body-abstract",
+        "does.not.override.abstract",
+        "enum E { A, B { abstract void missing(); } }",
+    )
+    for suffix, value in [("self", "B"), ("earlier", "A"), ("field", "E.x")]:
+        yield invalid(
+            "conformance-enum-ref-" + suffix,
+            "illegal.enum.static.ref",
+            "enum E { A, B { Object y = " + value + "; }; static int x = 1; }",
+        )
+    yield invalid(
+        "conformance-outer-error-first",
+        "already.defined",
+        "void f(int i) { int i = 0; }\n    class Inner { int broken() {} }",
+    )

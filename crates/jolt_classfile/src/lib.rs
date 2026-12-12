@@ -142,8 +142,9 @@ impl Class {
     }
 
     /// A nest host lists every member. Each member points back to its host.
-    /// Entries contain the binary name, simple name and source access flags.
-    pub fn nest(&mut self, host: &str, members: &[(&str, &str, u16)]) {
+    /// Entries contain the binary name, direct declaring type, simple name
+    /// and source access flags. Anonymous classes have no declaring type.
+    pub fn nest(&mut self, host: &str, members: &[(&str, &str, &str, u16)]) {
         if members.is_empty() {
             return;
         }
@@ -151,22 +152,22 @@ impl Class {
             self.error = Some("too many nested types".into());
             return;
         };
-        let outer = self.pool.class(host);
+        let host_id = self.pool.class(host);
         let mut nest = vec![size];
         let mut inner = vec![size];
-        for &(name, simple, flags) in members {
+        for &(name, owner, simple, flags) in members {
             let class = self.pool.class(name);
             nest.push(class);
             if simple.is_empty() {
                 inner.extend([class, 0, 0, flags]);
             } else {
-                inner.extend([class, outer, self.pool.utf8(simple), flags]);
+                inner.extend([class, self.pool.class(owner), self.pool.utf8(simple), flags]);
             }
         }
         if host == self.name {
             self.attribute("NestMembers", &nest);
         } else {
-            self.attribute("NestHost", &[outer]);
+            self.attribute("NestHost", &[host_id]);
         }
         self.attribute("InnerClasses", &inner);
     }

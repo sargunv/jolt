@@ -4,6 +4,7 @@ from cases import Case, invalid, program
 
 
 def generic_cases():
+    yield from argument_conversions()
     yield Case(
         "infer-inner-owner",
         {
@@ -643,4 +644,189 @@ def generic_cases():
         },
         None,
         "prob.found.req",
+    )
+
+
+def argument_conversions():
+    yield Case(
+        "infer-overload-parameterized",
+        {
+            "lib/Choice.java": """
+                package lib;
+                import java.util.Collection;
+                import java.util.List;
+                public class Choice {
+                    public interface Spec<T> {}
+                    public final String selected;
+                    public Choice(List<String> ids) { selected = "ids"; }
+                    public Choice(Collection<? extends Spec<?>> specs) { selected = "specs"; }
+                }
+            """,
+            "lib/Selection.java": """
+                package lib;
+                public class Selection extends Choice {
+                    public Selection(java.util.List<? extends Spec<?>> specs) { super(specs); }
+                    public Selection(Spec<?> spec) { super(java.util.Arrays.asList(spec)); }
+                }
+            """,
+        },
+        "Client",
+        client="""
+            import lib.Choice;
+            import lib.Selection;
+            import java.util.List;
+            public class Client {
+                public static void main(String[] args) {
+                    List<String> ids = List.of("first");
+                    List<Choice.Spec<?>> specs = List.of();
+                    System.out.println(new Choice(ids).selected);
+                    System.out.println(new Choice(specs).selected);
+                    System.out.println(new Selection(specs).selected);
+                    System.out.println(new Selection((Choice.Spec<?>)null).selected);
+                }
+            }
+        """,
+    )
+    yield invalid(
+        "infer-overload-generic-null",
+        "ref.ambiguous",
+        """
+        Bad(java.util.List<String> s) {}
+        Bad(java.util.Collection<Integer> i) {}
+        Bad bad = new Bad(null);
+        """,
+    )
+    yield Case(
+        "infer-inner-supertype",
+        {
+            "lib/Sequence.java": """
+                package lib;
+                public class Sequence<T> {
+                    public class Cursor implements java.util.Iterator<T> {
+                        private final T value;
+                        public Cursor(T value) { this.value = value; }
+                        public boolean hasNext() { return true; }
+                        public T next() { return value; }
+                    }
+                    public java.util.Iterator<T> start(T value) { return new Cursor(value); }
+                }
+            """
+        },
+        "Client",
+        client="""
+            import lib.Sequence;
+            public class Client {
+                public static void main(String[] args) {
+                    Sequence<String> sequence = new Sequence<>();
+                    java.util.Iterator<String> it = sequence.new Cursor("test");
+                    System.out.println(it.next().length());
+                    System.out.println(sequence.start("again").next().length());
+                }
+            }
+        """,
+    )
+    yield invalid(
+        "infer-inner-supertype-mismatch",
+        "prob.found.req",
+        """
+        static class Outer<T> {
+            class Cursor implements java.util.function.Supplier<T> {
+                public T get() { return null; }
+            }
+            java.util.function.Supplier<Integer> wrong() { return new Cursor(); }
+        }
+        """,
+    )
+    yield program(
+        "infer-wildcard-upper",
+        """
+        Source<Integer> source = () -> 42;
+        System.out.println(read(source).get().intValue());
+        System.out.println(lower(source).get().intValue());
+        """,
+        """
+        interface Source<T extends Number> { T get(); }
+        interface Pair<A, B> {}
+        interface Child<A extends Number, B> extends Pair<B, A> {}
+        interface Dependent<A, B extends A> {}
+        interface Multi<T extends Number & Runnable> {}
+        interface Ordered<T extends Comparable<T>> {}
+        static Source<? extends Number> read(Source<?> source) { return source; }
+        static Source<? extends Number> lower(Source<? super Integer> source) { return source; }
+        static Pair<?, ? extends Number> project(Child<?, ?> source) { return source; }
+        static Dependent<Number, ? extends Number> dependency(Dependent<Number, ?> d) { return d; }
+        static Multi<? extends Runnable> intersection(Multi<?> source) { return source; }
+        static Ordered<? extends Comparable<?>> recursive(Ordered<?> source) { return source; }
+        """,
+    )
+    yield invalid(
+        "infer-wildcard-not-narrow",
+        "prob.found.req",
+        "interface Source<T extends Number> {} Source<? extends Integer> f(Source<?> s) { return s; }",
+    )
+    yield invalid(
+        "infer-wildcard-reordered",
+        "prob.found.req",
+        """
+        interface Pair<A, B> {}
+        interface Child<A extends Number, B> extends Pair<B, A> {}
+        Pair<? extends Number, ?> f(Child<?, ?> source) { return source; }
+        """,
+    )
+    yield invalid(
+        "infer-wildcard-write",
+        "cant.apply.symbol",
+        "interface Cell<T extends Number> { void set(T v); } void f(Cell<?> c) { c.set(1); }",
+    )
+    yield program(
+        "infer-unbox-formal",
+        """
+        Pair<Integer> index = new Pair<>(1);
+        java.util.List<String> values = java.util.List.of("a", "b");
+        System.out.println(values.get(index.key));
+        System.out.println(grow(index.key, "one"));
+        System.out.println(total("two", index.key, (short) 2));
+        Integer missing = null;
+        try { values.get(missing); } catch (NullPointerException e) { System.out.println("null"); }
+        """,
+        """
+        static class Pair<T> { T key; Pair(T key) { this.key = key; } }
+        static <T> long grow(long index, T payload) { return index + 1; }
+        static <T> long total(T header, long... values) { return values[0] + values[1]; }
+        """,
+    )
+    yield invalid(
+        "infer-unbox-no-narrowing",
+        "cant.apply.symbol",
+        "void f(java.util.List<String> values, Long offset) { values.get(offset); }",
+    )
+    yield program(
+        "infer-getclass",
+        """
+        Number n = 23;
+        java.util.Map<Class<? extends Number>, Integer> map = new java.util.HashMap<>();
+        map.put(Integer.class, 1);
+        System.out.println(map.get(n.getClass()));
+        Class<? extends Number> actual = typeOf(n);
+        System.out.println(actual.cast(n).intValue());
+        String text = "sample";
+        System.out.println(echo(text.getClass(), text).length());
+        java.util.List<String> list = java.util.List.of(text);
+        Class<? extends java.util.List> type = list.getClass();
+        System.out.println(type.cast(list).size());
+        """,
+        """
+        static <N extends Number> Class<? extends Number> typeOf(N n) { return n.getClass(); }
+        static <T> T echo(Class<? extends T> type, T value) { return type.cast(value); }
+        """,
+    )
+    yield invalid(
+        "infer-getclass-erasure",
+        "prob.found.req",
+        "Class<? extends java.util.List<String>> f(java.util.List<String> x) { return x.getClass(); }",
+    )
+    yield invalid(
+        "infer-getclass-invariant",
+        "prob.found.req",
+        "Class<Number> f(Number value) { return value.getClass(); }",
     )

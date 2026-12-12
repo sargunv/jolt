@@ -49,14 +49,8 @@ pub(super) struct Unit<'s> {
     pub imports: Vec<j::ImportDeclaration<'s>>,
     pub bindings: std::cell::OnceCell<crate::imports::Imports>,
     pub classes: Vec<Header<'s>>,
-    scopes: Vec<Scope>,
-}
-
-/// Parallel to the headers in source order. Lookups use a binary search
-/// followed by the containing scopes only, even in a large generated file.
-struct Scope {
-    owner: String,
-    outer: Option<usize>,
+    /// Binary names parallel to headers, including every enclosing name.
+    names: Vec<String>,
 }
 
 /// A lexical lookup also identifies the scope through which the type was
@@ -76,7 +70,8 @@ pub(super) struct Header<'s> {
     pub(super) parent: Option<j::ExtendsClause<'s>>,
     pub(super) interfaces: Option<j::TypeList<'s>>,
     pub(super) members: Node<'s>,
-    pub(super) outer: Option<&'s str>,
+    /// Direct declaring type in the unit's pre-order header list.
+    pub(super) outer: Option<usize>,
     pub(super) source_flags: u16,
 }
 
@@ -103,7 +98,7 @@ impl<'s> Unit<'s> {
             imports: vec![],
             bindings: std::cell::OnceCell::new(),
             classes: vec![],
-            scopes: vec![],
+            names: vec![],
         };
         let mut compact = false;
         for entry in root.items().at(root.syntax())?.items() {
@@ -167,15 +162,11 @@ impl<'s> Unit<'s> {
                 members: root.items().at(at)?.syntax(),
             });
         }
-        let mut top = None;
-        unit.scopes.reserve(unit.classes.len());
-        for (index, header) in unit.classes.iter().enumerate() {
-            if header.outer.is_none() {
-                top = Some(index);
-            }
-            unit.scopes.push(Scope {
-                owner: unit.binary_name(*header),
-                outer: header.outer.and(top),
+        unit.names.reserve(unit.classes.len());
+        for h in &unit.classes {
+            unit.names.push(match h.outer {
+                Some(parent) => format!("{}${}", unit.names[parent], h.name),
+                None => unit.qualify(h.name),
             });
         }
         Ok(unit)
@@ -184,21 +175,28 @@ impl<'s> Unit<'s> {
     /// Enter member types before resolving any declarations. Members of an
     /// interface (including an annotation interface) are implicitly public
     /// and static, regardless of the member's own declaration kind.
-    fn add_header(&mut self, mut header: Header<'s>, outer: Option<Header<'s>>) -> Result<()> {
+    fn add_header(&mut self, mut header: Header<'s>) -> Result<()> {
         use j::ClassBodyMember as M;
-        if let Some(parent) = outer {
-            if parent.outer.is_some() {
-                return Err(unsupported(
-                    header.node,
-                    "multiple levels of member classes",
-                ));
+        if let Some(parent) = header.outer {
+            // Bound recursive header entry, enclosing-instance paths and
+            // nested generic signatures even on generated source.
+            for (depth, index) in
+                std::iter::successors(Some(parent), |&i| self.classes[i].outer).enumerate()
+            {
+                if depth >= 31 {
+                    return Err(unsupported(
+                        header.node,
+                        "member type nesting exceeds 32 levels",
+                    ));
+                }
+                if self.classes[index].name == header.name {
+                    return Err(error(
+                        header.node,
+                        "member type has an enclosing type's name",
+                    ));
+                }
             }
-            if parent.name == header.name {
-                return Err(error(
-                    header.node,
-                    "member type has the enclosing type's name",
-                ));
-            }
+            let parent = self.classes[parent];
             if parent.flags & a::INTERFACE != 0 {
                 if header.source_flags & (a::PRIVATE | a::PROTECTED) != 0 {
                     return Err(error(header.node, "interface members are public"));
@@ -207,6 +205,7 @@ impl<'s> Unit<'s> {
                 header.source_flags |= a::PUBLIC | a::STATIC;
             }
         }
+        let nested = Some(self.classes.len());
         self.classes.push(header);
         for member in header
             .members
@@ -220,7 +219,6 @@ impl<'s> Unit<'s> {
                     "annotation elements cannot declare parameters, throws or a body",
                 ));
             }
-            let nested = Some(header);
             match member {
                 M::ClassDeclaration(c) => self.add_class(c, nested)?,
                 M::RecordDeclaration(r) => self.add_record(r, nested)?,
@@ -236,7 +234,7 @@ impl<'s> Unit<'s> {
     fn add_interface(
         &mut self,
         i: j::InterfaceDeclaration<'s>,
-        outer: Option<Header<'s>>,
+        outer: Option<usize>,
     ) -> Result<()> {
         let at = i.syntax();
         let allowed = if outer.is_some() {
@@ -247,26 +245,23 @@ impl<'s> Unit<'s> {
         let (flags, sealing) = class_modifiers(i.modifiers(), allowed | a::ABSTRACT, i.permits())?;
         let body = i.body().and_then(j::InterfaceBody::members).at(at)?;
         let name = self.text(i.name().at(at)?);
-        self.add_header(
-            Header {
-                node: at,
-                sealing,
-                name,
-                flags: (flags & a::PUBLIC) | a::INTERFACE | a::ABSTRACT,
-                source_flags: flags
-                    | a::INTERFACE
-                    | a::ABSTRACT
-                    | if outer.is_some() { a::STATIC } else { 0 },
-                outer: outer.map(|p| p.name),
-                parent: None,
-                interfaces: i.extends().and_then(j::ExtendsClause::types),
-                members: body.syntax(),
-            },
+        self.add_header(Header {
+            node: at,
+            sealing,
+            name,
+            flags: (flags & a::PUBLIC) | a::INTERFACE | a::ABSTRACT,
+            source_flags: flags
+                | a::INTERFACE
+                | a::ABSTRACT
+                | if outer.is_some() { a::STATIC } else { 0 },
             outer,
-        )
+            parent: None,
+            interfaces: i.extends().and_then(j::ExtendsClause::types),
+            members: body.syntax(),
+        })
     }
 
-    fn add_class(&mut self, c: j::ClassDeclaration<'s>, outer: Option<Header<'s>>) -> Result<()> {
+    fn add_class(&mut self, c: j::ClassDeclaration<'s>, outer: Option<usize>) -> Result<()> {
         let at = c.syntax();
         let allowed = if outer.is_some() {
             VIS | a::STATIC
@@ -282,26 +277,23 @@ impl<'s> Unit<'s> {
         } else {
             flags & a::PUBLIC
         };
-        self.add_header(
-            Header {
-                node: at,
-                sealing,
-                name,
-                source_flags: flags,
-                flags: visibility | (flags & (a::FINAL | a::ABSTRACT)) | a::SUPER,
-                outer: outer.map(|p| p.name),
-                parent: c.extends(),
-                interfaces: c.implements().and_then(j::ImplementsClause::types),
-                members: members.syntax(),
-            },
+        self.add_header(Header {
+            node: at,
+            sealing,
+            name,
+            source_flags: flags,
+            flags: visibility | (flags & (a::FINAL | a::ABSTRACT)) | a::SUPER,
             outer,
-        )
+            parent: c.extends(),
+            interfaces: c.implements().and_then(j::ImplementsClause::types),
+            members: members.syntax(),
+        })
     }
 
     fn add_annotation(
         &mut self,
         decl: j::AnnotationInterfaceDeclaration<'s>,
-        outer: Option<Header<'s>>,
+        outer: Option<usize>,
     ) -> Result<()> {
         let at = decl.syntax();
         let allowed = if outer.is_some() {
@@ -319,61 +311,65 @@ impl<'s> Unit<'s> {
             .and_then(j::AnnotationInterfaceBody::members)
             .at(at)?;
         let name = self.text(decl.name().at(at)?);
-        self.add_header(
-            Header {
-                node: at,
-                sealing: Sealing::Ordinary,
-                name,
-                flags: source_flags & !(a::PRIVATE | a::PROTECTED | a::STATIC),
-                source_flags,
-                outer: outer.map(|p| p.name),
-                parent: None,
-                interfaces: None,
-                members: body.syntax(),
-            },
+        self.add_header(Header {
+            node: at,
+            sealing: Sealing::Ordinary,
+            name,
+            flags: source_flags & !(a::PRIVATE | a::PROTECTED | a::STATIC),
+            source_flags,
             outer,
-        )
+            parent: None,
+            interfaces: None,
+            members: body.syntax(),
+        })
     }
 
-    fn add_enum(&mut self, e: j::EnumDeclaration<'s>, outer: Option<Header<'s>>) -> Result<()> {
+    fn add_enum(&mut self, e: j::EnumDeclaration<'s>, outer: Option<usize>) -> Result<()> {
         let at = e.syntax();
         let allowed = if outer.is_some() {
             VIS | a::STATIC
         } else {
             a::PUBLIC
         };
+        let body = e.body().at(at)?;
+        // An enum with a constant-specific body is implicitly sealed (JLS §8.9).
+        let subclassed = body
+            .constants()
+            .into_iter()
+            .flat_map(j::EnumConstantList::elements)
+            .filter_map(item)
+            .any(|value| value.body().is_some());
+        let kind = if subclassed {
+            a::ENUM
+        } else {
+            a::ENUM | a::FINAL
+        };
         let source_flags = type_modifiers(e.modifiers(), allowed)?
-            | a::ENUM
-            | a::FINAL
+            | kind
             | if outer.is_some() { a::STATIC } else { 0 };
-        let flags = a::ENUM
-            | a::FINAL
+        let flags = kind
             | a::SUPER
             | if source_flags & (a::PUBLIC | a::PROTECTED) != 0 {
                 a::PUBLIC
             } else {
                 0
             };
-        let body = e.body().at(at)?;
-        self.add_header(
-            Header {
-                node: at,
-                sealing: Sealing::Ordinary,
-                name: self.text(e.name().at(at)?),
-                flags,
-                source_flags,
-                outer: outer.map(|p| p.name),
-                parent: None,
-                interfaces: e.implements().and_then(j::ImplementsClause::types),
-                members: body
-                    .members()
-                    .map_or_else(|| body.syntax(), jolt_syntax::AstNode::syntax),
-            },
+        self.add_header(Header {
+            node: at,
+            sealing: Sealing::Ordinary,
+            name: self.text(e.name().at(at)?),
+            flags,
+            source_flags,
             outer,
-        )
+            parent: None,
+            interfaces: e.implements().and_then(j::ImplementsClause::types),
+            members: body
+                .members()
+                .map_or_else(|| body.syntax(), jolt_syntax::AstNode::syntax),
+        })
     }
 
-    fn add_record(&mut self, r: j::RecordDeclaration<'s>, outer: Option<Header<'s>>) -> Result<()> {
+    fn add_record(&mut self, r: j::RecordDeclaration<'s>, outer: Option<usize>) -> Result<()> {
         let at = r.syntax();
         let visibility = if outer.is_some() {
             VIS | a::STATIC
@@ -397,28 +393,17 @@ impl<'s> Unit<'s> {
         {
             return Err(unsupported(at, "explicit record constructor"));
         }
-        self.add_header(
-            Header {
-                node: at,
-                sealing: Sealing::Ordinary,
-                name: self.text(r.name().at(at)?),
-                flags,
-                source_flags,
-                outer: outer.map(|p| p.name),
-                parent: None,
-                interfaces: r.implements().and_then(j::ImplementsClause::types),
-                members: members.syntax(),
-            },
+        self.add_header(Header {
+            node: at,
+            sealing: Sealing::Ordinary,
+            name: self.text(r.name().at(at)?),
+            flags,
+            source_flags,
             outer,
-        )
-    }
-
-    fn binary_name(&self, h: Header<'_>) -> String {
-        if let Some(outer) = h.outer {
-            format!("{}${}", self.qualify(outer), h.name)
-        } else {
-            self.qualify(h.name)
-        }
+            parent: None,
+            interfaces: r.implements().and_then(j::ImplementsClause::types),
+            members: members.syntax(),
+        })
     }
 
     pub(super) fn nested(
@@ -433,17 +418,17 @@ impl<'s> Unit<'s> {
             .partition_point(|h| h.members.text_range().start() <= range.start())
             .checked_sub(1);
         while let Some(i) = index {
-            let scope = &self.scopes[i];
+            let owner = &self.names[i];
             if range.end() <= self.classes[i].members.text_range().end()
-                && let Some(member) = symbols.member_type_name(&scope.owner, name, site)?
+                && let Some(member) = symbols.member_type_name(owner, name, site)?
             {
                 return Ok(Some(NestedType {
                     binary: member,
-                    scope: &scope.owner,
+                    scope: owner,
                     body: self.classes[i].members.text_range(),
                 }));
             }
-            index = scope.outer;
+            index = self.classes[i].outer;
         }
         Ok(None)
     }
@@ -579,8 +564,9 @@ pub(super) struct Declaration<'s> {
     pub(super) bridges: Vec<crate::validate::Bridge>,
     pub(super) methods: Vec<Method<'s>>,
     pub(super) finals: Vec<(String, bool)>,
-    pub(super) inner: Option<crate::inner::Inner>,
+    pub(super) is_inner: bool,
     pub(super) anonymous_count: std::cell::Cell<usize>,
+    pub(super) assertions: std::cell::OnceCell<String>,
     pub(super) anonymous: Option<crate::anonymous::Enclosing>,
     pub initializers: Vec<Initializer<'s>>,
     pub(super) field_ends: HashMap<&'s str, (jolt_syntax::TextSize, bool)>,
@@ -620,10 +606,15 @@ pub(super) enum Implementation<'s> {
 impl<'s> Declaration<'s> {
     pub(super) fn enter(
         unit: &'s Unit<'s>,
-        header: Header<'s>,
+        index: usize,
         symbols: &mut Symbols<'_>,
     ) -> Result<Self> {
-        Self::enter_as(unit, header, unit.binary_name(header), symbols)
+        Self::enter_as(
+            unit,
+            unit.classes[index],
+            unit.names[index].clone(),
+            symbols,
+        )
     }
 
     pub(super) fn enter_as(
@@ -633,7 +624,7 @@ impl<'s> Declaration<'s> {
         symbols: &mut Symbols<'_>,
     ) -> Result<Self> {
         if let Some(outer) = header.outer {
-            symbols.nests.insert(name.clone(), unit.qualify(outer));
+            symbols.enter_nest(&name, &unit.names[outer]);
         }
         if header.outer.is_none()
             && header.flags & a::PUBLIC != 0
@@ -657,9 +648,9 @@ impl<'s> Declaration<'s> {
         };
         let enclosing_class = header
             .outer
-            .filter(|_| !header.name.is_empty() && header.source_flags & a::STATIC == 0)
-            .map(|outer| unit.qualify(outer));
-        let inner = enclosing_class.clone().map(crate::inner::Inner::new);
+            .filter(|_| header.source_flags & a::STATIC == 0)
+            .map(|outer| unit.names[outer].clone());
+        let is_inner = enclosing_class.is_some();
         let class = Class {
             enclosing_class,
             member_types: Vec::new(),
@@ -681,12 +672,10 @@ impl<'s> Declaration<'s> {
             fields: vec![],
             methods: vec![],
         };
-        if let Some(outer) = header.outer
-            && !header.name.is_empty()
-        {
+        if let Some(outer) = header.outer {
             symbols
                 .source
-                .get_mut(&unit.qualify(outer))
+                .get_mut(&unit.names[outer])
                 .at(header.node)?
                 .member_types
                 .push((header.name.to_owned(), name.clone()));
@@ -701,8 +690,9 @@ impl<'s> Declaration<'s> {
             parent: parent.into(),
             methods: vec![],
             bridges: vec![],
-            inner,
+            is_inner,
             anonymous_count: std::cell::Cell::new(0),
+            assertions: std::cell::OnceCell::new(),
             anonymous: None,
             initializers: vec![],
             field_ends: HashMap::new(),
@@ -771,8 +761,8 @@ impl<'s> Declaration<'s> {
                 Implementation::StaticInit,
             ));
         }
-        if let Some(inner) = &mut self.inner {
-            inner.prepare(&mut self.methods, &class.fields);
+        if self.is_inner {
+            symbols.prepare_inner(&self.name, &class.fields, &mut self.methods);
         }
         class.methods = self.methods.iter().map(|m| m.member.clone()).collect();
         symbols.source.insert(self.name.clone(), class);
@@ -870,9 +860,15 @@ impl<'s> Declaration<'s> {
                 flags |= a::ABSTRACT;
             }
         }
+        if flags & a::ABSTRACT != 0 && j::EnumConstant::cast(self.header.node).is_some() {
+            return Err(error(
+                self.header.node,
+                "an enum constant cannot declare an abstract method",
+            ));
+        }
         if default && flags & (a::ABSTRACT | a::STATIC | a::PRIVATE) != 0
             || flags & a::ABSTRACT != 0
-                && (self.header.flags & a::ABSTRACT == 0
+                && (self.header.flags & (a::ABSTRACT | a::ENUM) == 0
                     || flags & (a::PRIVATE | a::STATIC | a::NATIVE | a::STRICT | a::SYNCHRONIZED)
                         != 0)
             || flags & a::NATIVE != 0 && flags & a::STRICT != 0
@@ -1055,7 +1051,7 @@ impl<'s> Declaration<'s> {
         let qualifier = receiver.qualifier().map(|token| self.unit.text(token));
         let ty = symbols.ty(self.unit, receiver.r#type().at(at)?)?;
         let owner = if method.member.name == "<init>" {
-            if self.inner.is_none() || qualifier != self.header.outer {
+            if !self.is_inner || qualifier != self.header.outer.map(|i| self.unit.classes[i].name) {
                 return Err(error(at, "expected enclosing instance receiver"));
             }
             symbols.source[&self.name]
@@ -1207,34 +1203,75 @@ impl<'s> Declaration<'s> {
         Ok(())
     }
 
-    fn emit_nest(&self, generated: &[ClassFile], out: &mut Writer) {
+    fn emit_nest(&self, symbols: &Symbols<'_>, generated: &[ClassFile], out: &mut Writer) {
+        let host = symbols.nest_host(&self.name);
+        let mut entries = vec![];
         if let Some(info) = &self.anonymous {
             out.enclosing_method(
                 &info.owner,
                 info.method.as_ref().map(|(n, d)| (n.as_str(), d.as_str())),
             );
-            out.nest(&info.host, &[(&self.name, "", 0)]);
-            return;
+            entries.push((
+                self.name.as_str(),
+                "",
+                "",
+                self.header.flags & (a::ENUM | a::FINAL),
+            ));
+        } else {
+            let unit = self.unit;
+            let start = unit.classes.partition_point(|h| {
+                h.node.text_range().start() < self.header.node.text_range().start()
+            });
+            // The host lists all descendants. Members list their own chain
+            // of declaring types and their direct children (JVMS §4.7.6).
+            let entry = |i: usize, parent: usize| {
+                let h = unit.classes[i];
+                (
+                    unit.names[i].as_str(),
+                    unit.names[parent].as_str(),
+                    h.name,
+                    symbols.source[&unit.names[i]].access & !a::SUPER,
+                )
+            };
+            let mut i = start;
+            while let Some(parent) = unit.classes[i].outer {
+                entries.push(entry(i, parent));
+                i = parent;
+            }
+            if self.header.outer.is_none() {
+                for i in start + 1..unit.classes.len() {
+                    let Some(parent) = unit.classes[i].outer else {
+                        break;
+                    };
+                    entries.push(entry(i, parent));
+                }
+            } else {
+                for (simple, binary) in &symbols.source[&self.name].member_types {
+                    entries.push((
+                        binary,
+                        &self.name,
+                        simple,
+                        symbols.source[binary].access & !a::SUPER,
+                    ));
+                }
+            }
         }
-        let host = self.header.outer.unwrap_or(self.header.name);
-        let nested: Vec<_> = self
-            .unit
-            .classes
-            .iter()
-            .filter(|h| h.outer == Some(host))
-            .map(|h| (self.unit.binary_name(*h), h.name, h.source_flags))
-            .collect();
-        let entries: Vec<_> = nested
-            .iter()
-            .map(|(n, s, f)| (n.as_str(), *s, *f))
-            .chain(generated.iter().map(|c| (c.name.as_str(), "", 0)))
-            .collect();
-        if !entries.is_empty() {
-            out.nest(&self.unit.qualify(host), &entries);
-        }
+        entries.extend(generated.iter().map(|c| {
+            (
+                c.name.as_str(),
+                "",
+                "",
+                // Synthetic assertion holders have no Java declaration.
+                symbols
+                    .source
+                    .get(&c.name)
+                    .map_or(a::STATIC, |decl| decl.access & (a::ENUM | a::FINAL)),
+            )
+        }));
+        out.nest(host, &entries);
     }
 
-    pub(super) fn emit(&self, symbols: &mut Symbols<'_>) -> Result<ClassFile> {
+    pub(super) fn lower(&self, symbols: &mut Symbols<'_>) -> Result<Lowered<'_, 's>> {
         let at = self.header.node;
         let metadata = crate::annotations::prepare(self, symbols)?;
         let c = &symbols.source[&self.name];
@@ -1268,14 +1305,21 @@ impl<'s> Declaration<'s> {
         // Inner constructors need a prefix only known once every method
         // has been lowered: a method may retain the enclosing instance.
         let mut constructors = Vec::new();
+        let mut initializer = None;
         for m in &self.methods {
             let (code, _) = Body::compile(self, m, symbols, &mut lambdas, None)?;
-            if self.inner.is_some() && m.member.name == "<init>" {
+            if matches!(m.body, Implementation::StaticInit) {
+                initializer = code;
+                continue;
+            }
+            if self.is_inner && m.member.name == "<init>" {
                 constructors.push((m, code.at(m.node)?));
                 continue;
             }
             let descriptor;
-            let desc = if self.header.flags & a::ENUM != 0 && m.member.name == "<init>" {
+            let desc = if self.header.flags & a::ENUM != 0
+                && matches!(m.body, Implementation::Constructor(_))
+            {
                 descriptor = crate::enums::descriptor(&m.member.descriptor);
                 &descriptor
             } else {
@@ -1290,20 +1334,53 @@ impl<'s> Declaration<'s> {
                 &crate::annotations::method(self, m, symbols)?,
             );
         }
-        if let Some(inner) = &self.inner {
-            inner.emit(self, symbols, &mut out, constructors)?;
-        }
+        self.emit_initializer(&mut out, initializer, symbols)?;
         for bridge in &self.bridges {
             bridge.emit(&self.name, self.header.flags, &mut out);
         }
         lambdas.write(&mut out);
         self.validate_constructors()?;
-        self.emit_nest(&symbols.generated[first_generated..], &mut out);
+        Ok(Lowered {
+            decl: self,
+            out,
+            constructors,
+            generated: first_generated..symbols.generated.len(),
+        })
+    }
+}
+
+/// An inner constructor may need an enclosing instance solely for a
+/// descendant. Hold its code until all bodies in this nest are checked.
+pub(super) struct Lowered<'d, 's> {
+    decl: &'d Declaration<'s>,
+    out: Writer,
+    constructors: Vec<(&'d Method<'s>, jolt_classfile::Code)>,
+    generated: std::ops::Range<usize>,
+}
+
+impl Lowered<'_, '_> {
+    pub(super) fn finish(self, symbols: &mut Symbols<'_>) -> Result<ClassFile> {
+        let Self {
+            decl,
+            mut out,
+            constructors,
+            generated,
+        } = self;
+        if decl.is_inner {
+            decl.emit_inner(symbols, &mut out, constructors)?;
+        }
+        let members = if decl.header.outer.is_none() && decl.anonymous.is_none() {
+            &symbols.generated[..]
+        } else {
+            &symbols.generated[generated]
+        };
+        decl.emit_nest(symbols, members, &mut out);
+        let at = decl.header.node;
         let bytes = out
             .finish()
             .map_err(|e| unsupported(at, format!("class file generation: {e}")))?;
         Ok(ClassFile {
-            name: self.name.clone(),
+            name: decl.name.clone(),
             bytes,
         })
     }

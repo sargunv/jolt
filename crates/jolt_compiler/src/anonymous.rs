@@ -17,9 +17,8 @@ use jolt_syntax::AstNode;
 use std::collections::HashSet;
 
 pub(super) struct Enclosing {
-    pub host: String,
     pub owner: String,
-    parent: Member,
+    pub parent: Member,
     pub diamond: bool,
     pub method: Option<(String, String)>,
     pub captures: Vec<Capture>,
@@ -54,6 +53,14 @@ impl Capture {
     }
 }
 
+impl Declaration<'_> {
+    pub(super) fn next_anonymous_name(&self) -> String {
+        let index = self.anonymous_count.get() + 1;
+        self.anonymous_count.set(index);
+        format!("{}${index}", self.name)
+    }
+}
+
 impl<'s> Body<'s, '_, '_> {
     pub(super) fn anonymous(
         &mut self,
@@ -63,7 +70,7 @@ impl<'s> Body<'s, '_, '_> {
         diamond: bool,
     ) -> Result<Ty> {
         let at = expr.syntax();
-        let members = self.anonymous_members(expr, body)?;
+        self.check_anonymous_site(at)?;
         let parent = base.class_name().at(at)?;
         let supertype = self.symbols.get(parent, at)?;
         if !supertype.permitted_subclasses.is_empty() {
@@ -73,23 +80,78 @@ impl<'s> Body<'s, '_, '_> {
         if flags & a::FINAL != 0 {
             return Err(error(at, "cannot extend final class"));
         }
+        let name = self.class.next_anonymous_name();
+        let (mut decl, mut class) = self.enter_anonymous(at, body, name, &base, flags)?;
+        let ctor = self.anonymous_constructor(expr, body, &base, &mut decl, &mut class, diamond)?;
+        if !base.arguments().is_empty() {
+            self.symbols
+                .anonymous_bases
+                .insert(decl.name.clone(), base.clone());
+        }
+        self.finish_anonymous(decl, class, ctor)?;
+        Ok(base)
+    }
+
+    fn check_anonymous_site(&self, at: crate::Node<'_>) -> Result<()> {
+        if self.before_super
+            || (matches!(self.method.body, Implementation::Constructor(_))
+                && self
+                    .class
+                    .methods
+                    .iter()
+                    .filter(|m| m.member.name == "<init>")
+                    .count()
+                    > 1)
+            || matches!(self.method.body, Implementation::Lambda(_))
+        {
+            return Err(unsupported(at, "anonymous class in constructor or lambda"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn enter_anonymous(
+        &mut self,
+        at: crate::Node<'s>,
+        body: j::ClassBody<'s>,
+        name: String,
+        base: &Ty,
+        flags: u16,
+    ) -> Result<(Declaration<'s>, jolt_classpath::Class)> {
+        let parent = base.class_name().at(at)?;
+        let members = body.members().at(at)?;
+        for m in members.items() {
+            match m {
+                j::ClassBodyMember::MethodDeclaration(_)
+                | j::ClassBodyMember::EmptyDeclaration(_)
+                | j::ClassBodyMember::InstanceInitializer(_) => {}
+                j::ClassBodyMember::FieldDeclaration(f)
+                    if !f.modifiers().is_some_and(|m| {
+                        m.syntax()
+                            .tokens()
+                            .any(|t| t.kind() == j::JavaSyntaxKind::StaticKw.to_raw())
+                    }) => {}
+                _ => return Err(feature(m.syntax())),
+            }
+        }
         let owner = &self.class.name;
         let header = Header {
             node: at,
             sealing: crate::sealed::Sealing::Ordinary,
             name: "",
-            flags: a::SUPER,
+            flags: a::SUPER
+                | if flags & a::ENUM != 0 {
+                    a::ENUM | a::FINAL
+                } else {
+                    0
+                },
             source_flags: 0,
             parent: None,
-            outer: Some(self.class.header.name),
+            outer: None,
             interfaces: None,
             members: members.syntax(),
         };
-        let index = self.class.anonymous_count.get() + 1;
-        self.class.anonymous_count.set(index);
-        let name = format!("{owner}${index}");
-        let mut decl = Declaration::enter_as(self.class.unit, header, name.clone(), self.symbols)?;
-        let mut class = self.symbols.source[&name].clone();
+        let mut decl = Declaration::enter_as(self.class.unit, header, name, self.symbols)?;
+        let mut class = self.symbols.source[&decl.name].clone();
         if flags & a::INTERFACE != 0 {
             class.interfaces.push(parent.to_owned());
             if !base.arguments().is_empty() {
@@ -102,22 +164,24 @@ impl<'s> Body<'s, '_, '_> {
                 class.signature = Some(base.signature());
             }
         }
+        self.symbols.enter_nest(&decl.name, owner);
         decl.members(&mut class, self.symbols)?;
-        let host = self.symbols.nests.get(owner).unwrap_or(owner).clone();
-        self.symbols.nests.insert(name.clone(), host);
-        let ctor = self.anonymous_constructor(expr, body, &base, &mut decl, &mut class, diamond)?;
+        Ok((decl, class))
+    }
+
+    pub(super) fn finish_anonymous(
+        &mut self,
+        mut decl: Declaration<'s>,
+        mut class: jolt_classpath::Class,
+        ctor: Method<'s>,
+    ) -> Result<()> {
         decl.methods.push(ctor);
         class.methods = decl.methods.iter().map(|m| m.member.clone()).collect();
-        if !base.arguments().is_empty() {
-            self.symbols
-                .anonymous_bases
-                .insert(name.clone(), base.clone());
-        }
-        self.symbols.source.insert(name, class);
+        self.symbols.source.insert(decl.name.clone(), class);
         decl.validate(self.symbols)?;
-        let file = decl.emit(self.symbols)?;
+        let file = decl.lower(self.symbols)?.finish(self.symbols)?;
         self.symbols.generated.push(file);
-        Ok(base)
+        Ok(())
     }
 
     fn anonymous_constructor(
@@ -139,7 +203,9 @@ impl<'s> Body<'s, '_, '_> {
             self.code.load(Kind::Ref, 0);
             descriptor.push_str(&Ty::Class(owner.clone()).descriptor());
             class.enclosing_class = Some(owner.clone());
-            decl.inner = Some(crate::inner::Inner::new(owner.clone()));
+            decl.is_inner = true;
+            self.symbols
+                .prepare_inner(&decl.name, &class.fields, &mut []);
         }
         let (parent, arguments, _) = self.arguments(
             crate::symbols::MethodLookup::Type(&decl.parent),
@@ -191,7 +257,6 @@ impl<'s> Body<'s, '_, '_> {
         class.fields.extend(captures.iter().map(Capture::member));
         let method = &self.method.member;
         decl.anonymous = Some(Enclosing {
-            host: self.symbols.nests[&decl.name].clone(),
             owner: owner.clone(),
             parent,
             diamond,
@@ -200,47 +265,6 @@ impl<'s> Body<'s, '_, '_> {
             captures,
         });
         Ok(ctor)
-    }
-
-    fn anonymous_members(
-        &self,
-        expr: j::ObjectCreationExpression<'s>,
-        body: j::ClassBody<'s>,
-    ) -> Result<j::ClassBodyMemberList<'s>> {
-        let at = expr.syntax();
-        if self.class.header.outer.is_some() && self.class.anonymous.is_none()
-            || self.before_super
-            || (matches!(self.method.body, Implementation::Constructor(_))
-                && self
-                    .class
-                    .methods
-                    .iter()
-                    .filter(|m| m.member.name == "<init>")
-                    .count()
-                    > 1)
-            || matches!(self.method.body, Implementation::Lambda(_))
-        {
-            return Err(unsupported(
-                at,
-                "nested anonymous class or anonymous class in constructor",
-            ));
-        }
-        let members = body.members().at(at)?;
-        for m in members.items() {
-            match m {
-                j::ClassBodyMember::MethodDeclaration(_)
-                | j::ClassBodyMember::EmptyDeclaration(_)
-                | j::ClassBodyMember::InstanceInitializer(_) => {}
-                j::ClassBodyMember::FieldDeclaration(f)
-                    if !f.modifiers().is_some_and(|m| {
-                        m.syntax()
-                            .tokens()
-                            .any(|t| t.kind() == j::JavaSyntaxKind::StaticKw.to_raw())
-                    }) => {}
-                _ => return Err(feature(m.syntax())),
-            }
-        }
-        Ok(members)
     }
 
     fn capture_values(
