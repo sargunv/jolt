@@ -617,23 +617,41 @@ impl<'s> Body<'s, '_, '_> {
         if let Some(base) = base {
             forward(body.text_range().start(), base);
         }
-        for ty in body
+        for node in body
             .descendants()
-            .filter_map(|n| j::ClassType::cast(n.as_node()?))
+            .filter_map(jolt_syntax::SyntaxElement::as_node)
         {
-            let node = ty.syntax();
-            if node.parent().is_some_and(|p| {
+            let ty = if let Some(reference) = j::MethodReferenceExpression::cast(node)
+                && reference.target().at(node)?.kind() == j::JavaSyntaxKind::NewKw.to_raw()
+            {
+                reference.receiver().at(node)?.syntax()
+            } else if node.parent().is_some_and(|p| {
                 j::ObjectCreationExpression::cast(p).is_some()
                     || p.parent()
                         .is_some_and(|n| j::ExtendsClause::cast(n).is_some())
-            }) && let Some(segment) = ty
-                .segments()
+            }) && j::ClassType::cast(node).is_some()
+            {
+                node
+            } else {
+                continue;
+            };
+            // A simple constructor reference has an expression receiver.
+            // An explicit class type may also carry type arguments.
+            let token = if let Some(name) = j::NameExpression::cast(ty) {
+                name.identifier().at(ty)?
+            } else if let Some(segment) = j::ClassType::cast(ty)
+                .and_then(j::ClassType::segments)
                 .and_then(|s| s.elements().find_map(crate::item))
                 && let Some(j::NameSyntax::Name(name)) = segment.name()
-                && let Some(owner) = self
-                    .symbols
-                    .local_types
-                    .resolve(self.class.unit.text(name.identifier().at(node)?), node)
+            {
+                name.identifier().at(ty)?
+            } else {
+                continue;
+            };
+            if let Some(owner) = self
+                .symbols
+                .local_types
+                .resolve(self.class.unit.text(token), node)
             {
                 forward(node.text_range().start(), owner);
             }

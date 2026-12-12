@@ -6,6 +6,53 @@ from cases import invalid, program
 def local_cases():
     yield from anonymous_members()
     yield program(
+        "local-constructor-reference",
+        """
+        System.out.println(label("item", 30L).apply(12));
+        System.out.println(new Main().factory(1.5, "value").make(4, 5));
+        """,
+        """
+        static java.util.function.IntFunction<?> label(String tag, long offset) {
+            class Label {
+                final int n;
+                Label(int n) { this.n = n; }
+                public String toString() { return tag + (n + offset); }
+            }
+            return Label::new;
+        }
+        int base = 11;
+        interface Factory { Object make(long first, long second); }
+        Factory factory(double scale, String name) {
+            class Entry {
+                final long sum;
+                Entry(long... nums) { sum = base + nums[0] + nums[1]; }
+                public String toString() { return name + (scale * sum); }
+            }
+            return Entry::new;
+        }
+        """,
+    )
+    yield program(
+        "local-constructor-reference-forwarding",
+        """
+        System.out.println(factories(42L).get().get());
+        """,
+        """
+        static java.util.function.Supplier<java.util.function.Supplier<?>> factories(long n) {
+            class Value {
+                public String toString() { return Long.toString(n); }
+            }
+            class Box {
+                java.util.function.Supplier<Value> create() { return Value::new; }
+            }
+            java.util.function.Supplier<java.util.function.Supplier<?>> nested =
+                () -> Value::new;
+            System.out.println(new Box().create().get());
+            return nested;
+        }
+        """,
+    )
+    yield program(
         "local-anonymous-lambda-capture",
         """
         make("through").run();

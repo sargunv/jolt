@@ -379,12 +379,6 @@ impl<'s> Body<'s, '_, '_> {
         mixed_arguments: bool,
         at: Node<'_>,
     ) -> Result<String> {
-        if self.symbols.local_types.is_capturing(owner) {
-            return Err(unsupported(
-                at,
-                "constructor reference to a capturing local class",
-            ));
-        }
         if self.symbols.get(owner, at)?.access & (access::ABSTRACT | access::ENUM) != 0 {
             return Err(error(at, "cannot instantiate abstract type"));
         }
@@ -431,7 +425,7 @@ impl<'s> Body<'s, '_, '_> {
         };
         let new = name == "<init>";
         let diamond = new && self.symbols.raw_receiver(owner, receiver.arguments(), at)?;
-        let captures = if new {
+        let mut captures = if new {
             self.constructor_capture(receiver, owner, diamond && !explicit.is_empty(), at)?
         } else {
             match binding {
@@ -474,6 +468,12 @@ impl<'s> Body<'s, '_, '_> {
         )?;
         let result = call.ret.clone();
         let implementation = self.link_reference(owner, binding, call, &captures, sam, at)?;
+        if new && self.symbols.local_types.is_capturing(owner) {
+            self.pass_captures(owner, at)?;
+            for capture in &*self.symbols.local_types.get(owner).at(at)?.captures {
+                captures.push_str(&capture.ty.descriptor());
+            }
+        }
         Ok(Reference {
             implementation,
             captures,
@@ -529,6 +529,7 @@ impl<'s> Body<'s, '_, '_> {
             invocation(resolved.member.access, resolved.interface)
         };
         if needs_adapter
+            || resolved.member.name == "<init>" && self.symbols.local_types.is_capturing(owner)
             || sam.parameters.iter().any(|t| matches!(t, Ty::Variable(..)))
             || call.spread.is_some()
             || matches!(
@@ -637,6 +638,21 @@ impl<'s> Body<'s, '_, '_> {
             }
             slot += 1;
         }
+        // The metafactory binds a prefix, but constructors take captured
+        // locals *after* source arguments. Reserve their slots here and
+        // load them only after packing the arguments, including varargs.
+        let local_captures = self
+            .symbols
+            .local_types
+            .get(owner)
+            .filter(|_| constructor)
+            .map(|local| local.captures.clone());
+        let locals = local_captures.as_deref().unwrap_or_default();
+        let mut capture_slot = slot;
+        for local in locals {
+            descriptor.push_str(&local.ty.descriptor());
+            slot += 1 + u16::from(local.ty.wide());
+        }
         let mut load = |ty: &Ty, code: &mut Code| {
             descriptor.push_str(&ty.descriptor());
             code.load(ty.kind(), slot);
@@ -668,7 +684,7 @@ impl<'s> Body<'s, '_, '_> {
                 load(ty, &mut code);
             }
         }
-        if let Some((_, component)) = call.spread {
+        if let Some((_, component)) = &call.spread {
             let length = i32::try_from(call.params.len() - fixed)
                 .map_err(|_| error(at, "too many arguments"))?;
             code.int(length);
@@ -676,12 +692,31 @@ impl<'s> Body<'s, '_, '_> {
             for index in 0..length {
                 code.emit(Op::Dup);
                 code.int(index);
-                load(&component, &mut code);
+                load(component, &mut code);
                 code.emit(component.array_ops().1);
             }
         }
+        for local in locals {
+            code.load(local.ty.kind(), capture_slot);
+            capture_slot += 1 + u16::from(local.ty.wide());
+        }
         descriptor.push(')');
         descriptor.push_str(&call.ret.descriptor());
+        self.invoke_adapter(&mut code, &call, kind, binding, captures, at)?;
+        self.bridge(code, descriptor, call.method.member.exceptions, sam, at)
+    }
+
+    fn invoke_adapter(
+        &mut self,
+        code: &mut Code,
+        call: &Call,
+        kind: Invoke,
+        binding: Binding,
+        captures: &str,
+        at: Node<'_>,
+    ) -> Result<()> {
+        let target = &call.method.member;
+        let owner = &call.method.owner;
         if binding == Binding::Super
             && let Some(outer) = captures.strip_prefix('L').and_then(|s| s.strip_suffix(';'))
             && outer != self.class.name
@@ -690,13 +725,13 @@ impl<'s> Body<'s, '_, '_> {
                 outer,
                 &call.method,
                 crate::inner::Access::Super,
-                &mut code,
+                code,
                 at,
             )?;
         } else {
             code.invoke(kind, owner, &target.name, &target.descriptor);
         }
-        if !constructor
+        if target.name != "<init>"
             && call.ret.kind() == Kind::Ref
             && !target
                 .descriptor
@@ -705,7 +740,7 @@ impl<'s> Body<'s, '_, '_> {
             code.checkcast(call.ret.class_name().unwrap_or(&call.ret.descriptor()));
         }
         code.return_value(call.ret.kind());
-        self.bridge(code, descriptor, call.method.member.exceptions, sam, at)
+        Ok(())
     }
 
     fn bridge(
