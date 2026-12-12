@@ -21,6 +21,7 @@ pub use class::{
     AnnotationType, BinaryModule, Class, Constant, Member, ModuleRequirement, RecordComponent,
     Retention,
 };
+use hashbrown::hash_map::EntryRef;
 use modules::ModulePath;
 
 /// Platform classes followed by class directories and JARs in command-line order.
@@ -28,7 +29,7 @@ pub struct ClassPath {
     loader: Arc<Mutex<Loader>>,
     modules: Arc<ModulePath>,
     // Keep hot lookups local. Only the first probe per worker takes the lock.
-    classes: HashMap<String, Option<Arc<Loaded>>>,
+    classes: hashbrown::HashMap<String, Option<Arc<Loaded>>>,
 }
 
 struct Loaded {
@@ -240,7 +241,7 @@ impl ClassPath {
                 classes: HashMap::new(),
                 packages: HashMap::new(),
             })),
-            classes: HashMap::new(),
+            classes: hashbrown::HashMap::new(),
         }
     }
 
@@ -269,7 +270,7 @@ impl ClassPath {
         Self {
             loader: Arc::clone(&self.loader),
             modules: Arc::clone(&self.modules),
-            classes: HashMap::new(),
+            classes: hashbrown::HashMap::new(),
         }
     }
 
@@ -390,11 +391,11 @@ impl ClassPath {
     }
 
     fn loaded(&mut self, name: &str) -> Result<Option<&Loaded>> {
-        if !self.classes.contains_key(name) {
-            let class = lock(&self.loader)?.lookup(name)?;
-            self.classes.insert(name.to_owned(), class);
-        }
-        Ok(self.classes[name].as_deref())
+        let cached = match self.classes.entry_ref(name) {
+            EntryRef::Occupied(entry) => entry.into_mut(),
+            EntryRef::Vacant(entry) => entry.insert(lock(&self.loader)?.lookup(name)?),
+        };
+        Ok(cached.as_deref())
     }
 }
 

@@ -9,5 +9,8 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[dependencies]
+hashbrown.workspace = true
+
 [dev-dependencies]
 tempfile = "3"

@@ -5,6 +5,7 @@ use crate::{
     Node, Required, Result, declarations::Unit, error, expression::Receiver, feature, item,
     types::Ty, unsupported,
 };
+use hashbrown::{HashMap as NameMap, hash_map::EntryRef};
 use jolt_classfile::{Kind, access};
 use jolt_classpath::{Class, ClassPath, Member};
 use jolt_java_syntax as j;
@@ -15,15 +16,15 @@ use std::collections::{HashMap, HashSet, VecDeque};
 /// Member entry and validation publish changes at the end of each phase.
 /// Generated names during lowering stay private to the worker.
 pub(super) struct Table<'a, T> {
-    shared: Option<&'a HashMap<String, T>>,
-    local: HashMap<String, T>,
+    shared: Option<&'a NameMap<String, T>>,
+    local: NameMap<String, T>,
 }
 
 impl<T> Table<'_, T> {
     fn new() -> Self {
         Self {
             shared: None,
-            local: HashMap::new(),
+            local: NameMap::new(),
         }
     }
 
@@ -31,7 +32,7 @@ impl<T> Table<'_, T> {
         debug_assert!(self.shared.is_none());
         Table {
             shared: Some(&self.local),
-            local: HashMap::new(),
+            local: NameMap::new(),
         }
     }
 
@@ -50,12 +51,10 @@ impl<T> Table<'_, T> {
 
 impl<T: Clone> Table<'_, T> {
     pub(super) fn get_mut(&mut self, name: &str) -> Option<&mut T> {
-        if let Some(shared) = self.shared
-            && !self.local.contains_key(name)
-        {
-            self.local.insert(name.into(), shared.get(name)?.clone());
-        }
-        self.local.get_mut(name)
+        Some(match self.local.entry_ref(name) {
+            EntryRef::Occupied(entry) => entry.into_mut(),
+            EntryRef::Vacant(entry) => entry.insert(self.shared?.get(name)?.clone()),
+        })
     }
 }
 
@@ -117,8 +116,8 @@ impl Headers {
 }
 
 pub(super) struct Changes {
-    classes: HashMap<String, Class>,
-    nests: HashMap<String, crate::inner::Nest>,
+    classes: NameMap<String, Class>,
+    nests: NameMap<String, crate::inner::Nest>,
 }
 
 impl<'a> Symbols<'a> {
@@ -332,6 +331,16 @@ impl Symbols<'_> {
         {
             return Ok(None);
         }
+        // Most unqualified names denote imports or package members. Once
+        // headers are complete, the borrowed queue can prove absence without
+        // cloning every ancestor. A hit still needs the path-sensitive walk
+        // below for hiding, visibility and ambiguity.
+        if self.headers.pending.is_empty()
+            && !self.hierarchy(owner, at, |c| c.member_types.iter().any(|(n, _)| n == name))?
+        {
+            return Ok(None);
+        }
+        let class = self.get(owner, at)?;
         let mut pending: Vec<_> = class
             .super_name
             .iter()

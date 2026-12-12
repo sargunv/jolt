@@ -271,6 +271,31 @@ fn reject_invalid_control_flow() {
 }
 
 #[test]
+fn modified_utf8_is_interned_across_pool_growth() {
+    // JVMS §4.4.7: the NUL takes two bytes and each rocket takes six.
+    let text = format!("x\0{}", "🚀".repeat(10_922));
+    let mut code = Code::new();
+    code.string(&text);
+    code.emit(Op::Pop);
+    for i in 0..256 {
+        code.string(&format!("value {i}"));
+        code.emit(Op::Pop);
+    }
+    code.constant(Constant::Utf16(text.encode_utf16().collect()));
+    code.emit(Op::Pop);
+    code.return_value(Kind::Void);
+    let mut probe = class();
+    probe.method(PUBLIC_STATIC, "test", "()V", Some(code));
+    let bytes = probe.finish().unwrap();
+    // Exactly one CONSTANT_Utf8 with a 65,535-byte payload starting x, NUL.
+    let prefix = [1, 0xff, 0xff, b'x', 0xc0, 0x80];
+    assert_eq!(
+        bytes.windows(prefix.len()).filter(|w| *w == prefix).count(),
+        1
+    );
+}
+
+#[test]
 fn check_limits_in_encoded_units() {
     reject(
         |c| {

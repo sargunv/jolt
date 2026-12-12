@@ -7,6 +7,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+hashbrown.workspace = true
 jolt_classfile = { path = "../jolt_classfile" }
 jolt_classpath = { path = "../jolt_classpath" }
 jolt_java_syntax = { path = "../jolt_java_syntax" }

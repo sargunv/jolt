@@ -285,6 +285,9 @@ name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
+dependencies = [
+ "foldhash",
+]
 
 [[package]]
 name = "heck"
@@ -348,6 +351,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 name = "jolt_classfile"
 version = "0.0.0"
 dependencies = [
+ "hashbrown",
  "tempfile",
 ]
 
@@ -356,6 +360,7 @@ name = "jolt_classpath"
 version = "0.0.0"
 dependencies = [
  "flate2",
+ "hashbrown",
  "jolt_java_syntax",
  "rawzip",
  "simd_cesu8",
@@ -387,6 +392,7 @@ dependencies = [
 name = "jolt_compiler"
 version = "0.0.0"
 dependencies = [
+ "hashbrown",
  "jolt_classfile",
  "jolt_classpath",
  "jolt_java_syntax",

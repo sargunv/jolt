@@ -1,19 +1,31 @@
-use std::borrow::Cow;
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
+use std::hash::BuildHasher;
+
+use hashbrown::{HashMap, HashTable, hash_map::Entry, hash_table};
 
 use super::{Bootstrap, BootstrapArg, Constant, Invoke, Result, count, u2};
 
-/// `CONSTANT_Utf8` strings have a separate index so their lookup can borrow
-/// source strings. All other entries are fixed-size, keyed by their payload.
-#[derive(Default)]
+/// The serialized pool owns the keys for `CONSTANT_Utf8`. Offsets remain
+/// valid when the buffer grows. All other entries have fixed-size keys.
 pub(super) struct Pool {
-    strings: HashMap<Vec<u8>, u16>,
+    strings: HashTable<Utf8>,
     items: HashMap<Item, u16>,
     slots: usize,
     bytes: Vec<u8>,
+    scratch: Vec<u8>,
     overflow: bool,
     bootstraps: Vec<u16>,
+}
+
+struct Utf8 {
+    start: usize,
+    length: u16,
+    index: u16,
+}
+
+impl Utf8 {
+    fn bytes<'a>(&self, pool: &'a [u8]) -> &'a [u8] {
+        &pool[self.start..self.start + usize::from(self.length)]
+    }
 }
 
 #[derive(Eq, Hash, PartialEq)]
@@ -26,32 +38,64 @@ enum Item {
 }
 
 impl Pool {
+    pub(super) fn new() -> Self {
+        Self {
+            strings: HashTable::with_capacity(12),
+            items: HashMap::with_capacity(12),
+            slots: 0,
+            bytes: Vec::with_capacity(256),
+            scratch: Vec::new(),
+            overflow: false,
+            bootstraps: Vec::new(),
+        }
+    }
+
     pub(super) fn utf8(&mut self, text: &str) -> u16 {
         if text.is_ascii() && !text.as_bytes().contains(&0) {
-            self.encoded(Cow::Borrowed(text.as_bytes()))
+            self.encoded(text.as_bytes())
         } else {
-            self.encoded(Cow::Owned(modified_utf8(text.encode_utf16())))
+            self.modified(text.encode_utf16())
         }
     }
 
     pub(super) fn utf16(&mut self, units: &[u16]) -> u16 {
-        self.encoded(Cow::Owned(modified_utf8(units.iter().copied())))
+        self.modified(units.iter().copied())
     }
 
-    fn encoded(&mut self, text: Cow<'_, [u8]>) -> u16 {
-        if let Some(index) = self.strings.get(text.as_ref()) {
-            return *index;
-        }
+    fn modified(&mut self, units: impl Iterator<Item = u16>) -> u16 {
+        let mut bytes = std::mem::take(&mut self.scratch);
+        modified_utf8(&mut bytes, units);
+        let index = self.encoded(&bytes);
+        bytes.clear();
+        self.scratch = bytes;
+        index
+    }
+
+    fn encoded(&mut self, text: &[u8]) -> u16 {
         let Ok(length) = u16::try_from(text.len()) else {
             self.overflow = true;
             return 0;
+        };
+        let hasher = self.items.hasher();
+        let entry = match self.strings.entry(
+            hasher.hash_one(text),
+            |key| key.bytes(&self.bytes) == text,
+            |key| hasher.hash_one(key.bytes(&self.bytes)),
+        ) {
+            hash_table::Entry::Occupied(entry) => return entry.get().index,
+            hash_table::Entry::Vacant(entry) => entry,
         };
         self.slots += 1;
         let index = u16::try_from(self.slots).unwrap_or_default();
         self.bytes.push(1);
         u2(&mut self.bytes, length);
-        self.bytes.extend_from_slice(&text);
-        self.strings.insert(text.into_owned(), index);
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(text);
+        entry.insert(Utf8 {
+            start,
+            length,
+            index,
+        });
         index
     }
 
@@ -188,6 +232,10 @@ impl Pool {
         std::mem::take(&mut self.bootstraps)
     }
 
+    pub(super) fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+
     pub(super) fn write(self, out: &mut Vec<u8>) -> Result<()> {
         if self.overflow {
             return Err(crate::Error::limit("UTF-8 constant exceeds 65535 bytes"));
@@ -203,8 +251,7 @@ impl Pool {
 
 /// JVMS §4.4.7. A NUL occupies two bytes. Supplementary characters encode
 /// as two three-byte sequences, one per surrogate.
-fn modified_utf8(units: impl Iterator<Item = u16>) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(units.size_hint().0);
+fn modified_utf8(bytes: &mut Vec<u8>, units: impl Iterator<Item = u16>) {
     for unit in units {
         let [high, low] = unit.to_be_bytes();
         let continuation = 0x80 | (low & 0x3f);
@@ -217,6 +264,8 @@ fn modified_utf8(units: impl Iterator<Item = u16>) -> Vec<u8> {
                 continuation,
             ]),
         }
+        if bytes.len() > usize::from(u16::MAX) {
+            break;
+        }
     }
-    bytes
 }

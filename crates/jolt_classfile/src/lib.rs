@@ -149,7 +149,7 @@ impl Class {
     }
 
     fn header(flags: u16, name: &str, parent: Option<&str>) -> Self {
-        let mut pool = Pool::default();
+        let mut pool = Pool::new();
         Self {
             flags,
             name: name.into(),
@@ -453,7 +453,14 @@ impl Class {
         if let Some(error) = self.error {
             return Err(error);
         }
-        let mut bytes = Vec::new();
+        // JVMS §4.1: 24 fixed bytes including all five table counts.
+        let mut bytes = Vec::with_capacity(
+            24 + self.pool.byte_len()
+                + self.interfaces.len() * 2
+                + self.fields.bytes.len()
+                + self.methods.bytes.len()
+                + self.attributes.bytes.len(),
+        );
         u4(&mut bytes, 0xcafe_babe);
         u2(&mut bytes, 0);
         u2(&mut bytes, 69);
