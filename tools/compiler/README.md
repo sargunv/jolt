@@ -14,6 +14,7 @@ mise run compiler:parity --suite langtools-multi
 mise run compiler:parity --suite library --case slf4j
 mise run compiler:parity --suite library --case guava
 mise run compiler:parity --suite library --case spring-combined
+mise run compiler:parity --suite clients
 ```
 
 The default CI suite includes the `parity()` cases in `parity_cases.py` and the
@@ -36,8 +37,16 @@ lexical binding generators. `local` and `all` use the semantic suite selections
 below. `all` also includes the extended parity cases. `langtools-compile`,
 `langtools-main` and `langtools-multi` use the
 [OpenJDK source selectors](langtools.md) separately and record every excluded
-path and reason. All parity suites are compile-only. Use the semantic suite for
-client compilation, JVM verification and execution.
+path and reason.
+
+The separate `clients` suite selects [local clients](clients/) by library name
+or glob. Two fresh javac builds of each pinned library must match. Both
+compilers then compile the client against the first build with the same
+dependencies on the classpath. Each `client/<library>` report includes both
+library builds. The totals count only client outputs. All parity suites are
+compile-only. Run the [client execution suite](#running-library-clients) for JVM
+verification and execution across all four combinations of library and client
+compilers.
 
 The [source and license inventory](../../licenses/openjdk/README.md) identifies
 the compiler source. The runner checks the JDK release fields and a digest over

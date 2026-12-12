@@ -18,6 +18,7 @@ from zipfile import ZipFile
 
 import oracle
 from cases import ROOT, Case, core
+from clients import CLIENTS, client_case
 from langtools_inputs import SHA256, TAG, URL, digest, extract, inventory
 from parity_cases import extended, parity
 
@@ -224,49 +225,73 @@ def explain(root, name, mismatch):
             )
 
 
-def check(case, root, jolt):
-    report = {"name": case.name, "expected_error": case.error, "runs": {}}
-    runs = report["runs"]
+def inputs(root, cp, mp):
+    return {
+        "sources": manifest(root / "src"),
+        "classpath": dependencies(cp),
+        "module_path": dependencies(mp),
+    }
+
+
+def reference(case, root, report):
+    files = oracle.write_sources(root / "src", case.sources)
+    cp, mp, _ = oracle.dependency_paths(case, root)
+    runs = report["runs"] = {}
+    report["inputs"] = inputs(root, cp, mp)
+    runs["javac"] = ref = compile_once(root / "javac", None, files, cp, mp)
+    runs["repeat"] = compile_once(root / "repeat", None, files, cp, mp)
+    if mismatch := compare(root, runs, "repeat"):
+        report["unstable_reference"] = mismatch
+        explain(root, "repeat", mismatch)
+        raise ValueError("repeated javac builds differ")
+    errors = [
+        d["key"]
+        for d in ref["diagnostics"]
+        if d["key"].startswith("compiler.err.")
+    ]
+    if case.error:
+        if ref["exit"] != 1 or errors[:1] != ["compiler.err." + case.error]:
+            raise ValueError(
+                f"expected javac rejection {case.error}, got exit {ref['exit']} and {errors}"
+            )
+    elif (
+        ref["exit"]
+        or errors
+        or not any(p.endswith(".class") for p in ref["outputs"])
+    ):
+        raise ValueError("positive fixture failed or emitted no classes")
+
+    return files, cp, mp
+
+
+def check(case, root, jolt, *, client):
+    report = {"name": case.name, "expected_error": case.error}
     try:
-        files = oracle.write_sources(root / "src", case.sources)
-        cp, mp, _ = oracle.dependency_paths(case, root)
+        if client:
+            report["name"] = f"client/{case.name}"
+            library = report["library"] = {"name": case.name}
+            build = root / "library"
+            _, cp, mp = reference(case, build, library)
+            if inputs(build, cp, mp) != library["inputs"]:
+                raise ValueError("library inputs changed")
+            case = Case(
+                report["name"],
+                {"Client.java": case.client},
+                main=None,
+                classpath=(
+                    build / "javac/out",
+                    *case.classpath,
+                    *case.module_path,
+                ),
+            )
 
-        def inputs():
-            return {
-                "sources": manifest(root / "src"),
-                "classpath": dependencies(cp),
-                "module_path": dependencies(mp),
-            }
-
-        report["inputs"] = inputs()
-        runs["javac"] = ref = compile_once(root / "javac", None, files, cp, mp)
-        runs["repeat"] = compile_once(root / "repeat", None, files, cp, mp)
-        if mismatch := compare(root, runs, "repeat"):
-            report["unstable_reference"] = mismatch
-            explain(root, "repeat", mismatch)
-            raise ValueError("repeated javac builds differ")
-        errors = [
-            d["key"]
-            for d in ref["diagnostics"]
-            if d["key"].startswith("compiler.err.")
-        ]
-        if case.error:
-            if ref["exit"] != 1 or errors[:1] != ["compiler.err." + case.error]:
-                raise ValueError(
-                    f"expected javac rejection {case.error}, got exit {ref['exit']} and {errors}"
-                )
-        elif (
-            ref["exit"]
-            or errors
-            or not any(p.endswith(".class") for p in ref["outputs"])
-        ):
-            raise ValueError("positive fixture failed or emitted no classes")
-
+        files, cp, mp = reference(case, root, report)
+        runs = report["runs"]
         runs["candidate"] = compile_once(
             root / "candidate", jolt, files, cp, mp
         )
         report["differences"] = compare(root, runs, "candidate")
-        if inputs() != report["inputs"]:
+        if inputs(root, cp, mp) != report["inputs"]:
             raise ValueError("compiler inputs changed")
         explain(root, "candidate", report["differences"])
         report["status"] = "different" if report["differences"] else "identical"
@@ -362,6 +387,7 @@ def main():
             "integration",
             "spring",
             "library",
+            "clients",
             "all",
         ],
     )
@@ -407,7 +433,13 @@ def main():
         "cases": {},
     }
 
-    if args.suite.startswith("langtools-"):
+    if args.suite == "clients":
+        cases = [
+            client_case(name)
+            for name in CLIENTS
+            if fnmatchcase(name, args.case)
+        ]
+    elif args.suite.startswith("langtools-"):
         cases, summary["langtools"] = upstream(
             work, args.suite.removeprefix("langtools-"), args.case
         )
@@ -428,7 +460,7 @@ def main():
         index, case = item
         root = work / str(index)
         root.mkdir()
-        report = check(case, root, jolt)
+        report = check(case, root, jolt, client=args.suite == "clients")
         (root / "case.json").write_text(
             json.dumps(report, indent=2), encoding="utf-8"
         )

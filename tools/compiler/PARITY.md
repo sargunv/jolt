@@ -23,6 +23,7 @@ harness failures.
 | SLF4J API 2.0.17, 47 sources       |         1/1 |            53 |        53 |       0 |       0 |
 | Guava 33.4.8-jre, 615 sources      |         0/1 |         1,914 |     1,721 |     193 |       0 |
 | Spring combined, 1,325 sources     |         0/1 |         1,758 |     1,329 |     429 |       0 |
+| Library clients                    |       31/33 |            62 |        60 |       2 |       0 |
 
 The default selection includes all of core and 36 rejected programs. The
 diagnostic streams match on 158 displayed errors, 54 warnings and 30 notes. One
@@ -64,6 +65,9 @@ reviewed set. These counts measure behavior separately from byte equality.
   named by selected actions. The report records the reason for each path. All 30
   acceptance decisions and output paths agree. Thirteen rejected batches have
   different diagnostic streams. All 80 generated class files match.
+- All 33 clients match on diagnostics and output paths. The Guava and JavaPoet
+  clients differ in the instantiated functional interface descriptors for
+  lambdas and method references.
 - SLF4J matches on all files and all nine warnings. Guava's 46 warnings and four
   notes match. All 13 Guava and 11 Spring switch mapping classes match javac.
   Differences in the libraries include the source positions of annotated field

@@ -55,10 +55,14 @@ CLIENTS = {
 }
 
 
-def check(name, work, jolt):
+def client_case(name):
     main = CLIENTS[name]
     client = (HERE / "clients" / f"{main}.java").read_text(encoding="utf-8")
-    case = replace(next(library(name)), main=main, client=client)
+    return replace(next(library(name)), main=main, client=client)
+
+
+def check(name, work, jolt):
+    case = client_case(name)
     root = work / name
     try:
         status, detail = compare(case, root, work, jolt)
