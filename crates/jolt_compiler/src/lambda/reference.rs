@@ -365,7 +365,10 @@ impl<'s> Body<'s, '_, '_> {
                 crate::inner::check_qualifier(&mut self.code);
                 Ok((ty, Binding::Bound))
             }
-            Receiver::Super => Ok((self.this_type(&self.class.name), Binding::Super)),
+            Receiver::Super => {
+                self.load_this(at)?;
+                Ok((self.this_type(&self.class.name), Binding::Super))
+            }
             Receiver::OuterSuper { outer, .. } => Ok((self.this_type(&outer), Binding::Super)),
             Receiver::InterfaceSuper(owner) => Ok((Ty::Class(owner), Binding::InterfaceSuper)),
             _ => Err(unsupported(at, "method reference receiver")),

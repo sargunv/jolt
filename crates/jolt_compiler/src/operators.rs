@@ -32,7 +32,13 @@ use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
 use std::borrow::Cow;
 
-use crate::{Node, Required, Result, body::Body, error, types::Ty};
+use crate::{
+    Node, Required, Result,
+    body::Body,
+    constants::{self, Immediate},
+    error,
+    types::Ty,
+};
 
 impl<'s> Body<'s, '_, '_> {
     /// Retain the arguments of the first bound when comparing a type
@@ -138,12 +144,6 @@ impl<'s> Body<'s, '_, '_> {
     pub(super) fn cast(&mut self, from: &Ty, to: &Ty, at: Node<'_>) -> Result<()> {
         if from.numeric() && to.numeric() {
             from.convert(to, &mut self.code);
-            match to {
-                Ty::Byte => self.code.emit(Op::I2B),
-                Ty::Char => self.code.emit(Op::I2C),
-                Ty::Short => self.code.emit(Op::I2S),
-                _ => (),
-            }
         } else if from.kind() == Kind::Ref && to.kind() == Kind::Ref {
             let source = self.cast_bound(from, at)?;
             let target = self.cast_bound(to, at)?;
@@ -223,6 +223,12 @@ impl<'s> Body<'s, '_, '_> {
         let at = b.syntax();
         let op = &*j::lexical_text(b.operator().at(at)?);
         if matches!(op, "&&" | "||") {
+            // Lower.visitBinary replaces a constant left operand with
+            // the right-hand tree when evaluation always continues.
+            if self.constant_boolean(b.left().at(at)?)? == Some(op == "&&") {
+                self.expect(b.right().at(at)?, &Ty::Boolean)?;
+                return Ok(Ty::Boolean);
+            }
             return self.boolean_value(j::Expression::BinaryExpression(b));
         }
         let (ty, value) = self.binary_chain(b, true)?;
@@ -230,10 +236,9 @@ impl<'s> Body<'s, '_, '_> {
         Ok(ty)
     }
 
-    pub(super) fn binary_left(&mut self, b: j::BinaryExpression<'s>) -> Result<Ty> {
-        let (ty, value) = self.binary_chain(b, false)?;
-        value.load(&mut self.code);
-        Ok(ty)
+    pub(super) fn binary_condition(&mut self, op: &str, b: j::BinaryExpression<'s>) -> Result<C> {
+        let (left, value) = self.binary_chain(b, false)?;
+        self.compare(&left, value, op, b)
     }
 
     fn binary_chain(
@@ -254,18 +259,12 @@ impl<'s> Body<'s, '_, '_> {
             spine.push(inner);
             l = inner.left().at(at)?;
         }
-        let prefix =
-            if spine.is_empty() && include_root && j::lexical_text(b.operator().at(at)?) == "+" {
-                crate::constants::expression(self, l)?
-            } else {
-                crate::constants::prefix(self, l, &mut spine)?
-            };
-        let (mut left, mut value) = if let Some((ty, value)) = prefix {
-            (ty, Pending::Constant(value))
+        let (mut left, mut value) = if let Some(item) = constants::prefix(self, l, &mut spine)? {
+            (item.ty.clone(), Pending::Constant(item))
         } else if crate::body::null_arm(l) {
             (Ty::Null, Pending::Null)
         } else {
-            (self.expr(l)?, Pending::Stack)
+            (self.dynamic_expr(l)?, Pending::Stack)
         };
         for inner in spine.into_iter().rev().chain(include_root.then_some(b)) {
             let at = inner.syntax();
@@ -273,8 +272,7 @@ impl<'s> Body<'s, '_, '_> {
             if op == "+" {
                 (left, value) = self.add(&left, value, inner.right().at(at)?, at)?;
             } else {
-                value.load(&mut self.code);
-                left = self.binary_value(&left, &op, inner)?;
+                left = self.binary_value(&left, value, &op, inner)?;
                 value = Pending::Stack;
             }
         }
@@ -303,36 +301,10 @@ impl<'s> Body<'s, '_, '_> {
         // A parenthesized addition can be numeric or a nested string
         // concatenation. Only the latter contributes its individual terms.
         let rhs = unparenthesized(rhs)?;
-        let (right, right_value, mut fragment) = if let j::Expression::BinaryExpression(b) = rhs
-            && j::lexical_text(b.operator().at(at)?) == "+"
-            && crate::constants::expression(self, rhs)?.is_none()
-        {
-            let outer = std::mem::take(&mut self.code);
-            let (ty, pending) =
-                self.nested_expression(rhs.syntax(), |body| body.binary_chain(b, true))?;
-            (ty, pending, std::mem::replace(&mut self.code, outer))
-        } else {
-            let (ty, fragment) = self.fragment(rhs)?;
-            let pending = if is_string(left) || is_string(&ty) {
-                if crate::body::null_arm(rhs) {
-                    Pending::Null
-                } else if let Some((_, value)) = crate::constants::expression(self, rhs)? {
-                    Pending::Constant(value)
-                } else {
-                    Pending::Stack
-                }
-            } else {
-                Pending::Stack
-            };
-            (ty, pending, fragment)
-        };
+        let (right, right_value, fragment) = self.right_operand(rhs, true)?;
         if !is_string(left) && !is_string(&right) {
-            value.load(&mut self.code);
-            right_value.load(&mut fragment);
-            return Ok((
-                self.combine(left, "+", &right, fragment, at)?,
-                Pending::Stack,
-            ));
+            let ty = self.combine((left, value), "+", (&right, right_value, fragment), at)?;
+            return Ok((ty, Pending::Stack));
         }
         if left == &Ty::Void || right == Ty::Void {
             return Err(error(at, "void in string concatenation"));
@@ -348,9 +320,51 @@ impl<'s> Body<'s, '_, '_> {
         Ok((Ty::string(), Pending::Concat(args)))
     }
 
-    fn binary_value(&mut self, left: &Ty, op: &str, b: j::BinaryExpression<'s>) -> Result<Ty> {
+    /// The RHS is evaluated in its own fragment. Its type determines
+    /// the conversion to insert before it, on the left operand.
+    fn right_operand(
+        &mut self,
+        rhs: j::Expression<'s>,
+        concat: bool,
+    ) -> Result<(Ty, Pending, Code)> {
+        if let Some(item) = constants::immediate(self, rhs)? {
+            return Ok((item.ty.clone(), Pending::Constant(item), Code::new()));
+        }
+        if crate::body::null_arm(rhs) {
+            return Ok((Ty::Null, Pending::Null, Code::new()));
+        }
+        let outer = std::mem::take(&mut self.code);
+        let (ty, pending) = if concat
+            && let j::Expression::BinaryExpression(b) = rhs
+            && j::lexical_text(b.operator().at(b.syntax())?) == "+"
+        {
+            self.nested_expression(rhs.syntax(), |body| body.binary_chain(b, true))?
+        } else {
+            (self.dynamic_expr(rhs)?, Pending::Stack)
+        };
+        Ok((ty, pending, std::mem::replace(&mut self.code, outer)))
+    }
+
+    pub(super) fn compound(
+        &mut self,
+        left: &Ty,
+        op: &str,
+        rhs: j::Expression<'s>,
+        at: Node<'_>,
+    ) -> Result<Ty> {
+        let (right, value, code) = self.right_operand(rhs, false)?;
+        self.combine((left, Pending::Stack), op, (&right, value, code), at)
+    }
+
+    fn binary_value(
+        &mut self,
+        left: &Ty,
+        value: Pending,
+        op: &str,
+        b: j::BinaryExpression<'s>,
+    ) -> Result<Ty> {
         if comparison(op) {
-            let condition = self.compare(left, op, b)?;
+            let condition = self.compare(left, value, op, b)?;
             // CondItem.load branches to false and falls through to true.
             let no = self.code.label();
             let done = self.code.label();
@@ -363,18 +377,25 @@ impl<'s> Body<'s, '_, '_> {
             return Ok(Ty::Boolean);
         }
         let at = b.syntax();
-        let (right, fragment) = self.fragment(b.right().at(at)?)?;
-        self.combine(left, op, &right, fragment, at)
+        let (right, rv, fragment) = self.right_operand(b.right().at(at)?, false)?;
+        self.combine((left, value), op, (&right, rv, fragment), at)
     }
 
     /// Gen.completeBinop leaves a comparison as a pending branch. Only a
     /// use as a value needs to materialize the two boolean constants.
-    pub(super) fn compare(&mut self, l: &Ty, op: &str, b: j::BinaryExpression<'s>) -> Result<C> {
-        let at = b.syntax();
-        let rhs = b.right().at(at)?;
+    fn compare(
+        &mut self,
+        l: &Ty,
+        lv: Pending,
+        op: &str,
+        binary: j::BinaryExpression<'s>,
+    ) -> Result<C> {
+        let at = binary.syntax();
+        let rhs = binary.right().at(at)?;
         let eq = matches!(op, "==" | "!=");
         if eq && l.kind() == Kind::Ref && crate::body::null_arm(rhs) {
             self.symbols.check_cast(l, &Ty::Null, at)?;
+            lv.load(&mut self.code);
             return Ok(if op == "==" { C::Null } else { C::NonNull });
         }
         let (unary, binary) = match op {
@@ -385,40 +406,39 @@ impl<'s> Body<'s, '_, '_> {
             "<=" => (C::Le, C::IntLe),
             _ => (C::Ge, C::IntGe),
         };
-        let (r, mut fragment) = if let Some((ty, value)) = crate::constants::expression(self, rhs)?
-        {
-            let plain = l.primitive().unwrap_or_else(|| l.clone());
-            if plain.kind() == Kind::Int
-                && matches!(value, jolt_classpath::Constant::Integer(0))
-                && ((plain.numeric() && ty.numeric())
-                    || (eq && plain == Ty::Boolean && ty == Ty::Boolean))
-            {
-                l.unbox(&mut self.code);
-                return Ok(unary);
-            }
-            let mut code = Code::new();
-            code.constant(crate::literals::constant(&value));
-            (ty, code)
-        } else {
-            self.fragment(rhs)?
-        };
+        let (r, rv, fragment) = self.right_operand(rhs, false)?;
         if eq && l.kind() == Kind::Ref && r.kind() == Kind::Ref {
             let left = self.cast_bound(l, at)?;
             let right = self.cast_bound(&r, at)?;
             self.symbols.check_cast(&left, &right, at)?;
+            lv.load(&mut self.code);
             self.code.append(fragment);
+            rv.load(&mut self.code);
             return Ok(if op == "==" { C::RefEq } else { C::RefNe });
         }
-        let l = l.unbox(&mut self.code);
-        let r = r.unbox(&mut fragment);
-        let ty = if eq && l == Ty::Boolean && r == l {
+        let left = l.primitive();
+        let right = r.primitive();
+        let x = left.as_ref().unwrap_or(l);
+        let y = right.as_ref().unwrap_or(&r);
+        let ty = if eq && x == &Ty::Boolean && x == y {
             Ty::Boolean
         } else {
-            l.promote(&r, at)?
+            x.promote(y, at)?
         };
-        l.convert(&ty, &mut self.code);
+        lv.adapt(l, &ty, &mut self.code);
+        if ty.kind() == Kind::Int
+            && matches!(
+                rv,
+                Pending::Constant(Immediate {
+                    value: Constant::Integer(0),
+                    ..
+                })
+            )
+        {
+            return Ok(unary);
+        }
         self.code.append(fragment);
-        r.convert(&ty, &mut self.code);
+        rv.adapt(&r, &ty, &mut self.code);
         let lower = matches!(op, "<" | "<=");
         self.code.emit(match ty {
             Ty::Double => {
@@ -441,35 +461,31 @@ impl<'s> Body<'s, '_, '_> {
         Ok(unary)
     }
 
-    pub(super) fn combine(
+    fn combine(
         &mut self,
-        l: &Ty,
+        (l, lv): (&Ty, Pending),
         op: &str,
-        r: &Ty,
-        fragment: Code,
+        (r, rv, fragment): (&Ty, Pending, Code),
         at: Node<'_>,
     ) -> Result<Ty> {
-        let mut fragment = fragment;
-        let l = &l.unbox(&mut self.code);
-        let r = &r.unbox(&mut fragment);
-        if matches!(op, "<<" | ">>" | ">>>") {
-            if !l.integral() || !r.integral() {
+        let left = l.primitive();
+        let right = r.primitive();
+        let x = left.as_ref().unwrap_or(l);
+        let y = right.as_ref().unwrap_or(r);
+        let shift = matches!(op, "<<" | ">>" | ">>>");
+        let ty = if shift {
+            if !x.integral() || !y.integral() {
                 return Err(error(at, "shift requires integers"));
             }
-            self.code.append(fragment);
-            r.convert(&Ty::Int, &mut self.code);
-            let ty = l.promote(&Ty::Int, at)?;
-            self.code.emit(arithmetic(&ty, op, at)?);
-            return Ok(ty);
-        }
-        let ty = if l == &Ty::Boolean && r == l && matches!(op, "&" | "|" | "^") {
+            x.promote(&Ty::Int, at)?
+        } else if x == &Ty::Boolean && y == x && matches!(op, "&" | "|" | "^") {
             Ty::Boolean
         } else {
-            l.promote(r, at)?
+            x.promote(y, at)?
         };
-        l.convert(&ty, &mut self.code);
+        lv.adapt(l, &ty, &mut self.code);
         self.code.append(fragment);
-        r.convert(&ty, &mut self.code);
+        rv.adapt(r, if shift { &Ty::Int } else { &ty }, &mut self.code);
         self.code.emit(arithmetic(&ty, op, at)?);
         Ok(ty)
     }
@@ -483,7 +499,7 @@ fn is_string(ty: &Ty) -> bool {
     matches!(ty, Ty::Class(name) if name == "java/lang/String")
 }
 
-fn unparenthesized(mut expr: j::Expression<'_>) -> Result<j::Expression<'_>> {
+pub(super) fn unparenthesized(mut expr: j::Expression<'_>) -> Result<j::Expression<'_>> {
     while let j::Expression::ParenthesizedExpression(p) = expr {
         expr = p.expression().at(p.syntax())?;
     }
@@ -495,7 +511,7 @@ fn unparenthesized(mut expr: j::Expression<'_>) -> Result<j::Expression<'_>> {
 enum Pending {
     Stack,
     Null,
-    Constant(Constant),
+    Constant(Immediate),
     Concat(Vec<Argument>),
 }
 
@@ -504,8 +520,17 @@ impl Pending {
         match self {
             Self::Stack => (),
             Self::Null => code.emit(Op::AConstNull),
-            Self::Constant(c) => code.constant(crate::literals::constant(&c)),
+            Self::Constant(c) => c.load(code),
             Self::Concat(args) => emit_concat(code, args),
+        }
+    }
+
+    fn adapt(self, from: &Ty, to: &Ty, code: &mut Code) {
+        if let Self::Constant(item) = self {
+            from.adapt_item(Some(item), to, code);
+        } else {
+            self.load(code);
+            from.adapt(to, code);
         }
     }
 
@@ -519,7 +544,7 @@ impl Pending {
         let text = match self {
             Self::Stack => None,
             Self::Null => Some("null".encode_utf16().collect()),
-            Self::Constant(c) => Some(crate::constants::text((ty.clone(), c)).at(at)?),
+            Self::Constant(c) => Some(constants::text((c.ty, c.value)).at(at)?),
             Self::Concat(mut nested) => {
                 // A grouped RHS was lowered in its own fragment. Its
                 // leftmost value belongs just before the remaining terms.
@@ -593,7 +618,7 @@ fn emit_concat(code: &mut Code, args: Vec<Argument>) {
     }
 }
 
-fn arithmetic(ty: &Ty, op: &str, at: Node<'_>) -> Result<Op> {
+pub(super) fn arithmetic(ty: &Ty, op: &str, at: Node<'_>) -> Result<Op> {
     let options = match op {
         "+" => [Op::IAdd, Op::LAdd, Op::FAdd, Op::DAdd],
         "-" => [Op::ISub, Op::LSub, Op::FSub, Op::DSub],

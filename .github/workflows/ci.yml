@@ -32,7 +32,7 @@ jobs:
         run: MISE_NO_HOOKS=1 mise install --force rust
       - run: mise run check
       - run: mise run test
-      - run: mise run compiler:parity
+      - run: mise run compiler:parity --count 512
       - run: mise run compiler:enum-switch
       - run: mise run compiler:oracle --suite local
       - run: mise run compiler:modules

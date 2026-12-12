@@ -213,25 +213,33 @@ readability and exports.
    read that requires a variable to be effectively final. Even if a later write
    breaks that requirement, the diagnostic points to the read. Argument
    fragments preserve evaluation order while overload resolution chooses
-   conversions. Named transfers to an enclosing statement run intervening
-   cleanup code. Generic signatures describe source types. Descriptors describe
-   the types used at JVM linkage.
-5. **Generate method code.** `jolt_classfile` propagates stack and local types
-   through each method, resolves branch targets and encodes the instructions. A
-   comparison can branch directly or produce a boolean value. The constant pool
-   assigns an index on first reference, then processes that entry's dependencies
-   in FIFO order. Equal strings share one entry in modified UTF-8, including
-   isolated UTF-16 surrogates.
+   conversions. A folded primitive retains its value until the target type
+   determines which constant to load. Constant locals retain their lexical
+   bindings without consuming JVM slots. Named transfers to an enclosing
+   statement run intervening cleanup code. Generic signatures describe source
+   types. Descriptors describe the types used at JVM linkage.
+5. **Generate method code.** The compiler records references from static
+   constant initializers in declaration order and from conditions removed by
+   lowering in reverse translation order. Other folded expressions contribute
+   their references when the method loads the value. `jolt_classfile` propagates
+   stack and local types through each method, resolves branch targets and
+   encodes the instructions. A comparison can branch directly or produce a
+   boolean value. The constant pool assigns an index on first reference, then
+   processes that entry's dependencies in FIFO order. Equal strings share one
+   entry in modified UTF-8, including isolated UTF-16 surrogates.
 6. **Write class files.** The writer enters class headers, fields, methods and
    attributes after instruction references. It writes compressed stack maps and
    line numbers with the corresponding method. Generation order and declaration
    order can differ. For example, the implicit canonical constructor of a record
    generates code first, while source constructors precede it in the class file.
-   The CLI starts writing only after every class has assembled successfully.
-   Batches of at least 32 class files use up to four writers. Each creates files
-   exclusively. If an output already exists, the workers finish before the CLI
-   writes the batch in order. This serializes writes through aliases on
-   case-insensitive filesystems.
+   Ordinary lambda methods share a counter per source method name, including
+   overloads. Their bodies finish from the inside out and enter the class in
+   reverse completion order. The static initializer follows them. The CLI starts
+   writing only after every class has assembled successfully. Batches of at
+   least 32 class files use up to four writers. Each creates files exclusively.
+   If an output already exists, the workers finish before the CLI writes the
+   batch in order. This serializes writes through aliases on case-insensitive
+   filesystems.
 
 ## Coverage and limits
 
@@ -245,10 +253,17 @@ as the first JVM argument. Class files retain the nesting chain, including
 intermediate member types. A local type's simple name is visible from its
 declaration to the end of its block. Local and anonymous classes can capture
 effectively final variables from enclosing methods. The JVM receives captured
-values as extra constructor arguments. Class files record the enclosing method
-or constructor for reflection. An anonymous class can declare member types. When
-multiple constructors run the same field initializer, they allocate the same
-anonymous class and evaluate its arguments and captures independently.
+values as extra constructor arguments. Immediately before `super()`, a
+constructor stores the captures. If it takes an enclosing instance, it also
+checks that instance for null and stores it if needed. A delegating constructor
+forwards the arguments instead. Class files record the enclosing method or
+constructor for reflection. The `MethodParameters` attribute of an anonymous
+constructor omits `final` on parameters it forwards to the superclass
+constructor.
+
+An anonymous class can declare member types. When multiple constructors run the
+same field initializer, they allocate the same anonymous class and evaluate its
+arguments and captures independently.
 
 A constructor reference such as `Local::new` captures the values the local class
 needs when the reference is created. The JVM passes bound values to a method

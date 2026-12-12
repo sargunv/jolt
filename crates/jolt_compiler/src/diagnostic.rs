@@ -74,6 +74,7 @@ pub(super) enum Detail {
         lossy: bool,
     },
     MissingReturn,
+    StringLimit,
     Expected(&'static str),
     IllegalStartOfExpression,
     PrematureEof,
@@ -106,6 +107,7 @@ impl fmt::Display for Detail {
                 )
             }
             Self::MissingReturn => f.write_str("compiler.err.missing.ret.stmt"),
+            Self::StringLimit => f.write_str("compiler.err.limit.string"),
             Self::Expected(token) => write!(f, "compiler.err.expected: '{token}'"),
             Self::IllegalStartOfExpression => f.write_str("compiler.err.illegal.start.of.expr"),
             Self::PrematureEof => f.write_str("compiler.err.premature.eof"),

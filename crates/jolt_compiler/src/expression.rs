@@ -32,6 +32,7 @@ mod arguments;
 use crate::{
     Node, Required, Result,
     body::{Assignment, Body, ConditionalContext},
+    constants::{self, Immediate},
     control::SwitchResult,
     error, feature,
     generics::Inference,
@@ -195,12 +196,22 @@ impl<'s> Body<'s, '_, '_> {
     }
 
     fn lower(&mut self, expr: j::Expression<'s>, keep: bool) -> Result<Ty> {
-        use j::Expression as E;
-        let at = expr.syntax();
-        if let Some((ty, v)) = crate::constants::expression(self, expr)? {
-            self.code.constant(literals::constant(&v));
+        if let Some(item) = crate::constants::immediate(self, expr)? {
+            let ty = item.ty.clone();
+            item.load(&mut self.code);
             return Ok(ty);
         }
+        self.lower_dynamic(expr, keep)
+    }
+
+    /// Lower an expression already determined not to be an immediate.
+    pub(super) fn dynamic_expr(&mut self, expr: j::Expression<'s>) -> Result<Ty> {
+        self.nested_expression(expr.syntax(), |body| body.lower_dynamic(expr, true))
+    }
+
+    fn lower_dynamic(&mut self, expr: j::Expression<'s>, keep: bool) -> Result<Ty> {
+        use j::Expression as E;
+        let at = expr.syntax();
         match expr {
             E::LambdaExpression(_) | E::MethodReferenceExpression(_) => {
                 Err(error(at, "functional expression requires a target type"))
@@ -289,8 +300,7 @@ impl<'s> Body<'s, '_, '_> {
             let result = if op == "+=" {
                 self.add_assign(&ty, rhs, at)?
             } else {
-                let (right, fragment) = self.fragment(rhs)?;
-                self.combine(&ty, op.trim_end_matches('='), &right, fragment, at)?
+                self.compound(&ty, op.trim_end_matches('='), rhs, at)?
             };
             self.cast(&result, &ty, at)?;
         }
@@ -329,12 +339,9 @@ impl<'s> Body<'s, '_, '_> {
             // of the converted value, as javac does for numeric casts.
             if from.kind() == Kind::Ref && target.kind() == Kind::Ref {
                 self.annotate_type(at, ty, TypeTarget::Cast(0))?;
-                // null is assignment-compatible with every reference. Keep
-                // its annotated downcast from Object as an instruction.
-                if from == Ty::Null
-                    && target.class_name() != Some("java/lang/Object")
-                    && self.class.unit.lexical.annotated.contains(&at.id())
-                {
+                // Gen.visitTypeCast treats the null literal as Object when
+                // deciding whether an explicit cast needs an instruction.
+                if from == Ty::Null && target.class_name() != Some("java/lang/Object") {
                     self.code
                         .checkcast(target.class_name().unwrap_or(&target.descriptor()));
                 } else {
@@ -519,7 +526,8 @@ impl<'s> Body<'s, '_, '_> {
         expr: j::Expression<'s>,
         target: &Ty,
     ) -> Result<Ty> {
-        let ty = self.operand(expr, Some(target))?.ty;
+        let (operand, item) = self.deferred_operand(expr, Some(target))?;
+        let ty = operand.ty;
         let at = expr.syntax();
         let converts = if matches!(ty, Ty::Variable(..)) && !target.arguments().is_empty() {
             self.variable_assignment(&ty, target, at)?
@@ -527,7 +535,7 @@ impl<'s> Body<'s, '_, '_> {
             self.symbols.convertible(&ty, target, at)?
         };
         if converts {
-            ty.adapt(target, &mut self.code);
+            ty.adapt_item(item, target, &mut self.code);
             return Ok(ty);
         }
         if self.secondary_assignment(&ty, target, at)? {
@@ -535,14 +543,12 @@ impl<'s> Body<'s, '_, '_> {
             return Ok(ty);
         }
         // JLS §5.2 allows representable integer constants to narrow before
-        // boxing in assignment contexts. The value already fits on the stack.
+        // boxing in assignment contexts.
         let boxed = target.primitive().filter(|t| {
             matches!(target, Ty::Class(_)) && matches!(t, Ty::Byte | Ty::Short | Ty::Char)
         });
         let narrowed = boxed.as_ref().unwrap_or(target);
-        if !crate::constants::expression(self, expr)?
-            .is_some_and(|value| crate::constants::fits(&value, narrowed))
-        {
+        if !item.as_ref().is_some_and(|item| item.fits(narrowed)) {
             return Err(
                 error(at, format!("cannot convert {ty} to {target}")).with_detail(
                     crate::diagnostic::Detail::Incompatible {
@@ -553,7 +559,7 @@ impl<'s> Body<'s, '_, '_> {
                 ),
             );
         }
-        narrowed.adapt(target, &mut self.code);
+        narrowed.adapt_item(item, target, &mut self.code);
         Ok(ty)
     }
 
@@ -635,7 +641,7 @@ impl<'s> Body<'s, '_, '_> {
         }
     }
 
-    pub(super) fn load_this(&mut self, at: Node<'_>) -> Result<()> {
+    pub(super) fn check_this(&self, at: Node<'_>) -> Result<()> {
         if self.early_receiver() {
             return Err(error(
                 at,
@@ -645,6 +651,11 @@ impl<'s> Body<'s, '_, '_> {
         if self.is_static() {
             return Err(error(at, "instance member in static context"));
         }
+        Ok(())
+    }
+
+    pub(super) fn load_this(&mut self, at: Node<'_>) -> Result<()> {
+        self.check_this(at)?;
         self.code.load(Kind::Ref, 0);
         Ok(())
     }
@@ -828,12 +839,12 @@ impl<'s> Body<'s, '_, '_> {
             ));
         }
         match (receiver, member.member.access & access::STATIC != 0) {
-            (Receiver::Implicit, false) => self.load_this(at)?,
+            (Receiver::Implicit | Receiver::Super, false) => self.load_this(at)?,
             (Receiver::Enclosing(owner), false) => self.load_outer(owner, at)?,
             (Receiver::Type(_) | Receiver::TypeVariable(..), false) => {
                 return Err(error(at, "instance member requires an object"));
             }
-            (Receiver::Value(_) | Receiver::Super | Receiver::OuterSuper { .. }, true) => {
+            (Receiver::Value(_) | Receiver::OuterSuper { .. }, true) => {
                 self.code.emit(Op::Pop);
             }
             _ => (),
@@ -1111,7 +1122,11 @@ impl<'s> Body<'s, '_, '_> {
             Place::Capture(i) => self.load_capture(*i, at)?,
             Place::Local(i) => {
                 let slot = self.read_local(*i, at)?;
-                self.code.load(ty.kind(), slot);
+                if let Some(value) = &self.locals[*i].constant {
+                    self.code.constant(crate::literals::constant(value));
+                } else {
+                    self.code.load(ty.kind(), slot);
+                }
             }
             Place::Field(r, _, accessor) => {
                 let is_static = r.member.access & access::STATIC != 0;
@@ -1343,9 +1358,19 @@ impl<'s> Body<'s, '_, '_> {
         if update == Update::Postfix {
             self.duplicate(&place, &ty);
         }
-        let mut one = Code::new();
-        one.int(1);
-        let result = self.combine(&ty, if op == "++" { "+" } else { "-" }, &Ty::Int, one, at)?;
+        let result = numeric.promote(&Ty::Int, at)?;
+        ty.adapt(&result, &mut self.code);
+        self.code.constant(match result {
+            Ty::Double => jolt_classfile::Constant::Double(1.0),
+            Ty::Float => jolt_classfile::Constant::Float(1.0),
+            Ty::Long => jolt_classfile::Constant::Long(1),
+            _ => jolt_classfile::Constant::Int(1),
+        });
+        self.code.emit(crate::operators::arithmetic(
+            &result,
+            if op == "++" { "+" } else { "-" },
+            at,
+        )?);
         // JLS §15.14.2 narrows before boxing, even for Byte and Character.
         self.cast(&result, numeric, at)?;
         numeric.adapt(&ty, &mut self.code);
@@ -1355,17 +1380,39 @@ impl<'s> Body<'s, '_, '_> {
 
     pub(super) fn operand(
         &mut self,
-        mut expr: j::Expression<'s>,
+        expr: j::Expression<'s>,
         target: Option<&Ty>,
     ) -> Result<Operand> {
+        let (operand, item) = self.deferred_operand(expr, target)?;
+        if let Some(value) = item {
+            value.load(&mut self.code);
+        }
+        Ok(operand)
+    }
+
+    pub(super) fn deferred_operand(
+        &mut self,
+        expr: j::Expression<'s>,
+        target: Option<&Ty>,
+    ) -> Result<(Operand, Option<Immediate>)> {
         use j::Expression as E;
-        while let E::ParenthesizedExpression(p) = expr {
-            expr = p.expression().at(p.syntax())?;
+        let expr = crate::operators::unparenthesized(expr)?;
+        if let Some(item) = constants::immediate(self, expr)? {
+            return Ok((
+                Operand {
+                    ty: item.ty.clone(),
+                    generic_result: false,
+                },
+                Some(item),
+            ));
         }
         let at = expr.syntax();
         let ty = match (expr, target) {
             (E::MethodInvocationExpression(m), _) => {
-                return self.nested_expression(at, |body| body.call(m, target));
+                return Ok((
+                    self.nested_expression(at, |body| body.call(m, target))?,
+                    None,
+                ));
             }
             (E::ObjectCreationExpression(o), _) => {
                 self.nested_expression(at, |body| body.create_object(o, target))?
@@ -1387,12 +1434,15 @@ impl<'s> Body<'s, '_, '_> {
                 self.method_reference(reference, target)?;
                 target.clone()
             }
-            _ => self.expr(expr)?,
+            _ => self.dynamic_expr(expr)?,
         };
-        Ok(Operand {
-            ty,
-            generic_result: false,
-        })
+        Ok((
+            Operand {
+                ty,
+                generic_result: false,
+            },
+            None,
+        ))
     }
 
     fn qualified_call<T: Borrow<Ty>>(
@@ -1788,12 +1838,10 @@ impl<'s> Body<'s, '_, '_> {
         let unique = candidates.len() == 1;
         let mut target = None;
         for candidate in candidates {
-            let (params, _) = self.symbols.source_parameters(
-                &candidate.owner,
-                name,
-                &candidate.member.descriptor,
-                at,
-            )?;
+            let descriptor = &candidate.member.descriptor;
+            let (params, _) =
+                self.symbols
+                    .source_parameters(&candidate.owner, name, descriptor, at)?;
             // With more arguments than formals only a spread invocation
             // is possible. Every tail expression targets the same element.
             let spread = candidate.member.access & access::VARARGS != 0
@@ -1810,7 +1858,9 @@ impl<'s> Body<'s, '_, '_> {
                 continue;
             }
             if params[slot].kind() != Kind::Ref {
-                if unique && matches!(arg, j::Expression::MethodInvocationExpression(_)) {
+                let call = matches!(arg, j::Expression::MethodInvocationExpression(_));
+                let conditional = matches!(arg, j::Expression::ConditionalExpression(_));
+                if unique && (call || conditional) {
                     return Ok(Some(params[slot].clone()));
                 }
                 // A primitive competes before boxing, but only at a
@@ -1897,7 +1947,7 @@ pub(super) fn uses_diamond(o: j::ObjectCreationExpression<'_>) -> bool {
 /// Reassemble evaluated fragments in source order after overload resolution
 /// has supplied the invocation conversions and the varargs component type.
 fn convert_arguments(
-    fragments: Vec<Code>,
+    fragments: Vec<arguments::Fragment>,
     types: Vec<Ty>,
     params: Vec<Ty>,
     spread: Option<(usize, Ty)>,
@@ -1907,8 +1957,7 @@ fn convert_arguments(
     let fixed = spread.as_ref().map_or(types.len(), |(start, _)| *start);
     let mut values = fragments.into_iter().zip(types).zip(params);
     for ((fragment, from), to) in values.by_ref().take(fixed) {
-        code.append(fragment);
-        from.adapt(&to, &mut code);
+        fragment.load(&from, &to, &mut code);
     }
     if let Some((_, component)) = spread {
         let length = i32::try_from(values.len()).map_err(|_| error(at, "too many arguments"))?;
@@ -1917,8 +1966,7 @@ fn convert_arguments(
         for (i, ((fragment, from), to)) in (0..length).zip(values) {
             code.emit(Op::Dup);
             code.int(i);
-            code.append(fragment);
-            from.adapt(&to, &mut code);
+            fragment.load(&from, &to, &mut code);
             code.emit(component.array_ops().1);
         }
     }

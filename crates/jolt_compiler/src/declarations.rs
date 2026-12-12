@@ -783,6 +783,7 @@ pub(super) struct Declaration<'s> {
     pub(super) assertions: std::sync::OnceLock<String>,
     pub(super) anonymous: Option<crate::anonymous::Enclosing>,
     pub(super) captures: Vec<crate::anonymous::Capture>,
+    pub constant_refs: Vec<crate::constants::References>,
     pub initializers: Vec<Initializer<'s>>,
     pub(super) field_sites: HashMap<&'s str, (Node<'s>, bool)>,
 }
@@ -918,6 +919,7 @@ impl<'s> Declaration<'s> {
             assertions: std::sync::OnceLock::new(),
             anonymous: None,
             captures: vec![],
+            constant_refs: vec![],
             initializers: vec![],
             field_sites: HashMap::new(),
             finals: vec![],
@@ -1595,9 +1597,6 @@ impl<'s> Declaration<'s> {
             crate::enums::emit_values_array(self, c, &mut out)?;
         }
         let mut lambdas = crate::lambda::Lambdas::default();
-        // Inner constructors need a prefix only known once every method
-        // has been lowered: a method may retain the enclosing instance.
-        let mut constructors = Vec::new();
         let mut initializer = None;
         for m in &self.methods {
             let (code, _) = Body::compile(self, m, symbols, &mut lambdas, None, None)?;
@@ -1605,11 +1604,10 @@ impl<'s> Declaration<'s> {
                 initializer = code;
                 continue;
             }
-            if self.is_inner && m.member.name == "<init>" {
-                constructors.push((m, code.at(m.node)?));
-                continue;
-            }
             let mut attributes = crate::annotations::method(self, m, symbols)?;
+            if self.is_inner && m.member.name == "<init>" {
+                self.inner_parameters(m, &mut attributes)?;
+            }
             let descriptor = if self.header.flags & a::ENUM != 0 {
                 crate::enums::method(m, &mut attributes)?
             } else {
@@ -1643,16 +1641,17 @@ impl<'s> Declaration<'s> {
         } else if is_enum {
             out.order_enum_methods();
         }
-        self.emit_initializer(&mut out, initializer, symbols)?;
         for bridge in &self.bridges {
             bridge.emit(&self.name, self.header.flags, &mut out);
         }
         lambdas.write(&mut out);
+        // Gen.normalizeDefs appends <clinit> after the methods synthesized
+        // by TransTypes and LambdaToMethod.
+        self.emit_initializer(&mut out, initializer, symbols)?;
         self.validate_constructors()?;
         Ok(Lowered {
             decl: self,
             out,
-            constructors,
             generated: first_generated..symbols.generated.len(),
         })
     }
@@ -1663,7 +1662,6 @@ impl<'s> Declaration<'s> {
 pub(super) struct Lowered<'d, 's> {
     decl: &'d Declaration<'s>,
     out: Writer,
-    constructors: Vec<(&'d Method<'s>, jolt_classfile::Code)>,
     generated: std::ops::Range<usize>,
 }
 
@@ -1672,7 +1670,6 @@ impl Lowered<'_, '_> {
         let Self {
             decl,
             mut out,
-            constructors,
             generated,
         } = self;
         decl.check_capture_conflict(symbols)?;
@@ -1680,7 +1677,7 @@ impl Lowered<'_, '_> {
             accessors.emit(&mut out);
         }
         if decl.is_inner {
-            decl.emit_inner(symbols, &mut out, constructors)?;
+            decl.emit_inner(symbols, &mut out)?;
         }
         let members = if symbols.nest_host(&decl.name) == decl.name {
             &symbols.generated[..]
@@ -1688,6 +1685,7 @@ impl Lowered<'_, '_> {
             &symbols.generated[generated]
         };
         decl.emit_nest(symbols, members, &mut out);
+        decl.enter_references(symbols, &mut out);
         let at = decl.header.node;
         let bytes = out
             .finish_with(|name| symbols.member_class(name))

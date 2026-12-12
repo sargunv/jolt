@@ -959,7 +959,8 @@ pub(super) fn constructor(b: &mut Body<'_, '_, '_>) -> Result<Code> {
     let info = b.class.anonymous.as_ref().at(at)?;
     // A qualified superclass receives a dedicated constructor parameter.
     // An unqualified inner superclass uses the lexical enclosing instance.
-    let (params, _) = if qualified(at) {
+    let qualified = qualified(at);
+    let (params, _) = if qualified {
         Ty::method(&info.parent.descriptor, at)?
     } else {
         b.symbols
@@ -969,15 +970,19 @@ pub(super) fn constructor(b: &mut Body<'_, '_, '_>) -> Result<Code> {
     for p in &params {
         b.temp(p, at)?;
     }
-    b.initialize_captures(false)?;
+    b.reserve_captures()?;
+    b.initialize_captures();
     b.before_super = true;
     b.code.load(Kind::Ref, 0);
-    if !qualified(at) {
+    if !qualified {
         b.implicit_outer(&b.class.parent, true, at)?;
     }
     let mut slot = start;
     for p in &params {
         b.code.load(p.kind(), slot);
+        if slot == start && qualified {
+            crate::inner::check_qualifier(&mut b.code);
+        }
         slot += 1 + u16::from(p.wide());
     }
     b.pass_captures(&b.class.parent, at)?;

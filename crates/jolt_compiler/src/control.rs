@@ -1273,13 +1273,14 @@ impl<'s> Body<'s, '_, '_> {
                     j::ResourceVariableType::Type(t) => Some(t),
                     j::ResourceVariableType::Token(_) => None,
                 };
-                self.annotate_variable(
+                let annotations = self.variable_annotations(
                     v.syntax(),
                     v.modifiers(),
                     source,
                     v.dimensions(),
                     jolt_classfile::TypeTarget::Resource(self.next_slot),
                 )?;
+                self.code.annotate(annotations);
                 let name = self.class.unit.text(v.name().at(at)?);
                 let init = v.initializer().at(at)?;
                 match v.r#type().at(at)? {

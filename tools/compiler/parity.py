@@ -17,7 +17,7 @@ from pathlib import Path
 from zipfile import ZipFile
 
 import oracle
-from cases import ROOT, Case, basics, generated
+from cases import ROOT, Case, core
 from langtools_inputs import SHA256, TAG, URL, digest, extract, inventory
 from parity_cases import extended, parity
 
@@ -415,8 +415,7 @@ def main():
         cases = []
         if args.suite == "parity":
             cases.extend(parity())
-            cases.extend(basics())
-            cases.append(generated(args.seed, args.count))
+            cases.extend(core(args.seed, args.count))
         if args.suite in ("extended", "all"):
             cases.extend(extended())
         cases.extend(oracle.selected(args))

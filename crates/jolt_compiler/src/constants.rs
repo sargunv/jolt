@@ -1,10 +1,37 @@
+/*
+ * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! JLS §15.29 compile-time expressions. A failed probe hands the original
 //! tree to normal type checking. Only a complete, well-typed expression may
 //! bypass lowering, since even skipped branches have to type-check.
 use jolt_classfile::access;
 use jolt_classpath::Constant as C;
 use jolt_java_syntax::{self as j, Expression as E};
-use jolt_syntax::AstNode;
+use jolt_syntax::{AstNode, TextSize};
 use std::collections::{HashMap, HashSet};
 
 use crate::{
@@ -32,6 +59,58 @@ struct Field<'a> {
     ty: &'a Ty,
     expression: Option<E<'a>>,
     index: usize,
+    refs: References,
+}
+
+// Lower prepends a condition after translating its selected arm. A
+// nested conditional can share its parent's end position.
+type Position = (TextSize, std::cmp::Reverse<TextSize>);
+pub(super) type Pruned = std::collections::BTreeMap<Position, Vec<String>>;
+
+pub(super) fn position(at: crate::Node<'_>) -> Position {
+    let range = at.text_range();
+    (range.end(), std::cmp::Reverse(range.start()))
+}
+
+/// Gen visits static constant initializers in declaration order, then
+/// Lower's list of pruned trees in reverse translation order. A reference
+/// from a surviving expression enters the pool when its value is loaded.
+#[derive(Default)]
+pub(super) struct References {
+    owners: Vec<String>,
+    pruned: Vec<(Position, Vec<String>)>,
+}
+
+impl References {
+    fn is_empty(&self) -> bool {
+        self.owners.is_empty() && self.pruned.is_empty()
+    }
+    fn prune(&mut self, position: Position, first: usize) {
+        if self.owners.len() > first {
+            self.pruned.push((position, self.owners.split_off(first)));
+        }
+    }
+}
+
+impl Declaration<'_> {
+    pub(super) fn enter_references(
+        &self,
+        symbols: &mut Symbols<'_>,
+        out: &mut jolt_classfile::Class,
+    ) {
+        let mut pruned = symbols.pruned_trees.remove(&self.name).unwrap_or_default();
+        for refs in &self.constant_refs {
+            for owner in &refs.owners {
+                out.reference_class(owner);
+            }
+            pruned.extend(refs.pruned.iter().cloned());
+        }
+        for (_, owners) in pruned.into_iter().rev() {
+            for owner in owners {
+                out.reference_class(&owner);
+            }
+        }
+    }
 }
 
 struct Eval<'a, 'p> {
@@ -39,6 +118,7 @@ struct Eval<'a, 'p> {
     locals: &'a [Local<'a>],
     pending: HashMap<&'a str, HashMap<&'a str, Field<'a>>>,
     failure: Option<crate::Diagnostic>,
+    refs: References,
 }
 
 #[derive(Clone, Copy)]
@@ -58,7 +138,7 @@ pub(super) fn fields(
 ) -> std::result::Result<(), crate::Diagnostic> {
     let mut pending: HashMap<_, HashMap<_, _>> = HashMap::new();
     let mut order = vec![];
-    for class in classes.iter() {
+    for (i, class) in classes.iter().enumerate() {
         let definitions = &symbols.source[&class.name].fields;
         if !definitions.iter().any(|f| f.access & access::FINAL != 0) {
             continue;
@@ -88,9 +168,10 @@ pub(super) fn fields(
                         ty,
                         expression: Some(expression),
                         index,
+                        refs: References::default(),
                     },
                 );
-                order.push(key);
+                order.push((i, key));
             }
         }
     }
@@ -102,16 +183,31 @@ pub(super) fn fields(
         locals: &[],
         pending,
         failure: None,
+        refs: References::default(),
     };
-    for key in order {
+    let mut normalized = (0..classes.len()).map(|_| Vec::new()).collect::<Vec<_>>();
+    for (i, key) in order {
         eval.field(key, DEPTH);
         if let Some(message) = eval.failure {
             return Err(message);
         }
+        // A dependency may have folded this field early. Consume its
+        // references only at the field's own position in source order.
+        let refs = &mut eval
+            .pending
+            .get_mut(key.0)
+            .unwrap()
+            .get_mut(key.1)
+            .unwrap()
+            .refs;
+        if !refs.is_empty() {
+            normalized[i].push(std::mem::take(refs));
+        }
     }
     // A static constant is initialized by the JVM, before <clinit>. Instance
     // constants still need their putfield in every constructor.
-    for class in classes {
+    for (class, refs) in classes.iter_mut().zip(normalized) {
+        class.constant_refs = refs;
         let definitions = &symbols.source[&class.name].fields;
         let folded: HashSet<_> = definitions
             .iter()
@@ -167,6 +263,7 @@ pub(super) fn annotation(
         locals,
         pending: HashMap::new(),
         failure: None,
+        refs: References::default(),
     };
     eval.eval(scope, expr, DEPTH)
         .and_then(|value| assigned(value, ty))
@@ -179,8 +276,44 @@ pub(super) fn annotation(
 }
 
 pub(super) fn expression(body: &mut Body<'_, '_, '_>, expr: E<'_>) -> Result<Option<Value>> {
+    Ok(immediate(body, expr)?.map(|item| (item.ty, item.value)))
+}
+
+/// An Items.ImmediateItem retains its value through primitive conversions.
+/// Gen enters class references from the folded tree before loading it.
+pub(super) struct Immediate {
+    pub ty: Ty,
+    pub value: C,
+    pub owners: Vec<String>,
+}
+
+impl Immediate {
+    pub(super) fn load(self, code: &mut jolt_classfile::Code) {
+        code.constant_with_references(literals::constant(&self.value), self.owners);
+    }
+
+    pub(super) fn fits(&self, target: &Ty) -> bool {
+        fits_integer(&self.ty, &self.value, target)
+    }
+
+    pub(super) fn coerce(mut self, to: &Ty) -> Self {
+        if self.ty != *to && self.ty.numeric() && to.numeric() {
+            self.value = convert((self.ty, self.value), to).expect("numeric coercion");
+            self.ty = to.clone();
+        }
+        self
+    }
+}
+
+pub(super) fn immediate(body: &mut Body<'_, '_, '_>, expr: E<'_>) -> Result<Option<Immediate>> {
     match expr {
-        E::LiteralExpression(lit) => return Ok(literal(lit, false)),
+        E::LiteralExpression(lit) => {
+            return Ok(literal(lit, false).map(|(ty, value)| Immediate {
+                ty,
+                value,
+                owners: Vec::new(),
+            }));
+        }
         E::NameExpression(_)
         | E::FieldAccessExpression(_)
         | E::ParenthesizedExpression(_)
@@ -203,12 +336,27 @@ pub(super) fn expression(body: &mut Body<'_, '_, '_>, expr: E<'_>) -> Result<Opt
         locals: &body.locals,
         pending: HashMap::new(),
         failure: None,
+        refs: References::default(),
     };
     let value = eval.eval(scope, expr, DEPTH);
     if eval.failure.is_some() {
         return Err(error(expr.syntax(), "constant string too long"));
     }
-    Ok(value)
+    let Some((ty, value)) = value else {
+        return Ok(None);
+    };
+    if !eval.refs.pruned.is_empty() && !eval.symbols.outer_cache.pruned {
+        eval.symbols
+            .pruned_trees
+            .entry(body.class.name.clone())
+            .or_default()
+            .extend(eval.refs.pruned);
+    }
+    Ok(Some(Immediate {
+        ty,
+        value,
+        owners: eval.refs.owners,
+    }))
 }
 
 /// Fold the constant prefix of a dynamic binary chain once. Probing
@@ -217,28 +365,26 @@ pub(super) fn prefix<'s>(
     body: &mut Body<'_, '_, '_>,
     mut left: E<'s>,
     spine: &mut Vec<j::BinaryExpression<'s>>,
-) -> Result<Option<Value>> {
-    if spine.is_empty() {
-        return Ok(None);
-    }
-    let Some(mut value) = expression(body, left)? else {
+) -> Result<Option<Immediate>> {
+    let Some(mut value) = immediate(body, left)? else {
         return Ok(None);
     };
     while let Some(&node) = spine.last() {
         let at = node.syntax();
-        let Some(right) = expression(body, node.right().at(at)?)? else {
+        let Some(right) = immediate(body, node.right().at(at)?)? else {
             break;
         };
         let op = j::lexical_text(node.operator().at(at)?);
-        let Some(next) = binary(value, &op, right) else {
+        let Some(next) = binary((value.ty, value.value), &op, (right.ty, right.value)) else {
             // For example, integer division by zero is a runtime operation.
             // Recover the consumed prefix and leave that operator in place.
-            return expression(body, left);
+            return immediate(body, left);
         };
         if matches!(&next.1, C::Utf16(s) if s.len() > usize::from(u16::MAX)) {
             return Err(error(at, "constant string too long"));
         }
-        value = next;
+        (value.ty, value.value) = next;
+        value.owners.extend(right.owners);
         left = E::BinaryExpression(node);
         spine.pop();
     }
@@ -264,8 +410,15 @@ impl Eval<'_, '_> {
             index: Some(index),
             is_static: self.symbols.source[owner].fields[index].access & access::STATIC != 0,
         };
-        let value = self.eval(scope, expression, depth)?;
-        let c = assigned(value, ty)?;
+        // A recursive field dependency has a separate initializer and
+        // never contributes its own dependencies to the caller.
+        let enclosing = std::mem::take(&mut self.refs);
+        let value = self.eval(scope, expression, depth);
+        let refs = std::mem::replace(&mut self.refs, enclosing);
+        let c = assigned(value?, ty)?;
+        if scope.is_static && !refs.is_empty() {
+            self.pending.get_mut(owner)?.get_mut(name)?.refs = refs;
+        }
         self.symbols.source.get_mut(owner)?.fields[index].constant = Some(c.clone());
         Some((ty.clone(), c))
     }
@@ -320,10 +473,20 @@ impl Eval<'_, '_> {
                     spine.push(inner);
                     left = inner.left()?;
                 }
+                let first = self.refs.owners.len();
                 let mut result = self.eval(scope, left, depth)?;
                 for node in spine.into_iter().rev().chain(std::iter::once(b)) {
-                    let right = self.eval(scope, node.right()?, depth)?;
-                    result = binary(result, &j::lexical_text(node.operator()?), right)?;
+                    let op = j::lexical_text(node.operator()?);
+                    let short = match (&result.1, op.as_ref()) {
+                        (C::Integer(n), "&&") => Some(*n == 0),
+                        (C::Integer(n), "||") => Some(*n != 0),
+                        _ => None,
+                    };
+                    if short == Some(false) {
+                        self.refs.owners.truncate(first);
+                    }
+                    let right = self.arm(scope, node.right()?, depth, short == Some(true))?;
+                    result = binary(result, &op, right)?;
                     if let C::Utf16(s) = &result.1
                         && s.len() > usize::from(u16::MAX)
                     {
@@ -340,12 +503,14 @@ impl Eval<'_, '_> {
                 Some(result)
             }
             E::ConditionalExpression(c) => {
+                let first = self.refs.owners.len();
                 let (Ty::Boolean, C::Integer(test)) = self.eval(scope, c.condition()?, depth)?
                 else {
                     return None;
                 };
-                let yes = self.eval(scope, c.then_expression()?, depth)?;
-                let no = self.eval(scope, c.else_expression()?, depth)?;
+                self.refs.prune(position(at), first);
+                let yes = self.arm(scope, c.then_expression()?, depth, test == 0)?;
+                let no = self.arm(scope, c.else_expression()?, depth, test != 0)?;
                 conditional(test != 0, yes, no, at)
             }
             E::CastExpression(c) => {
@@ -360,6 +525,17 @@ impl Eval<'_, '_> {
             }
             _ => None,
         }
+    }
+
+    fn arm(&mut self, scope: Scope<'_>, expr: E<'_>, depth: usize, pruned: bool) -> Option<Value> {
+        let owners = self.refs.owners.len();
+        let trees = self.refs.pruned.len();
+        let value = self.eval(scope, expr, depth);
+        if pruned {
+            self.refs.owners.truncate(owners);
+            self.refs.pruned.truncate(trees);
+        }
+        value
     }
 
     fn qualified_field(
@@ -400,6 +576,9 @@ impl Eval<'_, '_> {
             .expression_qualifier(scope.class.unit, &parts.join("/"), at)
             .ok()??;
         let name = scope.class.unit.text(f.name()?);
+        if let Receiver::Type(owner) = &qualifier {
+            self.refs.owners.push(owner.clone());
+        }
         let field = match qualifier {
             Receiver::Type(owner) => self
                 .symbols
@@ -446,14 +625,23 @@ impl Eval<'_, '_> {
                 return None;
             }
             if let Some(c) = &target.constant {
+                self.refs.owners.push(owner.into());
                 return Some((field.ty.clone(), c.clone()));
             }
+            self.refs.owners.push(owner.into());
             return self.field((owner, name), depth);
         }
-        let field = self
+        let (field, receiver) = self
             .symbols
-            .simple_field(scope.class.unit, owner, name, at)
+            .lexical_field(scope.class.unit, owner, name, at)
             .ok()??;
+        match receiver {
+            Receiver::Implicit => self.refs.owners.push(field.owner.clone()),
+            Receiver::Type(qualifier) | Receiver::Enclosing(qualifier) => {
+                self.refs.pruned.push((position(at), vec![qualifier]));
+            }
+            _ => return None,
+        }
         self.constant_field(field, scope.is_static, at, depth)
     }
 
@@ -505,7 +693,11 @@ pub(super) fn assigned(value: Value, target: &Ty) -> Option<C> {
 }
 
 pub(super) fn fits(value: &Value, target: &Ty) -> bool {
-    let (Ty::Byte | Ty::Short | Ty::Char | Ty::Int, C::Integer(n)) = value else {
+    fits_integer(&value.0, &value.1, target)
+}
+
+fn fits_integer(ty: &Ty, c: &C, target: &Ty) -> bool {
+    let (Ty::Byte | Ty::Short | Ty::Char | Ty::Int, C::Integer(n)) = (ty, c) else {
         return false;
     };
     match target {
@@ -673,6 +865,10 @@ fn binary(left: Value, op: &str, right: Value) -> Option<Value> {
         return None;
     }
     if matches!(op, "<<" | ">>" | ">>>") {
+        // ConstFold.fold2 handles lushr but leaves lushrl for Gen.
+        if op == ">>>" && left.0 == Ty::Long && right.0 == Ty::Long {
+            return None;
+        }
         return shift(&left.1, op, &right.1);
     }
     let ty = [Ty::Double, Ty::Float, Ty::Long]

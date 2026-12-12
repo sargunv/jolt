@@ -1,3 +1,30 @@
+/*
+ * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! Enclosing instances (JLS §§8.1.3, 8.8.1, 15.9.2). Keep JVM descriptors
 //! intact. Overload resolution and generic signatures see source parameters.
 use crate::{
@@ -9,7 +36,7 @@ use crate::{
     types::Ty,
     unsupported,
 };
-use jolt_classfile::{Class as Writer, Code, Field, Invoke, Kind, Op, access};
+use jolt_classfile::{Class as Writer, Code, Field, Invoke, Kind, MethodMetadata, Op, access};
 use jolt_classpath::Member;
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
@@ -254,12 +281,46 @@ impl Declaration<'_> {
         Ok(())
     }
 
-    pub(super) fn emit_inner(
+    /// Lower.outerThisDef and ClassWriter.requiresParamFlags. Without
+    /// -parameters, an enclosing argument triggers the table, but trailing
+    /// captures on their own do not. The table covers the full descriptor.
+    pub(super) fn inner_parameters(
         &self,
-        symbols: &mut Symbols<'_>,
-        out: &mut Writer,
-        constructors: Vec<(&Method<'_>, Code)>,
+        m: &Method<'_>,
+        metadata: &mut MethodMetadata,
     ) -> Result<()> {
+        let flags = if self.header.source_flags & access::PRIVATE != 0 {
+            access::SYNTHETIC
+        } else {
+            access::MANDATED
+        };
+        let params = &mut metadata.method_parameters;
+        params.push((None, access::FINAL | flags));
+        let captured = self
+            .captures
+            .iter()
+            .filter(|c| c.constant.is_none())
+            .count();
+        if self.anonymous.is_some() {
+            // A forwarding constructor has no source parameter list. The
+            // superclass member descriptor does not preserve final modifiers.
+            let (types, _) = Ty::method(&m.member.descriptor, m.node)?;
+            params.resize(types.len().checked_sub(captured).at(m.node)?, (None, 0));
+        } else {
+            params.extend(
+                m.params
+                    .iter()
+                    .map(|(_, _, is_final)| (None, if *is_final { access::FINAL } else { 0 })),
+            );
+        }
+        params.resize(
+            params.len() + captured,
+            (None, access::FINAL | access::SYNTHETIC),
+        );
+        Ok(())
+    }
+
+    pub(super) fn emit_inner(&self, symbols: &mut Symbols<'_>, out: &mut Writer) -> Result<()> {
         // javac preserves this field for serialization compatibility, even
         // if the class only needs its enclosing instance during construction.
         let at = self.header.node;
@@ -277,31 +338,19 @@ impl Declaration<'_> {
         if retain {
             out.field(access::FINAL | access::SYNTHETIC, field, &descriptor, None);
         }
-        for (m, body) in constructors {
-            let mut code = Code::new();
-            if m.delegates_to.get().is_none() {
+        for body in out.constructor_bodies() {
+            body.complete_deferred(|code| {
                 if retain {
                     code.load(Kind::Ref, 0);
                 }
                 code.load(Kind::Ref, 1);
-                check_qualifier(&mut code);
+                check_qualifier(code);
                 if retain {
-                    // Must precede super(): it may call an overridden method.
-                    let field = &symbols.nests[&self.name].capture.as_ref().at(at)?.field;
                     code.field(Field::PutField, &self.name, field, &descriptor);
                 } else {
                     code.emit(Op::Pop);
                 }
-            }
-            code.append(body);
-            out.method_with_metadata(
-                m.member.access,
-                "<init>",
-                &m.member.descriptor,
-                Some(code),
-                &m.member.exceptions,
-                crate::annotations::method(self, m, symbols)?,
-            );
+            });
         }
         Ok(())
     }
@@ -555,7 +604,8 @@ impl<'s> Body<'s, '_, '_> {
         } else if self.class.header.flags & access::INTERFACE != 0 {
             return Err(error(at, "interface requires a qualified super invocation"));
         }
-        self.load_this(at)?;
+        // Gen selects a super item without loading this for static members.
+        self.check_this(at)?;
         Ok(Receiver::Super)
     }
 

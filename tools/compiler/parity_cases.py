@@ -50,12 +50,107 @@ def parity():
         None,
     )
     yield Case(
+        "initializer-positions",
+        {
+            "Positions.java": """
+class Positions {
+    int n;
+    {
+        n = 42;
+    }
+    static int count;
+    static {
+        count = 5;
+    }
+    Runnable read() {
+        return () -> {
+            System.out.println(n);
+        };
+    }
+}
+class FieldsAndBlocks {
+    int n = 1;
+    {
+        n++;
+    }
+    static int last = 3;
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "constant-references",
+        {
+            "p/Read.java": """package p;
+import static p.Sub.IMPORTED;
+class Read extends Sub {
+    static final int FIRST = A.N + B.N;
+    static final int SECOND = C.N;
+    static int inherited() { return BASE; }
+    static int qualified() { return Sub.BASE; }
+    int direct() { return super.BASE; }
+    int cast() { return ((Sub)null).BASE; }
+    static int choice(int x) { return Off.NO ? A.N : x + B.N; }
+    static boolean test(boolean b) { return On.YES && b; }
+    static int branches() {
+        assert On.YES : C.N;
+        if (Off.NO) return B.N;
+        if (On.YES) {
+            if (Other.YES) return IMPORTED;
+        }
+        return A.N;
+    }
+}
+class Base {
+    static final int BASE = 97;
+    static final int IMPORTED = 17;
+}
+class Sub extends Base {}
+class A { static final int N = 1; }
+class B { static final int N = 2; }
+class C { static final int N = 3; }
+class Off { static final boolean NO = false; }
+class On { static final boolean YES = true; }
+class Other { static final boolean YES = true; }
+"""
+        },
+        None,
+    )
+    yield Case(
         "arithmetic",
         {
             "Arithmetic.java": """class Arithmetic {
     static int f(int x, int y) {
         return (x + 7) * y - (x >>> 2);
     }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "numeric-coercions",
+        {
+            "Numbers.java": """class Numbers {
+    static long bits() { return Double.doubleToLongBits((int) 0.0); }
+    static double add(double x) { return x + (char) 0.0 + (float) -0.0; }
+    static byte narrow(double x) { return (byte) (byte) x; }
+    static short widen(byte x) { return x; }
+    static double choice(boolean b, long x) { return b ? (short) 0 : (byte) x; }
+    static double grouped(boolean b, long x) { return (b ? (short) 0 : (byte) x); }
+    static long widenFirst(boolean b, long x, float f) {
+        return Double.doubleToLongBits(b ? x : f);
+    }
+    static long roundFirst(boolean b, long x, float f) {
+        return Double.doubleToLongBits((b ? x : f));
+    }
+    static long shift(long x) { return x >>> 1L; }
+    static long scaled() { return 3L * (2L >>> 1L); }
+    static final long UNSIGNED = 2L >>> 1L;
+    static final long SIGNED = 2L >> 1L;
+    static final long SHORT_COUNT = 2L >>> 1;
+    static final int INT_BASE = 2 >>> 1L;
 }
 """
         },
@@ -221,6 +316,58 @@ class Twice {
         None,
     )
 
+    # Gen checks the UTF-16 length even when neither string is loaded.
+    # Each supplementary character contributes two code units.
+    text = "\U0001d11e" * 32767
+    yield Case(
+        "local-string-limit",
+        {
+            "Limit.java": f"""class Limit {{
+    void run() {{
+        final String fits = "{text}";
+        final String over = "{text}x";
+    }}
+}}
+"""
+        },
+        None,
+        "limit.string",
+    )
+
+    # The annotated constant consumes no slot, even when the nested
+    # lambda uses it. The next local keeps its own annotation range.
+    yield Case(
+        "lambda-bindings",
+        {
+            "Bindings.java": """import java.lang.annotation.*;
+import java.util.function.IntSupplier;
+
+@Target(ElementType.TYPE_USE)
+@Retention(RetentionPolicy.RUNTIME)
+@interface Mark {}
+
+class Bindings {
+    static IntSupplier read(int input) {
+        final @Mark int base = 40;
+        final var prefix = "j";
+        @Mark int offset = input + 1;
+        return () -> {
+            IntSupplier nested = () -> base + offset;
+            return nested.getAsInt() + prefix.length();
+        };
+    }
+    static IntSupplier read() {
+        return () -> 0;
+    }
+    static IntSupplier other() {
+        return () -> 1;
+    }
+}
+"""
+        },
+        None,
+    )
+
     # Lower uses direct ordinals for enums declared in the same top-level
     # class. Other enum types need a runtime map shared by the nest.
     yield Case(
@@ -356,6 +503,53 @@ class Schedule {{
 }
 @Annotations.Tag(state = Thread.State.NEW, type = java.util.Map.Entry.class)
 class Tagged {}
+"""
+        },
+        None,
+    )
+
+    yield Case(
+        "inner-constructors",
+        {
+            "Outer.java": """class Outer {
+    int value;
+    class Member {
+        String text() { return "member"; }
+        Member(final int n, long l) {
+            int x = n + 1;
+            super();
+            if (x > l) value = n;
+        }
+        Member() { this(1, 2); }
+    }
+    private class Private { int read() { return value; } }
+    void run(Outer other, String s, long n) {
+        other.new Member() {
+            String text() { return s + n + value; }
+        };
+    }
+}
+"""
+        },
+        None,
+    )
+
+    yield Case(
+        "local-constructors",
+        {
+            "Bindings.java": """class Bindings {
+    static long run(String s, long n) {
+        class Local {
+            long f() {
+                class Nested {
+                    long read() { return s.length() + n; }
+                }
+                return new Nested().read();
+            }
+        }
+        return new Local().f();
+    }
+}
 """
         },
         None,

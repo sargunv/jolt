@@ -12,10 +12,10 @@ pub(super) struct Sites {
 }
 
 impl Sites {
-    pub(super) fn relocate(&mut self, offsets: &[usize]) {
+    pub(super) fn relocate(&mut self, offset: impl Fn(usize) -> usize) {
         for (location, _) in &mut self.entries {
             match location {
-                Location::Instruction(i) | Location::ScopeEnd(i) => *i = offsets[*i],
+                Location::Instruction(i) | Location::ScopeEnd(i) => *i = offset(*i),
                 Location::Handler(_) => (),
             }
         }

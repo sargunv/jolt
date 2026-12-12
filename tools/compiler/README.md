@@ -6,7 +6,7 @@ clear ambient JVM and classpath options, and disable annotation processing.
 ## Exact javac parity
 
 ```sh
-mise run compiler:parity
+mise run compiler:parity --count 512
 mise exec -- python tools/compiler/parity.py --self-test --suite extended
 mise run compiler:parity --suite core --count 512
 mise run compiler:parity --suite langtools-multi
@@ -15,12 +15,12 @@ mise run compiler:parity --suite library --case spring-combined
 ```
 
 The default CI suite covers the ordinary classes and negative cases in
-`parity_cases.py`, all handwritten core cases, and seeded integer arithmetic.
-`extended` runs the cases in `parity_cases.py` including warnings, notes and
-multiple errors. `core` adds mixed numeric and lexical binding generators to the
-handwritten core cases. `local` and `all` use the semantic suite selections
-below. `all` also includes the extended parity cases. `langtools-compile`,
-`langtools-main` and `langtools-multi` use the
+`parity_cases.py` and the full `core` suite. CI generates 512 methods per
+family. `extended` runs the cases in `parity_cases.py` including warnings, notes
+and multiple errors. `core` combines handwritten cases with seeded integer
+arithmetic, mixed numeric and lexical binding generators. `local` and `all` use
+the semantic suite selections below. `all` also includes the extended parity
+cases. `langtools-compile`, `langtools-main` and `langtools-multi` use the
 [OpenJDK source selectors](langtools.md) separately and record every excluded
 path and reason. All parity suites are compile-only. Use the semantic suite for
 client compilation, JVM verification and execution.

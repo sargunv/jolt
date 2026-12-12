@@ -250,16 +250,16 @@ impl<'s, 'p> Body<'s, '_, 'p> {
         Ok(())
     }
 
-    pub(crate) fn annotate_variable(
+    pub(crate) fn variable_annotations(
         &mut self,
         at: Node<'s>,
         mods: Option<j::ParameterModifierList<'s>>,
         ty: Option<j::Type<'s>>,
         dims: Option<j::ArrayDimensions<'s>>,
         target: Target,
-    ) -> Result<()> {
+    ) -> Result<Vec<jolt_classfile::TypeAnnotation>> {
         if !self.class.unit.lexical.annotated.contains(&at.id()) {
-            return Ok(());
+            return Ok(vec![]);
         }
         let mut uses = self.uses();
         let leading = uses.list(
@@ -271,9 +271,9 @@ impl<'s, 'p> Body<'s, '_, 'p> {
             let mut out = Annotations::default();
             uses.visit(ty, target, &mut vec![], leading.types, &mut out.types)?;
             uses.array_suffix(dims, target, &mut out)?;
-            self.code.annotate(out.types);
+            return Ok(out.types);
         }
-        Ok(())
+        Ok(vec![])
     }
 
     pub(crate) fn annotate_catch(&mut self, param: j::CatchParameter<'s>) -> Result<()> {

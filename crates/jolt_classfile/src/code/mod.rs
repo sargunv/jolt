@@ -286,8 +286,10 @@ impl Member {
 
 #[derive(Debug)]
 enum Insn {
+    Deferred,
     Plain(Op),
     Constant(Constant),
+    Folded(Box<(Constant, Vec<String>)>),
     ClassLiteral(String),
     Load(Kind, u16),
     Store(Kind, u16),
@@ -473,6 +475,48 @@ impl Code {
             .extend(other.lines.into_iter().map(|(i, line)| (i + base, line)));
     }
 
+    /// Reserve the position and source line of an instruction sequence
+    /// whose final form depends on other methods of this class.
+    pub fn defer(&mut self) {
+        self.insns.push(Insn::Deferred);
+    }
+
+    /// Fill a deferred site with straight-line code. A delegating constructor
+    /// has no site and needs no initialization. Unfilled sites fail assembly.
+    pub fn complete_deferred(&mut self, emit: impl FnOnce(&mut Self)) {
+        let Some(pc) = self.insns.iter().position(|i| matches!(i, Insn::Deferred)) else {
+            return;
+        };
+        let mut code = Self::new();
+        emit(&mut code);
+        if !code.straight_line() {
+            self.invalid = true;
+            return;
+        }
+        let len = code.insns.len();
+        self.insns.splice(pc..=pc, code.insns);
+        self.relocate(|i| if i <= pc { i } else { i - 1 + len });
+    }
+
+    fn straight_line(&self) -> bool {
+        !self.invalid
+            && self.labels.is_empty()
+            && self.catches.is_empty()
+            && self.hints.is_empty()
+            && self.lines.is_empty()
+            && self.sites.is_none()
+            && self.insns.iter().all(|i| {
+                matches!(
+                    i,
+                    Insn::Plain(_)
+                        | Insn::Invoke(..)
+                        | Insn::Load(..)
+                        | Insn::Field(..)
+                        | Insn::Store(..)
+                )
+            })
+    }
+
     /// Insert straight-line value conversions at their original expression
     /// sites after the common result type becomes known. Sites must be in
     /// instruction order. A branch to a site enters its conversion, and a
@@ -489,19 +533,7 @@ impl Code {
                 self.invalid = true;
                 return;
             };
-            if pc < offsets.len()
-                || pc - offsets.len() >= original.len()
-                || code.invalid
-                || !code.labels.is_empty()
-                || !code.catches.is_empty()
-                || !code.hints.is_empty()
-                || !code.lines.is_empty()
-                || code.sites.is_some()
-                || !code
-                    .insns
-                    .iter()
-                    .all(|i| matches!(i, Insn::Plain(_) | Insn::Invoke(..) | Insn::Store(..)))
-            {
+            if pc < offsets.len() || pc - offsets.len() >= original.len() || !code.straight_line() {
                 self.invalid = true;
                 return;
             }
@@ -514,7 +546,7 @@ impl Code {
         offsets.extend(rewritten.len()..=rewritten.len() + original.len());
         rewritten.extend(original);
         self.insns = rewritten;
-        self.relocate(&offsets);
+        self.relocate(|i| offsets[i]);
     }
 
     /// Code.branch merges pending forward jumps when emitting a goto.
@@ -560,25 +592,25 @@ impl Code {
             keep
         });
         offsets.push(next);
-        self.relocate(&offsets);
+        self.relocate(|i| offsets[i]);
     }
 
-    fn relocate(&mut self, offsets: &[usize]) {
+    fn relocate(&mut self, offset: impl Fn(usize) -> usize) {
         for pc in self.labels.iter_mut().flatten() {
-            *pc = offsets[*pc];
+            *pc = offset(*pc);
         }
         for (pc, _) in &mut self.lines {
-            *pc = offsets[*pc];
+            *pc = offset(*pc);
         }
         for hint in &mut self.hints {
             if let FrameHint::Entry(pc) | FrameHint::Operand(pc, _) | FrameHint::LocalEnd(pc, _) =
                 hint
             {
-                *pc = offsets[*pc];
+                *pc = offset(*pc);
             }
         }
         if let Some(sites) = &mut self.sites {
-            sites.relocate(offsets);
+            sites.relocate(offset);
         }
     }
 
@@ -617,6 +649,16 @@ impl Code {
 
     pub fn string(&mut self, value: &str) {
         self.constant(Constant::String(value.to_owned()));
+    }
+
+    /// Record the class dependencies of a constant expression at the
+    /// instruction that consumes it. Dead instructions add no pool entries.
+    pub fn constant_with_references(&mut self, value: Constant, owners: Vec<String>) {
+        if owners.is_empty() {
+            self.constant(value);
+        } else {
+            self.insns.push(Insn::Folded(Box::new((value, owners))));
+        }
     }
 
     pub fn constant(&mut self, value: Constant) {

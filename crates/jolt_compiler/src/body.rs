@@ -79,6 +79,7 @@ pub(super) enum ConditionalContext<'a> {
 
 pub(super) struct Local<'s> {
     pub name: &'s str,
+    /// First free JVM slot at declaration. A constant consumes no slot.
     pub slot: u16,
     pub ty: Ty,
     pub assigned: Assignment,
@@ -243,12 +244,9 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         if let Some(context) = lambda_context {
             for &index in context.constants {
                 let outer = &context.enclosing[index];
-                b.bind_local(outer.name, outer.ty.clone(), true, true, method.node)?;
-                b.locals
-                    .last_mut()
-                    .at(method.node)?
-                    .constant
-                    .clone_from(&outer.constant);
+                let mut local = Local::new(outer.name, outer.ty.clone(), b.next_slot, true, true);
+                local.constant.clone_from(&outer.constant);
+                b.locals.push(local);
             }
         }
         let inferred = LambdaInference::default();
@@ -277,26 +275,74 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             }
         };
         if falls {
-            let end = match method.body {
-                Implementation::Block(block) => block.close_brace(),
-                Implementation::Constructor(Some(block)) => block.close_brace(),
-                _ => None,
-            };
+            let end = b.end_position();
             if method.ret != Ty::Void {
                 let mut failure = error(method.node, "missing return statement")
                     .with_detail(crate::diagnostic::Detail::MissingReturn);
-                if let Some(brace) = end {
-                    failure.offset = brace.text_range().start();
+                if let Some(offset) = end {
+                    failure.offset = offset;
                 }
                 return Err(failure);
             }
             b.finals.complete(method.node)?;
-            if let Some(brace) = end {
-                b.line_at(brace.text_range().start());
+            if let Some(offset) = end {
+                b.line_at(offset);
             }
             b.code.return_value(Kind::Void);
         }
         Ok((Some(b.code), b.control.lambda))
+    }
+
+    /// Gen.genMethod uses TreeInfo.endPos for an implicit return.
+    /// Source blocks end at their closing brace. Gen.normalizeDefs
+    /// builds the static initializer from its last statement and wraps
+    /// `super()` and the instance initializers in a synthetic block.
+    fn end_position(&self) -> Option<jolt_syntax::TextSize> {
+        let initializers = &self.class.initializers;
+        let close = match self.method.body {
+            Implementation::Block(block) => block.close_brace(),
+            Implementation::Constructor(Some(block)) => block.close_brace(),
+            Implementation::Lambda(expr) => match expr.body()? {
+                j::LambdaBodySyntax::Block(block) => block.close_brace(),
+                _ => None,
+            },
+            Implementation::StaticInit => {
+                return initializers.iter().rev().find_map(|init| match init {
+                    Initializer::Block(block, true) => {
+                        block.close_brace().map(|t| t.text_range().start())
+                    }
+                    Initializer::Field {
+                        declaration,
+                        is_static: true,
+                        ..
+                    } => Some(declaration.text_range().start()),
+                    _ => None,
+                });
+            }
+            Implementation::Constructor(None) => {
+                // TreeMaker is positioned at the last field assignment
+                // created by normalizeDefs, or at zero if it made none.
+                let mut pos = jolt_syntax::TextSize::default();
+                let mut instance = false;
+                for init in initializers {
+                    let is_static = match init {
+                        Initializer::Field {
+                            declaration,
+                            is_static,
+                            ..
+                        } => {
+                            pos = declaration.text_range().start();
+                            *is_static
+                        }
+                        Initializer::Block(_, is_static) => *is_static,
+                    };
+                    instance |= !is_static;
+                }
+                return instance.then_some(pos);
+            }
+            _ => None,
+        };
+        close.map(|token| token.text_range().start())
     }
 
     /// The restriction on `this` crosses lambda boundaries. Restrictions
@@ -401,6 +447,51 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         Ok(slot)
     }
 
+    /// Gen.visitVarDef omits storage for a constant variable (§4.12.4).
+    /// Enter the name while probing its initializer so a field with the
+    /// same name cannot turn an illegal self-reference into a constant.
+    fn constant_local(
+        &mut self,
+        name: &'s str,
+        declared: Option<&Ty>,
+        expr: j::Expression<'s>,
+        at: Node<'_>,
+    ) -> Result<bool> {
+        self.locals
+            .push(Local::new(name, Ty::Null, self.next_slot, true, true));
+        let value = crate::constants::expression(self, expr)?;
+        self.locals.pop();
+        let Some((ty, value)) = value else {
+            return Ok(false);
+        };
+        let (ty, value) = if let Some(target) = declared {
+            let Some(value) = crate::constants::assigned((ty, value), target) else {
+                return Ok(false);
+            };
+            (target.clone(), value)
+        } else {
+            (ty, value)
+        };
+        // An unused string never enters the constant pool. Gen still
+        // checks the length in UTF-16 units at the declaration.
+        let limit = usize::from(u16::MAX);
+        if match &value {
+            jolt_classpath::Constant::String(s) => {
+                s.len() >= limit && s.encode_utf16().count() >= limit
+            }
+            jolt_classpath::Constant::Utf16(s) => s.len() >= limit,
+            _ => false,
+        } {
+            return Err(error(expr.syntax(), "constant string too long")
+                .with_detail(crate::diagnostic::Detail::StringLimit));
+        }
+        self.check_local_name(name, at)?;
+        let mut local = Local::new(name, ty, self.next_slot, true, true);
+        local.constant = Some(value);
+        self.locals.push(local);
+        Ok(true)
+    }
+
     /// The scope of a `var` starts in its own initializer (§6.3). Enter
     /// an unreadable, unwritable binding before attributing the expression
     /// so a same-named field or enclosing capture cannot supply its type.
@@ -416,19 +507,12 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         // its name only until the initializer determines the slot width.
         self.locals
             .push(Local::new(name, Ty::Null, self.next_slot, true, true));
-        let (ty, constant) =
-            if is_final && let Some((ty, value)) = crate::constants::expression(self, expr)? {
-                self.code.constant(crate::literals::constant(&value));
-                (ty, Some(value))
-            } else {
-                (self.expr(expr)?, None)
-            };
+        let ty = self.expr(expr)?;
         if matches!(ty, Ty::Void | Ty::Null) {
             return Err(error(at, "cannot infer local type"));
         }
         self.locals.pop();
         let slot = self.bind_local(name, ty.clone(), is_final, true, at)?;
-        self.locals.last_mut().at(at)?.constant = constant;
         Ok((ty, slot))
     }
 
@@ -472,7 +556,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             .and_then(j::ConstructorInvocation::target)
             .is_some_and(|t| j::lexical_text(t) == "this");
         self.constructor_line(block);
-        self.initialize_captures(delegates)?;
+        self.reserve_captures()?;
         // A delegating constructor cannot assign blank final fields in
         // either its prologue or its arguments (JLS §16.9).
         if delegates {
@@ -490,6 +574,10 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                     ));
                 }
             }
+        }
+        if !delegates && (self.class.is_inner || !self.class.captures.is_empty()) {
+            self.constructor_line(block);
+            self.initialize_captures();
         }
         let mut args = None;
         let mut invocation_site = self.method.node;
@@ -616,7 +704,9 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         {
             self.code.end_locals(first);
             for local in &self.locals[start..] {
-                self.code.release_local(local.slot);
+                if local.constant.is_none() {
+                    self.code.release_local(local.slot);
+                }
             }
         }
         self.locals.truncate(start);
@@ -675,36 +765,40 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             if declared.is_none() && v.dimensions().is_some() {
                 return Err(error(at, "var cannot have array dimensions"));
             }
-            self.annotate_variable(
+            let annotations = self.variable_annotations(
                 at,
                 decl.modifiers(),
                 source,
                 v.dimensions(),
                 jolt_classfile::TypeTarget::Local(self.next_slot),
             )?;
-            if let Some(base) = &declared {
-                let ty = base.clone().array(dimensions(v.dimensions()), at)?;
+            let ty = declared
+                .clone()
+                .map(|base| base.array(dimensions(v.dimensions()), at))
+                .transpose()?;
+            let expr = v
+                .initializer()
+                .and_then(j::VariableInitializer::value)
+                .and_then(|i| j::Expression::cast(i.syntax()));
+            if is_final
+                && let Some(expr) = expr
+                && self.constant_local(name, ty.as_ref(), expr, v.syntax())?
+            {
+                // Type uses were checked above. Without a slot there is
+                // no local variable range to annotate in the classfile.
+                continue;
+            }
+            self.code.annotate(annotations);
+            if let Some(ty) = ty {
                 let slot = self.declare(name, ty.clone(), is_final, false, v.syntax())?;
                 if let Some(value) = v.initializer() {
                     self.locals.last_mut().at(at)?.blank = false;
-                    if is_final
-                        && let Some(expr) =
-                            value.value().and_then(|i| j::Expression::cast(i.syntax()))
-                    {
-                        let constant = crate::constants::expression(self, expr)?
-                            .and_then(|v| crate::constants::assigned(v, &ty));
-                        self.locals.last_mut().at(at)?.constant = constant;
-                    }
                     self.initializer(value, &ty)?;
                     self.code.store(ty.kind(), slot);
                     self.locals.last_mut().at(at)?.assigned = Assignment::Always;
                 }
             } else {
-                let expr = v
-                    .initializer()
-                    .and_then(j::VariableInitializer::value)
-                    .and_then(|i| j::Expression::cast(i.syntax()))
-                    .ok_or_else(|| error(at, "var needs an initializer"))?;
+                let expr = expr.ok_or_else(|| error(at, "var needs an initializer"))?;
                 let (ty, slot) = self.inferred_local(name, expr, is_final, v.syntax())?;
                 self.code.store(ty.kind(), slot);
             }
@@ -770,7 +864,9 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 // A pattern from the loop condition can stay in scope
                 // after the loop. Only the initializer's bindings end here.
                 for local in self.locals.drain(start..init_end) {
-                    self.code.release_local(local.slot);
+                    if local.constant.is_none() {
+                        self.code.release_local(local.slot);
+                    }
                 }
                 Ok(falls)
             }
@@ -905,6 +1001,34 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         result
     }
 
+    /// Lower replaces a constant choice only when doing so preserves
+    /// every class declaration. Gen visits the discarded condition's
+    /// references separately, even if the selected arm is dynamic.
+    fn prune_choice(
+        &mut self,
+        guard: &mut Guard<'_>,
+        at: Node<'_>,
+        yes: Node<'_>,
+        no: Option<Node<'_>>,
+    ) -> Option<bool> {
+        let test = guard.constant?;
+        let dead = if test { no } else { Some(yes) };
+        if dead.is_some_and(|arm| !self.class.unit.lexical.no_class_def_in(arm)) {
+            return None;
+        }
+        if !guard.owners.is_empty() && !self.symbols.outer_cache.pruned {
+            self.symbols
+                .pruned_trees
+                .entry(self.class.name.clone())
+                .or_default()
+                .insert(
+                    crate::constants::position(at),
+                    std::mem::take(&mut guard.owners),
+                );
+        }
+        Some(test)
+    }
+
     fn if_statement(&mut self, mut i: j::IfStatement<'s>) -> Result<bool> {
         // Like the parser, walk an arbitrarily long else-if ladder without
         // recursion. Every arm that completes flows to the same join.
@@ -919,16 +1043,19 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             let at = i.syntax();
             let start = self.locals.len();
             let otherwise = self.code.label();
-            let negative = self.condition(i.condition().at(at)?, false, otherwise)?;
+            let mut negative = self.condition(i.condition().at(at)?, false, otherwise)?;
             let positive = i.then_branch().at(at)?;
             let branch = i.else_branch();
-            let constant = negative.constant;
-            let prune = constant == Some(false)
-                && self.class.unit.lexical.no_class_def_in(positive.syntax());
-            let yes = self.with_pruned_arm(prune, |body| body.scoped_statement(positive))?;
-            if constant == Some(true)
-                && branch.is_some_and(|b| self.class.unit.lexical.no_class_def_in(b.syntax()))
-            {
+            let choice = self.prune_choice(
+                &mut negative,
+                at,
+                positive.syntax(),
+                branch.map(AstNode::syntax),
+            );
+            let yes = self.with_pruned_arm(choice == Some(false), |body| {
+                body.scoped_statement(positive)
+            })?;
+            if choice == Some(true) {
                 self.symbols.outer_cache.pruned = true;
             }
             if yes {
@@ -1143,13 +1270,14 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             j::EnhancedForVariableType::Type(t) => Some(t),
             j::EnhancedForVariableType::Token(_) => None,
         };
-        self.annotate_variable(
+        let annotations = self.variable_annotations(
             var.syntax(),
             var.modifiers(),
             source,
             var.dimensions(),
             jolt_classfile::TypeTarget::Local(self.next_slot),
         )?;
+        self.code.annotate(annotations);
         let kind = ty.kind();
         let slot = self.declare(
             self.class.unit.text(var.name().at(at)?),
@@ -1331,6 +1459,7 @@ impl Body<'_, '_, '_> {
 pub(super) struct Guard<'s> {
     /// The translated condition's truth value, independent of jump sense.
     constant: Option<bool>,
+    owners: Vec<String>,
     pub(super) assigned: Vec<Assignment>,
     bindings: Vec<Local<'s>>,
 }
@@ -1387,30 +1516,21 @@ impl<'s> Body<'s, '_, '_> {
     /// Numeric choice contexts (§5.6) can preserve a narrow primitive,
     /// including when the other arm is an int constant that fits it.
     fn narrow_choice(
-        &mut self,
-        c: j::ConditionalExpression<'s>,
         yes: &Ty,
+        yes_item: Option<&crate::constants::Immediate>,
         no: &Ty,
-    ) -> Result<Option<Ty>> {
+        no_item: Option<&crate::constants::Immediate>,
+    ) -> Option<Ty> {
         let a = yes.primitive();
         let b = no.primitive();
         let a = a.as_ref().unwrap_or(yes);
         let b = b.as_ref().unwrap_or(no);
-        let (constant, narrow) = match (a, b) {
-            (Ty::Short, Ty::Byte) | (Ty::Byte, Ty::Short) => return Ok(Some(Ty::Short)),
-            (Ty::Int, Ty::Byte | Ty::Short | Ty::Char) if yes == &Ty::Int => {
-                (c.then_expression(), b)
-            }
-            (Ty::Byte | Ty::Short | Ty::Char, Ty::Int) if no == &Ty::Int => {
-                (c.else_expression(), a)
-            }
-            _ => return Ok(None),
-        };
-        Ok(
-            crate::constants::expression(self, constant.at(c.syntax())?)?
-                .filter(|v| crate::constants::fits(v, narrow))
-                .map(|_| narrow.clone()),
-        )
+        match (a, b) {
+            (Ty::Short, Ty::Byte) | (Ty::Byte, Ty::Short) => Some(Ty::Short),
+            (Ty::Int, _) if yes_item?.fits(b) => Some(b.clone()),
+            (_, Ty::Int) if no_item?.fits(a) => Some(a.clone()),
+            _ => None,
+        }
     }
 
     /// Like an if statement, each arm of ?: sees only the patterns and
@@ -1437,26 +1557,24 @@ impl<'s> Body<'s, '_, '_> {
         let base = self.locals.len();
         let otherwise = self.code.label();
         let done = self.code.label();
-        let negative = self.condition(c.condition().at(at)?, false, otherwise)?;
-        let test = negative.constant;
+        let mut negative = self.condition(c.condition().at(at)?, false, otherwise)?;
         let positive = c.then_expression().at(at)?;
-        let yes = self.with_pruned_arm(
-            test == Some(false) && self.class.unit.lexical.no_class_def_in(positive.syntax()),
-            |body| body.operand(positive, target),
-        )?;
+        let test = self.prune_choice(
+            &mut negative,
+            at,
+            positive.syntax(),
+            Some(alternative.syntax()),
+        );
+        let (yes, yes_item) = self.with_pruned_arm(test == Some(false), |body| {
+            body.deferred_operand(positive, target)
+        })?;
         self.locals.truncate(base);
         let after = self.assigned();
         self.follow(negative);
         let outer = std::mem::take(&mut self.code);
-        let no = self.with_pruned_arm(
-            test == Some(true)
-                && self
-                    .class
-                    .unit
-                    .lexical
-                    .no_class_def_in(alternative.syntax()),
-            |body| body.operand(alternative, target),
-        )?;
+        let (no, no_item) = self.with_pruned_arm(test == Some(true), |body| {
+            body.deferred_operand(alternative, target)
+        })?;
         let fragment = std::mem::replace(&mut self.code, outer);
         self.locals.truncate(base);
         self.merge(&after);
@@ -1486,16 +1604,30 @@ impl<'s> Body<'s, '_, '_> {
                 phase = Phase::Loose;
             }
             target.clone()
-        } else if let Some(narrow) = self.narrow_choice(c, &yes, &no)? {
+        } else if let Some(to) = target
+            && to.numeric()
+            && yes.widens_to(to)
+            && no.widens_to(to)
+            && at
+                .parent()
+                .and_then(j::ParenthesizedExpression::cast)
+                .is_none()
+        {
+            // Gen.visitConditional passes the expected type to both arms.
+            // Gen.visitParens resets it to the conditional's own type.
+            to.clone()
+        } else if let Some(narrow) =
+            Self::narrow_choice(&yes, yes_item.as_ref(), &no, no_item.as_ref())
+        {
             narrow
         } else {
             self.join_type(&yes, &no, at)?
         };
-        yes.adapt(&ty, &mut self.code);
+        yes.adapt_item(yes_item, &ty, &mut self.code);
         self.code.goto(done);
         self.code.bind(otherwise);
         self.code.append(fragment);
-        no.adapt(&ty, &mut self.code);
+        no.adapt_item(no_item, &ty, &mut self.code);
         self.bind_result(done, &ty);
         Ok((ty, phase))
     }
@@ -1524,7 +1656,7 @@ impl<'s> Body<'s, '_, '_> {
         self.nested(1, expr.syntax(), |body| body.test(expr, sense, target))
     }
 
-    fn constant_boolean(&mut self, expr: j::Expression<'s>) -> Result<Option<bool>> {
+    pub(super) fn constant_boolean(&mut self, expr: j::Expression<'s>) -> Result<Option<bool>> {
         Ok(match crate::constants::expression(self, expr)? {
             Some((Ty::Boolean, jolt_classpath::Constant::Integer(n))) => Some(n != 0),
             _ => None,
@@ -1548,6 +1680,7 @@ impl<'s> Body<'s, '_, '_> {
                     .jump(if sense { Condition::Ne } else { Condition::Eq }, target);
                 return Ok(Guard {
                     constant: None,
+                    owners: vec![],
                     assigned,
                     bindings: Vec::new(),
                 });
@@ -1575,7 +1708,7 @@ impl<'s> Body<'s, '_, '_> {
                 // A null arm needs the type of its other arm for boxing
                 // before the condition unboxes the result (§15.25).
                 if !null_arm(yes) && !null_arm(no) {
-                    return self.conditional_test(c.condition().at(at)?, yes, no, sense, target);
+                    return self.conditional_test(c, yes, no, sense, target);
                 }
             }
             E::InstanceofExpression(i) => {
@@ -1588,7 +1721,14 @@ impl<'s> Body<'s, '_, '_> {
         // Keep attributing both branches. The JVM verifier must see only
         // the possible edge, since the other one can read uninitialized slots.
         let mut assigned;
-        let constant = self.constant_boolean(expr)?;
+        let (constant, owners) = match crate::constants::immediate(self, expr)? {
+            Some(crate::constants::Immediate {
+                ty: Ty::Boolean,
+                value: jolt_classpath::Constant::Integer(n),
+                owners,
+            }) => (Some(n != 0), owners),
+            _ => (None, vec![]),
+        };
         if let Some(value) = constant {
             assigned = self.assigned();
             if value == sense {
@@ -1602,8 +1742,7 @@ impl<'s> Body<'s, '_, '_> {
                 && let op = j::lexical_text(binary.operator().at(at)?)
                 && crate::operators::comparison(&op)
             {
-                let left = self.binary_left(binary)?;
-                self.compare(&left, &op, binary)?
+                self.binary_condition(&op, binary)?
             } else {
                 self.expect(expr, &Ty::Boolean)?;
                 Condition::Ne
@@ -1614,6 +1753,7 @@ impl<'s> Body<'s, '_, '_> {
         }
         Ok(Guard {
             constant,
+            owners,
             assigned,
             bindings: Vec::new(),
         })
@@ -1623,7 +1763,7 @@ impl<'s> Body<'s, '_, '_> {
     /// Bindings from the condition are scoped to the appropriate arm.
     fn conditional_test(
         &mut self,
-        test: j::Expression<'s>,
+        c: j::ConditionalExpression<'s>,
         yes: j::Expression<'s>,
         no: j::Expression<'s>,
         sense: bool,
@@ -1632,29 +1772,31 @@ impl<'s> Body<'s, '_, '_> {
         let base = self.locals.len();
         let otherwise = self.code.label();
         let done = self.code.label();
-        let negative = self.condition(test, false, otherwise)?;
-        let test = negative.constant;
-        let mut taken = self.with_pruned_arm(
-            test == Some(false) && self.class.unit.lexical.no_class_def_in(yes.syntax()),
-            |body| body.condition(yes, sense, target),
-        )?;
+        let at = c.syntax();
+        let mut negative = self.condition(c.condition().at(at)?, false, otherwise)?;
+        let test = self.prune_choice(&mut negative, at, yes.syntax(), Some(no.syntax()));
+        let mut taken = self.with_pruned_arm(test == Some(false), |body| {
+            body.condition(yes, sense, target)
+        })?;
         self.locals.truncate(base);
         let fallthrough = self.assigned();
         taken.assigned.truncate(fallthrough.len());
         self.code.goto(done);
         self.code.bind(otherwise);
         self.follow(negative);
-        let alternative = self.with_pruned_arm(
-            test == Some(true) && self.class.unit.lexical.no_class_def_in(no.syntax()),
-            |body| body.condition(no, sense, target),
-        )?;
-        taken.constant = test.and_then(|value| {
-            if value {
-                taken.constant
-            } else {
-                alternative.constant
+        let mut alternative =
+            self.with_pruned_arm(test == Some(true), |body| body.condition(no, sense, target))?;
+        match test {
+            Some(true) => (),
+            Some(false) => {
+                taken.constant = alternative.constant;
+                taken.owners = std::mem::take(&mut alternative.owners);
             }
-        });
+            None => {
+                taken.constant = None;
+                taken.owners.clear();
+            }
+        }
         self.locals.truncate(base);
         self.code.bind(done);
         self.merge(&fallthrough);
@@ -1691,11 +1833,12 @@ impl<'s> Body<'s, '_, '_> {
         }
         let mut left = self.condition(expr, short, skip)?;
         for operand in operands.into_iter().rev() {
-            let next = self.with_pruned_arm(left.constant == Some(short), |body| {
+            let mut next = self.with_pruned_arm(left.constant == Some(short), |body| {
                 body.condition(operand, short, skip)
             })?;
             if left.constant == Some(!short) {
                 left.constant = next.constant;
+                left.owners = std::mem::take(&mut next.owners);
             }
             left.merge_short(next, operand.syntax())?;
         }
@@ -1705,13 +1848,15 @@ impl<'s> Body<'s, '_, '_> {
         })?;
         if left.constant == Some(!short) {
             left.constant = right.constant;
+            left.owners = std::mem::take(&mut right.owners);
         }
-        right.constant = left.constant;
         if short == sense {
             left.merge_short(right, at)?;
             return Ok(left);
         }
+        right.constant = left.constant;
         left.check_bindings(&self.locals[in_scope..], at)?;
+        right.owners = left.owners;
         // A taken jump here requires evaluating both sides. It inherits
         // the left operand's bindings plus those established by the right.
         self.locals.truncate(in_scope);
@@ -1761,6 +1906,7 @@ impl<'s> Body<'s, '_, '_> {
         };
         Ok(Guard {
             constant: None,
+            owners: vec![],
             assigned,
             bindings,
         })

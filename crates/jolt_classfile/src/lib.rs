@@ -125,7 +125,8 @@ pub struct Class {
     pool: Pool,
     interfaces: Vec<String>,
     fields: Vec<FieldInfo>,
-    methods: Vec<MethodInfo>,
+    methods: Vec<MethodInfo<Code>>,
+    method_order: MethodOrder,
     signature: Option<String>,
     source: Option<String>,
     annotations: Annotations,
@@ -160,11 +161,17 @@ struct FieldInfo {
     value: Option<Constant>,
 }
 
-struct MethodInfo {
+enum MethodOrder {
+    Source,
+    Record { implicit: bool },
+    Enum { end: usize },
+}
+
+struct MethodInfo<T> {
     flags: u16,
     name: String,
     descriptor: String,
-    code: Option<code::Prepared>,
+    code: Option<T>,
     exceptions: Vec<String>,
     metadata: MethodMetadata,
 }
@@ -204,6 +211,7 @@ impl Class {
             interfaces: Vec::new(),
             fields: Vec::new(),
             methods: Vec::new(),
+            method_order: MethodOrder::Source,
             signature: None,
             source: None,
             annotations: Annotations::default(),
@@ -323,24 +331,29 @@ impl Class {
             )));
             return;
         }
-        let code = match body
-            .map(|code| code.prepare(&mut self.pool, &self.name, flags, name, descriptor))
-            .transpose()
-        {
-            Ok(code) => code,
-            Err(error) => {
-                self.error = Some(error.in_method(name, descriptor));
-                return;
-            }
-        };
         self.methods.push(MethodInfo {
             flags,
             name: name.into(),
             descriptor: descriptor.into(),
-            code,
+            code: body,
             exceptions: exceptions.to_vec(),
             metadata,
         });
+    }
+
+    /// Complete constructor prologues after the enclosing instance and
+    /// captured fields of this nest are known, preserving generation order.
+    pub fn constructor_bodies(&mut self) -> impl Iterator<Item = &mut Code> {
+        self.methods
+            .iter_mut()
+            .filter(|m| m.name == "<init>")
+            .filter_map(|m| m.code.as_mut())
+    }
+
+    /// Enter class dependencies of constant initializers and pruned trees
+    /// before generating the first method (Gen.genClass).
+    pub fn reference_class(&mut self, owner: &str) {
+        self.pool.class(owner);
     }
 
     /// Serialize this class, including all code attributes.
@@ -369,6 +382,7 @@ impl Class {
             return Err("module-info cannot declare interfaces, fields or methods".into());
         }
         let pool = &mut self.pool;
+        let methods = self.method_order.prepare(self.methods, pool, &self.name)?;
         let mut data = Vec::new();
         let out = &mut data;
         u2(out, self.flags);
@@ -385,8 +399,8 @@ impl Class {
             u2(out, field.flags);
             field.component.write(out, pool, field.value.as_ref())?;
         }
-        u2(out, count(self.methods.len(), "too many methods")?);
-        for method in self.methods {
+        u2(out, count(methods.len(), "too many methods")?);
+        for method in methods {
             method.write(out, pool)?;
         }
 
@@ -523,7 +537,7 @@ impl Component {
     }
 }
 
-impl MethodInfo {
+impl MethodInfo<code::Prepared> {
     fn write(self, out: &mut Vec<u8>, pool: &mut Pool) -> Result<()> {
         u2(out, self.flags);
         u2(out, pool.utf8(&self.name));
@@ -589,24 +603,57 @@ impl Class {
     /// The synthetic enum array factory is generated first, but enters
     /// the class after the public enum methods and all source members.
     pub fn order_enum_methods(&mut self) {
-        if !self.methods.is_empty() {
-            self.methods.rotate_left(1);
-        }
+        self.method_order = MethodOrder::Enum {
+            end: self.methods.len(),
+        };
     }
 
     /// Record constructors are entered before other methods. An implicit
     /// canonical constructor is generated first but entered after every
-    /// source constructor. Reorder prepared methods so their instruction
-    /// constants keep generation order.
+    /// source constructor.
     pub fn order_record_constructors(&mut self, implicit: bool) {
-        self.methods.sort_by_key(|method| method.name != "<init>");
-        if implicit {
-            let constructors = self
-                .methods
-                .partition_point(|method| method.name == "<init>");
-            if constructors > 1 {
-                self.methods[..constructors].rotate_left(1);
-            }
+        self.method_order = MethodOrder::Record { implicit };
+    }
+}
+
+impl MethodOrder {
+    /// Generate method code in tree order. Only then use member order for
+    /// serialization, so metadata cannot perturb instruction pool indices.
+    fn prepare(
+        self,
+        methods: Vec<MethodInfo<Code>>,
+        pool: &mut Pool,
+        owner: &str,
+    ) -> Result<Vec<MethodInfo<code::Prepared>>> {
+        let mut prepared = Vec::with_capacity(methods.len());
+        for m in methods {
+            let code = m
+                .code
+                .map(|body| body.prepare(pool, owner, m.flags, &m.name, &m.descriptor))
+                .transpose()
+                .map_err(|e| e.in_method(&m.name, &m.descriptor))?;
+            prepared.push(MethodInfo {
+                flags: m.flags,
+                name: m.name,
+                descriptor: m.descriptor,
+                code,
+                exceptions: m.exceptions,
+                metadata: m.metadata,
+            });
         }
+        match self {
+            Self::Enum { end } if end > 0 => prepared[..end].rotate_left(1),
+            Self::Record { implicit } => {
+                prepared.sort_by_key(|m| m.name != "<init>");
+                if implicit {
+                    let count = prepared.partition_point(|m| m.name == "<init>");
+                    if count > 1 {
+                        prepared[..count].rotate_left(1);
+                    }
+                }
+            }
+            _ => (),
+        }
+        Ok(prepared)
     }
 }

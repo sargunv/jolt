@@ -110,22 +110,19 @@ impl Code {
             .handlers
             .iter()
             .enumerate()
-            .filter_map(|(i, h)| {
-                h.exception
-                    .filter(|_| flow.live[h.target])
-                    .map(|name| (h.target, name, i))
-            })
+            .filter_map(|(i, h)| h.exception.map(|name| (h.target, name, i)))
             .collect();
         catches.sort_by_key(|&(pc, ..)| pc);
         let mut catches = catches.into_iter().peekable();
         for (i, insn) in self.insns.iter().enumerate() {
             let offset = count(out.len() - base, "method code exceeds 65535 bytes")?;
             offsets.push(offset);
-            if !flow.live[i] {
-                continue;
-            }
+            // A handler may begin with a goto elided by Code.resolve.
             while let Some((_, name, index)) = catches.next_if(|&(pc, ..)| pc == i) {
                 flow.handlers[index].index = pool.class(name);
+            }
+            if !flow.live[i] {
+                continue;
             }
             match insn {
                 Insn::Jump(condition, label) => {
@@ -281,6 +278,12 @@ fn encode(insn: &Insn, pool: &mut Pool, out: &mut Vec<u8>) -> Result<()> {
     match insn {
         Insn::Plain(op) => out.push(*op as u8),
         Insn::Constant(value) => constant(out, pool, value),
+        Insn::Folded(item) => {
+            for owner in &item.1 {
+                pool.class(owner);
+            }
+            constant(out, pool, &item.0);
+        }
         Insn::ClassLiteral(name) => ldc(out, pool.class(name)),
         Insn::Load(kind, slot) => local(out, *kind, *slot, 0x15, 0x1a),
         Insn::Store(kind, slot) => local(out, *kind, *slot, 0x36, 0x3b),
@@ -360,7 +363,7 @@ fn encode(insn: &Insn, pool: &mut Pool, out: &mut Vec<u8>) -> Result<()> {
             );
         }
         Insn::Return(kind) => out.push(0xac + *kind as u8),
-        Insn::Jump(..) | Insn::Switch(_) | Insn::Spill | Insn::Restore(..) => {
+        Insn::Deferred | Insn::Jump(..) | Insn::Switch(_) | Insn::Spill | Insn::Restore(..) => {
             return Err("unexpanded instruction".into());
         }
     }

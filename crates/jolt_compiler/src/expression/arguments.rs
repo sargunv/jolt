@@ -1,3 +1,30 @@
+/*
+ * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! Argument evaluation and conversion. Lower a trailing chain of implicit
 //! calls iteratively. Each call evaluates its earlier arguments in source
 //! order, supplies the final argument's target, then resumes in reverse
@@ -8,6 +35,7 @@ use super::{Receiver, convert_arguments, functional_operand};
 use crate::{
     Node, Required, Result,
     body::Body,
+    constants::{self, Immediate},
     generics::Inference,
     item,
     symbols::{Invocation, MethodLookup, Phase, Resolved, Symbols},
@@ -17,9 +45,28 @@ use jolt_classfile::{Code, access};
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
 
+/// Invocation conversions are known only after overload resolution.
+pub(super) enum Fragment {
+    Code(Code),
+    Immediate(Immediate),
+}
+
+impl Fragment {
+    pub(super) fn load(self, from: &Ty, to: &Ty, code: &mut Code) {
+        let item = match self {
+            Self::Code(fragment) => {
+                code.append(fragment);
+                None
+            }
+            Self::Immediate(item) => Some(item),
+        };
+        from.adapt_item(item, to, code);
+    }
+}
+
 struct Arguments {
     types: Vec<Ty>,
-    fragments: Vec<Code>,
+    fragments: Vec<Fragment>,
     phase: Phase,
     unchecked: bool,
 }
@@ -330,7 +377,7 @@ impl<'s> Body<'s, '_, '_> {
             parent.types.push(result.ty);
             parent
                 .fragments
-                .push(std::mem::replace(&mut self.code, previous));
+                .push(Fragment::Code(std::mem::replace(&mut self.code, previous)));
         }
         Ok(())
     }
@@ -343,17 +390,13 @@ impl<'s> Body<'s, '_, '_> {
         site: Inference<'_>,
         at: Node<'s>,
     ) -> Result<(Arguments, Tail<'s>)> {
-        let mut expressions: Vec<_> = args
+        let expressions: Vec<_> = args
             .and_then(j::ArgumentList::arguments)
             .into_iter()
             .flat_map(j::ExpressionList::elements)
             .filter_map(item)
-            .collect();
-        for expr in &mut expressions {
-            while let j::Expression::ParenthesizedExpression(p) = *expr {
-                *expr = p.expression().at(p.syntax())?;
-            }
-        }
+            .map(crate::operators::unparenthesized)
+            .collect::<Result<_>>()?;
         let mut types = Vec::with_capacity(expressions.len());
         let mut fragments = Vec::with_capacity(expressions.len());
         let mut targets = None;
@@ -361,6 +404,11 @@ impl<'s> Body<'s, '_, '_> {
         let mut tail = None;
         let mut unchecked = false;
         for &arg in &expressions {
+            if let Some(item) = constants::immediate(self, arg)? {
+                types.push(item.ty.clone());
+                fragments.push(Fragment::Immediate(item));
+                continue;
+            }
             let outer = std::mem::take(&mut self.code);
             let ty = if functional_operand(arg) {
                 let selected = match &mut targets {
@@ -428,10 +476,10 @@ impl<'s> Body<'s, '_, '_> {
                 phase = phase.max(first);
                 ty
             } else {
-                self.expr(arg)?
+                self.dynamic_expr(arg)?
             };
             types.push(ty);
-            fragments.push(std::mem::replace(&mut self.code, outer));
+            fragments.push(Fragment::Code(std::mem::replace(&mut self.code, outer)));
         }
         Ok((
             Arguments {
@@ -526,7 +574,7 @@ impl<'s> Body<'s, '_, '_> {
                 } else {
                     descriptor.push_str(&arg.descriptor());
                 }
-                code.append(fragment);
+                fragment.load(arg, arg, &mut code);
             }
             descriptor.push(')');
             descriptor.push_str(&ret.descriptor());

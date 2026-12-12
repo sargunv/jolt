@@ -65,6 +65,12 @@ fn wide_jumps() -> Code {
     code.bind(head);
     code.load(Kind::Int, 0);
     code.jump(Condition::Le, done);
+    // The inverted conditional skips a goto_w. Its target still needs a
+    // frame after the ordinary forward goto at that position disappears.
+    let next = code.label();
+    code.goto(next);
+    code.emit(Op::Pop);
+    code.bind(next);
     for _ in 0..33_000 {
         code.emit(Op::Nop);
     }
@@ -193,6 +199,56 @@ fn verify_and_run(class: Class) -> String {
         String::from_utf8_lossy(&run.stderr)
     );
     String::from_utf8(run.stdout).unwrap().replace("\r\n", "\n")
+}
+
+#[test]
+fn dead_jumps_preserve_surviving_stack_map_targets() {
+    fn probe(dead: bool) -> Class {
+        let mut code = Code::new();
+        let dispatch = code.label();
+        let case = code.label();
+        let result = code.label();
+        let done = code.label();
+        if dead {
+            code.goto(dispatch);
+            code.emit(Op::Pop);
+            // A dead branch alone must not force a frame at 'done'.
+            code.jump(Condition::Eq, done);
+        }
+        code.bind(dispatch);
+        code.line(10);
+        code.int(1);
+        code.switch(vec![(1, case)], case);
+        code.bind(case);
+        if dead {
+            // This goto is also a switch target. Its successor inherits
+            // the frame when the two offsets collapse (JVMS §4.10.1).
+            code.goto(result);
+            code.emit(Op::Pop);
+        }
+        code.bind(result);
+        code.line(11);
+        output(&mut code);
+        code.entry_point();
+        if dead {
+            let continuation = code.label();
+            code.goto(continuation);
+            code.emit(Op::Pop);
+            code.bind(continuation);
+        }
+        code.int(42);
+        println(&mut code, "(I)V");
+        code.bind(done);
+        code.return_value(Kind::Void);
+        let mut probe = class();
+        probe.method(PUBLIC_STATIC, "main", "([Ljava/lang/String;)V", Some(code));
+        probe
+    }
+    assert_eq!(
+        probe(true).finish().unwrap(),
+        probe(false).finish().unwrap()
+    );
+    assert_eq!(verify_and_run(probe(true)), "42\n");
 }
 
 #[test]
@@ -348,6 +404,12 @@ fn guarded_division() -> Code {
     fragment.bind(end);
     fragment.return_value(Kind::Int);
     fragment.bind(arithmetic);
+    // The typed catch still owns the following frame and pool entry
+    // when the first instruction in its handler is a redundant goto.
+    let caught = fragment.label();
+    fragment.goto(caught);
+    fragment.emit(Op::Pop);
+    fragment.bind(caught);
     fragment.store(Kind::Ref, 2);
     fragment.load(Kind::Int, 0);
     fragment.return_value(Kind::Int);

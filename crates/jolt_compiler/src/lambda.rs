@@ -1,3 +1,30 @@
+/*
+ * Copyright (c) 2010, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! Target-typed lambda conversion, JLS §§9.8 and 15.27. A private synthetic
 //! method takes captures followed by the functional interface parameters.
 //! The JVM links captures with `LambdaMetafactory` at the `invokedynamic` site.
@@ -34,8 +61,7 @@ pub(super) struct Lambdas<'s> {
     pending: Option<Box<chain::Child<'s>>>,
     projections: HashMap<jolt_syntax::NodeId, Ty>,
     methods: Vec<(Member, Code, Vec<TypeAnnotation>)>,
-    next: usize,
-    reserved: HashSet<usize>,
+    names: Option<Box<Names>>,
     depth: usize,
     serialization: Option<Box<serialization::Serialization>>,
 }
@@ -45,7 +71,10 @@ impl Lambdas<'_> {
         if let Some(serialization) = self.serialization {
             serialization.write(out);
         }
-        for (method, code, types) in self.methods {
+        // LambdaToMethod prepends each implementation when its body
+        // finishes. This places parents before children and reverses
+        // siblings, including lambdas in distinct source methods.
+        for (method, code, types) in self.methods.into_iter().rev() {
             out.method_with_metadata(
                 method.access,
                 &method.name,
@@ -62,21 +91,49 @@ impl Lambdas<'_> {
             );
         }
     }
+}
 
-    fn name(&mut self, methods: &[Method<'_>]) -> String {
-        if self.next == 0 {
-            self.reserved.extend(
-                methods
-                    .iter()
-                    .filter_map(|m| m.member.name.strip_prefix("lambda$")?.parse::<usize>().ok()),
-            );
+/// LambdaToMethod.KlassInfo numbers ordinary lambdas by the source
+/// method's name. Overloads share one counter, and nested lambdas
+/// inherit the same owner even inside a serializable lambda.
+#[derive(Default)]
+struct Names {
+    owner: String,
+    next: HashMap<String, usize>,
+    reserved: HashSet<String>,
+}
+
+impl Body<'_, '_, '_> {
+    fn synthetic_name(&mut self, at: Node<'_>, serializable: bool) -> Result<String> {
+        let names = self.lambdas.names.get_or_insert_with(|| {
+            let mut names = Names::default();
+            for m in &self.class.methods {
+                if m.member.name.starts_with("lambda$") {
+                    names.reserved.insert(m.member.name.clone());
+                }
+            }
+            Box::new(names)
+        });
+        if self.lambdas.depth == 0 {
+            let owner = match self.method.member.name.as_str() {
+                "<init>" => "new",
+                "<clinit>" => "static",
+                name => name,
+            };
+            owner.clone_into(&mut names.owner);
         }
-        while self.reserved.contains(&self.next) {
-            self.next += 1;
+        if serializable {
+            return self.serialized_name(at);
         }
-        let name = format!("lambda${}", self.next);
-        self.next += 1;
-        name
+        let next = names.next.entry(names.owner.clone()).or_default();
+        loop {
+            let name = format!("lambda${}${next}", names.owner);
+            *next += 1;
+            // Emitting the same method twice would produce an invalid class.
+            if !names.reserved.contains(&name) {
+                return Ok(name);
+            }
+        }
     }
 }
 

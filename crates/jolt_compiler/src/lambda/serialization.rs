@@ -65,10 +65,7 @@ impl Body<'_, '_, '_> {
         })))
     }
 
-    pub(super) fn synthetic_name(&mut self, at: Node<'_>, serializable: bool) -> Result<String> {
-        if !serializable {
-            return Ok(self.lambdas.name(&self.class.methods));
-        }
+    pub(super) fn serialized_name(&mut self, at: Node<'_>) -> Result<String> {
         // FNV-1a over the enclosing signature and expression tokens, ignoring
         // trivia. Only identical expressions or hash collisions need a
         // source-order suffix within the class.

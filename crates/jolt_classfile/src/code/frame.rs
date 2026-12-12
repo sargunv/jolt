@@ -126,18 +126,24 @@ impl<'a> Frame<'a> {
         Ok(changed)
     }
 
+    fn constant_type(value: &Constant) -> Ty<'static> {
+        match value {
+            Constant::Int(_) => Ty::Int,
+            Constant::Long(_) => Ty::Long,
+            Constant::Float(_) => Ty::Float,
+            Constant::Double(_) => Ty::Double,
+            Constant::String(_) | Constant::Utf16(_) => Ty::Object("java/lang/String"),
+        }
+    }
+
     fn step(&mut self, insn: &'a Insn, pc: usize, owner: &'a str, result: Kind) -> Result<()> {
         match insn {
+            Insn::Deferred => return Err("unfilled deferred instruction".into()),
             Insn::Spill | Insn::Restore(..) => return Err("unexpanded stack spill".into()),
             Insn::Plain(op) => self.plain(*op)?,
             Insn::ClassLiteral(_) => self.push(Ty::Object("java/lang/Class")),
-            Insn::Constant(value) => self.push(match value {
-                Constant::Int(_) => Ty::Int,
-                Constant::Long(_) => Ty::Long,
-                Constant::Float(_) => Ty::Float,
-                Constant::Double(_) => Ty::Double,
-                Constant::String(_) | Constant::Utf16(_) => Ty::Object("java/lang/String"),
-            }),
+            Insn::Constant(value) => self.push(Self::constant_type(value)),
+            Insn::Folded(item) => self.push(Self::constant_type(&item.0)),
             Insn::Load(kind, slot) => self.push(self.load(*slot, *kind)?),
             Insn::Store(kind, slot) => {
                 let value = self.pop(*kind)?;
@@ -568,15 +574,16 @@ impl Code {
             .ok_or_else(|| "jump to missing instruction".into())
     }
 
-    fn block_starts(&self) -> Result<Vec<bool>> {
-        let len = self.insns.len();
-        let mut starts = vec![false; len];
+    fn mark_starts(&self, starts: &mut [bool], include: impl Fn(usize) -> bool) -> Result<()> {
         for hint in &self.hints {
             if let FrameHint::Entry(pc) = *hint {
                 *starts.get_mut(pc).ok_or("missing block entry")? = true;
             }
         }
         for (i, op) in self.insns.iter().enumerate() {
+            if !include(i) {
+                continue;
+            }
             if let Insn::Switch(table) = op {
                 for label in table.targets() {
                     starts[self.target(label)?] = true;
@@ -585,12 +592,56 @@ impl Code {
             if let Insn::Jump(condition, label) = op {
                 let target = self.target(*label)?;
                 starts[target] = true;
-                if condition.is_some() && self.wide(i, target) && i + 1 < len {
+                if condition.is_some() && self.wide(i, target) && i + 1 < starts.len() {
                     starts[i + 1] = true;
                 }
             }
         }
-        Ok(starts)
+        Ok(())
+    }
+
+    /// Code.resolve drops a forward goto when no code was emitted between
+    /// it and its destination. Keep the instruction indices stable for the
+    /// assembler's offset table, including source and annotation positions.
+    fn resolve(&self, flow: &mut Flow<'_>, starts: &mut [bool]) -> Result<()> {
+        starts.fill(false);
+        for handler in &flow.handlers {
+            starts[handler.target] = true;
+        }
+        let mut next = self.insns.len();
+        for (pc, op) in self.insns.iter().enumerate().rev() {
+            if !flow.live[pc] {
+                continue;
+            }
+            if let Insn::Jump(None, label) = op
+                && self.target(*label)? == next
+            {
+                flow.live[pc] = false;
+            }
+            next = pc;
+        }
+        // A protected range may have contained only a goto. Dropping
+        // empty ranges here also avoids interning unused catch types.
+        // exception_edges already bounded the total range lengths.
+        flow.handlers
+            .retain(|h| flow.live[h.start..h.end].contains(&true));
+        // Dead branches and elided gotos no longer require a frame.
+        // Several entries can now share a bytecode offset. Any surviving
+        // edge to the group needs the final, fully merged frame there.
+        self.mark_starts(starts, |pc| flow.live[pc])?;
+        let mut required = false;
+        for (pc, entry) in flow.entries.iter_mut().enumerate() {
+            if entry.is_none() {
+                continue;
+            }
+            required |= starts[pc];
+            if required && flow.live[pc] {
+                required = false;
+            } else {
+                *entry = None;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn analyze<'a>(
@@ -604,7 +655,8 @@ impl Code {
         if self.invalid || len == 0 || len > usize::from(u16::MAX) {
             return Err("invalid label, empty code or too many instructions".into());
         }
-        let mut starts = self.block_starts()?;
+        let mut starts = vec![false; len];
+        self.mark_starts(&mut starts, |_| true)?;
         let handlers = self.handlers(&mut starts)?;
         let exception_edges = exception_edges(&handlers, &starts, &self.insns)?;
         let mut exception = Frame::default();
@@ -689,7 +741,9 @@ impl Code {
                 }
             }
         }
-        if !starts[0] {
+        if flow.live.contains(&false) {
+            self.resolve(&mut flow, &mut starts)?;
+        } else if !starts[0] {
             flow.entries[0] = None;
         }
         Ok(flow)
