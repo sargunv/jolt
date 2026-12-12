@@ -1,11 +1,12 @@
-//! Inspect only standalone result types. Never lower nested calls during
-//! overload selection. A lambda tree must not branch into speculative bodies.
+//! Inspect each lambda result once before probing the overloads. A shape
+//! can contain nested functions, never a speculatively lowered body.
 use super::Functional;
 use crate::{
     Node, Required, Result,
     body::Body,
     error,
     expression::{functional_operand, switch_results},
+    generics::Inference,
     item,
     lambda::statement_expression,
     literals,
@@ -17,13 +18,20 @@ use jolt_classfile::{Kind, access};
 use jolt_java_syntax::{self as j, Expression as E, JavaSyntaxKind as K};
 use jolt_syntax::AstNode;
 
+#[derive(Clone, Copy)]
+enum CallMode {
+    Erasure,
+    Standalone,
+    LambdaResult,
+}
+
 pub(super) enum Shape {
     Argument(Option<Ty>),
     Lambda {
         params: Vec<Option<Ty>>,
         void: bool,
         value: bool,
-        returns: Vec<Option<Ty>>,
+        returns: Vec<Shape>,
         literal: Option<(Ty, jolt_classpath::Constant)>,
     },
     Reference(Vec<Prototype>),
@@ -41,6 +49,17 @@ pub(super) struct Prototype {
 }
 
 impl Shape {
+    // Non-pertinence propagates through results of explicit lambdas as
+    // well as through conditional and switch operands (§15.12.2.2).
+    fn pertinent(&self) -> bool {
+        match self {
+            Self::Argument(_) => true,
+            Self::Lambda { returns, .. } => self.exact() && returns.iter().all(Self::pertinent),
+            Self::Reference(_) => self.exact(),
+            Self::Alternatives { results, .. } => results.iter().all(Self::pertinent),
+        }
+    }
+
     pub(super) fn inputs(&self) -> Option<Vec<Ty>> {
         match self {
             Self::Lambda { params, .. } if !params.is_empty() => params.iter().cloned().collect(),
@@ -75,7 +94,12 @@ impl Shape {
             Self::Alternatives { results, .. } => results
                 .iter()
                 .any(|r| matches!(r, Self::Argument(None)) || r.unresolved()),
-            Self::Lambda { returns, .. } => self.exact() && returns.iter().any(Option::is_none),
+            Self::Lambda { returns, .. } => {
+                self.pertinent()
+                    && returns
+                        .iter()
+                        .any(|r| matches!(r, Self::Argument(None)) || r.unresolved())
+            }
             _ => false,
         }
     }
@@ -91,10 +115,14 @@ impl Shape {
                     .then_some(first)
             }
             Self::Lambda { returns, .. } => {
-                let first = returns.first()?.as_ref()?.kind() == Kind::Ref;
+                let is_ref = |r: &Self| match r {
+                    Self::Argument(t) => t.as_ref().map(|ty| ty.kind() == Kind::Ref),
+                    _ => Some(true),
+                };
+                let first = is_ref(returns.first()?)?;
                 returns
                     .iter()
-                    .all(|r| r.as_ref().is_some_and(|t| (t.kind() == Kind::Ref) == first))
+                    .all(|r| is_ref(r) == Some(first))
                     .then_some(first)
             }
             Self::Argument(_) => None,
@@ -133,16 +161,11 @@ impl Shape {
         if !self.potential(sam.parameters.len(), void) {
             return Ok(false);
         }
+        if !self.pertinent() {
+            return Ok(true);
+        }
         match self {
             Self::Alternatives { results, .. } => {
-                // A single implicit lambda or inexact reference makes the
-                // entire expression non-pertinent (JLS §15.12.2.2).
-                if results
-                    .iter()
-                    .any(|r| !matches!(r, Self::Argument(_)) && !r.exact())
-                {
-                    return Ok(true);
-                }
                 for result in results {
                     if !result.accepts(symbols, sam, target, generic, at)? {
                         return Ok(false);
@@ -156,11 +179,6 @@ impl Shape {
                 literal,
                 ..
             } => {
-                // JLS §15.12.2.2: an implicitly typed lambda is not
-                // pertinent to applicability. Check only syntactic shape.
-                if !self.exact() {
-                    return Ok(true);
-                }
                 if !sam.bounds.is_empty() {
                     return Ok(false);
                 }
@@ -188,8 +206,16 @@ impl Shape {
                     }
                 }
                 if !void {
-                    for result in returns.iter().flatten() {
-                        if !symbols.convertible(result, &sam.result, at)?
+                    for result in returns {
+                        let Self::Argument(actual) = result else {
+                            let nested = symbols.functional(&sam.result, at)?;
+                            if !result.accepts(symbols, &nested, &sam.result, generic, at)? {
+                                return Ok(false);
+                            }
+                            continue;
+                        };
+                        if let Some(actual) = actual
+                            && !symbols.convertible(actual, &sam.result, at)?
                             && !literal
                                 .as_ref()
                                 .is_some_and(|v| crate::constants::fits(v, &sam.result))
@@ -201,9 +227,6 @@ impl Shape {
                 Ok(true)
             }
             Self::Reference(methods) => {
-                if !self.exact() {
-                    return Ok(true);
-                }
                 let m = &methods[0];
                 symbols.with_sam_bounds(&sam.bounds, |symbols| {
                     for (actual, expected) in sam.parameters.iter().zip(&m.params) {
@@ -237,13 +260,17 @@ impl<'s> Body<'s, '_, '_> {
         })
     }
 
-    pub(super) fn argument_shape(&mut self, mut expr: E<'s>) -> Result<Shape> {
+    pub(super) fn argument_shape(
+        &mut self,
+        mut expr: E<'s>,
+        bindings: &[(&'s str, Option<Ty>)],
+    ) -> Result<Shape> {
         while let E::ParenthesizedExpression(p) = expr {
             expr = p.expression().at(p.syntax())?;
         }
         Ok(match expr {
-            E::LambdaExpression(l) => self.lambda_shape(l)?,
-            E::MethodReferenceExpression(r) => self.reference_shape(r)?,
+            E::LambdaExpression(l) => self.lambda_shape(l, bindings)?,
+            E::MethodReferenceExpression(r) => self.reference_shape(r, bindings)?,
             E::ConditionalExpression(_) | E::SwitchExpression(_) if functional_operand(expr) => {
                 // Flatten once, before probing any overload. Nested result
                 // expressions receive the same functional target.
@@ -265,12 +292,12 @@ impl<'s> Body<'s, '_, '_> {
                                 false
                             });
                         }
-                        _ => results.push(self.argument_shape(child)?),
+                        _ => results.push(self.argument_shape(child, bindings)?),
                     }
                 }
                 Shape::Alternatives { results, switch }
             }
-            _ => Shape::Argument(self.standalone(expr, &[])?),
+            _ => Shape::Argument(self.standalone(expr, bindings)?),
         })
     }
 
@@ -300,7 +327,7 @@ impl<'s> Body<'s, '_, '_> {
                     inputs.into_iter().map(|(_, ty)| ty).collect()
                 })
             }
-            E::MethodReferenceExpression(r) => match self.reference_shape(r) {
+            E::MethodReferenceExpression(r) => match self.reference_shape(r, &[]) {
                 Ok(shape) => {
                     if let Shape::Reference(methods) = &shape
                         && let Some(method) = methods.first()
@@ -406,11 +433,35 @@ impl<'s> Body<'s, '_, '_> {
         Ok(Some(Ty::Applied(formal.class_name().at(at)?.into(), args)))
     }
 
-    fn lambda_shape(&mut self, l: j::LambdaExpression<'s>) -> Result<Shape> {
+    fn lambda_result(&mut self, expr: E<'s>, bindings: &[(&'s str, Option<Ty>)]) -> Result<Shape> {
+        if functional_operand(expr) {
+            // Charge one expression frame per nested function. Shape
+            // comparisons recurse only along this bounded tree.
+            return self
+                .nested_expression(expr.syntax(), |body| body.argument_shape(expr, bindings));
+        }
+        let mut expr = expr;
+        while let E::ParenthesizedExpression(p) = expr {
+            expr = p.expression().at(p.syntax())?;
+        }
+        Ok(Shape::Argument(match expr {
+            E::MethodInvocationExpression(call) => {
+                self.call_result(call, bindings, CallMode::LambdaResult)?
+            }
+            _ => self.standalone(expr, bindings)?,
+        }))
+    }
+
+    fn lambda_shape(
+        &mut self,
+        l: j::LambdaExpression<'s>,
+        outer: &[(&'s str, Option<Ty>)],
+    ) -> Result<Shape> {
         let at = l.syntax();
-        let bindings = self.lambda_bindings(l)?;
+        let mut bindings = self.lambda_bindings(l)?;
         let params: Vec<_> = bindings.iter().map(|(_, ty)| ty.clone()).collect();
         let explicit = params.iter().all(Option::is_some);
+        bindings.extend_from_slice(outer);
         let mut returns = vec![];
         let body = l.body().at(at)?.syntax();
         let mut literal = None;
@@ -427,9 +478,9 @@ impl<'s> Body<'s, '_, '_> {
                 };
                 if let Some(expr) = r.expression() {
                     returns.push(if explicit {
-                        self.standalone(expr, &bindings)?
+                        self.lambda_result(expr, &bindings)?
                     } else {
-                        None
+                        Shape::Argument(None)
                     });
                 } else {
                     bare = true;
@@ -449,13 +500,13 @@ impl<'s> Body<'s, '_, '_> {
             let result = if explicit && let E::LiteralExpression(lit) = expr {
                 let (ty, value) = literals::literal(lit, false)?;
                 literal = value.map(|v| (ty.clone(), v));
-                Some(ty)
+                Shape::Argument(Some(ty))
             } else if explicit {
-                self.standalone(expr, &bindings)?
+                self.lambda_result(expr, &bindings)?
             } else {
-                None
+                Shape::Argument(None)
             };
-            let value = result != Some(Ty::Void);
+            let value = !matches!(result, Shape::Argument(Some(Ty::Void)));
             returns.push(result);
             (statement_expression(expr), value)
         };
@@ -468,7 +519,11 @@ impl<'s> Body<'s, '_, '_> {
         })
     }
 
-    fn reference_shape(&mut self, r: j::MethodReferenceExpression<'s>) -> Result<Shape> {
+    fn reference_shape(
+        &mut self,
+        r: j::MethodReferenceExpression<'s>,
+        bindings: &[(&'s str, Option<Ty>)],
+    ) -> Result<Shape> {
         let at = r.syntax();
         let receiver = r.receiver().at(at)?.syntax();
         let token = r.target().at(at)?;
@@ -478,7 +533,7 @@ impl<'s> Body<'s, '_, '_> {
         } else {
             self.class.unit.text(token)
         };
-        let (ty, is_type) = self.reference_qualifier(r, receiver)?;
+        let (ty, is_type) = self.reference_qualifier(r, receiver, bindings)?;
         if matches!(ty, Ty::Array(_)) && (constructor || name == "clone") {
             let params = if constructor {
                 vec![Ty::Int]
@@ -566,6 +621,7 @@ impl<'s> Body<'s, '_, '_> {
         &mut self,
         r: j::MethodReferenceExpression<'s>,
         receiver: Node<'s>,
+        bindings: &[(&'s str, Option<Ty>)],
     ) -> Result<(Ty, bool)> {
         let at = r.syntax();
         // A constructor qualifier is a type even when represented as
@@ -589,7 +645,7 @@ impl<'s> Body<'s, '_, '_> {
         } else if let Some(ty) = self.reference_variable(receiver)? {
             Some((ty, true))
         } else {
-            self.probe_receiver(receiver, &[])?
+            self.probe_receiver(receiver, bindings)?
         };
         let Some((mut ty, is_type)) = probe else {
             if j::NameExpression::cast(receiver).is_some() {
@@ -619,7 +675,7 @@ impl<'s> Body<'s, '_, '_> {
     fn probe_receiver(
         &mut self,
         at: Node<'s>,
-        bindings: &[(&str, Option<Ty>)],
+        bindings: &[(&'s str, Option<Ty>)],
     ) -> Result<Option<(Ty, bool)>> {
         if let Some(expr) = j::SuperExpression::cast(at) {
             if let Some(q) = expr.qualifier() {
@@ -669,7 +725,7 @@ impl<'s> Body<'s, '_, '_> {
     fn standalone(
         &mut self,
         mut expr: E<'s>,
-        bindings: &[(&str, Option<Ty>)],
+        bindings: &[(&'s str, Option<Ty>)],
     ) -> Result<Option<Ty>> {
         while let E::ParenthesizedExpression(p) = expr {
             expr = p.expression().at(p.syntax())?;
@@ -723,8 +779,25 @@ impl<'s> Body<'s, '_, '_> {
     pub(crate) fn standalone_call(
         &mut self,
         m: j::MethodInvocationExpression<'s>,
-        bindings: &[(&str, Option<Ty>)],
+        bindings: &[(&'s str, Option<Ty>)],
         allow_erased: bool,
+    ) -> Result<Option<Ty>> {
+        self.call_result(
+            m,
+            bindings,
+            if allow_erased {
+                CallMode::Erasure
+            } else {
+                CallMode::Standalone
+            },
+        )
+    }
+
+    fn call_result(
+        &mut self,
+        m: j::MethodInvocationExpression<'s>,
+        bindings: &[(&'s str, Option<Ty>)],
+        mode: CallMode,
     ) -> Result<Option<Ty>> {
         let at = m.syntax();
         let (owner, name, args) = match m.form().at(at)? {
@@ -741,14 +814,10 @@ impl<'s> Body<'s, '_, '_> {
                         == "clone")
                         .then_some(owner));
                 }
-                (
-                    owner.class_name().at(at)?.to_owned(),
-                    q.name().at(at)?.element(),
-                    q.arguments(),
-                )
+                (owner, q.name().at(at)?.element(), q.arguments())
             }
             j::MethodInvocationFormSyntax::UnqualifiedMethodInvocation(u) => (
-                self.class.name.clone(),
+                Ty::Class(self.class.name.clone()),
                 u.name().at(at)?.element(),
                 u.arguments(),
             ),
@@ -757,12 +826,11 @@ impl<'s> Body<'s, '_, '_> {
         let name = self.class.unit.text(name.first_token().at(at)?);
         let arity = args
             .and_then(j::ArgumentList::arguments)
-            .map_or(0, |a| a.elements().count());
+            .map_or(0, |a| a.elements().filter_map(item).count());
+        let lookup = MethodLookup::Type(owner.class_name().at(at)?);
         let mut result = None;
-        for method in self
-            .symbols
-            .candidates(MethodLookup::Type(&owner), name, at)?
-        {
+        let mut conflict = false;
+        for method in self.symbols.candidates(lookup, name, at)? {
             let (params, ret) = Ty::method(&method.member.descriptor, at)?;
             if params.len() != arity
                 && !(method.member.access & access::VARARGS != 0 && arity + 1 >= params.len())
@@ -770,19 +838,64 @@ impl<'s> Body<'s, '_, '_> {
                 continue;
             }
             if ret.kind() == Kind::Ref
-                && method.member.signature.as_deref().is_some_and(|sig| {
-                    !allow_erased
-                        || !sig
-                            .split_once(')')
-                            .is_some_and(|(_, result)| result.starts_with('L'))
-                })
-                || result.as_ref().is_some_and(|t| *t != ret)
+                && let Some(sig) = method.member.signature.as_deref()
             {
-                return Ok(None);
+                let (_, output) = sig.split_once(')').at(at)?;
+                if !(matches!(mode, CallMode::Erasure) && output.starts_with('L'))
+                    && output.split('^').next()
+                        != method.member.descriptor.split_once(')').map(|(_, r)| r)
+                {
+                    return Ok(None);
+                }
             }
+            conflict |= result.as_ref().is_some_and(|t| *t != ret);
             result = Some(ret);
         }
-        Ok(result)
+        if !conflict {
+            return Ok(result);
+        }
+        if !matches!(mode, CallMode::LambdaResult) {
+            return Ok(None);
+        }
+        let expressions: Vec<_> = args
+            .and_then(j::ArgumentList::arguments)
+            .into_iter()
+            .flat_map(j::ExpressionList::elements)
+            .filter_map(item)
+            .collect();
+        let Some(first) = expressions.iter().find(|e| functional_operand(**e)) else {
+            return Ok(None);
+        };
+        // Only a closed result can be selected without an outer target.
+        // Resolve the inner invocation once and feed its type upwards.
+        let site = Inference {
+            receiver: owner.arguments(),
+            enclosing: owner.enclosing_type(),
+            functional: true,
+            ..Inference::default()
+        };
+        let choices = self.symbols.potential_targets(
+            &self.class.name,
+            lookup,
+            name,
+            &expressions,
+            site,
+            at,
+        )?;
+        if choices.iter().any(|c| c.generic.is_some() || c.spread) {
+            return Ok(None);
+        }
+        self.nested_expression(at, |body| {
+            let shapes = expressions
+                .iter()
+                .map(|&e| body.argument_shape(e, bindings))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Some(
+                body.symbols
+                    .select_functional(name, choices, &shapes, first.syntax(), at)?
+                    .result,
+            ))
+        })
     }
 }
 

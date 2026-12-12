@@ -12,6 +12,7 @@ def functional_cases():
     yield from early_capture_cases()
     yield from conditional_cases()
     yield from input_inference_cases()
+    yield from nested_function_cases()
     yield program(
         "functional-typed-parameters",
         """
@@ -250,6 +251,109 @@ def functional_cases():
             + """); }
             """,
         )
+
+
+def nested_function_cases():
+    factories = """
+        interface Make<T> { T get(); }
+        interface Numeric { Number get(); }
+        interface Build { Numeric get(); }
+        static Integer number() { return 42; }
+    """
+    yield program(
+        "functional-nested-specificity",
+        """
+        wider(() -> () -> 1);
+        wider(() -> Main::number);
+        narrower(() -> () -> 2);
+        narrower(() -> Main::number);
+        narrower(() -> { if (args.length == 0) return Main::number; return () -> 0; });
+        """,
+        factories
+        + """
+        static void wider(Make<Make<Object>> f) { System.out.println("object"); }
+        static void wider(Build f) { System.out.println("number " + f.get().get()); }
+        static void narrower(Build f) { System.out.println("number"); }
+        static void narrower(Make<Make<Integer>> f) { System.out.println("integer " + f.get().get()); }
+        """,
+    )
+    for name, body in [("lambda", "() -> 1"), ("reference", "Bad::number")]:
+        yield invalid(
+            "functional-nested-ambiguous-" + name,
+            "ref.ambiguous",
+            factories
+            + """
+            void pick(Build b) {}
+            void pick(Make<Make<Number>> f) {}
+            """
+            + f"void test() {{ pick(() -> {body}); }}",
+        )
+    functions = """
+        interface Code { java.util.function.IntUnaryOperator get(int x); }
+        interface Text { String get(int x); }
+        static void pick(Code c) { System.out.println(c.get(5).applyAsInt(42)); }
+        static void pick(Text s) { System.out.println(s.get(0)); }
+    """
+    yield program(
+        "functional-nested-explicit",
+        """
+        pick((int x) -> (int y) -> y);
+        pick((int x) -> "abc");
+        """,
+        functions,
+    )
+    yield invalid(
+        "functional-nested-implicit",
+        "ref.ambiguous",
+        functions
+        + """
+        void test() {
+            pick((int x) -> {
+                if (x > 0) return y -> 1;
+                return y -> 2;
+            });
+        }
+        """,
+    )
+    calls = """
+        interface F<A, B> { B apply(A a); }
+        interface Sub<A, B> extends F<A, B> {}
+        static class Box<T> {
+            boolean test(F<T, Boolean> op) { return op.apply(null); }
+            String test(Sub<T, String> op) { return op.apply(null); }
+        }
+    """
+    yield program(
+        "functional-nested-call",
+        """
+        Box<String> a = new Box<>();
+        Box<Integer> b = new Box<>();
+        boolean result = a.test((String s) -> b.test((Integer n) -> true));
+        String text = a.test((String s) -> b.test((Integer n) -> "text"));
+        System.out.println(text + result);
+        """,
+        calls,
+    )
+    yield invalid(
+        "functional-nested-call-ambiguous",
+        "ref.ambiguous",
+        calls
+        + """
+        void run(Box<String> a, Box<Integer> b) {
+            a.test((String s) -> b.test(n -> true));
+        }
+        """,
+    )
+    yield program(
+        "functional-nested-multi-argument",
+        """
+        System.out.println(pick(null, () -> pick(null, () -> "value")));
+        """,
+        """
+        static String pick(Integer n, java.util.function.Supplier<Integer> s) { return "wrong"; }
+        static String pick(Object n, java.util.function.Supplier<String> s) { return s.get(); }
+        """,
+    )
 
 
 def input_inference_cases():

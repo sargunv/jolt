@@ -25,6 +25,7 @@ use shape::Shape;
 
 struct Choice {
     params: Vec<Ty>,
+    result: Ty,
     spread: bool,
     generic: Option<String>,
     inputs: HashMap<String, Ty>,
@@ -75,7 +76,7 @@ impl Symbols<'_> {
             if !self.accessible(lookup.caller(caller), &method, at)? {
                 continue;
             }
-            let (mut params, _) =
+            let (mut params, result) =
                 self.source_parameters(&method.owner, name, &method.member.descriptor, at)?;
             let varargs = method.member.access & access::VARARGS != 0;
             // A lambda cannot itself be the array argument of a fixed
@@ -113,6 +114,7 @@ impl Symbols<'_> {
             }
             choices.push(Choice {
                 params,
+                result,
                 spread,
                 inputs: HashMap::new(),
                 generic: self.functional_signature(owner, method.member.signature, site, at)?,
@@ -239,15 +241,6 @@ impl<'s> Body<'s, '_, '_> {
             Inference { prior, ..site },
             at,
         )?;
-        let missing = || {
-            error(
-                expressions[prior.len()].syntax(),
-                format!("no applicable method {name} for functional argument"),
-            )
-        };
-        if choices.is_empty() {
-            return Err(missing());
-        }
         if choices.len() == 1 {
             return self.unique_target(choices.pop().at(at)?, expressions, prior.len(), at);
         }
@@ -256,20 +249,43 @@ impl<'s> Body<'s, '_, '_> {
             shapes.push(if let Some(ty) = prior.get(i) {
                 Shape::Argument(Some(ty.clone()))
             } else {
-                self.argument_shape(expr)?
+                self.argument_shape(expr, &[])?
             });
         }
+        Ok(self
+            .symbols
+            .select_functional(
+                name,
+                choices,
+                &shapes,
+                expressions[prior.len()].syntax(),
+                at,
+            )?
+            .targets())
+    }
+}
+
+impl Symbols<'_> {
+    fn select_functional(
+        &mut self,
+        name: &str,
+        choices: Vec<Choice>,
+        shapes: &[Shape],
+        operand: Node<'_>,
+        at: Node<'_>,
+    ) -> Result<Choice> {
         let mut applicable = vec![];
         for choice in choices {
-            if let Some(candidate) = self.symbols.compatible(choice, &shapes, at)? {
+            if let Some(candidate) = self.compatible(choice, shapes, at)? {
                 applicable.push(candidate);
             }
         }
-        let phase = applicable
-            .iter()
-            .map(|c| c.phase)
-            .min()
-            .ok_or_else(missing)?;
+        let phase = applicable.iter().map(|c| c.phase).min().ok_or_else(|| {
+            error(
+                operand,
+                format!("no applicable method {name} for functional argument"),
+            )
+        })?;
         applicable.retain(|c| c.phase == phase);
         // An unknown later argument may still eliminate an overload. Do
         // not commit to a target using only the earlier arguments.
@@ -289,10 +305,7 @@ impl<'s> Body<'s, '_, '_> {
         // No declaration-order tie break for unrelated interfaces.
         let mut best = 0;
         for i in 1..applicable.len() {
-            if self
-                .symbols
-                .prefers(&applicable[i], &applicable[best], &shapes, at)?
-            {
+            if self.prefers(&applicable[i], &applicable[best], shapes, at)? {
                 best = i;
             }
         }
@@ -300,12 +313,8 @@ impl<'s> Body<'s, '_, '_> {
             if i == best || other.choice.params == applicable[best].choice.params {
                 continue;
             }
-            if !self
-                .symbols
-                .prefers(&applicable[best], other, &shapes, at)?
-                || self
-                    .symbols
-                    .prefers(other, &applicable[best], &shapes, at)?
+            if !self.prefers(&applicable[best], other, shapes, at)?
+                || self.prefers(other, &applicable[best], shapes, at)?
             {
                 if shapes.iter().any(Shape::unresolved) {
                     return Err(unsupported(
@@ -316,11 +325,8 @@ impl<'s> Body<'s, '_, '_> {
                 return Err(error(at, format!("ambiguous call to {name}")));
             }
         }
-        Ok(applicable.swap_remove(best).choice.targets())
+        Ok(applicable.swap_remove(best).choice)
     }
-}
-
-impl Symbols<'_> {
     /// Direct equality constraints only. The invocation's ordinary
     /// specialization validates all uses of the variable and its bounds.
     fn infer_inputs(
@@ -448,41 +454,82 @@ impl Symbols<'_> {
             } else {
                 right.declared.as_ref().unwrap_or(&right.ground)
             };
-            // JLS §15.12.2.5 compares the captured function type of the
-            // proposed winner to the grounded rival. Grounding both would
-            // equate distinct wildcard arguments with their upper bounds.
-            let captured;
-            let ground = left;
-            let left = if a.choice.params[i]
-                .arguments()
-                .iter()
-                .any(|t| matches!(t, Ty::Wildcard | Ty::Extends(_)))
-            {
-                let mut ty = a.choice.params[i].clone();
-                self.capture_arguments(std::slice::from_mut(&mut ty), at)?;
-                captured = self.functional(&ty, at)?;
-                &captured
-            } else {
-                left
-            };
-            if !shape.exact()
-                || self.assignable(&b.choice.params[i], &a.choice.params[i], at)?
-                || !constraints.inputs(self, left, ground, right, at)?
-            {
+            if !self.prefers_function(
+                shape,
+                (&a.choice.params[i], left),
+                (&b.choice.params[i], right),
+                &mut constraints,
+                at,
+            )? {
                 return Ok(false);
             }
-            if right.result == Ty::Void {
-                continue;
-            }
-            if left.result == Ty::Void {
-                return Ok(false);
-            }
-            let left_ref = left.result.kind() == Kind::Ref;
-            if left_ref != (right.result.kind() == Kind::Ref) {
-                if shape.reference_result() != Some(left_ref) {
-                    return Ok(false);
-                }
-            } else if !constraints.result(self, &left.result, &right.result, at)? {
+        }
+        Ok(true)
+    }
+
+    fn prefers_function(
+        &mut self,
+        shape: &Shape,
+        (source, left): (&Ty, &Functional),
+        (target, right): (&Ty, &Functional),
+        constraints: &mut specificity::Constraints,
+        at: Node<'_>,
+    ) -> Result<bool> {
+        // JLS §15.12.2.5 compares the captured function type of the
+        // proposed winner to the grounded rival. Grounding both would
+        // equate distinct wildcard arguments with their upper bounds.
+        let captured;
+        let ground = left;
+        let left = if source
+            .arguments()
+            .iter()
+            .any(|t| matches!(t, Ty::Wildcard | Ty::Extends(_)))
+        {
+            let mut ty = source.clone();
+            self.capture_arguments(std::slice::from_mut(&mut ty), at)?;
+            captured = self.functional(&ty, at)?;
+            &captured
+        } else {
+            left
+        };
+        if !shape.exact()
+            || self.assignable(target, source, at)?
+            || !constraints.inputs(self, left, ground, right, at)?
+        {
+            return Ok(false);
+        }
+
+        if right.result == Ty::Void {
+            return Ok(true);
+        }
+        if left.result == Ty::Void {
+            return Ok(false);
+        }
+        let left_ref = left.result.kind() == Kind::Ref;
+        if left_ref != (right.result.kind() == Kind::Ref) {
+            return Ok(shape.reference_result() == Some(left_ref));
+        }
+        if constraints.result(self, &left.result, &right.result, at)? {
+            return Ok(true);
+        }
+        // When neither return type is a subtype, compare their function
+        // descriptors against every nested result expression (§15.12.2.5).
+        let Shape::Lambda { returns, .. } = shape else {
+            return Ok(false);
+        };
+        if returns.is_empty() || !returns.iter().all(Shape::exact) {
+            return Ok(false);
+        }
+        let l = self.functional(&left.result, at)?;
+        let r = self.functional(&right.result, at)?;
+        for result in returns {
+            if !self.prefers_function(
+                result,
+                (&left.result, &l),
+                (&right.result, &r),
+                constraints,
+                at,
+            )? {
                 return Ok(false);
             }
         }
