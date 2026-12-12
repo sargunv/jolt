@@ -93,7 +93,129 @@ def invocation_targets():
     )
 
 
+def nested_inference():
+    yield program(
+        "infer-context-boxed-target",
+        "show(number()); widen(identity(17));",
+        """
+        @SuppressWarnings("unchecked")
+        static <N extends Number> N number() { return (N) Integer.valueOf(12); }
+        static <N extends Number> N identity(N value) { return value; }
+        static void show(int n) { System.out.println(n); }
+        static void widen(long n) { System.out.println(n); }
+        """,
+    )
+    yield program(
+        "infer-context-typed-handler",
+        "handle(IllegalArgumentException.class, ex -> ex.getMessage());",
+        """
+        static <E extends Throwable> void handle(Class<E> type,
+                java.util.function.Function<? super E, String> fn) {
+            System.out.println(fn.apply(type.cast(new IllegalArgumentException("caught"))));
+        }
+        static void handle(java.util.function.Predicate<Throwable> test,
+                java.util.function.Function<Throwable, String> fn) { throw new AssertionError(); }
+        """,
+    )
+    yield program(
+        "infer-context-predicate-capture",
+        "run(String.class);",
+        """
+        interface Message<A extends CharSequence> { int index(); }
+        static <A extends CharSequence> java.util.function.Predicate<Message<A>> first(
+                java.util.function.Function<? super Message<A>, ?> key) {
+            return m -> key.apply(m).equals(1);
+        }
+        static <T extends CharSequence> java.util.stream.Stream<Message<T>> of(Class<T> type) {
+            return java.util.stream.Stream.of(() -> 1, () -> 2);
+        }
+        static void run(Class<? extends CharSequence> type) {
+            System.out.println(of(type).filter(first(Message::index)).count());
+        }
+        """,
+    )
+    yield program(
+        "infer-context-completion-stage",
+        """
+        java.util.concurrent.CompletableFuture<?> value =
+                java.util.concurrent.CompletableFuture.completedFuture("done");
+        var chain = value.thenCompose(x -> (java.util.concurrent.CompletableFuture<?>) value);
+        System.out.println(chain.join());
+        """,
+    )
+    yield program(
+        "infer-context-captured-result",
+        """
+        Async<?> value = new Async<String>();
+        System.out.println(value.resume(ex -> failed(ex)) == value);
+        """,
+        """
+        static class Async<T> {
+            Async<T> resume(java.util.function.Function<Throwable,
+                    ? extends Async<? extends T>> f) { return this; }
+        }
+        static <U> Async<U> failed(Throwable ex) { return null; }
+        """,
+    )
+    yield program(
+        "infer-context-raw-chain",
+        """
+        Box<?> box = new Box<String>();
+        Object raw = box;
+        var next = box.or(defer(() -> (Box) raw));
+        System.out.println(next.map(v -> raw) == raw);
+        """,
+        """
+        interface Source<T> {}
+        static class Box<T> implements Source<T> {
+            Box<T> or(Source<? extends T> other) { return this; }
+            <R> Source<? extends R> map(java.util.function.Function<? super T,
+                    ? extends Source<? extends R>> f) { return f.apply(null); }
+        }
+        static <T> Box<T> defer(java.util.function.Supplier<? extends Source<? extends T>> f) {
+            return (Box<T>) f.get();
+        }
+        """,
+    )
+    yield invalid(
+        "infer-context-raw-lambda-erases",
+        "prob.found.req",
+        """
+        static java.util.List<String> run(java.util.function.Supplier<java.util.List<String>> s) {
+            return s.get();
+        }
+        String read(java.util.List raw) { return run(() -> { return raw; }).get(0); }
+        """,
+    )
+    yield program(
+        "infer-context-raw-reifiable",
+        """
+        java.util.List raw = java.util.List.of("first");
+        String result = run(() -> raw).get(0);
+        System.out.println(result);
+        """,
+        """
+        static java.util.List<String> run(java.util.function.Supplier<java.util.List<?>> s) {
+            return java.util.List.of(s.get().get(0).toString());
+        }
+        """,
+    )
+    yield program(
+        "infer-context-constructor-bound",
+        'emit(Word::new, new StringBuilder("hello"));',
+        """
+        interface Build<R extends Text<T>, T> { R make(T value); }
+        static class Text<T> { T value; Text(T v) { value = v; } }
+        static class Word<T> extends Text<T> { Word(T v) { super(v); } }
+        static <T extends CharSequence> void emit(Build<? extends Text<T>, T> b, T value) {
+            System.out.println(b.make(value).value.length());
+        }
+        """,
+    )
+
+
 def generic_cases():
+    yield from nested_inference()
     yield from invocation_targets()
     yield program(
         "infer-collection-constructor",

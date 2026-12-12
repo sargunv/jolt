@@ -184,7 +184,7 @@ impl<'s> Body<'s, '_, '_> {
         &mut self,
         expr: j::LambdaExpression<'s>,
         target: &Ty,
-    ) -> Result<Option<Ty>> {
+    ) -> Result<(Option<Ty>, bool)> {
         let at = expr.syntax();
         // Each nested body needs its own capture walk over the references
         // below it. Bound both the number of visits and Rust stack usage.
@@ -239,7 +239,7 @@ impl<'s> Body<'s, '_, '_> {
 
         if let Some(ty) = deferred {
             self.queue_child(sam, method, name)?;
-            return Ok(Some(ty));
+            return Ok((Some(ty), false));
         }
         self.lambdas.depth += 1;
         let body = Body::compile(
@@ -272,7 +272,9 @@ impl<'s> Body<'s, '_, '_> {
         let result = inferred
             .result
             .or_else(|| sam.result.exception_bound().then_some(Ty::Null));
-        let mut refinement = if let Some(result) = result {
+        let mut refinement = if inferred.unchecked {
+            None
+        } else if let Some(result) = result {
             self.symbols
                 .refine_lambda_result(target, &sam.method, result, at)?
         } else {
@@ -283,7 +285,7 @@ impl<'s> Body<'s, '_, '_> {
         self.lambdas
             .methods
             .push((method.member, code, annotations));
-        Ok(refinement)
+        Ok((refinement, inferred.unchecked))
     }
 
     fn bind_lambda(
@@ -534,14 +536,10 @@ impl<'s> Body<'s, '_, '_> {
         Ok(annotations)
     }
 
-    pub(super) fn lambda_body(
-        &mut self,
-        expr: j::LambdaExpression<'s>,
-    ) -> Result<(bool, Option<Ty>)> {
+    pub(super) fn lambda_body(&mut self, expr: j::LambdaExpression<'s>) -> Result<bool> {
         let body = expr.body().at(expr.syntax())?;
         if let j::LambdaBodySyntax::Block(block) = body {
-            let falls = self.block(block)?;
-            return Ok((falls, self.control.lambda_result.take()));
+            return self.block(block);
         }
         let at = body.syntax();
         let value = j::Expression::cast(at).at(at)?;
@@ -555,14 +553,14 @@ impl<'s> Body<'s, '_, '_> {
             self.lambda_return(value)?;
         }
         self.code.return_value(self.method.ret.kind());
-        Ok((false, self.control.lambda_result.take()))
+        Ok(false)
     }
 
     pub(super) fn lambda_return(&mut self, value: j::Expression<'s>) -> Result<()> {
         let at = value.syntax();
-        if self.lambda_context.is_some_and(|c| c.infer_result)
-            && !crate::expression::functional_operand(value)
-        {
+        let infer = self.lambda_context.is_some_and(|c| c.infer_result)
+            && !crate::expression::functional_operand(value);
+        let ty = if infer {
             // A nested generic invocation can still need the upper bound
             // as a target. Keep standalone branch joins for conditionals.
             let mut operand = value;
@@ -583,15 +581,28 @@ impl<'s> Body<'s, '_, '_> {
                 ));
             }
             ty.adapt(&self.method.ret, &mut self.code);
-            if ty != Ty::Null {
-                let ty = ty.wrapper().map_or(ty, |name| Ty::Class(name.into()));
-                self.control.lambda_result = Some(match self.control.lambda_result.take() {
-                    Some(previous) => self.join_reference(&previous, &ty, at)?,
-                    None => ty,
-                });
-            }
+            ty
         } else {
-            self.expect(value, &self.method.ret)?;
+            self.assignment_operand(value, &self.method.ret)?
+        };
+        // An unchecked conversion of a lambda result affects the invocation
+        // that supplies the target (§18.2.2), even across a block return.
+        let ret = &self.method.ret;
+        if matches!(ty, Ty::Class(_))
+            && !ret.arguments().is_empty()
+            && (!ret.reifiable() || infer && ret.has_open_argument())
+            && self
+                .symbols
+                .supertype_arguments(&ty, ret.class_name().at(at)?, at)?
+                .is_empty()
+        {
+            self.control.lambda.unchecked = true;
+        } else if infer && ty != Ty::Null {
+            let ty = ty.wrapper().map_or(ty, |name| Ty::Class(name.into()));
+            self.control.lambda.result = Some(match self.control.lambda.result.take() {
+                Some(previous) => self.join_reference(&previous, &ty, at)?,
+                None => ty,
+            });
         }
         Ok(())
     }

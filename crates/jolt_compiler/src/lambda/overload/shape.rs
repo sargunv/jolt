@@ -5,7 +5,7 @@ use crate::{
     Node, Required, Result,
     body::Body,
     error,
-    expression::{CallResult, functional_operand, switch_results},
+    expression::{CallResult, Receiver, functional_operand, switch_results},
     generics::Inference,
     item,
     lambda::statement_expression,
@@ -833,9 +833,13 @@ impl<'s> Body<'s, '_, '_> {
     pub(crate) fn argument_result(
         &mut self,
         call: j::MethodInvocationExpression<'s>,
-        receiver: Option<&Ty>,
+        receiver: Option<&Receiver>,
     ) -> Result<CallResult> {
-        self.call_result(call, &[], CallMode::Argument(receiver))
+        let ty = match receiver {
+            Some(Receiver::Value(ty)) => Some(ty),
+            _ => None,
+        };
+        self.call_result(call, &[], CallMode::Argument(ty))
     }
 
     fn call_result(

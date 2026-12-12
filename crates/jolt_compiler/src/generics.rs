@@ -92,7 +92,9 @@ impl Ty {
                     slot.clone_from(bound);
                 }
             }
-            (Self::Array(t), Self::Array(f)) | (Self::Super(t), Self::Super(f)) => {
+            (Self::Array(t), Self::Array(f))
+            | (Self::Super(t), Self::Super(f))
+            | (Self::Extends(t), Self::Extends(f)) => {
                 t.substitute_functional(f, bindings);
             }
             (Self::Applied(n, actual), Self::Applied(m, formals)) if n == m => {
@@ -109,7 +111,7 @@ impl Ty {
     pub(super) fn has_open_argument(&self) -> bool {
         self.arguments()
             .iter()
-            .any(|arg| matches!(arg, Ty::Extends(t) if t.class_name()==Some("java/lang/Object")))
+            .any(|arg| matches!(arg, Ty::Extends(t) if matches!(t.as_ref(), Ty::Class(n) if n == "java/lang/Object")))
     }
 
     /// A thrown type variable can be constrained by the result of a
@@ -206,13 +208,13 @@ impl Symbols<'_> {
         self.with_bounds(variables, check)
     }
 
-    /// An argument can be passed to a method through a secondary interface
-    /// of its type variable. Preserve identity while checking applicability
-    /// and inferring the invocation type, including in constructor references.
-    pub(super) fn with_argument_bounds<T>(
+    /// Arguments and the result target can satisfy constraints through a
+    /// secondary bound. Keep each variable's identity while checking the
+    /// invocation and substituting its recursive bounds.
+    pub(super) fn with_argument_bounds<'a, T>(
         &mut self,
         unit: &Unit<'_>,
-        args: &[Ty],
+        args: impl IntoIterator<Item = &'a Ty>,
         at: Node<'_>,
         check: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
@@ -222,19 +224,35 @@ impl Symbols<'_> {
             if name.contains('#') || self.captures.read_bounds(name).is_some() {
                 continue;
             }
-            let Some(list) = variable(name, at).and_then(j::TypeParameter::bounds) else {
-                continue;
-            };
-            if !matches!(list.bounds(), Some(j::TypeBound::IntersectionType(_))) {
-                continue;
-            }
             if variables.iter().any(|(key, _)| key == name) {
                 continue;
             }
-            let types = bounds(list)?
+            let Some(parameter) = variable(name, at) else {
+                continue;
+            };
+            let Some((list, _)) = declared_bounds(parameter)? else {
+                continue;
+            };
+            // A single non-generic bound is already represented by erasure.
+            if let Some(j::TypeBound::ClassType(c)) = list.bounds()
+                && !c
+                    .segments()
+                    .at(at)?
+                    .elements()
+                    .filter_map(item)
+                    .any(|segment| segment.type_arguments().is_some())
+            {
+                continue;
+            }
+            let mut types = bounds(list)?
                 .into_iter()
                 .map(|t| self.ty(unit, t))
                 .collect::<Result<Vec<_>>>()?;
+            // U extends T must still widen to T itself, even when T's
+            // other bounds supply the constraint being checked.
+            if let Some(direct) = parameter.bounds().filter(|&direct| direct != list) {
+                types.insert(0, self.ty(unit, bounds(direct)?[0])?);
+            }
             variables.push((name.clone(), Arc::from(types)));
         }
         self.with_bounds(variables, check)
@@ -316,6 +334,9 @@ struct Signature<'a> {
 #[derive(PartialEq, Eq)]
 enum ReadMode {
     Infer,
+    // An unresolved T in ? extends T must not become a reifiable
+    // ? extends Object during unchecked conversion checks.
+    Preserve,
     // A wildcard target contributes an inequality. Resolve an exact
     // occurrence of the same variable first (JLS §18.2.3).
     Target(Vec<(String, Ty)>),
@@ -472,6 +493,12 @@ impl<'a> Signature<'a> {
                     Some(Ty::Inner(_, inner)) if inner.owner.class_name() == Some(&name) => {
                         Some(&inner.owner)
                     }
+                    Some(Ty::Super(lower))
+                        if matches!(self.mode, ReadMode::Target(_))
+                            && lower.class_name() == Some(&name) =>
+                    {
+                        Some(lower.as_ref())
+                    }
                     Some(Ty::Extends(upper)) if upper.class_name() == Some(&name) => {
                         Some(upper.as_ref())
                     }
@@ -547,46 +574,7 @@ impl<'a> Signature<'a> {
                     other => Box::new(other),
                 })
             }
-            "T" if self.mode == ReadMode::Closed => {
-                let (name, rest) = self.rest.split_once(';')?;
-                self.rest = rest;
-                self.bindings.get(name)?.clone()
-            }
-            "T" => {
-                if let ReadMode::Ground { dependent } = &mut self.mode {
-                    *dependent = true;
-                }
-                let (var, rest) = self.rest.split_once(';')?;
-                self.rest = rest;
-                if let ReadMode::References { names, dependent } = &mut self.mode {
-                    *dependent = true;
-                    names.insert(var.to_owned());
-                }
-                // An abrupt or null-only lambda leaves its SAM result
-                // open. Match the slot for this argument without binding
-                // the variable used by the result and throws clauses.
-                if depth > 0 && hint == Some(&Ty::Null) {
-                    return Some(Ty::Null);
-                }
-                if let Some(argument) = hint
-                    && argument.kind() == Kind::Ref
-                    && *argument != Ty::Null
-                {
-                    let argument = match argument {
-                        Ty::Extends(bound) | Ty::Super(bound) => bound.as_ref(),
-                        other => other,
-                    };
-                    if *argument != Ty::Wildcard {
-                        self.bindings
-                            .entry(var.to_owned())
-                            .or_insert_with(|| argument.clone());
-                    }
-                }
-                self.bindings
-                    .get(var)
-                    .cloned()
-                    .unwrap_or_else(|| Ty::Class("java/lang/Object".into()))
-            }
+            "T" => self.read_variable(hint, depth)?,
             "L" => self.class_type(hint, depth)?,
             "[" => Ty::Array(Box::new(self.read(
                 if let Some(Ty::Array(t)) = hint {
@@ -608,6 +596,50 @@ impl<'a> Signature<'a> {
             _ => return None,
         };
         Some(ty)
+    }
+
+    fn read_variable(&mut self, hint: Option<&Ty>, depth: usize) -> Option<Ty> {
+        if let ReadMode::Ground { dependent } = &mut self.mode {
+            *dependent = true;
+        }
+        let (var, rest) = self.rest.split_once(';')?;
+        self.rest = rest;
+        if self.mode == ReadMode::Preserve {
+            return Some(Ty::Variable(var.into(), "java/lang/Object".into()));
+        }
+        if self.mode == ReadMode::Closed {
+            return self.bindings.get(var).cloned();
+        }
+        if let ReadMode::References { names, dependent } = &mut self.mode {
+            *dependent = true;
+            names.insert(var.to_owned());
+        }
+        // An abrupt or null-only lambda leaves its SAM result
+        // open. Match the slot for this argument without binding
+        // the variable used by the result and throws clauses.
+        if depth > 0 && hint == Some(&Ty::Null) {
+            return Some(Ty::Null);
+        }
+        if let Some(argument) = hint
+            && argument.kind() == Kind::Ref
+            && *argument != Ty::Null
+        {
+            let argument = match argument {
+                Ty::Extends(bound) | Ty::Super(bound) => bound.as_ref(),
+                other => other,
+            };
+            if *argument != Ty::Wildcard {
+                self.bindings
+                    .entry(var.to_owned())
+                    .or_insert_with(|| argument.clone());
+            }
+        }
+        Some(
+            self.bindings
+                .get(var)
+                .cloned()
+                .unwrap_or_else(|| Ty::Class("java/lang/Object".into())),
+        )
     }
 }
 
@@ -929,6 +961,7 @@ pub(super) struct Inference<'a> {
     pub hints: &'a [Ty],
     pub diamond: bool,
     pub functional: bool,
+    pub unchecked: bool,
 }
 
 impl Inference<'_> {
@@ -1390,9 +1423,18 @@ impl Symbols<'_> {
                     {
                         continue;
                     }
+                    // An intersection may contain the variable being
+                    // inferred (e.g. R extends A & Comparable<? super R>).
+                    // Its provisional Object substitution cannot constrain
+                    // a source variable. Check the fully substituted bounds
+                    // after attributing the arguments (§18.5.2).
+                    let deferred = bounds.len() > 1
+                        && matches!(&value, Ty::Variable(n, _) if !n.contains('#'));
                     let mut valid = true;
-                    for upper in bounds {
-                        valid &= self.assignable(&value, upper, at)?;
+                    if !deferred {
+                        for upper in bounds {
+                            valid &= self.assignable(&value, upper, at)?;
+                        }
                     }
                     if valid {
                         reader.bindings.insert((*name).to_owned(), value);
@@ -1973,6 +2015,19 @@ impl Symbols<'_> {
         }
         if !bound.infer_lambda_result(target) {
             return Ok(None);
+        }
+        // For a nested return like CompletionStage<U>, the expression may
+        // supply a subtype with a different type parameter list. Capture
+        // its wildcards once and infer U from the corresponding supertype.
+        let mut result = result;
+        if bound.has_open_argument() && result != Ty::Null {
+            self.capture_arguments(std::slice::from_mut(&mut result), at)?;
+            if let Some(expected) = bound.class_name()
+                && result.class_name() != Some(expected)
+                && let Some(projected) = self.supertype(&result, expected, at)?
+            {
+                result = projected;
+            }
         }
         let mut refined = args.clone();
         refined[index] = result;

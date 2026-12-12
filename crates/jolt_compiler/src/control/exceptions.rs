@@ -100,7 +100,7 @@ impl<'s> Body<'s, '_, '_> {
                     self.method.body,
                     crate::declarations::Implementation::Lambda(_)
                 ) {
-                    self.control.lambda_throws.push(ty);
+                    self.control.lambda.thrown.push(ty);
                 }
                 return Ok(());
             }

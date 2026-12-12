@@ -96,7 +96,19 @@ impl Symbols<'_> {
                     functional_operand(e) || matches!(e, j::Expression::ClassLiteralExpression(_))
                 }) || spread && i + 1 == params.len()
                 {
-                    params[i] = self.contextual_parameter(owner, &method, i, &params, site, at)?;
+                    // An already evaluated class literal fixes Class<E> by
+                    // equality. Test applicability with that binding before
+                    // comparing a later lambda against competing overloads.
+                    let context = if i < site.prior.len() && !spread {
+                        Inference {
+                            hints: site.prior,
+                            ..site
+                        }
+                    } else {
+                        site
+                    };
+                    params[i] =
+                        self.contextual_parameter(owner, &method, i, &params, context, at)?;
                 }
             }
             if spread {

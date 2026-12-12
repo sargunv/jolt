@@ -21,6 +21,7 @@ struct Arguments {
     types: Vec<Ty>,
     fragments: Vec<Code>,
     phase: Phase,
+    unchecked: bool,
 }
 
 struct Implicit<'s> {
@@ -354,6 +355,7 @@ impl<'s> Body<'s, '_, '_> {
         let mut targets = None;
         let mut phase = Phase::Strict;
         let mut tail = None;
+        let mut unchecked = false;
         for &arg in &expressions {
             let outer = std::mem::take(&mut self.code);
             let ty = if functional_operand(arg) {
@@ -372,7 +374,8 @@ impl<'s> Body<'s, '_, '_> {
                     )?),
                 };
                 let target = selected.target(types.len());
-                let mut actual = self.functional_argument(arg, target)?;
+                let (mut actual, raw) = self.functional_argument(arg, target)?;
+                unchecked |= raw;
                 selected.refine(types.len(), arg, &mut actual);
                 actual
             } else if let j::Expression::MethodInvocationExpression(call) = arg
@@ -431,6 +434,7 @@ impl<'s> Body<'s, '_, '_> {
                 types,
                 fragments,
                 phase,
+                unchecked,
             },
             tail,
         ))
@@ -444,24 +448,28 @@ impl<'s> Body<'s, '_, '_> {
             types,
             fragments,
             phase,
+            unchecked,
         }: Arguments,
         site: Inference<'_>,
         at: Node<'s>,
     ) -> Result<(Resolved, Code, Ty)> {
         let owner = lookup.owner(at)?;
+        let site = Inference { unchecked, ..site };
         let invocation = Invocation {
             args: &types,
             receiver: site.receiver,
             first: phase,
         };
-        let (call, thrown) =
-            self.symbols
-                .with_argument_bounds(self.class.unit, &types, at, |symbols| {
-                    let mut call =
-                        symbols.overload(&self.class.name, lookup, name, invocation, at)?;
-                    let thrown = symbols.specialize_call(owner, &mut call, site, &types, at)?;
-                    Ok((call, thrown))
-                })?;
+        let (call, thrown) = self.symbols.with_argument_bounds(
+            self.class.unit,
+            types.iter().chain(site.target),
+            at,
+            |symbols| {
+                let mut call = symbols.overload(&self.class.name, lookup, name, invocation, at)?;
+                let thrown = symbols.specialize_call(owner, &mut call, site, &types, at)?;
+                Ok((call, thrown))
+            },
+        )?;
         let crate::symbols::Call {
             method,
             params,

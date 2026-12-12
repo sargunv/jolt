@@ -438,6 +438,14 @@ impl<'s> Body<'s, '_, '_> {
     }
 
     pub(super) fn expect(&mut self, expr: j::Expression<'s>, target: &Ty) -> Result<()> {
+        self.assignment_operand(expr, target).map(drop)
+    }
+
+    pub(super) fn assignment_operand(
+        &mut self,
+        expr: j::Expression<'s>,
+        target: &Ty,
+    ) -> Result<Ty> {
         let ty = self.operand(expr, Some(target))?.ty;
         let at = expr.syntax();
         let converts = if matches!(ty, Ty::Variable(..)) && !target.arguments().is_empty() {
@@ -447,11 +455,11 @@ impl<'s> Body<'s, '_, '_> {
         };
         if converts {
             ty.adapt(target, &mut self.code);
-            return Ok(());
+            return Ok(ty);
         }
         if self.secondary_assignment(&ty, target, at)? {
             self.code.checkcast(target.class_name().at(at)?);
-            return Ok(());
+            return Ok(ty);
         }
         // JLS §5.2 allows representable integer constants to narrow before
         // boxing in assignment contexts. The value already fits on the stack.
@@ -465,7 +473,7 @@ impl<'s> Body<'s, '_, '_> {
             return Err(error(at, format!("cannot convert {ty} to {target}")));
         }
         narrowed.adapt(target, &mut self.code);
-        Ok(())
+        Ok(ty)
     }
 
     pub(super) fn initializer(&mut self, value: j::VariableInitializer<'s>, ty: &Ty) -> Result<()> {
@@ -987,7 +995,8 @@ impl<'s> Body<'s, '_, '_> {
         let ty = self
             .symbols
             .field_type(self.class.unit, &member, source, at)?;
-        member.qualify(self.symbols, &self.class.name, &owner, at)?;
+        // Protected access depends on the declaring package, even if
+        // bytecode must link through a more accessible subclass.
         let accessor = if member.member.access & access::PROTECTED != 0
             && crate::symbols::package(&member.owner) != self.class.unit.package
         {
@@ -997,6 +1006,7 @@ impl<'s> Body<'s, '_, '_> {
         } else {
             None
         };
+        member.qualify(self.symbols, &self.class.name, &owner, at)?;
         Ok(Place::Field(member, ty, accessor))
     }
 
@@ -1576,16 +1586,18 @@ impl<'s> Body<'s, '_, '_> {
 
     /// A poly expression contributes its ground target type to inference.
     /// It does not introduce fresh wildcard captures.
-    fn functional_argument(&mut self, arg: j::Expression<'s>, target: Ty) -> Result<Ty> {
+    fn functional_argument(&mut self, arg: j::Expression<'s>, target: Ty) -> Result<(Ty, bool)> {
         use j::Expression as E;
-        let refined = match arg {
+        let (refined, unchecked) = match arg {
             E::LambdaExpression(lambda) => {
                 self.nested_expression(lambda.syntax(), |body| body.lambda(lambda, &target))?
             }
-            E::MethodReferenceExpression(reference) => self.method_reference(reference, &target)?,
+            E::MethodReferenceExpression(reference) => {
+                (self.method_reference(reference, &target)?, false)
+            }
             _ => {
                 self.expect(arg, &target)?;
-                None
+                (None, false)
             }
         };
         let mut actual = refined.unwrap_or(target);
@@ -1596,7 +1608,7 @@ impl<'s> Body<'s, '_, '_> {
                 }
             }
         }
-        Ok(actual)
+        Ok((actual, unchecked))
     }
 
     /// A nested invocation can receive a target before lowering if every
@@ -1620,11 +1632,7 @@ impl<'s> Body<'s, '_, '_> {
             // The return type of a nested invocation can rule out a
             // parameter even while its type arguments are unresolved.
             j::Expression::MethodInvocationExpression(call) if candidates.len() > 1 => {
-                let ty = match receiver {
-                    Some(Receiver::Value(ty)) => Some(ty),
-                    _ => None,
-                };
-                let result = self.argument_result(call, ty)?;
+                let result = self.argument_result(call, receiver)?;
                 if matches!(result, CallResult::Deferred)
                     && arity == 1
                     && name != "<init>"
@@ -1671,6 +1679,9 @@ impl<'s> Body<'s, '_, '_> {
                 continue;
             }
             if params[slot].kind() != Kind::Ref {
+                if unique && matches!(arg, j::Expression::MethodInvocationExpression(_)) {
+                    return Ok(Some(params[slot].clone()));
+                }
                 // A primitive competes before boxing, but only at a
                 // matching arity. Other overloads cannot deprive a switch
                 // yielding lambdas of its invocation target (§15.28).

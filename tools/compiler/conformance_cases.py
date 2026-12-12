@@ -1834,6 +1834,42 @@ def conformance():
             + " box = t; }",
         )
     yield program(
+        "conformance-recursive-invocation-target",
+        """
+        System.out.println(next(java.time.LocalTime.NOON).getNano());
+        System.out.println(Main.<java.time.LocalTime, java.time.LocalTime>alias(
+                java.time.LocalTime.NOON));
+        """,
+        """
+        static <R extends java.time.temporal.Temporal & Comparable<? super R>>
+                R same(R value) { return value; }
+        static <R extends java.time.temporal.Temporal & Comparable<? super R>>
+                R cast(java.time.temporal.Temporal value) { return (R) value; }
+        static <T extends java.time.temporal.Temporal & Comparable<? super T>, U extends T>
+                U alias(java.time.temporal.Temporal value) { return cast(value); }
+        static <T extends java.time.temporal.Temporal & Comparable<? super T>>
+                T next(T value) {
+            T changed = cast(value.with(java.time.temporal.ChronoField.NANO_OF_SECOND, 10));
+            return same(java.time.temporal.ChronoUnit.NANOS.addTo(changed, 1));
+        }
+        """,
+    )
+    for suffix, first, target in [
+        ("intersection", "Base", "Base & Comparable<String>"),
+        ("single", "Object", "Comparable<String>"),
+    ]:
+        yield invalid(
+            "conformance-recursive-invocation-conflict-" + suffix,
+            "prob.found.req",
+            f"""
+            interface Base {{}}
+            static <R extends {first} & Comparable<? super R>> R make() {{ return null; }}
+            static <T extends {target}> T test() {{
+                return make();
+            }}
+            """,
+        )
+    yield program(
         "conformance-bound-assignment",
         """
         System.out.println(test("x"));

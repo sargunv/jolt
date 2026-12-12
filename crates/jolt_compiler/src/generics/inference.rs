@@ -498,8 +498,8 @@ impl Symbols<'_> {
         {
             return Ok((None, Vec::new()));
         }
-        let unchecked =
-            self.unchecked_invocation(sig, args, spread.as_ref().map(|(n, _)| *n), at)?;
+        let unchecked = site.unchecked
+            || self.unchecked_invocation(sig, args, spread.as_ref().map(|(n, _)| *n), at)?;
         // Unchecked applicability disables target-type inference (§18.5.2).
         // Argument constraints still contribute to the inferred erasure.
         let site = if unchecked {
@@ -623,6 +623,7 @@ impl Symbols<'_> {
             return Ok(false);
         }
         let mut reader = Signature::new(params);
+        reader.mode = ReadMode::Preserve;
         let mut spread_element = None;
         for (index, actual) in args.iter().enumerate() {
             let formal;

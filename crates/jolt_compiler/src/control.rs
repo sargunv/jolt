@@ -30,8 +30,7 @@ pub(super) struct Control<'s> {
     /// Locals already initialized on every entry to the enclosing finally.
     prepared_locals: usize,
     exceptions: Option<Effects<'s>>,
-    pub(super) lambda_throws: Vec<Ty>,
-    pub(super) lambda_result: Option<Ty>,
+    pub(super) lambda: crate::body::LambdaInference,
     pub(super) catches: Vec<Catch<'s>>,
     protected: Vec<Vec<Assignment>>,
     pub(super) loop_writes: Vec<Vec<Option<jolt_syntax::TextSize>>>,

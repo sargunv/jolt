@@ -215,7 +215,11 @@ impl Symbols<'_> {
         // An invariant nested result may fix its own implicit input.
         // Keep the original contextual target if a later operand also
         // consumes that nested variable and can impose an equality.
-        if let Ty::Applied(container, nested) = result
+        let nested_result = match result {
+            Ty::Extends(inner) => inner.as_ref(),
+            other => other,
+        };
+        if let Ty::Applied(container, nested) = nested_result
             && let [Ty::Variable(name, bound)] = &nested[..]
             && bound == "java/lang/Object"
             && name.strip_prefix("#inv:").is_some_and(|n| !shared(n))

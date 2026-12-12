@@ -101,6 +101,7 @@ impl Local<'_> {
 #[derive(Default)]
 pub(super) struct LambdaInference {
     pub result: Option<Ty>,
+    pub unchecked: bool,
     pub thrown: Vec<Ty>,
 }
 
@@ -181,7 +182,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 method.node,
             )?;
         }
-        let mut inferred = LambdaInference::default();
+        let inferred = LambdaInference::default();
         let falls = match method.body {
             Implementation::Constructor(block) => b.constructor(block)?,
             Implementation::StaticInit => {
@@ -192,12 +193,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 true
             }
             Implementation::Block(block) => b.block(block)?,
-            Implementation::Lambda(expr) => {
-                let (falls, ty) = b.lambda_body(expr)?;
-                inferred.result = ty;
-                inferred.thrown = std::mem::take(&mut b.control.lambda_throws);
-                falls
-            }
+            Implementation::Lambda(expr) => b.lambda_body(expr)?,
             Implementation::Abstract => return Ok((None, inferred)),
             Implementation::Anonymous => {
                 return Ok((Some(crate::anonymous::constructor(&mut b)?), inferred));
@@ -215,7 +211,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             b.finals.complete(method.node)?;
             b.code.return_value(Kind::Void);
         }
-        Ok((Some(b.code), inferred))
+        Ok((Some(b.code), b.control.lambda))
     }
 
     /// The restriction on `this` crosses lambda boundaries. Restrictions
