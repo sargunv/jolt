@@ -22,6 +22,8 @@ CLIENTS = {
     "spring-expression": "SpringExpression",
     "spring-beans": "SpringBeans",
     "spring-aop": "SpringAop",
+    "spring-context": "SpringContext",
+    "spring-combined": "SpringContext",
     "antlr": "Antlr",
     "javapoet": "Poet",
     "jackson-annotations": "JacksonAnnotations",

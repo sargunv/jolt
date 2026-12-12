@@ -122,24 +122,53 @@ SPRING_DEPS = (
     KOTLIN_REFLECT,
     KOTLIN_STDLIB,
 )
+SPRING_AOP = Jar(
+    "org.springframework:spring-aop:7.0.8",
+    "1178f039e087884174e2affc46e484f4a8bd7f2a4e011d33dd9137709f740f80",
+)
 SPRING_BEANS = Jar(
     "org.springframework:spring-beans:7.0.8",
     "6ec2e361a8872a71d8b1ff66f1bcb8cfa29fcc437931998919da7cecfb59b45b",
+)
+SPRING_EXPRESSION = Jar(
+    "org.springframework:spring-expression:7.0.8",
+    "3c97c38ab59c77ee886e08ccf8096f6bb58a1245f68dfed7a40e93f41c435f9a",
+)
+SPRING_INSTRUMENT = Jar(
+    "org.springframework:spring-instrument:7.0.8",
+    "8bfaa52b43a144407735390b45856add034b42059de35b7275a9de872b3b8891",
 )
 REACTIVE_STREAMS = Jar(
     "org.reactivestreams:reactive-streams:1.0.4",
     "f75ca597789b3dac58f61857b9ac2e1034a68fa672db35055a8fb4509e325f28",
 )
+REACTOR_CORE = Jar(
+    "io.projectreactor:reactor-core:3.8.6",
+    "ffc646b225465efce55d3ea350f1bcd1d27d4a56e912323e316dd8e6d04bff11",
+)
+JAKARTA_INJECT = Jar(
+    "jakarta.inject:jakarta.inject-api:2.0.1",
+    "f7dc98062fccf14126abb751b64fab12c312566e8cbdc8483598bffcea93af7c",
+)
+GROOVY = Jar(
+    "org.apache.groovy:groovy:5.0.6",
+    "32338cdd9f6d842a534ea086242bf874385ee5be6973dc3de72f7605bf600394",
+)
+ASPECTJ_WEAVER = Jar(
+    "org.aspectj:aspectjweaver:1.9.25",
+    "a7ec6d1f7dd819d743e3a20f95609ec91e41f0b7b4e542b2ff62cfa0eb69b67e",
+)
+KOTLIN_COROUTINES = Jar(
+    "org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.10.2",
+    "5ca175b38df331fd64155b35cd8cae1251fa9ee369709b36d42e0a288ccce3fd",
+)
+
+# Keep the three external classpaths independent of the Spring modules
+# under test so a combined build can supply all of them as source.
 SPRING_BEANS_DEPS = (
     *SPRING_DEPS,
-    Jar(
-        "jakarta.inject:jakarta.inject-api:2.0.1",
-        "f7dc98062fccf14126abb751b64fab12c312566e8cbdc8483598bffcea93af7c",
-    ),
-    Jar(
-        "org.apache.groovy:groovy:5.0.6",
-        "32338cdd9f6d842a534ea086242bf874385ee5be6973dc3de72f7605bf600394",
-    ),
+    JAKARTA_INJECT,
+    GROOVY,
     Jar(
         "org.apache.groovy:groovy-xml:5.0.6",
         "dbac2f3fa91b6671dda3e01ae8612168ef6c5c65e5670c9f8b95e953f393e5c2",
@@ -150,12 +179,84 @@ SPRING_BEANS_DEPS = (
         "c8f7a98e7394adda02f6317249710e4d1b4c7a25aa8c7eace0c2eea52eb8bf85",
     ),
 )
+SPRING_AOP_DEPS = (
+    *SPRING_DEPS,
+    REACTIVE_STREAMS,
+    Jar(
+        "org.apache.commons:commons-pool2:2.12.1",
+        "5273c8bc8c0dca2211175c0d27efbd7228efae99689aac001a8e1ef8e872e9ef",
+    ),
+    ASPECTJ_WEAVER,
+    KOTLIN_COROUTINES,
+    Jar(
+        "org.jetbrains.kotlinx:kotlinx-coroutines-reactive:1.10.2",
+        "12a7bd4fb4e6a1a5a55f9a32ce4beffda543036cf14fd10a077285381a9dfafe",
+    ),
+    Jar(
+        "org.jetbrains.kotlinx:kotlinx-coroutines-reactor:1.10.2",
+        "3a873628e7744f3fb8a3145bb086530e43d1a35c568265d12650c7219b80a0da",
+    ),
+    REACTOR_CORE,
+)
+SPRING_CONTEXT_DEPS = (
+    *SPRING_DEPS,
+    Jar(
+        "io.micrometer:micrometer-observation:1.16.6",
+        "4c0826d5e7c8522a8e111470b4e77f77b0a10f520eb5502ddd143fdbcedb2340",
+    ),
+    Jar(
+        "io.micrometer:micrometer-commons:1.16.6",
+        "45aff76226830db257f4bc39a5bcff83d633e572fee9dc4e45cfa12af9a0a49a",
+    ),
+    Jar(
+        "io.micrometer:context-propagation:1.2.1",
+        "5b69e2100640879ccf4b20673ced86de560b8e217b55542f85a53d3563b72aaa",
+    ),
+    REACTIVE_STREAMS,
+    REACTOR_CORE,
+    Jar(
+        "jakarta.annotation:jakarta.annotation-api:3.0.0",
+        "b01f55552284cfb149411e64eabca75e942d26d2e1786b32914250e4330afaa2",
+    ),
+    Jar(
+        "jakarta.ejb:jakarta.ejb-api:4.0.1",
+        "46ca52e9a1df47012ebcccb5319b5709f5b0c7214f954f3337e6edd2dfe6cb15",
+    ),
+    Jar(
+        "jakarta.enterprise.concurrent:jakarta.enterprise.concurrent-api:3.1.1",
+        "4e96fe31b9e64d8a9a8ddc68189e7f2bc39aa50feea4c65665a26662f9e8bd98",
+    ),
+    JAKARTA_INJECT,
+    Jar(
+        "jakarta.validation:jakarta.validation-api:3.1.0",
+        "1a18593d8ba9b48215ca4993e51a4451c804a82f89e8d0d4a31a5e6b8731d4a7",
+    ),
+    Jar(
+        "javax.money:money-api:1.1",
+        "3eda6a1379b57bdcd92f1edd39a47b945fea481cb38744335bee2adf218e4b17",
+    ),
+    GROOVY,
+    Jar(
+        "org.apache-extras.beanshell:bsh:2.0b6",
+        "a17955976070c0573235ee662f2794a78082758b61accffce8d3f8aedcd91047",
+    ),
+    ASPECTJ_WEAVER,
+    Jar(
+        "org.crac:crac:1.4.0",
+        "571d5b655c5a5a65129473d6d5a02ba101ec483665c7ac4a68a3f6a8c3d3564c",
+    ),
+    Jar(
+        "org.hibernate.validator:hibernate-validator:9.1.0.Final",
+        "4dea20c780d12e8ad6e1fe7d695460af74f8668df9eb58910991919194412188",
+    ),
+    KOTLIN_COROUTINES,
+)
 
 # Library hashes cover the sources JAR. Jar hashes cover the binary JARs
 # in classpath order, including any required transitive dependencies.
 LIBRARIES = {
     "spring-expression": Library(
-        "org.springframework:spring-expression:7.0.8",
+        SPRING_EXPRESSION.coordinate,
         "35517249c504d1d4550186808665587c8bb5be953cb6cbbb3856804194e790e9",
         SPRING_DEPS,
     ),
@@ -165,40 +266,23 @@ LIBRARIES = {
         SPRING_BEANS_DEPS,
     ),
     "spring-aop": Library(
-        "org.springframework:spring-aop:7.0.8",
+        SPRING_AOP.coordinate,
         "580610d9e5e2418ea48f64850673ed1d1fdc2d9c8e5cf6e9cfaece1e61b70522",
+        (SPRING_BEANS, *SPRING_AOP_DEPS),
+    ),
+    "spring-context": Library(
+        "org.springframework:spring-context:7.0.8",
+        "a28b30679b51bcf8aac7f06cb564a379cc2d6c4891b2e2dfc738ddd750c6278e",
         (
+            SPRING_AOP,
             SPRING_BEANS,
-            *SPRING_DEPS,
-            REACTIVE_STREAMS,
-            Jar(
-                "org.apache.commons:commons-pool2:2.12.1",
-                "5273c8bc8c0dca2211175c0d27efbd7228efae99689aac001a8e1ef8e872e9ef",
-            ),
-            Jar(
-                "org.aspectj:aspectjweaver:1.9.25",
-                "a7ec6d1f7dd819d743e3a20f95609ec91e41f0b7b4e542b2ff62cfa0eb69b67e",
-            ),
-            Jar(
-                "org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.10.2",
-                "5ca175b38df331fd64155b35cd8cae1251fa9ee369709b36d42e0a288ccce3fd",
-            ),
-            Jar(
-                "org.jetbrains.kotlinx:kotlinx-coroutines-reactive:1.10.2",
-                "12a7bd4fb4e6a1a5a55f9a32ce4beffda543036cf14fd10a077285381a9dfafe",
-            ),
-            Jar(
-                "org.jetbrains.kotlinx:kotlinx-coroutines-reactor:1.10.2",
-                "3a873628e7744f3fb8a3145bb086530e43d1a35c568265d12650c7219b80a0da",
-            ),
-            Jar(
-                "io.projectreactor:reactor-core:3.8.6",
-                "ffc646b225465efce55d3ea350f1bcd1d27d4a56e912323e316dd8e6d04bff11",
-            ),
+            SPRING_EXPRESSION,
+            SPRING_INSTRUMENT,
+            *SPRING_CONTEXT_DEPS,
         ),
     ),
     "spring-instrument": Library(
-        "org.springframework:spring-instrument:7.0.8",
+        SPRING_INSTRUMENT.coordinate,
         "4e01db370cf77f9abaff27e914bcd44ac6bbb1b983e392d7bb5877c49cd7547d",
     ),
     "spring-context-indexer": Library(
@@ -419,3 +503,48 @@ LIBRARIES = {
         (SLF4J_API,),
     ),
 }
+
+
+@dataclass(frozen=True)
+class SourceBatch:
+    """Compile related artifacts together, replacing binary edges with source."""
+
+    members: tuple[Library, ...]
+
+    @property
+    def dependencies(self):
+        built = {member.coordinate for member in self.members}
+        return tuple(
+            dict.fromkeys(
+                jar
+                for member in self.members
+                for jar in member.dependencies
+                if jar.coordinate not in built
+            )
+        )
+
+    def sources(self):
+        sources = {}
+        for member in self.members:
+            files = member.sources()
+            if overlap := sources.keys() & files.keys():
+                raise ValueError(
+                    f"duplicate source files in batch: {sorted(overlap)}"
+                )
+            sources.update(files)
+        return sources
+
+
+LIBRARIES["spring-combined"] = SourceBatch(
+    tuple(
+        LIBRARIES[name]
+        for name in (
+            "spring-context",
+            "spring-beans",
+            "spring-expression",
+            "spring-aop",
+            "spring-instrument",
+            "spring-context-indexer",
+        )
+    )
+)
