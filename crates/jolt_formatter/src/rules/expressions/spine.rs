@@ -200,18 +200,20 @@ pub(crate) fn spine<'a>(f: &mut Formatter<'a>, outer: SyntaxNode<'a>) -> Doc {
         links.push(link);
         head = link.receiver();
     }
-    let mut docs = Vec::with_capacity(links.len() + 1);
+    let mut leading = Vec::new();
     for (index, link) in links.iter().enumerate() {
         let (node, form) = link.nodes();
-        if index > 0 {
-            docs.push(f.leading_comments(node));
+        if index > 0 && f.has_comments(SyntaxElement::Node(node)) {
+            leading.push(f.leading_comments(node));
         }
-        if let Some(form) = form {
-            docs.push(f.leading_comments(form));
+        if let Some(form) = form
+            && f.has_comments(SyntaxElement::Node(form))
+        {
+            leading.push(f.leading_comments(form));
         }
     }
-    docs.push(head.map_or(Doc::NIL, |head| f.node(head)));
-    let mut formatted = f.concat(docs);
+    let head_doc = head.map_or(Doc::NIL, |head| f.node(head));
+    let mut formatted = f.concat(leading.into_iter().chain([head_doc]));
     // Whether nothing forces a line after the root of a member chain.
     let quiet = |f: &Formatter<'a>, root: Option<SyntaxNode<'a>>| {
         root.is_some_and(|root| !f.has_trailing_comments(SyntaxElement::Node(root)))
@@ -289,44 +291,32 @@ fn member_chain(f: &mut Formatter<'_>, root: Doc, chain: &mut Vec<Member>, joins
     if chain.is_empty() {
         return root;
     }
-    let last_call = chain.last().is_some_and(|member| member.call);
-    let mut segments = Vec::with_capacity(chain.len());
-    let mut field_run = Vec::new();
-    for member in chain.drain(..) {
-        if !member.call {
-            field_run.push(member.doc);
-            continue;
-        }
-        if !field_run.is_empty() {
-            segments.push(f.concat(field_run.drain(..)));
-        }
-        segments.push(member.doc);
-    }
-    if !field_run.is_empty() {
-        segments.push(f.concat(field_run));
-    }
-    let mut segments = segments.into_iter();
+    // Each call is one segment. A run of fields is one segment too.
+    let mut segments = chain.chunk_by(|a, b| !a.call && !b.call);
+    let segment =
+        |f: &mut Formatter<'_>, run: &[Member]| f.concat(run.iter().map(|member| member.doc));
     let head = if joins.first {
-        let first = segments.next().unwrap_or(Doc::NIL);
+        let first = segment(f, segments.next().expect("nonempty chain"));
         cat![f; root, first]
     } else {
         root
     };
-    if joins.quiet && last_call && segments.len() == 1 {
-        let call = segments.next().unwrap_or(Doc::NIL);
-        let line = Doc::SOFT_LINE;
-        let call = f.hang(line, call);
-        return cat![f; head, call];
-    }
     let mut rest = Vec::new();
-    for segment in segments {
-        rest.push(Doc::SOFT_LINE);
-        rest.push(segment);
+    for run in segments {
+        rest.extend([Doc::SOFT_LINE, segment(f, run)]);
     }
-    if rest.is_empty() {
-        return f.group(head);
+    let last_call = chain.last().is_some_and(|member| member.call);
+    chain.clear();
+    match rest.as_slice() {
+        [] => f.group(head),
+        [_, call] if joins.quiet && last_call => {
+            let call = f.hang(Doc::SOFT_LINE, *call);
+            cat![f; head, call]
+        }
+        _ => {
+            let rest = f.concat(rest);
+            let rest = f.indent(rest);
+            group![f; head, rest]
+        }
     }
-    let rest = f.concat(rest);
-    let rest = f.indent(rest);
-    group![f; head, rest]
 }

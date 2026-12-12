@@ -672,6 +672,9 @@ impl<'a> Formatter<'a> {
         if positions.is_empty() {
             return Doc::NIL;
         }
+        if positions.len() == 1 {
+            return self.attached_comment(self.comments.at(positions.start));
+        }
         let docs: Vec<Doc> = positions
             .map(|position| {
                 let index = self.comments.at(position);

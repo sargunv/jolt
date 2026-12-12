@@ -334,9 +334,10 @@ texts require a space to keep their token boundaries.
 
 A `Doc` is a `u32` handle into one append-only arena per format run. Text is
 always borrowed (`&'a str`: source slices and `&'static` punctuation), so no
-string is allocated during layout. Node size: 12 bytes; texts live in a side
-table with their precomputed display width (ASCII fast path) and flags. The
-arena is sized from the token count up front, so it rarely grows while a file is
+string is allocated during layout. Each 12-byte text node holds its display width,
+flags and a table index. Fit checks read the node alone. Rendering reads a
+borrowed string from the table, with a separate table for the few strings
+that need reindentation. The arena is sized from the token count up front, so it rarely grows while a file is
 formatted.
 
 | Constructor                     | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
@@ -388,7 +389,7 @@ contents without that bit unchanged, since a group around them would only add a
 fit check. So every group has a line break of its own, which the
 [hang](#hang-and-hug)'s probe relies on.
 
-Text side-table flags: `sticky`, `line_comment` (set by the comment printer for
+Text node flags: `sticky`, `line_comment` (set by the comment printer for
 line comments; see the printer's "line comments end their line"), `run_end` (the
 last text of a run of doc line comments, set with `line_comment` by
 `DocBuilder::line_comment`; see the printer's "doc line runs stay apart"),

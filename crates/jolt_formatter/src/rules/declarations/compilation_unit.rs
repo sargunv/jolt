@@ -7,6 +7,7 @@ use jolt_java_syntax::{
     PackageDeclaration,
 };
 use jolt_syntax::{AstNode, SyntaxElement, SyntaxNode};
+use std::borrow::Cow;
 
 use crate::Formatter;
 use crate::helpers::spaced_node;
@@ -47,30 +48,17 @@ pub(crate) fn compilation_unit<'a>(f: &mut Formatter<'a>, node: CompilationUnit<
 }
 
 pub(crate) fn package_declaration<'a>(f: &mut Formatter<'a>, node: PackageDeclaration<'a>) -> Doc {
-    let mut docs = vec![annotation_lines(f, node.annotations())];
-    docs.push(f.token_opt(node.package_keyword()));
-    docs.push(Doc::SPACE);
-    docs.push(f.fmt_opt(node.name()));
-    docs.push(f.token_opt(node.semicolon()));
-    f.concat(docs)
+    cat![f; annotation_lines(f, node.annotations()), f.token_opt(node.package_keyword()),
+        Doc::SPACE, f.fmt_opt(node.name()), f.token_opt(node.semicolon())]
 }
 
 pub(crate) fn import_declaration<'a>(f: &mut Formatter<'a>, node: ImportDeclaration<'a>) -> Doc {
-    let mut docs = vec![f.token_opt(node.import_keyword())];
-    for keyword in [node.module_keyword(), node.static_keyword()]
-        .into_iter()
-        .flatten()
-    {
-        docs.push(Doc::SPACE);
-        docs.push(f.token(keyword));
-    }
-    docs.push(Doc::SPACE);
-    docs.push(f.fmt_opt(node.name()));
-    docs.push(f.token_opt(node.on_demand_dot()));
-    docs.push(f.token_opt(node.star()));
-    docs.push(spaced_node(f, node.suffix()));
-    docs.push(f.token_opt(node.semicolon()));
-    f.concat(docs)
+    let import = f.token_opt(node.import_keyword());
+    let [module, static_kw] = [node.module_keyword(), node.static_keyword()]
+        .map(|keyword| keyword.map_or(Doc::NIL, |token| cat![f; Doc::SPACE, f.token(token)]));
+    cat![f; import, module, static_kw, Doc::SPACE, f.fmt_opt(node.name()),
+        f.token_opt(node.on_demand_dot()), f.token_opt(node.star()),
+        spaced_node(f, node.suffix()), f.token_opt(node.semicolon())]
 }
 
 /// An import in a sorted section, or a removed `;` whose comments lead it
@@ -102,30 +90,17 @@ impl<'a> Ordered<'a> {
     /// and split it into segments; each segment prints its normal imports,
     /// then its static ones; within each group an anchor starts a new run and
     /// stays first in it, and the rest of the run sorts by name.
-    fn import_section(&mut self, units: Vec<Unit<'a>>) {
+    fn import_section(&mut self, mut units: Vec<Unit<'a>>) {
         let section = self.sections;
         self.sections += 1;
-        let mut segment = Vec::new();
-        for unit in units {
-            if unit.sortable {
-                segment.push(unit);
-            } else {
-                self.import_segment(std::mem::take(&mut segment), section);
-                self.import_unit(&unit, section);
-            }
-        }
-        self.import_segment(segment, section);
-    }
-
-    fn import_segment(&mut self, units: Vec<Unit<'a>>, section: usize) {
-        let (statics, normals): (Vec<_>, Vec<_>) =
-            units.into_iter().partition(|unit| unit.is_static);
-        for mut group in [normals, statics] {
-            for run in group.chunk_by_mut(|_, unit| !unit.anchor) {
+        for segment in units.chunk_by_mut(|a, b| a.sortable && b.sortable) {
+            // Stable partition keeps each anchor before its original run.
+            segment.sort_by_key(|unit| unit.is_static);
+            for run in segment.chunk_by_mut(|a, b| a.is_static == b.is_static && !b.anchor) {
                 let start = usize::from(run[0].anchor);
                 run[start..].sort_by(|a, b| a.key.cmp(&b.key));
             }
-            for unit in &group {
+            for unit in segment {
                 self.import_unit(unit, section);
             }
         }
@@ -189,7 +164,7 @@ fn is_semicolon(node: SyntaxNode<'_>) -> bool {
 struct Unit<'a> {
     carriers: Vec<SyntaxNode<'a>>,
     import: ImportDeclaration<'a>,
-    key: String,
+    key: Cow<'a, str>,
     is_static: bool,
     anchor: bool,
     sortable: bool,
@@ -240,7 +215,7 @@ fn section_end(items: &[CompilationUnitItem<'_>], start: usize) -> usize {
 
 /// The imports of a section, each with the `;` items before it.
 fn import_units<'a>(f: &Formatter<'a>, items: &[CompilationUnitItem<'a>]) -> Vec<Unit<'a>> {
-    let mut units = Vec::new();
+    let mut units = Vec::with_capacity(items.len());
     let mut start = 0;
     for (index, &item) in items.iter().enumerate() {
         let CompilationUnitItem::ImportDeclaration(import) = item else {
@@ -258,7 +233,7 @@ fn import_units<'a>(f: &Formatter<'a>, items: &[CompilationUnitItem<'a>]) -> Vec
         let name = import.name();
         let mut key = name.map(name_key).unwrap_or_default();
         if import.star().is_some() {
-            key.push_str(".*");
+            key.to_mut().push_str(".*");
         }
         units.push(Unit {
             carriers,

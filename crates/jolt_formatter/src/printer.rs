@@ -5,8 +5,8 @@ use std::cell::Cell;
 use std::ops::ControlFlow;
 
 use crate::doc::{
-    CommentLine, GLUED, Kind, LINE_COMMENT, MULTILINE, RUN_END, Reindent, STICKY, Text,
-    VERBATIM_START, comment_lines, display_width, lines,
+    CommentLine, GLUED, Kind, LINE_COMMENT, MULTILINE, RUN_END, Reindent, STICKY, VERBATIM_START,
+    comment_lines, display_width, lines,
 };
 use crate::{Doc, DocBuilder, FormatOptions, Sink};
 
@@ -101,7 +101,7 @@ pub(crate) fn print<S: Sink + ?Sized>(
         docs,
         options,
         sink,
-        out: String::new(),
+        out: String::with_capacity(CHUNK + 128),
         column: 0,
         line_ws: String::new(),
         line_indent: 0,
@@ -112,7 +112,7 @@ pub(crate) fn print<S: Sink + ?Sized>(
         line_first: "",
         run_ended: false,
         suffixes: Vec::new(),
-        fit_stack: Vec::new(),
+        fit_stack: Vec::with_capacity(32),
         stack: vec![Command {
             indent: 0,
             mode: Mode::Break,
@@ -139,7 +139,11 @@ impl<S: Sink + ?Sized> Printer<'_, '_, S> {
             let Command { indent, mode, doc } = command;
             match self.docs.kind(doc) {
                 Kind::Nil | Kind::BreakParent => {}
-                Kind::Text(index) => self.text(index, command)?,
+                Kind::Text {
+                    index,
+                    width,
+                    flags,
+                } => self.text(index, width, flags, command)?,
                 Kind::Space => self.space(),
                 Kind::Line if mode == Mode::Flat => self.space(),
                 Kind::SoftLine if mode == Mode::Flat => {}
@@ -271,11 +275,6 @@ impl<S: Sink + ?Sized> Printer<'_, '_, S> {
             budget -= 1;
             match self.docs.kind(doc) {
                 Kind::Nil | Kind::BreakParent | Kind::Space => {}
-                Kind::Text(index) => {
-                    if !self.docs.texts[index as usize].text.is_empty() {
-                        return false;
-                    }
-                }
                 Kind::HardLine | Kind::EmptyLine => return true,
                 Kind::Line | Kind::SoftLine => match mode {
                     Some(Mode::Break) => return true,
@@ -283,7 +282,9 @@ impl<S: Sink + ?Sized> Printer<'_, '_, S> {
                     None => return false,
                 },
                 Kind::Concat(start, len) => {
-                    let children = &self.docs.children[start as usize..(start + len) as usize];
+                    // Keep one extra command so exhausting the budget still fails.
+                    let children =
+                        &self.docs.children[start as usize..(start + len.min(budget + 1)) as usize];
                     stack.extend(children.iter().rev().map(|&child| (child, mode)));
                 }
                 Kind::Indent(child) => stack.push((child, mode)),
@@ -301,7 +302,9 @@ impl<S: Sink + ?Sized> Printer<'_, '_, S> {
                     None => return false,
                 },
                 Kind::DocComment(_, as_written) => stack.push((as_written, mode)),
-                Kind::LineSuffix(_) | Kind::Hang(..) | Kind::Hug(..) => return false,
+                Kind::Text { .. } | Kind::LineSuffix(_) | Kind::Hang(..) | Kind::Hug(..) => {
+                    return false;
+                }
             }
         }
     }
@@ -335,9 +338,9 @@ impl<S: Sink + ?Sized> Printer<'_, '_, S> {
         };
     }
 
-    fn text(&mut self, index: u32, command: Command) -> ControlFlow<()> {
-        let text = self.docs.texts[index as usize];
-        if text.flags & STICKY == 0 && !self.suffixes.is_empty() {
+    fn text(&mut self, index: u32, width: u32, flags: u8, command: Command) -> ControlFlow<()> {
+        let (text, reindent) = self.docs.content(index, flags);
+        if flags & STICKY == 0 && !self.suffixes.is_empty() {
             // A suffix is never carried past a token: print it, then start
             // this text's line.
             self.stack.push(command);
@@ -357,19 +360,19 @@ impl<S: Sink + ?Sized> Printer<'_, '_, S> {
         if let Pending::Newlines { count, indent } = self.pending {
             // A doc line comment right after the end of a run starts another
             // run: a blank line keeps the two apart.
-            if self.run_ended && count == 1 && text.text.starts_with("///") {
+            if self.run_ended && count == 1 && text.starts_with("///") {
                 self.pending = Pending::Newlines { count: 2, indent };
             }
-            self.line_first = text.text;
+            self.line_first = text;
         }
-        self.run_ended = text.flags & RUN_END != 0 && self.line_first.starts_with("///");
+        self.run_ended = flags & RUN_END != 0 && self.line_first.starts_with("///");
         self.flush_pending();
-        let bytes = text.text.as_bytes();
-        if let Some(last) = self.last.filter(|_| text.flags & GLUED == 0) {
+        let bytes = text.as_bytes();
+        if let Some(last) = self.last.filter(|_| flags & GLUED == 0) {
             // Texts start with an ASCII byte in all but rare cases.
             let first = match bytes.first() {
                 Some(&byte) if byte.is_ascii() => Some(char::from(byte)),
-                _ => text.text.chars().next(),
+                _ => text.chars().next(),
             };
             if first.is_some_and(|first| crate::java::joins(last, first)) {
                 self.out.push(' ');
@@ -379,13 +382,18 @@ impl<S: Sink + ?Sized> Printer<'_, '_, S> {
         self.last = match bytes.last() {
             Some(b' ') | None => None,
             Some(&byte) if byte.is_ascii() => Some(char::from(byte)),
-            _ => text.text.chars().next_back(),
+            _ => text.chars().next_back(),
         };
-        if text.flags & VERBATIM_START != 0 {
+        if flags & VERBATIM_START != 0 {
             self.verbatim_base.clone_from(&self.line_ws);
         }
-        self.write(&text);
-        self.line = if text.flags & LINE_COMMENT == 0 {
+        if flags & MULTILINE == 0 {
+            self.out.push_str(text);
+            self.column += width;
+        } else {
+            self.write_multiline(text, reindent);
+        }
+        self.line = if flags & LINE_COMMENT == 0 {
             Line::Text
         } else {
             Line::Commented
@@ -432,15 +440,10 @@ impl<S: Sink + ?Sized> Printer<'_, '_, S> {
         indent * per_level
     }
 
-    fn write(&mut self, text: &Text<'_>) {
-        if text.flags & MULTILINE == 0 {
-            self.out.push_str(text.text);
-            self.column += text.width;
-            return;
-        }
-        match text.reindent {
+    fn write_multiline(&mut self, text: &str, reindent: Option<Reindent<'_>>) {
+        match reindent {
             None => {
-                let mut lines = lines(text.text);
+                let mut lines = lines(text);
                 let first = lines.next().unwrap_or("");
                 self.out.push_str(first);
                 self.column += display_width(first);
@@ -454,7 +457,7 @@ impl<S: Sink + ?Sized> Printer<'_, '_, S> {
             }
             Some(Reindent::Strip(prefix)) => {
                 let base = std::mem::take(&mut self.verbatim_base);
-                let mut lines = lines(text.text).peekable();
+                let mut lines = lines(text).peekable();
                 let first = lines.next().unwrap_or("");
                 let first = if lines.peek().is_some() {
                     first.trim_end_matches(BLANK)
@@ -492,11 +495,11 @@ impl<S: Sink + ?Sized> Printer<'_, '_, S> {
                 // line without `*` or a ruler (see `comment_lines`).
                 let (len, column) = (self.out.len(), self.column);
                 let kept = Cell::new(false);
-                self.write_comment(comment_lines(text.text, indentation, false, &kept));
+                self.write_comment(comment_lines(text, indentation, false, &kept));
                 if kept.get() {
                     self.out.truncate(len);
                     self.column = column;
-                    self.write_comment(comment_lines(text.text, indentation, true, &kept));
+                    self.write_comment(comment_lines(text, indentation, true, &kept));
                 }
             }
         }
@@ -640,9 +643,12 @@ impl<S: Sink + ?Sized> Printer<'_, '_, S> {
             let value = hung.as_mut().filter(|_| !in_rest);
             match self.docs.kind(doc) {
                 Kind::Nil => {}
-                Kind::Text(index) => {
-                    let text = &self.docs.texts[index as usize];
-                    if suffix_pending && !entry.in_suffix && text.flags & STICKY == 0 {
+                Kind::Text {
+                    width: columns,
+                    flags,
+                    ..
+                } => {
+                    if suffix_pending && !entry.in_suffix && flags & STICKY == 0 {
                         // The text starts a new line after the pending
                         // comment. If breaking the group cannot move it,
                         // measure the group on from that line.
@@ -657,7 +663,7 @@ impl<S: Sink + ?Sized> Printer<'_, '_, S> {
                         width = i64::from(self.options.line_width)
                             - i64::from(self.indent_width(entry.indent));
                     }
-                    width -= i64::from(text.width) + i64::from(space);
+                    width -= i64::from(columns) + i64::from(space);
                     space = false;
                     line_start = false;
                     if let Some(hung) = hung.as_mut() {
@@ -692,7 +698,7 @@ impl<S: Sink + ?Sized> Printer<'_, '_, S> {
                     }
                     // A text block or multi-line comment ends the line it
                     // starts.
-                    if text.flags & MULTILINE != 0 {
+                    if flags & MULTILINE != 0 {
                         return match &hung {
                             Some(hung) => hung.line_ends(hung.base + 1, in_rest),
                             None => in_rest,
@@ -759,7 +765,8 @@ impl<S: Sink + ?Sized> Printer<'_, '_, S> {
                     }
                 }
                 Kind::Concat(start, len) => {
-                    let children = &self.docs.children[start as usize..(start + len) as usize];
+                    let end = start as usize + (len as usize).min(budget + 1);
+                    let children = &self.docs.children[start as usize..end];
                     stack.extend(children.iter().rev().map(|&doc| Fit { doc, ..entry }));
                 }
                 Kind::Indent(child) => stack.push(Fit {

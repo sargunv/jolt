@@ -8,6 +8,7 @@ use jolt_java_syntax::{
     RequiresDirective, RequiresModifierList, UsesDirective,
 };
 use jolt_syntax::{AstNode, ListElement, SyntaxElement, SyntaxToken};
+use std::borrow::Cow;
 
 use super::types::header_clause;
 use crate::Formatter;
@@ -55,13 +56,15 @@ pub(crate) fn module_declaration<'a>(f: &mut Formatter<'a>, node: ModuleDeclarat
     f.concat(docs)
 }
 
+type DirectiveKey<'a> = (usize, u8, Cow<'a, str>);
+
 /// The directives in output order, each with its sort key: the segment
 /// between barriers (a barrier is a segment of its own), the directive kind
 /// and the name.
 fn order_directives<'a>(
     f: &Formatter<'a>,
     directives: &[ModuleDirective<'a>],
-) -> Vec<((usize, u8, String), ModuleDirective<'a>)> {
+) -> Vec<(DirectiveKey<'a>, ModuleDirective<'a>)> {
     let mut segment = 0;
     let mut ordered: Vec<_> = directives
         .iter()
@@ -69,7 +72,7 @@ fn order_directives<'a>(
             let key = if let Some((kind, name)) = sort_key(f, directive) {
                 (segment, kind, name)
             } else {
-                let key = (segment + 1, 0, String::new());
+                let key = (segment + 1, 0, Cow::Borrowed(""));
                 segment += 2;
                 key
             };
@@ -81,7 +84,7 @@ fn order_directives<'a>(
 }
 
 /// The directive's kind rank and name, or `None` for a barrier.
-fn sort_key<'a>(f: &Formatter<'a>, directive: ModuleDirective<'a>) -> Option<(u8, String)> {
+fn sort_key<'a>(f: &Formatter<'a>, directive: ModuleDirective<'a>) -> Option<(u8, Cow<'a, str>)> {
     let syntax = directive.syntax();
     if !syntax.is_recovery_free()
         || f.in_ignore_region(syntax)

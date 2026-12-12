@@ -62,7 +62,13 @@ pub(crate) enum Reindent<'a> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Kind {
     Nil,
-    Text(u32),
+    /// Fit checks need only the width and flags. Only rendering reads
+    /// the source slice, from the plain or reindented table.
+    Text {
+        index: u32,
+        width: u32,
+        flags: u8,
+    },
     Space,
     Line,
     SoftLine,
@@ -106,18 +112,7 @@ pub(crate) const RUN_END: u8 = 16;
 /// them.
 pub(crate) const GLUED: u8 = 32;
 
-#[derive(Clone, Copy, Debug)]
-#[allow(
-    clippy::struct_field_names,
-    reason = "a piece of text and its properties"
-)]
-pub(crate) struct Text<'a> {
-    pub(crate) text: &'a str,
-    /// Display width of the first output line.
-    pub(crate) width: u32,
-    pub(crate) flags: u8,
-    pub(crate) reindent: Option<Reindent<'a>>,
-}
+const REINDENT: u8 = 64;
 
 /// Builds documents. One builder lives for one format run.
 pub(crate) struct DocBuilder<'a> {
@@ -125,7 +120,8 @@ pub(crate) struct DocBuilder<'a> {
     /// Per node: [`BREAKS`] and [`LINES`].
     flags: Vec<u8>,
     pub(crate) children: Vec<Doc>,
-    pub(crate) texts: Vec<Text<'a>>,
+    texts: Vec<&'a str>,
+    reindented: Vec<(&'a str, Reindent<'a>)>,
 }
 
 impl<'a> DocBuilder<'a> {
@@ -152,6 +148,7 @@ impl<'a> DocBuilder<'a> {
             flags,
             children: Vec::with_capacity(tokens * 3),
             texts: Vec::with_capacity(tokens + tokens / 4),
+            reindented: Vec::new(),
         }
     }
 
@@ -181,18 +178,43 @@ impl<'a> DocBuilder<'a> {
         Doc(id)
     }
 
-    fn push_text(&mut self, text: Text<'a>) -> Doc {
-        if text.text.is_empty() {
+    fn push_text(
+        &mut self,
+        text: &'a str,
+        width: u32,
+        mut flags: u8,
+        reindent: Option<Reindent<'a>>,
+    ) -> Doc {
+        if text.is_empty() {
             return Doc::NIL;
         }
-        let index = u32::try_from(self.texts.len()).expect("text table fits in u32");
-        let flags = if text.flags & MULTILINE == 0 {
-            0
+        let len = if let Some(indent) = reindent {
+            flags |= REINDENT;
+            self.reindented.push((text, indent));
+            self.reindented.len()
         } else {
-            BREAKS
+            self.texts.push(text);
+            self.texts.len()
         };
-        self.texts.push(text);
-        self.push(Kind::Text(index), flags)
+        let index = u32::try_from(len - 1).expect("text table fits in u32");
+        let breaks = if flags & MULTILINE == 0 { 0 } else { BREAKS };
+        self.push(
+            Kind::Text {
+                index,
+                width,
+                flags,
+            },
+            breaks,
+        )
+    }
+
+    pub(crate) fn content(&self, index: u32, flags: u8) -> (&'a str, Option<Reindent<'a>>) {
+        if flags & REINDENT == 0 {
+            (self.texts[index as usize], None)
+        } else {
+            let (text, indent) = self.reindented[index as usize];
+            (text, Some(indent))
+        }
     }
 
     /// Literal text. A text containing a line break is written raw and cannot
@@ -204,12 +226,7 @@ impl<'a> DocBuilder<'a> {
     /// A synthesized separator that prints before a pending line suffix
     /// instead of flushing it.
     pub(crate) fn sticky(&mut self, text: &'a str) -> Doc {
-        self.push_text(Text {
-            text,
-            width: measure(text).0,
-            flags: STICKY,
-            reindent: None,
-        })
+        self.comment_text(text, STICKY)
     }
 
     /// A multi-line source slice whose continuation lines the printer rewrites
@@ -246,12 +263,12 @@ impl<'a> DocBuilder<'a> {
                 (width, has_line_break(text))
             }
         };
-        self.push_text(Text {
+        self.push_text(
             text,
             width,
-            flags: flags | if multiline { MULTILINE } else { 0 },
+            flags | if multiline { MULTILINE } else { 0 },
             reindent,
-        })
+        )
     }
 
     /// The last text of a run of doc line comments (`///` lines): the line
@@ -272,12 +289,7 @@ impl<'a> DocBuilder<'a> {
     }
 
     pub(crate) fn comment_text(&mut self, text: &'a str, flags: u8) -> Doc {
-        self.push_text(Text {
-            text,
-            width: measure(text).0,
-            flags,
-            reindent: None,
-        })
+        self.push_text(text, measure(text).0, flags, None)
     }
 
     /// A sequence. NIL elements are dropped.

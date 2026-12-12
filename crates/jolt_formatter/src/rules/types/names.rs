@@ -5,6 +5,7 @@ use jolt_java_syntax::{
     Name, NameSegmentDotList, NameSyntax, QualifiedName, QualifiedNameSegmentNode,
 };
 use jolt_syntax::{AstNode, ListElement, SyntaxToken};
+use std::borrow::Cow;
 
 use crate::Formatter;
 
@@ -41,11 +42,11 @@ pub(crate) fn qualified_name<'a>(f: &mut Formatter<'a>, node: QualifiedName<'a>)
         let rest = f.concat(segments);
         return cat![f; first, rest];
     }
-    let mut rest = Vec::with_capacity(segments.len() * 2);
-    for segment in segments {
-        rest.extend([Doc::HARD_LINE, segment]);
-    }
-    let rest = f.concat(rest);
+    let rest = f.concat(
+        segments
+            .into_iter()
+            .flat_map(|segment| [Doc::HARD_LINE, segment]),
+    );
     let rest = f.indent(rest);
     cat![f; first, rest]
 }
@@ -60,6 +61,13 @@ pub(crate) fn qualified_name_segment_node<'a>(
 }
 
 /// The dotted name without whitespace or comments, a sort key.
-pub(crate) fn name_key(name: NameSyntax<'_>) -> String {
-    name.syntax().tokens().map(SyntaxToken::text).collect()
+pub(crate) fn name_key(name: NameSyntax<'_>) -> Cow<'_, str> {
+    let node = name.syntax();
+    let range = node.text_range();
+    let text = &node.source()[range.start().get()..range.end().get()];
+    if node.tokens().map(|token| token.text().len()).sum::<usize>() == text.len() {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(node.tokens().map(SyntaxToken::text).collect())
+    }
 }

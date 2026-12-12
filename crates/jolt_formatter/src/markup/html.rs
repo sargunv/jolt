@@ -251,7 +251,7 @@ pub(crate) fn lay_out<'a>(
     };
     let mut pieces = Vec::new();
     flatten(&comment.body, lines, &mut pieces);
-    tokens.section(&pieces);
+    tokens.section(&mut pieces);
     for tag in &comment.tags {
         tokens.block_tag(tag, &mut pieces);
     }
@@ -412,12 +412,13 @@ pub(crate) fn head_parts(lines: &[Line<'_>], head: Span) -> Vec<Span> {
 /// each `<pre>` element, and in a `<table>` the raw text elements, the
 /// `<pre>` elements and the pieces whose whitespace javadoc reads.
 fn regions(pieces: &mut Vec<Piece>, kept: &mut Vec<Span>) {
-    let mut out = Vec::with_capacity(pieces.len());
+    let mut written = 0;
     let mut index = 0;
     while index < pieces.len() {
         let piece = pieces[index];
         let Some(name) = opens_region(piece) else {
-            out.push(piece);
+            pieces[written] = piece;
+            written += 1;
             index += 1;
             continue;
         };
@@ -487,15 +488,16 @@ fn regions(pieces: &mut Vec<Piece>, kept: &mut Vec<Span>) {
             PieceKind::Region { .. } => PieceKind::Region { error },
             kind => kind,
         };
-        out.push(Piece {
+        pieces[written] = Piece {
             kind,
             span,
             glue: false,
             head: false,
-        });
+        };
+        written += 1;
         index = end + 1;
     }
-    *pieces = out;
+    pieces.truncate(written);
 }
 
 /// Whether `piece` is the end tag of the element `name`.
@@ -582,10 +584,9 @@ struct Tokens<'l, 'a> {
 }
 
 impl Tokens<'_, '_> {
-    fn section(&mut self, pieces: &[Piece]) {
-        let mut pieces = pieces.to_vec();
-        regions(&mut pieces, &mut self.kept);
-        for piece in pieces {
+    fn section(&mut self, pieces: &mut Vec<Piece>) {
+        regions(pieces, &mut self.kept);
+        for piece in pieces.drain(..) {
             self.piece(piece);
         }
     }
@@ -623,10 +624,8 @@ impl Tokens<'_, '_> {
         }
         // The first word of the tag's text stays on the tag's line.
         self.glue_next = true;
-        pieces.clear();
         flatten(body, self.lines, pieces);
-        let pieces = std::mem::take(pieces);
-        self.section(&pieces);
+        self.section(pieces);
     }
 
     fn piece(&mut self, piece: Piece) {
@@ -922,7 +921,13 @@ impl Tokens<'_, '_> {
 /// element, an inline tag). The comment's first line doesn't count when it
 /// is on the line of `/**`.
 fn verbatim_paragraphs(tokens: &mut Vec<Token>, lines: &[Line<'_>], opener_text: bool) {
-    let mut plain = vec![true; lines.len()];
+    if lines.len() < 2 + usize::from(opener_text) {
+        return;
+    }
+    let mut plain = vec![false; lines.len()];
+    for token in tokens.iter().filter(|token| token.plain) {
+        plain[token.span.start.line as usize] = true;
+    }
     for (line, flag) in lines.iter().zip(plain.iter_mut()) {
         if line.is_blank() {
             *flag = false;
@@ -931,18 +936,16 @@ fn verbatim_paragraphs(tokens: &mut Vec<Token>, lines: &[Line<'_>], opener_text:
     if opener_text {
         plain[0] = false;
     }
-    let mut word_line = vec![false; lines.len()];
+
     for token in tokens.iter() {
         let (start, end) = (token.span.start.line as usize, token.span.end.line as usize);
         match token.kind {
-            Kind::Word if token.plain => word_line[start] = true,
+            Kind::Word if token.plain => {}
             Kind::Blank | Kind::Break => {}
             _ => plain[start..=end].iter_mut().for_each(|flag| *flag = false),
         }
     }
-    for (flag, has_word) in plain.iter_mut().zip(&word_line) {
-        *flag &= has_word;
-    }
+
     let indent = |line: &Line<'_>| -> usize {
         let mut column = 0;
         for byte in line.text.bytes() {
@@ -954,7 +957,7 @@ fn verbatim_paragraphs(tokens: &mut Vec<Token>, lines: &[Line<'_>], opener_text:
         }
         column
     };
-    let mut kept = vec![false; lines.len()];
+
     let mut line = 0;
     while line < lines.len() {
         if !plain[line] {
@@ -973,12 +976,13 @@ fn verbatim_paragraphs(tokens: &mut Vec<Token>, lines: &[Line<'_>], opener_text:
                     (least.min(column), most.max(column))
                 });
             if most >= least + 2 {
-                kept[first..line].iter_mut().for_each(|flag| *flag = true);
+                continue;
             }
         }
+        plain[first..line].fill(false);
     }
-    if kept.contains(&true) {
-        keep_lines(tokens, lines, &kept);
+    if plain.contains(&true) {
+        keep_lines(tokens, lines, &plain);
     }
 }
 

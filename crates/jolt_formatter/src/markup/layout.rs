@@ -87,7 +87,7 @@ pub(crate) struct Layout<'d, 'l, 'a> {
 }
 
 impl<'d, 'l, 'a> Layout<'d, 'l, 'a> {
-    pub(crate) const fn new(
+    pub(crate) fn new(
         docs: &'d mut DocBuilder<'a>,
         flavour: Flavour<'a>,
         lines: &'l [Line<'a>],
@@ -96,7 +96,7 @@ impl<'d, 'l, 'a> Layout<'d, 'l, 'a> {
             docs,
             flavour,
             lines,
-            parts: Vec::new(),
+            parts: Vec::with_capacity(lines.len() * 16),
             pending: None,
             first: None,
             started: false,
@@ -444,12 +444,8 @@ impl<'d, 'l, 'a> Layout<'d, 'l, 'a> {
             if let Some((index, text)) = self.last {
                 self.parts[index] = self.docs.line_comment(text, !text.starts_with('/'));
             }
-            let mut all = Vec::with_capacity(self.parts.len() + 1);
-            if let Some(indent) = self.first {
-                all.push(self.frame(indent));
-            }
-            all.append(&mut self.parts);
-            return self.docs.concat(all);
+            let frame = self.first.map(|indent| self.frame(indent));
+            return self.docs.concat(frame.into_iter().chain(self.parts));
         }
         let docs = &mut *self.docs;
         let open = docs.text("/**");
@@ -466,23 +462,23 @@ impl<'d, 'l, 'a> Layout<'d, 'l, 'a> {
                 let open_break = docs.if_break(broken_open, space);
                 let broken_close = cat![docs; Doc::SOFT_LINE, close];
                 let close_break = docs.if_break(broken_close, close);
-                let mut all = Vec::with_capacity(self.parts.len() + 3);
-                all.extend([open, open_break]);
-                all.append(&mut self.parts);
-                all.push(close_break);
-                let body = docs.concat(all);
+                let body = docs.concat(
+                    [open, open_break]
+                        .into_iter()
+                        .chain(self.parts)
+                        .chain([close_break]),
+                );
                 docs.group(body)
             }
             first => {
-                let mut all = Vec::with_capacity(self.parts.len() + 5);
-                all.push(open);
-                if let Some(indent) = first {
-                    let frame = self.frame(indent);
-                    all.extend([Doc::HARD_LINE, frame]);
-                }
-                all.append(&mut self.parts);
-                all.extend([Doc::HARD_LINE, close]);
-                self.docs.concat(all)
+                let frame = first.map(|indent| [Doc::HARD_LINE, self.frame(indent)]);
+                self.docs.concat(
+                    [open]
+                        .into_iter()
+                        .chain(frame.into_iter().flatten())
+                        .chain(self.parts)
+                        .chain([Doc::HARD_LINE, close]),
+                )
             }
         }
     }

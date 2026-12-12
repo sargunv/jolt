@@ -48,7 +48,7 @@ pub(crate) fn modifier_list<'a>(f: &mut Formatter<'a>, node: ModifierList<'a>) -
         }
     }
     sort_keywords(f, &mut keywords);
-    let mut docs = Vec::new();
+    let mut docs = Vec::with_capacity(2 * (lines.len() + keywords.len() + type_use.len()));
     for element in lines {
         docs.extend([modifier_element(f, element), Doc::HARD_LINE]);
     }
@@ -166,28 +166,23 @@ pub(crate) fn non_sealed_modifier<'a>(f: &mut Formatter<'a>, node: NonSealedModi
 
 /// Type-use annotations inline, each followed by a space; NIL when empty.
 pub(crate) fn annotation_list<'a>(f: &mut Formatter<'a>, node: AnnotationList<'a>) -> Doc {
-    let mut docs = Vec::new();
-    for annotation in annotations(f, Some(node)) {
-        docs.extend([annotation, Doc::SPACE]);
-    }
-    f.concat(docs)
+    annotations(f, Some(node), Doc::SPACE)
 }
 
 /// Declaration annotations of a package, module or enum constant, each on
 /// its own line, followed by a line break; NIL when empty.
 pub(crate) fn annotation_lines<'a>(f: &mut Formatter<'a>, node: Option<AnnotationList<'a>>) -> Doc {
-    let mut docs = Vec::new();
-    for annotation in annotations(f, node) {
-        docs.extend([annotation, Doc::HARD_LINE]);
-    }
-    f.concat(docs)
+    annotations(f, node, Doc::HARD_LINE)
 }
 
-/// Every annotation of the list, bogus items included.
-fn annotations<'a>(f: &mut Formatter<'a>, node: Option<AnnotationList<'a>>) -> Vec<Doc> {
-    node.into_iter()
+fn annotations<'a>(f: &mut Formatter<'a>, node: Option<AnnotationList<'a>>, separator: Doc) -> Doc {
+    let mut docs = Vec::new();
+    for annotation in node
+        .into_iter()
         .flat_map(AnnotationList::elements)
         .filter_map(ListElement::node)
-        .map(|annotation| f.node(annotation))
-        .collect()
+    {
+        docs.extend([f.node(annotation), separator]);
+    }
+    f.concat(docs)
 }
