@@ -1,0 +1,13 @@
+---
+source: crates/jolt_formatter/tests/corpus.rs
+expression: snapshot
+---
+formatted:
+class ReceiverOuter {
+  class ReceiverInner {
+    void method(ReceiverOuter ReceiverOuter.this) {}
+  }
+}
+
+diagnostics:
+(none)

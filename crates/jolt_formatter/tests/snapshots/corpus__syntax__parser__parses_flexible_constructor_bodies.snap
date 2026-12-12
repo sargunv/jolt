@@ -1,0 +1,18 @@
+---
+source: crates/jolt_formatter/tests/corpus.rs
+expression: snapshot
+---
+formatted:
+class Base {
+  Base(int value) {}
+}
+
+class FlexibleConstructor extends Base {
+  FlexibleConstructor(String text) {
+    int value = Integer.parseInt(text);
+    super(value);
+  }
+}
+
+diagnostics:
+(none)

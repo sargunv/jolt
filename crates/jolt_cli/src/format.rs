@@ -17,7 +17,7 @@ use std::{
 use clap::Args;
 use ignore::{DirEntry, WalkBuilder, WalkState};
 use jolt_config::FormatConfig;
-use jolt_formatter::{FormatOptions, Language, OnSyntaxError, Outcome, Sink};
+use jolt_formatter::{FormatOptions, OnSyntaxError, Sink};
 
 use crate::{
     Exit, Result,
@@ -106,15 +106,18 @@ pub(crate) fn run(args: &FormatArgs) -> Result<Exit> {
 }
 
 fn run_stdin(cwd: &Path, args: &FormatArgs, resolver: &Resolver) -> Result<Exit> {
-    let (language, label, dir) = match &args.stdin_filename {
+    let (label, dir) = match &args.stdin_filename {
         Some(path) => {
-            let language = Language::from_path(path).ok_or_else(|| {
-                format!("{}: unsupported stdin filename extension", path.display())
-            })?;
+            if !jolt_formatter::supports(path) {
+                return Err(format!(
+                    "{}: unsupported stdin filename extension",
+                    path.display()
+                ));
+            }
             let dir = absolute(cwd, path.parent().unwrap_or(Path::new("")));
-            (language, path.display().to_string(), dir)
+            (path.display().to_string(), dir)
         }
-        None => (Language::Java, "<stdin>".to_owned(), cwd.to_path_buf()),
+        None => ("<stdin>".to_owned(), cwd.to_path_buf()),
     };
     let options = resolver.settings(&dir, &dir)?.options();
 
@@ -122,11 +125,10 @@ fn run_stdin(cwd: &Path, args: &FormatArgs, resolver: &Resolver) -> Result<Exit>
     io::stdin()
         .read_to_string(&mut source)
         .map_err(|error| format!("failed to read stdin as UTF-8: {error}"))?;
-    let mut formatted = String::new();
+    let mut formatted = String::with_capacity(source.len());
     if let Err(errors) = format_source(
         &label,
         &source,
-        language,
         options,
         args.format_with_errors,
         &mut formatted,
@@ -317,8 +319,8 @@ impl Walk<'_> {
         let depth = entry.depth();
         let named = depth == 0;
         let path = entry.into_path();
-        let language = Language::from_path(&path);
-        if language.is_none() && !named {
+        let supported = jolt_formatter::supports(&path);
+        if !supported && !named {
             return;
         }
         let Some(Place {
@@ -330,13 +332,13 @@ impl Walk<'_> {
         else {
             return;
         };
-        let Some(language) = language else {
+        if !supported {
             let message = format!(
                 "{}: unsupported file extension\n",
                 display_path(self.cwd, &path)
             );
             return self.report(index, path, Report::failed(message));
-        };
+        }
         // The settings come from the first root that contains the file, so
         // they don't depend on which root's walk finds it first.
         let dir = path.parent().unwrap_or(self.cwd);
@@ -356,7 +358,7 @@ impl Walk<'_> {
             settings.selects(&path)
         };
         if selected && self.claim(location) {
-            let report = format_file(self.cwd, &path, language, settings.options(), self.args);
+            let report = format_file(self.cwd, &path, settings.options(), self.args);
             self.report(index, path, report);
         }
     }
@@ -520,13 +522,7 @@ impl Report {
     }
 }
 
-fn format_file(
-    cwd: &Path,
-    path: &Path,
-    language: Language,
-    options: FormatOptions,
-    args: &FormatArgs,
-) -> Report {
+fn format_file(cwd: &Path, path: &Path, options: FormatOptions, args: &FormatArgs) -> Report {
     let label = display_path(cwd, path);
     let source = match fs::read_to_string(path) {
         Ok(source) => source,
@@ -540,7 +536,6 @@ fn format_file(
         return match format_source(
             &label,
             &source,
-            language,
             options,
             args.format_with_errors,
             &mut compare,
@@ -553,11 +548,10 @@ fn format_file(
             },
         };
     }
-    let mut formatted = String::new();
+    let mut formatted = String::with_capacity(source.len());
     if let Err(errors) = format_source(
         &label,
         &source,
-        language,
         options,
         args.format_with_errors,
         &mut formatted,
@@ -600,7 +594,6 @@ impl Sink for Compare<'_> {
 fn format_source<S: Sink>(
     label: &str,
     source: &str,
-    language: Language,
     options: FormatOptions,
     format_with_errors: bool,
     sink: &mut S,
@@ -610,9 +603,9 @@ fn format_source<S: Sink>(
     } else {
         OnSyntaxError::Refuse
     };
-    match jolt_formatter::format(source, language, &options, on_error, sink) {
-        Outcome::Formatted { halted } => Ok(halted),
-        Outcome::Refused(errors) => {
+    match jolt_formatter::format(source, &options, on_error, sink) {
+        Ok(flow) => Ok(flow.is_break()),
+        Err(errors) => {
             let mut text = String::new();
             for error in errors {
                 let _ = writeln!(text, "{label}:{error}");

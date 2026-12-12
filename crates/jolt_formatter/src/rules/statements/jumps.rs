@@ -1,0 +1,91 @@
+//! `return`, `throw`, `yield`, `break`, `continue` and `assert`: a keyword,
+//! an optional value, and `;`.
+
+use crate::{Doc, cat};
+use jolt_java_syntax::{
+    AssertStatement, BreakStatement, ContinueStatement, ReturnStatement, ThrowStatement,
+    YieldStatement,
+};
+use jolt_syntax::{AstNode, SyntaxElement, SyntaxToken};
+
+use crate::Formatter;
+use crate::helpers::after_token;
+
+/// `keyword value;` (see `after_token`).
+fn keyword_value<'a>(
+    f: &mut Formatter<'a>,
+    keyword: Option<SyntaxToken<'a>>,
+    value: Option<(SyntaxElement<'a>, Doc)>,
+    semicolon: Option<SyntaxToken<'a>>,
+) -> Doc {
+    let semicolon = f.token_opt(semicolon);
+    after_token(f, keyword, value, semicolon)
+}
+
+/// The value of a keyword statement, with the element it starts with.
+fn value<'a, N: AstNode<'a>>(
+    f: &mut Formatter<'a>,
+    node: Option<N>,
+) -> Option<(SyntaxElement<'a>, Doc)> {
+    let node = node?;
+    let doc = f.fmt(node);
+    Some((SyntaxElement::Node(node.syntax()), doc))
+}
+
+fn label<'a>(
+    f: &mut Formatter<'a>,
+    token: Option<SyntaxToken<'a>>,
+) -> Option<(SyntaxElement<'a>, Doc)> {
+    let token = token?;
+    let doc = f.token(token);
+    Some((SyntaxElement::Token(token), doc))
+}
+
+pub(crate) fn return_statement<'a>(f: &mut Formatter<'a>, node: ReturnStatement<'a>) -> Doc {
+    let value = value(f, node.expression());
+    keyword_value(f, node.return_keyword(), value, node.semicolon())
+}
+
+pub(crate) fn throw_statement<'a>(f: &mut Formatter<'a>, node: ThrowStatement<'a>) -> Doc {
+    let value = value(f, node.expression());
+    keyword_value(f, node.throw_keyword(), value, node.semicolon())
+}
+
+pub(crate) fn yield_statement<'a>(f: &mut Formatter<'a>, node: YieldStatement<'a>) -> Doc {
+    let value = value(f, node.expression());
+    keyword_value(f, node.yield_keyword(), value, node.semicolon())
+}
+
+pub(crate) fn break_statement<'a>(f: &mut Formatter<'a>, node: BreakStatement<'a>) -> Doc {
+    let label = label(f, node.label());
+    keyword_value(f, node.break_keyword(), label, node.semicolon())
+}
+
+pub(crate) fn continue_statement<'a>(f: &mut Formatter<'a>, node: ContinueStatement<'a>) -> Doc {
+    let label = label(f, node.label());
+    keyword_value(f, node.continue_keyword(), label, node.semicolon())
+}
+
+/// `assert condition : message;`.
+pub(crate) fn assert_statement<'a>(f: &mut Formatter<'a>, node: AssertStatement<'a>) -> Doc {
+    let message = if node.colon().is_some() || node.message().is_some() {
+        let colon = f.token_opt(node.colon());
+        let message = f.fmt_opt(node.message());
+        cat![f; Doc::SPACE, colon, Doc::SPACE, message]
+    } else {
+        Doc::NIL
+    };
+    let value = match value(f, node.condition()) {
+        Some((element, condition)) => Some((element, cat![f; condition, message])),
+        // A recovered assert without a condition still prints its message.
+        None => node
+            .colon()
+            .map(SyntaxElement::Token)
+            .or_else(|| {
+                node.message()
+                    .map(|message| SyntaxElement::Node(message.syntax()))
+            })
+            .map(|element| (element, message)),
+    };
+    keyword_value(f, node.assert_keyword(), value, node.semicolon())
+}

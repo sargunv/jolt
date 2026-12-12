@@ -1,0 +1,16 @@
+---
+source: crates/jolt_formatter/tests/recovery_snapshots.rs
+expression: snapshot
+---
+input:
+class C { void m() { obj.(); } }
+
+formatted:
+class C {
+  void m() {
+    obj.();
+  }
+}
+
+diagnostics:
+code=java.parse.expected_syntax range=25..26 message=expected member name

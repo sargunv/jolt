@@ -1,0 +1,250 @@
+//! Type declarations, declaration headers and their clauses.
+
+use crate::{Doc, cat, indent};
+use jolt_java_syntax::{
+    AnnotationInterfaceDeclaration, ClassDeclaration, EnumDeclaration, ExtendsClause,
+    ImplementsClause, InterfaceDeclaration, JavaSyntaxKind as K, PermitsClause, RecordDeclaration,
+    ThrowsClause,
+};
+use jolt_syntax::{AstNode, SyntaxNode, SyntaxToken};
+
+use crate::Formatter;
+use crate::helpers::lists::{ListLayout, delimited, joined};
+use crate::helpers::spaced_node;
+
+pub(crate) fn class_declaration<'a>(f: &mut Formatter<'a>, node: ClassDeclaration<'a>) -> Doc {
+    let modifiers = f.fmt_opt(node.modifiers());
+    let head = vec![
+        f.token_opt(node.class_keyword()),
+        Doc::SPACE,
+        f.token_opt(node.name()),
+        f.fmt_opt(node.type_parameters()),
+    ];
+    let clauses = [
+        node.extends().map(AstNode::syntax),
+        node.implements().map(AstNode::syntax),
+        node.permits().map(AstNode::syntax),
+    ];
+    let end = HeaderEnd::Clauses(clauses.into_iter().flatten().collect());
+    let header = header(f, head, end);
+    with_body(
+        f,
+        modifiers,
+        header,
+        node.body(),
+        node.missing_body_semicolon(),
+    )
+}
+
+pub(crate) fn interface_declaration<'a>(
+    f: &mut Formatter<'a>,
+    node: InterfaceDeclaration<'a>,
+) -> Doc {
+    let modifiers = f.fmt_opt(node.modifiers());
+    let head = vec![
+        f.token_opt(node.interface_keyword()),
+        Doc::SPACE,
+        f.token_opt(node.name()),
+        f.fmt_opt(node.type_parameters()),
+    ];
+    let clauses = [
+        node.extends().map(AstNode::syntax),
+        node.permits().map(AstNode::syntax),
+    ];
+    let end = HeaderEnd::Clauses(clauses.into_iter().flatten().collect());
+    let header = header(f, head, end);
+    with_body(
+        f,
+        modifiers,
+        header,
+        node.body(),
+        node.missing_body_semicolon(),
+    )
+}
+
+/// `record Name<T>(components) implements X {`: the components are a
+/// break-all list inside the header.
+pub(crate) fn record_declaration<'a>(f: &mut Formatter<'a>, node: RecordDeclaration<'a>) -> Doc {
+    let modifiers = f.fmt_opt(node.modifiers());
+    let mut head = vec![
+        f.token_opt(node.record_keyword()),
+        Doc::SPACE,
+        f.token_opt(node.name()),
+        f.fmt_opt(node.type_parameters()),
+    ];
+    let implements = node.implements().map(AstNode::syntax);
+    let (close, tail) = split_close(node.close_paren(), implements.is_none());
+    head.push(delimited(
+        f,
+        node.syntax(),
+        node.open_paren(),
+        node.components().map(AstNode::syntax),
+        close,
+        ListLayout::Plain,
+    ));
+    let end = implements.map_or(HeaderEnd::Tail(tail), |clause| {
+        HeaderEnd::Clauses(vec![clause])
+    });
+    let header = header(f, head, end);
+    with_body(
+        f,
+        modifiers,
+        header,
+        node.body(),
+        node.missing_body_semicolon(),
+    )
+}
+
+pub(crate) fn enum_declaration<'a>(f: &mut Formatter<'a>, node: EnumDeclaration<'a>) -> Doc {
+    let modifiers = f.fmt_opt(node.modifiers());
+    let head = vec![
+        f.token_opt(node.enum_keyword()),
+        Doc::SPACE,
+        f.token_opt(node.name()),
+    ];
+    let implements = node.implements().map(AstNode::syntax);
+    let end = HeaderEnd::Clauses(implements.into_iter().collect());
+    let header = header(f, head, end);
+    with_body(
+        f,
+        modifiers,
+        header,
+        node.body(),
+        node.missing_body_semicolon(),
+    )
+}
+
+/// `@interface Name {`.
+pub(crate) fn annotation_interface_declaration<'a>(
+    f: &mut Formatter<'a>,
+    node: AnnotationInterfaceDeclaration<'a>,
+) -> Doc {
+    let modifiers = f.fmt_opt(node.modifiers());
+    let head = vec![
+        f.token_opt(node.at()),
+        f.token_opt(node.interface_keyword()),
+        Doc::SPACE,
+        f.token_opt(node.name()),
+    ];
+    let header = header(f, head, HeaderEnd::Tail(None));
+    with_body(
+        f,
+        modifiers,
+        header,
+        node.body(),
+        node.missing_body_semicolon(),
+    )
+}
+
+/// `modifiers header {body}`, or the `;` that stands in for a missing body.
+fn with_body<'a>(
+    f: &mut Formatter<'a>,
+    modifiers: Doc,
+    header: Doc,
+    body: Option<impl AstNode<'a>>,
+    missing_body_semicolon: Option<SyntaxToken<'a>>,
+) -> Doc {
+    let body = spaced_node(f, body);
+    let semicolon = f.token_opt(missing_body_semicolon);
+    cat![f; modifiers, header, body, semicolon]
+}
+
+/// The `)` of a header: inside the parameter list, or, when it ends the
+/// head, the header's tail (see `header`).
+pub(super) fn split_close(
+    close: Option<SyntaxToken<'_>>,
+    ends_head: bool,
+) -> (Option<SyntaxToken<'_>>, Option<SyntaxToken<'_>>) {
+    if ends_head {
+        (None, close)
+    } else {
+        (close, None)
+    }
+}
+
+/// What ends a declaration header: a closer that ends the head (the `)` of
+/// the parameters or components, when no clause follows), or the clauses.
+pub(super) enum HeaderEnd<'a> {
+    Tail(Option<SyntaxToken<'a>>),
+    Clauses(Vec<SyntaxNode<'a>>),
+}
+
+/// The header group of a declaration: `head`, then each clause, every
+/// clause on its own line one indent deeper when the header does not fit.
+///
+/// The trailing comments of the last part (`tail` or the last clause) print
+/// outside the group, so a multi-line comment before a `;` (a JSNI body,
+/// `native void m() /*-{ … }-*/;`) does not break the header.
+pub(super) fn header<'a>(f: &mut Formatter<'a>, head: Vec<Doc>, end: HeaderEnd<'a>) -> Doc {
+    let (tail, clauses) = match end {
+        HeaderEnd::Tail(tail) => (tail, Vec::new()),
+        HeaderEnd::Clauses(clauses) => (None, clauses),
+    };
+    let mut after = f.token_opt(tail);
+    let mut docs = Vec::with_capacity(clauses.len());
+    for (index, &clause) in clauses.iter().enumerate() {
+        let clause = if index + 1 < clauses.len() || clause.is_malformed() {
+            f.node(clause)
+        } else {
+            let leading = f.leading_comments(clause);
+            let body = clause_body(f, clause);
+            after = f.trailing_comments(clause);
+            cat![f; leading, body]
+        };
+        docs.push(indent![f; Doc::LINE, clause]);
+    }
+    let head = f.concat(head);
+    let head = f.group(head);
+    let clauses = f.concat(docs);
+    let clauses = f.group(clauses);
+    cat![f; head, clauses, after]
+}
+
+/// The rule of a header clause, without the clause's own comments.
+fn clause_body<'a>(f: &mut Formatter<'a>, clause: SyntaxNode<'a>) -> Doc {
+    match K::from_raw(clause.kind()) {
+        K::ExtendsClause => ExtendsClause::cast(clause).map(|node| extends_clause(f, node)),
+        K::ImplementsClause => {
+            ImplementsClause::cast(clause).map(|node| implements_clause(f, node))
+        }
+        K::PermitsClause => PermitsClause::cast(clause).map(|node| permits_clause(f, node)),
+        K::ThrowsClause => ThrowsClause::cast(clause).map(|node| throws_clause(f, node)),
+        _ => None,
+    }
+    .expect("a header clause")
+}
+
+pub(crate) fn extends_clause<'a>(f: &mut Formatter<'a>, node: ExtendsClause<'a>) -> Doc {
+    let elements = node.types().map(AstNode::syntax);
+    header_clause(f, node.extends_keyword(), elements)
+}
+
+pub(crate) fn implements_clause<'a>(f: &mut Formatter<'a>, node: ImplementsClause<'a>) -> Doc {
+    let elements = node.types().map(AstNode::syntax);
+    header_clause(f, node.implements_keyword(), elements)
+}
+
+pub(crate) fn permits_clause<'a>(f: &mut Formatter<'a>, node: PermitsClause<'a>) -> Doc {
+    let elements = node.names().map(AstNode::syntax);
+    header_clause(f, node.permits_keyword(), elements)
+}
+
+pub(crate) fn throws_clause<'a>(f: &mut Formatter<'a>, node: ThrowsClause<'a>) -> Doc {
+    let elements = node.exceptions().map(AstNode::syntax);
+    header_clause(f, node.throws_keyword(), elements)
+}
+
+/// `keyword A, B`: the names stay on the keyword's line if they fit,
+/// otherwise each goes on its own line one indent deeper.
+pub(super) fn header_clause<'a>(
+    f: &mut Formatter<'a>,
+    keyword: Option<SyntaxToken<'a>>,
+    elements: Option<SyntaxNode<'a>>,
+) -> Doc {
+    let keyword = f.token_opt(keyword);
+    let items = joined(f, elements, Doc::LINE);
+    let items = cat![f; Doc::LINE, items];
+    let items = f.group(items);
+    let items = f.indent(items);
+    cat![f; keyword, items]
+}

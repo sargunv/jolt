@@ -1,0 +1,48 @@
+---
+source: crates/jolt_formatter/tests/recovery_snapshots.rs
+expression: snapshot
+---
+input:
+import a @A(value;
+
+class FollowingMalformedImport {}
+
+@A(@B)
+@interface ValidNestedAnnotation {}
+
+@ @interface RecoveredAnnotationInterface {}
+
+class NestedRecoveryContexts {
+  @A @A 0;
+  class FollowingMalformedMember {}
+
+  NestedRecoveryContexts int value) @A @A 0;
+  class FollowingMalformedConstructor {}
+}
+
+formatted:
+import a @A(value;
+
+class FollowingMalformedImport {}
+
+@A(@B)
+@interface ValidNestedAnnotation {}
+
+@
+@interface RecoveredAnnotationInterface {}
+
+class NestedRecoveryContexts {
+  @A @A 0;
+
+  class FollowingMalformedMember {}
+
+  NestedRecoveryContexts int value) @A @A 0;
+
+  class FollowingMalformedConstructor {}
+}
+
+diagnostics:
+code=java.parse.unexpected_syntax range=9..10 message=unexpected token in import declaration
+code=java.parse.expected_syntax range=101..102 message=expected identifier
+code=java.parse.unexpected_syntax range=178..179 message=unexpected token in type body
+code=java.parse.unexpected_syntax range=226..248 message=unexpected token in type body

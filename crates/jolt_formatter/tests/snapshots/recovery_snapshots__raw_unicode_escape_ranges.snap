@@ -1,0 +1,30 @@
+---
+source: crates/jolt_formatter/tests/recovery_snapshots.rs
+expression: snapshot
+---
+input:
+class \u0055nicodeRanges {
+    void malformedInitializer() {
+        int value = ;
+    }
+}
+
+s\u0065aled class EscapedContextualModifier {
+    java.util.function.Function<String, String> identity =
+        (v\u0061r value) -> value;
+}
+
+formatted:
+class \u0055nicodeRanges {
+  void malformedInitializer() {
+    int value = ;
+  }
+}
+
+s\u0065aled class EscapedContextualModifier {
+  java.util.function.Function<String, String> identity =
+    (v\u0061r value) -> value;
+}
+
+diagnostics:
+code=java.parse.expected_syntax range=81..82 message=expected expression

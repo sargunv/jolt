@@ -1,0 +1,11 @@
+---
+source: crates/jolt_formatter/tests/corpus.rs
+expression: snapshot
+---
+formatted:
+class First {}
+
+class Second {}
+
+diagnostics:
+(none)

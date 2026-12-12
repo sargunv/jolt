@@ -7,7 +7,6 @@ use std::{
 use clap::{CommandFactory as _, Parser, Subcommand};
 use clap_complete::Shell;
 use jolt_config::FormatConfig;
-use jolt_formatter::Language;
 
 use crate::{
     Exit, Result,
@@ -144,7 +143,7 @@ fn init() -> Result<()> {
 fn settings_for(path: Option<&Path>) -> Result<(Arc<Settings>, Option<PathBuf>)> {
     let cwd = current_dir()?;
     let path = path.map_or_else(|| cwd.clone(), |path| absolute(&cwd, path));
-    let (dir, file) = if path.is_file() || Language::from_path(&path).is_some() {
+    let (dir, file) = if path.is_file() || jolt_formatter::supports(&path) {
         (path.parent().unwrap_or(&cwd).to_path_buf(), Some(path))
     } else {
         (path, None)

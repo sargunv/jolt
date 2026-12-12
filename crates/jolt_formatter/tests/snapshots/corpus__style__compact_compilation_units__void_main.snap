@@ -1,0 +1,11 @@
+---
+source: crates/jolt_formatter/tests/corpus.rs
+expression: snapshot
+---
+formatted:
+void main() {
+  IO.println("Hello World!");
+}
+
+diagnostics:
+(none)

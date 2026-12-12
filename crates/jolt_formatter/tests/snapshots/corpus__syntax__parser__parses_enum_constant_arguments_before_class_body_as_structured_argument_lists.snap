@@ -1,0 +1,13 @@
+---
+source: crates/jolt_formatter/tests/corpus.rs
+expression: snapshot
+---
+formatted:
+enum StructuredEnumClassBodyArguments {
+  SPECIAL(helper(1)) {
+    void run() {}
+  },
+}
+
+diagnostics:
+(none)

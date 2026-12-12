@@ -1,0 +1,13 @@
+---
+source: crates/jolt_formatter/tests/corpus.rs
+expression: snapshot
+---
+formatted:
+class Example {
+  void run() {
+    while (ready) {}
+  }
+}
+
+diagnostics:
+(none)

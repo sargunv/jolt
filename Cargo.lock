@@ -365,15 +365,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "jolt_fmt"
-version = "0.0.0"
-dependencies = [
- "jolt_syntax",
- "serde",
- "unicode-width",
-]
-
-[[package]]
 name = "jolt_fmt_dprint"
 version = "0.20261108.0"
 dependencies = [
@@ -388,23 +379,15 @@ dependencies = [
 name = "jolt_formatter"
 version = "0.0.0"
 dependencies = [
- "jolt_fmt",
- "jolt_java_fmt",
- "jolt_java_syntax",
- "jolt_syntax",
-]
-
-[[package]]
-name = "jolt_java_fmt"
-version = "0.0.0"
-dependencies = [
  "allocation-counter",
  "insta",
- "jolt_fmt",
  "jolt_java_syntax",
- "jolt_markup",
  "jolt_syntax",
  "jolt_test_support",
+ "pulldown-cmark",
+ "serde",
+ "unicode-general-category",
+ "unicode-width",
 ]
 
 [[package]]
@@ -418,15 +401,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "jolt_markup"
-version = "0.0.0"
-dependencies = [
- "jolt_fmt",
- "pulldown-cmark",
- "unicode-general-category",
-]
-
-[[package]]
 name = "jolt_syntax"
 version = "0.0.0"
 
@@ -434,7 +408,7 @@ version = "0.0.0"
 name = "jolt_test_support"
 version = "0.0.0"
 dependencies = [
- "jolt_fmt",
+ "jolt_formatter",
  "jolt_syntax",
  "rayon",
 ]

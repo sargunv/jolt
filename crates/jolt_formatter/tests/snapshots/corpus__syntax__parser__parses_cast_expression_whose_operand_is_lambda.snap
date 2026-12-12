@@ -1,0 +1,13 @@
+---
+source: crates/jolt_formatter/tests/corpus.rs
+expression: snapshot
+---
+formatted:
+class CastLambda {
+  void method() {
+    Runnable runnable = (Runnable) () -> {};
+  }
+}
+
+diagnostics:
+(none)

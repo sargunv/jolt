@@ -1,0 +1,15 @@
+---
+source: crates/jolt_formatter/tests/corpus.rs
+expression: snapshot
+---
+formatted:
+class ConstructorInvocationArguments {
+  ConstructorInvocationArguments(String value) {
+    this(new String[] { value }, true, null);
+  }
+
+  ConstructorInvocationArguments(String[] values, boolean flag, Object extra) {}
+}
+
+diagnostics:
+(none)

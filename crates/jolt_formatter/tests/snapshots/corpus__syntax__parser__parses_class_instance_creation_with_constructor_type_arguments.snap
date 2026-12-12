@@ -1,0 +1,17 @@
+---
+source: crates/jolt_formatter/tests/corpus.rs
+expression: snapshot
+---
+formatted:
+class ConstructorTypeArgumentsCreation {
+  void method() {
+    Object box = new <String> Box("value");
+  }
+}
+
+class Box<T> {
+  <U> Box(U value) {}
+}
+
+diagnostics:
+(none)

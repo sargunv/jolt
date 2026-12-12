@@ -123,12 +123,13 @@ pub struct ParseOutput {
 /// it through markers ([`Parser::start`]) and token consumption.
 pub struct Parser<'s, L: Language> {
     source: &'s str,
-    /// Every lexed token, ending with `EOF`. Tokens before `pos` are dead.
+    /// Lexed tokens, ending with `EOF`. Splits leave the remaining suffix here.
     input: Vec<TokenData>,
     kinds: Vec<L::Kind>,
     pos: usize,
-    /// Consumed tokens, in event order.
-    tokens: Vec<TokenData>,
+    /// Prefixes split from compound tokens and their input indices.
+    /// Source order and lookahead indices stay stable until parsing finishes.
+    prefixes: Vec<(usize, TokenData)>,
     trivia: Vec<Trivia>,
     events: Vec<Event>,
     diagnostics: Vec<Diagnostic>,
@@ -161,14 +162,13 @@ impl<'s, L: Language> Parser<'s, L> {
                 break;
             }
         }
-        let tokens = Vec::with_capacity(input.len());
         let events = Vec::with_capacity(input.len() * 3);
         Self {
             source,
             input,
             kinds,
             pos: 0,
-            tokens,
+            prefixes: Vec::new(),
             trivia,
             events,
             diagnostics: lexer.finish(),
@@ -240,11 +240,10 @@ impl<'s, L: Language> Parser<'s, L> {
 
     /// Consumes the current token. A no-op at the end of input.
     pub fn bump(&mut self) {
-        let Some(token) = self.input.get(self.pos) else {
+        if self.pos >= self.input.len() {
             debug_assert!(false, "bump past the end of input");
             return;
-        };
-        self.tokens.push(*token);
+        }
         self.events.push(Event::Token);
         self.pos += 1;
         self.consumed += 1;
@@ -327,21 +326,14 @@ impl<'s, L: Language> Parser<'s, L> {
         marker
     }
 
-    /// Replaces the current token by a one-byte `first` token followed by
-    /// `rest` covering the remaining bytes. Leading trivia stays on `first`,
-    /// trailing trivia moves to `rest`. Used only by consuming grammar (never
-    /// by lookahead) for Java's `>` family, which always follows a consumed
-    /// token. The head takes that consumed token's slot, so token indices are
-    /// unchanged.
-    pub fn split_current(&mut self, first: L::Kind, rest: L::Kind) {
-        debug_assert!(self.pos > 0, "a split token follows a consumed token");
-        let mut remainder = self.input[self.pos];
-        let head = remainder.split_off_first(1, L::to_raw(first), L::to_raw(rest));
-        self.pos -= 1;
-        self.input[self.pos] = head;
-        self.kinds[self.pos] = first;
-        self.input[self.pos + 1] = remainder;
-        self.kinds[self.pos + 1] = rest;
+    /// Consumes a one-byte prefix (Java's `>`) and leaves the rest at the
+    /// same index so the grammar can consume another prefix there.
+    pub fn bump_prefix(&mut self, first: L::Kind, rest: L::Kind) {
+        let head = self.input[self.pos].split_off_first(1, L::to_raw(first), L::to_raw(rest));
+        self.kinds[self.pos] = rest;
+        self.prefixes.push((self.pos, head));
+        self.events.push(Event::Token);
+        self.consumed += 1;
     }
 
     #[must_use]
@@ -419,9 +411,23 @@ impl<'s, L: Language> Parser<'s, L> {
             self.input.len(),
             "the parser must consume every token"
         );
+        // Reuse the lexer's buffer unless the grammar split any tokens.
+        let tokens = if self.prefixes.is_empty() {
+            self.input
+        } else {
+            let mut tokens = Vec::with_capacity(self.input.len() + self.prefixes.len());
+            let mut start = 0;
+            for (index, prefix) in self.prefixes {
+                tokens.extend_from_slice(&self.input[start..index]);
+                tokens.push(prefix);
+                start = index;
+            }
+            tokens.extend_from_slice(&self.input[start..]);
+            tokens
+        };
         ParseOutput {
             events: self.events,
-            tokens: self.tokens,
+            tokens,
             trivia: self.trivia,
             diagnostics: self.diagnostics,
         }

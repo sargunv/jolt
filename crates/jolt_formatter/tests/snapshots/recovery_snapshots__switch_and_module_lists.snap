@@ -1,0 +1,24 @@
+---
+source: crates/jolt_formatter/tests/recovery_snapshots.rs
+expression: snapshot
+---
+input:
+class C { void m(Object value) { switch (value) { case A, /* case */ , B -> use(); } } }
+module m { exports p to a, /* module */ , b; }
+
+formatted:
+class C {
+  void m(Object value) {
+    switch (value) {
+      case A, /* case */ , B -> use();
+    }
+  }
+}
+
+module m {
+  exports p to a, /* module */ , b;
+}
+
+diagnostics:
+code=java.parse.expected_syntax range=69..70 message=expected switch label item
+code=java.parse.expected_syntax range=129..130 message=expected identifier

@@ -15,7 +15,7 @@ Fast, opinionated Java formatter.
   comment model, verification). Signatures and per-item contracts live in
   rustdoc, which `mise run check` builds with warnings denied.
 - `docs/guides/style.md`: the Java output, rule by rule. A test formats its
-  examples (`jolt_java_fmt/tests/style_guide.rs`).
+  examples (`jolt_formatter/tests/style_guide.rs`).
 
 ## Useful Commands
 
@@ -118,7 +118,7 @@ the reviewer who knows the old behavior reads them.
   `leading_comments`/`trailing_comments` for the rules that build a node's doc
   themselves: spines, the `else if` chain, N7 parentheses and the declaration
   header). Rules never choose how a comment prints; comment placement is decided
-  once, before layout, by `jolt_fmt`'s placement pass, and rules ask it
+  once, before layout, by `jolt_formatter`'s placement pass, and rules ask it
   (`leading_comments_break` and the other queries) instead of reading trivia.
   Debug builds assert every comment is emitted exactly once.
 - Normalizations are the closed list N1–N10 in `docs/internals/formatter.md`,

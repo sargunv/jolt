@@ -10,7 +10,8 @@ impl Parser<'_> {
     /// Consumes one `>`, splitting it off a longer `>`-family token.
     pub(in crate::parser::grammar) fn eat_type_argument_close(&mut self) -> bool {
         if let Some(rest) = gt_rest(self.current()) {
-            self.split_current(JavaSyntaxKind::Gt, rest);
+            self.bump_prefix(JavaSyntaxKind::Gt, rest);
+            return true;
         }
         self.eat(JavaSyntaxKind::Gt)
     }

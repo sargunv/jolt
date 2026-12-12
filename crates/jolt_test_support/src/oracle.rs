@@ -4,10 +4,8 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use jolt_fmt::FormatOptions;
-use jolt_syntax::{
-    Diagnostic, Language, SyntaxElement, SyntaxNode, SyntaxToken, TriviaKind, TriviaPiece,
-};
+use jolt_formatter::FormatOptions;
+use jolt_syntax::{Diagnostic, Language, SyntaxElement, SyntaxNode, TriviaKind, TriviaPiece};
 
 use crate::doc_oracle;
 
@@ -401,222 +399,135 @@ fn describe_divergence(expected: &str, actual: &str) -> String {
     )
 }
 
-fn kind<L: Language>(node: SyntaxNode<'_>) -> L::Kind {
-    L::from_raw(node.kind())
-}
-
-/// Child elements of a node: its slots, or its raw children when malformed.
-fn child_elements(node: SyntaxNode<'_>) -> Vec<SyntaxElement<'_>> {
-    node.children().collect()
-}
-
-fn is_transparent<L: Language>(
-    node: SyntaxNode<'_>,
-    parent: Option<L::Kind>,
-    policy: &StructurePolicy<L::Kind>,
-) -> bool {
-    let kind = kind::<L>(node);
-    policy.elidable_wrappers.contains(&kind)
-        || (policy.promoted_body_wrapper == Some(kind)
-            && parent.is_some_and(|parent| policy.brace_promoting_parents.contains(&parent)))
-}
-
-fn canonicalizable<L: Language>(node: SyntaxNode<'_>, kinds: &[L::Kind]) -> bool {
-    kinds.contains(&kind::<L>(node)) && node.is_recovery_free()
-}
-
-fn needs_buffer<L: Language>(
-    node: SyntaxNode<'_>,
-    parent: Option<L::Kind>,
-    policy: &StructurePolicy<L::Kind>,
-) -> bool {
-    let kind = kind::<L>(node);
-    is_transparent::<L>(node, parent, policy)
-        || policy.unordered_nodes.contains(&kind)
-        || policy.unordered_keywords.contains(&kind)
-        || node.children().any(|child| {
-            child
-                .as_node()
-                .is_some_and(|child| canonicalizable::<L>(child, policy.reorderable_children))
-        })
-}
-
-enum Step<'a, K> {
-    Enter {
-        node: SyntaxNode<'a>,
-        parent: Option<K>,
-        separated: bool,
-    },
-    Token(SyntaxToken<'a>),
-    Close,
+/// Work left in a depth-first walk. A close records where this node and
+/// the entries for its direct children start in the two output buffers.
+enum Step<'a> {
+    Visit(SyntaxElement<'a>),
+    Close(SyntaxNode<'a>, usize, usize),
 }
 
 /// A trivia-insensitive rendering of a tree's kinds, nesting and significant
-/// tokens, up to the normalizations `policy` declares. Streams with an explicit
-/// stack (deep left-nested spines are fine); only reordering or collapsing
-/// nodes recurse, and those nest no deeper than the parser's depth limit.
-#[must_use]
+/// tokens. Each element starts with one space. Even transparent wrappers
+/// and reordered subtrees use the same stack, so depth costs no call frames.
 fn structure_fingerprint<L: Language>(
     root: SyntaxNode<'_>,
     policy: &StructurePolicy<L::Kind>,
 ) -> String {
     let mut out = String::new();
-    write_structure::<L>(&mut out, root, None, false, policy);
-    out
-}
-
-fn write_structure<L: Language>(
-    out: &mut String,
-    node: SyntaxNode<'_>,
-    parent: Option<L::Kind>,
-    separated: bool,
-    policy: &StructurePolicy<L::Kind>,
-) {
-    let mut steps = vec![Step::Enter {
-        node,
-        parent,
-        separated,
-    }];
+    let mut children = Vec::new();
+    let mut steps = vec![Step::Visit(SyntaxElement::Node(root))];
     while let Some(step) = steps.pop() {
         match step {
-            Step::Close => out.push(')'),
-            Step::Token(token) => {
-                write!(out, " {}={}", L::kind_name(token.kind()), token.text())
-                    .expect("write to String");
+            Step::Visit(element) => {
+                let kind = L::from_raw(element.kind());
+                let start = out.len();
+                match element {
+                    SyntaxElement::Node(node) => {
+                        if policy.elidable_nodes.contains(&kind) {
+                            continue;
+                        }
+                        write!(out, " ({}", L::kind_name(node.kind())).unwrap();
+                        steps.push(Step::Close(node, start, children.len()));
+                        steps.extend(node.children().rev().map(Step::Visit));
+                    }
+                    SyntaxElement::Token(token) => {
+                        if !policy.normalizable_punctuation.contains(&kind) {
+                            write!(out, " {}={}", L::kind_name(token.kind()), token.text())
+                                .unwrap();
+                            children.push((element, start));
+                        }
+                    }
+                }
             }
-            Step::Enter {
-                node,
-                parent,
-                separated,
-            } => {
-                let mark = out.len();
-                if separated {
-                    out.push(' ');
+            Step::Close(node, start, base) => {
+                let slots = &children[base..];
+                let kind = L::from_raw(node.kind());
+                let transparent = policy.elidable_wrappers.contains(&kind)
+                    || (policy.promoted_body_wrapper == Some(kind)
+                        && node.parent().is_some_and(|p| {
+                            policy
+                                .brace_promoting_parents
+                                .contains(&L::from_raw(p.kind()))
+                        }));
+                if transparent && slots.len() <= 1 {
+                    // Remove the wrapper, retaining the child’s leading space.
+                    let end = slots.first().map_or(out.len(), |&(_, offset)| offset);
+                    out.drain(start..end);
+                } else {
+                    canonicalize::<L>(&mut out, slots, kind, policy);
+                    out.push(')');
                 }
-                if needs_buffer::<L>(node, parent, policy) {
-                    let rendered = render_buffered::<L>(node, parent, policy);
-                    if rendered.is_empty() {
-                        out.truncate(mark);
-                    } else {
-                        out.push_str(&rendered);
-                    }
-                    continue;
-                }
-                let kind = kind::<L>(node);
-                out.push('(');
-                out.push_str(L::kind_name(node.kind()));
-                steps.push(Step::Close);
-                for child in child_elements(node).into_iter().rev() {
-                    match child {
-                        SyntaxElement::Node(child) => {
-                            if policy.elidable_nodes.contains(&self::kind::<L>(child)) {
-                                continue;
-                            }
-                            steps.push(Step::Enter {
-                                node: child,
-                                parent: Some(kind),
-                                separated: true,
-                            });
-                        }
-                        SyntaxElement::Token(token) => {
-                            if policy
-                                .normalizable_punctuation
-                                .contains(&L::from_raw(token.kind()))
-                            {
-                                continue;
-                            }
-                            steps.push(Step::Token(token));
-                        }
-                    }
+                children.truncate(base);
+                if out.len() > start {
+                    children.push((SyntaxElement::Node(node), start));
                 }
             }
         }
     }
+    out
 }
 
-fn render_buffered<L: Language>(
-    node: SyntaxNode<'_>,
-    parent: Option<L::Kind>,
+/// Sort only the children which a normalization can move. Each child
+/// occupies one contiguous slice of the fingerprint, including its space.
+fn canonicalize<L: Language>(
+    out: &mut String,
+    slots: &[(SyntaxElement<'_>, usize)],
+    kind: L::Kind,
     policy: &StructurePolicy<L::Kind>,
-) -> String {
-    let kind = kind::<L>(node);
-    let transparent = is_transparent::<L>(node, parent, policy);
+) {
+    if slots.len() < 2 {
+        return;
+    }
     let unordered = policy.unordered_nodes.contains(&kind);
-    let unordered_keywords = policy.unordered_keywords.contains(&kind);
-    let mut keywords = Vec::new();
-    let mut slots: Vec<String> = Vec::new();
-    let mut ordered_child = Vec::new();
-    let mut reorderable = Vec::new();
-    for child in child_elements(node) {
-        match child {
-            SyntaxElement::Node(child) => {
-                if policy.elidable_nodes.contains(&self::kind::<L>(child)) {
-                    continue;
-                }
-                let mut rendered = String::new();
-                write_structure::<L>(&mut rendered, child, Some(kind), false, policy);
-                if rendered.is_empty() {
-                    continue;
-                }
-                let canonical = if unordered {
-                    child.is_recovery_free()
-                } else {
-                    canonicalizable::<L>(child, policy.reorderable_children)
-                };
-                if canonical {
-                    reorderable.push(slots.len());
-                }
-                ordered_child.push(
-                    unordered_keywords
-                        && canonicalizable::<L>(child, policy.unordered_keywords_ordered_children),
-                );
-                slots.push(rendered);
-            }
-            SyntaxElement::Token(token) => {
-                if policy
-                    .normalizable_punctuation
-                    .contains(&L::from_raw(token.kind()))
-                {
-                    continue;
-                }
-                let rendered = format!("{}={}", L::kind_name(token.kind()), token.text());
-                if unordered_keywords {
-                    keywords.push(rendered);
-                } else {
-                    if unordered {
-                        reorderable.push(slots.len());
-                    }
-                    slots.push(rendered);
-                }
-            }
+    let keywords = policy.unordered_keywords.contains(&kind);
+    let movable = |element: SyntaxElement<'_>| match element {
+        SyntaxElement::Node(node) => {
+            node.is_recovery_free()
+                && (unordered
+                    || policy
+                        .reorderable_children
+                        .contains(&L::from_raw(node.kind())))
         }
+        SyntaxElement::Token(_) => unordered,
+    };
+    if !keywords && !slots.iter().any(|&(element, _)| movable(element)) {
+        return;
     }
-    if unordered_keywords {
-        keywords.sort_unstable();
-        let mut partitioned: Vec<(bool, String)> = ordered_child.into_iter().zip(slots).collect();
-        partitioned.sort_by_key(|&(ordered, _)| !ordered);
-        keywords.extend(partitioned.into_iter().map(|(_, rendered)| rendered));
-        slots = keywords;
-    } else if reorderable.len() > 1 {
-        let mut moved: Vec<String> = reorderable
+    let mut parts: Vec<_> = slots
+        .iter()
+        .enumerate()
+        .map(|(i, &(element, start))| {
+            let end = slots.get(i + 1).map_or(out.len(), |&(_, pos)| pos);
+            (element, &out[start..end])
+        })
+        .collect();
+    if keywords {
+        // Sorted keywords, then annotations in source order, then the rest.
+        parts.sort_by_key(|&(element, text)| match element {
+            SyntaxElement::Token(_) => (0, text),
+            SyntaxElement::Node(node)
+                if node.is_recovery_free()
+                    && policy
+                        .unordered_keywords_ordered_children
+                        .contains(&L::from_raw(node.kind())) =>
+            {
+                (1, "")
+            }
+            SyntaxElement::Node(_) => (2, ""),
+        });
+    } else {
+        let mut sorted: Vec<_> = parts
             .iter()
-            .map(|&index| slots[index].clone())
+            .filter_map(|&(e, text)| movable(e).then_some(text))
             .collect();
-        moved.sort_unstable();
-        for (&index, rendered) in reorderable.iter().zip(moved) {
-            slots[index] = rendered;
+        sorted.sort_unstable();
+        for ((_, part), text) in parts.iter_mut().filter(|(e, _)| movable(*e)).zip(sorted) {
+            *part = text;
         }
     }
-    if transparent && slots.len() <= 1 {
-        return slots.into_iter().next().unwrap_or_default();
-    }
-    let mut out = format!("({}", L::kind_name(node.kind()));
-    for slot in slots {
-        out.push(' ');
-        out.push_str(&slot);
-    }
-    out.push(')');
-    out
+    let sorted: String = parts.into_iter().map(|(_, text)| text).collect();
+    out.truncate(slots[0].1);
+    out.push_str(&sorted);
 }
 
 /// The entries of `left` that `right` lacks, with the missing counts.

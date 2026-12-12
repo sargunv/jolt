@@ -1,0 +1,14 @@
+---
+source: crates/jolt_formatter/tests/corpus.rs
+expression: snapshot
+---
+formatted:
+// plain class
+class Plain {}
+
+// annotated interface
+@Beta
+interface Api {}
+
+diagnostics:
+(none)

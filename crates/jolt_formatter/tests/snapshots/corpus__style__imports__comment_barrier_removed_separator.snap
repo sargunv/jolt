@@ -1,0 +1,14 @@
+---
+source: crates/jolt_formatter/tests/corpus.rs
+expression: snapshot
+---
+formatted:
+/*hunt*/
+import one.last;
+
+import static java.utils.*;
+
+class C {}
+
+diagnostics:
+(none)

@@ -1,0 +1,28 @@
+---
+source: crates/jolt_formatter/tests/recovery_snapshots.rs
+expression: snapshot
+---
+input:
+class C { C() { <T>.this(); } void m() { .new Nested(); .this; .super; } }
+
+formatted:
+class C {
+  C() {
+    <T>.this();
+  }
+
+  void m() {
+    .new Nested();
+    .this;
+    .super;
+  }
+}
+
+diagnostics:
+code=java.parse.expected_syntax range=19..20 message=expected `this` or `super` in constructor invocation
+code=java.parse.expected_syntax range=41..42 message=expected expression
+code=java.parse.invalid_statement_expression range=42..45 message=unexpected token in statement expression
+code=java.parse.expected_syntax range=56..57 message=expected expression
+code=java.parse.invalid_statement_expression range=57..61 message=unexpected token in statement expression
+code=java.parse.expected_syntax range=63..64 message=expected expression
+code=java.parse.invalid_statement_expression range=64..69 message=unexpected token in statement expression

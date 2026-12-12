@@ -1,0 +1,16 @@
+---
+source: crates/jolt_formatter/tests/recovery_snapshots.rs
+expression: snapshot
+---
+input:
+class C { void m() { try {} catch (final /* mod */ E e) {} } }
+
+formatted:
+class C {
+  void m() {
+    try {} catch (final /* mod */ E e) {}
+  }
+}
+
+diagnostics:
+(none)

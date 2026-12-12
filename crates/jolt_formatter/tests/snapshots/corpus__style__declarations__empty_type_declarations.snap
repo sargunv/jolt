@@ -1,0 +1,15 @@
+---
+source: crates/jolt_formatter/tests/corpus.rs
+expression: snapshot
+---
+formatted:
+interface Api {}
+
+record User(String name, int age) {}
+
+enum Color {}
+
+@interface Marker {}
+
+diagnostics:
+(none)

@@ -1,0 +1,12 @@
+---
+source: crates/jolt_formatter/tests/recovery_snapshots.rs
+expression: snapshot
+---
+input:
+class MissingTypeBody;
+
+formatted:
+class MissingTypeBody;
+
+diagnostics:
+code=java.parse.expected_syntax range=21..22 message=expected type body

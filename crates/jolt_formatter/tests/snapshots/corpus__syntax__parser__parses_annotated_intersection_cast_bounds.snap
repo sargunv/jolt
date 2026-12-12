@@ -1,0 +1,19 @@
+---
+source: crates/jolt_formatter/tests/corpus.rs
+expression: snapshot
+---
+formatted:
+@interface NonNull {}
+
+interface FirstBound {}
+
+interface SecondBound {}
+
+class AnnotatedIntersectionCastBounds {
+  Object cast(Object value) {
+    return (FirstBound & @NonNull SecondBound) value;
+  }
+}
+
+diagnostics:
+(none)
