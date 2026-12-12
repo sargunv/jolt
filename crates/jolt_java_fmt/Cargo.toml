@@ -12,7 +12,11 @@ jolt_java_syntax = { path = "../jolt_java_syntax" }
 jolt_markup = { path = "../jolt_markup" }
 jolt_syntax = { path = "../jolt_syntax" }
 
+[features]
+count-allocations = []
+
 [dev-dependencies]
+allocation-counter = "0.8.1"
 insta = "1.48"
 jolt_test_support = { path = "../jolt_test_support" }
 

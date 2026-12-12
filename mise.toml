@@ -171,3 +171,10 @@ echo "Released $tag"
 
 [hooks]
 postinstall = ["hk install --mise"]
+
+[tasks."bench:engine"]
+description = "Measure in-memory formatting latency and heap traffic on Spring"
+run = """
+cargo run --release --example jbench
+cargo run --release --example jbench --features count-allocations
+"""

@@ -49,7 +49,11 @@ build() {
 
 # Formats the inputs with $1 into `$2/` and `$2-w100/`. Files with syntax
 # errors are left untouched, and the CLI exits 1 for them.
-format() {
+format() (
+  # The walker also reads global Git ignores (for example, a rule for tags
+  # hides Spring's Java package named tags). Use a clean discovery root.
+  mkdir -p "$base/home"
+  export HOME="$base/home" XDG_CONFIG_HOME="$base/home"
   for corpus in $corpora; do
     out=$base/$2/$corpus
     rm -rf "$out"
@@ -63,7 +67,7 @@ format() {
   cp -a "$base/input/spring-framework/." "$out/"
   "$1" format --no-config --line-width 100 "$out" \
     >"$base/logs-$2-spring-w100.txt" 2>&1 || true
-}
+)
 
 compare() {
   suffix=output-${2:-new}

@@ -16,6 +16,7 @@ import json
 import os
 import platform
 import shlex
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -51,12 +52,32 @@ def main() -> None:
             "".join(f"{copy / path.relative_to(CORPUS)}\n" for path in files)
         )
         (work / "empty").write_text("")
+        # A global Git ignore for e.g. "tags" would omit an entire Java
+        # package. Check discovery against the pinned import before timing.
+        manifest = json.loads((CORPUS.parent / "manifest.json").read_text())
+        spring = next(s for s in manifest["suites"] if s["name"] == CORPUS.name)
+        if len(files) != spring["file_count"]:
+            raise SystemExit("Spring file count disagrees with the import manifest")
+        home = work / "home"
+        home.mkdir()
+        clean = work / "formatted"
+        shutil.copytree(CORPUS, clean)
+        result = subprocess.run(
+            [JOLT, "format", "--no-config", clean],
+            env={**os.environ, "HOME": str(home), "XDG_CONFIG_HOME": str(home)},
+            check=True, text=True, stderr=subprocess.PIPE,
+        )
+        if f" of {len(files)} files " not in result.stderr:
+            raise SystemExit(f"Expected {len(files)} Java files. {result.stderr}")
+        cli = f"HOME={sh(home)} XDG_CONFIG_HOME={sh(home)} {sh(JOLT)} format --no-config"
         commands = {
-            "jolt": f"{sh(JOLT)} format --no-config {sh(copy)}",
-            "jolt, 1 thread": f"{sh(JOLT)} format --no-config --threads 1 {sh(copy)}",
+            "jolt": f"{cli} {sh(copy)}",
+            "jolt, 1 thread": f"{cli} --threads 1 {sh(copy)}",
             "jolt (dprint)": f"cd {sh(copy)} && dprint fmt --config {sh(work / 'dprint.json')} "
             f"--plugins {sh(PLUGIN)} --incremental=false --skip-stable-format '**/*.java'",
         }
+        if not args.compare:
+            commands["jolt --check (formatted)"] = f"{cli} --check {sh(clean)}"
         if args.compare:
             file_list = sh(f"@{work / 'files.txt'}")
             commands["google-java-format"] = (
@@ -72,11 +93,11 @@ def main() -> None:
             "--shell=default",
             "--warmup=1",
             f"--runs={args.runs}",
-            f"--prepare=rm -rf {sh(copy)} && cp -R {sh(CORPUS)} {sh(copy)}",
             f"--export-json={work / 'results.json'}",
         ]
         for name, command in commands.items():
-            hyperfine += [f"--command-name={name}", command]
+            prepare = ":" if "--check" in command else f"rm -rf {sh(copy)} && cp -R {sh(CORPUS)} {sh(copy)}"
+            hyperfine += [f"--prepare={prepare}", f"--command-name={name}", command]
         subprocess.run(hyperfine, check=True)
         results = json.loads((work / "results.json").read_text())["results"]
 
@@ -92,7 +113,9 @@ def main() -> None:
     OUTPUT.write_text(
         json.dumps(
             {
-                "corpus": "spring-framework",
+                "corpus": spring["name"],
+                "revision": spring["commit"],
+                "runs": args.runs,
                 "files": len(files),
                 "bytes": sum(path.stat().st_size for path in files),
                 "machine": machine(),
