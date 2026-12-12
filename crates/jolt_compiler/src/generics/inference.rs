@@ -494,7 +494,7 @@ impl Symbols<'_> {
             return Ok((None, Vec::new()));
         };
         if member.access & jolt_classfile::access::STATIC == 0
-            && self.raw_receiver(owner, site.receiver, at)?
+            && self.raw_member(owner, site.receiver, site.enclosing, at)?
         {
             return Ok((None, Vec::new()));
         }

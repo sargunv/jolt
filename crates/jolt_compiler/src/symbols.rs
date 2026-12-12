@@ -756,10 +756,11 @@ impl Symbols<'_> {
         // the actual declaring type, preserving any reordering of arguments.
         if qualifier.is_none()
             && let Some((prefix, _)) = name.rsplit_once('/')
-            && args.is_some()
+            && !raw
         {
             // A non-generic subclass can supply a fixed instantiation
-            // of the outer class, e.g. Child extends Parent<String>.
+            // of the outer class even when its member takes no arguments,
+            // e.g. Child.Item where Child extends Parent<String>.
             qualifier = self.resolve(unit, prefix, at)?.map(Ty::Class);
         }
         if qualifier.is_none()
@@ -1160,9 +1161,10 @@ impl Symbols<'_> {
         caller: &str,
         owner: &str,
         name: &str,
+        qualified: bool,
         at: Node<'_>,
     ) -> Result<Option<Resolved>> {
-        let found = self.find_field(owner, name, at)?;
+        let found = self.inherited_field(owner, name, qualified.then_some(caller), at)?;
         if let Some(r) = &found
             && !self.accessible(caller, r, at)?
         {
@@ -1177,6 +1179,16 @@ impl Symbols<'_> {
         &mut self,
         owner: &str,
         name: &str,
+        at: Node<'_>,
+    ) -> Result<Option<Resolved>> {
+        self.inherited_field(owner, name, None, at)
+    }
+
+    fn inherited_field(
+        &mut self,
+        owner: &str,
+        name: &str,
+        qualified_from: Option<&str>,
         at: Node<'_>,
     ) -> Result<Option<Resolved>> {
         let resolve = |class: &Class| {
@@ -1202,15 +1214,38 @@ impl Symbols<'_> {
             .cloned()
             .collect();
         let mut seen = HashSet::new();
+        // The superclass goes on the stack last, so the single class
+        // chain precedes all interfaces (whose fields are public). A
+        // package-private field cannot cross a package boundary and
+        // reappear in a more distant subclass in its original package.
+        let mut same_package = true;
         while let Some(current) = queue.pop() {
             if current == owner || seen.contains(&current) {
                 continue;
             }
             let class = self.get(&current, at)?;
+            same_package &= package(owner) == package(&class.name);
             if let Some(field) = resolve(class) {
-                // A declaration hides every field on this path. A private
-                // field is never inherited, even within a nest (JLS §8.2).
-                if field.member.access & access::PRIVATE == 0 && found.replace(field).is_some() {
+                // A declaration hides every field on this path. Only
+                // accessible inherited declarations can be ambiguous.
+                let flags = field.member.access;
+                let inherited = flags & (access::PUBLIC | access::PROTECTED) != 0
+                    || flags & access::PRIVATE == 0 && same_package;
+                if !inherited {
+                    continue;
+                }
+                // JLS §6.6.2.1 restricts the qualifying type of protected
+                // instance fields outside their package, except for super.
+                if let Some(caller) = qualified_from
+                    && flags & access::PUBLIC == 0
+                    && package(caller) != package(&field.owner)
+                    && (!self.accessible(caller, &field, at)?
+                        || flags & access::STATIC == 0
+                            && !self.hierarchy(owner, at, |c| c.name == caller)?)
+                {
+                    continue;
+                }
+                if found.replace(field).is_some() {
                     return Err(error(at, format!("ambiguous field {name}")));
                 }
             } else {
@@ -1272,9 +1307,7 @@ impl Symbols<'_> {
     ) -> Result<Ty> {
         let declaring = &candidate.owner;
         let is_static = candidate.member.access & access::STATIC != 0;
-        if let Some(sig) = candidate.member.signature.as_deref()
-            && (is_static || site.diamond || !self.raw_receiver(owner, site.receiver, at)?)
-        {
+        if let Some(sig) = candidate.member.signature.as_deref() {
             let inherited;
             let (receiver, enclosing) = if owner == declaring || is_static {
                 (site.receiver, site.enclosing)
@@ -1284,6 +1317,9 @@ impl Symbols<'_> {
                     .at(at)?;
                 (inherited.arguments(), inherited.enclosing_type())
             };
+            if !is_static && !site.diamond && self.raw_member(declaring, receiver, enclosing, at)? {
+                return Ok(params[index].clone());
+            }
             let boxed;
             let prior = if site.prior.iter().any(|t| t.wrapper().is_some()) {
                 boxed = Self::boxed_arguments(site.prior, params);

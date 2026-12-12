@@ -5,6 +5,47 @@ from cases import Case
 
 def import_cases():
     yield Case(
+        "imports-package-field-through-foreign-parent",
+        {
+            "p/Base.java": "package p; public class Base { int count; }",
+            "q/Mid.java": "package q; public class Mid extends p.Base {}",
+            "p/Leaf.java": "package p; public class Leaf extends q.Mid {}",
+            "p/Test.java": "package p; class Test { int read(Leaf l) { return l.count; } }",
+        },
+        None,
+        "not.def.public.cant.access",
+    )
+    yield Case(
+        "imports-protected-qualifier",
+        {
+            "lib/Source.java": """
+                package lib;
+                class Parent { protected int SIZE = 1; }
+                interface Values { int SIZE = 42; }
+                public class Source extends Parent implements Values {}
+            """,
+            "Main.java": """
+                public class Main extends lib.Source {
+                    static final int N = lib.Source.SIZE;
+                    public static void main(String[] args) {
+                        lib.Source obj = new Main();
+                        System.out.println(N + obj.SIZE);
+                    }
+                }
+            """,
+        },
+    )
+    yield Case(
+        "imports-static-before-ordinary",
+        {
+            "Bad.java": """import static java.util.Map.Entry;
+import java.security.KeyStore.Entry;
+class Bad {}""",
+        },
+        None,
+        "already.defined.static.single.import",
+    )
+    yield Case(
         "imports-shared-declaration",
         {
             "Main.java": """

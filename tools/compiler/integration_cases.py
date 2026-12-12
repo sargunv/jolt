@@ -160,6 +160,112 @@ def integration():
     yield from deconstruction()
     yield from lambda_cases()
     yield from functional_cases()
+    yield Case(
+        "binary-generic-raw-owner",
+        {
+            "lib/Box.java": """
+                package lib;
+                public class Box<T> {
+                    public static class Text extends Box<String> {}
+                    public class Item extends java.util.ArrayList<String> {
+                        public java.util.List<String> labels = java.util.List.of("field");
+                        public <V> V choose(V value) { return value; }
+                        public static <V> V select(V value) { return value; }
+                        public class Child {
+                            public java.util.List<String> names() { return labels; }
+                        }
+                    }
+                }
+            """
+        },
+        "Client",
+        client="""
+        import lib.Box;
+        public class Client {
+            static String kind(String value) { return "String"; }
+            static String kind(Object value) { return "Object"; }
+            public static void main(String[] args) {
+                Box<String> box = new Box<>();
+                Box<String>.Item item = box.new Item();
+                item.add("parent");
+                Box.Item raw = item;
+                Box.Text.Item inherited = new Box.Text().new Item();
+                System.out.println(inherited.labels.get(0).length());
+                System.out.println(kind(item.labels.get(0)));
+                System.out.println(kind(raw.labels.get(0)));
+                System.out.println(kind(raw.get(0)));
+                System.out.println(kind(raw.choose("method")));
+                System.out.println(kind(raw.new Child().names().get(0)));
+                System.out.println(kind(Box.Item.select("static")));
+            }
+        }
+        """,
+    )
+    for kind, expression in [
+        ("field", "item.labels.get(0)"),
+        ("method", 'item.choose("text")'),
+        ("supertype", "item.get(0)"),
+    ]:
+        yield invalid(
+            "raw-owner-" + kind,
+            "prob.found.req",
+            f"""
+            static class Box<T> {{
+                class Item extends java.util.ArrayList<String> {{
+                    java.util.List<String> labels;
+                    <V> V choose(V value) {{ return value; }}
+                }}
+            }}
+            String read(Box.Item item) {{ return {expression}; }}
+            """,
+        )
+    yield Case(
+        "binary-generic-owners",
+        {
+            "lib/Outer.java": """
+                package lib;
+                public class Outer<A> {
+                    private final A key;
+                    public Outer(A key) { this.key = key; }
+                    public class Pair<B> {
+                        private final B value;
+                        public Pair(B value) { this.value = value; }
+                        public A key() { return key; }
+                        public class End<C> {
+                            public final C data;
+                            public End(C data) { this.data = data; }
+                            public A first() { return key; }
+                            public B second() { return value; }
+                        }
+                    }
+                    public static Outer<String>.Pair<Integer>.End<Double> triple() {
+                        Outer<String> outer = new Outer<>("total");
+                        return outer.new Pair<Integer>(42).new End<Double>(0.5);
+                    }
+                }
+            """
+        },
+        "Client",
+        client="""
+        import lib.Outer;
+        public class Client {
+            public static void main(String[] args) {
+                var triple = Outer.triple();
+                String key = triple.first();
+                Integer value = triple.second();
+                Double data = triple.data;
+                System.out.println(key + (value + data));
+                Outer<String> outer = new Outer<>("raw");
+                Outer<String>.Pair<?> pair = outer.new Pair<>(1);
+                System.out.println(pair.key().length());
+                Outer raw = outer;
+                Outer.Pair erased = raw.new Pair(2);
+                Object result = erased.key();
+                System.out.println(result);
+            }
+        }
+        """,
+    )
     yield program(
         "jdk-buffer",
         """

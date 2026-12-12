@@ -398,7 +398,9 @@ impl Eval<'_, '_> {
             .ok()??;
         let name = scope.class.unit.text(f.name()?);
         let field = match qualifier {
-            Receiver::Type(owner) => self.symbols.field(&scope.class.name, &owner, name, at),
+            Receiver::Type(owner) => self
+                .symbols
+                .field(&scope.class.name, &owner, name, true, at),
             Receiver::TypeVariable(variable, owner) => self.symbols.variable_field(
                 scope.class.unit,
                 &scope.class.name,

@@ -852,7 +852,7 @@ impl<'s> Body<'s, '_, '_> {
             ));
         }
         let owner = &self.class.name;
-        let member = self.symbols.field(owner, owner, name, at)?.at(at)?;
+        let member = self.symbols.field(owner, owner, name, false, at)?.at(at)?;
         if qualified && member.member.access & access::FINAL != 0 {
             return Err(error(at, "cannot assign to qualified final field"));
         }
@@ -938,7 +938,8 @@ impl<'s> Body<'s, '_, '_> {
                 self.symbols
                     .variable_field(self.class.unit, caller, variable, &owner, name, at)?
             } else {
-                self.symbols.field(caller, &owner, name, at)?
+                let qualified = matches!(receiver, Receiver::Value(_) | Receiver::Type(_));
+                self.symbols.field(caller, &owner, name, qualified, at)?
             };
             (field.ok_or_else(missing)?, receiver)
         };

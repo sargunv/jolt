@@ -761,8 +761,7 @@ impl Symbols<'_> {
         Ok(Ty::Applied(name.into(), args))
     }
 
-    /// JLS §4.8. Instance members selected on a raw declaring type have
-    /// their erased types, even when the member has its own type parameters.
+    /// Does this class declare type parameters omitted by the receiver?
     pub(super) fn raw_receiver(&mut self, owner: &str, args: &[Ty], at: Node<'_>) -> Result<bool> {
         Ok(args.is_empty()
             && self
@@ -770,6 +769,36 @@ impl Symbols<'_> {
                 .signature
                 .as_deref()
                 .is_some_and(|sig| sig.starts_with('<')))
+    }
+
+    /// JLS §4.8. An inner member of a raw type is itself raw, even when
+    /// the member declares no parameters. A parameterized owner is retained
+    /// on `Ty::Inner`. An erased receiver needs the declaration's owner chain.
+    pub(super) fn raw_member(
+        &mut self,
+        owner: &str,
+        args: &[Ty],
+        enclosing: Option<&Ty>,
+        at: Node<'_>,
+    ) -> Result<bool> {
+        if !args.is_empty() || enclosing.is_some() || !owner.contains('$') {
+            return self.raw_receiver(owner, args, at);
+        }
+        let mut name = std::borrow::Cow::Borrowed(owner);
+        for _ in 0..64 {
+            if self.raw_receiver(&name, &[], at)? {
+                return Ok(true);
+            }
+            // A local class can capture an instance without being a member.
+            if self.local_types.get(&name).is_some_and(|c| !c.member) {
+                return Ok(false);
+            }
+            let Some(outer) = &self.get(&name, at)?.enclosing_class else {
+                return Ok(false);
+            };
+            name = std::borrow::Cow::Owned(outer.clone());
+        }
+        Err(unsupported(at, "enclosing type chain exceeds 64"))
     }
 
     /// Substitute arguments of the declaring class, including through a
@@ -851,7 +880,7 @@ impl Symbols<'_> {
             self.bind_enclosing(&mut reader, declaring.enclosing_type(), at)?;
             substituted = declaring.enclosing_type().is_some();
             let arguments = declaring.arguments();
-            if self.raw_receiver(owner, arguments, at)? {
+            if self.raw_member(owner, arguments, declaring.enclosing_type(), at)? {
                 return Ty::parse(descriptor, at);
             }
             if !arguments.is_empty() {
@@ -2034,10 +2063,13 @@ impl Symbols<'_> {
             && !sig.starts_with('<')
             && sig.contains('^')
         {
-            let args = self.supertype_arguments(receiver, owner, at)?;
-            if !self.raw_receiver(owner, &args, at)? {
+            let declaring = self.supertype(receiver, owner, at)?.at(at)?;
+            let args = declaring.arguments();
+            let enclosing = declaring.enclosing_type();
+            if !self.raw_member(owner, args, enclosing, at)? {
                 let site = Inference {
-                    receiver: &args,
+                    receiver: args,
+                    enclosing,
                     ..Inference::default()
                 };
                 let (mut reader, _) = self.method_signature(owner, sig, site, at)?;
@@ -2064,7 +2096,7 @@ impl Symbols<'_> {
         let receiver = base.arguments();
         let declared = || member.exceptions.iter().cloned().map(Ty::Class).collect();
         if let Some(sig) = member.signature.as_deref()
-            && !self.raw_receiver(owner, receiver, at)?
+            && !self.raw_member(owner, receiver, base.enclosing_type(), at)?
         {
             let site = Inference {
                 receiver,
@@ -2116,7 +2148,9 @@ impl Symbols<'_> {
     ) -> Result<FunctionType> {
         let owner = declaring.class_name().at(at)?;
         let args = declaring.arguments();
-        let signature = if self.raw_receiver(owner, args, at)? {
+        let signature = if member.access & jolt_classfile::access::STATIC == 0
+            && self.raw_member(owner, args, declaring.enclosing_type(), at)?
+        {
             None
         } else {
             member.signature.as_deref()
@@ -2248,10 +2282,22 @@ impl Symbols<'_> {
         let mut input = self.member_reader(name, "");
         self.bind_enclosing(&mut input, ty.enclosing_type(), at)?;
         let lexical_super = self.nests.get(name).is_some_and(|nest| nest.lexical_super);
+        // Only a generic signature on a non-static member can require
+        // looking up an erased enclosing class. Most edges need no walk.
+        let raw_inner =
+            if name.contains('$') && ty.arguments().is_empty() && ty.enclosing_type().is_none() {
+                let class = self.get(name, at)?;
+                class.enclosing_class.is_some()
+                    && class.signature.is_some()
+                    && self.raw_member(name, &[], None, at)?
+            } else {
+                false
+            };
         let c = self.get(name, at)?;
         // Raw types inherit the erasures of their direct supertypes.
         // Keep a non-generic subclass's specific type arguments intact.
-        if let Some(sig) = &c.signature
+        if !raw_inner
+            && let Some(sig) = &c.signature
             && !(ty.arguments().is_empty() && sig.starts_with('<'))
         {
             input.rest = sig;

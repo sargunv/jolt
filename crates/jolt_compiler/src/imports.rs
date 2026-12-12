@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub(super) struct Imports {
-    pub types: HashMap<String, String>,
+    types: HashMap<String, (String, usize)>,
     packages: Vec<String>,
     module_packages: Vec<String>,
     members: Vec<String>,
@@ -133,11 +133,14 @@ impl Symbols<'_> {
                     let simple = name.rsplit('/').next().at(at)?;
                     if unit.classes.iter().any(|h| {
                         h.outer.is_none() && h.name == simple && unit.qualify(simple) != ty
-                    }) || imports.types.get(simple).is_some_and(|old| old != &ty)
+                    }) || imports.types.get(simple).is_some_and(|(old, _)| old != &ty)
                     {
                         return Err(error(at, format!("conflicting import for {simple}")));
                     }
-                    imports.types.insert(simple.to_owned(), ty);
+                    imports
+                        .types
+                        .entry(simple.to_owned())
+                        .or_insert((ty, index));
                 }
             } else if wildcard
                 && (packages.contains(name.as_str())
@@ -190,7 +193,7 @@ impl Symbols<'_> {
         if let Some(nested) = unit.nested(self, name, at)? {
             return Ok(Some(nested.binary));
         }
-        let mut found = imports.types.get(name).cloned();
+        let mut found = imports.types.get(name).map(|(ty, _)| ty.clone());
         for import in imports.statics.iter().filter(|i| i.accepts(name, false)) {
             if let Some(ty) = self.imported_member_type(unit, &import.owner, name, true, at)? {
                 merge(&mut found, ty, name, at)?;
@@ -249,9 +252,16 @@ impl Symbols<'_> {
                         .classes
                         .iter()
                         .any(|h| h.outer.is_none() && h.name == name)
-                        || imports.types.get(name).is_some_and(|old| old != &ty)
                     {
                         return Err(error(at, format!("conflicting import for {name}")));
+                    }
+                    // Static imports resolve after ordinary ones. Diagnose
+                    // the later declaration regardless of resolution order.
+                    if let Some((old, index)) = imports.types.get(name)
+                        && old != &ty
+                    {
+                        let later = unit.imports[import.index.max(*index)].syntax();
+                        return Err(error(later, format!("conflicting import for {name}")));
                     }
                     continue;
                 }
@@ -297,12 +307,12 @@ impl Symbols<'_> {
         name: &str,
         at: Node<'_>,
     ) -> Result<Option<(Resolved, Receiver)>> {
-        if let Some(r) = self.field(caller, caller, name, at)? {
+        if let Some(r) = self.field(caller, caller, name, false, at)? {
             return Ok(Some((r, Receiver::Implicit)));
         }
         let mut outer = self.lexical_owner(caller);
         while let Some(owner) = outer {
-            if let Some(r) = self.field(caller, &owner, name, at)? {
+            if let Some(r) = self.field(caller, &owner, name, false, at)? {
                 return Ok(Some((r, Receiver::Enclosing(owner))));
             }
             outer = self.lexical_owner(&owner);
