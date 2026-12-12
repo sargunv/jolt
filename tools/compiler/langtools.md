@@ -5,6 +5,7 @@ Run from the repository root with the JDK pinned in `mise.toml`.
 ```sh
 mise exec -- cargo build --release -p jolt_cli
 mise exec -- python tools/compiler/langtools.py
+mise exec -- python tools/compiler/langtools.py --suite main
 mise exec -- python tools/compiler/langtools.py --case 'generics/InstanceOf1.java' --jolt target/debug/jolt
 ```
 
@@ -19,7 +20,7 @@ run.
 
 ## Which files count
 
-The archive contains 5,554 Java files in this directory tree. The sweep
+The archive contains 5,554 Java files in this directory tree. The default sweep
 recognizes 1,517 files with one jtreg test description and a single simple
 compile action of either form below.
 
@@ -28,8 +29,15 @@ compile action of either form below.
 @compile/fail/ref=Example.out -XDrawDiagnostics Example.java
 ```
 
-Files requiring other options, additional sources, multiple actions or special
-jtreg configuration are outside this check. The optional `--case` glob matches
+The separate `--suite main` selection checks the compilation of 508 other files.
+It recognizes a bare test description with the default main action,
+`@run main Example` or `@run main/othervm Example`. An explicit compile of the
+same file may precede the run directive. The harness never invokes that action
+or looks for a main method. These tests exercise code generation and linkage
+even when the upstream test checks runtime behavior.
+
+Files requiring other options, additional sources, other actions or special
+jtreg configuration are outside these checks. The optional `--case` glob matches
 the relative source path, including subdirectories. Quote it to prevent the
 shell from expanding it.
 
@@ -38,9 +46,12 @@ processing disabled, empty class and source paths and a fresh output directory.
 A positive case needs a successful build and inspectable classes. A negative
 case needs the same first error key, source name, line and column as its
 upstream reference. This catches accidental failures from missing helper
-classes. With javac 25.0.3, 14 positive cases fail alone, 11 negative cases
-report a different first error and one `package-info.java` emits only a
-synthetic descriptor. That leaves **624 positive and 867 negative cases**.
+classes. In the default sweep with javac 25.0.3, 14 positive cases fail alone,
+11 negative cases report a different first error and one `package-info.java`
+emits only a synthetic descriptor. That leaves **624 positive and 867 negative
+cases**. In the main selection, 25 files fail to compile alone, leaving **483
+positive cases**. Selection and exclusions depend only on the upstream metadata
+and the javac reference. Each report accounts for all 5,554 files.
 
 ## Reading a report
 

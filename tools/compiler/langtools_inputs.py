@@ -66,7 +66,27 @@ class Test:
     column: int = 0
 
 
-def select(root, path):
+def main_test(relative, path, header):
+    # A bare @test defaults to a main action. Some tests request an
+    # explicit build of the same source before that action.
+    actions = [
+        body.split() if kind == "run" else ["compile", *body.split()]
+        for kind, body in re.findall(
+            r"^@(compile|run)(.*?)(?=^@|\Z)", header, re.MULTILINE | re.DOTALL
+        )
+    ]
+    if actions:
+        if actions[0] == ["compile", path.name]:
+            actions.pop(0)
+        if actions not in (
+            [["main", path.stem]],
+            [["main/othervm", path.stem]],
+        ):
+            return "other jtreg actions"
+    return Test(relative)
+
+
+def select(root, path, suite):
     relative = path.relative_to(root).as_posix()
     try:
         text = path.read_text(encoding="utf-8")
@@ -88,8 +108,12 @@ def select(root, path):
     header = re.sub(r"(?m)^[ \t]*\*?[ \t]*", "", headers[0])
     tags = re.findall(r"(?m)^@(\w+)", header)
     other = set(tags) - {"test", "author", "summary", "bug", "compile"}
+    if suite == "main":
+        other.discard("run")
     if other:
         return "additional jtreg directives: " + ", ".join(sorted(other))
+    if suite == "main":
+        return main_test(relative, path, header)
     if tags.count("compile") != 1:
         return (
             "no compile directive"
@@ -120,7 +144,7 @@ def select(root, path):
     return Test(relative, first[4], int(first[2]), int(first[3]))
 
 
-def inventory(root):
+def inventory(root, suite):
     tests, excluded = [], {}
     paths = sorted(root.rglob("*.java"))
     if len(paths) != 5554:
@@ -128,15 +152,14 @@ def inventory(root):
             f"incomplete javac source archive: {len(paths)} files"
         )
     for path in paths:
-        case = select(root, path)
+        case = select(root, path, suite)
         if isinstance(case, Test):
             tests.append(case)
         else:
             excluded[path.relative_to(root).as_posix()] = case
-    if (
-        not tests
-        or not any(t.diagnostic for t in tests)
-        or all(t.diagnostic for t in tests)
-    ):
-        raise RuntimeError("expected both positive and negative javac tests")
+    expected = {"compile": 1517, "main": 508}[suite]
+    if len(tests) != expected:
+        raise RuntimeError(
+            f"expected {expected} {suite} tests, found {len(tests)}"
+        )
     return tests, excluded

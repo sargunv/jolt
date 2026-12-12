@@ -249,6 +249,12 @@ def sweep(work, jolt, tests, reference_rows, jobs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--suite",
+        choices=("compile", "main"),
+        default="compile",
+        help="select compile actions or main tests (compile only, never execute)",
+    )
     parser.add_argument("--jolt", type=Path, default=DEFAULT_JOLT)
     parser.add_argument(
         "--reference", type=Path, help="reuse a previous report's javac results"
@@ -271,7 +277,7 @@ def main():
     prepare(work, jolt, HERE / "Langtools.java")
     (work / "empty").mkdir()
     extract(REPORTS, work / "src")
-    selected, excluded = inventory(work / "src")
+    selected, excluded = inventory(work / "src", args.suite)
     tests = []
     for test in selected:
         if fnmatchcase(test.path, args.case):
@@ -279,9 +285,10 @@ def main():
         else:
             excluded[test.path] = "outside selector"
     if not tests:
-        parser.error("no compile actions match --case")
+        parser.error("no tests match --case")
     print(
-        f"Selected {len(tests)} of {len(selected)} compile actions", flush=True
+        f"Selected {len(tests)} of {len(selected)} {args.suite} tests",
+        flush=True,
     )
     refs = reference(work, tests, args.reference, args.jobs)
     for test, (status, detail) in zip(tests, refs, strict=True):
@@ -301,7 +308,8 @@ def main():
         "jolt_sha256": binary,
         "selector": args.case,
         "sources": len(excluded) + sum(totals.values()),
-        "compile_actions": len(selected),
+        "suite": args.suite,
+        "candidates": len(selected),
         "exclusions": Counter(
             detail.split(": ", 1)[0] for detail in excluded.values()
         ),

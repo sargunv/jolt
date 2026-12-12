@@ -93,8 +93,9 @@ for both compilers and the JVM verifier.
 ## Independent compiler tests
 
 The [OpenJDK sweep](langtools.md) checks isolated positive and negative tests
-from the JDK 25 compiler suite. Its denominator includes known disagreements and
-unsupported language features.
+from the JDK 25 compiler suite. Run `langtools.py --suite main` to also check
+compilation of self-contained main tests without running the programs. Both
+sweeps include known disagreements and unsupported language features.
 
 ## What passes
 
