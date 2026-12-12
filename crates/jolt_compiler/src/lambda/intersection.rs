@@ -44,10 +44,13 @@ impl<'s> Body<'s, '_, '_> {
         }
         let functional = functional_operand(operand);
         if functional {
-            if matches!(operand, j::Expression::ConditionalExpression(_)) {
+            if matches!(
+                operand,
+                j::Expression::ConditionalExpression(_) | j::Expression::SwitchExpression(_)
+            ) {
                 return Err(error(
                     operand.syntax(),
-                    "conditional operands lack a functional target",
+                    "cast operand lacks a functional target",
                 ));
             }
             self.expect(operand, &target)?;

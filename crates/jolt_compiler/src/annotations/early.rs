@@ -1,0 +1,150 @@
+//! Checks that need completed annotation declarations, but no executable
+//! code. In particular a malformed container cannot represent a repeated
+//! use, even if some of that use's individual element values are missing.
+use super::{REPEATABLE, annotations, applicable, container_elements, mods};
+use crate::{
+    Diagnostic, Node, Required, Result,
+    declarations::{Declaration, Unit},
+    error,
+    symbols::{Symbols, qualified},
+};
+use jolt_classfile::TypeTarget;
+use jolt_java_syntax as j;
+use jolt_syntax::{AstNode, NodeId};
+use std::collections::HashMap;
+
+/// The parser allows annotations on names until their containing
+/// expression is known. Preserve an earlier grammar error (for example
+/// an annotated class literal) when the parser also recovered later.
+pub(crate) fn syntax_error(root: Node<'_>, before: jolt_syntax::TextSize) -> Option<crate::Error> {
+    root.tokens()
+        .take_while(|t| t.text_range().start() < before)
+        .filter(|t| t.kind() == j::JavaSyntaxKind::At.to_raw())
+        .filter_map(|t| j::Annotation::cast(t.parent()))
+        .filter(|a| a.syntax().is_recovery_free())
+        .filter_map(|a| super::check_site(a).err())
+        .find(|e| e.kind == crate::DiagnosticKind::Error)
+}
+
+#[derive(Default)]
+pub(crate) struct Checks(Vec<Site>);
+
+struct Site {
+    list: NodeId,
+    anonymous_base: bool,
+}
+
+impl Checks {
+    /// The lexical scan encounters each list in order. Most annotations
+    /// are single declaration modifiers and need no additional work.
+    pub(crate) fn record(&mut self, ann: j::Annotation<'_>, owner: NodeId) -> Result<()> {
+        let at = ann.syntax();
+        let list = at.parent().at(at)?;
+        let mut group = annotations(list);
+        if group.next() != Some(ann) {
+            return Ok(());
+        }
+        let anonymous_base =
+            j::ObjectCreationExpression::cast(at.node(owner)).is_some_and(|o| o.body().is_some());
+        if !anonymous_base && group.next().is_none() {
+            return Ok(());
+        }
+        // Within a block or local type a new declaration can shadow a
+        // source or imported annotation. Resolve those during lowering.
+        if std::iter::successors(list.parent(), |n| n.parent()).any(|n| {
+            j::Block::cast(n).is_some()
+                || j::ConstructorBody::cast(n).is_some()
+                || j::LambdaExpression::cast(n).is_some()
+                || j::ClassBody::cast(n).is_some_and(|body| {
+                    body.syntax().parent().is_some_and(|p| {
+                        j::ObjectCreationExpression::cast(p).is_some()
+                            || j::EnumConstant::cast(p).is_some()
+                    })
+                })
+        }) {
+            return Ok(());
+        }
+        self.0.push(Site {
+            list: list.id(),
+            anonymous_base,
+        });
+        Ok(())
+    }
+}
+
+pub(crate) fn check(
+    units: &[Unit<'_>],
+    classes: &[Declaration<'_>],
+    symbols: &mut Symbols<'_>,
+) -> std::result::Result<(), Diagnostic> {
+    for unit in units {
+        let Some(root) = unit.classes.first() else {
+            continue;
+        };
+        for site in &unit.lexical.checks.0 {
+            site.check(root.node.node(site.list), unit, classes, symbols)
+                .map_err(|e| unit.source.diagnostic(e))?;
+        }
+    }
+    Ok(())
+}
+
+impl Site {
+    fn check<'s>(
+        &self,
+        list: Node<'s>,
+        unit: &Unit<'s>,
+        classes: &[Declaration<'_>],
+        symbols: &mut Symbols<'_>,
+    ) -> Result<()> {
+        let mut seen = HashMap::new();
+        for ann in annotations(list) {
+            let at = ann.syntax();
+            let name = qualified(ann.name().at(at)?);
+            let Some(owner) = symbols.resolve(unit, &name, at)? else {
+                continue;
+            };
+            let Some(ty) = symbols.get(&owner, at)?.annotation.as_deref() else {
+                continue;
+            };
+            if self.anonymous_base {
+                // The anonymous type's supertype is checked as part of its
+                // declaration as well as at the NEW instruction.
+                applicable(ty, "TYPE_USE", Some(TypeTarget::Superclass), at)?;
+            }
+            if let Some(first) = seen.insert(owner.clone(), at) {
+                if let Some(container) = ty.container.clone() {
+                    container_elements(&owner, symbols.get(&container, first)?, first)?;
+                } else if missing_container(&owner, classes, symbols)? {
+                    return Err(error(
+                        first,
+                        format!("cannot repeat {name} without a container in @Repeatable"),
+                    ));
+                } else {
+                    return Err(error(at, format!("duplicate annotation {name}")));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An empty @Repeatable and an annotation without @Repeatable have
+/// different errors. Look up the source declaration only on failure.
+fn missing_container(
+    owner: &str,
+    classes: &[Declaration<'_>],
+    symbols: &mut Symbols<'_>,
+) -> Result<bool> {
+    let Some(d) = classes.iter().find(|d| d.name == owner) else {
+        return Ok(false);
+    };
+    for ann in mods(d.header.node).into_iter().flat_map(annotations) {
+        let at = ann.syntax();
+        let name = qualified(ann.name().at(at)?);
+        if symbols.resolve(d.unit, &name, at)?.as_deref() == Some(REPEATABLE) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}

@@ -5,6 +5,7 @@ use super::Functional;
 use crate::{
     Node, Required, Result,
     body::Body,
+    declarations::Unit,
     error,
     expression::{Receiver, invocation},
     generics::Inference,
@@ -20,6 +21,8 @@ use jolt_syntax::AstNode;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Binding {
     Type,
+    /// Unbound reference to a method on a secondary interface bound.
+    Secondary,
     Bound,
     Super,
     InterfaceSuper,
@@ -30,6 +33,77 @@ struct Reference {
     captures: String,
     result: Ty,
     thrown: Vec<Ty>,
+}
+
+struct ReferenceSite<'a> {
+    caller: &'a str,
+    receiver: &'a Ty,
+    name: &'a str,
+    explicit: &'a [Ty],
+    binding: Binding,
+    diamond: bool,
+    sam: &'a Functional,
+}
+
+impl ReferenceSite<'_> {
+    /// The invocation target and the arguments of a generic receiver must
+    /// be inferred with the same bounds in scope as overload resolution.
+    fn resolve(
+        self,
+        symbols: &mut Symbols<'_>,
+        unit: &Unit<'_>,
+        at: Node<'_>,
+    ) -> Result<(Call, Vec<Ty>)> {
+        let Self {
+            caller,
+            receiver,
+            name,
+            explicit,
+            binding,
+            diamond,
+            sam,
+        } = self;
+        let owner = receiver.class_name().unwrap_or("java/lang/Object");
+        let mut call =
+            symbols.reference_call(caller, receiver, name, &sam.parameters, binding, at)?;
+        if matches!(receiver, Ty::Variable(..)) && call.method.member.access & access::PRIVATE != 0
+        {
+            return Err(error(
+                at,
+                "private method is not inherited by a type variable",
+            ));
+        }
+        let new = name == "<init>";
+        let unbound = matches!(binding, Binding::Type | Binding::Secondary)
+            && !new
+            && call.method.member.access & access::STATIC == 0;
+        let inferred = if diamond {
+            Some(symbols.diamond_arguments(owner, Some(&sam.result), at)?)
+        } else if let Ty::Variable(name, _) = receiver {
+            Some(symbols.bound_arguments(unit, name, at)?)
+        } else if unbound && symbols.raw_receiver(owner, receiver.arguments(), at)? {
+            Some(symbols.supertype_arguments(&sam.parameters[0], owner, at)?)
+        } else if matches!(binding, Binding::Super | Binding::InterfaceSuper) {
+            Some(symbols.supertype_arguments(&symbols.implicit_type(caller), owner, at)?)
+        } else {
+            None
+        };
+        let specialized = symbols.specialize_call(
+            owner,
+            &mut call,
+            Inference {
+                receiver: inferred.as_deref().unwrap_or_else(|| receiver.arguments()),
+                enclosing: receiver.enclosing_type(),
+                explicit,
+                diamond,
+                target: (!new && !sam.result.has_open_argument()).then_some(&sam.result),
+                ..Inference::default()
+            },
+            &sam.parameters[usize::from(unbound)..],
+            at,
+        )?;
+        Ok((call, specialized))
+    }
 }
 
 impl Symbols<'_> {
@@ -62,9 +136,9 @@ impl Symbols<'_> {
         if name == "<init>" {
             return direct;
         }
-        if binding == Binding::Type
+        if matches!(binding, Binding::Type | Binding::Secondary)
             && let Some((first, rest)) = args.split_first()
-            && self.assignable(first, receiver, at)?
+            && (binding == Binding::Secondary || self.assignable(first, receiver, at)?)
             && let Ok(unbound) = lookup(self, rest)
             && unbound.method.member.access & access::STATIC == 0
         {
@@ -78,7 +152,7 @@ impl Symbols<'_> {
         }
         let direct = direct?;
         let is_static = direct.method.member.access & access::STATIC != 0;
-        if !is_static && binding == Binding::Type {
+        if !is_static && matches!(binding, Binding::Type | Binding::Secondary) {
             return Err(error(at, "method reference requires a receiver"));
         }
         if is_static && binding != Binding::Type {
@@ -127,7 +201,7 @@ impl<'s> Body<'s, '_, '_> {
         // javac records the start of receiver evaluation, before the
         // null check of a bound method reference.
         self.annotate_invocation(expr.target_type_arguments())?;
-        let (ty, binding) = self.reference_receiver(expr, new)?;
+        let (mut ty, mut binding) = self.reference_receiver(expr, new)?;
         self.annotate_reference(
             expr,
             new,
@@ -137,6 +211,7 @@ impl<'s> Body<'s, '_, '_> {
                 None
             },
         )?;
+        self.reference_bounds(&mut ty, &mut binding, &sam, name, at)?;
         let reference = if let Ty::Array(component) = &ty
             && (new || name == "clone")
         {
@@ -156,9 +231,7 @@ impl<'s> Body<'s, '_, '_> {
                 format!("method reference returns {result}, expected {}", sam.result),
             ));
         }
-        let mut refinement = if sam.result.class_name() == Some("java/lang/Object")
-            || sam.result.has_open_argument()
-        {
+        let mut refinement = if sam.result.infer_lambda_result(target) {
             let result = result
                 .wrapper()
                 .map_or(result, |name| Ty::Class(name.into()));
@@ -171,6 +244,48 @@ impl<'s> Body<'s, '_, '_> {
         self.refine_throws(target, &sam, &thrown, &mut refinement, at)?;
         sam.bind(self, at, &captures, implementation)?;
         Ok(refinement)
+    }
+
+    /// Select a secondary interface for `T::m` or `t::m`. For `I::m` the
+    /// receiver can instead be the SAM's first parameter, e.g. a stream
+    /// element captured from `? extends T` where `T extends Base & I`.
+    fn reference_bounds(
+        &mut self,
+        ty: &mut Ty,
+        binding: &mut Binding,
+        sam: &Functional,
+        name: &str,
+        at: Node<'_>,
+    ) -> Result<()> {
+        if let Ty::Variable(var, erasure) = &*ty
+            && let Some(bound) =
+                self.symbols
+                    .secondary_method_bound(self.class.unit, var, erasure, name, at)?
+        {
+            if *binding == Binding::Type {
+                let first = sam
+                    .parameters
+                    .first()
+                    .ok_or_else(|| error(at, "method reference requires a receiver"))?;
+                if !self.symbols.assignable(first, ty, at)? {
+                    return Err(error(at, "incompatible method reference receiver"));
+                }
+                *binding = Binding::Secondary;
+            } else {
+                self.code.checkcast(bound.class_name().at(at)?);
+            }
+            *ty = bound;
+        } else if *binding == Binding::Type
+            && name != "<init>"
+            && let Some(first @ Ty::Variable(..)) = sam.parameters.first()
+        {
+            let bounds = self.symbols.read_bounds(first);
+            let source = bounds.as_deref().and_then(|b| b.first()).unwrap_or(first);
+            if self.secondary_assignment(source, ty, at)? {
+                *binding = Binding::Secondary;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn reference_variable(&mut self, node: Node<'s>) -> Result<Option<Ty>> {
@@ -243,7 +358,8 @@ impl<'s> Body<'s, '_, '_> {
                 crate::inner::check_qualifier(&mut self.code);
                 Ok((ty, Binding::Bound))
             }
-            Receiver::Super => Ok((Ty::Class(self.class.parent.clone()), Binding::Super)),
+            Receiver::Super => Ok((self.this_type(&self.class.name), Binding::Super)),
+            Receiver::OuterSuper { outer, .. } => Ok((self.this_type(&outer), Binding::Super)),
             Receiver::InterfaceSuper(owner) => Ok((Ty::Class(owner), Binding::InterfaceSuper)),
             _ => Err(unsupported(at, "method reference receiver")),
         }
@@ -292,7 +408,14 @@ impl<'s> Body<'s, '_, '_> {
         sam: &Functional,
         at: Node<'_>,
     ) -> Result<Reference> {
-        let caller = &self.class.name;
+        let parent;
+        let (caller, receiver) = if binding == Binding::Super {
+            let caller = receiver.class_name().at(at)?;
+            parent = Ty::Class(self.symbols.source[caller].super_name.clone().at(at)?);
+            (caller, &parent)
+        } else {
+            (self.class.name.as_str(), receiver)
+        };
         let owner = match receiver {
             Ty::Array(_) => "java/lang/Object",
             _ => receiver
@@ -305,68 +428,34 @@ impl<'s> Body<'s, '_, '_> {
             self.constructor_capture(receiver, owner, diamond && !explicit.is_empty(), at)?
         } else {
             match binding {
-                Binding::Type => String::new(),
+                Binding::Type | Binding::Secondary => String::new(),
                 Binding::Bound => receiver.descriptor(),
                 Binding::Super | Binding::InterfaceSuper => format!("L{caller};"),
             }
         };
-        let mut call =
-            self.symbols
-                .reference_call(caller, receiver, name, &sam.parameters, binding, at)?;
-        if matches!(receiver, Ty::Variable(..)) && call.method.member.access & access::PRIVATE != 0
-        {
-            return Err(error(
-                at,
-                "private method is not inherited by a type variable",
-            ));
-        }
-        let unbound =
-            binding == Binding::Type && !new && call.method.member.access & access::STATIC == 0;
-        let inferred;
-        let args = if diamond {
-            inferred = self
-                .symbols
-                .diamond_arguments(owner, Some(&sam.result), at)?;
-            &inferred[..]
-        } else if let Ty::Variable(name, _) = receiver {
-            inferred = self.symbols.bound_arguments(self.class.unit, name, at)?;
-            &inferred[..]
-        } else if unbound && self.symbols.raw_receiver(owner, receiver.arguments(), at)? {
-            inferred = self
-                .symbols
-                .supertype_arguments(&sam.parameters[0], owner, at)?;
-            &inferred[..]
-        } else if matches!(binding, Binding::Super | Binding::InterfaceSuper) {
-            inferred = self
-                .symbols
-                .supertype_arguments(&self.this_type(caller), owner, at)?;
-            &inferred[..]
-        } else {
-            receiver.arguments()
+        let site = ReferenceSite {
+            caller,
+            receiver,
+            name,
+            explicit,
+            binding,
+            diamond,
+            sam,
         };
-        let specialized = self.symbols.specialize_call(
-            owner,
-            &mut call,
-            Inference {
-                receiver: args,
-                enclosing: receiver.enclosing_type(),
-                explicit,
-                diamond,
-                target: (!new && !sam.result.has_open_argument()).then_some(&sam.result),
-                ..Inference::default()
-            },
-            &sam.parameters[usize::from(unbound)..],
-            at,
-        )?;
+        let (mut call, specialized) =
+            self.symbols
+                .with_argument_bounds(self.class.unit, &sam.parameters, at, |symbols| {
+                    symbols.with_sam_bounds(&sam.bounds, |symbols| {
+                        site.resolve(symbols, self.class.unit, at)
+                    })
+                })?;
         if new && !diamond {
             call.ret = receiver.clone();
         } else if name == "getClass" && call.method.owner == "java/lang/Object" {
+            let erased = Ty::parse(&receiver.descriptor(), at)?;
             call.ret = Ty::Applied(
                 "java/lang/Class".into(),
-                vec![Ty::Extends(Box::new(Ty::parse(
-                    &receiver.descriptor(),
-                    at,
-                )?))],
+                vec![Ty::Extends(Box::new(erased))],
             );
         }
         let thrown = self.symbols.effective_throws(
@@ -426,16 +515,21 @@ impl<'s> Body<'s, '_, '_> {
                 owner.clone_into(&mut resolved.owner);
                 Invoke::SpecialInterface
             } else {
+                owner.clone_into(&mut resolved.owner);
                 Invoke::Special
             }
         } else {
             invocation(resolved.member.access, resolved.interface)
         };
         if needs_adapter
+            || sam.parameters.iter().any(|t| matches!(t, Ty::Variable(..)))
             || call.spread.is_some()
-            || matches!(binding, Binding::Super | Binding::InterfaceSuper)
+            || matches!(
+                binding,
+                Binding::Super | Binding::InterfaceSuper | Binding::Secondary
+            )
         {
-            return self.reference_adapter(call, kind, captures, sam, at);
+            return self.reference_adapter(call, kind, captures, sam, binding, at);
         }
         let resolved = call.method;
         Ok(MethodHandle {
@@ -507,14 +601,15 @@ impl<'s> Body<'s, '_, '_> {
         kind: Invoke,
         captures: &str,
         sam: &Functional,
+        binding: Binding,
         at: Node<'_>,
     ) -> Result<MethodHandle> {
-        let target = call.method.member;
-        let owner = call.method.owner;
+        let target = &call.method.member;
+        let owner = &call.method.owner;
         let constructor = target.name == "<init>";
         let mut code = Code::new();
         if constructor {
-            code.new_object(&owner);
+            code.new_object(owner);
             code.emit(Op::Dup);
         }
         // The metafactory adapts SAM arguments to this flattened signature.
@@ -522,12 +617,17 @@ impl<'s> Body<'s, '_, '_> {
         let mut descriptor = String::from("(");
         let mut slot = 0;
         if !captures.is_empty() || (!constructor && target.access & access::STATIC == 0) {
-            if captures.is_empty() {
+            code.load(Kind::Ref, slot);
+            if binding == Binding::Secondary {
+                // The erased SAM receiver can be unrelated to the bound
+                // that declares the method. Adapt before invokeinterface.
+                descriptor.push_str(&sam.parameters[0].descriptor());
+                code.checkcast(owner);
+            } else if captures.is_empty() {
                 descriptor.push_str(&Ty::Class(owner.clone()).descriptor());
             } else {
                 descriptor.push_str(captures);
             }
-            code.load(Kind::Ref, slot);
             slot += 1;
         }
         let mut load = |ty: &Ty, code: &mut Code| {
@@ -536,8 +636,30 @@ impl<'s> Body<'s, '_, '_> {
             slot += 1 + u16::from(ty.wide());
         };
         let fixed = call.spread.as_ref().map_or(call.params.len(), |(n, _)| *n);
-        for ty in &call.params[..fixed] {
-            load(ty, &mut code);
+        if sam.parameters.iter().any(|t| matches!(t, Ty::Variable(..))) {
+            let (erased, _) =
+                self.symbols
+                    .source_parameters(owner, &target.name, &target.descriptor, at)?;
+            let offset = usize::from(
+                !constructor && captures.is_empty() && target.access & access::STATIC == 0,
+            );
+            for (i, ty) in call.params[..fixed].iter().enumerate() {
+                let source = sam.parameters.get(i + offset).at(at)?;
+                let dest = erased.get(i).at(at)?;
+                if matches!(source, Ty::Variable(..))
+                    && dest.kind() == Kind::Ref
+                    && source.descriptor() != dest.descriptor()
+                {
+                    load(source, &mut code);
+                    code.checkcast(dest.class_name().unwrap_or(&dest.descriptor()));
+                } else {
+                    load(ty, &mut code);
+                }
+            }
+        } else {
+            for ty in &call.params[..fixed] {
+                load(ty, &mut code);
+            }
         }
         if let Some((_, component)) = call.spread {
             let length = i32::try_from(call.params.len() - fixed)
@@ -553,7 +675,20 @@ impl<'s> Body<'s, '_, '_> {
         }
         descriptor.push(')');
         descriptor.push_str(&call.ret.descriptor());
-        code.invoke(kind, &owner, &target.name, &target.descriptor);
+        if binding == Binding::Super
+            && let Some(outer) = captures.strip_prefix('L').and_then(|s| s.strip_suffix(';'))
+            && outer != self.class.name
+        {
+            self.symbols.access_outer(
+                outer,
+                &call.method,
+                crate::inner::Access::Super,
+                &mut code,
+                at,
+            )?;
+        } else {
+            code.invoke(kind, owner, &target.name, &target.descriptor);
+        }
         if !constructor
             && call.ret.kind() == Kind::Ref
             && !target
@@ -563,7 +698,7 @@ impl<'s> Body<'s, '_, '_> {
             code.checkcast(call.ret.class_name().unwrap_or(&call.ret.descriptor()));
         }
         code.return_value(call.ret.kind());
-        self.bridge(code, descriptor, target.exceptions, sam, at)
+        self.bridge(code, descriptor, call.method.member.exceptions, sam, at)
     }
 
     fn bridge(

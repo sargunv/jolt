@@ -67,6 +67,17 @@ pub(super) struct LambdaInference {
     pub thrown: Vec<Ty>,
 }
 
+/// A lambda inherits the availability of the receiver and blank final
+/// fields at its capture site. Its own writes and returns cannot initialize
+/// its enclosing class.
+#[derive(Clone, Copy)]
+pub(super) struct LambdaContext<'a, 's> {
+    pub captures: &'a [crate::lambda::Captured<'s>],
+    pub infer_result: bool,
+    pub finals: &'a Finals,
+    pub early: bool,
+}
+
 pub(super) struct Body<'s, 'b, 'p> {
     pub class: &'b Declaration<'s>,
     pub method: &'b Method<'s>,
@@ -75,9 +86,7 @@ pub(super) struct Body<'s, 'b, 'p> {
     pub locals: Vec<Local<'s>>,
     pub(super) control: Control<'s>,
     pub(super) finals: Finals,
-    /// A lambda reads blank final fields at the point of capture. Its
-    /// own writes and returns cannot initialize its enclosing class.
-    pub(super) captured_finals: Option<&'b Finals>,
+    pub(super) lambda_context: Option<LambdaContext<'b, 's>>,
     pub(super) next_slot: u16,
     pub(super) capture_start: u16,
     pub(super) before_super: bool,
@@ -94,7 +103,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         symbols: &'b mut Symbols<'p>,
         lambdas: &'b mut crate::lambda::Lambdas,
         initializing: Option<bool>,
-        captured_finals: Option<&'b Finals>,
+        lambda_context: Option<LambdaContext<'b, 's>>,
     ) -> Result<(Option<Code>, LambdaInference)> {
         let mut b = Self {
             class,
@@ -104,7 +113,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             locals: vec![],
             control: Control::default(),
             finals: Finals::new(class, method),
-            captured_finals,
+            lambda_context,
             code: Code::new(),
             next_slot: u16::from(method.member.access & access::STATIC == 0),
             before_super: false,
@@ -118,6 +127,11 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         }
         if class.is_inner && method.member.name == "<init>" {
             b.next_slot += 1; // JLS §8.8.1. The enclosing instance is slot 1.
+        }
+        if let Some(context) = lambda_context {
+            for capture in context.captures {
+                b.declare(capture.name, capture.ty.clone(), true, true, method.node)?;
+            }
         }
         for (token, ty, is_final) in &method.params {
             b.declare(
@@ -163,6 +177,12 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             b.code.return_value(Kind::Void);
         }
         Ok((Some(b.code), inferred))
+    }
+
+    /// The restriction on `this` crosses lambda boundaries. Restrictions
+    /// on constructor statements (e.g. `return`) apply to the prologue only.
+    pub(super) fn early_receiver(&self) -> bool {
+        self.before_super || self.lambda_context.is_some_and(|c| c.early)
     }
 
     pub(super) fn is_static(&self) -> bool {
@@ -212,7 +232,9 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         assigned: bool,
         at: Node<'_>,
     ) -> Result<u16> {
-        if self.locals.iter().any(|l| l.name == name) {
+        // An unnamed variable occupies its own JVM slot. The parser
+        // excludes '_' from expression names, so it never binds a use.
+        if name != "_" && self.locals.iter().any(|l| l.name == name) {
             return Err(error(at, format!("duplicate local variable {name}")));
         }
         let slot = self.temp(&ty, at)?;
@@ -440,8 +462,15 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         let declared = source
             .map(|ty| self.symbols.ty(self.class.unit, ty))
             .transpose()?;
-        for v in decl.declarators().at(at)?.elements().filter_map(item) {
+        let variables = decl.declarators().at(at)?;
+        if declared.is_none() && variables.elements().nth(1).is_some() {
+            return Err(error(at, "var requires a single declarator"));
+        }
+        for v in variables.elements().filter_map(item) {
             let name = self.class.unit.text(v.name().at(at)?);
+            if declared.is_none() && v.dimensions().is_some() {
+                return Err(error(at, "var cannot have array dimensions"));
+            }
             self.annotate_variable(
                 at,
                 decl.modifiers(),
@@ -852,7 +881,9 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 return Err(error(at, "var cannot have array dimensions"));
             }
         };
-        if !self.symbols.convertible(&element, &ty, at)? {
+        if !self.symbols.convertible(&element, &ty, at)?
+            && !self.secondary_assignment(&element, &ty, at)?
+        {
             return Err(error(at, "incompatible enhanced-for element type"));
         }
         element.adapt(&ty, &mut self.code);
@@ -988,7 +1019,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
 
 /// Class names in stack-map entries are erased. Array types retain their
 /// entire descriptor, including the dimensions.
-fn verification_type(ty: &Ty) -> Option<String> {
+pub(super) fn verification_type(ty: &Ty) -> Option<String> {
     match ty {
         Ty::Class(name) | Ty::Applied(name, _) | Ty::Inner(name, _) | Ty::Variable(_, name) => {
             Some(name.clone())
@@ -1048,8 +1079,8 @@ impl Body<'_, '_, '_> {
 /// Definite assignment and pattern variables carried along one edge of a
 /// boolean condition (JLS §§6.3, 16). The complementary, fall-through
 /// edge remains in the Body so the next operand can use its bindings.
-struct Guard<'s> {
-    assigned: Vec<Assignment>,
+pub(super) struct Guard<'s> {
+    pub(super) assigned: Vec<Assignment>,
     bindings: Vec<Local<'s>>,
 }
 
@@ -1220,7 +1251,7 @@ impl<'s> Body<'s, '_, '_> {
         Ok(Ty::Boolean)
     }
 
-    fn condition(
+    pub(super) fn condition(
         &mut self,
         expr: j::Expression<'s>,
         sense: bool,
@@ -1236,7 +1267,7 @@ impl<'s> Body<'s, '_, '_> {
         })
     }
 
-    fn impossible(&mut self) {
+    pub(super) fn impossible(&mut self) {
         self.finals.assigned.fill(Assignment::Vacuous);
         for local in &mut self.locals {
             local.assigned = Assignment::Vacuous;
@@ -1247,6 +1278,15 @@ impl<'s> Body<'s, '_, '_> {
         use j::Expression as E;
         let at = expr.syntax();
         match expr {
+            E::SwitchExpression(s) => {
+                let assigned = self.switch_condition(s, sense)?;
+                self.code
+                    .jump(if sense { Condition::Ne } else { Condition::Eq }, target);
+                return Ok(Guard {
+                    assigned,
+                    bindings: Vec::new(),
+                });
+            }
             E::ParenthesizedExpression(p) => {
                 return self.condition(p.expression().at(at)?, sense, target);
             }

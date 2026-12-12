@@ -8,15 +8,44 @@ use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
 use std::collections::HashSet;
 
+/// Restrictions on one record component. Unconditional type patterns and
+/// unnamed components both accept null. Nested deconstruction never does.
+#[derive(PartialEq, Eq, Hash)]
+pub(super) enum Restriction {
+    Any,
+    Type(Ty),
+    Record(Ty, Vec<Component>),
+}
+
+#[derive(PartialEq, Eq, Hash)]
+pub(super) struct Component {
+    pub ty: Ty,
+    pub restriction: Restriction,
+}
+
 impl<'s> Body<'s, '_, '_> {
-    /// Return the matched record type and whether all components are covered.
+    /// Infer omitted record arguments from the selector's parameterization
+    /// (JLS §18.5.5). Preserve wildcard bounds for component reads.
+    fn record_type(&mut self, source: &Ty, ty: Ty, at: Node<'_>) -> Result<Ty> {
+        let Ty::Class(owner) = &ty else { return Ok(ty) };
+        let bound = self.cast_bound(source, at)?;
+        if bound.arguments().is_empty() || !self.symbols.raw_receiver(owner, &[], at)? {
+            return Ok(ty);
+        }
+        let inferred = self.symbols.projected_arguments(owner, Some(&bound), at)?;
+        let record = Ty::Applied(owner.clone(), inferred);
+        self.symbols.validate_arguments(&record, at)?;
+        Ok(record)
+    }
+
+    /// Return the record and component restrictions for exhaustiveness.
     pub(super) fn test_record(
         &mut self,
         source: &Ty,
         slot: u16,
         pattern: j::RecordPattern<'s>,
         miss: Label,
-    ) -> Result<(Ty, bool)> {
+    ) -> Result<(Ty, Vec<Component>)> {
         let at = pattern.syntax();
         self.nested_expression(at, |body| body.deconstruct(source, slot, pattern, miss))
     }
@@ -27,28 +56,16 @@ impl<'s> Body<'s, '_, '_> {
         slot: u16,
         pattern: j::RecordPattern<'s>,
         miss: Label,
-    ) -> Result<(Ty, bool)> {
+    ) -> Result<(Ty, Vec<Component>)> {
         let at = pattern.syntax();
         let syntax = j::Type::cast(pattern.r#type().at(at)?.syntax()).at(at)?;
-        let mut ty = self.symbols.ty(self.class.unit, syntax)?;
-        if matches!(ty, Ty::Class(_))
-            && matches!(source, Ty::Applied(..))
-            && source.class_name() == ty.class_name()
-        {
-            ty = source.clone();
-        }
+        let declared = self.symbols.ty(self.class.unit, syntax)?;
+        let ty = self.record_type(source, declared, at)?;
         let owner = ty.class_name().at(at)?;
         if source.kind() != Kind::Ref || matches!(ty, Ty::Variable(..)) {
             return Err(error(at, "expected a record type"));
         }
-        self.symbols.check_cast(source, &ty, at)?;
-        if ty.arguments().iter().any(|t| !matches!(t, Ty::Wildcard))
-            && !(source.class_name() == Some(owner)
-                && !source.arguments().is_empty()
-                && self.symbols.assignable(source, &ty, at)?)
-        {
-            return Err(error(at, "unchecked conversion in record pattern"));
-        }
+        self.check_type_test(source, &ty, at)?;
         let class = self.symbols.get(owner, at)?;
         let components = checked_components(class, at)?;
         let patterns: Vec<_> = pattern
@@ -67,7 +84,7 @@ impl<'s> Body<'s, '_, '_> {
         self.code.instance_of(owner);
         self.code.jump(Condition::Eq, miss);
         if components.is_empty() {
-            return Ok((ty, true));
+            return Ok((ty, Vec::new()));
         }
         // Only the invocation is protected. A failing generic checkcast or
         // an exception from a later guard must propagate unchanged.
@@ -77,7 +94,7 @@ impl<'s> Body<'s, '_, '_> {
         self.code.load(Kind::Ref, slot);
         self.code.checkcast(owner);
         self.code.store(Kind::Ref, receiver);
-        let mut total = true;
+        let mut fields = Vec::with_capacity(components.len());
         for (component, entry) in components.into_iter().zip(patterns) {
             let p = entry.pattern().at(at)?;
             let desc = format!("(){}", component.descriptor);
@@ -104,10 +121,14 @@ impl<'s> Body<'s, '_, '_> {
                 self.code
                     .checkcast(value.class_name().unwrap_or(&value.descriptor()));
             }
-            total &= self.component_pattern(&value, p, miss)?;
+            let restriction = self.component_pattern(&value, p, miss)?;
+            fields.push(Component {
+                ty: value,
+                restriction,
+            });
         }
         self.match_handler(handler, at)?;
-        Ok((ty, total))
+        Ok((ty, fields))
     }
 
     fn component_pattern(
@@ -115,19 +136,19 @@ impl<'s> Body<'s, '_, '_> {
         value: &Ty,
         pattern: j::Pattern<'s>,
         miss: Label,
-    ) -> Result<bool> {
+    ) -> Result<Restriction> {
         let at = pattern.syntax();
         match pattern {
             j::Pattern::MatchAllPattern(_) => {
                 self.code
                     .emit(if value.wide() { Op::Pop2 } else { Op::Pop });
-                Ok(true)
+                Ok(Restriction::Any)
             }
             j::Pattern::RecordPattern(nested) => {
                 let slot = self.temp(value, at)?;
                 self.code.store(value.kind(), slot);
-                self.test_record(value, slot, nested, miss)?;
-                Ok(false)
+                let (ty, fields) = self.test_record(value, slot, nested, miss)?;
+                Ok(Restriction::Record(ty, fields))
             }
             j::Pattern::TypePattern(p) => {
                 let syntax = j::Type::cast(p.r#type().at(at)?.syntax()).at(at)?;
@@ -160,12 +181,12 @@ impl<'s> Body<'s, '_, '_> {
                         let dest = self.declare(name, ty, is_final, true, at)?;
                         self.code.store(value.kind(), dest);
                     }
-                    Ok(true)
+                    Ok(Restriction::Any)
                 } else {
                     let slot = self.temp(value, at)?;
                     self.code.store(value.kind(), slot);
-                    self.test_pattern(value, slot, p, miss)?;
-                    Ok(false)
+                    let tested = self.test_pattern(value, slot, p, miss)?;
+                    Ok(Restriction::Type(tested))
                 }
             }
             j::Pattern::Bogus(_) => Err(feature(at)),

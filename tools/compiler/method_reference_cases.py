@@ -5,6 +5,169 @@ from cases import Case, invalid, program
 
 def method_reference_cases():
     yield program(
+        "reference-argument-bound-order",
+        """
+        apply(new Value());
+        """,
+        """
+        interface Name { String name(); }
+        interface Size { int size(); }
+        static class Value implements Name, Size {
+            public String name() { return "answer"; }
+            public int size() { return 42; }
+        }
+        static class Pair {
+            <T extends Size & Name> Pair(T item) {
+                System.out.println(item.name() + item.size());
+            }
+        }
+        static <T extends Name & Size> void apply(T item) {
+            java.util.function.Function<T, Pair> f = Pair::new;
+            f.apply(item);
+            new Pair(item);
+        }
+        """,
+    )
+    yield program(
+        "reference-catch-shared-interface",
+        """
+        run(false);
+        run(true);
+        """,
+        """
+        interface Info { String label(); }
+        static class A extends RuntimeException implements Info {
+            public String label() { return "A"; }
+        }
+        static class B extends RuntimeException implements Info {
+            public String label() { return "B"; }
+        }
+        static <T> void show(java.util.function.Function<T, String> f, T input) {
+            System.out.println(f.apply(input));
+        }
+        static void run(boolean b) {
+            try {
+                if (b) throw new B();
+                throw new A();
+            } catch (A | B e) {
+                Info value = e;
+                System.out.println(e.label());
+                show(Info::label, e);
+            }
+        }
+        """,
+    )
+    yield program(
+        "reference-switch-secondary",
+        """
+        new Wrapper<Task>().run(new Task());
+        try {
+            new Wrapper().run("invalid");
+        } catch (ClassCastException expected) {
+            System.out.println("checked");
+        }
+        """,
+        """
+        static class Task implements java.io.Serializable, Runnable {
+            public void run() { System.out.println("run"); }
+        }
+        static class Wrapper<T extends java.io.Serializable & Runnable> {
+            void run(T value) {
+                Runnable r = switch (1) { default -> value; };
+                r.run();
+                (switch (2) { default -> value; }).run();
+            }
+        }
+        """,
+    )
+    yield program(
+        "reference-secondary-arguments",
+        """
+        Task t = Main::say;
+        t.run(new A());
+        System.out.println(count(java.util.List.of(new A())));
+        java.util.stream.Stream.of(new A(), new B()).map(Main::label).forEach(System.out::println);
+        """,
+        """
+        interface HasValue { boolean value(); }
+        static class Base {}
+        static class A extends Base implements HasValue { public boolean value() { return true; } }
+        static class B extends Base implements HasValue { public boolean value() { return false; } }
+        interface Task { <T extends Object & HasValue> void run(T x); }
+        static <T extends HasValue> void say(T x) { System.out.println(x.value()); }
+        static String label(HasValue v) { return v.value() ? "A" : "B"; }
+        static <T extends Base & HasValue> long count(java.util.List<? extends T> values) {
+            return values.stream().filter(HasValue::value).count();
+        }
+        """,
+    )
+    yield program(
+        "reference-secondary-receiver",
+        """
+        Both b = new Both();
+        System.out.println(bound(b).get());
+        System.out.println(unbound(b).apply(b));
+        System.out.println(cast(b).get());
+        """,
+        """
+        interface Left {}
+        interface Right<T> { T read(); }
+        static class Both implements Left, Right<String> {
+            public String read() { return "right"; }
+        }
+        static <T extends Left & Right<String>> java.util.function.Supplier<String> bound(T t) {
+            return t::read;
+        }
+        static <T extends Left & Right<String>> java.util.function.Function<T, String> unbound(T t) {
+            return T::read;
+        }
+        static java.util.function.Supplier<String> cast(Object value) {
+            return ((Left & Right<String>) value)::read;
+        }
+        """,
+    )
+    yield program(
+        "reference-super-nested",
+        """
+        Child child = new Child();
+        Child.Inner inner = child.new Inner();
+        System.out.println(inner.get().apply("A"));
+        System.out.println(inner.join().apply("B", "C"));
+        """,
+        """
+        static class Parent<T> {
+            T get(T value) { return value; }
+            String join(String... words) { return String.join("-", words); }
+        }
+        static class Child extends Parent<String> {
+            @Override String get(String value) { return "override"; }
+            @Override String join(String... words) { return "override"; }
+            class Inner {
+                java.util.function.UnaryOperator<String> get() { return Child.super::get; }
+                java.util.function.BinaryOperator<String> join() { return Child.super::join; }
+            }
+        }
+        """,
+    )
+    yield program(
+        "reference-clone-overload",
+        """
+        int[] a = {1, 2};
+        check(a::clone, a);
+        check(int[]::clone, a);
+        """,
+        """
+        static void check(java.util.function.Supplier<int[]> copy, int[] a) {
+            System.out.println(copy.get() != a);
+            System.out.println(copy.get().length);
+        }
+        static void check(java.util.function.Function<int[], int[]> copy, int[] a) {
+            System.out.println(copy.apply(a) != a);
+            System.out.println(copy.apply(a)[0]);
+        }
+        """,
+    )
+    yield program(
         "reference-collector",
         """
         Accumulator<Object, ?, String> plain = new Accumulator<>(

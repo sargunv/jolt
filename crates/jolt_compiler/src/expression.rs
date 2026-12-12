@@ -6,6 +6,7 @@ use crate::{
     control::SwitchResult,
     error, feature,
     generics::Inference,
+    inner::Access,
     item, literals,
     symbols::{Invocation, MethodLookup, Phase, Resolved, dimensions},
     types::Ty,
@@ -17,7 +18,7 @@ use jolt_syntax::AstNode;
 enum Place {
     Local(usize),
     Capture(usize),
-    Field(Resolved, Ty),
+    Field(Resolved, Ty, Option<String>),
     Element(Ty),
     Length,
 }
@@ -26,6 +27,7 @@ pub(super) enum Receiver {
     Type(String),
     Value(Ty),
     Super,
+    OuterSuper { outer: String, parent: String },
     InterfaceSuper(String),
     Implicit,
     Enclosing(String),
@@ -42,6 +44,33 @@ pub(super) fn invocation(flags: u16, interface: bool) -> Invoke {
 }
 
 impl Receiver {
+    /// Member lookup and access need different types for Outer.super.
+    /// An explicit receiver of an enclosing type also has that type's
+    /// protected access, including when written as Outer.this.
+    fn enclosing(&self, symbols: &crate::symbols::Symbols<'_>, current: &str) -> Option<&str> {
+        match self {
+            Self::Enclosing(owner) | Self::OuterSuper { outer: owner, .. } => Some(owner),
+            Self::Value(ty) => {
+                let owner = ty.class_name()?;
+                if !current
+                    .strip_prefix(owner)
+                    .is_some_and(|s| s.starts_with('$'))
+                {
+                    return None;
+                }
+                let mut class = current;
+                while let Some(nest) = symbols.nests.get(class) {
+                    if nest.owner == owner {
+                        return Some(owner);
+                    }
+                    class = &nest.owner;
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     fn invocation<'a>(&'a self, method: &'a Resolved) -> (Invoke, &'a str) {
         // Special interface references must name the direct superinterface,
         // even for a method inherited from its parent.
@@ -175,10 +204,10 @@ impl<'s> Body<'s, '_, '_> {
             while let E::ParenthesizedExpression(p) = inner {
                 inner = p.expression().at(at)?;
             }
-            if let E::ConditionalExpression(c) = inner {
+            if matches!(inner, E::ConditionalExpression(_) | E::SwitchExpression(_)) {
                 return Err(error(
-                    c.syntax(),
-                    "conditional operands lack a functional target",
+                    inner.syntax(),
+                    "cast operand lacks a functional target",
                 ));
             }
             self.expect(inner, &target)?;
@@ -377,6 +406,10 @@ impl<'s> Body<'s, '_, '_> {
             ty.adapt(target, &mut self.code);
             return Ok(());
         }
+        if self.secondary_assignment(&ty, target, at)? {
+            self.code.checkcast(target.class_name().at(at)?);
+            return Ok(());
+        }
         // JLS §5.2 allows representable integer constants to narrow before
         // boxing in assignment contexts. The value already fits on the stack.
         let boxed = target.primitive().filter(|t| {
@@ -471,7 +504,7 @@ impl<'s> Body<'s, '_, '_> {
     }
 
     pub(super) fn load_this(&mut self, at: Node<'_>) -> Result<()> {
-        if self.before_super {
+        if self.early_receiver() {
             return Err(error(
                 at,
                 "cannot reference this before superclass constructor",
@@ -555,7 +588,7 @@ impl<'s> Body<'s, '_, '_> {
         if let j::Expression::NameExpression(n) = expr {
             let first = self.class.unit.text(n.identifier().at(at)?);
             if !self.locals.iter().any(|l| l.name == first)
-                && !self.class.captures.iter().any(|c| c.name == first)
+                && self.class.lexical_capture(first).is_none()
                 && self
                     .symbols
                     .simple_field(self.class.unit, &self.class.name, first, at)?
@@ -596,6 +629,7 @@ impl<'s> Body<'s, '_, '_> {
             Receiver::Imported(methods) => MethodLookup::Imported(methods).owner(at),
             Receiver::Implicit => Ok(&self.class.name),
             Receiver::Super => Ok(&self.class.parent),
+            Receiver::OuterSuper { parent, .. } => Ok(parent),
             Receiver::Value(Ty::Array(_) | Ty::Wildcard) => Ok("java/lang/Object"),
             Receiver::Value(_) => Err(error(at, "cannot dereference this expression")),
         }
@@ -615,15 +649,20 @@ impl<'s> Body<'s, '_, '_> {
         if let Receiver::InterfaceSuper(qualifier) = receiver {
             self.check_default_call(qualifier, member, at)?;
         }
-        if matches!(receiver, Receiver::Super | Receiver::InterfaceSuper(_))
-            && member.member.access & access::ABSTRACT != 0
+        if matches!(
+            receiver,
+            Receiver::Super | Receiver::OuterSuper { .. } | Receiver::InterfaceSuper(_)
+        ) && member.member.access & access::ABSTRACT != 0
         {
             return Err(error(at, "cannot invoke an abstract superclass method"));
         }
         if member.interface
             && member.member.access & access::STATIC != 0
             && member.member.descriptor.starts_with('(')
-            && matches!(receiver, Receiver::Value(_) | Receiver::Super)
+            && matches!(
+                receiver,
+                Receiver::Value(_) | Receiver::Super | Receiver::OuterSuper { .. }
+            )
         {
             return Err(error(
                 at,
@@ -634,6 +673,7 @@ impl<'s> Body<'s, '_, '_> {
             && member.member.access & access::PROTECTED != 0
             && member.member.access & access::STATIC == 0
             && crate::symbols::package(&member.owner) != self.class.unit.package
+            && receiver.enclosing(self.symbols, &self.class.name).is_none()
             && !self
                 .symbols
                 .assignable(ty, &Ty::Class(self.class.name.clone()), at)?
@@ -649,7 +689,9 @@ impl<'s> Body<'s, '_, '_> {
             (Receiver::Type(_), false) => {
                 return Err(error(at, "instance member requires an object"));
             }
-            (Receiver::Value(_) | Receiver::Super, true) => self.code.emit(Op::Pop),
+            (Receiver::Value(_) | Receiver::Super | Receiver::OuterSuper { .. }, true) => {
+                self.code.emit(Op::Pop);
+            }
             _ => (),
         }
         Ok(())
@@ -698,7 +740,7 @@ impl<'s> Body<'s, '_, '_> {
         match &place {
             Place::Local(i) if !self.locals[*i].reassigned => self.locals[*i].is_final = true,
             Place::Capture(_) => (),
-            Place::Field(r, _) if r.member.access & access::FINAL != 0 => (),
+            Place::Field(r, ..) if r.member.access & access::FINAL != 0 => (),
             _ => return Err(error(at, "resource must be final or effectively final")),
         }
         self.read(&place, at, false)
@@ -718,7 +760,7 @@ impl<'s> Body<'s, '_, '_> {
             E::NameExpression(n) => {
                 let name = self.class.unit.text(n.identifier().at(at)?);
                 if self.locals.iter().any(|l| l.name == name)
-                    || self.class.captures.iter().any(|c| c.name == name)
+                    || self.class.lexical_capture(name).is_some()
                 {
                     return self.place(lhs);
                 }
@@ -768,7 +810,7 @@ impl<'s> Body<'s, '_, '_> {
         let ty = self
             .symbols
             .field_type(&member, Some(&self.this_type(owner)), at)?;
-        Ok(Place::Field(member, ty))
+        Ok(Place::Field(member, ty, None))
     }
 
     fn place(&mut self, mut expr: j::Expression<'s>) -> Result<Place> {
@@ -782,7 +824,7 @@ impl<'s> Body<'s, '_, '_> {
                 if let Some(i) = self.locals.iter().rposition(|l| l.name == name) {
                     return Ok(Place::Local(i));
                 }
-                if let Some(i) = self.class.captures.iter().position(|c| c.name == name) {
+                if let Some(i) = self.class.lexical_capture(name) {
                     return Ok(Place::Capture(i));
                 }
                 (Receiver::Implicit, name)
@@ -837,9 +879,12 @@ impl<'s> Body<'s, '_, '_> {
             (member, &lexical)
         } else {
             let owner = self.owner(receiver, at)?.to_owned();
+            let caller = receiver
+                .enclosing(self.symbols, &self.class.name)
+                .unwrap_or(&self.class.name);
             (
                 self.symbols
-                    .field(&self.class.name, &owner, name, at)?
+                    .field(caller, &owner, name, at)?
                     .ok_or_else(missing)?,
                 receiver,
             )
@@ -868,10 +913,12 @@ impl<'s> Body<'s, '_, '_> {
                 match receiver {
                     Receiver::Implicit
                     | Receiver::Super
+                    | Receiver::OuterSuper { .. }
                     | Receiver::InterfaceSuper(_)
                     | Receiver::Enclosing(_) => {
                         implicit = self.this_type(match receiver {
-                            Receiver::Enclosing(name) => name,
+                            Receiver::Enclosing(name)
+                            | Receiver::OuterSuper { outer: name, .. } => name,
                             _ => &self.class.name,
                         });
                         Some(&implicit)
@@ -884,14 +931,23 @@ impl<'s> Body<'s, '_, '_> {
         if !matches!(receiver, Receiver::Implicit) || member.member.access & access::STATIC == 0 {
             member.qualify(self.symbols, &self.class.name, &owner, at)?;
         }
-        Ok(Place::Field(member, ty))
+        let accessor = if member.member.access & access::PROTECTED != 0
+            && crate::symbols::package(&member.owner) != self.class.unit.package
+        {
+            receiver
+                .enclosing(self.symbols, &self.class.name)
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        Ok(Place::Field(member, ty, accessor))
     }
 
     fn place_type(&self, p: &Place) -> Ty {
         match p {
             Place::Local(i) => self.locals[*i].ty.clone(),
             Place::Capture(i) => self.class.captures[*i].ty.clone(),
-            Place::Field(_, ty) | Place::Element(ty) => ty.clone(),
+            Place::Field(_, ty, _) | Place::Element(ty) => ty.clone(),
             Place::Length => Ty::Int,
         }
     }
@@ -907,7 +963,7 @@ impl<'s> Body<'s, '_, '_> {
                 }
                 self.code.load(ty.kind(), l.slot);
             }
-            Place::Field(r, _) => {
+            Place::Field(r, _, accessor) => {
                 let is_static = r.member.access & access::STATIC != 0;
                 if r.member.access & access::ENUM != 0
                     && r.owner == self.class.name
@@ -932,8 +988,8 @@ impl<'s> Body<'s, '_, '_> {
                     {
                         return Err(error(at, "record component is not initialized"));
                     }
-                    self.captured_finals
-                        .unwrap_or(&self.finals)
+                    self.lambda_context
+                        .map_or(&self.finals, |c| c.finals)
                         .read(&r.member.name, at)?;
                 } else if r.member.access & access::FINAL != 0
                     && j::NameExpression::cast(at).is_some()
@@ -961,16 +1017,21 @@ impl<'s> Body<'s, '_, '_> {
                 {
                     self.code.constant(literals::constant(v));
                 } else {
-                    self.code.field(
-                        if is_static {
-                            Field::GetStatic
-                        } else {
-                            Field::GetField
-                        },
-                        &r.owner,
-                        &r.member.name,
-                        &r.member.descriptor,
-                    );
+                    if let Some(outer) = accessor {
+                        self.symbols
+                            .access_outer(outer, r, Access::Read, &mut self.code, at)?;
+                    } else {
+                        self.code.field(
+                            if is_static {
+                                Field::GetStatic
+                            } else {
+                                Field::GetField
+                            },
+                            &r.owner,
+                            &r.member.name,
+                            &r.member.descriptor,
+                        );
+                    }
                     if r.member.signature.is_some()
                         && ty.kind() == Kind::Ref
                         && ty.descriptor() != r.member.descriptor
@@ -994,7 +1055,7 @@ impl<'s> Body<'s, '_, '_> {
     fn duplicate(&mut self, p: &Place, ty: &Ty) {
         let depth = match p {
             Place::Element(_) => 2,
-            Place::Field(r, _) if r.member.access & access::STATIC == 0 => 1,
+            Place::Field(r, ..) if r.member.access & access::STATIC == 0 => 1,
             _ => 0,
         };
         self.code.emit(match (depth, ty.wide()) {
@@ -1026,7 +1087,7 @@ impl<'s> Body<'s, '_, '_> {
                 l.reassigned |= !l.assigned.is_unassigned();
                 l.assigned = Assignment::Always;
             }
-            Place::Field(r, _) => {
+            Place::Field(r, _, accessor) => {
                 let is_static = r.member.access & access::STATIC != 0;
                 if r.member.access & access::FINAL != 0 {
                     if r.owner != self.class.name || !self_reference(at) {
@@ -1034,6 +1095,11 @@ impl<'s> Body<'s, '_, '_> {
                     }
                     let (index, before) = self.finals.write(&r.member.name, at)?;
                     self.control.wrote(index, before, at);
+                }
+                if let Some(outer) = accessor {
+                    return self
+                        .symbols
+                        .access_outer(outer, r, Access::Write, &mut self.code, at);
                 }
                 self.code.field(
                     if is_static {
@@ -1165,6 +1231,11 @@ impl<'s> Body<'s, '_, '_> {
             Receiver::Implicit | Receiver::Enclosing(_) => {
                 Cow::Owned(self.symbols.implicit_arguments(owner))
             }
+            Receiver::OuterSuper { outer, .. } => Cow::Owned(self.symbols.supertype_arguments(
+                &self.this_type(outer),
+                owner,
+                at,
+            )?),
             Receiver::Super | Receiver::InterfaceSuper(_) => Cow::Owned(
                 self.symbols
                     .supertype_arguments(&self.this_type(&self.class.name), owner, at)?,
@@ -1201,6 +1272,41 @@ impl<'s> Body<'s, '_, '_> {
             return Ok(Some(Receiver::Value(bound)));
         }
         Ok(None)
+    }
+
+    fn invoke_method(
+        &mut self,
+        receiver: &Receiver,
+        lookup: MethodLookup<'_>,
+        method: &mut Resolved,
+        at: Node<'_>,
+    ) -> Result<()> {
+        let owner = lookup.owner(at)?;
+        let special = matches!(receiver, Receiver::OuterSuper { .. });
+        let protected = method.member.access & access::PROTECTED != 0
+            && crate::symbols::package(&method.owner) != self.class.unit.package;
+        if !matches!(lookup, MethodLookup::Imported(_)) {
+            method.qualify(self.symbols, lookup.caller(&self.class.name), owner, at)?;
+        }
+        if let MethodLookup::Enclosing { caller: outer, .. } = lookup
+            && (special || protected)
+        {
+            let op = if special {
+                // The direct superclass is the symbolic reference even
+                // when it inherits an interface default method.
+                owner.clone_into(&mut method.owner);
+                Access::Super
+            } else {
+                Access::Call
+            };
+            self.symbols
+                .access_outer(outer, method, op, &mut self.code, at)?;
+        } else {
+            let (kind, link) = receiver.invocation(method);
+            self.code
+                .invoke(kind, link, &method.member.name, &method.member.descriptor);
+        }
+        Ok(())
     }
 
     fn method_call(
@@ -1254,28 +1360,19 @@ impl<'s> Body<'s, '_, '_> {
             explicit: &explicit,
             ..Inference::default()
         };
-        let lookup = match receiver {
-            Receiver::Imported(methods) => MethodLookup::Imported(methods),
-            Receiver::Enclosing(owner) => MethodLookup::Enclosing(owner),
+        let caller = receiver.enclosing(self.symbols, &self.class.name);
+        let lookup = match (receiver, caller) {
+            (Receiver::Imported(methods), _) => MethodLookup::Imported(methods),
+            (_, Some(caller)) => MethodLookup::Enclosing {
+                owner: &owner,
+                caller,
+            },
             _ => MethodLookup::Type(&owner),
         };
         let (mut method, arguments, ret) = self.arguments(lookup, name, args, site, at)?;
         self.prepare_receiver(receiver, &method, at)?;
         self.code.append(arguments);
-        if let Receiver::Enclosing(outer) = receiver
-            && method.member.access & access::PROTECTED != 0
-            && crate::symbols::package(&method.owner) != self.class.unit.package
-        {
-            self.symbols
-                .invoke_protected(outer, &method.member, &mut self.code, at)?;
-        } else {
-            if !matches!(lookup, MethodLookup::Imported(_)) {
-                method.qualify(self.symbols, &self.class.name, &owner, at)?;
-            }
-            let (kind, link) = receiver.invocation(&method);
-            self.code
-                .invoke(kind, link, name, &method.member.descriptor);
-        }
+        self.invoke_method(receiver, lookup, &mut method, at)?;
         // JLS §15.12.2.6 gives Object.getClass its receiver's erased type.
         if name == "getClass" && method.owner == "java/lang/Object" {
             let erased = match receiver {
@@ -1427,8 +1524,6 @@ impl<'s> Body<'s, '_, '_> {
             j::Expression::MethodInvocationExpression(call) if candidates.len() > 1 => {
                 self.standalone_call(call, &[], true)?
             }
-            // A primitive parameter competes before boxing.
-            j::Expression::SwitchExpression(_) if candidates.len() != 1 => return Ok(None),
             _ => None,
         };
         let mut target = None;
@@ -1448,11 +1543,19 @@ impl<'s> Body<'s, '_, '_> {
                 continue;
             }
             let slot = index.min(params.len() - 1);
-            if params[slot].kind() != Kind::Ref
-                || !self
-                    .symbols
-                    .applicable(&prior[..slot], &params[..slot], Phase::Loose, at)?
+            if !self
+                .symbols
+                .applicable(&prior[..slot], &params[..slot], Phase::Loose, at)?
             {
+                continue;
+            }
+            if params[slot].kind() != Kind::Ref {
+                // A primitive competes before boxing, but only at a
+                // matching arity. Other overloads cannot deprive a switch
+                // yielding lambdas of its invocation target (§15.28).
+                if matches!(arg, j::Expression::SwitchExpression(_)) {
+                    return Ok(None);
+                }
                 continue;
             }
             let mut param = self
@@ -1562,12 +1665,14 @@ impl<'s> Body<'s, '_, '_> {
             receiver: site.receiver,
             first: phase,
         };
-        let mut call = self
-            .symbols
-            .overload(&self.class.name, lookup, name, invocation, at)?;
-        let thrown = self
-            .symbols
-            .specialize_call(owner, &mut call, site, &types, at)?;
+        let (call, thrown) =
+            self.symbols
+                .with_argument_bounds(self.class.unit, &types, at, |symbols| {
+                    let mut call =
+                        symbols.overload(&self.class.name, lookup, name, invocation, at)?;
+                    let thrown = symbols.specialize_call(owner, &mut call, site, &types, at)?;
+                    Ok((call, thrown))
+                })?;
         let crate::symbols::Call {
             method,
             params,
@@ -1663,7 +1768,7 @@ fn self_reference(mut at: Node<'_>) -> bool {
 }
 
 // Functional expressions require a target type before they can be lowered.
-// Parentheses and either arm of a reference conditional propagate that type.
+// Parentheses, conditionals and switch result expressions propagate it.
 pub(super) fn functional_operand(expr: j::Expression<'_>) -> bool {
     use j::Expression as E;
     match expr {
@@ -1673,6 +1778,32 @@ pub(super) fn functional_operand(expr: j::Expression<'_>) -> bool {
             c.then_expression().is_some_and(functional_operand)
                 || c.else_expression().is_some_and(functional_operand)
         }
+        E::SwitchExpression(s) => s.body().is_some_and(functional_switch),
         _ => false,
     }
+}
+
+/// Only results of this switch receive its target type. Skip operands in
+/// nested statements and expressions such as a lambda passed to a call.
+fn functional_switch(block: j::SwitchBlock<'_>) -> bool {
+    let mut pending = vec![block.syntax()];
+    while let Some(node) = pending.pop() {
+        if let Some(y) = j::YieldStatement::cast(node) {
+            if y.expression().is_some_and(functional_operand) {
+                return true;
+            }
+        } else if let Some(j::SwitchRuleBody::Expression(expr)) =
+            j::SwitchRule::cast(node).and_then(j::SwitchRule::body)
+        {
+            if functional_operand(expr) {
+                return true;
+            }
+        } else if j::Expression::cast(node).is_none() && j::ClassBody::cast(node).is_none() {
+            pending.extend(
+                node.children()
+                    .filter_map(jolt_syntax::SyntaxElement::as_node),
+            );
+        }
+    }
+    false
 }

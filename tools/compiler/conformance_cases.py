@@ -5,6 +5,122 @@ from cases import Case, invalid, program
 
 def conformance():
     yield program(
+        "conformance-bridge-reordered-bounds",
+        """
+        Parent p = new Child();
+        System.out.println(p.kind(new StringBuilder()));
+        """,
+        """
+        static class Parent {
+            <A extends Appendable & java.io.Serializable> String kind(A a) {
+                return "parent";
+            }
+        }
+        static class Child extends Parent {
+            @Override <B extends java.io.Serializable & Appendable> String kind(B b) {
+                return "child";
+            }
+        }
+        """,
+    )
+    yield program(
+        "conformance-bridge-enclosing-raw",
+        """
+        Sink s = Node.EMPTY;
+        s.accept(new Node());
+        """,
+        """
+        interface Sink<T> { void accept(T value); }
+        static class Node<T extends Node> implements Sink<T> {
+            static Node EMPTY = new Node() {};
+            public void accept(T value) { System.out.println("accepted"); }
+        }
+        """,
+    )
+    yield program(
+        "conformance-local-generic-owner",
+        """
+        new Outer<String>().run();
+        """,
+        """
+        static class Outer<T> {
+            void run() {
+                class A {}
+                class B extends A {}
+                System.out.println(B.class.getGenericSuperclass().getTypeName());
+            }
+        }
+        """,
+    )
+    yield program(
+        "conformance-early-nested-capture",
+        """
+        new Main().new Outer();
+        """,
+        """
+        void ping() { System.out.println("ping"); }
+        class Outer {
+            Outer(Runnable r) { r.run(); }
+            Outer() {
+                this(new Runnable() {
+                    public void run() { new Inner(); }
+                    void pong() { System.out.println("pong"); }
+                    class Inner {
+                        Inner(Runnable r) { r.run(); }
+                        Inner() {
+                            this(new Runnable() {
+                                public void run() { ping(); pong(); }
+                            });
+                        }
+                    }
+                });
+            }
+        }
+        """,
+    )
+    yield program(
+        "conformance-bridge-return",
+        """
+        Read r = new Text();
+        System.out.println(r.get());
+        ReadArray a = new Array();
+        System.out.println(a.get()[0]);
+        """,
+        """
+        static class Value<T> {
+            T value;
+            public final T get() { return value; }
+        }
+        interface Read { String get(); }
+        interface ReadArray { String[] get(); }
+        static class Text extends Value<String> implements Read {
+            Text() { value = "text"; }
+        }
+        static class Array extends Value<String[]> implements ReadArray {
+            Array() { value = new String[] { "array" }; }
+        }
+        """,
+    )
+    yield program(
+        "conformance-bridge-late-implementation",
+        """
+        Sink<Integer> sink = new Child();
+        sink.accept(42);
+        try {
+            ((Sink) sink).accept("wrong");
+        } catch (ClassCastException expected) {
+            System.out.println("checked");
+        }
+        """,
+        """
+        interface Sink<T> { void accept(T item); }
+        static class Base { public void accept(Integer i) { System.out.println(i); } }
+        static abstract class Mid<T> extends Base implements Sink<T> {}
+        static class Ints extends Mid<Integer> {}
+        static class Child extends Ints {}
+        """,
+    )
+    yield program(
         "conformance-raw-bridge",
         """
         Op value = new Raw();

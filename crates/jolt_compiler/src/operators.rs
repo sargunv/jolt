@@ -21,6 +21,30 @@ impl<'s> Body<'s, '_, '_> {
         Ok(Cow::Borrowed(ty))
     }
 
+    /// A value of type T can be read through any of T's interface
+    /// bounds. Its descriptor retains only the first bound (§4.9).
+    pub(super) fn secondary_assignment(
+        &mut self,
+        source: &Ty,
+        target: &Ty,
+        at: Node<'_>,
+    ) -> Result<bool> {
+        let Ty::Variable(name, _) = source else {
+            return Ok(false);
+        };
+        let Some(list) = crate::generics::variable(name, at).and_then(j::TypeParameter::bounds)
+        else {
+            return Ok(false);
+        };
+        for ty in crate::generics::bounds(list)?.into_iter().skip(1) {
+            let bound = self.symbols.ty(self.class.unit, ty)?;
+            if self.symbols.assignable(&bound, target, at)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// When assigning X to a parameterized type, its erasure proves only
     /// the raw relation. Check containment using the declared bound. Each
     /// '? super X' argument can introduce another obligation on X itself.

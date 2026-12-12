@@ -79,6 +79,9 @@ pub(crate) fn check_site(ann: j::Annotation<'_>) -> Result<Option<NodeId>> {
             | K::FormalParameter
             | K::ReceiverParameter
             | K::FormalParameterList => node = node.parent().at(at)?,
+            K::ClassLiteralExpression => {
+                return Err(error(at, "class literals cannot be annotated"));
+            }
             K::NameExpression | K::FieldAccessExpression => {
                 // A type qualifier of a method reference may carry a type
                 // annotation. An ordinary expression name cannot (JLS §9.7.4).
@@ -86,6 +89,9 @@ pub(crate) fn check_site(ann: j::Annotation<'_>) -> Result<Option<NodeId>> {
                 while let Some(p) = outer.parent() {
                     match K::from_raw(p.kind()) {
                         K::FieldAccessExpression => outer = p,
+                        K::ClassLiteralExpression => {
+                            return Err(error(at, "class literals cannot be annotated"));
+                        }
                         K::MethodReferenceExpression => {
                             return Ok(Some(p.id()));
                         }
@@ -415,9 +421,14 @@ impl Uses<'_, '_, '_> {
                 }
             }
             j::Type::ClassType(c) => {
+                let boundary = self.static_boundary(c)?;
                 for (index, segment) in c.segments().at(at)?.elements().filter_map(item).enumerate()
                 {
                     leading.extend(self.explicit(segment.annotations(), target)?);
+                    if boundary.is_some_and(|b| index < b) && has_annotations(segment.annotations())
+                    {
+                        return Err(error(segment.syntax(), "cannot annotate a scoping name"));
+                    }
                     if index == 0 {
                         self.class_path(
                             c,
@@ -428,9 +439,11 @@ impl Uses<'_, '_, '_> {
                             out,
                         )?;
                     } else {
-                        // Further segments follow a parameterized owner.
-                        // Java only permits non-static members in that position.
-                        path.push(Step::Inner);
+                        if boundary == Some(index) {
+                            path.truncate(start);
+                        } else {
+                            path.push(Step::Inner);
+                        }
                         attach(out, path, std::mem::take(&mut leading));
                         if let Some(j::NameSyntax::QualifiedName(q)) = segment.name() {
                             for part in q.remaining_segments().at(at)?.elements().filter_map(item) {
@@ -535,17 +548,30 @@ impl Uses<'_, '_, '_> {
         if let Some(j::Type::ClassType(c)) = ty
             && let Some(segment) = c.segments().at(node)?.elements().find_map(item)
             && (j::ClassTypeSegmentNode::cast(node).is_none() || segment.syntax().id() == node.id())
-            && let Some(name @ j::NameSyntax::QualifiedName(q)) = segment.name()
-            && q.remaining_segments()
-                .at(node)?
-                .elements()
-                .filter_map(item)
-                .count()
-                > self.enclosing_depth(name, c.syntax())?
+            && self.scoping_prefix(c, segment)?
         {
             return Err(error(ann, "cannot annotate a scoping name"));
         }
         Ok(())
+    }
+
+    fn scoping_prefix(
+        &mut self,
+        c: j::ClassType<'_>,
+        segment: j::ClassTypeSegmentNode<'_>,
+    ) -> Result<bool> {
+        if self.static_boundary(c)?.is_some() {
+            return Ok(true);
+        }
+        let Some(name @ j::NameSyntax::QualifiedName(q)) = segment.name() else {
+            return Ok(false);
+        };
+        Ok(q.remaining_segments()
+            .at(c.syntax())?
+            .elements()
+            .filter_map(item)
+            .count()
+            > self.enclosing_depth(name, c.syntax())?)
     }
 
     fn enclosing_depth(&mut self, name: j::NameSyntax<'_>, at: Node<'_>) -> Result<usize> {

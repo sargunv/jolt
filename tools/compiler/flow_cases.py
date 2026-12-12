@@ -10,6 +10,8 @@ SHAPES = """
 
 
 def flow():
+    yield from protected_switches()
+    yield from unnamed_variables()
     yield from definite_assignment()
     yield program(
         "flow-switch-target",
@@ -1461,3 +1463,333 @@ def definite_assignment():
         yield invalid(
             "flow-constant-" + name, code, "int f(boolean b) { " + body + " }"
         )
+
+
+def unnamed_variables():
+    yield program(
+        "flow-unnamed-locals",
+        r"""
+        int n = 1;
+        final int _ = n++, _ = n++;
+        long _ = n++;
+        int[] _ = {n++};
+        var _ = n++;
+        int \u005f = n++;
+        for (int _ = n++, _ = n++, k = 0; k < 2; k++) {
+            for (var _ : new String[]{"a", "b"}) { int _ = n++; }
+        }
+        System.out.println(n);
+        """,
+    )
+    yield program(
+        "flow-unnamed-resources",
+        """
+        try (Handle _ = new Handle(1); final Handle _ = new Handle(2)) {
+            try (var _ = new Handle(3)) {
+                throw new IllegalArgumentException();
+            }
+        } catch (IllegalArgumentException | Error _) {
+            try { throw new IllegalStateException(); }
+            catch (RuntimeException _) { System.out.println("caught"); }
+        }
+        """,
+        """
+        static class Handle implements AutoCloseable {
+            int id;
+            Handle(int n) { id = n; }
+            public void close() { System.out.println(id); }
+        }
+        """,
+    )
+    yield program(
+        "flow-unnamed-lambdas",
+        """
+        int value = args.length + 5;
+        Combine first = (_, _, n) -> value + n;
+        Combine second = (var _, var _, var n) -> n;
+        Combine third = (long _, double _, int _) -> { int _ = value; return 7; };
+        java.util.function.IntSupplier outer = () -> {
+            java.util.function.IntUnaryOperator inner = _ -> value;
+            return inner.applyAsInt(2);
+        };
+        System.out.println(first.apply(1L, 2.5, 3));
+        System.out.println(second.apply(1L, 2.5, 3));
+        System.out.println(third.apply(1L, 2.5, 3));
+        System.out.println(outer.getAsInt());
+        """,
+        "interface Combine { int apply(long x, double y, int z); }",
+    )
+    yield program(
+        "flow-unnamed-patterns",
+        """
+        System.out.println(read(new Box("x"), "guard"));
+        System.out.println(read(new Box(1), 3));
+        System.out.println(read(new Box(null), "guard"));
+        System.out.println(test(new Pair(1,2)));
+        """,
+        """
+        record Box(Object item) {}
+        record Pair(long a, double b) {}
+        static String read(Box box, Object extra) {
+            return switch (box) {
+                case Box(String _), Box(Integer _) when extra instanceof String s -> s;
+                case Box(_) -> "fallback";
+            };
+        }
+        static boolean test(Object value) {
+            return value instanceof Pair(var _, double _);
+        }
+        """,
+    )
+    for name, reason, source in [
+        ("uninitialized", "expected", "void f() { int _; }"),
+        ("uninitialized-for", "expected", "void f() { for (int _; ; ) {} }"),
+        (
+            "read",
+            "use.of.underscore.not.allowed.non.variable",
+            "int f() { int _ = 1; return _; }",
+        ),
+        (
+            "parameter",
+            "use.of.underscore.not.allowed.non.variable",
+            "void f(String _) {}",
+        ),
+        (
+            "constructor",
+            "use.of.underscore.not.allowed.non.variable",
+            "Bad(int _) {}",
+        ),
+        (
+            "array",
+            "use.of.underscore.not.allowed.with.brackets",
+            "void f() { int _[] = new int[1]; }",
+        ),
+        (
+            "lambda-array",
+            "use.of.underscore.not.allowed.with.brackets",
+            "java.util.function.Consumer<int[]> c = (int _[]) -> {};",
+        ),
+        (
+            "compound-var",
+            "restricted.type.not.allowed.compound",
+            "void f() { var _ = 1, _ = 2; }",
+        ),
+    ]:
+        yield invalid("flow-unnamed-" + name, reason, source)
+
+
+def protected_switches():
+    yield program(
+        "flow-protected-unbox",
+        """
+        var value = switch (1) {
+            case 0 -> 0;
+            default -> {
+                try { yield (Integer) null; }
+                catch (NullPointerException ex) { System.out.println("caught"); yield 1; }
+                finally { System.out.println("finally"); }
+            }
+        };
+        System.out.println(value);
+        """,
+    )
+    yield program(
+        "flow-protected-abrupt",
+        """
+        try { System.out.println(f()); }
+        catch (IllegalArgumentException ex) { System.out.println("thrown"); }
+        """,
+        """
+        static int f() {
+            return 1 + switch (1) {
+                default -> {
+                    try { yield 5; }
+                    finally { throw new IllegalArgumentException(); }
+                }
+            };
+        }
+        """,
+    )
+    yield program(
+        "flow-protected-reference",
+        """
+        for (int i = 0; i < 4; i++) {
+            CharSequence value = switch (i) {
+                case 0 -> null;
+                default -> {
+                    try {
+                        if (i == 1) yield "text";
+                        yield new StringBuilder("builder");
+                    } finally {
+                        if (i == 2) yield new StringBuffer("buffer");
+                    }
+                }
+            };
+            if (value != null) System.out.println(value.length());
+        }
+        """,
+    )
+    yield program(
+        "flow-protected-nested",
+        """
+        for (int i = 0; i < 5; i++) {
+            try { System.out.println(choose(i)); }
+            catch (IllegalArgumentException ex) { System.out.println(ex.getMessage()); }
+        }
+        """,
+        """
+        static int choose(int n) {
+            return 1 + switch (n) {
+                case 0 -> 100;
+                default -> {
+                    try {
+                        try {
+                            yield 2 + switch (n) {
+                                default -> {
+                                    try { yield 12 / (n - 1); }
+                                    catch (ArithmeticException ex) { yield 20; }
+                                }
+                            };
+                        } finally {
+                            System.out.print("inner ");
+                            if (n == 2) yield 40;
+                            if (n == 3) throw new IllegalArgumentException("thrown");
+                        }
+                    } finally {
+                        System.out.print("outer ");
+                        if (n == 4) yield 60;
+                    }
+                }
+            };
+        }
+        """,
+    )
+    yield program(
+        "flow-protected-constructor",
+        """
+        for (int i = 0; i < 2; i++) {
+            System.out.println(new Main(12345, 5, switch (i) {
+                default -> {
+                    try { yield 6.5 + 7 / i; }
+                    catch (ArithmeticException ex) { yield -1.75; }
+                    finally { System.out.print("evaluated "); }
+                }
+            }).value);
+        }
+        """,
+        """
+        double value;
+        Main(int x, int y, double z) { value = x + y + z; }
+        """,
+    )
+    yield program(
+        "flow-protected-monitor",
+        """
+        Object lock = new Object();
+        for (int i = 0; i < 2; i++) {
+            try {
+                String result = switch (i) {
+                    default -> {
+                        synchronized (lock) {
+                            if (i == 1) throw new IllegalStateException();
+                            yield Thread.holdsLock(lock) ? "held" : "lost";
+                        }
+                    }
+                };
+                System.out.println(result);
+            } catch (IllegalStateException ex) {
+                System.out.println("exception");
+            }
+            System.out.println(Thread.holdsLock(lock));
+        }
+        """,
+    )
+    yield program(
+        "flow-protected-resource",
+        """
+        for (int i = 0; i < 3; i++) {
+            System.out.println(10 + switch (i) {
+                default -> {
+                    try (Resource r = new Resource(i)) {
+                        if (i == 2) throw new IllegalStateException("original");
+                        yield 7;
+                    } catch (IllegalStateException ex) {
+                        System.out.println(ex.getMessage());
+                        yield ex.getSuppressed().length;
+                    }
+                }
+            });
+        }
+        """,
+        """
+        static class Resource implements AutoCloseable {
+            int n;
+            Resource(int n) { this.n = n; }
+            public void close() {
+                System.out.println("close");
+                if (n > 0) throw new IllegalStateException("close failed");
+            }
+        }
+        """,
+    )
+    yield program(
+        "flow-protected-standalone",
+        """
+        for (int i = 0; i < 3; i++) {
+            var value = switch (i) {
+                case 0 -> 8;
+                case 1 -> { try { yield 5.25; } finally { System.out.print("fraction "); } }
+                default -> { try { yield 7L; } finally { System.out.print("long "); } }
+            };
+            System.out.println(value);
+        }
+        """,
+    )
+    yield program(
+        "flow-protected-boolean",
+        """
+        for (int i = 0; i < 3; i++) {
+            int v;
+            if (switch(i) {
+                case 0 -> { try { yield false; } finally { v = 10; yield true; } }
+                case 1 -> {
+                    try { yield i > 0 && (v = 20) == 20; }
+                    finally { System.out.print("tested "); }
+                }
+                default -> false;
+            } && v > 0) System.out.println(v);
+        }
+        """,
+    )
+    yield program(
+        "flow-protected-return",
+        """
+        System.out.println(f());
+        """,
+        """
+        static long f() {
+            try {
+                return switch (0) {
+                    default -> { try { yield 7L; } finally { System.out.println("yield"); } }
+                };
+            } finally {
+                System.out.println("return");
+            }
+        }
+        """,
+    )
+    yield invalid(
+        "flow-protected-return-outside",
+        "return.outside.switch.expression",
+        "int f(int n) { return switch(n) { default -> { try { yield 3; } finally { return 4; } } }; }",
+    )
+    yield invalid(
+        "flow-protected-break-outside",
+        "break.outside.switch.expression",
+        "void f() { outer: while(true) { int x = switch(1) { default -> { try { yield 3; } finally { break outer; } } }; } }",
+    )
+    yield invalid(
+        "flow-protected-unassigned",
+        "var.might.not.have.been.initialized",
+        "int f(int n) { int i; if (switch(n) { default -> { try { yield true; } finally { if (n > 0) i = 1; } } }) return i; return 0; }",
+    )

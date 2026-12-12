@@ -220,29 +220,45 @@ impl Symbols<'_> {
         if matches!(target, Ty::Variable(..)) {
             return Ok(false);
         }
-        if self.assignable(source, target, at)? {
-            // Raw assignment conversion is unchecked.
-            return Ok(!self.supertype_arguments(source, b, at)?.is_empty());
+        if self.widening(source, target, at, false)? {
+            // A raw receiver can lack the entire enclosing instantiation.
+            return Ok(target.enclosing_type().is_none_or(Ty::reifiable)
+                || self
+                    .supertype(source, b, at)?
+                    .is_some_and(|t| t.enclosing_type().is_some()));
         }
-        if source.arguments().is_empty() || target.enclosing_type().is_some_and(|t| !t.reifiable())
-        {
+        let Some(projected) = self.supertype(target, a, at)? else {
+            return Ok(false);
+        };
+        if projected.reifiable() || !self.widening(source, &projected, at, false)? {
             return Ok(false);
         }
-        let projected = self.supertype_arguments(target, a, at)?;
-        if projected.is_empty()
-            || !self.assignable(source, &Ty::Applied(a.into(), projected), at)?
-        {
-            return Ok(false);
+
+        // Include the parameters of every enclosing type. An inner class
+        // may pass them to a supertype directly, nested in a type argument,
+        // or through the supertype's enclosing instance. Each non-wildcard
+        // argument must survive projection to the source (JLS §5.1.6.2).
+        let mut markers = target.clone();
+        let mut constrained = vec![];
+        let mut cursor = &mut markers;
+        loop {
+            let (args, owner) = match cursor {
+                Ty::Applied(_, args) => (args, None),
+                Ty::Inner(_, inner) => (&mut inner.arguments, Some(&mut inner.owner)),
+                _ => break,
+            };
+            for arg in args {
+                let index = constrained.len();
+                constrained.push(unbounded(arg));
+                *arg = Ty::Variable(index.to_string(), String::new());
+            }
+            let Some(next) = owner else { break };
+            cursor = next;
         }
-        // A subtype may introduce fresh, unconstrained type parameters.
-        // Project unique variable names once to see which survive. Decimal
-        // names cannot coincide with identifiers in Java source.
-        let markers = (0..target.arguments().len())
-            .map(|i| Ty::Variable(i.to_string(), String::new()))
-            .collect();
-        let projected = self.supertype_arguments(&Ty::Applied(b.into(), markers), a, at)?;
-        let mut constrained = vec![false; target.arguments().len()];
-        let mut pending: Vec<_> = projected.iter().collect();
+        let Some(projected) = self.supertype(&markers, a, at)? else {
+            return Ok(false);
+        };
+        let mut pending = vec![&projected];
         while let Some(ty) = pending.pop() {
             match ty {
                 Ty::Variable(name, _) => {
@@ -261,11 +277,7 @@ impl Symbols<'_> {
                 }
             }
         }
-        Ok(target
-            .arguments()
-            .iter()
-            .zip(constrained)
-            .all(|(arg, seen)| seen || unbounded(arg)))
+        Ok(constrained.into_iter().all(|seen| seen))
     }
 
     /// A multi-catch variable has the least upper bound of the alternatives

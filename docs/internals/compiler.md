@@ -111,7 +111,9 @@ several named modules together are outside the supported subset.
    path to the annotated part of the type, such as an array component or a
    wildcard bound. Evaluate constant fields across the batch so a client can
    inline a constant from a later file. Generate bridge methods where callers
-   use a different erased descriptor from the implementation.
+   use a different erased descriptor from the implementation. A bridge can cast
+   arguments and results. For example, a superclass method can return `Object`
+   after erasure while its interface requires `String`.
 4. **Check bodies and generate instructions.** After declaration checks and
    constant evaluation, workers can read the complete set of source symbols. A
    top-level type and all its nested classes stay on one worker. The compiler
@@ -170,7 +172,11 @@ class holds the flag so it stays out of the public interface.
 Calls to a default method through `Interface.super` name the direct
 superinterface in the JVM instruction. A method inherited from an ancestor can
 therefore run without dispatching back to the override. The compiler rejects a
-qualifier that would bypass a more specific override.
+qualifier that would bypass a more specific override. A nested class calls
+`Outer.super.method()` through a private static helper on `Outer`. This lets the
+JVM dispatch directly to the superclass implementation. The same mechanism gives
+nested code access to protected members inherited by `Outer` from a different
+package.
 
 Overload resolution considers functional arguments together. It uses lambda
 arity, explicit parameter types, return expressions and the signatures of exact
@@ -197,16 +203,25 @@ the arguments and result context. Capture conversion keeps separate upper and
 lower bounds for wildcard arguments. The compiler discards fresh captures after
 each nest. For a common type of several arguments, it finds the minimal shared
 supertypes and retains their intersection. It preserves identical type arguments
-and uses an unbounded wildcard for differing arguments. This can lose
-information when a more precise wildcard bound exists. Conditional expressions
-in an assignment or invocation context can pass the target type to both
-branches. A generic call returning a boxed number can then keep a null result
-without an implicit unboxing step.
+and computes upper wildcard bounds for differing arguments. Recursive
+parameterizations can feed the same pair of arguments back through an interface
+such as `Comparable<T>`. The compiler widens to `?` after two levels of nested
+projections or sixteen branches in one join. Conditional expressions in an
+assignment or invocation context can pass the target type to both branches. A
+generic call returning a boxed number can then keep a null result without an
+implicit unboxing step.
 
 Checked exceptions flow through each try body and its resource cleanup. Catch
 clauses consume matching exceptions in order. Rethrowing an effectively final
 catch parameter preserves the set of exceptions that can reach that handler. An
-abrupt exit from a finally block can supersede an earlier throw, return or jump.
+abrupt exit from a finally block can supersede an earlier throw, return, yield
+or jump. A switch expression inside a larger expression may need to preserve
+operands while entering an exception handler. For example, in a constructor call
+those operands can include an uninitialized object and the arguments already
+evaluated. Jolt saves them in temporary locals before the protected expression
+and restores them below the result. A multi-catch variable retains the
+interfaces shared by all alternatives along with their common superclass.
+
 Inference for generic throws clauses is incomplete when several functional
 arguments constrain the same type variables.
 
@@ -226,10 +241,19 @@ overload resolution and flow analysis are incomplete.
 Sealed types, type and record patterns, guards and switch exhaustiveness work
 for common cases. In an assignment, each arm of a switch expression receives the
 target type, so it can yield a lambda or a method reference. A standalone switch
-expression computes a common result type from its arms. Exhaustiveness is
-incomplete for nested record patterns and generic sealed hierarchies. Constant
-labels after pattern labels are unsupported. Very deep expressions can reach an
-explicit nesting limit. There is no fallback compiler.
+expression computes a common result type from its arms. Constants before the
+first pattern can share an integer or hash dispatch. Constants after a guarded
+pattern must wait for the guard to fail. Enum labels identify the declaring enum
+and the constant name, including through a sealed interface.
+
+For record patterns, Jolt infers component types from the selector. It checks
+dominance against individual unguarded patterns. To check exhaustiveness, it
+groups patterns that agree on every component except one. If that component is
+covered, the group covers its entire declared type in that position. The
+compiler repeats this reduction for nested records. It limits dominance and
+reduction to 65,536 component comparisons each per switch. Exhaustiveness is
+incomplete for overlapping patterns and generic sealed hierarchies. Very deep
+expressions can reach an explicit nesting limit. There is no fallback compiler.
 
 ## Verification and measurement
 
@@ -247,7 +271,8 @@ clients against fourteen pinned third-party libraries built from source. Each
 compiler builds the client against both versions of the library. All four
 combinations must produce the same output as the javac-only build. The
 [OpenJDK compiler test sweep](https://github.com/sargunv/jolt/blob/main/tools/compiler/langtools.md)
-checks isolated compiler tests from the JDK 25 sources. It reports false
+checks isolated compile actions and the compilation of main programs from the
+JDK 25 sources without invoking their entry points. It reports false
 acceptances, false rejections, unsupported inputs, diagnostic locations,
 verification failures and differences in the generated APIs separately.
 

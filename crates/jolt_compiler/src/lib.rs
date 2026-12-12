@@ -101,11 +101,13 @@ fn parse(
 ) -> std::result::Result<(java::JavaParse<'_>, declarations::Lexical), Diagnostic> {
     let parse = java::parse(&source.text);
     if let Some(d) = parse.diagnostics().first() {
-        return Err(source.diagnostic(Error {
-            offset: d.range.start(),
-            kind: DiagnosticKind::Error,
-            message: d.message.clone(),
-        }));
+        let error =
+            annotations::syntax_error(parse.syntax(), d.range.start()).unwrap_or_else(|| Error {
+                offset: d.range.start(),
+                kind: DiagnosticKind::Error,
+                message: d.message.clone(),
+            });
+        return Err(source.diagnostic(error));
     }
     if !parse.syntax().is_recovery_free() {
         return Err(source.diagnostic(error(parse.syntax(), "malformed Java source")));
@@ -171,6 +173,7 @@ pub fn compile(
             .check_imports(unit)
             .map_err(|e| unit.source.diagnostic(e))?;
     }
+    annotations::check(&units, &classes, &mut symbols)?;
     annotations::validate(&classes)?;
     for class in &mut classes {
         class

@@ -135,14 +135,14 @@ impl Symbols<'_> {
 #[derive(Clone, Copy)]
 pub(super) enum MethodLookup<'a> {
     Type(&'a str),
-    Enclosing(&'a str),
+    Enclosing { owner: &'a str, caller: &'a str },
     Imported(&'a [Resolved]),
 }
 
 impl<'a> MethodLookup<'a> {
     pub(super) fn owner(self, at: Node<'_>) -> Result<&'a str> {
         match self {
-            Self::Type(owner) | Self::Enclosing(owner) => Ok(owner),
+            Self::Type(owner) | Self::Enclosing { owner, .. } => Ok(owner),
             Self::Imported(methods) => Ok(&methods.first().at(at)?.owner),
         }
     }
@@ -151,7 +151,7 @@ impl<'a> MethodLookup<'a> {
     /// subclass has that subclass's protected access (JLS §6.6.2.1).
     pub(super) fn caller(self, current: &'a str) -> &'a str {
         match self {
-            Self::Enclosing(owner) => owner,
+            Self::Enclosing { caller, .. } => caller,
             _ => current,
         }
     }
@@ -492,10 +492,14 @@ impl Symbols<'_> {
         let mut name = String::new();
         let args = loop {
             let segment = parts.next().at(at)?;
-            if !name.is_empty() {
+            let first = name.is_empty();
+            if !first {
                 name.push('/');
             }
             name.push_str(&qualified(segment.name().at(at)?));
+            if first && !unit.lexical.annotated.is_empty() {
+                crate::annotations::check_prefix_type(self, unit, segment, &name, at)?;
+            }
             if segment.type_arguments().is_some() || parts.peek().is_none() {
                 break segment.type_arguments();
             }
@@ -513,7 +517,7 @@ impl Symbols<'_> {
         } else {
             Ty::Class(binary)
         };
-        let mut ty = self.select_enclosing(unit, &name, ty, args.is_some(), None, at)?;
+        let mut ty = self.select_enclosing(unit, &name, ty, args, None, at)?;
         let mut depth = 1;
         for part in parts {
             let suffix = qualified(part.name().at(at)?);
@@ -536,7 +540,7 @@ impl Symbols<'_> {
                 } else {
                     Ty::Class(binary)
                 };
-                ty = self.select_enclosing(unit, name, member, args.is_some(), Some(ty), at)?;
+                ty = self.select_enclosing(unit, name, member, args, Some(ty), at)?;
             }
         }
         Ok(ty)
@@ -547,7 +551,7 @@ impl Symbols<'_> {
         unit: &Unit<'_>,
         name: &str,
         ty: Ty,
-        parameterized: bool,
+        args: Option<j::TypeArgumentList<'_>>,
         mut qualifier: Option<Ty>,
         at: Node<'_>,
     ) -> Result<Ty> {
@@ -557,12 +561,12 @@ impl Symbols<'_> {
         }
         let class = self.get(member, at)?;
         let Some(outer) = class.enclosing_class.clone() else {
-            if qualifier.is_some() {
+            if qualifier.is_some() && !args.is_some_and(crate::annotations::annotated_application) {
                 return Err(error(at, "static member of a parameterized type"));
             }
             return Ok(ty);
         };
-        let raw = !parameterized
+        let raw = args.is_none()
             && class
                 .signature
                 .as_deref()
@@ -761,6 +765,13 @@ impl Symbols<'_> {
                     return Ok(false);
                 }
             }
+            return Ok(true);
+        }
+        // Preserve the exact variable in ? super T before widening a
+        // captured T to its own upper bound (JLS §5.1.10).
+        if let Ty::Variable(name, _) = to
+            && self.captures.lower_bounds.get(name) == Some(from)
+        {
             return Ok(true);
         }
         if let Some(bounds) = self.read_bounds(from) {
@@ -1089,9 +1100,22 @@ impl Symbols<'_> {
             }
             // Override-equivalent abstract and default methods can have
             // covariant returns, independent of the order of the parents.
-            if (a.member.access | b.member.access) & access::ABSTRACT != 0 && left.ret != right.ret
-            {
-                return self.assignable(&left.ret, &right.ret, at);
+            if (a.member.access | b.member.access) & access::ABSTRACT != 0 {
+                if left.ret != right.ret {
+                    return self.assignable(&left.ret, &right.ret, at);
+                }
+                // A parameterized result is a subtype of its erasure.
+                // Prefer it among unrelated abstract contracts, but never
+                // through a declaration that overrides it with a raw result.
+                let parameterized = |m: &Member| {
+                    m.signature
+                        .as_deref()
+                        .and_then(|s| s.split_once(')'))
+                        .is_some_and(|(_, result)| result.contains('<'))
+                };
+                if a.owner != b.owner && !parameterized(&a.member) && parameterized(&b.member) {
+                    return self.hierarchy(&a.owner, at, |class| class.name == b.owner);
+                }
             }
         }
         if let (Some((_, a)), Some((_, b))) = (&left.spread, &right.spread) {
@@ -1139,7 +1163,7 @@ impl Symbols<'_> {
         at: Node<'_>,
     ) -> Result<Vec<Resolved>> {
         let owner = match lookup {
-            MethodLookup::Type(owner) | MethodLookup::Enclosing(owner) => owner,
+            MethodLookup::Type(owner) | MethodLookup::Enclosing { owner, .. } => owner,
             MethodLookup::Imported(methods) => return Ok(methods.to_vec()),
         };
         let mut candidates = Vec::new();
@@ -1184,6 +1208,47 @@ impl Symbols<'_> {
             }
         }
         Ok(candidates)
+    }
+
+    /// Erased applicability alone can leave a more specific but
+    /// impossible generic overload in contention. Test argument bounds
+    /// without a result target before the specificity tournament (§15.12.2).
+    fn applicable_overload(
+        &mut self,
+        owner: &str,
+        call: &Call,
+        invocation: Invocation<'_>,
+        phase: Phase,
+        overloaded: bool,
+        at: Node<'_>,
+    ) -> Result<bool> {
+        if !self.applicable(invocation.args, &call.params, phase, at)? {
+            return Ok(false);
+        }
+        if !overloaded
+            || invocation.args.is_empty()
+            || !call
+                .method
+                .member
+                .signature
+                .as_deref()
+                .is_some_and(|s| s.starts_with('<'))
+        {
+            return Ok(true);
+        }
+        let site = crate::generics::Inference {
+            receiver: invocation.receiver,
+            // In a constructor lookup wildcard receiver slots are
+            // unresolved diamond arguments, not captured value types.
+            diamond: call.method.member.name == "<init>"
+                && invocation.receiver.contains(&Ty::Wildcard),
+            ..Default::default()
+        };
+        match self.specialize_call(owner, &mut call.clone(), site, invocation.args, at) {
+            Ok(_) => Ok(true),
+            Err(d) if d.kind == crate::DiagnosticKind::Error => Ok(false),
+            Err(d) => Err(d),
+        }
     }
 
     pub(super) fn overload(
@@ -1239,7 +1304,7 @@ impl Symbols<'_> {
                 if phase == Phase::Varargs && !choice.expand(args.len()) {
                     continue;
                 }
-                if self.applicable(args, &choice.params, phase, at)? {
+                if self.applicable_overload(owner, choice, invocation, phase, overloaded, at)? {
                     best = Some(index);
                     break;
                 }
@@ -1252,8 +1317,14 @@ impl Symbols<'_> {
                 if phase == Phase::Varargs && !choices[index].expand(args.len()) {
                     continue;
                 }
-                let params = &choices[index].params;
-                if !self.applicable(args, params, phase, at)? {
+                if !self.applicable_overload(
+                    owner,
+                    &choices[index],
+                    invocation,
+                    phase,
+                    overloaded,
+                    at,
+                )? {
                     continue;
                 }
                 competing.push(index);
@@ -1300,6 +1371,7 @@ pub(super) struct Invocation<'a> {
     pub first: Phase,
 }
 
+#[derive(Clone)]
 pub(super) struct Call {
     pub method: Resolved,
     pub params: Vec<Ty>,

@@ -3,6 +3,7 @@
 //! In particular a probe must never capture a variable, emit an anonymous
 //! class, or evaluate a receiver a second time.
 mod shape;
+mod specificity;
 
 use super::Functional;
 use crate::{
@@ -296,7 +297,7 @@ impl Symbols<'_> {
                 }
             }
         }
-        Ok(inferred.then_some(sam))
+        Ok((inferred || !sam.bounds.is_empty()).then_some(sam))
     }
 
     fn compatible(
@@ -339,8 +340,11 @@ impl Symbols<'_> {
                 Err(e) if e.kind == crate::DiagnosticKind::Error => return Ok(None),
                 Err(e) => return Err(e),
             };
-            if !shape.accepts(self, &sam, target, choice.generic.is_some(), at)? {
-                return Ok(None);
+            match shape.accepts(self, &sam, target, choice.generic.is_some(), at) {
+                Ok(true) => (),
+                Ok(false) => return Ok(None),
+                Err(e) if e.kind == crate::DiagnosticKind::Error => return Ok(None),
+                Err(e) => return Err(e),
             }
             sams.push(Some(FunctionTypes {
                 ground: sam,
@@ -361,6 +365,7 @@ impl Symbols<'_> {
         shapes: &[Shape],
         at: Node<'_>,
     ) -> Result<bool> {
+        let mut constraints = specificity::Constraints::default();
         for (i, shape) in shapes.iter().enumerate() {
             if self.assignable(&a.choice.params[i], &b.choice.params[i], at)? {
                 continue;
@@ -371,11 +376,16 @@ impl Symbols<'_> {
             // Compare the declaration on the left to the instantiation
             // inferred for the competing candidate (JLS §18.5.4).
             let left = left.declared.as_ref().unwrap_or(&left.ground);
-            let right = &right.ground;
+            let right = if right.ground.bounds.is_empty() {
+                &right.ground
+            } else {
+                right.declared.as_ref().unwrap_or(&right.ground)
+            };
             // JLS §15.12.2.5 compares the captured function type of the
             // proposed winner to the grounded rival. Grounding both would
             // equate distinct wildcard arguments with their upper bounds.
             let captured;
+            let ground = left;
             let left = if a.choice.params[i]
                 .arguments()
                 .iter()
@@ -389,8 +399,8 @@ impl Symbols<'_> {
                 left
             };
             if !shape.exact()
-                || left.parameters != right.parameters
                 || self.assignable(&b.choice.params[i], &a.choice.params[i], at)?
+                || !constraints.inputs(self, left, ground, right, at)?
             {
                 return Ok(false);
             }
@@ -405,7 +415,7 @@ impl Symbols<'_> {
                 if shape.reference_result() != Some(left_ref) {
                     return Ok(false);
                 }
-            } else if !self.assignable(&left.result, &right.result, at)? {
+            } else if !constraints.result(self, &left.result, &right.result, at)? {
                 return Ok(false);
             }
         }

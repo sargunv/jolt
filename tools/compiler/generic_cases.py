@@ -6,6 +6,8 @@ from cases import Case, invalid, program
 def generic_cases():
     yield from dependency_cases()
     yield from common_bounds()
+    yield from projected_bounds()
+    yield from supplier_exception_cases()
     yield from lexical_cases()
     yield from poly_invocations()
     yield from capture_cases()
@@ -1838,5 +1840,433 @@ def common_bounds():
         static class Outer<T> { class View {} }
         static <T extends Read & Write> Outer<T> make() { return null; }
         void test() { make().new View() {}; }
+        """,
+    )
+
+
+def projected_bounds():
+    yield program(
+        "infer-project-token",
+        """
+        System.out.println(name(String.class));
+        """,
+        """
+        static <T> Class<? extends T> narrow(Class<T> type) { return type; }
+        static <U> String name(Class<? extends U> type) {
+            Class<? extends U> result = narrow(type);
+            return result.getName();
+        }
+        """,
+    )
+    yield invalid(
+        "infer-project-token-write",
+        "cant.apply.symbols",
+        """
+        static <U> void put(java.util.List<? extends U> values, U value) {
+            values.add(value);
+        }
+        """,
+    )
+    yield program(
+        "infer-project-super-overload",
+        """
+        System.out.println(run(new Owner<String>(), new Derived<Object>()));
+        """,
+        """
+        static class Base<T> {}
+        static class Derived<T> extends Base<T> {}
+        static class Owner<T> {
+            int size(Base<? super T> values) { return 1; }
+            int size(Derived<? super T> values) { return 2; }
+        }
+        static <X> int run(Owner<? extends X> owner, Derived<X> values) {
+            return owner.size(values);
+        }
+        """,
+    )
+    yield program(
+        "infer-project-intersection",
+        """
+        show(new Box<String>(), new Box<AutoCloseable>());
+        """,
+        """
+        static class Box<T> {
+            T item;
+            T get() { return item; }
+        }
+        static <X> Box<X> meet(Box<? super X> a, Box<? super X> b) {
+            return new Box<>();
+        }
+        static <C extends AutoCloseable> void register(Box<? super C> output) {}
+        static <T> void show(Box<T> first, Box<AutoCloseable> second) {
+            T value = meet(first, second).get();
+            register(first);
+            System.out.println(value == null);
+        }
+        """,
+    )
+    yield invalid(
+        "infer-project-incompatible",
+        "cant.apply.symbol",
+        """
+        static <T> void pair(java.util.List<? super T> a, java.util.List<? super T> b) {}
+        static void test(java.util.List<String> a, java.util.List<Integer> b) {
+            pair(a, b);
+        }
+        """,
+    )
+    yield program(
+        "infer-project-recursive",
+        """
+        Node<?> head = root();
+        Node<?> next = chain();
+        System.out.println(head == next);
+        System.out.println(new Queue<>().empty());
+        """,
+        """
+        static class Node<T> { T item; }
+        static <T extends Node<T>> T root() { return null; }
+        static <A extends Node<B>, B extends Node<C>, C extends Node<A>> A chain() {
+            return null;
+        }
+        static class Queue<E extends Node<? extends Queue<E>>> {
+            E current;
+            boolean empty() { return current == null; }
+        }
+        """,
+    )
+    yield invalid(
+        "infer-project-recursive-write",
+        "cant.apply.symbol",
+        """
+        static class Node<T> { void put(T value) {} }
+        static <T extends Node<T>> T root() { return null; }
+        void test() { root().put("unrelated"); }
+        """,
+    )
+    yield invalid(
+        "infer-project-recursive-invariant",
+        "prob.found.req",
+        """
+        static class Node<T> {}
+        static <T extends Node<T>> T root() { return null; }
+        Node<String> value = root();
+        """,
+    )
+    yield program(
+        "infer-project-raw-return",
+        """
+        Class raw = String.class;
+        java.util.List<String> values = values(raw);
+        System.out.println(values.size());
+        print(other(raw));
+        String key = lookup(raw, "abc");
+        System.out.println(key.length());
+        """,
+        """
+        static java.util.List<Integer> values(Class<String> token) {
+            return java.util.List.of(1);
+        }
+        static <T> java.util.List<Integer> other(Class<T> token) {
+            return java.util.List.of(2, 3);
+        }
+        static <T> T lookup(Class<T> token, T key) { return key; }
+        static void print(java.util.List<String> values) {
+            System.out.println(values.size());
+        }
+        """,
+    )
+    yield invalid(
+        "infer-project-raw-target",
+        "prob.found.req",
+        """
+        static <T> T get(Class<T> token) { return null; }
+        String getString(Class raw) { return get(raw); }
+        """,
+    )
+    yield invalid(
+        "infer-project-raw-wildcard",
+        "prob.found.req",
+        """
+        static java.util.List<Integer> values(Class<?> token) { return null; }
+        java.util.List<String> test(Class raw) { return values(raw); }
+        """,
+    )
+    inherited = """
+        interface Typed<T> { java.util.List<T> entries(); }
+        interface Raw { java.util.List entries(); }
+        interface Left<T> extends Raw, Typed<T> {}
+        interface Right<T> extends Typed<T>, Raw {}
+        static class Names implements Left<String>, Right<String> {
+            public java.util.List<String> entries() { return java.util.List.of("spring"); }
+        }
+    """
+    yield program(
+        "infer-project-inherited",
+        """
+        Names names = new Names();
+        Left<String> a = names;
+        Right<String> b = names;
+        System.out.println(a.entries().get(0).length() + b.entries().get(0).length());
+        """,
+        inherited,
+    )
+    yield invalid(
+        "infer-project-inherited-invariant",
+        "prob.found.req",
+        inherited
+        + """
+        java.util.List<Integer> test(Left<String> names) { return names.entries(); }
+        """,
+    )
+    yield program(
+        "infer-project-covariant",
+        """
+        Cell<Integer> count = new Cell<>(5);
+        Cell<Long> timestamp = new Cell<>(10L);
+        var value = choose(count, timestamp);
+        System.out.println(value.get().longValue());
+        System.out.println(read(choose(count, timestamp)));
+        """,
+        """
+        static class Cell<T> {
+            T value;
+            Cell(T value) { this.value = value; }
+            T get() { return value; }
+        }
+        static <T> T choose(T first, T second) { return second; }
+        static <N extends Number & Comparable<? extends Number>> int read(Cell<N> cell) {
+            return cell.get().intValue();
+        }
+        """,
+    )
+    yield invalid(
+        "infer-project-covariant-invariant",
+        "prob.found.req",
+        """
+        static <T> T choose(T first, T second) { return second; }
+        java.util.List<Number> test(java.util.List<Long> a, java.util.List<Integer> b) {
+            return choose(a, b);
+        }
+        """,
+    )
+    yield invalid(
+        "infer-project-receiver-fixed",
+        "cant.apply.symbol",
+        """
+        static class Box<T> {}
+        static class Sink<T> { <U> void push(T value, U key) {} }
+        <V> void test(Sink<Box<V>> sink) { sink.push(new Box<Long>(), 1); }
+        """,
+    )
+    yield program(
+        "infer-project-iterator-overload",
+        """
+        Item a = new Item();
+        System.out.println(total(java.util.List.of(a, a)));
+        System.out.println(total(new Batch()));
+        """,
+        """
+        interface First { int count(); }
+        interface Second { int value(); }
+        static class Item implements First, Second {
+            public int count() { return 5; }
+            public int value() { return 11; }
+        }
+        static class Batch extends java.util.ArrayList<String> implements First {
+            public int count() { return 37; }
+        }
+        static <T extends First & Second> int total(Iterable<T> values) {
+            int n = 0;
+            for (Second item : values) n += item.value();
+            return n;
+        }
+        static <T extends First & Iterable<String>> int total(T batch) {
+            return batch.count();
+        }
+        """,
+    )
+    yield program(
+        "infer-project-overload-fallback",
+        """
+        java.util.List<String> a = java.util.List.of("text");
+        java.util.List<Long> b = java.util.List.of(3L);
+        System.out.println(compatible(a, b));
+        System.out.println(compatible(a, a));
+        """,
+        """
+        static <T, C extends java.util.List<T>> boolean compatible(
+            java.util.List<? super T> values, C other) { return true; }
+        static boolean compatible(Object a, Object b) { return false; }
+        """,
+    )
+    fields = """
+        static class Parent { int value = 4; }
+        static class Base extends Parent { int more = 3; }
+        interface Info { int index(); }
+        interface Tag { int tag(); }
+        static class Item extends Base implements Info, Tag {
+            public int index() { return 6; }
+            public int tag() { return 11; }
+        }
+        static class Pair<A extends Base & Info, B extends A> {
+            A first;
+            B second;
+        }
+    """
+    yield program(
+        "infer-project-dependent-field",
+        """
+        Pair<Item, Item> p = new Pair<>();
+        p.first = new Item();
+        p.second = new Item();
+        Pair<?, ?> pair = p;
+        Pair<? extends Parent, ? extends Tag> typed = p;
+        System.out.println(pair.second.more + pair.second.index());
+        System.out.println(typed.second.more + typed.second.index() + typed.second.tag());
+        """,
+        fields,
+    )
+    yield invalid(
+        "infer-project-field-invalid-bound",
+        "not.within.bounds",
+        fields
+        + """
+        Pair<? extends Parent, ? extends Item> invalid;
+        """,
+    )
+    yield invalid(
+        "infer-project-field-unsafe-write",
+        "prob.found.req",
+        """
+        static class Node<T extends Node<?, ?>, U extends T> {
+            U value;
+            Node<T, U> next;
+        }
+        static class Leaf extends Node<Leaf, Leaf> {}
+        void test(Node<?, ?> node) { node.value.next = new Node<Leaf, Leaf>(); }
+        """,
+    )
+    yield program(
+        "infer-project-overloaded-diamond",
+        """
+        Box<?> box = new Box<>(42, "tag");
+        System.out.println(box.value);
+        """,
+        """
+        static class Box<T> {
+            T value;
+            Box(T value) { this.value = value; }
+            <U> Box(T value, U ignored) { this.value = value; }
+        }
+        """,
+    )
+
+
+def supplier_exception_cases():
+    yield program(
+        "infer-supplier-concrete",
+        """
+        java.util.function.Supplier<Exception> direct = () -> missing();
+        java.util.function.Supplier<? extends Exception> wildcard = () -> (missing());
+        System.out.println(direct.get() == wildcard.get());
+        """,
+        "static <T extends Throwable> T missing() { return null; }",
+    )
+    yield program(
+        "infer-supplier-unchecked",
+        """
+        System.out.println(java.util.Optional.of("ok").orElseThrow(() -> null));
+        System.out.println(java.util.OptionalInt.of(9).orElseThrow(() -> { throw new Error(); }));
+        try {
+            java.util.Optional.empty().orElseThrow(() -> new IllegalStateException("absent"));
+        } catch (IllegalStateException ex) {
+            System.out.println(ex.getMessage());
+        }
+        try {
+            java.util.OptionalDouble.empty().orElseThrow(AssertionError::new);
+        } catch (AssertionError ex) {
+            System.out.println("caught");
+        }
+        """,
+    )
+    yield program(
+        "infer-supplier-checked",
+        """
+        try {
+            read(java.util.Optional.empty());
+        } catch (java.io.FileNotFoundException ex) {
+            System.out.println(ex.getMessage());
+        }
+        try {
+            java.util.OptionalLong.empty().orElseThrow(java.io.IOException::new);
+        } catch (java.io.IOException ex) {
+            System.out.println("missing");
+        }
+        """,
+        """
+        static String read(java.util.Optional<String> value) throws java.io.FileNotFoundException {
+            return value.orElseThrow(() -> new java.io.FileNotFoundException("file"));
+        }
+        """,
+    )
+    yield program(
+        "infer-supplier-checked-join",
+        """
+        try {
+            java.util.Optional.empty().orElseThrow(() -> {
+                if (args.length == 0) return new java.io.EOFException("eof");
+                return new java.io.FileNotFoundException("file");
+            });
+        } catch (java.io.IOException ex) {
+            System.out.println(ex.getMessage());
+        }
+        """,
+    )
+    yield program(
+        "infer-supplier-user-method",
+        """
+        try {
+            fail(() -> new java.io.IOException("failure"));
+        } catch (java.io.IOException ex) {
+            System.out.println(ex.getMessage());
+        }
+        if (args.length > 0) fail(() -> null);
+        """,
+        """
+        static <E extends Exception> void fail(java.util.function.Supplier<E> supplier) throws E {
+            throw supplier.get();
+        }
+        """,
+    )
+    for name, invocation in [
+        ("lambda", "orElseThrow(() -> new java.io.IOException())"),
+        ("reference", "orElseThrow(java.io.IOException::new)"),
+        ("explicit", "<Exception>orElseThrow(RuntimeException::new)"),
+        (
+            "checked-body",
+            "orElseThrow(() -> { throw new java.io.IOException(); })",
+        ),
+        (
+            "mixed",
+            "orElseThrow(() -> flag ? new Error() : new IllegalStateException())",
+        ),
+    ]:
+        yield invalid(
+            "infer-supplier-unhandled-" + name,
+            "unreported.exception.need.to.catch.or.throw",
+            f"void test(boolean flag) {{ java.util.Optional.empty().{invocation}; }}",
+        )
+    yield invalid(
+        "infer-supplier-nonthrowing-default",
+        "prob.found.req",
+        """
+        static <E extends Throwable> E make(java.util.function.Supplier<? extends E> factory) {
+            return factory.get();
+        }
+        void test() {
+            var failure = make(() -> null);
+            RuntimeException narrowed = failure;
+        }
         """,
     )

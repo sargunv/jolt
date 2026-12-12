@@ -16,7 +16,7 @@ use jolt_syntax::AstNode;
 
 use crate::{
     Node, Required, Result,
-    body::Body,
+    body::{Body, LambdaContext},
     declarations::{Implementation, Method},
     error,
     expression::invocation,
@@ -141,7 +141,16 @@ impl Symbols<'_> {
     }
 }
 
-enum Capture {
+/// Captures precede declared parameters. A local class used in the body
+/// may require a value that has no corresponding token in the lambda.
+pub(super) struct Captured<'s> {
+    pub name: &'s str,
+    pub ty: Ty,
+    pub source: Capture,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Capture {
     Local(usize),
     Enclosing(usize),
 }
@@ -180,12 +189,13 @@ impl<'s> Body<'s, '_, '_> {
         if self.is_static() {
             method.member.access |= access::STATIC;
         }
-        let locals = self.captures(expr, &mut method)?;
+        let locals = self.captures(expr)?;
         let annotations = self.lambda_parameters(expr, &sam.parameters, &mut method)?;
-        let args: String = method
-            .params
+        let args: String = locals
             .iter()
-            .map(|(_, ty, _)| ty.descriptor())
+            .map(|c| &c.ty)
+            .chain(method.params.iter().map(|(_, ty, _)| ty))
+            .map(Ty::descriptor)
             .collect();
         method.member.descriptor = format!("({args}){}", method.ret.descriptor());
 
@@ -196,30 +206,30 @@ impl<'s> Body<'s, '_, '_> {
             self.symbols,
             self.lambdas,
             self.initializing,
-            Some(self.captured_finals.unwrap_or(&self.finals)),
+            Some(LambdaContext {
+                captures: &locals,
+                infer_result: sam.result.infer_lambda_result(target),
+                finals: self.lambda_context.map_or(&self.finals, |c| c.finals),
+                early: self.early_receiver(),
+            }),
         );
         self.lambdas.depth -= 1;
         let (code, inferred) = body?;
         let mut code = code.at(at)?;
-        // Only resolution can tell whether e.g. an unqualified call uses
-        // this. Retaining an unused receiver can break serialization.
-        let mut captures = String::new();
-        if !self.is_static() {
-            if code.remove_unused_receiver() {
-                method.member.access |= access::STATIC;
-            } else {
-                self.load_this(at)?;
-                captures = format!("L{};", self.class.name);
-            }
-        }
-        for (capture, (_, ty, _)) in locals.into_iter().zip(&method.params) {
-            match capture {
-                Capture::Local(index) => self.code.load(ty.kind(), self.locals[index].slot),
+        let mut captures = self.capture_receiver(&mut code, &mut method, at)?;
+        for capture in locals {
+            match capture.source {
+                Capture::Local(index) => self.code.load(capture.ty.kind(), self.locals[index].slot),
                 Capture::Enclosing(index) => self.load_capture(index, at)?,
             }
-            captures.push_str(&ty.descriptor());
+            captures.push_str(&capture.ty.descriptor());
         }
-        let mut refinement = if let Some(result) = inferred.result {
+        // A null-only or abrupt supplier contributes no lower bound.
+        // Invocation inference defaults an open throws variable (§18.4).
+        let result = inferred
+            .result
+            .or_else(|| sam.result.exception_bound().then_some(Ty::Null));
+        let mut refinement = if let Some(result) = result {
             self.symbols
                 .refine_lambda_result(target, &sam.method, result, at)?
         } else {
@@ -243,6 +253,34 @@ impl<'s> Body<'s, '_, '_> {
             .methods
             .push((method.member, code, annotations));
         Ok(refinement)
+    }
+
+    /// Only resolution can tell whether an unqualified access uses an
+    /// instance. In an early construction context slot zero can hold the
+    /// enclosing instance, never the receiver under construction (§8.8.7).
+    fn capture_receiver(
+        &mut self,
+        code: &mut Code,
+        method: &mut Method<'s>,
+        at: Node<'_>,
+    ) -> Result<String> {
+        if self.is_static() || code.remove_unused_receiver() {
+            method.member.access |= access::STATIC;
+            return Ok(String::new());
+        }
+        if self.early_receiver() {
+            let outer = self.symbols.source[&self.class.name]
+                .enclosing_class
+                .clone()
+                .ok_or_else(|| error(at, "no enclosing instance"))?;
+            self.load_outer(&outer, at)?;
+            let descriptor = format!("L{outer};");
+            method.member.access |= access::STATIC;
+            method.member.descriptor.insert_str(1, &descriptor);
+            return Ok(descriptor);
+        }
+        self.load_this(at)?;
+        Ok(format!("L{};", self.class.name))
     }
 
     /// JLS §§18.2.5 and 18.4. Concrete throws clauses cover their own
@@ -283,11 +321,7 @@ impl<'s> Body<'s, '_, '_> {
 
     // Traverse lexical references in source order, including those needed
     // by nested lambdas. A field after a dot is never a local reference.
-    fn captures(
-        &mut self,
-        expr: j::LambdaExpression<'s>,
-        method: &mut Method<'s>,
-    ) -> Result<Vec<Capture>> {
+    fn captures(&mut self, expr: j::LambdaExpression<'s>) -> Result<Vec<Captured<'s>>> {
         let mut by_name: HashMap<_, _> = self
             .locals
             .iter()
@@ -301,7 +335,7 @@ impl<'s> Body<'s, '_, '_> {
             .captures
             .iter()
             .enumerate()
-            .filter(|(_, c)| c.constant.is_none())
+            .filter(|(_, c)| c.lexical && c.constant.is_none())
             .map(|(i, c)| (c.name.as_str(), i))
             .collect();
         let mut captured = Vec::new();
@@ -334,10 +368,11 @@ impl<'s> Body<'s, '_, '_> {
             }
             let Some(index) = by_name.get_mut(name) else {
                 if let Some(index) = enclosing.remove(name) {
-                    method
-                        .params
-                        .push((token, self.class.captures[index].ty.clone(), true));
-                    captured.push(Capture::Enclosing(index));
+                    captured.push(Captured {
+                        name,
+                        ty: self.class.captures[index].ty.clone(),
+                        source: Capture::Enclosing(index),
+                    });
                 }
                 continue;
             };
@@ -359,10 +394,57 @@ impl<'s> Body<'s, '_, '_> {
             }
             // Any subsequent write to this local also invalidates the capture.
             local.is_final = true;
-            method.params.push((token, local.ty.clone(), true));
-            captured.push(Capture::Local(index));
+            captured.push(Captured {
+                name,
+                ty: local.ty.clone(),
+                source: Capture::Local(index),
+            });
         }
+        self.forward_lambda_captures(expr, &mut by_name, &mut captured)?;
         Ok(captured)
+    }
+
+    fn forward_lambda_captures(
+        &self,
+        expr: j::LambdaExpression<'s>,
+        by_name: &mut HashMap<&str, Option<usize>>,
+        captured: &mut Vec<Captured<'s>>,
+    ) -> Result<()> {
+        if !self.symbols.local_types.has_bindings() {
+            return Ok(());
+        }
+        let mut remaining: HashMap<_, _> = self
+            .class
+            .captures
+            .iter()
+            .enumerate()
+            .map(|(i, c)| ((c.origin, c.name.as_str()), i))
+            .collect();
+        for value in captured.iter() {
+            if let Capture::Enclosing(index) = value.source {
+                let c = &self.class.captures[index];
+                remaining.remove(&(c.origin, c.name.as_str()));
+            }
+        }
+        self.forward_captures(expr.syntax(), None, |_, c| {
+            let (name, source) = if c.origin == self.class.header.node.id() {
+                let Some(index) = by_name.get_mut(c.name.as_str()).and_then(Option::take) else {
+                    return;
+                };
+                (self.locals[index].name, Capture::Local(index))
+            } else {
+                let Some(index) = remaining.remove(&(c.origin, c.name.as_str())) else {
+                    return;
+                };
+                // An indirect capture has no lexical use in this body.
+                ("_", Capture::Enclosing(index))
+            };
+            captured.push(Captured {
+                name,
+                source,
+                ty: c.ty.clone(),
+            });
+        })
     }
 
     fn lambda_parameters(
@@ -380,9 +462,6 @@ impl<'s> Body<'s, '_, '_> {
                 .ok_or_else(|| error(at, "too few lambda parameters"))?;
             let node = param.syntax();
             let name = param.name().at(node)?;
-            if name.kind() == K::UnderscoreKw.to_raw() {
-                return Err(unsupported(node, "unnamed lambda parameter"));
-            }
             let mut is_final = false;
             for modifier in param
                 .modifiers()
@@ -445,11 +524,22 @@ impl<'s> Body<'s, '_, '_> {
 
     pub(super) fn lambda_return(&mut self, value: j::Expression<'s>) -> Result<()> {
         let at = value.syntax();
-        if (self.method.ret.class_name() == Some("java/lang/Object")
-            || self.method.ret.has_open_argument())
+        if self.lambda_context.is_some_and(|c| c.infer_result)
             && !crate::expression::functional_operand(value)
         {
-            let ty = self.expr(value)?;
+            // A nested generic invocation can still need the upper bound
+            // as a target. Keep standalone branch joins for conditionals.
+            let mut operand = value;
+            while let j::Expression::ParenthesizedExpression(p) = operand {
+                operand = p.expression().at(p.syntax())?;
+            }
+            let ty = if self.method.ret.exception_bound()
+                && matches!(operand, j::Expression::MethodInvocationExpression(_))
+            {
+                self.operand(operand, Some(&self.method.ret))?.ty
+            } else {
+                self.expr(value)?
+            };
             if !self.symbols.convertible(&ty, &self.method.ret, at)? {
                 return Err(error(
                     at,
@@ -485,6 +575,7 @@ fn statement_expression(value: j::Expression<'_>) -> bool {
 /// Keep the erased declaration and instantiated types together. The JVM
 /// links the former, then adapts the implementation to the latter.
 struct Functional {
+    bounds: Vec<Vec<Ty>>,
     serializable: bool,
     markers: Vec<String>,
     bridges: Vec<String>,
@@ -516,21 +607,13 @@ impl Symbols<'_> {
         at: Node<'_>,
     ) -> Result<Functional> {
         let interface = target.class_name().at(at)?;
-        if method
-            .signature
-            .as_deref()
-            .is_some_and(|s| s.starts_with('<'))
-            && j::MethodReferenceExpression::cast(at).is_none()
-        {
-            if j::LambdaExpression::cast(at).is_none() {
-                return Err(unsupported(at, "overload with generic function type"));
-            }
-            return Err(error(at, "generic method cannot be a lambda target"));
-        }
         let ground = self.ground_functional(target, &method, at)?;
         let target = ground.as_ref().unwrap_or(target);
         let args = self.supertype_arguments(target, &owner, at)?;
-        let (parameters, result) = self.member_signature(&owner, &method, &args, at)?;
+        let ty = self.function_type(&owner, &method, &args, at)?;
+        if !ty.bounds.is_empty() && j::LambdaExpression::cast(at).is_some() {
+            return Err(error(at, "generic method cannot be a lambda target"));
+        }
         let throws = self.effective_throws(target, &owner, &method, vec![], at)?;
         Ok(Functional {
             serializable,
@@ -539,8 +622,9 @@ impl Symbols<'_> {
             throws,
             interface: interface.to_string(),
             method,
-            parameters,
-            result,
+            bounds: ty.bounds,
+            parameters: ty.parameters,
+            result: ty.result,
         })
     }
 

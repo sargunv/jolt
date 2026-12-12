@@ -7,11 +7,17 @@ use jolt_classpath::Constant;
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
 
-use super::{Arm, Cases};
+use super::{Arm, Cases, LabelTest};
 use crate::{
-    Node, Required, Result, body::Body, constants, error, feature, item, symbols::Symbols,
+    Node, Required, Result,
+    body::Body,
+    constants, error, feature, item,
+    patterns::{Component, Restriction},
+    symbols::Symbols,
     types::Ty,
 };
+
+mod exhaustiveness;
 
 /// Unguarded patterns indexed by array rank and erased class. Testing a
 /// candidate walks its ancestors once, regardless of the number of labels.
@@ -22,6 +28,9 @@ struct Coverage {
     // Deconstruction can cover every component without being an
     // unconditional type pattern. A following default is still legal.
     records: HashSet<String>,
+    enums: HashSet<String>,
+    partial: HashMap<Ty, Vec<Vec<Component>>>,
+    comparisons: usize,
 }
 
 impl Coverage {
@@ -42,7 +51,33 @@ impl Coverage {
         }
     }
 
+    fn include(
+        &mut self,
+        symbols: &mut Symbols<'_>,
+        selector: &Ty,
+        ty: Ty,
+        record: Option<Vec<Component>>,
+        at: Node<'_>,
+    ) -> Result<()> {
+        match record {
+            None if *selector == Ty::Null && self.covers(symbols, selector, at)? => {
+                return Err(error(at, "duplicate unconditional pattern"));
+            }
+            None => self.add(&ty),
+            Some(fields) if fields.iter().all(|c| c.restriction == Restriction::Any) => {
+                self.records.insert(ty.class_name().at(at)?.to_owned());
+            }
+            Some(fields) => self.partial.entry(ty).or_default().push(fields),
+        }
+        Ok(())
+    }
+
     fn covers(&self, symbols: &mut Symbols<'_>, ty: &Ty, at: Node<'_>) -> Result<bool> {
+        // The null type is a subtype of every reference type. Only a
+        // case null label actually matches a null value at run time.
+        if *ty == Ty::Null {
+            return Ok(!self.classes.is_empty() || !self.primitives.is_empty());
+        }
         let mut component = ty;
         let mut rank = 0;
         while let Ty::Array(inner) = component {
@@ -87,7 +122,10 @@ impl Coverage {
             if !seen.insert(name.clone()) {
                 continue;
             }
-            if self.records.contains(&name) || self.covers(symbols, &Ty::Class(name.clone()), at)? {
+            if self.records.contains(&name)
+                || self.enums.contains(&name)
+                || self.covers(symbols, &Ty::Class(name.clone()), at)?
+            {
                 continue;
             }
             let class = symbols.get(&name, at)?;
@@ -125,22 +163,68 @@ impl<'s> Body<'s, '_, '_> {
             );
             self.code.emit(Op::Pop);
         }
-        let patterns = std::mem::take(&mut cases.patterns);
+        let tests = std::mem::take(&mut cases.tests);
+        // The maps detect duplicate constants across the whole switch.
+        // Only the initial run can use one hash or integer dispatch.
+        for (_, test) in &tests {
+            match test {
+                LabelTest::Integer(value, _) => {
+                    cases.integers.remove(value);
+                }
+                LabelTest::String(value, _) => {
+                    cases.names.remove(value);
+                }
+                _ => (),
+            }
+        }
         let default = cases.default.is_some();
-        let all_variants = cases
-            .variants
-            .as_ref()
-            .is_some_and(|v| v.len() == cases.names.len());
+        let mut coverage = Coverage::default();
+        for (owner, labels) in cases.enums.drain() {
+            if labels.complete() {
+                coverage.enums.insert(owner);
+            }
+        }
         if !cases.names.is_empty() || !cases.integers.is_empty() {
             let next = self.code.label();
             self.code.load(Kind::Ref, slot);
             self.dispatch(ty, cases, next, at)?;
             self.code.bind(next);
         }
-        let mut coverage = Coverage::default();
-        for (index, case) in patterns {
+        for (index, test) in tests {
             let arm = &mut entries[index];
-            self.pattern_label(ty, slot, case, arm, &mut coverage)?;
+            match test {
+                LabelTest::Pattern(case) => {
+                    self.pattern_label(ty, slot, case, arm, &mut coverage)?;
+                }
+                LabelTest::Integer(_, at) | LabelTest::String(_, at)
+                    if coverage.covers(self.symbols, ty, at)? =>
+                {
+                    return Err(error(at, "constant dominated by an earlier case"));
+                }
+                LabelTest::Integer(value, _) => {
+                    self.code.load(Kind::Ref, slot);
+                    ty.unbox(&mut self.code);
+                    self.code.constant(jolt_classfile::Constant::Int(value));
+                    self.code.jump(Condition::IntEq, arm.label);
+                }
+                LabelTest::String(value, _) => {
+                    self.code.load(Kind::Ref, slot);
+                    self.code.constant(jolt_classfile::Constant::Utf16(value));
+                    self.code.invoke(
+                        Invoke::Virtual,
+                        "java/lang/String",
+                        "equals",
+                        "(Ljava/lang/Object;)Z",
+                    );
+                    self.code.jump(Condition::Ne, arm.label);
+                }
+                LabelTest::Variant { owner, name, at } => {
+                    if coverage.covers(self.symbols, &Ty::Class(owner.clone()), at)? {
+                        return Err(error(at, "enum constant dominated by an earlier case"));
+                    }
+                    self.test_variant(slot, &owner, name, arm.label);
+                }
+            }
         }
         self.code.goto(fallback);
         if coverage.covers(self.symbols, ty, at)? {
@@ -150,7 +234,7 @@ impl<'s> Body<'s, '_, '_> {
                     "unconditional pattern and default label in switch",
                 ));
             }
-        } else if !default && !all_variants && !coverage.covers_permitted(self.symbols, ty, at)? {
+        } else if !default && !coverage.exhaustive(self.symbols, ty, at)? {
             return Err(error(at, "non-exhaustive switch"));
         }
         Ok(())
@@ -165,14 +249,23 @@ impl<'s> Body<'s, '_, '_> {
         coverage: &mut Coverage,
     ) -> Result<()> {
         let at = case.syntax();
-        let grouped = if let j::SwitchEntrySyntax::SwitchBlockStatementGroup(group) = arm.entry {
-            group
-                .labels()
-                .at(at)?
-                .elements()
-                .filter_map(item)
-                .nth(1)
-                .is_some()
+        let group = match arm.entry {
+            j::SwitchEntrySyntax::SwitchBlockStatementGroup(group) => Some(group),
+            _ => None,
+        };
+        // Trailing labels have no statements in which a binding could
+        // be used. They may share the exit even when they bind names.
+        let trailing =
+            group.is_some_and(|g| g.statements().is_none_or(|s| s.elements().next().is_none()));
+        let grouped = if let Some(group) = group {
+            !trailing
+                && group
+                    .labels()
+                    .at(at)?
+                    .elements()
+                    .filter_map(item)
+                    .nth(1)
+                    .is_some()
         } else {
             false
         };
@@ -198,8 +291,8 @@ impl<'s> Body<'s, '_, '_> {
                     (self.test_pattern(selector, slot, pattern, next)?, None)
                 }
                 j::Pattern::RecordPattern(pattern) => {
-                    let (ty, complete) = self.test_record(selector, slot, pattern, next)?;
-                    (ty, Some(complete))
+                    let (ty, fields) = self.test_record(selector, slot, pattern, next)?;
+                    (ty, Some(fields))
                 }
                 _ => return Err(feature(at)),
             };
@@ -210,7 +303,7 @@ impl<'s> Body<'s, '_, '_> {
                 ));
             }
             if coverage.covers(self.symbols, &ty, at)?
-                || record.is_some() && coverage.records.contains(ty.class_name().at(at)?)
+                || coverage.dominates_record(self.symbols, &ty, record.as_deref(), at)?
             {
                 return Err(error(at, "pattern dominated by an earlier case"));
             }
@@ -225,13 +318,7 @@ impl<'s> Body<'s, '_, '_> {
                 };
             }
             if unconditional {
-                match record {
-                    None => coverage.add(&ty),
-                    Some(true) => {
-                        coverage.records.insert(ty.class_name().at(at)?.to_owned());
-                    }
-                    Some(false) => (),
-                }
+                coverage.include(self.symbols, selector, ty, record, at)?;
             }
             if more {
                 self.code.goto(matched);
@@ -247,7 +334,11 @@ impl<'s> Body<'s, '_, '_> {
         if grouped && self.locals.len() != base {
             return Err(error(at, "cannot share a switch arm with a guard binding"));
         }
-        arm.bindings = self.locals.split_off(base);
+        if trailing {
+            self.locals.truncate(base);
+        } else {
+            arm.bindings = self.locals.split_off(base);
+        }
         self.code.goto(arm.label);
         self.code.bind(miss);
         Ok(())

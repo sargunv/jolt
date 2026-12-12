@@ -7,6 +7,17 @@ impl Symbols<'_> {
     /// A repeated lower bound in method inference and the arms of a
     /// standalone conditional both require a common reference type.
     pub(crate) fn join_reference(&mut self, left: &Ty, right: &Ty, at: Node<'_>) -> Result<Ty> {
+        self.join(left, right, at, 0, &mut 16)
+    }
+
+    fn join(
+        &mut self,
+        left: &Ty,
+        right: &Ty,
+        at: Node<'_>,
+        depth: u8,
+        budget: &mut u8,
+    ) -> Result<Ty> {
         if self.widening(left, right, at, false)? {
             return Ok(right.clone());
         }
@@ -17,7 +28,7 @@ impl Symbols<'_> {
             && x.kind() == Kind::Ref
             && y.kind() == Kind::Ref
         {
-            return Ok(Ty::Array(Box::new(self.join_reference(x, y, at)?)));
+            return Ok(Ty::Array(Box::new(self.join(x, y, at, depth, budget)?)));
         }
 
         // Compute the minimal erased candidates before projecting any
@@ -41,7 +52,7 @@ impl Symbols<'_> {
         candidates.sort_unstable();
         let mut bounds = Vec::with_capacity(candidates.len());
         for (_, name) in candidates {
-            let bound = self.common_parameterization(left, right, name, at)?;
+            let bound = self.common_parameterization(left, right, name, at, depth, budget)?;
             bounds.push(bound);
         }
         if bounds.is_empty() {
@@ -81,6 +92,8 @@ impl Symbols<'_> {
         right: &Ty,
         name: &str,
         at: Node<'_>,
+        depth: u8,
+        budget: &mut u8,
     ) -> Result<Ty> {
         if !self
             .get(name, at)?
@@ -95,14 +108,26 @@ impl Symbols<'_> {
         if a.is_empty() || b.is_empty() {
             return Ok(Ty::Class(name.into()));
         }
-        // Preserve equal arguments. For differing arguments use an
-        // unbounded wildcard rather than expanding recursive supertypes
-        // indefinitely (Integer and Long both implement Comparable<Self>).
-        let args = a
-            .into_iter()
-            .zip(b)
-            .map(|(x, y)| if x == y { x } else { Ty::Wildcard })
-            .collect();
+        // lcta(A, B) = ? extends lub(A, B). F-bounds can feed the
+        // same pair back through Comparable<Self>. Widen to ? beyond
+        // two nested projections or sixteen branches per source join.
+        let mut args = Vec::with_capacity(a.len());
+        for (x, y) in a.into_iter().zip(b) {
+            let argument = if x == y {
+                x
+            } else if depth >= 2 || *budget == 0 {
+                Ty::Wildcard
+            } else {
+                *budget -= 1;
+                let upper = self.join(&x.read_type(), &y.read_type(), at, depth + 1, budget)?;
+                if matches!(&upper, Ty::Class(name) if name == "java/lang/Object") {
+                    Ty::Wildcard
+                } else {
+                    Ty::Extends(Box::new(upper))
+                }
+            };
+            args.push(argument);
+        }
         Ok(Ty::Applied(name.into(), args))
     }
 }

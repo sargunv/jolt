@@ -4,6 +4,7 @@ from cases import Case
 
 
 def annotations():
+    yield from annotation_resolution()
     yield Case(
         "annotation-lambda",
         {
@@ -667,3 +668,159 @@ def annotations():
         ),
     ]:
         yield Case("annotation-" + name, {"Bad.java": src}, None, reason)
+
+
+def annotation_resolution():
+    yield Case(
+        "annotation-static-application",
+        {
+            "Main.java": """
+                import java.lang.annotation.*;
+                import java.util.Map;
+                @Target(ElementType.TYPE_USE)
+                @Retention(RetentionPolicy.RUNTIME)
+                @interface Tag { int value(); }
+                @Target({ElementType.FIELD, ElementType.TYPE_USE})
+                @interface Both {}
+                class Outer<T> {
+                    static class Member<U> { class Child {} }
+                }
+                class Main {
+                    @Both Map<String, String>.@Tag(1) Entry<@Tag(2) String, Integer> entry;
+                    Outer<String>.@Tag(3) Member<Long>.@Tag(4) Child child;
+                }
+            """
+        },
+        main="Client",
+        client="""
+            import java.lang.reflect.*;
+            public class Client {
+                public static void main(String[] args) throws Exception {
+                    var entry = (AnnotatedParameterizedType)
+                        Main.class.getDeclaredField("entry").getAnnotatedType();
+                    System.out.println(entry.getAnnotation(Tag.class).value());
+                    var key = entry.getAnnotatedActualTypeArguments()[0];
+                    System.out.println(key.getAnnotation(Tag.class).value());
+                    var child = Main.class.getDeclaredField("child").getAnnotatedType();
+                    System.out.println(child.getAnnotatedOwnerType().getAnnotation(Tag.class).value());
+                    System.out.println(child.getAnnotation(Tag.class).value());
+                }
+            }
+        """,
+    )
+    for name, reason, annotation, members in [
+        (
+            "empty",
+            "invalid.repeatable.annotation",
+            "@Repeatable",
+            "Tag[] value();",
+        ),
+        (
+            "no-value",
+            "invalid.repeatable.annotation.no.value",
+            "@Repeatable(Tags.class)",
+            "Tag[] tags();",
+        ),
+        (
+            "missing-default",
+            "duplicate.annotation.invalid.repeated",
+            "@Repeatable(Tags.class)",
+            "Tag[] value(); int n();",
+        ),
+        (
+            "scalar",
+            "invalid.repeatable.annotation.value.return",
+            "@Repeatable(Tags.class)",
+            "Tag value();",
+        ),
+    ]:
+        yield Case(
+            "annotation-repeated-" + name,
+            {
+                "Bad.java": f"""
+                    import java.lang.annotation.*;
+                    {annotation}
+                    @interface Tag {{}}
+                    @interface Tags {{ {members} }}
+                    @Tag
+                    @Deprecated
+                    @Tag
+                    class Bad {{}}
+                """
+            },
+            None,
+            reason,
+        )
+    for name, reason, body in [
+        (
+            "unannotated-static",
+            "cant.select.static.class.from.param.type",
+            "Map<String, Integer>.Entry<String, Integer> value;",
+        ),
+        (
+            "raw-static",
+            "cant.select.static.class.from.param.type",
+            "Map<String, Integer>.@Use Entry value;",
+        ),
+        (
+            "annotated-qualifier",
+            "type.annotation.inadmissible",
+            "@Use Map<String, String>.@Use Entry<String, String> value;",
+        ),
+        (
+            "source-qualifier",
+            "type.annotation.inadmissible",
+            """@Target(ElementType.TYPE_USE) @Retention(RetentionPolicy.SOURCE) @interface Gone {}
+                    @Gone Map<String, String>.@Use Entry<String, String> value;""",
+        ),
+        (
+            "annotated-package",
+            "cant.resolve.location",
+            "java.@Use lang.String value;",
+        ),
+        (
+            "package-in-argument",
+            "cant.resolve.location",
+            """@Use java.lang.String field;
+                    java.util.List<@Use java.lang.String> values;""",
+        ),
+        (
+            "anonymous-supertype",
+            "annotation.type.not.applicable.to.type",
+            """Object array = new @Declaration int[1];
+                    Object anonymous = new @Declaration Object() {};""",
+        ),
+        (
+            "instance-before-method",
+            "duplicate.annotation.missing.container",
+            """Object first = new @Use @Use Object();
+                    Object method() { return new @Use @Use Object(); }""",
+        ),
+        (
+            "literal",
+            "no.annotations.on.dot.class",
+            """Object first = @Use String.class;
+                    Object second = @Use int.class;""",
+        ),
+        (
+            "literal-array",
+            "no.annotations.on.dot.class",
+            "Object value = String @Use [].class;",
+        ),
+    ]:
+        yield Case(
+            "annotation-" + name,
+            {
+                "Bad.java": f"""
+                    import java.lang.annotation.*;
+                    import java.util.Map;
+                    @Target(ElementType.TYPE_USE) @interface Use {{}}
+                    @interface Declaration {{}}
+                    class Bad {{
+                        {body}
+                    }}
+                """
+            },
+            None,
+            reason,
+        )

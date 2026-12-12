@@ -194,7 +194,7 @@ pub(super) fn expression(body: &mut Body<'_, '_, '_>, expr: E<'_>) -> Result<Opt
         index: None,
         // An instance constant still denotes a forbidden receiver when
         // read before the constructor invocation (JLS §8.8.7.1).
-        is_static: body.is_static() || body.before_super,
+        is_static: body.is_static() || body.early_receiver(),
     };
     let mut eval = Eval {
         symbols: body.symbols,
@@ -279,7 +279,8 @@ impl Eval<'_, '_> {
                 if let Some(local) = self.locals.iter().rev().find(|l| l.name == name) {
                     return Some((local.ty.clone(), local.constant.clone()?));
                 }
-                if let Some(c) = scope.class.captures.iter().find(|c| c.name == name) {
+                if let Some(index) = scope.class.lexical_capture(name) {
+                    let c = &scope.class.captures[index];
                     return Some((c.ty.clone(), c.constant.clone()?));
                 }
                 if scope

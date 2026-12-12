@@ -118,7 +118,7 @@ impl<'s> Body<'s, '_, '_> {
     pub(super) fn local_enclosing_instance(&self) -> Option<String> {
         if self.is_static() {
             None
-        } else if self.before_super {
+        } else if self.early_receiver() {
             self.symbols.source[&self.class.name]
                 .enclosing_class
                 .clone()
@@ -350,6 +350,13 @@ impl<'s> Body<'s, '_, '_> {
         let c = &self.class.captures[index];
         if let Some(value) = &c.constant {
             self.code.constant(literals::constant(value));
+        } else if let Some(context) = self.lambda_context
+            && let Some(slot) = context
+                .captures
+                .iter()
+                .position(|c| c.source == crate::lambda::Capture::Enclosing(index))
+        {
+            self.code.load(c.ty.kind(), self.locals[slot].slot);
         } else if self.before_super {
             let offset: u16 = self.class.captures[..index]
                 .iter()

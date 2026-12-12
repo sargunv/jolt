@@ -5,7 +5,7 @@ use crate::{
     body::Body,
     declarations::{Declaration, Method},
     error, feature, item,
-    symbols::{Symbols, qualified},
+    symbols::{Resolved, Symbols, qualified},
     types::Ty,
     unsupported,
 };
@@ -15,11 +15,20 @@ use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
 use std::collections::{HashMap, HashSet};
 
-/// JVM protected access belongs to the subclass, even when the caller
-/// shares its nest (JVMS §5.4.4). Forward from a private nestmate method.
+/// Only the subclass can issue invokespecial on its superclass or access
+/// protected members across packages (JVMS §§4.10.1.9, 5.4.4). Forward
+/// through a private static method on the enclosing subclass.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Access {
+    Call,
+    Super,
+    Read,
+    Write,
+}
+
 pub(super) struct Accessors {
     reserved: HashSet<String>,
-    methods: HashMap<(String, String), usize>,
+    methods: HashMap<(Access, String, String, String), usize>,
     emitted: Vec<(String, String, Code)>,
     next: usize,
 }
@@ -38,13 +47,15 @@ impl Accessors {
 }
 
 impl Symbols<'_> {
-    pub(super) fn invoke_protected(
+    pub(super) fn access_outer(
         &mut self,
         owner: &str,
-        method: &Member,
+        target: &Resolved,
+        op: Access,
         code: &mut Code,
         at: Node<'_>,
     ) -> Result<()> {
+        let member = &target.member;
         let accessors = self
             .accessors
             .entry(owner.into())
@@ -59,7 +70,12 @@ impl Symbols<'_> {
                 emitted: vec![],
                 next: 0,
             });
-        let key = (method.name.clone(), method.descriptor.clone());
+        let key = (
+            op,
+            target.owner.clone(),
+            member.name.clone(),
+            member.descriptor.clone(),
+        );
         let index = if let Some(&index) = accessors.methods.get(&key) {
             index
         } else {
@@ -70,13 +86,16 @@ impl Symbols<'_> {
                     break candidate;
                 }
             };
-            let mut descriptor = method.descriptor.clone();
-            let dispatch = if method.access & access::STATIC != 0 {
-                Invoke::Static
-            } else {
-                descriptor.insert_str(1, &format!("L{owner};"));
-                Invoke::Virtual
+            let is_static = member.access & access::STATIC != 0;
+            let value = &member.descriptor;
+            let mut descriptor = match op {
+                Access::Call | Access::Super => value.clone(),
+                Access::Read => format!("(){value}"),
+                Access::Write => format!("({value})V"),
             };
+            if !is_static {
+                descriptor.insert_str(1, &format!("L{owner};"));
+            }
             let mut body = Code::new();
             let (params, result) = Ty::method(&descriptor, at)?;
             let mut slot = 0;
@@ -84,7 +103,27 @@ impl Symbols<'_> {
                 body.load(param.kind(), slot);
                 slot += 1 + u16::from(param.wide());
             }
-            body.invoke(dispatch, owner, &method.name, &method.descriptor);
+            match op {
+                Access::Call | Access::Super => {
+                    let dispatch = if is_static {
+                        Invoke::Static
+                    } else if op == Access::Super {
+                        Invoke::Special
+                    } else {
+                        Invoke::Virtual
+                    };
+                    body.invoke(dispatch, &target.owner, &member.name, value);
+                }
+                Access::Read | Access::Write => {
+                    let field = match (op == Access::Read, is_static) {
+                        (true, true) => Field::GetStatic,
+                        (true, false) => Field::GetField,
+                        (false, true) => Field::PutStatic,
+                        (false, false) => Field::PutField,
+                    };
+                    body.field(field, &target.owner, &member.name, value);
+                }
+            }
             body.return_value(result.kind());
             let index = accessors.emitted.len();
             accessors.methods.insert(key, index);
@@ -103,6 +142,8 @@ impl Symbols<'_> {
 pub(super) struct Nest {
     host: String,
     pub owner: String,
+    /// An unqualified inner superclass uses the lexical enclosing type.
+    pub lexical_super: bool,
     capture: Option<Capture>,
 }
 
@@ -124,6 +165,7 @@ impl Symbols<'_> {
             Nest {
                 owner: owner.into(),
                 host: self.nest_host(owner).into(),
+                lexical_super: false,
                 capture: None,
             },
         );
@@ -156,8 +198,12 @@ impl Symbols<'_> {
                 m.member.descriptor.insert_str(1, &descriptor);
             }
         }
+        // In a constructor prologue the captured instance can skip the
+        // uninitialized receiver. Its field is named for the actual owner,
+        // while descendants count the intervening lexical class too.
+        let lexical_level = self.instance_depth(&self.nests[name].owner);
         self.nests.get_mut(name).unwrap().capture = Some(Capture {
-            level,
+            level: lexical_level,
             field,
             retained: false,
         });
@@ -365,8 +411,10 @@ impl<'s> Body<'s, '_, '_> {
             return Err(error(at, "instance member in static context"));
         }
         let mut current = self.class.name.as_str();
-        if self.method.member.name == "<init>" && self.initializing.is_none() {
-            self.code.load(Kind::Ref, 1);
+        let constructor = self.method.member.name == "<init>" && self.initializing.is_none();
+        if constructor || self.early_receiver() {
+            // Slot 1 in a constructor, slot 0 in its static lambda body.
+            self.code.load(Kind::Ref, u16::from(constructor));
             current = self.symbols.source[current]
                 .enclosing_class
                 .as_deref()
@@ -493,7 +541,11 @@ impl<'s> Body<'s, '_, '_> {
             }
             if self.class.name != owner {
                 self.load_outer(&owner, at)?;
-                return Err(unsupported(at, "superclass member of an enclosing class"));
+                let parent = self.symbols.source[&owner].super_name.clone().at(at)?;
+                return Ok(Receiver::OuterSuper {
+                    outer: owner,
+                    parent,
+                });
             }
         } else if self.class.header.flags & access::INTERFACE != 0 {
             return Err(error(at, "interface requires a qualified super invocation"));

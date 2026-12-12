@@ -142,6 +142,7 @@ def integration():
     from module_cases import module_cases
     from record_cases import record_cases
     from sealed_cases import sealed_cases
+    from switch_cases import switch_cases
 
     yield from annotations()
     yield from cast_cases()
@@ -155,6 +156,7 @@ def integration():
     yield from module_cases()
     yield from record_cases()
     yield from sealed_cases()
+    yield from switch_cases()
     yield from deconstruction()
     yield from lambda_cases()
     yield from functional_cases()
@@ -964,6 +966,102 @@ def deconstruction():
             };
         }
         """,
+    )
+    variants = """
+        sealed interface Bit permits On, Off {}
+        record On() implements Bit {}
+        record Off() implements Bit {}
+        record Pair(Bit a, Bit b) {}
+        record Packet(Pair bits) {}
+    """
+    yield program(
+        "deconstruct-product",
+        """
+        for (Bit a : new Bit[]{new On(), new Off(), null}) {
+            for (Bit b : new Bit[]{new On(), new Off()}) {
+                System.out.println(decode(new Packet(new Pair(a, b))));
+            }
+        }
+        System.out.println(decode(new Packet(null)));
+        """,
+        variants
+        + """
+        static int decode(Packet packet) {
+            try {
+                return switch (packet) {
+                    case Packet(Pair(On a, On b)) -> 3;
+                    case Packet(Pair(On a, Off b)) -> 2;
+                    case Packet(Pair(Off a, On b)) -> 1;
+                    case Packet(Pair(Off a, Off b)) -> 0;
+                };
+            } catch (MatchException e) { return -1; }
+        }
+        """,
+    )
+    for name, last in [
+        ("missing", ""),
+        ("guard", "case Packet(Pair(Off a, Off b)) when flag -> 0;"),
+    ]:
+        yield invalid(
+            "deconstruct-incomplete-" + name,
+            "not.exhaustive",
+            variants
+            + """
+            int decode(Packet packet, boolean flag) {
+                return switch (packet) {
+                    case Packet(Pair(On a, On b)) -> 3;
+                    case Packet(Pair(On a, Off b)) -> 2;
+                    case Packet(Pair(Off a, On b)) -> 1;
+            """
+            + last
+            + "}; }",
+        )
+    yield invalid(
+        "deconstruct-dominated-nested",
+        "pattern.dominated",
+        """
+        record Data(Object value) {}
+        record Row(Data item) {}
+        int read(Row row) {
+            return switch (row) {
+                case Row(Data(CharSequence s)) -> 1;
+                case Row(Data(String s)) -> 2;
+                default -> 3;
+            };
+        }
+        """,
+    )
+    yield program(
+        "deconstruct-sealed-generic",
+        """
+        System.out.println(value(new Some<>("present"), "missing"));
+        System.out.println(value(new None<>(), "missing"));
+        System.out.println(length(new Some<>(new Some<>("nested"))));
+        inspect(new Some<>(new StringBuilder("builder")));
+        inspect(new Some<>(42));
+        """,
+        """
+        sealed interface Option<E> permits Some, None {}
+        record Some<V>(V element) implements Option<V> {}
+        record None<V>() implements Option<V> {}
+        static <T> T value(Option<T> input, T fallback) {
+            return switch (input) {
+                case Some(T v) -> v;
+                case None<T> _ -> fallback;
+            };
+        }
+        static int length(Option<Option<String>> input) {
+            return input instanceof Some(Some(var s)) ? s.length() : 0;
+        }
+        static void inspect(Option<? super String> input) {
+            if (input instanceof Some(var v)) System.out.println(v);
+        }
+        """,
+    )
+    yield invalid(
+        "deconstruct-diamond-equality",
+        "prob.found.req",
+        "record Box<E>(java.util.List<E> xs) {} void test(java.util.List<Integer> xs) { Box<? super String> x = new Box<>(xs); }",
     )
     for name, pattern, code in [
         ("arity", "P(int x)", "incorrect.number.of.nested.patterns"),

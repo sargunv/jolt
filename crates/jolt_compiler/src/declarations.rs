@@ -19,6 +19,7 @@ pub(super) struct Lexical {
     names: HashMap<TokenId, String>,
     /// Only walk a signature for type paths if the parse contains annotations there.
     pub annotated: HashSet<NodeId>,
+    pub checks: crate::annotations::Checks,
 }
 
 pub(super) struct Unit<'s> {
@@ -64,17 +65,24 @@ impl Lexical {
             lines: LineIndex::new(&source.text),
             names: HashMap::new(),
             annotated: HashSet::new(),
+            checks: crate::annotations::Checks::default(),
         };
         for token in parse.syntax().tokens() {
             if token.kind() == j::JavaSyntaxKind::Identifier.to_raw()
                 && let std::borrow::Cow::Owned(name) = j::lexical_text(token)
             {
                 lexical.names.insert(token.id(), name);
+            } else if token.kind() == j::JavaSyntaxKind::UnderscoreKw.to_raw() {
+                check_unnamed(token.parent())?;
+                if token.text() != "_" {
+                    lexical.names.insert(token.id(), "_".into());
+                }
             } else if token.kind() == j::JavaSyntaxKind::At.to_raw()
                 && let Some(ann) = j::Annotation::cast(token.parent())
                 && let Some(owner) = crate::annotations::check_site(ann)?
             {
                 lexical.annotated.insert(owner);
+                lexical.checks.record(ann, owner)?;
             }
         }
         Ok(lexical)
@@ -85,6 +93,30 @@ impl Lexical {
             .get(&token.id())
             .map_or_else(|| token.text(), String::as_str)
     }
+}
+
+/// The grammar shares declarators between named and unnamed variables.
+/// An underscore takes no array suffix. Brackets on the type itself are
+/// legal (JLS §10.2), and only lambda parameters may omit a formal name.
+fn check_unnamed(at: Node<'_>) -> Result<()> {
+    if j::FormalParameter::cast(at).is_some() {
+        return Err(error(
+            at,
+            "method and constructor parameters require a name",
+        ));
+    }
+    if at
+        .children()
+        .any(|e| e.as_node().and_then(j::ArrayDimensions::cast).is_some())
+    {
+        return Err(error(at, "array brackets must precede an unnamed variable"));
+    }
+    if let Some(v) = j::VariableDeclarator::cast(at)
+        && v.initializer().is_none()
+    {
+        return Err(error(at, "an unnamed variable needs an initializer"));
+    }
+    Ok(())
 }
 
 impl<'s> Unit<'s> {
@@ -899,7 +931,17 @@ impl<'s> Declaration<'s> {
         let mut class = symbols.source[&self.name].clone();
         let parent = if let Some(ext) = h.parent {
             let mut types = ext.types().at(h.node)?.elements().filter_map(item);
-            let ty = symbols.ty(self.unit, types.next().at(h.node)?)?;
+            let syntax = types.next().at(h.node)?;
+            let ty = symbols.ty(self.unit, syntax)?;
+            if ty.enclosing_type().is_some()
+                && let Some(nest) = symbols.nests.get_mut(&self.name)
+                && let j::Type::ClassType(c) = syntax
+            {
+                let mut parts = c.segments().at(h.node)?.elements().filter_map(item);
+                let first = parts.next().at(h.node)?;
+                nest.lexical_super =
+                    parts.next().is_none() && !qualified(first.name().at(h.node)?).contains('/');
+            }
             let owner = ty
                 .class_name()
                 .ok_or_else(|| error(h.node, "expected superclass"))?;
@@ -929,7 +971,15 @@ impl<'s> Declaration<'s> {
         } else {
             Ty::Class(self.parent.clone())
         };
-        let mut generic = class.signature.is_some() || !matches!(parent, Ty::Class(_));
+        // A local superclass can have a parameterized enclosing instance
+        // even though its JVM signature uses the simple binary class name.
+        let mut generic = class.signature.is_some()
+            || !matches!(parent, Ty::Class(_))
+            || (symbols.local_types.get(&self.parent).is_some()
+                && symbols.source[&self.parent]
+                    .enclosing_class
+                    .as_deref()
+                    .is_some_and(|outer| !matches!(symbols.implicit_type(outer), Ty::Class(_))));
         let mut variables = Vec::new();
         let mut signature =
             crate::generics::prefix(h.node, Some((symbols, self.unit)), Some(&mut variables))?;
@@ -1183,13 +1233,26 @@ impl<'s> Declaration<'s> {
         let owner = if method.member.name == "<init>" {
             let enclosing = std::iter::successors(self.header.node.parent(), |n| n.parent())
                 .find_map(|n| self.unit.declared_name(n));
-            if !self.is_inner || qualifier.is_none() || qualifier != enclosing {
+            if qualifier.is_none() || qualifier != enclosing {
                 return Err(error(at, "expected enclosing instance receiver"));
             }
-            symbols.source[&self.name]
-                .enclosing_class
-                .as_deref()
-                .at(at)?
+            // A local class in a constructor prologue names its lexical
+            // owner here even though it cannot capture the uninitialized
+            // instance. Its descriptor may have no enclosing parameter.
+            if let Some(local) = symbols.local_types.get(&self.name)
+                && self.header.source_flags & a::STATIC == 0
+                && local
+                    .method
+                    .as_ref()
+                    .is_some_and(|(name, _)| name == "<init>")
+            {
+                &local.owner
+            } else {
+                symbols.source[&self.name]
+                    .enclosing_class
+                    .as_deref()
+                    .ok_or_else(|| error(at, "expected enclosing instance receiver"))?
+            }
         } else {
             if qualifier.is_some() {
                 return Err(error(at, "unexpected receiver qualifier"));

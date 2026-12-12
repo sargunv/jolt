@@ -11,7 +11,7 @@ use crate::{
 use jolt_classfile::{Code, Invoke, Kind, Op, access as a};
 use jolt_classpath::Member;
 use jolt_java_syntax as j;
-use jolt_syntax::AstNode;
+use jolt_syntax::{AstNode, TextSize};
 use std::collections::{HashMap, HashSet};
 
 struct SuperCall {
@@ -29,6 +29,8 @@ pub(super) struct Enclosing {
 #[derive(Clone)]
 pub(super) struct Capture {
     pub name: String,
+    /// A value forwarded to another constructor may be shadowed here.
+    pub lexical: bool,
     pub field: String,
     pub ty: Ty,
     pub origin: jolt_syntax::NodeId,
@@ -42,6 +44,12 @@ pub(super) struct Sites {
 }
 
 impl Declaration<'_> {
+    pub(super) fn lexical_capture(&self, name: &str) -> Option<usize> {
+        self.captures
+            .iter()
+            .position(|c| c.lexical && c.name == name)
+    }
+
     pub(super) fn check_capture_fields(&self, fields: &[Member]) -> Result<()> {
         for c in &self.captures {
             if c.constant.is_none()
@@ -243,6 +251,7 @@ impl<'s> Body<'s, '_, '_> {
         at: crate::Node<'_>,
     ) -> Result<u16> {
         let parent = allocated.class_name().at(at)?;
+        let early = self.early_receiver();
         let supertype = self.symbols.get(parent, at)?;
         if !supertype.permitted_subclasses.is_empty() {
             return Err(error(at, "anonymous class cannot extend a sealed type"));
@@ -251,7 +260,7 @@ impl<'s> Body<'s, '_, '_> {
         // An anonymous subclass still needs the same implicit qualifier
         // as a direct new-expression. It cannot bypass the uninitialized
         // receiver by using another enclosing subtype further out.
-        if self.before_super
+        if early
             && !qualified
             && let Some(outer) = supertype.enclosing_class.clone()
             && self
@@ -487,9 +496,15 @@ impl<'s> Body<'s, '_, '_> {
         base: &str,
     ) -> Result<Vec<Capture>> {
         let body = decl.header.members;
-        let mut result = Vec::new();
+        let mut direct = Vec::new();
         let mut names: HashSet<_> = self.locals.iter().map(|l| l.name).collect();
-        names.extend(self.class.captures.iter().map(|c| c.name.as_str()));
+        names.extend(
+            self.class
+                .captures
+                .iter()
+                .filter(|c| c.lexical)
+                .map(|c| c.name.as_str()),
+        );
         for name in decl.field_sites.keys() {
             names.remove(name);
         }
@@ -534,26 +549,47 @@ impl<'s> Body<'s, '_, '_> {
                     ));
                 }
                 local.is_final = true;
-                result.push(Capture {
-                    name: local.name.into(),
-                    field: format!("val${}", local.name),
-                    ty: local.ty.clone(),
-                    origin: self.class.header.node.id(),
-                    constant: local.constant.clone(),
-                });
-            } else if let Some(c) = self.class.captures.iter().find(|c| c.name == name) {
-                result.push(c.clone());
+                direct.push((
+                    t.text_range().start(),
+                    Capture {
+                        name: local.name.into(),
+                        lexical: true,
+                        field: format!("val${}", local.name),
+                        ty: local.ty.clone(),
+                        origin: self.class.header.node.id(),
+                        constant: local.constant.clone(),
+                    },
+                ));
+            } else if let Some(index) = self.class.lexical_capture(name) {
+                direct.push((t.text_range().start(), self.class.captures[index].clone()));
             }
         }
-        self.forward_captures(body, base, &mut result)?;
-        Ok(result)
+        // Both traversals follow source order. Merge only when a local
+        // constructor actually requires additional values.
+        let mut merged = CaptureOrder::default();
+        let mut direct = direct.into_iter().peekable();
+        self.forward_captures(body, Some(base), |site, capture| {
+            while let Some((_, value)) = direct.next_if(|(at, _)| *at < site) {
+                merged.insert(value);
+            }
+            let mut inherited = capture.clone();
+            inherited.lexical = false;
+            merged.insert(inherited);
+        })?;
+        if merged.values.is_empty() {
+            return Ok(direct.map(|(_, value)| value).collect());
+        }
+        for (_, value) in direct {
+            merged.insert(value);
+        }
+        Ok(merged.values)
     }
 
-    fn forward_captures(
-        &self,
+    pub(super) fn forward_captures<'a>(
+        &'a self,
         body: crate::Node<'_>,
-        base: &str,
-        result: &mut Vec<Capture>,
+        base: Option<&str>,
+        mut visit: impl FnMut(TextSize, &'a Capture),
     ) -> Result<()> {
         if !self.symbols.local_types.has_bindings() {
             return Ok(());
@@ -561,33 +597,22 @@ impl<'s> Body<'s, '_, '_> {
         // A constructor or subclass nested in this body may need an
         // enclosing value even without a direct reference to its name.
         let mut forwarded = HashSet::new();
-        let mut forward = |owner: &str| {
+        let mut forward = |site, owner: &str| {
             let Some(parent) = self.symbols.local_types.get(owner) else {
                 return;
             };
             if !forwarded.insert(parent.site) {
                 return;
             }
-            for capture in parent.captures.iter() {
-                if result
-                    .iter()
-                    .any(|c| c.origin == capture.origin && c.name == capture.name)
-                {
-                    continue;
-                }
-                let mut capture = capture.clone();
-                if result.iter().any(|c| c.field == capture.field) {
-                    let mut i = 1;
-                    let field = capture.field.clone();
-                    while result.iter().any(|c| c.field == capture.field) {
-                        capture.field = format!("{field}${i}");
-                        i += 1;
-                    }
-                }
-                result.push(capture);
+            // javac visits the superclass constructor before the body
+            // and walks its free-variable list in reverse parameter order.
+            for capture in parent.captures.iter().rev() {
+                visit(site, capture);
             }
         };
-        forward(base);
+        if let Some(base) = base {
+            forward(body.text_range().start(), base);
+        }
         for ty in body
             .descendants()
             .filter_map(|n| j::ClassType::cast(n.as_node()?))
@@ -606,10 +631,43 @@ impl<'s> Body<'s, '_, '_> {
                     .local_types
                     .resolve(self.class.unit.text(name.identifier().at(node)?), node)
             {
-                forward(owner);
+                forward(node.text_range().start(), owner);
             }
         }
         Ok(())
+    }
+}
+
+#[derive(Default)]
+struct CaptureOrder {
+    values: Vec<Capture>,
+    seen: HashMap<(jolt_syntax::NodeId, String), usize>,
+    fields: HashMap<String, usize>,
+}
+
+impl CaptureOrder {
+    fn insert(&mut self, mut capture: Capture) {
+        let index = self
+            .seen
+            .entry((capture.origin, capture.name.clone()))
+            .or_insert(self.values.len());
+        if *index != self.values.len() {
+            self.values[*index].lexical |= capture.lexical;
+            return;
+        }
+        if self.fields.contains_key(&capture.field) {
+            let base = capture.field.clone();
+            loop {
+                let next = self.fields.get_mut(&base).expect("captured field");
+                *next += 1;
+                capture.field = format!("{base}${next}");
+                if !self.fields.contains_key(&capture.field) {
+                    break;
+                }
+            }
+        }
+        self.fields.insert(capture.field.clone(), 0);
+        self.values.push(capture);
     }
 }
 

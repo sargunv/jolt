@@ -5,6 +5,46 @@ from cases import Case, invalid, program
 
 def cast_cases():
     yield program(
+        "cast-lexical-shadow",
+        """
+        X<Integer> x = new X<>();
+        X<Integer>.S<Byte> s = x.new S<>();
+        X<Integer>.S<Byte>.XX<Long> xx = s.new XX<>();
+        System.out.println(test(xx.new SS<Short>()));
+        System.out.println(test(s.new Pair<Long, Short>()));
+        """,
+        """
+        static class X<T> {
+            class S<U> {
+                class Pair<A, B> {}
+                class XX<T> {
+                    class SS<U> extends Pair<T, U> {}
+                }
+            }
+        }
+        static boolean test(X<Integer>.S<Byte>.Pair<Long, Short> p) {
+            return p instanceof X<Integer>.S<Byte>.XX<Long>.SS<Short>;
+        }
+        """,
+    )
+    yield invalid(
+        "cast-explicit-owner-unconstrained",
+        "instanceof.reifiable.not.safe",
+        """class Outer<T> {
+            class Inner {}
+            class Other extends Outer<String>.Inner {
+                Other(Outer<String> owner) { owner.super(); }
+            }
+        }
+        boolean test(Outer<String>.Inner i) { return i instanceof Outer<String>.Other; }""",
+    )
+    yield invalid(
+        "cast-raw-inner-test",
+        "instanceof.reifiable.not.safe",
+        """class Outer<T> { class Inner {} }
+        boolean test(Outer.Inner i) { return i instanceof Outer<String>.Inner; }""",
+    )
+    yield program(
         "cast-checked-type-test",
         """
         java.util.List<String> names = new java.util.ArrayList<String>();

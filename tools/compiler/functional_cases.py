@@ -8,6 +8,8 @@ from serialization_cases import serialization_cases
 def functional_cases():
     yield from method_reference_cases()
     yield from serialization_cases()
+    yield from generic_sam_cases()
+    yield from early_capture_cases()
     yield program(
         "functional-typed-parameters",
         """
@@ -244,5 +246,376 @@ def functional_cases():
             void bad() { use("""
             + ref
             + """); }
+            """,
+        )
+
+
+def generic_sam_cases():
+    yield program(
+        "functional-generic-renaming",
+        """
+        System.out.println(winner(Main::describe));
+        System.out.println(swapped(Main::describe));
+        System.out.println(recursive(Main::describe));
+        System.out.println(reordered(Main::describe));
+        System.out.println(nested(Main::make));
+        """,
+        """
+        interface A { <X extends Number> Object visit(X value); }
+        interface B { <Y extends Number> String visit(Y value); }
+        interface Left { <X extends Iterable<X>> Object visit(X value); }
+        interface Right { <Y extends Iterable<Y>> String visit(Y value); }
+        interface First { <X extends Runnable & AutoCloseable> Object visit(X n); }
+        interface Second { <Y extends AutoCloseable & Runnable> String visit(Y n); }
+        interface Parent<T> {}
+        interface Child<T> extends Parent<T> {}
+        interface Broad { <X> Parent<? super X> visit(Object value); }
+        interface Narrow { <Y> Child<? super Y> visit(Object value); }
+        static String describe(Object n) { return "answer " + n; }
+        static Child<Object> make(Object n) { return null; }
+        static String winner(A a) { return "wide"; }
+        static String winner(B b) { return b.visit(42); }
+        static String swapped(B b) { return b.visit(43); }
+        static String swapped(A a) { return "wide"; }
+        static String recursive(Left a) { return "wide"; }
+        static String recursive(Right b) { return "recursive"; }
+        static String reordered(First a) { return "wide"; }
+        static String reordered(Second b) { return "reordered"; }
+        static String nested(Broad a) { return "wide"; }
+        static String nested(Narrow b) { return "narrow"; }
+        """,
+    )
+    yield program(
+        "functional-generic-inferred-bounds",
+        """
+        choose(Main::describe);
+        select(Main::describe);
+        """,
+        """
+        interface A<T> { <X extends T> Object apply(T n); }
+        interface B { <Y extends Number> String apply(Number n); }
+        interface C<T> { <X extends Iterable<T> & Runnable> Object apply(T n); }
+        interface D { <Y extends Iterable<Number> & Runnable> String apply(Number n); }
+        static String describe(Object n) { return "number " + n; }
+        static <T> T choose(A<T> f) { throw new AssertionError(); }
+        static Object choose(B f) { System.out.println(f.apply(1)); return null; }
+        static <T> T select(C<T> f) { throw new AssertionError(); }
+        static Object select(D f) { System.out.println(f.apply(2)); return null; }
+        """,
+    )
+    yield program(
+        "functional-explicit-ground",
+        """
+        System.out.println(choose((Integer n) -> true));
+        System.out.println(apply((Number n) -> n.intValue()));
+        """,
+        """
+        interface Test<T> { boolean test(T n); }
+        interface Convert<T> { Integer apply(T n); }
+        static String choose(Test<? super Integer> f) { return "primitive"; }
+        static String choose(java.util.function.Function<Integer, Boolean> f) { return "wrapper"; }
+        static int apply(Convert<? super Integer> f) { return f.apply(42); }
+        static int apply(java.util.function.ToIntFunction<String> f) { return -1; }
+        """,
+    )
+    yield invalid(
+        "functional-bad-explicit-ground",
+        "ref.ambiguous",
+        """
+        interface Test<T> { boolean test(T n); }
+        void choose(Test<? super Integer> f) {}
+        void choose(java.util.function.Function<Number, Boolean> f) {}
+        void test() { choose((Number n) -> true); }
+        """,
+    )
+    for name, left, right in (
+        ("arity", "<X> Object apply(Object n)", "String apply(Object n)"),
+        (
+            "upper",
+            "<X extends Number> Object apply(X n)",
+            "<Y extends Integer> String apply(Y n)",
+        ),
+        (
+            "extra",
+            "<X extends Number & Runnable> Object apply(Object n)",
+            "<Y extends Number> String apply(Object n)",
+        ),
+    ):
+        yield invalid(
+            "functional-bad-generic-" + name,
+            "ref.ambiguous",
+            f"""
+            interface A {{ {left}; }}
+            interface B {{ {right}; }}
+            void choose(A a) {{}} void choose(B b) {{}}
+            static String describe(Object n) {{ return ""; }}
+            void bad() {{ choose(Bad::describe); }}
+            """,
+        )
+    for name, left, right in (
+        (
+            "incompatible",
+            "<X extends T> Object apply(T n)",
+            "<Y extends Number> String apply(Integer n)",
+        ),
+        (
+            "intersection",
+            "<X extends Iterable<T> & Runnable> Object apply(T n)",
+            "<Y extends Iterable<Number> & Runnable> String apply(Integer n)",
+        ),
+        (
+            "bound-escape",
+            "<X extends T> Object apply(Integer n)",
+            "<Y extends Class<Y>> String apply(Integer n)",
+        ),
+        (
+            "input-escape",
+            "<X> Object apply(Class<T> n)",
+            "<Y> String apply(Class<Y> n)",
+        ),
+        (
+            "result-escape",
+            "<X> T apply(Integer n)",
+            "<Y> Class<? super Y> apply(Integer n)",
+        ),
+    ):
+        yield invalid(
+            "functional-bad-generic-" + name,
+            "ref.ambiguous",
+            f"""
+            interface A<T> {{ {left}; }}
+            interface B {{ {right}; }}
+            <T> T choose(A<T> a) {{ return null; }}
+            Object choose(B b) {{ return null; }}
+            static Class<Object> describe(Object n) {{ return Object.class; }}
+            static String text(Object n) {{ return ""; }}
+            void bad() {{ choose(Bad::{"describe" if name == "result-escape" else "text"}); }}
+            """,
+        )
+    yield program(
+        "functional-exact-type-arguments",
+        """
+        Box<String> b = new Box<>();
+        System.out.println(choose(b::echo));
+        System.out.println(read(Box<String>::echo));
+        System.out.println(construct(Box<String>::new));
+        """,
+        """
+        static class Box<T> { T echo(T t) { return t; } }
+        interface Text { String apply(String s); }
+        interface Count { Integer apply(Integer i); }
+        interface TextBox { String apply(Box<String> b, String s); }
+        interface CountBox { Integer apply(Box<Integer> b, Integer i); }
+        interface TextCtor { Box<String> make(); }
+        interface CountCtor { Box<Integer> make(); }
+        static String choose(Text t) { return t.apply("selected"); }
+        static String choose(Count c) { return "number " + c.apply(23); }
+        static String read(TextBox t) { return t.apply(new Box<>(), "unbound"); }
+        static String read(CountBox c) { return "integer"; }
+        static String construct(TextCtor c) { return "text"; }
+        static String construct(CountCtor c) { return "count"; }
+        """,
+    )
+    yield invalid(
+        "functional-bad-inexact-type-arguments",
+        "ref.ambiguous",
+        """
+        static <T> T identity(T value) { return value; }
+        interface Text { String apply(String s); }
+        interface Count { Integer apply(Integer i); }
+        void choose(Text t) {} void choose(Count c) {}
+        void test() { choose(Bad::identity); }
+        """,
+    )
+    yield invalid(
+        "functional-bad-generic-input-bound",
+        "prob.found.req",
+        """
+        interface Measure { <X extends Iterable<String>> int apply(X x); }
+        static int measure(Iterable<Integer> x) { return 0; }
+        Measure m = Bad::measure;
+        """,
+    )
+    yield program(
+        "functional-generic-input-bound",
+        """
+        Measure m = Main::measure;
+        System.out.println(m.apply(java.util.List.of("ok")));
+        """,
+        """
+        interface Measure { <X extends Iterable<String>> int apply(X x); }
+        static int measure(Iterable<String> x) { return x.iterator().next().length(); }
+        """,
+    )
+
+
+def early_capture_cases():
+    yield program(
+        "functional-early-outer",
+        """
+        Main m = new Main();
+        m.new Child(21L).run();
+        m.new Child(7).run();
+        """,
+        """
+        int counter;
+        void add(long n) { counter += n; }
+        static class Parent {
+            Runnable action;
+            Parent(Runnable r) { action = r; }
+            void run() { action.run(); }
+        }
+        class Child extends Parent {
+            Child(long n) {
+                super(() -> {
+                    Main.this.add(n);
+                    if (counter == 0) return;
+                    System.out.println(counter);
+                });
+            }
+            Child(int n) {
+                Runnable r = () -> {
+                    Runnable nested = () -> add(n);
+                    nested.run();
+                    System.out.println(Main.this.counter);
+                };
+                this(r);
+            }
+            Child(Runnable r) { super(r); }
+        }
+        """,
+    )
+    yield program(
+        "functional-early-local",
+        """
+        Main m = new Main();
+        m.new Child(2);
+        m.new Child(0);
+        """,
+        """
+        int value = 40;
+        static class Parent {
+            Parent() {}
+            Parent(Runnable r) { r.run(); }
+        }
+        class Child extends Parent {
+            Child(int n) {
+                super(switch (n) {
+                    case 0 -> () -> System.out.println("zero");
+                    default -> {
+                        class Local { int read() { return Main.this.value; } }
+                        yield () -> new Local() { { System.out.println(read() + n); } };
+                    }
+                });
+            }
+        }
+        """,
+    )
+    yield program(
+        "functional-early-multilevel",
+        """
+        new Main().new Middle().new Child(3);
+        """,
+        """
+        int a = 32;
+        class Middle {
+            int b = 7;
+            void publish(int x) { System.out.println(x); }
+            class Child {
+                Child(Runnable action) { action.run(); }
+                Child(int n) { this(() -> publish(Main.this.a + b + n)); }
+            }
+        }
+        """,
+    )
+    yield program(
+        "functional-early-forwarded",
+        """
+        new Main().new Child(40L, 2);
+        """,
+        """
+        class Child {
+            Child(long n, int increment) {
+                class Local { long read() { return n + increment; } }
+                Runnable action = () -> {
+                    java.util.function.LongSupplier s = () -> new Local().read();
+                    System.out.println(s.getAsLong() + increment);
+                };
+                super();
+                action.run();
+            }
+        }
+        """,
+    )
+    yield program(
+        "functional-early-enclosing",
+        """
+        run(21L);
+        """,
+        """
+        static void run(long n) {
+            class Local { long read() { return n; } }
+            class Worker {
+                Worker(Runnable r) { r.run(); }
+                Worker() { this(() -> System.out.println(new Local().read())); }
+            }
+            new Worker();
+        }
+        """,
+    )
+    yield program(
+        "functional-forwarded-anonymous",
+        """
+        run(42);
+        """,
+        """
+        static void run(int n) {
+            class Local { int read() { return n; } }
+            java.util.function.IntUnaryOperator op = k -> new Local() {
+                int answer() { return read() + k; }
+            }.answer();
+            System.out.println(op.applyAsInt(3));
+        }
+        """,
+    )
+    yield program(
+        "functional-forwarded-order",
+        """
+        run("result", 2.0, 7, 4L);
+        """,
+        """
+        static void run(String text, double d, int i, long x) {
+            class Local { String read() { return text + d + i; } }
+            class Child extends Local { String more() { return read() + x; } }
+            Runnable action = () -> {
+                System.out.println(new Local() { String more() { return read() + x; } }.more());
+                System.out.println(new Child().more());
+                new Object() { { System.out.println(x); System.out.println(new Local().read()); } };
+                new Object() { { System.out.println(new Local().read()); System.out.println(x); } };
+            };
+            action.run();
+        }
+        """,
+    )
+    for name, expr in [
+        ("this", "System.out.println(this)"),
+        ("qualified", "System.out.println(Child.this)"),
+        ("read", "System.out.println(value)"),
+        ("write", "value = 7"),
+        ("method", "touch()"),
+        ("nested", "{ Runnable inner = () -> touch(); inner.run(); }"),
+        ("creation", "new Inside()"),
+    ]:
+        yield invalid(
+            "functional-bad-early-" + name,
+            "cant.ref.before.ctor.called",
+            f"""
+            class Child {{
+                int value;
+                void touch() {{}}
+                class Inside {{}}
+                Child() {{ this(() -> {expr}); }}
+                Child(Runnable action) {{ action.run(); }}
+            }}
             """,
         )

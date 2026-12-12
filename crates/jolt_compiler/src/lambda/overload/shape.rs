@@ -32,7 +32,7 @@ pub(super) struct Prototype {
     params: Vec<Ty>,
     result: Ty,
     varargs: bool,
-    generic: bool,
+    inexact: bool,
 }
 
 impl Shape {
@@ -48,7 +48,7 @@ impl Shape {
         match self {
             Self::Lambda { params, .. } => params.iter().all(Option::is_some),
             Self::Reference(methods) => {
-                matches!(methods.as_slice(), [m] if !m.varargs && !m.generic)
+                matches!(methods.as_slice(), [m] if !m.varargs && !m.inexact)
             }
             _ => false,
         }
@@ -99,15 +99,24 @@ impl Shape {
                 if !self.exact() {
                     return Ok(true);
                 }
+                if !sam.bounds.is_empty() {
+                    return Ok(false);
+                }
+                // The explicit parameter types can supply a different ground
+                // target for applicability. Specificity still compares the
+                // declared wildcard types (§15.12.2.5).
+                let explicit;
+                let sam = if symbols.has_wildcard_target(target)
+                    && let Some(ty) = symbols.explicit_target(target, params, at)?
+                {
+                    explicit = symbols.functional(&ty, at)?;
+                    &explicit
+                } else {
+                    sam
+                };
                 for (expected, actual) in sam.parameters.iter().zip(params.iter().flatten()) {
                     if expected != actual {
-                        if generic && expected.class_name() == Some("java/lang/Object")
-                            || target
-                                .arguments()
-                                .iter()
-                                .any(|t| matches!(t, Ty::Super(_) | Ty::Wildcard))
-                                && symbols.assignable(expected, actual, at)?
-                        {
+                        if generic && expected.class_name() == Some("java/lang/Object") {
                             return Err(unsupported(
                                 at,
                                 "overload requires inference from explicit lambda parameters",
@@ -139,18 +148,20 @@ impl Shape {
                 if arity != m.params.len() {
                     return Ok(false);
                 }
-                for (actual, expected) in sam.parameters.iter().zip(&m.params) {
-                    if !symbols.convertible(actual, expected, at)? {
-                        if generic && actual.class_name() == Some("java/lang/Object") {
-                            return Err(unsupported(
-                                at,
-                                "overload requires inference from method reference",
-                            ));
+                symbols.with_sam_bounds(&sam.bounds, |symbols| {
+                    for (actual, expected) in sam.parameters.iter().zip(&m.params) {
+                        if !symbols.convertible(actual, expected, at)? {
+                            if generic && actual.class_name() == Some("java/lang/Object") {
+                                return Err(unsupported(
+                                    at,
+                                    "overload requires inference from method reference",
+                                ));
+                            }
+                            return Ok(false);
                         }
-                        return Ok(false);
                     }
-                }
-                Ok(void || symbols.convertible(&m.result, &sam.result, at)?)
+                    Ok(void || symbols.convertible(&m.result, &sam.result, at)?)
+                })
             }
             Self::Conditional | Self::Argument(_) => Ok(true),
         }
@@ -165,7 +176,9 @@ impl<'s> Body<'s, '_, '_> {
         Ok(match expr {
             E::LambdaExpression(l) => self.lambda_shape(l)?,
             E::MethodReferenceExpression(r) => self.reference_shape(r)?,
-            E::ConditionalExpression(_) if crate::expression::functional_operand(expr) => {
+            E::ConditionalExpression(_) | E::SwitchExpression(_)
+                if crate::expression::functional_operand(expr) =>
+            {
                 Shape::Conditional
             }
             _ => Shape::Argument(self.standalone(expr, &[])?),
@@ -236,62 +249,15 @@ impl<'s> Body<'s, '_, '_> {
         {
             return Ok(None);
         }
-        let intersection = self.symbols.intersection_bounds(target);
-        let components = intersection
-            .as_deref()
-            .unwrap_or(std::slice::from_ref(target));
-        let mut changes = None;
-        for (i, ty) in components.iter().enumerate() {
-            let Ty::Applied(name, args) = ty else {
-                continue;
-            };
-            if !args
-                .iter()
-                .any(|t| matches!(t, Ty::Wildcard | Ty::Super(_) | Ty::Extends(_)))
-            {
-                continue;
-            }
-            // A marker component has no descriptor to constrain.
-            if intersection.is_some()
-                && !self.symbols.hierarchy(name, at, |c| {
-                    c.methods.iter().any(|m| m.access & access::ABSTRACT != 0)
-                })?
-            {
-                continue;
-            }
-            let mut open = args.clone();
-            for (slot, arg) in open.iter_mut().enumerate() {
-                if matches!(arg, Ty::Wildcard | Ty::Super(_) | Ty::Extends(_)) {
-                    *arg = Ty::Variable(format!("#lambda{slot}"), "java/lang/Object".into());
-                }
-            }
-            let probe = Ty::Applied(name.clone(), open.clone());
-            let sam = self.symbols.functional(&probe, at)?;
-            let mut bindings = std::collections::HashMap::new();
-            for (formal, (_, actual)) in sam.parameters.iter().zip(self.lambda_bindings(expr)?) {
-                if let Some(actual) = actual {
-                    constrain_result(formal, &actual, &mut bindings);
-                }
-            }
-            let mut grounded = args.clone();
-            for (slot, arg) in grounded.iter_mut().zip(&open) {
-                if let Ty::Variable(var, _) = arg
-                    && let Some(input) = bindings.get(var)
-                {
-                    slot.clone_from(input);
-                }
-            }
-            if *args == grounded {
-                continue;
-            }
-            let candidate = Ty::Applied(name.clone(), grounded);
-            if !self.symbols.assignable(&candidate, ty, at)? {
-                return Err(error(at, "lambda parameter incompatible with target bound"));
-            }
-            self.symbols.validate_arguments(&candidate, at)?;
-            changes.get_or_insert_with(|| components.to_vec())[i] = candidate;
+        if !self.symbols.has_wildcard_target(target) {
+            return Ok(None);
         }
-        Ok(changes.map(|types| self.symbols.intersection(types)))
+        let params: Vec<_> = self
+            .lambda_bindings(expr)?
+            .into_iter()
+            .map(|(_, ty)| ty)
+            .collect();
+        self.symbols.explicit_target(target, &params, at)
     }
 
     fn lambda_bindings(
@@ -387,84 +353,79 @@ impl<'s> Body<'s, '_, '_> {
         } else {
             self.class.unit.text(token)
         };
-        if let Some(array) = j::ArrayType::cast(receiver)
-            && (constructor || name == "clone")
-        {
-            let result = self
-                .symbols
-                .ty(self.class.unit, j::Type::ArrayType(array))?;
-            let input = if constructor { Ty::Int } else { result.clone() };
+        let (ty, is_type) = self.reference_qualifier(r, receiver)?;
+        if matches!(ty, Ty::Array(_)) && (constructor || name == "clone") {
+            let params = if constructor {
+                vec![Ty::Int]
+            } else if is_type {
+                vec![ty.clone()]
+            } else {
+                vec![]
+            };
             return Ok(Shape::Reference(vec![Prototype {
-                params: vec![input],
-                result,
+                params,
+                result: ty,
                 varargs: false,
-                generic: false,
+                inexact: false,
             }]));
         }
-        let variable = self.reference_variable(receiver)?;
-        let probe = if let Some(ty) = &variable {
-            Some((ty.class_name().at(at)?.to_owned(), true))
-        } else {
-            self.probe_receiver(receiver, &[])?
-        };
-        let Some((owner, is_type)) = probe else {
-            if j::NameExpression::cast(receiver).is_some() {
-                return Err(error(receiver, "cannot resolve method reference receiver"));
-            }
-            return Err(unsupported(
-                at,
-                "overload depends on method reference receiver",
-            ));
-        };
-        let mut methods = vec![];
+        let owner = ty.class_name().at(at)?.to_owned();
+        let explicit =
+            self.symbols
+                .invocation_types(self.class.unit, r.target_type_arguments(), at)?;
+        let raw =
+            is_type && matches!(ty, Ty::Class(_)) && self.symbols.raw_receiver(&owner, &[], at)?;
         let mut seen = std::collections::HashSet::new();
+        let mut candidates = vec![];
         for m in self
             .symbols
             .candidates(MethodLookup::Type(&owner), name, at)?
         {
-            if !self.symbols.accessible(&self.class.name, &m, at)?
-                || !seen.insert(crate::validate::key(&m.member).1.to_owned())
+            if self.symbols.accessible(&self.class.name, &m, at)?
+                && seen.insert(crate::validate::key(&m.member).1.to_owned())
             {
-                continue;
+                candidates.push(m);
             }
+        }
+        // Exactness depends on the number of accessible declarations,
+        // before filtering by arity or staticness (§15.13.1).
+        let unique = candidates.len() == 1;
+        let mut methods = vec![];
+        for m in candidates {
             let static_method = m.member.access & access::STATIC != 0;
             if !is_type && static_method {
                 continue;
             }
-            let (mut params, mut result) =
-                self.symbols
-                    .source_parameters(&m.owner, name, &m.member.descriptor, at)?;
-            if constructor {
-                result = Ty::Class(owner.clone());
+            // javac 25 defers generic references in overload resolution
+            // even with written method arguments. Those arguments still
+            // constrain a unique target's result.
+            let inexact = !unique
+                || raw
+                || m.member
+                    .signature
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with('<'));
+            let specialized = if !unique || raw {
+                None
             } else {
-                if is_type && !static_method {
-                    params.insert(
-                        0,
-                        variable.clone().unwrap_or_else(|| Ty::Class(owner.clone())),
-                    );
-                }
-                let bound = j::NameExpression::cast(receiver)
-                    .and_then(j::NameExpression::identifier)
-                    .and_then(|name| {
-                        self.locals
-                            .iter()
-                            .rev()
-                            .find(|l| l.name == self.class.unit.text(name))
-                    })
-                    .map(|local| &local.ty);
-                if let Some(ty) = self.symbols.reference_result(bound, &m, at)? {
-                    result = ty;
-                }
+                self.symbols.reference_signature(&ty, &m, &explicit, at)?
+            };
+            let (mut params, mut result) = match specialized {
+                Some(signature) => signature,
+                None => self
+                    .symbols
+                    .source_parameters(&m.owner, name, &m.member.descriptor, at)?,
+            };
+            if constructor {
+                result = ty.clone();
+            } else if is_type && !static_method {
+                params.insert(0, ty.clone());
             }
             methods.push(Prototype {
                 params,
                 result,
                 varargs: m.member.access & access::VARARGS != 0,
-                generic: m
-                    .member
-                    .signature
-                    .as_deref()
-                    .is_some_and(|s| s.starts_with('<')),
+                inexact,
             });
         }
         if methods.is_empty() {
@@ -476,30 +437,67 @@ impl<'s> Body<'s, '_, '_> {
         Ok(Shape::Reference(methods))
     }
 
+    fn reference_qualifier(
+        &mut self,
+        r: j::MethodReferenceExpression<'s>,
+        receiver: Node<'s>,
+    ) -> Result<(Ty, bool)> {
+        let at = r.syntax();
+        let probe = if let Some(ty) = self.reference_variable(receiver)? {
+            Some((ty, true))
+        } else {
+            self.probe_receiver(receiver, &[])?
+        };
+        let Some((mut ty, is_type)) = probe else {
+            if j::NameExpression::cast(receiver).is_some() {
+                return Err(error(receiver, "cannot resolve method reference receiver"));
+            }
+            return Err(unsupported(
+                at,
+                "overload depends on method reference receiver",
+            ));
+        };
+        if is_type
+            && let Some(args) = r.receiver_type_arguments().or_else(|| {
+                j::FieldAccessExpression::cast(receiver)
+                    .and_then(j::FieldAccessExpression::type_arguments)
+            })
+        {
+            ty = self.symbols.applied_type(
+                self.class.unit,
+                ty.class_name().at(at)?.to_owned(),
+                args,
+                at,
+            )?;
+        }
+        Ok((ty, is_type))
+    }
+
     fn probe_receiver(
         &mut self,
         at: Node<'s>,
         bindings: &[(&str, Option<Ty>)],
-    ) -> Result<Option<(String, bool)>> {
+    ) -> Result<Option<(Ty, bool)>> {
         if let Some(expr) = j::SuperExpression::cast(at) {
             if let Some(q) = expr.qualifier() {
                 let Some(n) = j::NameExpression::cast(q.syntax()) else {
                     return Ok(None);
                 };
                 let name = self.class.unit.text(n.identifier().at(at)?);
-                return Ok(self
-                    .symbols
-                    .resolve(self.class.unit, name, at)?
-                    .map(|s| (s, false)));
+                let Some(owner) = self.symbols.resolve(self.class.unit, name, at)? else {
+                    return Ok(None);
+                };
+                let class = self.symbols.get(&owner, at)?;
+                return Ok(if class.access & access::INTERFACE != 0 {
+                    Some((Ty::Class(owner), false))
+                } else {
+                    class.super_name.clone().map(|s| (Ty::Class(s), false))
+                });
             }
-            return Ok(Some((self.class.parent.clone(), false)));
+            return Ok(Some((Ty::Class(self.class.parent.clone()), false)));
         }
         if let Some(ty) = j::Type::cast(at) {
-            return Ok(self
-                .symbols
-                .ty(self.class.unit, ty)?
-                .class_name()
-                .map(|s| (s.to_owned(), true)));
+            return Ok(Some((self.symbols.ty(self.class.unit, ty)?, true)));
         }
         if let Some(name) = j::NameExpression::cast(at) {
             let name = self.class.unit.text(name.identifier().at(at)?);
@@ -513,7 +511,7 @@ impl<'s> Body<'s, '_, '_> {
                 return Ok(self
                     .symbols
                     .resolve(self.class.unit, name, at)?
-                    .map(|name| (name, true)));
+                    .map(|name| (Ty::Class(name), true)));
             }
         }
         let Some(expr) = E::cast(at) else {
@@ -521,7 +519,8 @@ impl<'s> Body<'s, '_, '_> {
         };
         Ok(self
             .nested_expression(at, |body| body.standalone(expr, bindings))?
-            .and_then(|ty| ty.class_name().map(|s| (s.to_owned(), false))))
+            .filter(|ty| ty.class_name().is_some() || matches!(ty, Ty::Array(_)))
+            .map(|ty| (ty, false)))
     }
 
     fn standalone(
@@ -566,8 +565,11 @@ impl<'s> Body<'s, '_, '_> {
                     return Ok(None);
                 };
                 let name = self.class.unit.text(f.name().at(at)?);
+                if matches!(owner, Ty::Array(_)) {
+                    return Ok((name == "length").then_some(Ty::Int));
+                }
                 self.symbols
-                    .find_field(&owner, name, at)?
+                    .find_field(owner.class_name().at(at)?, name, at)?
                     .map(|field| Ty::parse(&field.member.descriptor, at))
                     .transpose()?
             }
@@ -588,7 +590,19 @@ impl<'s> Body<'s, '_, '_> {
                 let Some((owner, _)) = self.probe_receiver(receiver.syntax(), bindings)? else {
                     return Ok(None);
                 };
-                (owner, q.name().at(at)?.element(), q.arguments())
+                if matches!(owner, Ty::Array(_)) {
+                    return Ok((self
+                        .class
+                        .unit
+                        .text(q.name().at(at)?.element().first_token().at(at)?)
+                        == "clone")
+                        .then_some(owner));
+                }
+                (
+                    owner.class_name().at(at)?.to_owned(),
+                    q.name().at(at)?.element(),
+                    q.arguments(),
+                )
             }
             j::MethodInvocationFormSyntax::UnqualifiedMethodInvocation(u) => (
                 self.class.name.clone(),
@@ -626,6 +640,80 @@ impl<'s> Body<'s, '_, '_> {
             result = Some(ret);
         }
         Ok(result)
+    }
+}
+
+impl Symbols<'_> {
+    fn has_wildcard_target(&self, target: &Ty) -> bool {
+        self.intersection_bounds(target).is_some()
+            || target
+                .arguments()
+                .iter()
+                .any(|t| matches!(t, Ty::Wildcard | Ty::Super(_) | Ty::Extends(_)))
+    }
+
+    pub(super) fn explicit_target(
+        &mut self,
+        target: &Ty,
+        params: &[Option<Ty>],
+        at: Node<'_>,
+    ) -> Result<Option<Ty>> {
+        let intersection = self.intersection_bounds(target);
+        let components = intersection
+            .as_deref()
+            .unwrap_or(std::slice::from_ref(target));
+        let mut changes = None;
+        for (i, ty) in components.iter().enumerate() {
+            let Ty::Applied(name, args) = ty else {
+                continue;
+            };
+            if !args
+                .iter()
+                .any(|t| matches!(t, Ty::Wildcard | Ty::Super(_) | Ty::Extends(_)))
+            {
+                continue;
+            }
+            // A marker component has no descriptor to constrain.
+            if intersection.is_some()
+                && !self.hierarchy(name, at, |c| {
+                    c.methods.iter().any(|m| m.access & access::ABSTRACT != 0)
+                })?
+            {
+                continue;
+            }
+            let mut open = args.clone();
+            for (slot, arg) in open.iter_mut().enumerate() {
+                if matches!(arg, Ty::Wildcard | Ty::Super(_) | Ty::Extends(_)) {
+                    *arg = Ty::Variable(format!("#lambda{slot}"), "java/lang/Object".into());
+                }
+            }
+            let probe = Ty::Applied(name.clone(), open.clone());
+            let sam = self.functional(&probe, at)?;
+            let mut bindings = std::collections::HashMap::new();
+            for (formal, actual) in sam.parameters.iter().zip(params) {
+                if let Some(actual) = actual {
+                    constrain_result(formal, actual, &mut bindings);
+                }
+            }
+            let mut grounded = args.clone();
+            for (slot, arg) in grounded.iter_mut().zip(&open) {
+                if let Ty::Variable(var, _) = arg
+                    && let Some(input) = bindings.get(var)
+                {
+                    slot.clone_from(input);
+                }
+            }
+            if *args == grounded {
+                continue;
+            }
+            let candidate = Ty::Applied(name.clone(), grounded);
+            if !self.assignable(&candidate, ty, at)? {
+                return Err(error(at, "lambda parameter incompatible with target bound"));
+            }
+            self.validate_arguments(&candidate, at)?;
+            changes.get_or_insert_with(|| components.to_vec())[i] = candidate;
+        }
+        Ok(changes.map(|types| self.intersection(types)))
     }
 }
 

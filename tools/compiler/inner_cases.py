@@ -5,6 +5,94 @@ from cases import Case, invalid, program
 
 def inner_cases():
     yield program(
+        "inner-local-early-receiver",
+        "new Main();",
+        """
+        Main() {
+            class Local {
+                Local(Main Main.this) { System.out.println("local"); }
+            }
+            new Local();
+            super();
+            new Local();
+        }
+        """,
+    )
+    yield invalid(
+        "inner-no-static-local-receiver",
+        "non-static.cant.be.ref",
+        "static void f() { class Local { Local(Bad Bad.this) {} } }",
+    )
+    yield Case(
+        "inner-outer-super",
+        {
+            "base/Parent.java": """
+                package base;
+                public class Parent<T> {
+                    protected long count = 1L;
+                    protected static int shared = 8;
+                    protected T value;
+                    protected T read() { return value; }
+                    protected long add(long n, double d) { return count + n + (long) d; }
+                    protected static int next() { return ++shared; }
+                }
+            """,
+            "Main.java": """
+                public class Main extends base.Parent<Integer> {
+                    String count = "hidden";
+                    Main() { value = 40; }
+                    @Override protected Integer read() { return 100; }
+                    @Override protected long add(long n, double d) { return -1; }
+                    class Inner {
+                        void check() {
+                            System.out.println(Main.super.read());
+                            System.out.println(Main.this.read());
+                            System.out.println(Main.super.value++);
+                            System.out.println(Main.super.value);
+                            System.out.println(Main.super.count++);
+                            System.out.println(Main.super.count += 2L);
+                            System.out.println(Main.this.count);
+                            System.out.println(Main.super.add(2L, 4.5));
+                            System.out.println(Main.this.add(2L, 4.5));
+                            System.out.println(Main.super.next());
+                            Main.super.shared++;
+                            System.out.println(Main.super.shared);
+                        }
+                    }
+                    public static void main(String[] args) { new Main().new Inner().check(); }
+                }
+            """,
+        },
+    )
+    yield program(
+        "inner-super-and-virtual",
+        """
+        new Child().new Inside().both();
+        """,
+        """
+        interface Default { default int value() { return 1; } }
+        static class Base implements Default {}
+        static class Child extends Base {
+            public int value() { return 2; }
+            class Inside {
+                void both() {
+                    System.out.println(Child.this.value());
+                    System.out.println(Child.super.value());
+                }
+            }
+        }
+        """,
+    )
+    yield invalid(
+        "inner-super-abstract",
+        "abstract.cant.be.accessed.directly",
+        """abstract class Base { abstract int x(); }
+        class Impl extends Base {
+            int x() { return 1; }
+            class Nested { int call() { return Impl.super.x(); } }
+        }""",
+    )
+    yield program(
         "inner-visibility-bridge",
         """
         System.out.println(new Second().read());

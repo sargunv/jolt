@@ -1,5 +1,7 @@
 //! Annotation interfaces and annotation uses (JLS §§9.6–9.7).
 mod code;
+mod early;
+mod qualified;
 mod records;
 mod signature;
 
@@ -18,6 +20,8 @@ use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
 use std::collections::{HashMap, HashSet};
 
+pub(super) use early::{Checks, check, syntax_error};
+pub(super) use qualified::{annotated_application, check_prefix_type};
 pub(super) use signature::check_site;
 
 pub(super) struct Metadata<'s> {
@@ -126,6 +130,16 @@ pub(super) fn annotation_type(
             continue;
         }
         let at = ann.syntax();
+        // No container is available for synthesis. Ordinary attribution
+        // still rejects the missing value even if the type never repeats.
+        if owner == REPEATABLE
+            && ann
+                .arguments()
+                .and_then(j::AnnotationArgumentList::elements)
+                .is_none_or(|args| args.elements().next().is_none())
+        {
+            continue;
+        }
         let value = uses.annotation(&owner, ann, 0)?;
         match value.elements.as_slice() {
             [(_, Value::Class(desc))] if owner == REPEATABLE => {
@@ -401,12 +415,8 @@ impl Uses<'_, '_, '_> {
                         "repeated annotation and explicit container",
                     ));
                 }
-                let container_type = self
-                    .symbols
-                    .get(&container, at)?
-                    .annotation
-                    .as_deref()
-                    .at(at)?;
+                let container_type =
+                    container_elements(&owner, self.symbols.get(&container, at)?, at)?;
                 placement = applicable(container_type, target, type_target, at)?;
                 let array = Value::Array(values.into_iter().map(Value::Annotation).collect());
                 (
@@ -748,34 +758,64 @@ fn includes(targets: &HashSet<String>, target: &str) -> bool {
             && targets.contains("TYPE_USE")
 }
 
-/// JLS §9.6.3. The compiler synthesizes a container when a use repeats, so
-/// the container must accept its value array without other required elements.
+/// JLS §9.6.3. Synthesizing a container requires an exact array
+/// component type and a default for every other element. Binary annotation
+/// declarations can have been compiled against an older container.
+fn container_elements<'a>(
+    owner: &str,
+    class: &'a jolt_classpath::Class,
+    at: Node<'_>,
+) -> Result<&'a AnnotationType> {
+    let container = class
+        .annotation
+        .as_deref()
+        .ok_or_else(|| error(at, "expected an annotation container"))?;
+    let name = &class.name;
+    let Some(value) = class
+        .methods
+        .iter()
+        .find(|m| m.name == "value" && m.descriptor.starts_with("()"))
+    else {
+        return Err(error(
+            at,
+            format!(
+                "repeatable annotation container {} has no value() element",
+                name.replace('/', ".")
+            ),
+        ));
+    };
+    if value.descriptor != format!("()[L{owner};") {
+        return Err(error(
+            at,
+            format!(
+                "repeatable annotation container {}.value() must return {}[]",
+                name.replace('/', "."),
+                owner.replace('/', ".")
+            ),
+        ));
+    }
+    if let Some(method) = class.methods.iter().find(|m| {
+        m.access & a::ABSTRACT != 0 && m.name != "value" && !container.defaults.contains(&m.name)
+    }) {
+        return Err(error(
+            at,
+            format!(
+                "repeatable annotation container {}.{}() requires a default",
+                name.replace('/', "."),
+                method.name
+            ),
+        ));
+    }
+    Ok(container)
+}
+
 fn check_container(
     owner: &str,
     elem: &AnnotationType,
     class: &jolt_classpath::Class,
     at: Node<'_>,
 ) -> Result<()> {
-    let container = class
-        .annotation
-        .as_deref()
-        .ok_or_else(|| error(at, "expected an annotation container"))?;
-    let expected = format!("()[L{owner};");
-    if !class
-        .methods
-        .iter()
-        .any(|m| m.name == "value" && m.descriptor == expected)
-        || class.methods.iter().any(|m| {
-            m.access & a::ABSTRACT != 0
-                && m.name != "value"
-                && !container.defaults.contains(&m.name)
-        })
-    {
-        return Err(error(
-            at,
-            "invalid elements of repeatable annotation container",
-        ));
-    }
+    let container = container_elements(owner, class, at)?;
     let targets = match (&elem.targets, &container.targets) {
         (Some(outer), Some(inner)) => inner.iter().all(|t| includes(outer, t)),
         (None, Some(inner)) => !inner.contains("TYPE_PARAMETER") && !inner.contains("TYPE_USE"),
