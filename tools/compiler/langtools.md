@@ -86,3 +86,18 @@ modules, helper files, reference manifest and individual API digests. It copies
 the manifest and API listings into a fresh report, then reruns Jolt and JVM
 inspection. The original report retains the javac logs and class files. Use
 `--jobs 1` to serialize the comparisons. The default is four workers.
+
+## Comparing reports
+
+Use two completed reports from the same JDK and test selection.
+
+```sh
+mise exec -- python tools/compiler/langtools_diff.py target/langtools/BEFORE target/langtools/AFTER
+```
+
+The comparison checks the javac results and the report counts before listing
+changed outcomes by source path. It exits 1 for a lost match or a change to
+false acceptance, invalid output, API mismatch, timeout or compiler failure.
+Changes between unsupported inputs, false rejections and diagnostic mismatches
+are listed for review. An exit code of 0 means the comparison found no such
+regressions. Read the sweep summary for outstanding failures.
