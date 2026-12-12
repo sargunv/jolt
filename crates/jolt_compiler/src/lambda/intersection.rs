@@ -122,7 +122,7 @@ impl Symbols<'_> {
         // The notional interface must be functional before its own
         // parameters are instantiated (JLS §9.8). Two unrelated methods
         // cannot become one solely through the written type arguments.
-        if bounds.len() > 1 && bounds.iter().any(|t| !t.arguments().is_empty()) {
+        if bounds.iter().any(|t| !t.arguments().is_empty()) {
             let declarations = bounds
                 .iter()
                 .map(|ty| Ok(self.implicit_type(ty.class_name().at(at)?)))

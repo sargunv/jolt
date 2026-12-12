@@ -9,6 +9,29 @@ def functional_cases():
     yield from method_reference_cases()
     yield from serialization_cases()
     yield from generic_sam_cases()
+    yield invalid(
+        "functional-coincident-instantiation",
+        "prob.found.req",
+        """interface Left<T> { void run(T v); }
+    interface Right<U extends Number> { void run(U v); }
+    interface Both<T, U extends Number> extends Left<T>, Right<U> {}
+    Both<Integer, Integer> fn = (Integer v) -> {};""",
+    )
+    yield program(
+        "functional-shared-parameter",
+        """
+        Both<Integer> fn = v -> System.out.println(v);
+        Left<Integer> a = fn;
+        Right<Integer> b = fn;
+        a.run(21);
+        b.run(42);
+        """,
+        """
+        interface Left<T> { void run(T v); }
+        interface Right<U extends Number> { void run(U v); }
+        interface Both<T extends Number> extends Left<T>, Right<T> {}
+        """,
+    )
     yield from early_capture_cases()
     yield from conditional_cases()
     yield from input_inference_cases()
