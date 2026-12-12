@@ -37,3 +37,49 @@ fn parallel_batches_preserve_input_order_and_discard_source_symbols() {
     };
     assert_eq!(error.path, sources[52].path);
 }
+
+#[test]
+fn class_generation_is_independent_of_batch_partitioning() {
+    let home = PathBuf::from(env::var_os("JAVA_HOME").expect("run with mise to set JAVA_HOME"));
+    let mut path = ClassPath::new(&home, &[]).unwrap();
+    let mut sources: Vec<_> = (0..64)
+        .map(|i| Source {
+            path: format!("C{i}.java").into(),
+            text: format!(
+                "class C{i} {{
+                int x = {i};
+                class Inner {{
+                    class Child {{ int read() {{ return x; }} }}
+                }}
+                Runnable make(String arg) {{
+                    return new Runnable() {{
+                        public void run() {{ System.out.println(arg + x); }}
+                    }};
+                }}
+                interface Check {{ static void test(int n) {{ assert n >= 0; }} }}
+            }}"
+            ),
+        })
+        .collect();
+
+    let parallel = compile(&sources, &mut path).unwrap();
+    let serial: Vec<_> = sources
+        .chunks(1)
+        .flat_map(|single| compile(single, &mut path).unwrap())
+        .collect();
+    assert_eq!(parallel.len(), serial.len());
+    for (actual, expected) in parallel.iter().zip(serial) {
+        assert_eq!(actual.name, expected.name);
+        assert_eq!(actual.bytes, expected.bytes, "{}", actual.name);
+    }
+
+    // A later worker can finish first. Report the earlier body error,
+    // even if the same classpath has already served successful builds.
+    for i in [14, 62] {
+        sources[i].text = format!("class C{i} {{ int bad() {{ return missing; }} }}");
+    }
+    let Err(error) = compile(&sources, &mut path) else {
+        panic!("invalid bodies compiled")
+    };
+    assert_eq!(error.path, sources[14].path);
+}

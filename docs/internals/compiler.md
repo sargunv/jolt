@@ -74,21 +74,27 @@ evaluating a null operand. On Windows use `"out/app;out/lib"` for the classpath.
    to a member type inherited from the last. Source and binary symbols share the
    same member representation. `jolt_classpath` looks up platform types in the
    JDK runtime image or JMODs, then searches class directories and JARs in
-   order. Each classpath instance caches hits and misses. Create a fresh
-   instance after changing a dependency.
+   order. Workers share a loader that caches hits and misses. Each worker keeps
+   local references to the binary classes it uses so repeated lookups need no
+   lock. Create a fresh classpath after changing a dependency.
 3. **Check declarations.** Resolve bounds, inheritance, overrides and
    declaration annotations. Type annotations on signatures carry a target and a
    path to the annotated part of the type, such as an array component or a
    wildcard bound. Evaluate constant fields across the batch so a client can
    inline a constant from a later file. Generate bridge methods where callers
    use a different erased descriptor from the implementation.
-4. **Check bodies and generate instructions.** Expression attribution determines
-   types and emits symbolic JVM instructions. Local flow tracks definite
-   assignment, reachability and pattern bindings. Argument fragments preserve
-   evaluation order while overload resolution chooses conversions. Named
-   transfers to an enclosing statement run intervening cleanup code. Generic
-   signatures describe source types. Descriptors describe the types used at JVM
-   linkage.
+4. **Check bodies and generate instructions.** After declaration checks and
+   constant evaluation, workers can read the complete set of source symbols. A
+   top-level type and all its nested classes stay on one worker. Each worker
+   tracks anonymous classes and enclosing-instance captures locally. A nested
+   method may require an enclosing instance several levels up, so inner
+   constructors are finalized after checking the entire nest. Workers return
+   results in input order. Expression attribution determines types and emits
+   symbolic JVM instructions. Local flow tracks definite assignment,
+   reachability and pattern bindings. Argument fragments preserve evaluation
+   order while overload resolution chooses conversions. Named transfers to an
+   enclosing statement run intervening cleanup code. Generic signatures describe
+   source types. Descriptors describe the types used at JVM linkage.
 5. **Assemble.** `jolt_classfile` owns each constant pool and encodes modified
    UTF-8, including isolated surrogate code units. It resolves branch targets,
    propagates stack and local types through the control flow graph, and writes

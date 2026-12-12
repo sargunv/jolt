@@ -16,12 +16,14 @@ use jolt_syntax::AstNode;
 
 /// Lexical lookup follows the direct owner, private access the nest host.
 /// Only an inner class has an edge to an enclosing instance.
+#[derive(Clone)]
 pub(super) struct Nest {
     host: String,
     pub owner: String,
     capture: Option<Capture>,
 }
 
+#[derive(Clone)]
 struct Capture {
     level: usize,
     field: String,

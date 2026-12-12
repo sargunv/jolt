@@ -10,6 +10,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Result},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 use archive::Archive;
@@ -17,8 +18,14 @@ pub use class::{AnnotationType, Class, Constant, Member, RecordComponent, Retent
 
 /// Platform classes followed by class directories and JARs in command-line order.
 pub struct ClassPath {
+    loader: Arc<Mutex<Loader>>,
+    // Keep hot lookups local. Only the first probe per worker takes the lock.
+    classes: HashMap<String, Option<Arc<Class>>>,
+}
+
+struct Loader {
     locations: Vec<Location>,
-    classes: HashMap<String, Option<Class>>,
+    classes: HashMap<String, Option<Arc<Class>>>,
     packages: HashMap<String, bool>,
 }
 
@@ -146,9 +153,12 @@ impl ClassPath {
             }
         }
         Ok(Self {
-            locations,
+            loader: Arc::new(Mutex::new(Loader {
+                locations,
+                classes: HashMap::new(),
+                packages: HashMap::new(),
+            })),
             classes: HashMap::new(),
-            packages: HashMap::new(),
         })
     }
 
@@ -170,6 +180,16 @@ impl ClassPath {
             .collect())
     }
 
+    /// Share the ordered class path and decoded binary classes with a
+    /// compilation worker. Each worker has its own cache of references.
+    #[must_use]
+    pub fn worker(&self) -> Self {
+        Self {
+            loader: Arc::clone(&self.loader),
+            classes: HashMap::new(),
+        }
+    }
+
     /// Whether an on-demand import of this slash-separated package can
     /// see any directly declared class. Subpackages do not count.
     ///
@@ -177,6 +197,33 @@ impl ClassPath {
     ///
     /// Reports invalid package names or unreadable class path entries.
     pub fn is_package(&mut self, name: &str) -> Result<bool> {
+        self.loader
+            .lock()
+            .map_err(|_| io::Error::other("class path lock poisoned"))?
+            .is_package(name)
+    }
+
+    /// Resolve a JVM internal name such as `java/lang/String`. Returns
+    /// `Ok(None)` when no class declares that binary name.
+    ///
+    /// # Errors
+    ///
+    /// Reports invalid names, malformed declarations and unreadable class path data.
+    pub fn lookup(&mut self, name: &str) -> Result<Option<&Class>> {
+        if !self.classes.contains_key(name) {
+            let class = self
+                .loader
+                .lock()
+                .map_err(|_| io::Error::other("class path lock poisoned"))?
+                .lookup(name)?;
+            self.classes.insert(name.to_owned(), class);
+        }
+        Ok(self.classes[name].as_deref())
+    }
+}
+
+impl Loader {
+    fn is_package(&mut self, name: &str) -> Result<bool> {
         if let Some(found) = self.packages.get(name) {
             return Ok(*found);
         }
@@ -197,30 +244,25 @@ impl ClassPath {
         Ok(found)
     }
 
-    /// Resolve a JVM internal name such as `java/lang/String`. Returns
-    /// `Ok(None)` when no class declares that binary name.
-    ///
-    /// # Errors
-    ///
-    /// Reports invalid names, malformed declarations and unreadable class path data.
-    pub fn lookup(&mut self, name: &str) -> Result<Option<&Class>> {
-        if !self.classes.contains_key(name) {
-            if !valid_name(name) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "invalid JVM class name",
-                ));
-            }
-            let mut result = None;
-            for location in &mut self.locations {
-                if let Some(class) = location.find(name)? {
-                    result = Some(class);
-                    break;
-                }
-            }
-            self.classes.insert(name.to_owned(), result);
+    fn lookup(&mut self, name: &str) -> Result<Option<Arc<Class>>> {
+        if let Some(class) = self.classes.get(name) {
+            return Ok(class.clone());
         }
-        Ok(self.classes[name].as_ref())
+        if !valid_name(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid JVM class name",
+            ));
+        }
+        let mut result = None;
+        for location in &mut self.locations {
+            if let Some(class) = location.find(name)? {
+                result = Some(Arc::new(class));
+                break;
+            }
+        }
+        self.classes.insert(name.to_owned(), result.clone());
+        Ok(result)
     }
 }
 

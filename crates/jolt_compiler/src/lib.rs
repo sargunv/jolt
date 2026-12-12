@@ -33,7 +33,7 @@ use jolt_java_syntax as java;
 use jolt_syntax::{ListElement, SyntaxNode, TextSize};
 
 use declarations::{Declaration, Unit};
-use symbols::Symbols;
+use symbols::{Symbols, Table};
 
 pub struct Source {
     pub path: PathBuf,
@@ -103,6 +103,7 @@ pub fn compile(
     sources: &[Source],
     path: &mut ClassPath,
 ) -> std::result::Result<Vec<ClassFile>, Diagnostic> {
+    const MIN_NESTS: usize = 12;
     let parses = map_batch(sources, 16, |source| {
         let parse = java::parse(&source.text);
         if let Some(d) = parse.diagnostics().first() {
@@ -126,11 +127,11 @@ pub fn compile(
         body_depth: 0,
         pending_bounds: Some(Vec::new()),
         path,
-        nests: HashMap::new(),
+        nests: Table::new(),
         anonymous_bases: HashMap::new(),
         generated: Vec::new(),
-        source: HashMap::new(),
-        type_parameters: HashMap::new(),
+        source: Table::new(),
+        type_parameters: Table::new(),
     };
     let mut classes = Vec::new();
     for unit in &units {
@@ -185,27 +186,47 @@ pub fn compile(
             .map_err(|e| class.unit.source.diagnostic(e))?;
     }
     constants::fields(&mut classes, &mut symbols)?;
-    let mut files = Vec::with_capacity(classes.len());
+    let nests: Vec<_> = classes
+        .chunk_by(|_, next| next.header.outer.is_some())
+        .collect();
+    if nests.len() < 2 * MIN_NESTS {
+        return emit_nests(&nests, &mut symbols);
+    }
+    // Every named type and constant is complete. A worker only mutates
+    // its own anonymous classes, enclosing-instance captures and output.
+    chunks(&nests, MIN_NESTS, |chunk| {
+        let mut path = symbols.path.worker();
+        let mut worker = Symbols {
+            body_depth: 0,
+            pending_bounds: None,
+            path: &mut path,
+            nests: symbols.nests.worker(),
+            anonymous_bases: HashMap::new(),
+            generated: Vec::new(),
+            source: symbols.source.worker(),
+            type_parameters: symbols.type_parameters.worker(),
+        };
+        emit_nests(chunk, &mut worker)
+    })
+}
+
+fn emit_nests(
+    nests: &[&[Declaration<'_>]],
+    symbols: &mut Symbols<'_>,
+) -> std::result::Result<Vec<ClassFile>, Diagnostic> {
+    let mut files = Vec::with_capacity(nests.len());
     let mut pending = Vec::new();
-    for nest in classes.chunk_by(|_, next| next.header.outer.is_some()) {
+    for &nest in nests {
         // Check bodies in declaration order. Delay constructor prefixes
         // and nest attributes until all enclosing-instance uses are known.
         let source = nest[0].unit.source;
         for class in nest {
-            pending.push(
-                class
-                    .lower(&mut symbols)
-                    .map_err(|e| source.diagnostic(e))?,
-            );
+            pending.push(class.lower(symbols).map_err(|e| source.diagnostic(e))?);
         }
         for lowered in pending.drain(..) {
-            files.push(
-                lowered
-                    .finish(&mut symbols)
-                    .map_err(|e| source.diagnostic(e))?,
-            );
+            files.push(lowered.finish(symbols).map_err(|e| source.diagnostic(e))?);
         }
-        files.append(&mut symbols.generated);
+        symbols.finish_nest(&mut files);
     }
     Ok(files)
 }
@@ -217,12 +238,19 @@ fn map_batch<'a, T: Sync, U: Send, E: Send>(
     min_chunk: usize,
     map: impl Fn(&'a T) -> std::result::Result<U, E> + Sync,
 ) -> std::result::Result<Vec<U>, E> {
-    let run = |chunk: &'a [T]| {
+    chunks(items, min_chunk, |chunk| {
         chunk
             .iter()
             .map(&map)
             .collect::<std::result::Result<Vec<_>, _>>()
-    };
+    })
+}
+
+fn chunks<'a, T: Sync, U: Send, E: Send>(
+    items: &'a [T],
+    min_chunk: usize,
+    run: impl Fn(&'a [T]) -> std::result::Result<Vec<U>, E> + Sync,
+) -> std::result::Result<Vec<U>, E> {
     if items.len() < 2 * min_chunk {
         return run(items);
     }

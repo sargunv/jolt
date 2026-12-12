@@ -47,7 +47,7 @@ pub(super) struct Unit<'s> {
     pub package: String,
     pub package_site: Option<Node<'s>>,
     pub imports: Vec<j::ImportDeclaration<'s>>,
-    pub bindings: std::cell::OnceCell<crate::imports::Imports>,
+    pub bindings: std::sync::OnceLock<crate::imports::Imports>,
     pub classes: Vec<Header<'s>>,
     /// Binary names parallel to headers, including every enclosing name.
     names: Vec<String>,
@@ -96,7 +96,7 @@ impl<'s> Unit<'s> {
             package: String::new(),
             package_site: None,
             imports: vec![],
-            bindings: std::cell::OnceCell::new(),
+            bindings: std::sync::OnceLock::new(),
             classes: vec![],
             names: vec![],
         };
@@ -565,8 +565,8 @@ pub(super) struct Declaration<'s> {
     pub(super) methods: Vec<Method<'s>>,
     pub(super) finals: Vec<(String, bool)>,
     pub(super) is_inner: bool,
-    pub(super) anonymous_count: std::cell::Cell<usize>,
-    pub(super) assertions: std::cell::OnceCell<String>,
+    pub(super) anonymous_count: std::sync::atomic::AtomicUsize,
+    pub(super) assertions: std::sync::OnceLock<String>,
     pub(super) anonymous: Option<crate::anonymous::Enclosing>,
     pub initializers: Vec<Initializer<'s>>,
     pub(super) field_ends: HashMap<&'s str, (jolt_syntax::TextSize, bool)>,
@@ -587,7 +587,7 @@ pub(super) struct Method<'s> {
     pub member: Member,
     pub params: Vec<(SyntaxToken<'s>, Ty, bool)>,
     pub ret: Ty,
-    pub delegates_to: std::cell::OnceCell<String>,
+    pub delegates_to: std::sync::OnceLock<String>,
     pub body: Implementation<'s>,
 }
 
@@ -680,9 +680,10 @@ impl<'s> Declaration<'s> {
                 .member_types
                 .push((header.name.to_owned(), name.clone()));
         }
-        if symbols.source.insert(name.clone(), class).is_some() {
+        if symbols.source.contains_key(&name) {
             return Err(error(header.node, format!("duplicate class {name}")));
         }
+        symbols.source.insert(name.clone(), class);
         Ok(Self {
             unit,
             name,
@@ -691,8 +692,8 @@ impl<'s> Declaration<'s> {
             methods: vec![],
             bridges: vec![],
             is_inner,
-            anonymous_count: std::cell::Cell::new(0),
-            assertions: std::cell::OnceCell::new(),
+            anonymous_count: std::sync::atomic::AtomicUsize::new(0),
+            assertions: std::sync::OnceLock::new(),
             anonymous: None,
             initializers: vec![],
             field_ends: HashMap::new(),
@@ -1408,7 +1409,7 @@ impl<'s> Method<'s> {
             params: vec![],
             ret,
             body,
-            delegates_to: std::cell::OnceCell::new(),
+            delegates_to: std::sync::OnceLock::new(),
         }
     }
 }

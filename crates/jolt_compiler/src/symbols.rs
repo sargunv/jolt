@@ -10,20 +10,87 @@ use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
 use std::collections::{HashMap, HashSet, VecDeque};
 
+/// Declaration entry owns the whole table. A lowering worker borrows
+/// these definitions and enters its anonymous classes in a private map.
+pub(super) struct Table<'a, T> {
+    shared: Option<&'a HashMap<String, T>>,
+    local: HashMap<String, T>,
+}
+
+impl<T> Table<'_, T> {
+    pub(super) fn new() -> Self {
+        Self {
+            shared: None,
+            local: HashMap::new(),
+        }
+    }
+
+    pub(super) fn worker(&self) -> Table<'_, T> {
+        debug_assert!(self.shared.is_none());
+        Table {
+            shared: Some(&self.local),
+            local: HashMap::new(),
+        }
+    }
+
+    pub(super) fn get(&self, name: &str) -> Option<&T> {
+        self.local.get(name).or_else(|| self.shared?.get(name))
+    }
+
+    pub(super) fn contains_key(&self, name: &str) -> bool {
+        self.get(name).is_some()
+    }
+
+    pub(super) fn insert(&mut self, name: String, value: T) {
+        self.local.insert(name, value);
+    }
+}
+
+impl<T: Clone> Table<'_, T> {
+    pub(super) fn get_mut(&mut self, name: &str) -> Option<&mut T> {
+        if let Some(shared) = self.shared
+            && !self.local.contains_key(name)
+        {
+            self.local.insert(name.into(), shared.get(name)?.clone());
+        }
+        self.local.get_mut(name)
+    }
+}
+
+impl<T> std::ops::Index<&str> for Table<'_, T> {
+    type Output = T;
+    fn index(&self, name: &str) -> &T {
+        self.get(name).expect("entered symbol")
+    }
+}
+
 pub(super) struct Symbols<'a> {
     /// Shared by methods compiled recursively for lambdas and anonymous classes.
     pub body_depth: usize,
     pub pending_bounds: Option<Vec<(jolt_syntax::TextSize, Ty)>>,
-    pub source: HashMap<String, Class>,
+    pub source: Table<'a, Class>,
     /// Formal types of generic source classes, including the resolved erasure
     /// of dependent bounds such as U extends T where T extends Number.
-    pub type_parameters: HashMap<String, Vec<Ty>>,
+    pub type_parameters: Table<'a, Vec<Ty>>,
     pub generated: Vec<crate::ClassFile>,
-    pub nests: HashMap<String, crate::inner::Nest>,
+    pub nests: Table<'a, crate::inner::Nest>,
     /// Anonymous classes can use type variables from the enclosing class
     /// or method that are absent from their own type parameter list.
     pub anonymous_bases: HashMap<String, Ty>,
     pub path: &'a mut ClassPath,
+}
+
+impl Symbols<'_> {
+    /// Generated binary names do not enter the source scope of later
+    /// top-level classes, even when those classes share the same worker.
+    pub(super) fn finish_nest(&mut self, files: &mut Vec<crate::ClassFile>) {
+        for file in self.generated.drain(..) {
+            self.source.local.remove(&file.name);
+            self.nests.local.remove(&file.name);
+            self.anonymous_bases.remove(&file.name);
+            files.push(file);
+        }
+    }
 }
 
 /// A method call searches either one receiver hierarchy or the visible
@@ -513,10 +580,20 @@ impl Symbols<'_> {
         at: Node<'_>,
         mut visit: impl FnMut(&Class) -> bool,
     ) -> Result<bool> {
-        let mut queue = VecDeque::from([name.to_owned()]);
+        // Constructors, exact matches and leaf types need no work list.
+        let root = self.get(name, at)?;
+        if visit(root) {
+            return Ok(true);
+        }
+        let mut queue: VecDeque<_> = root
+            .super_name
+            .iter()
+            .chain(&root.interfaces)
+            .cloned()
+            .collect();
         let mut seen = HashSet::new();
         while let Some(next) = queue.pop_front() {
-            if !seen.insert(next.clone()) {
+            if next == name || seen.contains(&next) {
                 continue;
             }
             let c = self.get(&next, at)?;
@@ -524,6 +601,9 @@ impl Symbols<'_> {
                 return Ok(true);
             }
             queue.extend(c.super_name.iter().chain(&c.interfaces).cloned());
+            if !queue.is_empty() {
+                seen.insert(next);
+            }
         }
         Ok(false)
     }
@@ -683,32 +763,46 @@ impl Symbols<'_> {
         name: &str,
         at: Node<'_>,
     ) -> Result<Option<Resolved>> {
+        let resolve = |class: &Class| {
+            class
+                .fields
+                .iter()
+                .find(|f| f.name == name)
+                .map(|field| Resolved {
+                    owner: class.name.clone(),
+                    member: field.clone(),
+                    interface: class.access & access::INTERFACE != 0,
+                })
+        };
+        let root = self.get(owner, at)?;
+        if let Some(field) = resolve(root) {
+            return Ok(Some(field));
+        }
         let mut found = None;
-        let mut queue = vec![owner.to_owned()];
+        let mut queue: Vec<_> = root
+            .interfaces
+            .iter()
+            .chain(&root.super_name)
+            .cloned()
+            .collect();
         let mut seen = HashSet::new();
         while let Some(current) = queue.pop() {
-            if !seen.insert(current.clone()) {
+            if current == owner || seen.contains(&current) {
                 continue;
             }
             let class = self.get(&current, at)?;
-            if let Some(f) = class.fields.iter().find(|f| f.name == name) {
-                // A private member is accessible within its nest but never
-                // inherited, even by another member of the nest (JLS §8.2).
-                if current != owner && f.access & access::PRIVATE != 0 {
-                    continue;
-                }
-                if found.is_some() {
+            if let Some(field) = resolve(class) {
+                // A declaration hides every field on this path. A private
+                // field is never inherited, even within a nest (JLS §8.2).
+                if field.member.access & access::PRIVATE == 0 && found.replace(field).is_some() {
                     return Err(error(at, format!("ambiguous field {name}")));
                 }
-                found = Some(Resolved {
-                    owner: current,
-                    member: f.clone(),
-                    interface: class.access & access::INTERFACE != 0,
-                });
-                // A declaration hides every field on this path only.
-                continue;
+            } else {
+                queue.extend(class.interfaces.iter().chain(&class.super_name).cloned());
             }
-            queue.extend(class.interfaces.iter().chain(&class.super_name).cloned());
+            if !queue.is_empty() {
+                seen.insert(current);
+            }
         }
         Ok(found)
     }

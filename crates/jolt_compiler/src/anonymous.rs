@@ -55,8 +55,10 @@ impl Capture {
 
 impl Declaration<'_> {
     pub(super) fn next_anonymous_name(&self) -> String {
-        let index = self.anonymous_count.get() + 1;
-        self.anonymous_count.set(index);
+        let index = self
+            .anonymous_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
         format!("{}${index}", self.name)
     }
 }
