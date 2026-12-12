@@ -112,6 +112,14 @@ run = "pnpm docs:dev"
 depends = ["build:dprint-plugin --mode release"]
 run = "pnpm docs:build"
 
+[tasks."docs:test"]
+description = "Type-check and test the production site in Chromium"
+depends = ["docs:build"]
+run = """
+pnpm docs:check
+pnpm docs:test
+"""
+
 [tasks."docs:preview"]
 depends = ["build:dprint-plugin --mode release"]
 run = "pnpm docs:preview"

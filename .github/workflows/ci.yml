@@ -32,3 +32,9 @@ jobs:
         run: MISE_NO_HOOKS=1 mise install --force rust
       - run: mise run check
       - run: mise run test
+      - name: Test documentation and live Java examples
+        env:
+          VITEPRESS_BASE: /${{ github.event.repository.name }}/
+        run: |
+          mise exec -- pnpm exec playwright-core install chromium --no-shell
+          mise run docs:test

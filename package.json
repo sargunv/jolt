@@ -7,21 +7,29 @@
     "predocs:preview": "node scripts/ensure-docs-wasm.mjs release",
     "docs:dev": "vitepress dev docs",
     "docs:build": "vitepress build docs",
-    "docs:preview": "vitepress preview docs"
+    "docs:preview": "vitepress preview docs",
+    "docs:check": "vue-tsc -p docs/.vitepress/tsconfig.json",
+    "docs:test": "node scripts/test-docs.mjs"
   },
   "devDependencies": {
     "@codemirror/lang-java": "^6.0.2",
     "@codemirror/language": "^6.12.4",
     "@codemirror/lint": "^6.8.5",
+    "@codemirror/state": "^6.7.6",
     "@codemirror/view": "^6.38.0",
     "@dprint/formatter": "^0.5.1",
+    "@fontsource-variable/bricolage-grotesque": "^5.3.1",
     "@fontsource/ibm-plex-mono": "^5.2.7",
-    "@fontsource/ibm-plex-sans": "^5.2.8",
     "@lezer/highlight": "^1.2.1",
+    "@types/node": "^24.19.4",
     "codemirror": "^6.0.2",
+    "diff": "^9.0.0",
+    "playwright-core": "1.61.1",
     "prettier": "3.9.4",
     "prettier-plugin-java": "2.10.2",
+    "typescript": "5.9.3",
     "vitepress": "^1.6.4",
-    "vue-codemirror6": "^1.5.2"
+    "vue": "^3.5.47",
+    "vue-tsc": "^3.4.1"
   }
 }

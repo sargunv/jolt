@@ -1,23 +1,13 @@
 import type { Theme } from "vitepress";
-import DefaultTheme from "vitepress/theme";
+import "@fontsource-variable/bricolage-grotesque";
+import "@fontsource/ibm-plex-mono/latin-400.css";
 import Layout from "./Layout.vue";
-import BenchStrip from "./components/BenchStrip.vue";
-
-import "@fontsource/ibm-plex-sans/400.css";
-import "@fontsource/ibm-plex-sans/400-italic.css";
-import "@fontsource/ibm-plex-sans/500.css";
-import "@fontsource/ibm-plex-sans/600.css";
-import "@fontsource/ibm-plex-mono/400.css";
-import "@fontsource/ibm-plex-mono/400-italic.css";
-import "@fontsource/ibm-plex-mono/500.css";
-import "@fontsource/ibm-plex-mono/600.css";
-
-import "./custom.css";
+import Benchmark from "./Benchmark.vue";
+import "./site.css";
 
 export default {
-  extends: DefaultTheme,
   Layout,
   enhanceApp({ app }) {
-    app.component("BenchStrip", BenchStrip);
+    app.component("Benchmark", Benchmark);
   },
 } satisfies Theme;

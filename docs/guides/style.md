@@ -1,7 +1,8 @@
 # Java style
 
-This page describes the code Jolt writes. The examples use the default options
-(line width 80, two-space indentation); each one is what Jolt prints for it.
+These examples use 80 columns and two spaces per indent. Use **Try in
+playground** under any example to edit it or change the width. Jolt wraps
+standalone statements in a method when they need one to parse.
 
 ## Principles
 
@@ -224,8 +225,8 @@ synchronized native sealed non-sealed strictfp
   separately (`final /* stable */ public class C`).
 - Parameter modifiers (`final` and annotations) keep their order.
 - Element value arrays in annotations have a space inside the braces
-  (`{ 1, 2 }`). An argument list that doesn't fit breaks like a call's.
-  A long named argument can break after `=`, like an [assignment](#assignment).
+  (`{ 1, 2 }`). An argument list that doesn't fit breaks like a call's. A long
+  named argument can break after `=`, like an [assignment](#assignment).
 
 ```java
 @ImportConfig(
@@ -562,7 +563,8 @@ try (
 
 - The resources stay on the `try` line if they fit. Otherwise they break like a
   list: `try (`, one resource per line, then `) {`. A `;` after the last
-  resource is removed. Resource initializers wrap like [assignments](#assignment).
+  resource is removed. Resource initializers wrap like
+  [assignments](#assignment).
 - A `catch` parameter that doesn't fit breaks inside the parentheses, before
   each `|`.
 
