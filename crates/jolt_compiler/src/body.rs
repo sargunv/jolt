@@ -921,6 +921,21 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         {
             return Err(error(at, "incompatible enhanced-for element type"));
         }
+        // The translation of a for-each over Iterable casts next() to
+        // the loop variable's type, even if the element type is narrower.
+        // A primitive variable first needs the boxed element (§14.14.2).
+        if index.is_none() {
+            let cast = if ty.kind() == Kind::Ref {
+                &ty
+            } else {
+                &element
+            };
+            if let Some(name) = verification_type(cast)
+                && name != "java/lang/Object"
+            {
+                self.code.checkcast(&name);
+            }
+        }
         element.adapt(&ty, &mut self.code);
         let before = self.assigned();
         self.begin_loop();
@@ -1020,11 +1035,6 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 .next()
                 .unwrap_or(Ty::Wildcard)
                 .read_type();
-            match element.class_name() {
-                Some("java/lang/Object") => (),
-                Some(name) => self.code.checkcast(name),
-                None => self.code.checkcast(&element.descriptor()),
-            }
             Ok((element, None))
         }
     }
