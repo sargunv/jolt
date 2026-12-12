@@ -197,6 +197,7 @@ fn missing_implementation(
 /// descriptor used by callers compiled against its declaring class.
 struct Inherited {
     owner: String,
+    index: usize,
     interface: bool,
     exposed: bool,
     member: Member,
@@ -330,6 +331,61 @@ impl Inherited {
             }
         }
         Ok(())
+    }
+
+    /// Check.isDeprecatedOverrideIgnorable. The superclass chain is
+    /// visited nearest first. If it implements an interface contract,
+    /// check that contract again only for an explicitly listed interface.
+    fn override_lint(
+        &self,
+        method: &crate::declarations::Method<'_>,
+        class: &str,
+        class_implementation: bool,
+        symbols: &mut Symbols<'_>,
+    ) -> Result<Option<crate::diagnostic::lint::Override>> {
+        if (method.member.access | self.member.access) & (a::SYNTHETIC | a::STATIC) != 0 {
+            return Ok(None);
+        }
+        let deprecated = (self.member.deprecation.is_some()
+            || symbols.source.contains_key(&self.owner))
+            && (!class_implementation
+                || self.interface && symbols.source[class].interfaces.contains(&self.owner));
+        let unchecked = self.unchecked_result(method, class, symbols)?;
+        Ok(
+            (deprecated || unchecked).then(|| crate::diagnostic::lint::Override {
+                site: method.node.id(),
+                owner: self.owner.clone(),
+                index: self.index,
+                deprecated,
+                unchecked,
+            }),
+        )
+    }
+
+    /// Types.returnTypeSubstitutable. A migration override may satisfy
+    /// only the erasure of the generic result (JLS §8.4.5).
+    fn unchecked_result(
+        &self,
+        method: &crate::declarations::Method<'_>,
+        class: &str,
+        symbols: &mut Symbols<'_>,
+    ) -> Result<bool> {
+        if let Some((_, expected)) = &self.specialized {
+            return symbols.unchecked_conversion(&method.ret, expected, method.node);
+        }
+        if self.generic_key.is_none()
+            || method.generic_key.is_some()
+            || method.ret.kind() != Kind::Ref
+        {
+            return Ok(false);
+        }
+        // A non-generic declaration has no corresponding type variables.
+        // Compare it to the generic result before erasing those variables.
+        let ty = symbols.implicit_type(class);
+        let receiver = symbols
+            .supertype(&ty, &self.owner, method.node)?
+            .at(method.node)?;
+        symbols.unchecked_generic_override(&receiver, &self.member, &method.ret, method.node)
     }
 
     fn matches(&self, method: &crate::declarations::Method<'_>) -> bool {
@@ -720,7 +776,7 @@ impl Declaration<'_> {
             // through its own visibility bridges.
             exposed |= parent.access & (a::PUBLIC | a::INTERFACE) == a::PUBLIC;
             let mut hidden = Vec::new();
-            for m in &parent.methods {
+            for (index, m) in parent.methods.iter().enumerate() {
                 if m.name.starts_with('<')
                     || m.access & a::PRIVATE != 0
                     // Interfaces inherit only public Object methods (§9.2).
@@ -751,6 +807,7 @@ impl Declaration<'_> {
                 {
                     inherited.push((
                         name.clone(),
+                        index,
                         parent.access & a::INTERFACE != 0,
                         exposed,
                         m.clone(),
@@ -763,7 +820,7 @@ impl Declaration<'_> {
         }
         inherited
             .into_iter()
-            .map(|(owner, interface, exposed, member)| {
+            .map(|(owner, index, interface, exposed, member)| {
                 let mut specialized = None;
                 let mut generic_key = None;
                 if let Some(sig) = &member.signature {
@@ -777,6 +834,7 @@ impl Declaration<'_> {
                 }
                 Ok(Inherited {
                     owner,
+                    index,
                     interface,
                     exposed,
                     member,
@@ -972,6 +1030,7 @@ impl Declaration<'_> {
                 self.check_bounds(m.node, symbols)?;
             }
             let mut overrides = false;
+            let mut class_implementation = false;
             for parent in parents
                 .iter()
                 .filter(|p| p.member.name == m.member.name && p.member.access & a::BRIDGE == 0)
@@ -1027,6 +1086,12 @@ impl Declaration<'_> {
                     ));
                 }
                 parent.check_result(m, symbols, &mut self.bridges)?;
+                if let Some(lint) =
+                    parent.override_lint(m, &self.name, class_implementation, symbols)?
+                {
+                    self.override_lints.push(lint);
+                }
+                class_implementation |= !parent.interface;
                 overrides = true;
             }
             // Anonymous diamond treats every non-private method as if

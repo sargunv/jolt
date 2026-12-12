@@ -125,7 +125,7 @@ impl Code {
                 continue;
             }
             match insn {
-                Insn::Jump(condition, label) => {
+                Insn::Jump(condition, label, _) => {
                     let target = self.target(*label)?;
                     let wide = self.wide(i, target);
                     let position = jump(out, *condition, wide);
@@ -363,7 +363,8 @@ fn encode(insn: &Insn, pool: &mut Pool, out: &mut Vec<u8>) -> Result<()> {
             );
         }
         Insn::Return(kind) => out.push(0xac + *kind as u8),
-        Insn::Unwind { .. }
+        Insn::Resolve
+        | Insn::Unwind { .. }
         | Insn::Conversion(_)
         | Insn::Deferred
         | Insn::Jump(..)

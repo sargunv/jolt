@@ -40,6 +40,34 @@ use jolt_classfile::{Code, Condition, Field, Invoke, Kind, Label, Op, access};
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
 
+/// Javac records the token that introduced an expression tree. Lower
+/// reuses this position for implicit calls. Gen and diagnostics share it.
+pub(super) fn expression_pos(expr: j::Expression<'_>) -> jolt_syntax::TextSize {
+    use j::{Expression as E, MethodInvocationFormSyntax as Call};
+    let position = match expr {
+        E::ArrayAccessExpression(a) => a.open_bracket(),
+        E::PostfixExpression(p) => p.operator(),
+        E::BinaryExpression(b) => b.operator(),
+        E::ConditionalExpression(c) => c.question(),
+        E::AssignmentExpression(a) => a.operator(),
+        E::InstanceofExpression(i) => i.instanceof_keyword(),
+        E::FieldAccessExpression(f) => f.dot(),
+        E::MethodInvocationExpression(m) => m
+            .form()
+            .and_then(|call| match call {
+                Call::QualifiedMethodInvocation(q) => q.arguments(),
+                Call::UnqualifiedMethodInvocation(u) => u.arguments(),
+                Call::Bogus(_) => None,
+            })
+            .and_then(j::ArgumentList::open_paren),
+        _ => None,
+    };
+    position.map_or_else(
+        || expr.syntax().text_range().start(),
+        |token| token.text_range().start(),
+    )
+}
+
 /// JLS §16. Reads require assignment on every incoming path. A final
 /// variable can be written only when no incoming path has assigned it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -291,10 +319,14 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 return Err(failure);
             }
             b.finals.complete(method.node)?;
-            if let Some(offset) = end {
-                b.line_at(offset);
+            // Lower may synthesize fields in subsequent methods. Gen
+            // normalizes a generated constructor only after all of them.
+            if !method.body.generated_constructor() {
+                if let Some(offset) = end {
+                    b.line_at(offset);
+                }
+                b.code.return_value(Kind::Void);
             }
-            b.code.return_value(Kind::Void);
         }
         Ok((Some(b.code), b.control.lambda))
     }
@@ -324,41 +356,6 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                     } => Some(*position),
                     _ => None,
                 });
-            }
-            Implementation::Constructor(None) | Implementation::Anonymous => {
-                // Lower already wrapped super() in a block for the outer
-                // instance or captured locals. Gen.normalizeMethod inserts
-                // assignments inside it, leaving its position unchanged.
-                if self.class.is_inner || self.class.captures.iter().any(|c| c.constant.is_none()) {
-                    return Some(self.class.generated_constructor_position());
-                }
-                // TreeMaker is positioned at the last field assignment
-                // created by normalizeDefs, or at zero if it made none.
-                // Lower prepends the enum values array and assertion flag
-                // before the ordinary fields.
-                let mut pos = if j::EnumDeclaration::cast(self.class.header.node).is_some()
-                    || self.class.assertions.get().is_some()
-                {
-                    self.class.class_start()
-                } else {
-                    jolt_syntax::TextSize::default()
-                };
-                let mut instance = false;
-                for init in initializers {
-                    let is_static = match init {
-                        Initializer::Field {
-                            position,
-                            is_static,
-                            ..
-                        } => {
-                            pos = *position;
-                            *is_static
-                        }
-                        Initializer::Block(_, is_static) => *is_static,
-                    };
-                    instance |= !is_static;
-                }
-                return instance.then_some(pos);
             }
             _ => None,
         };
@@ -757,8 +754,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
     }
 
     pub(super) fn line_at(&mut self, offset: jolt_syntax::TextSize) {
-        let lines = &self.class.unit.lexical.lines;
-        if let Ok(n) = u16::try_from(lines.line_col(offset).line + 1) {
+        if let Some(n) = self.class.unit.lexical.line(offset) {
             self.code.line(n);
         }
     }
@@ -1117,9 +1113,10 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                     bindings.clear();
                 }
                 intersect(&mut joined, self.assigned());
-                if branch.is_some() {
-                    self.code.goto(end);
-                }
+                // Gen.visitIf always branches over the alternative.
+                // Even without an else, this jump can become the next
+                // break, continue or back edge through Code.branch.
+                self.code.goto(end);
             }
             self.code.bind(otherwise);
             self.locals.truncate(start);
@@ -1166,30 +1163,8 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         self.control.loop_writes.push(vec![None; count]);
     }
 
-    // Gen.genLoop and Gen.visitConditional use the expression's tree
-    // position. Lower also gives the iterable's position to the array step.
-    fn expression_line(&mut self, expr: j::Expression<'_>) {
-        use j::{Expression as E, MethodInvocationFormSyntax as Call};
-        let position = match expr {
-            E::BinaryExpression(b) => b.operator(),
-            E::ConditionalExpression(c) => c.question(),
-            E::AssignmentExpression(a) => a.operator(),
-            E::InstanceofExpression(i) => i.instanceof_keyword(),
-            E::FieldAccessExpression(f) => f.dot(),
-            E::MethodInvocationExpression(m) => m
-                .form()
-                .and_then(|call| match call {
-                    Call::QualifiedMethodInvocation(q) => q.arguments(),
-                    Call::UnqualifiedMethodInvocation(u) => u.arguments(),
-                    Call::Bogus(_) => None,
-                })
-                .and_then(j::ArgumentList::open_paren),
-            _ => None,
-        };
-        self.line_at(position.map_or_else(
-            || expr.syntax().text_range().start(),
-            |token| token.text_range().start(),
-        ));
+    pub(super) fn expression_line(&mut self, expr: j::Expression<'_>) {
+        self.line_at(expression_pos(expr));
     }
 
     // Even a loop whose body always returns has a stack-map entry at
@@ -1258,7 +1233,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 self.expressions(list)?;
             }
             self.end_loop(Some(&self.assigned()), body.syntax())?;
-            self.code.goto(top);
+            self.code.loop_back(top);
         } else {
             self.end_loop(None, body.syntax())?;
         }
@@ -1396,7 +1371,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             {
                 self.line_at(close.text_range().start());
             }
-            self.code.goto(top);
+            self.code.loop_back(top);
         } else {
             self.end_loop(None, at)?;
         }
@@ -1764,15 +1739,29 @@ impl<'s> Body<'s, '_, '_> {
         } else {
             self.join_type(yes, no, at)?
         };
-        self.retype(&left, &ty, positive.syntax())?;
-        yes.adapt_item(yes_item, &ty, &mut self.code);
+        self.convert_arm(&left, yes_item, &ty, positive.syntax())?;
         self.code.goto(done);
         self.code.bind(otherwise);
         self.code.append(fragment);
-        self.retype(&right, &ty, alternative.syntax())?;
-        no.adapt_item(no_item, &ty, &mut self.code);
+        self.convert_arm(&right, no_item, &ty, alternative.syntax())?;
         self.bind_result(done, &ty);
         Ok((ty, phase))
+    }
+
+    // Each arm reaches the join with the conditional's type. Restore
+    // an erased reference before unboxing it or widening a primitive.
+    fn convert_arm(
+        &mut self,
+        value: &crate::expression::Operand,
+        item: Option<crate::constants::Immediate>,
+        target: &Ty,
+        at: Node<'_>,
+    ) -> Result<()> {
+        self.retype(value, target, at)?;
+        value
+            .ty
+            .adapt_item(item, target, &mut self.code, self.class.unit.lexical, at);
+        Ok(())
     }
 
     pub(super) fn boolean_value(&mut self, expr: j::Expression<'s>) -> Result<Ty> {
@@ -2200,6 +2189,53 @@ impl Declaration<'_> {
             .map_or_else(|| self.class_start(), |token| token.text_range().start())
     }
 
+    /// Gen.normalizeDefs uses the completed field list, including the
+    /// assertion flag from a method declared after the constructor.
+    pub(super) fn finish_generated_constructor(&self, code: &mut Code) {
+        if let Some(end) = self.generated_constructor_end()
+            && let Some(line) = self.unit.lexical.line(end)
+        {
+            code.line(line);
+        }
+        code.return_value(Kind::Void);
+    }
+
+    fn generated_constructor_end(&self) -> Option<jolt_syntax::TextSize> {
+        // Lower already wrapped super() in a block for the outer
+        // instance or captured locals. Gen.normalizeMethod inserts
+        // assignments inside it, leaving its position unchanged.
+        if self.is_inner || self.captures.iter().any(|c| c.constant.is_none()) {
+            return Some(self.generated_constructor_position());
+        }
+        // TreeMaker is positioned at the last field assignment
+        // created by normalizeDefs, or at zero if it made none.
+        // Lower prepends the enum values array and assertion flag
+        // before the ordinary fields.
+        let mut pos = if j::EnumDeclaration::cast(self.header.node).is_some()
+            || self.assertions.get().is_some()
+        {
+            self.class_start()
+        } else {
+            jolt_syntax::TextSize::default()
+        };
+        let mut instance = false;
+        for init in &self.initializers {
+            let is_static = match init {
+                Initializer::Field {
+                    position,
+                    is_static,
+                    ..
+                } => {
+                    pos = *position;
+                    *is_static
+                }
+                Initializer::Block(_, is_static) => *is_static,
+            };
+            instance |= !is_static;
+        }
+        instance.then_some(pos)
+    }
+
     pub(super) fn emit_initializer(
         &self,
         out: &mut jolt_classfile::Class,
@@ -2217,7 +2253,7 @@ impl Declaration<'_> {
         // the class or interface declaration, including its modifiers.
         let mut code = Code::new();
         let start = self.class_start();
-        if let Ok(line) = u16::try_from(self.unit.lexical.lines.line_col(start).line + 1) {
+        if let Some(line) = self.unit.lexical.line(start) {
             code.line(line);
         }
         if self.header.flags & access::INTERFACE == 0 {

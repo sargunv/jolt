@@ -256,7 +256,6 @@ impl<'s> Body<'s, '_, '_> {
     }
 
     pub(super) fn finish_children(&mut self) -> Result<()> {
-        let start = self.lambdas.methods.len();
         while let Some(child) = self.lambdas.pending.take() {
             let prev = std::mem::replace(&mut self.lambdas.depth, child.depth);
             let method = child.method;
@@ -277,13 +276,11 @@ impl<'s> Body<'s, '_, '_> {
                 }),
             );
             self.lambdas.depth = prev;
-            self.lambdas
-                .methods
-                .push((method.member, result?.0.at(method.node)?, vec![]));
+            self.lambdas.methods.insert(
+                crate::constants::position(method.node),
+                (method.member, result?.0.at(method.node)?, vec![]),
+            );
         }
-        // An iterative tail chain visits parents first. Restore recursive
-        // completion order before the class emits the synthetic methods.
-        self.lambdas.methods[start..].reverse();
         Ok(())
     }
 }

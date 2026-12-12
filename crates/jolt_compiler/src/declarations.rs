@@ -107,6 +107,11 @@ impl<'s> Header<'s> {
 }
 
 impl Lexical {
+    /// Code.markStatBegin omits line numbers that do not fit in a u2.
+    pub(super) fn line(&self, offset: jolt_syntax::TextSize) -> Option<u16> {
+        u16::try_from(self.lines.line_col(offset).line + 1).ok()
+    }
+
     // Retain only changed spellings. Ordinary names continue to borrow source
     // text, while all references and declarations can borrow for the parse lifetime.
     pub(super) fn new(source: &Source, parse: &j::JavaParse<'_>) -> Result<Self> {
@@ -797,6 +802,7 @@ pub(super) struct Declaration<'s> {
     /// Header and member type references. Only the latter are queued
     /// during member entry. Both participate in deferred lint checks.
     pub type_uses: Vec<(String, NodeId)>,
+    pub(super) override_lints: Vec<crate::diagnostic::lint::Override>,
     pub header_uses: usize,
     pub cyclic: bool,
     pub(super) annotations: Option<Box<crate::annotations::Metadata<'s>>>,
@@ -840,6 +846,12 @@ pub(super) enum Implementation<'s> {
     Record,
     Enum,
     Anonymous,
+}
+
+impl Implementation<'_> {
+    pub(super) fn generated_constructor(self) -> bool {
+        matches!(self, Self::Constructor(None) | Self::Anonymous)
+    }
 }
 
 impl<'s> Declaration<'s> {
@@ -942,6 +954,7 @@ impl<'s> Declaration<'s> {
             anonymous: None,
             captures: vec![],
             type_uses: Vec::new(),
+            override_lints: Vec::new(),
             header_uses: 0,
             cyclic: false,
             annotations: None,
@@ -1717,6 +1730,11 @@ impl<'s> Declaration<'s> {
                 &m.member.exceptions,
                 attributes,
             );
+        }
+        if self.methods.iter().any(|m| m.body.generated_constructor())
+            && let Some(code) = out.constructor_bodies().next()
+        {
+            self.finish_generated_constructor(code);
         }
         // TransTypes enters bridges before Lower enters the enum array
         // factory and LambdaToMethod enters synthetic lambda bodies.

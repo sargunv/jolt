@@ -978,7 +978,7 @@ pub(super) fn constructor(b: &mut Body<'_, '_, '_>) -> Result<()> {
     for p in &params {
         b.code.load(p.kind(), slot);
         if slot == start && qualified {
-            crate::inner::check_qualifier(&mut b.code);
+            crate::inner::check_qualifier(&mut b.code, None);
         }
         slot += 1 + u16::from(p.wide());
     }

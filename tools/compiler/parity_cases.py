@@ -290,6 +290,146 @@ class Child extends Mid<String> {
 
 def loops():
     yield Case(
+        "branch-resolution",
+        {
+            "Branch.java": """class Branch {
+    static int loop(int i) {
+        while (i > 0) {
+            if (--i == 1) break;
+        }
+        return i;
+    }
+    static int step(int i) {
+        for (; i > 0; i--) {
+            int j = i;
+            if (j == 1) continue;
+        }
+        return i;
+    }
+    static int shared(int i) {
+        for (; i > 0; i--) {
+            if (i == 1) continue;
+        }
+        return i;
+    }
+    static int switchEnd(int i) {
+        switch (i) {
+            case 1: i++; break;
+            default: i--; break;
+        }
+        return i;
+    }
+    static int switchLocal(int i) {
+        switch (i) {
+            case 1: i++; break;
+            default: { int j = i; i = j + 1; break; }
+        }
+        return i;
+    }
+    static int tryEnd(int i) {
+        try {
+            if (i < 0) return i;
+        } catch (Exception e) {
+            return -1;
+        }
+        return 0;
+    }
+    static int tryNext(int i) {
+        if (i > 0) {
+            try {
+                i++;
+            } catch (Exception e) {
+                throw e;
+            }
+        } else {
+            i--;
+        }
+        return i;
+    }
+    static int tryLoop(int i) {
+        try {
+            while (i > 0) {
+                if (i-- < 2) return -1;
+            }
+            return i;
+        } catch (Exception e) {
+            return -2;
+        }
+    }
+    static int switchScope(int i) {
+        switch (i) {
+            case 1: i++; break;
+            default: int j = i; i = j + 1; break;
+        }
+        return i;
+    }
+    static int continueBack(Iterable<Integer> values) {
+        int sum = 0;
+        for (int i : values) {
+            int x;
+            if (i < 0) x = -i;
+            else if (i > 0) {
+                int y = i + 1;
+                if (y > 2) x = y; else x = i;
+            } else continue;
+            sum += x;
+        }
+        return sum;
+    }
+    static int thenContinue(int n) {
+        while (n > 0) {
+            n--;
+            if (n == 10) {
+                n--;
+            }
+            continue;
+        }
+        return n;
+    }
+    static int thenBreak(int n) {
+        while (n > 0) {
+            if (n == 10) {
+                n--;
+            }
+            break;
+        }
+        return n;
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "branch-empty-try",
+        {
+            "Empty.java": """class Empty {
+    static int plain(int n) {
+        try { int x; } catch (Exception e) { return 1; }
+        return n;
+    }
+    static int complete(int n) {
+        try { int x; } finally { n++; }
+        return n;
+    }
+    static int nested(int n) {
+        try { try { int x; } catch (Exception e) { n++; } } catch (Exception e) { return 1; }
+        return n;
+    }
+    static int constant(int n) {
+        try { if (true) {} } catch (Exception e) { return 1; }
+        return n;
+    }
+    static int constantFinally(int n) {
+        try { if (true) {} } finally { n++; }
+        return n;
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
         "enhanced-for-lifetimes",
         {
             "Lifetimes.java": """import java.lang.annotation.*;
@@ -403,6 +543,179 @@ class First {
 
 
 def warnings():
+    yield Case(
+        "warning-unchecked-generic-override",
+        {
+            "Migration.java": """abstract class Tree {
+    abstract <T extends Tree> T copy();
+}
+
+class Migration extends Tree {
+    @Override Migration copy() { return this; }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "warning-unchecked-raw-override",
+        {
+            "RawResults.java": """import java.util.List;
+
+interface Store {
+    List<String> names();
+    List<?> values();
+}
+
+class RawResults implements Store {
+    public List names() { return null; }
+    public List values() { return null; }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "warning-unchecked-generic-throws",
+        {
+            "ThrowsOverride.java": """abstract class Base {
+    abstract <T extends Exception> T make() throws T;
+}
+
+class ThrowsOverride extends Base {
+    RuntimeException make() { return null; }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "warning-override-suppressions",
+        {
+            "NoWarnings.java": """import java.util.*;
+
+abstract class Parent {
+    abstract <T> String text();
+    abstract List<?> names();
+    abstract List<String> strings();
+    @Deprecated(forRemoval = true) abstract void use();
+}
+
+@SuppressWarnings("unchecked")
+class NoWarnings extends Parent {
+    String text() { return ""; }
+    List names() { return null; }
+    List strings() { return null; }
+    @SuppressWarnings("removal") void use() {}
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "warning-deprecated-override",
+        {
+            "OldAPI.java": """abstract class API {
+    @Deprecated abstract Object get();
+    @Deprecated abstract void set(Object value);
+}
+class OldAPI extends API {
+    Object get() { return null; }
+    void set(Object value) {}
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "warning-removal-override",
+        {
+            "ImplicitOverride.java": """class ImplicitOverride {
+    @Override protected void finalize() throws Throwable {
+        super.finalize();
+    }
+}
+class ChildOverride extends ImplicitOverride {
+    @Override protected void finalize() {}
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "warning-removal-method-reference",
+        {
+            "MethodRef.java": """import java.util.function.Consumer;
+
+interface Old {
+    @Deprecated(forRemoval = true) void use();
+}
+
+class MethodRef implements Old {
+    Consumer<Old> action = Old::use;
+    public void use() {}
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "warning-removal-multiple-interfaces",
+        {
+            "Reversed.java": """interface A {
+    @Deprecated(forRemoval=true) void x();
+}
+interface B {
+    @Deprecated(forRemoval=true) void x();
+}
+class Multiple implements B,A {
+    public void x() {}
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "warning-deprecated-constructor-reference",
+        {
+            "ConstructorRef.java": """import java.net.*;
+
+interface Factory {
+    URL create(String text) throws MalformedURLException;
+}
+
+class ConstructorRef {
+    static Factory factory = URL::new;
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "warning-inexact-varargs",
+        {
+            "Varargs.java": """class Varargs {
+    static void log(Object... values) {}
+    static String[] lines() { return null; }
+
+    @SuppressWarnings({"varargs", "unchecked"})
+    void run(String[] a, String[][] grid) {
+        log(a);
+        log((lines()));
+        log(lines());
+        log(Varargs.lines());
+        log(grid[0]);
+        log(new String[1]);
+        log(null);
+        log((Object[]) a);
+        log((Object) a);
+        log(1, 2, 3);
+    }
+}
+"""
+        },
+        None,
+    )
     yield Case(
         "warning-imports",
         {
@@ -536,6 +849,122 @@ class Last {}
 
 def line_numbers():
     yield Case(
+        "implicit-invocation-positions",
+        {
+            "Box.java": """class Box {
+    int n;
+    static Object[] all(Object... args) { return args; }
+    static Object[] mixed(Box b, Integer[] values, int x) {
+        return all(
+            b
+                .n,
+            (x
+                + 1),
+            x
+                + 3,
+            7,
+            values
+                [0] + x);
+    }
+    static long sum(Integer left, Long right) {
+        return
+            left +
+            right;
+    }
+    static Integer assign(int x) {
+        Integer a =
+            x;
+        return
+            a + 1;
+    }
+    static int cast(Object o) {
+        return (int)
+            o;
+    }
+    static int negate(Integer i) {
+        return -
+            i;
+    }
+    static boolean cmp(Integer a, Long b) {
+        return
+            a <
+            b;
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "null-check-positions",
+        {
+            "Checks.java": """import java.util.function.*;
+class Checks {
+    final int number = 5;
+    class Member {}
+    static int read(Checks c) {
+        return
+            c.number;
+    }
+    static Supplier<Integer> ref(String s) {
+        return
+            s::length;
+    }
+    static Object make(Checks c) {
+        return
+            c.new Member();
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "switch-statement-positions",
+        {
+            "Dispatch.java": """class Dispatch {
+    void call(int i) {}
+    void run(int i) {
+        switch (i) {
+            case 0 -> call(2);
+            case 1 -> call(
+                3);
+            default -> throw new IllegalArgumentException();
+        }
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "pending-branch-positions",
+        {
+            "Branches.java": """class Branches {
+    static int run(int n) {
+        int total = 0;
+        for (int i = 0; i < n; i++) {
+            if (i < 4) {
+                if (i > 0) {
+                    total++;
+                }
+                continue;
+            }
+            try {
+                total += 50 / (i - 4);
+            } catch (ArithmeticException ex) {
+                total--;
+            }
+        }
+        return total;
+    }
+    public static void main(String[] args) { System.out.println(run(10)); }
+}
+"""
+        },
+        "Branches",
+    )
+    yield Case(
         "invocation-positions",
         {
             "Calls.java": """class Parent {
@@ -619,6 +1048,22 @@ class Calls extends Parent {
 
 
 def initializers():
+    yield Case(
+        "assertion-constructor-block",
+        {
+            "Guard.java": """// class declaration on line 2
+class Guard {
+    {
+        touch();
+    }
+    void touch() {
+        assert false;
+    }
+}
+"""
+        },
+        None,
+    )
     yield Case(
         "field-assignment-lines",
         {
@@ -893,6 +1338,152 @@ class Erased {
 
 
 def functional_results():
+    yield Case(
+        "lambda-order-fields",
+        {
+            "Mixed.java": """import java.util.function.*;
+interface Mixed {
+    Runnable A = () -> {};
+    static Runnable one() { return () -> {}; }
+    Runnable B = () -> {};
+    default Supplier<Runnable> nested() { return () -> () -> {}; }
+    Runnable C = () -> {};
+}
+""",
+            "Repeat.java": """import java.util.function.*;
+class Repeat {
+    Runnable field = () -> {};
+    Repeat() { }
+    Repeat(int x) { }
+    Repeat(String s) { this(); }
+    static Runnable later() { return () -> {}; }
+}
+""",
+        },
+        None,
+    )
+    yield Case(
+        "lambda-expression-end",
+        {
+            "End.java": """import java.util.function.*;
+class End {
+    static int f(int i) { return i; }
+    static IntSupplier s(boolean b) {
+        return () -> b
+            ? f(1)
+            : f(2);
+    }
+    static IntSupplier t(int i) {
+        return () -> i +
+            f(2);
+    }
+    static Runnable run() {
+        return () -> System.out
+            .println("text");
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "method-reference-bounds",
+        {
+            "Adapters.java": """import java.util.function.*;
+class Adapters {
+    static <T> Consumer<T> ref(Consumer<T> sink) { return sink::accept; }
+    static <N extends Number> ToIntFunction<N> toInt() { return Number::intValue; }
+    static <N extends Number & Runnable> Consumer<N> run() { return Runnable::run; }
+    static <N extends Number & Runnable> ToIntFunction<N> both() { return Number::intValue; }
+    static <N extends Number & Runnable> Consumer<N> put() { return Adapters::consume; }
+    static void consume(Runnable x) { x.run(); }
+    static IntFunction<String[]> array() { return String[]::new; }
+    static Function<Integer,String[]> boxed() { return String[]::new; }
+    static Function<String[], String[]> cloneRef() { return String[]::clone; }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "method-reference-arrays",
+        {
+            "ArraysOut.java": """import java.util.function.*;
+class ArraysOut {
+    static IntFunction<Object> plain() { return String[]::new; }
+    static IntConsumer discard() { return String[]::new; }
+    static Function<String[], Object> cloneRef() { return String[]::clone; }
+    static Supplier<String[]> cloneBound(String[] a) { return a::clone; }
+    static Consumer<String[]> ignore() { return String[]::clone; }
+    static IntFunction<Object> multiline() { return String[]
+        ::new; }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "method-reference-varargs",
+        {
+            "AdapterShape.java": """import java.util.function.*;
+class AdapterShape {
+    static long sum(long... values) { return values.length; }
+    static int f(Integer... values) { return values.length; }
+    static IntFunction<Long> a() { return AdapterShape::sum; }
+    static IntConsumer b() { return AdapterShape::sum; }
+    static IntUnaryOperator c() { return AdapterShape::f; }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "method-reference-nested",
+        {
+            "ConstructorRef.java": """import java.util.function.*;
+class ConstructorRef {
+    class Inner { Inner(int i) {} }
+    IntFunction<Inner> a() { return Inner::new; }
+    IntFunction<Object> b() { return Inner::new; }
+    static Runnable local() {
+        class Local { }
+        return Local::new;
+    }
+}
+""",
+            "SuperRef.java": """import java.util.function.*;
+class Base { int f(int n) { return n+1; } }
+class SuperRef extends Base {
+    IntUnaryOperator get() { return super::f; }
+}
+""",
+        },
+        None,
+    )
+    yield Case(
+        "method-reference-protected",
+        {
+            "lib/Base.java": """package lib;
+public class Base {
+    protected int plus(int x) { return x+1; }
+    protected static int minus(int x) { return x-1; }
+}
+""",
+            "app/Child.java": """package app;
+import java.util.function.*;
+public class Child extends lib.Base {
+    IntUnaryOperator add() { return this::plus; }
+    IntUnaryOperator sub() { return Child::minus; }
+    ToIntBiFunction<Child, Integer> plain() { return Child::plus; }
+    public static void main(String[] args) {
+        Child c = new Child();
+        System.out.println(c.add().applyAsInt(1) + c.sub().applyAsInt(1) + c.plain().applyAsInt(c, 1));
+    }
+}
+""",
+        },
+        "app.Child",
+    )
     yield Case(
         "sam-mapping",
         {
@@ -2579,15 +3170,15 @@ def extended():
         None,
     )
     yield Case(
-        "assertion-constructor-block",
+        "lambda-ordinal-constructor",
         {
-            "Guard.java": """// class declaration on line 2
-class Guard {
-    {
-        touch();
+            "Ordinal.java": """class Ordinal {
+    Ordinal() {
+        Runnable a = () -> {};
     }
-    void touch() {
-        assert false;
+    Runnable field = () -> {};
+    Ordinal(int x) {
+        Runnable b = () -> {};
     }
 }
 """

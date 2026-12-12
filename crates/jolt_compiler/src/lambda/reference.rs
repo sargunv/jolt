@@ -36,7 +36,7 @@ use crate::{
     error,
     expression::{Receiver, invocation},
     generics::Inference,
-    symbols::{Call, Invocation, MethodLookup, Phase, Symbols},
+    symbols::{Call, Invocation, MethodLookup, Phase, Symbols, package},
     types::Ty,
     unsupported,
 };
@@ -55,8 +55,20 @@ enum Binding {
     InterfaceSuper,
 }
 
+// Direct handles need no method. Converted references have a lambda
+// body whose return conversion depends on the final inferred SAM type.
+enum Link {
+    Direct(MethodHandle),
+    Adapter {
+        code: Box<Code>,
+        parameters: String,
+        instance: bool,
+        erased: Option<Ty>,
+    },
+}
+
 struct Reference {
-    implementation: MethodHandle,
+    implementation: Link,
     captures: String,
     result: Ty,
     thrown: Vec<Ty>,
@@ -269,7 +281,7 @@ impl<'s> Body<'s, '_, '_> {
         let mut refinement = if sam.result.infer_lambda_result(target) {
             let result = result
                 .wrapper()
-                .map_or(result, |name| Ty::Class(name.into()));
+                .map_or_else(|| result.clone(), |name| Ty::Class(name.into()));
             self.symbols
                 .refine_lambda_result(target, &sam.method, result, at)?
         } else {
@@ -278,7 +290,17 @@ impl<'s> Body<'s, '_, '_> {
         self.symbols.check_exceptions(&thrown, &sam, at)?;
         self.refine_throws(target, &sam, &thrown, &mut refinement, at)?;
         sam.instantiate_result(result_slot, refinement.as_ref());
+        // MemberReferenceToLambda eagerly saves a bound reference's
+        // null-checked receiver in a synthetic LetExpr local.
+        let first = self.next_slot;
+        if binding == Binding::Bound && matches!(implementation, Link::Adapter { .. }) {
+            let slot = self.temp(&ty, at)?;
+            self.code.store(Kind::Ref, slot);
+            self.code.load(Kind::Ref, slot);
+        }
+        let implementation = self.finish_reference(implementation, &result, &sam, at)?;
         sam.bind(self, at, &captures, implementation)?;
+        self.end_scopes(first);
         Ok(refinement)
     }
 
@@ -392,7 +414,13 @@ impl<'s> Body<'s, '_, '_> {
                     return Err(error(at, "invalid method reference receiver"));
                 }
                 if crate::inner::needs_null_check(value, &ty, &self.class.name) {
-                    crate::inner::check_qualifier(&mut self.code);
+                    crate::inner::check_qualifier(
+                        &mut self.code,
+                        self.class
+                            .unit
+                            .lexical
+                            .line(crate::body::expression_pos(value)),
+                    );
                 }
                 Ok((ty, Binding::Bound))
             }
@@ -493,6 +521,7 @@ impl<'s> Body<'s, '_, '_> {
                 vec![Ty::Extends(Box::new(erased))],
             );
         }
+        self.deprecated_member(&call.method, at);
         let thrown = self.symbols.effective_throws(
             receiver,
             &call.method.owner,
@@ -524,7 +553,7 @@ impl<'s> Body<'s, '_, '_> {
         captures: &str,
         sam: &Functional,
         at: Node<'_>,
-    ) -> Result<MethodHandle> {
+    ) -> Result<Link> {
         let caller = &self.class.name;
         let resolved = &mut call.method;
         // The JVM resolves an interface redeclaration of these methods to
@@ -544,7 +573,14 @@ impl<'s> Body<'s, '_, '_> {
             resolved.owner = "java/lang/Object".into();
             resolved.interface = false;
         }
-        let needs_adapter = resolved.qualify(self.symbols, caller, owner, at)?;
+        // A protected superclass member from another package needs
+        // an invocation through the subclass in the adapter body.
+        let protected = resolved.member.access & access::PROTECTED != 0
+            && package(caller) != package(&resolved.owner);
+        let needs_adapter = resolved.qualify(self.symbols, caller, owner, at)? || protected;
+        if protected {
+            owner.clone_into(&mut resolved.owner);
+        }
         let kind = if resolved.member.name == "<init>" {
             Invoke::Special
         } else if matches!(binding, Binding::Super | Binding::InterfaceSuper) {
@@ -563,23 +599,52 @@ impl<'s> Body<'s, '_, '_> {
             invocation(resolved.member.access, resolved.interface)
         };
         if needs_adapter
-            || resolved.member.name == "<init>" && self.symbols.local_types.is_capturing(owner)
-            || sam.parameters.iter().any(|t| matches!(t, Ty::Variable(..)))
+            || resolved.member.name == "<init>"
+                && (!captures.is_empty() || self.symbols.local_types.get(owner).is_some())
+            || self.intersection_parameter(sam, at)?
             || call.spread.is_some()
             || matches!(
                 binding,
                 Binding::Super | Binding::InterfaceSuper | Binding::Secondary
             )
         {
-            return self.reference_adapter(call, kind, captures, sam, binding, at);
+            return self.reference_adapter(&call, kind, captures, sam, binding, at);
         }
         let resolved = call.method;
-        Ok(MethodHandle {
+        Ok(Link::Direct(MethodHandle {
             kind,
             owner: resolved.owner,
             name: resolved.member.name,
             descriptor: resolved.member.descriptor,
+        }))
+    }
+
+    // TransTypes.needsConversionToLambda follows type variables to their
+    // upper bounds. Only an intersection can lose a required supertype
+    // at erasure. Descriptor variables are scoped to this reference.
+    fn intersection_parameter(&mut self, sam: &Functional, at: Node<'_>) -> Result<bool> {
+        self.symbols.with_sam_bounds(&sam.bounds, |symbols| {
+            for ty in &sam.parameters {
+                if let Ty::Variable(name, _) = ty
+                    && !symbols
+                        .secondary_bounds(self.class.unit, name, at)?
+                        .is_empty()
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         })
+    }
+
+    // MemberReferenceToLambda builds the adapter expression at the
+    // start of the method reference.
+    fn adapter_code(&self, at: Node<'_>) -> Box<Code> {
+        let mut code = Box::new(Code::new());
+        if let Some(line) = self.class.unit.lexical.line(at.text_range().start()) {
+            code.line(line);
+        }
+        code
     }
 
     fn array_reference(
@@ -592,7 +657,7 @@ impl<'s> Body<'s, '_, '_> {
         at: Node<'_>,
     ) -> Result<Reference> {
         let array = ty.descriptor();
-        let mut code = Code::new();
+        let mut code = self.adapter_code(at);
         let mut captures = String::new();
         let arg = match name {
             "<init>" => {
@@ -604,9 +669,11 @@ impl<'s> Body<'s, '_, '_> {
                 {
                     return Err(error(at, "array constructor requires one int parameter"));
                 }
-                code.load(Kind::Int, 0);
+                let size = &sam.parameters[0];
+                code.load(size.kind(), 0);
+                size.adapt(&Ty::Int, &mut code);
                 code.new_array(&component.descriptor());
-                "I"
+                size.descriptor()
             }
             "clone" => {
                 if binding == Binding::Bound {
@@ -621,14 +688,17 @@ impl<'s> Body<'s, '_, '_> {
                 }
                 code.load(Kind::Ref, 0);
                 code.invoke(Invoke::Virtual, &array, "clone", "()Ljava/lang/Object;");
-                code.checkcast(&array);
-                &array
+                array
             }
             _ => return Err(error(at, "invalid array method reference")),
         };
-        code.return_value(Kind::Ref);
         Ok(Reference {
-            implementation: self.bridge(code, format!("({arg}){array}"), vec![], sam, at)?,
+            implementation: Link::Adapter {
+                code,
+                parameters: format!("({arg})"),
+                instance: false,
+                erased: (name == "clone").then(|| Ty::Class("java/lang/Object".into())),
+            },
             captures,
             result: ty.clone(),
             thrown: vec![],
@@ -639,17 +709,17 @@ impl<'s> Body<'s, '_, '_> {
     // ordinary bytecode can invoke the method via its public subclass.
     fn reference_adapter(
         &mut self,
-        call: Call,
+        call: &Call,
         kind: Invoke,
         captures: &str,
         sam: &Functional,
         binding: Binding,
         at: Node<'_>,
-    ) -> Result<MethodHandle> {
+    ) -> Result<Link> {
         let target = &call.method.member;
         let owner = &call.method.owner;
         let constructor = target.name == "<init>";
-        let mut code = Code::new();
+        let mut code = self.adapter_code(at);
         if constructor {
             code.new_object(owner);
             code.emit(Op::Dup);
@@ -657,6 +727,9 @@ impl<'s> Body<'s, '_, '_> {
         // The metafactory adapts SAM arguments to this flattened signature.
         // The adapter supplies the receiver and packs the trailing array.
         let mut descriptor = String::from("(");
+        let instance = (constructor || matches!(binding, Binding::Super | Binding::InterfaceSuper))
+            && captures.strip_prefix('L').and_then(|s| s.strip_suffix(';'))
+                == Some(&self.class.name);
         let mut slot = 0;
         if !captures.is_empty() || (!constructor && target.access & access::STATIC == 0) {
             code.load(Kind::Ref, slot);
@@ -666,8 +739,8 @@ impl<'s> Body<'s, '_, '_> {
                 descriptor.push_str(&sam.parameters[0].descriptor());
                 code.checkcast(owner);
             } else if captures.is_empty() {
-                descriptor.push_str(&Ty::Class(owner.clone()).descriptor());
-            } else {
+                descriptor.push_str(&sam.parameters.first().at(at)?.descriptor());
+            } else if !instance {
                 descriptor.push_str(captures);
             }
             slot += 1;
@@ -693,30 +766,24 @@ impl<'s> Body<'s, '_, '_> {
             slot += 1 + u16::from(ty.wide());
         };
         let fixed = call.spread.as_ref().map_or(call.params.len(), |(n, _)| *n);
-        if sam.parameters.iter().any(|t| matches!(t, Ty::Variable(..))) {
-            let (erased, _) =
-                self.symbols
-                    .source_parameters(owner, &target.name, &target.descriptor, at)?;
-            let offset = usize::from(
-                !constructor && captures.is_empty() && target.access & access::STATIC == 0,
-            );
-            for (i, ty) in call.params[..fixed].iter().enumerate() {
-                let source = sam.parameters.get(i + offset).at(at)?;
-                let dest = erased.get(i).at(at)?;
-                if matches!(source, Ty::Variable(..))
-                    && dest.kind() == Kind::Ref
-                    && source.descriptor() != dest.descriptor()
-                {
-                    load(source, &mut code);
-                    code.checkcast(dest.class_name().unwrap_or(&dest.descriptor()));
-                } else {
-                    load(ty, &mut code);
-                }
+        // TransTypes.MemberReferenceToLambda copies fixed parameters
+        // from the descriptor, but flattens varargs using the component.
+        let (erased, ret) =
+            self.symbols
+                .source_parameters(owner, &target.name, &target.descriptor, at)?;
+        let offset =
+            usize::from(!constructor && captures.is_empty() && target.access & access::STATIC == 0);
+        for i in 0..fixed {
+            let source = sam.parameters.get(i + offset).at(at)?;
+            let dest = erased.get(i).at(at)?;
+            load(source, &mut code);
+            if matches!(source, Ty::Variable(..))
+                && dest.kind() == Kind::Ref
+                && let Some(name) = self.coercion(source, &source.erasure(), dest, at)?
+            {
+                code.checkcast(&name);
             }
-        } else {
-            for ty in &call.params[..fixed] {
-                load(ty, &mut code);
-            }
+            source.adapt(dest, &mut code);
         }
         if let Some((_, component)) = &call.spread {
             let length = i32::try_from(call.params.len() - fixed)
@@ -735,9 +802,13 @@ impl<'s> Body<'s, '_, '_> {
             capture_slot += 1 + u16::from(local.ty.wide());
         }
         descriptor.push(')');
-        descriptor.push_str(&call.ret.descriptor());
-        self.invoke_adapter(&mut code, &call, kind, binding, captures, at)?;
-        self.bridge(code, descriptor, call.method.member.exceptions, sam, at)
+        self.invoke_adapter(&mut code, call, kind, binding, captures, at)?;
+        Ok(Link::Adapter {
+            code,
+            parameters: descriptor,
+            instance,
+            erased: (ret.kind() == Kind::Ref).then_some(ret),
+        })
     }
 
     fn invoke_adapter(
@@ -765,42 +836,60 @@ impl<'s> Body<'s, '_, '_> {
         } else {
             code.invoke(kind, owner, &target.name, &target.descriptor);
         }
-        if target.name != "<init>"
-            && call.ret.kind() == Kind::Ref
-            && !target
-                .descriptor
-                .ends_with(&format!("){}", call.ret.descriptor()))
-        {
-            code.checkcast(call.ret.class_name().unwrap_or(&call.ret.descriptor()));
-        }
-        code.return_value(call.ret.kind());
         Ok(())
     }
 
-    fn bridge(
+    fn finish_reference(
         &mut self,
-        code: Code,
-        descriptor: String,
-        exceptions: Vec<String>,
+        link: Link,
+        result: &Ty,
         sam: &Functional,
         at: Node<'_>,
     ) -> Result<MethodHandle> {
+        let (mut code, mut descriptor, instance, erased) = match link {
+            Link::Direct(handle) => return Ok(handle),
+            Link::Adapter {
+                code,
+                parameters,
+                instance,
+                erased,
+            } => (code, parameters, instance, erased),
+        };
+        if sam.result == Ty::Void {
+            if *result != Ty::Void {
+                code.emit(if result.wide() { Op::Pop2 } else { Op::Pop });
+            }
+        } else {
+            if let Some(erased) = erased
+                && let Some(name) = self.coercion(result, &erased, &sam.result, at)?
+            {
+                code.checkcast(&name);
+            }
+            result.adapt(&sam.result, &mut code);
+        }
+        code.return_value(sam.result.kind());
+        descriptor.push_str(&sam.result.descriptor());
+        let flags = if instance { 0 } else { access::STATIC };
         let name = self.synthetic_name(at, sam.serializable)?;
         let method = Member {
             deprecation: None,
-            access: access::PRIVATE | access::STATIC | access::SYNTHETIC,
+            access: access::PRIVATE | flags | access::SYNTHETIC,
             name: name.clone(),
             descriptor: descriptor.clone(),
             signature: None,
             constant: None,
-            exceptions,
+            exceptions: sam
+                .throws
+                .iter()
+                .filter_map(Ty::class_name)
+                .map(str::to_owned)
+                .collect(),
         };
-        self.lambdas.methods.push((method, code, vec![]));
+        self.lambdas
+            .methods
+            .insert(crate::constants::position(at), (method, *code, vec![]));
         Ok(MethodHandle {
-            kind: invocation(
-                access::STATIC,
-                self.class.header.flags & access::INTERFACE != 0,
-            ),
+            kind: invocation(flags, self.class.header.flags & access::INTERFACE != 0),
             owner: self.class.name.clone(),
             name,
             descriptor,

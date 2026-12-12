@@ -589,7 +589,7 @@ impl<'s> Body<'s, '_, '_> {
                     if !self.assignment_compatible(&from, &ty, at)? {
                         return Err(error(at, format!("cannot convert {from} to {ty}")));
                     }
-                    from.adapt_item(item, &ty, &mut self.code);
+                    from.adapt_item(item, &ty, &mut self.code, self.class.unit.lexical, at);
                 } else {
                     self.assign_value(result.ty, item, &ty, at)?;
                 }
@@ -700,7 +700,6 @@ impl<'s> Body<'s, '_, '_> {
             self.end_scopes(switch_slot);
             return Ok((true, Some(ty)));
         }
-        self.end_scopes(switch_slot);
         let mut state = self.leave(at, falls)?;
         if default.is_none() {
             intersect(&mut state.breaks, before);
@@ -708,7 +707,10 @@ impl<'s> Body<'s, '_, '_> {
         if falls {
             intersect(&mut state.breaks, self.assigned());
         }
+        // Gen.handleSwitch resolves break chains before closing the
+        // switch's locals. A final break can still fall through here.
         self.code.bind(exit);
+        self.end_scopes(switch_slot);
         if let Some(assigned) = state.breaks {
             self.restore(&assigned);
             Ok((true, None))
@@ -1020,15 +1022,19 @@ impl<'s> Body<'s, '_, '_> {
                 }
                 j::SwitchEntrySyntax::SwitchRule(rule) => {
                     let completes = match rule.body().at(at)? {
-                        j::SwitchRuleBody::Expression(e) if expression => {
-                            self.line(e.syntax());
-                            self.yield_value(e)?
-                        }
                         j::SwitchRuleBody::Expression(e) => {
-                            self.discard(e)?;
-                            true
+                            self.line(e.syntax());
+                            if expression {
+                                self.yield_value(e)?
+                            } else {
+                                self.discard(e)?;
+                                true
+                            }
                         }
-                        j::SwitchRuleBody::ThrowStatement(t) => self.throw_stmt(t)?,
+                        j::SwitchRuleBody::ThrowStatement(t) => {
+                            self.line(t.syntax());
+                            self.throw_stmt(t)?
+                        }
                         j::SwitchRuleBody::Block(b) => self.block(b)?,
                     };
                     if completes {
@@ -1220,6 +1226,11 @@ impl<'s> Body<'s, '_, '_> {
         let completes = self.block(body)?;
         self.control.catches.pop();
         self.end_scopes(slot);
+        // Gen.genCatchBlock leaves the close brace as the pending
+        // position for a following branch, including a loop back edge.
+        if completes {
+            self.line_at(body.close_brace().at(node)?.text_range().start());
+        }
         self.locals.pop();
         Ok(completes)
     }
@@ -1277,9 +1288,12 @@ impl<'s> Body<'s, '_, '_> {
         };
         self.code.bind(end);
         let ranges = self.code.protected_ranges(start, end);
+        let has_body = !ranges.is_empty();
         if falls {
             intersect(&mut success, self.assigned());
-            self.normal_exit(start, done, exit);
+            // Gen.genTry emits the finalizer even for an empty body,
+            // but there are no handlers to jump over in that case.
+            self.normal_exit(start, has_body.then_some(done), exit);
         }
         let before = self.control.protected.pop().at(at)?;
         if finally.is_some() {
@@ -1291,7 +1305,7 @@ impl<'s> Body<'s, '_, '_> {
         self.distribute(thrown, &mut declared)?;
         // Empty try bodies still require attribution of every catch.
         // Gen omits the handlers, including their locals and annotations.
-        let discarded = (ranges.is_empty() && !groups.is_empty()).then(|| self.begin_region());
+        let discarded = (!has_body && !groups.is_empty()).then(|| self.begin_region());
         let mut handlers = declared.as_slice();
         for (catch, count, ty) in groups {
             self.restore(&before);
@@ -1299,7 +1313,7 @@ impl<'s> Body<'s, '_, '_> {
             if self.catch_body(catch, group, ty, &ranges)? {
                 intersect(&mut success, self.assigned());
                 if !rest.is_empty() || finally.is_some() {
-                    self.normal_exit(start, done, exit);
+                    self.normal_exit(start, Some(done), exit);
                 }
             }
             handlers = rest;
@@ -1310,7 +1324,7 @@ impl<'s> Body<'s, '_, '_> {
         let escaping = std::mem::replace(&mut self.control.exceptions, outer).at(at)?;
         let scope = self.control.cleanups.pop().at(at)?;
         let completes = if let Some(clause) = finally {
-            self.finish_finally(scope, clause.body().at(at)?, end, &mut success)?
+            self.finish_finally(scope, clause.body().at(at)?, has_body, &mut success)?
         } else {
             self.code
                 .expand_finalizer(start, limit, &Code::new(), true)
@@ -1337,7 +1351,7 @@ impl<'s> Body<'s, '_, '_> {
         &mut self,
         scope: Cleanup,
         block: j::Block<'s>,
-        end: Label,
+        has_body: bool,
         success: &mut Option<Vec<Assignment>>,
     ) -> Result<bool> {
         let at = block.syntax();
@@ -1362,7 +1376,7 @@ impl<'s> Body<'s, '_, '_> {
                 self.record_transfer(transfer, assigned, at)?;
             }
         }
-        if self.code.has_code(scope.start, end) {
+        if has_body {
             self.catch_all(scope.start, block, None, template, completes)?;
         } else {
             self.code
@@ -1382,11 +1396,13 @@ impl<'s> Body<'s, '_, '_> {
         self.code.append(region);
     }
 
-    fn normal_exit(&mut self, start: Label, done: Label, exit: jolt_syntax::TextSize) {
+    fn normal_exit(&mut self, start: Label, done: Option<Label>, exit: jolt_syntax::TextSize) {
         let resume = self.code.label();
         self.code.unwind(start, resume, self.next_slot);
-        self.line_at(exit);
-        self.code.goto(done);
+        if let Some(done) = done {
+            self.line_at(exit);
+            self.code.goto(done);
+        }
         self.code.bind(resume);
     }
 
@@ -1451,8 +1467,8 @@ impl<'s> Body<'s, '_, '_> {
             self.code.load(Kind::Ref, exception);
             self.code.emit(Op::AThrow);
         }
-        self.end_scopes(exception);
-        self.next_slot = limit;
+        // Gen.genTry resolves the exit chain before retiring the synthetic
+        // exception slot. Both callers end the scope after binding done.
         Ok(())
     }
 
@@ -1488,7 +1504,7 @@ impl<'s> Body<'s, '_, '_> {
             self.line_at(exit);
             self.code.load(Kind::Ref, slot);
             self.code.emit(Op::MonitorExit);
-            self.normal_exit(start, done, exit);
+            self.normal_exit(start, Some(done), exit);
         }
         self.catch_all(start, block, Some(slot), Code::new(), true)?;
         self.code.bind(done);

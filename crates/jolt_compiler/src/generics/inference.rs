@@ -334,6 +334,25 @@ impl Symbols<'_> {
             && !self.widening(source, target, at, false)?)
     }
 
+    /// A raw subsignature can satisfy a generic method only after
+    /// erasing its result (JLS §8.4.5). Retain the method variables when
+    /// checking the actual result. A generic throws clause is independent.
+    pub(crate) fn unchecked_generic_override(
+        &mut self,
+        receiver: &Ty,
+        inherited: &Member,
+        result: &Ty,
+        at: Node<'_>,
+    ) -> Result<bool> {
+        let signature = inherited.signature.as_deref().at(at)?;
+        let mut reader = self.member_reader(receiver.class_name().at(at)?, signature);
+        self.bind_enclosing(&mut reader, Some(receiver), at)?;
+        reader.positional_parameters(at)?;
+        reader.rest = reader.rest.split_once(')').at(at)?.1;
+        let expected = reader.read(None, 0).at(at)?;
+        Ok(!expected.reifiable() && !self.widening(result, &expected, at, false)?)
+    }
+
     fn require_argument(&mut self, actual: &Ty, required: &Ty, at: Node<'_>) -> Result<bool> {
         // The erased overload may already have required loose invocation
         // conversion, e.g. List.get(Integer) unboxes its index (JLS §5.3).

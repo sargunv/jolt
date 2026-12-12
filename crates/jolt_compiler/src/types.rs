@@ -26,7 +26,7 @@
 // See licenses/openjdk for source files and additional notices.
 
 //! JVM descriptors at linkage boundaries, Java types during attribution.
-use crate::{Node, Result, error};
+use crate::{Node, Result, declarations::Lexical, error};
 use jolt_classfile::{Kind, Op};
 use std::borrow::Cow;
 
@@ -394,12 +394,22 @@ impl Ty {
         item: Option<crate::constants::Immediate>,
         to: &Self,
         code: &mut jolt_classfile::Code,
+        source: &Lexical,
+        at: Node<'_>,
     ) {
         if let Some(value) = item {
             value.coerce(to).load(code);
             if to.kind() != Kind::Ref {
                 return;
             }
+        }
+        // Lower.boxPrimitive and Lower.unbox call TreeMaker.at with
+        // a DiagnosticPosition, so the invoke uses the operand's start
+        // even if its operator or selection appears on a later line.
+        if (self.kind() == Kind::Ref) != (to.kind() == Kind::Ref)
+            && let Some(line) = source.line(at.text_range().start())
+        {
+            code.line(line);
         }
         self.adapt(to, code);
     }

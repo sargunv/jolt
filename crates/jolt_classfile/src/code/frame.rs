@@ -153,7 +153,7 @@ impl<'a> Frame<'a> {
 
     fn step(&mut self, insn: &'a Insn, pc: usize, owner: &'a str, result: Kind) -> Result<()> {
         match insn {
-            Insn::Unwind { .. } | Insn::Conversion(_) | Insn::Deferred => {
+            Insn::Resolve | Insn::Unwind { .. } | Insn::Conversion(_) | Insn::Deferred => {
                 return Err("unfilled deferred instruction".into());
             }
             Insn::Spill | Insn::Restore(..) => return Err("unexpanded stack spill".into()),
@@ -229,7 +229,7 @@ impl<'a> Frame<'a> {
             Insn::Switch(_) => {
                 self.pop(Kind::Int)?;
             }
-            Insn::Jump(condition, _) => {
+            Insn::Jump(condition, _, _) => {
                 if let Some(condition) = condition {
                     self.branch(*condition)?;
                 }
@@ -634,7 +634,7 @@ impl Code {
                     starts[self.target(label)?] = true;
                 }
             }
-            if let Insn::Jump(condition, label) = op {
+            if let Insn::Jump(condition, label, _) = op {
                 let target = self.target(*label)?;
                 starts[target] = true;
                 if condition.is_some() && self.wide(i, target) && i + 1 < starts.len() {
@@ -654,15 +654,24 @@ impl Code {
             starts[handler.target] = true;
         }
         let mut next = self.insns.len();
+        let mut fixed_pc = false;
         for (pc, op) in self.insns.iter().enumerate().rev() {
             if !flow.live[pc] {
+                // Code.resolve fixes the offset even when the back edge
+                // itself vanished into the loop body's pending branches.
+                fixed_pc |= matches!(op, Insn::Jump(_, _, super::Resolution::Immediate));
                 continue;
             }
-            if let Insn::Jump(None, label) = op
+            // Adjacent jumps survived compact_jumps only if curCP fixed
+            // their offset. Reconsider only jumps over newly dead code.
+            if !fixed_pc
+                && next > pc + 1
+                && let Insn::Jump(None, label, _) = op
                 && self.target(*label)? == next
             {
                 flow.live[pc] = false;
             }
+            fixed_pc = false;
             next = pc;
         }
         // A protected range may have contained only a goto. Dropping
@@ -771,7 +780,7 @@ impl Code {
                 flow.max_stack = flow.max_stack.max(state.depth);
                 flow.max_locals = flow.max_locals.max(state.locals.len());
                 match insn {
-                    Insn::Jump(condition, label) => {
+                    Insn::Jump(condition, label, _) => {
                         flow.incoming(self.target(*label)?, &state, &mut work, &mut budget)?;
                         if condition.is_none() {
                             break;

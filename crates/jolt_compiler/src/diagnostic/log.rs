@@ -69,6 +69,14 @@ struct Notes {
     deprecated: Option<Files>,
 }
 
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum Report {
+    Error,
+    Removal(Box<str>),
+    Proprietary,
+    InexactCall,
+}
+
 /// Source diagnostics, deferred mandatory notes and javac's summary counts.
 #[derive(Default, Debug)]
 pub struct Diagnostics {
@@ -76,7 +84,7 @@ pub struct Diagnostics {
     notes: Option<Box<Notes>>,
     errors: usize,
     warnings: usize,
-    reported: HashSet<(PathBuf, TextSize, bool)>,
+    reported: HashSet<(PathBuf, TextSize, Report)>,
 }
 
 impl Diagnostics {
@@ -90,7 +98,10 @@ impl Diagnostics {
             &mut self.warnings
         } else {
             // Log.shouldReport allows one error per file and position.
-            if !self.reported.insert((path.to_owned(), offset, false)) {
+            if !self
+                .reported
+                .insert((path.to_owned(), offset, Report::Error))
+            {
                 return false;
             }
             &mut self.errors
@@ -103,13 +114,19 @@ impl Diagnostics {
     // line for each one. The limit applies independently to each kind.
     pub(crate) fn at(&mut self, source: &Source, error: Error) {
         // Instance initializers can be lowered in several constructors.
-        // A deprecated selection denotes one source use in all of them.
-        if matches!(
-            error.detail.as_deref(),
-            Some(Detail::DeprecatedForRemoval { .. } | Detail::Proprietary { .. })
-        ) && !self
-            .reported
-            .insert((source.path.clone(), error.offset, true))
+        // A single method can implement multiple deprecated contracts.
+        let report = match error.detail.as_deref() {
+            Some(Detail::DeprecatedForRemoval { location, .. }) => {
+                Some(Report::Removal(location.as_str().into()))
+            }
+            Some(Detail::Proprietary { .. }) => Some(Report::Proprietary),
+            Some(Detail::InexactNonVarargsCall { .. }) => Some(Report::InexactCall),
+            _ => None,
+        };
+        if let Some(report) = report
+            && !self
+                .reported
+                .insert((source.path.clone(), error.offset, report))
         {
             return;
         }
@@ -179,6 +196,7 @@ impl Diagnostics {
             Some(
                 Detail::MissingDeprecatedAnnotation { order }
                 | Detail::Proprietary { order, .. }
+                | Detail::InexactNonVarargsCall { order, .. }
                 | Detail::DeprecatedForRemoval { order, .. },
             ) => *order,
             _ => d.offset,

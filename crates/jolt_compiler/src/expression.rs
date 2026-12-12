@@ -705,7 +705,7 @@ impl<'s> Body<'s, '_, '_> {
             if self.symbols.unchecked_conversion(&ty, target, at)? {
                 crate::diagnostic::lint::unchecked(self.class, self.symbols, at, &self.locals);
             }
-            ty.adapt_item(item, target, &mut self.code);
+            ty.adapt_item(item, target, &mut self.code, self.class.unit.lexical, at);
             return Ok(ty);
         }
         // JLS §5.2 allows representable integer constants to narrow before
@@ -725,7 +725,7 @@ impl<'s> Body<'s, '_, '_> {
                 ),
             );
         }
-        narrowed.adapt_item(item, target, &mut self.code);
+        narrowed.adapt_item(item, target, &mut self.code, self.class.unit.lexical, at);
         Ok(ty)
     }
 
@@ -1078,7 +1078,11 @@ impl<'s> Body<'s, '_, '_> {
         {
             return Ok(());
         }
-        crate::inner::check_qualifier(&mut self.code);
+        let pos = match q {
+            j::ConstructorQualifier::Expression(e) => crate::body::expression_pos(e),
+            _ => at.text_range().start(),
+        };
+        crate::inner::check_qualifier(&mut self.code, self.class.unit.lexical.line(pos));
         Ok(())
     }
 
@@ -1437,6 +1441,11 @@ impl<'s> Body<'s, '_, '_> {
                     // Inlining a constant variable (§13.1) still evaluates
                     // the receiver and must preserve its null check (§15.11.1).
                     if !is_static {
+                        if let Some(receiver) = j::FieldAccessExpression::cast(at)
+                            .and_then(j::FieldAccessExpression::receiver)
+                        {
+                            self.expression_line(receiver);
+                        }
                         crate::inner::discard_qualifier(&mut self.code);
                     }
                     self.code.constant(literals::constant(v));
@@ -2184,35 +2193,6 @@ pub(super) fn uses_diamond(o: j::ObjectCreationExpression<'_>) -> bool {
             args.arguments()
                 .is_none_or(|l| l.elements().next().is_none())
         })
-}
-
-/// Reassemble evaluated fragments in source order after overload resolution
-/// has supplied the invocation conversions and the varargs component type.
-fn convert_arguments(
-    fragments: Vec<arguments::Fragment>,
-    types: Vec<Ty>,
-    params: Vec<Ty>,
-    spread: Option<(usize, Ty)>,
-    at: Node<'_>,
-) -> Result<Code> {
-    let mut code = Code::new();
-    let fixed = spread.as_ref().map_or(types.len(), |(start, _)| *start);
-    let mut values = fragments.into_iter().zip(types).zip(params);
-    for ((fragment, from), to) in values.by_ref().take(fixed) {
-        fragment.load(&from, &to, &mut code);
-    }
-    if let Some((_, component)) = spread {
-        let length = i32::try_from(values.len()).map_err(|_| error(at, "too many arguments"))?;
-        code.int(length);
-        code.new_array(&component.descriptor());
-        for (i, ((fragment, from), to)) in (0..length).zip(values) {
-            code.emit(Op::Dup);
-            code.int(i);
-            fragment.load(&from, &to, &mut code);
-            code.emit(component.array_ops().1);
-        }
-    }
-    Ok(code)
 }
 
 /// Array creation requires a reifiable component type (JLS §§4.7, 15.10).

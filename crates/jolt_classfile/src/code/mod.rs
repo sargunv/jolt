@@ -287,6 +287,9 @@ impl Member {
 
 #[derive(Clone, Debug)]
 enum Insn {
+    /// `Code.curCP()` resolves pending jumps and fixes the current offset.
+    /// This marker separates labels bound just before and after the call.
+    Resolve,
     Deferred,
     Unwind {
         scope: Label,
@@ -310,9 +313,17 @@ enum Insn {
     Invoke(Invoke, Box<Member>),
     Dynamic(Box<Dynamic>),
     Field(Field, Box<Member>),
-    Jump(Option<Condition>, Label),
+    Jump(Option<Condition>, Label, Resolution),
     Switch(Box<Switch>),
     Return(Kind),
+}
+
+/// Most jumps wait on a chain until the target statement completes.
+/// Gen.genLoop resolves the back edge immediately against the loop header.
+#[derive(Clone, Copy, Debug)]
+enum Resolution {
+    Pending,
+    Immediate,
 }
 
 #[derive(Clone, Debug)]
@@ -475,7 +486,7 @@ impl Code {
             }
             for insn in &mut other.insns {
                 match insn {
-                    Insn::Jump(_, label) | Insn::Restore(label, _) => rebase(label),
+                    Insn::Jump(_, label, _) | Insn::Restore(label, _) => rebase(label),
                     Insn::Unwind { scope, resume, .. } => {
                         rebase(scope);
                         rebase(resume);
@@ -579,6 +590,15 @@ impl Code {
         self.relocate(|i| offsets[i]);
     }
 
+    /// Code.endScope and Gen.genTry can call curCP between two labels
+    /// at the same bytecode offset. Keep that order until finalizer
+    /// expansion and conversions have placed every branch.
+    fn resolve_pending(&mut self) {
+        if !self.labels.is_empty() {
+            self.insns.push(Insn::Resolve);
+        }
+    }
+
     /// Code.branch merges pending forward jumps when emitting a goto.
     /// Visit destinations first so a chain takes linear time. The last
     /// goto can be a loop's back edge, absorbing pending forward jumps.
@@ -588,29 +608,28 @@ impl Code {
         if self.labels.is_empty() {
             return;
         }
-        // Gen.genTry calls curCP at each protected boundary. Pending
-        // jumps resolve there before a subsequent goto can absorb them.
         let mut fixed = Vec::new();
         if !self.catches.is_empty() || !self.hints.is_empty() {
-            // Code.endScope also resolves the pending chain before
-            // closing the variable's live range.
             fixed.resize(self.insns.len() + 1, false);
             for hint in &self.hints {
-                if let FrameHint::LocalEnd(pc, _) | FrameHint::Entry(pc) = *hint {
+                if let FrameHint::Entry(pc) = *hint {
                     fixed[pc] = true;
                 }
             }
             for catch in &self.catches {
-                for label in [catch.start, catch.end] {
-                    if let Some(&Some(pc)) = self.labels.get(label.0) {
-                        fixed[pc] = true;
+                if catch.registered.is_none() {
+                    for label in [catch.start, catch.end] {
+                        if let Some(&Some(pc)) = self.labels.get(label.0) {
+                            fixed[pc] = true;
+                        }
                     }
                 }
             }
         }
         let mut compact = false;
         for i in (0..self.insns.len()).rev() {
-            let Insn::Jump(condition, label) = self.insns[i] else {
+            let Insn::Jump(condition, label, timing) = self.insns[i] else {
+                compact |= matches!(self.insns[i], Insn::Resolve);
                 continue;
             };
             let Some(&Some(target)) = self.labels.get(label.0) else {
@@ -619,12 +638,15 @@ impl Code {
             if target <= i {
                 continue;
             }
-            if condition.is_none() && target == i + 1 {
-                compact = true;
-            } else if !fixed.get(target).copied().unwrap_or(false)
-                && let Some(&Insn::Jump(None, next)) = self.insns.get(target)
+            if !fixed.get(target).copied().unwrap_or(false)
+                && let Some(&Insn::Jump(None, next, _)) = self.insns.get(target)
             {
-                self.insns[i] = Insn::Jump(condition, next);
+                self.insns[i] = Insn::Jump(condition, next, timing);
+            } else if condition.is_none() && target == i + 1 {
+                // The next pending jump can target this one. Record
+                // compaction before visiting its predecessors.
+                self.insns[i] = Insn::Resolve;
+                compact = true;
             }
         }
         if !compact {
@@ -634,7 +656,7 @@ impl Code {
         let mut next = 0;
         self.insns.retain(|op| {
             offsets.push(next);
-            let keep = !matches!(op, Insn::Jump(None,label) if self.labels.get(label.0) == Some(&Some(offsets.len())));
+            let keep = !matches!(op, Insn::Resolve);
             next += usize::from(keep);
             keep
         });
@@ -828,11 +850,20 @@ impl Code {
     }
 
     pub fn jump(&mut self, condition: Condition, target: Label) {
-        self.insns.push(Insn::Jump(Some(condition), target));
+        self.insns
+            .push(Insn::Jump(Some(condition), target, Resolution::Pending));
     }
 
     pub fn goto(&mut self, target: Label) {
-        self.insns.push(Insn::Jump(None, target));
+        self.insns
+            .push(Insn::Jump(None, target, Resolution::Pending));
+    }
+
+    /// Resolve the pending branches to an already-bound loop header.
+    /// A continue is pending until this point, even with no update step.
+    pub fn loop_back(&mut self, top: Label) {
+        self.insns
+            .push(Insn::Jump(None, top, Resolution::Immediate));
     }
 
     /// Dispatch an int to a case target, falling back to `default`.

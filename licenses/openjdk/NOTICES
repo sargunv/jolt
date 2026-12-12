@@ -1,4 +1,4 @@
-code/Type.java, comp/Infer.java, jvm/ClassWriter.java, tree/TreeInfo.java
+code/Type.java, comp/Infer.java, jvm/ClassWriter.java, tree/TreeInfo.java, tree/TreeMaker.java
 
 /*
  * Copyright (c) 1999, 2024, Oracle and/or its affiliates. All rights reserved.

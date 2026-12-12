@@ -126,6 +126,7 @@ impl Code {
         if slots.is_empty() {
             return;
         }
+        self.resolve_pending();
         let end = self.insns.len();
         self.hints
             .extend(slots.clone().map(|slot| FrameHint::LocalEnd(end, slot)));

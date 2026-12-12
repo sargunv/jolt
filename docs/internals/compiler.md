@@ -52,7 +52,10 @@ report includes up to 100 errors and 100 warnings, deferred notes about
 unchecked operations and deprecated APIs, and counts of suppressed messages.
 Jolt reads deprecation metadata from source and binary declarations. It warns
 about uses of APIs marked for removal, Javadoc `@deprecated` tags without a
-matching annotation and redundant `strictfp` modifiers. The platform loader
+matching annotation and redundant `strictfp` modifiers. It checks deprecated
+overrides and unchecked results after source annotations are available. A
+fixed-arity call to a varargs method can produce a warning when its last
+argument can also stand for a single element of the array. The platform loader
 identifies classes from `jdk.unsupported` by their defining module. Uses of
 these internal APIs can produce mandatory warnings even on an import. Jolt
 recognizes declaration-scoped `@SuppressWarnings`. Warning coverage and recovery
@@ -231,36 +234,46 @@ readability and exports.
    read that requires a variable to be effectively final. Even if a later write
    breaks that requirement, the diagnostic points to the read. Argument
    fragments preserve evaluation order while overload resolution chooses
-   conversions. A folded primitive retains its value until the target type
-   determines which constant to load. Constant locals retain their lexical
-   bindings without consuming JVM slots. Named transfers to an enclosing
-   statement run intervening cleanup code. Generic signatures describe source
-   types. Descriptors describe the types used at JVM linkage.
+   conversions. Each fragment retains its source argument. Boxing and unboxing
+   calls take the start of that operand as their line position. A qualifier's
+   null check uses the position of the expression tree, which may point to a dot
+   or opening parenthesis on a different line. A folded primitive retains its
+   value until the target type determines which constant to load. Constant
+   locals retain their lexical bindings without consuming JVM slots. Named
+   transfers to an enclosing statement run intervening cleanup code. Generic
+   signatures describe source types. Descriptors describe the types used at JVM
+   linkage.
 5. **Generate method code.** The compiler records references from static
    constant initializers in declaration order and from conditions removed by
    lowering in reverse translation order. Other folded expressions contribute
    their references when the method loads the value. `jolt_classfile` propagates
    stack and local types through each method, resolves branch targets and
-   encodes the instructions. Generation saves the first free JVM slot at each
-   block, loop and handler. Leaving a scope frees its slots, including
-   temporaries. The largest allocation determines `max_locals` even when a
-   declaration has no store. A stack map keeps a value only if the defining
-   store and the branch target belong to the same lifetime of that slot. Local
-   type annotations use those same boundaries. The loop variable of an enhanced
-   `for` ends before the step and back edge. When branches meet, identical
-   reference types on the stack retain their type, even if the expression has a
-   wider assignment target. A comparison can branch directly or produce a
-   boolean value. The constant pool assigns an index on first reference, then
-   processes that entry's dependencies in FIFO order. Equal strings share one
-   entry in modified UTF-8, including isolated UTF-16 surrogates.
+   encodes the instructions. A pending branch to a second jump can target the
+   second jump's destination directly. The writer processes forward targets in
+   reverse instruction order so it visits each branch once. It preserves the
+   points where javac fixes an offset, including local scope ends and protected
+   region boundaries. Generation saves the first free JVM slot at each block,
+   loop and handler. Leaving a scope frees its slots, including temporaries. The
+   largest allocation determines `max_locals` even when a declaration has no
+   store. A stack map keeps a value only if the defining store and the branch
+   target belong to the same lifetime of that slot. Local type annotations use
+   those same boundaries. The loop variable of an enhanced `for` ends before the
+   step and back edge. When branches meet, identical reference types on the
+   stack retain their type, even if the expression has a wider assignment
+   target. A comparison can branch directly or produce a boolean value. The
+   constant pool assigns an index on first reference, then processes that
+   entry's dependencies in FIFO order. Equal strings share one entry in modified
+   UTF-8, including isolated UTF-16 surrogates.
 6. **Write class files.** The writer enters class headers, fields, methods and
    attributes after instruction references. It writes compressed stack maps and
    line numbers with the corresponding method. Generation order and declaration
    order can differ. For example, the implicit canonical constructor of a record
    generates code first, while source constructors precede it in the class file.
    Ordinary lambda methods share a counter per source method name, including
-   overloads. Their bodies finish from the inside out and enter the class in
-   reverse completion order. The static initializer follows them.
+   overloads. Jolt orders the implementation methods by source end position,
+   with an inner lambda first when it shares an end with its parent. It writes
+   that sequence in reverse, then writes the static initializer. Constructors
+   that run the same field initializer share its lambda method.
 7. **Publish results.** The in-memory `Compilation` holds both class files and
    diagnostics. Workers can assemble classes ahead of the compiler queue. When
    there are diagnostics, Jolt follows javac's `BY_TODO` policy to decide which
@@ -299,7 +312,9 @@ same field initializer, they allocate the same anonymous class and evaluate its
 arguments and captures independently. Field initializer line numbers use the
 name of each static field and the declaration start for instance fields. A
 generated constructor for an inner class or one with captured locals can use the
-class position again for its implicit return.
+class position again for its implicit return. Jolt emits a generated
+constructor's return after lowering the class so its line number accounts for
+fields synthesized by assertions in later methods.
 
 A constructor reference such as `Local::new` captures the values the local class
 needs when the reference is created. The JVM passes bound values to a method
@@ -353,7 +368,11 @@ its declared bounds. An unchecked conversion from a raw type cannot establish
 that relationship. Array constructor references allocate the requested length
 when called. A bound method reference evaluates its receiver once. The compiler
 omits the null check for a direct `this` or a new instance. A reference to an
-enclosing instance can still need the check after lowering to a field read.
+enclosing instance can still need the check after lowering to a field read. A
+method reference can link directly to a JVM method handle. When it needs an
+adapter, for example to pack varargs or allocate an array, the generated body
+performs the argument and result conversions required by the functional
+interface. A void target discards a returned value.
 
 When a single functional argument determines a method's result variable, its
 inferred result contributes to both the lambda implementation signature and the

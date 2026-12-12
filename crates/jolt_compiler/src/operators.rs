@@ -188,7 +188,14 @@ impl<'s> Body<'s, '_, '_> {
         } else if *to != Ty::Void && self.symbols.convertible(from, to, at)? {
             // JLS §5.5 permits boxing with reference widening, and
             // unboxing with primitive widening.
-            from.adapt(to, &mut self.code);
+            let operand = j::CastExpression::cast(at).and_then(j::CastExpression::expression);
+            from.adapt_item(
+                None,
+                to,
+                &mut self.code,
+                self.class.unit.lexical,
+                operand.map_or(at, AstNode::syntax),
+            );
         } else if from.kind() == Kind::Ref
             && *from != Ty::Null
             && let Some(wrapper) = to.wrapper()
@@ -206,6 +213,10 @@ impl<'s> Body<'s, '_, '_> {
                 return Err(error(at, format!("invalid cast from {from} to {to}")));
             }
             self.code.checkcast(wrapper);
+            if let Some(expr) = j::CastExpression::cast(at).and_then(j::CastExpression::expression)
+            {
+                self.line(expr.syntax());
+            }
             boxed.unbox(&mut self.code);
         } else {
             return Err(error(at, format!("invalid cast from {from} to {to}")));
@@ -222,6 +233,9 @@ impl<'s> Body<'s, '_, '_> {
         } else {
             self.expr(e)?
         };
+        if ty.kind() == Kind::Ref {
+            self.line(at);
+        }
         let ty = ty.unbox(&mut self.code);
         let result = ty.promote(&Ty::Int, at)?;
         match (op, &result) {
@@ -430,6 +444,7 @@ impl<'s> Body<'s, '_, '_> {
             lv.load(&mut self.code);
             return Ok(if op == "==" { C::Null } else { C::NonNull });
         }
+        let lhs = binary.left().at(at)?;
         let (unary, binary) = match op {
             "==" => (C::Eq, C::IntEq),
             "!=" => (C::Ne, C::IntNe),
@@ -457,7 +472,7 @@ impl<'s> Body<'s, '_, '_> {
         } else {
             x.promote(y, at)?
         };
-        lv.adapt(l, &ty, self, at)?;
+        lv.adapt(l, &ty, self, lhs.syntax())?;
         if ty.kind() == Kind::Int
             && matches!(
                 rv,
@@ -470,7 +485,7 @@ impl<'s> Body<'s, '_, '_> {
             return Ok(unary);
         }
         self.code.append(fragment);
-        rv.adapt(&r, &ty, self, at)?;
+        rv.adapt(&r, &ty, self, rhs.syntax())?;
         let lower = matches!(op, "<" | "<=");
         self.code.emit(match ty {
             Ty::Double => {
@@ -515,9 +530,21 @@ impl<'s> Body<'s, '_, '_> {
         } else {
             x.promote(y, at)?
         };
-        lv.adapt(l, &ty, self, at)?;
+        let (lhs, rhs) = if let Some(binary) = j::BinaryExpression::cast(at) {
+            (
+                binary.left().at(at)?.syntax(),
+                binary.right().at(at)?.syntax(),
+            )
+        } else {
+            let assign = j::AssignmentExpression::cast(at).at(at)?;
+            (
+                assign.left().at(at)?.syntax(),
+                assign.right().at(at)?.syntax(),
+            )
+        };
+        lv.adapt(l, &ty, self, lhs)?;
         self.code.append(fragment);
-        rv.adapt(r, if shift { &Ty::Int } else { &ty }, self, at)?;
+        rv.adapt(r, if shift { &Ty::Int } else { &ty }, self, rhs)?;
         self.code.emit(arithmetic(&ty, op, at)?);
         Ok(ty)
     }
@@ -560,7 +587,7 @@ impl Pending {
 
     fn adapt(self, from: &Ty, to: &Ty, body: &mut Body<'_, '_, '_>, at: Node<'_>) -> Result<()> {
         if let Self::Constant(item) = self {
-            from.adapt_item(Some(item), to, &mut body.code);
+            from.adapt_item(Some(item), to, &mut body.code, body.class.unit.lexical, at);
         } else {
             if let Self::Erased(erased) = &self
                 && let Some(name) = body.coercion(from, erased, to, at)?
@@ -568,7 +595,7 @@ impl Pending {
                 body.code.checkcast(&name);
             }
             self.load(&mut body.code);
-            from.adapt(to, &mut body.code);
+            from.adapt_item(None, to, &mut body.code, body.class.unit.lexical, at);
         }
         Ok(())
     }

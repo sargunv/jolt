@@ -29,20 +29,25 @@ deprecated and internal APIs. The `bridge-*` cases check synthetic method order,
 invocation targets, exceptions and annotations. The `retype-*` cases check cast
 placement after erasure, including secondary bounds and switch expressions. The
 `pattern-*` cases check local slots, side effects and erased operands. The
-`sam-*` cases check inferred and fixed functional descriptors. Run the
+`sam-*` cases check inferred and fixed functional descriptors.
+`method-reference-*` checks the choice of method handle and the code in
+adapters. `branch-*` checks jump resolution at loop, switch and handler
+boundaries. The position probes distinguish operand starts from operator tokens
+in synthetic calls. The warning cases include inherited deprecations, unchecked
+overrides and ambiguous uses of an array in a varargs call. Run the
 `cast-polluted-*` semantic cases to observe the corresponding reads, writes and
 exceptions on the JVM.
 
 CI generates 512 methods per family. A separate CI step downloads the pinned
 SLF4J API sources and checks the complete library with the same byte comparison.
-`extended` combines `parity()` with probes for expression recovery, constructor
-line numbers and a constant-local pattern that fails verification with javac.
-`core` combines handwritten cases with seeded integer arithmetic, mixed numeric
-and lexical binding generators. `local` and `all` use the semantic suite
-selections below. `all` also includes the extended parity cases.
-`langtools-compile`, `langtools-main` and `langtools-multi` use the
-[OpenJDK source selectors](langtools.md) separately and record every excluded
-path and reason.
+`extended` combines `parity()` with probes for expression recovery, lambda
+numbering across initializers and constructors, and a constant-local pattern
+that fails verification with javac. `core` combines handwritten cases with
+seeded integer arithmetic, mixed numeric and lexical binding generators. `local`
+and `all` use the semantic suite selections below. `all` also includes the
+extended parity cases. `langtools-compile`, `langtools-main` and
+`langtools-multi` use the [OpenJDK source selectors](langtools.md) separately
+and record every excluded path and reason.
 
 The separate `clients` suite selects [local clients](clients/) by library name
 or glob. Two fresh javac builds of each pinned library must match. Both

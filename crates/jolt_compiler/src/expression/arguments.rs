@@ -31,42 +31,86 @@
 //! order for overload selection. The parser bounds pending calls to its
 //! expression nesting limit, independently of the Rust worker stack.
 
-use super::{Receiver, convert_arguments, functional_operand};
+use super::{Receiver, functional_operand};
 use crate::{
     Node, Required, Result,
     body::Body,
     constants::{self, Immediate},
+    error,
     generics::Inference,
     item,
     symbols::{Invocation, MethodLookup, Phase, Resolved, Symbols},
     types::Ty,
 };
-use jolt_classfile::{Code, access};
+use jolt_classfile::{Code, Op, access};
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
 
 /// Invocation conversions are known only after overload resolution.
-pub(super) enum Fragment {
-    Code(Code, Option<Ty>),
-    Immediate(Immediate),
+enum Fragment<'s> {
+    Code(Code, Option<Ty>, Node<'s>),
+    Immediate(Immediate, Node<'s>),
 }
 
-impl Fragment {
-    pub(super) fn load(self, from: &Ty, to: &Ty, code: &mut Code) {
+impl<'s> Fragment<'s> {
+    fn site(&self) -> Node<'s> {
+        let mut node = match self {
+            Self::Code(_, _, at) | Self::Immediate(_, at) => *at,
+        };
+        // The overload probes see through parentheses. Lower and
+        // diagnostics use the source argument including parentheses.
+        while let Some(p) = node.parent().and_then(j::ParenthesizedExpression::cast) {
+            node = p.syntax();
+        }
+        node
+    }
+
+    fn load(self, from: &Ty, to: &Ty, code: &mut Code, source: &crate::declarations::Lexical) {
+        let at = self.site();
         let item = match self {
-            Self::Code(fragment, _) => {
+            Self::Code(fragment, _, _) => {
                 code.append(fragment);
                 None
             }
-            Self::Immediate(item) => Some(item),
+            Self::Immediate(item, _) => Some(item),
         };
-        from.adapt_item(item, to, code);
+        from.adapt_item(item, to, code, source, at);
     }
 }
 
-struct Arguments {
+/// Reassemble evaluated fragments in source order after overload resolution
+/// has supplied the invocation conversions and the varargs component type.
+fn convert_arguments(
+    source: &crate::declarations::Lexical,
+    fragments: Vec<Fragment<'_>>,
     types: Vec<Ty>,
-    fragments: Vec<Fragment>,
+    params: Vec<Ty>,
+    spread: Option<(usize, Ty)>,
+    at: Node<'_>,
+) -> Result<Code> {
+    let mut code = Code::new();
+    let fixed = spread.as_ref().map_or(types.len(), |(start, _)| *start);
+    let mut values = fragments.into_iter().zip(types).zip(params);
+    for ((fragment, from), to) in values.by_ref().take(fixed) {
+        fragment.load(&from, &to, &mut code, source);
+    }
+    if let Some((_, component)) = spread {
+        let length = i32::try_from(values.len()).map_err(|_| error(at, "too many arguments"))?;
+        code.int(length);
+        code.new_array(&component.descriptor());
+        for (i, ((fragment, from), to)) in (0..length).zip(values) {
+            code.emit(Op::Dup);
+            code.int(i);
+            fragment.load(&from, &to, &mut code, source);
+            code.emit(component.array_ops().1);
+        }
+    }
+    Ok(code)
+}
+
+struct Arguments<'s> {
+    types: Vec<Ty>,
+    fragments: Vec<Fragment<'s>>,
     phase: Phase,
     unchecked: bool,
 }
@@ -339,7 +383,7 @@ impl<'s> Body<'s, '_, '_> {
         self.finish_arguments(lookup, name, operands, site, at)
     }
 
-    fn trailing_calls(&mut self, mut tail: Tail<'s>, outer: &mut Arguments) -> Result<()> {
+    fn trailing_calls(&mut self, mut tail: Tail<'s>, outer: &mut Arguments<'s>) -> Result<()> {
         let owner = &self.class.name;
         let lookup = MethodLookup::Type(owner);
         let receiver = self.symbols.implicit_arguments(owner);
@@ -378,6 +422,7 @@ impl<'s> Body<'s, '_, '_> {
             parent.fragments.push(Fragment::Code(
                 std::mem::replace(&mut self.code, previous),
                 result.erased,
+                call.at,
             ));
         }
         Ok(())
@@ -390,7 +435,7 @@ impl<'s> Body<'s, '_, '_> {
         args: Option<j::ArgumentList<'s>>,
         site: Inference<'_>,
         at: Node<'s>,
-    ) -> Result<(Arguments, Tail<'s>)> {
+    ) -> Result<(Arguments<'s>, Tail<'s>)> {
         let expressions: Vec<_> = args
             .and_then(j::ArgumentList::arguments)
             .into_iter()
@@ -407,7 +452,7 @@ impl<'s> Body<'s, '_, '_> {
         for &arg in &expressions {
             if let Some(item) = constants::immediate(self, arg)? {
                 types.push(item.ty.clone());
-                fragments.push(Fragment::Immediate(item));
+                fragments.push(Fragment::Immediate(item, arg.syntax()));
                 continue;
             }
             let outer = std::mem::take(&mut self.code);
@@ -472,6 +517,7 @@ impl<'s> Body<'s, '_, '_> {
             fragments.push(Fragment::Code(
                 std::mem::replace(&mut self.code, outer),
                 value.erased,
+                arg.syntax(),
             ));
         }
         Ok((
@@ -494,7 +540,7 @@ impl<'s> Body<'s, '_, '_> {
             mut fragments,
             phase,
             unchecked,
-        }: Arguments,
+        }: Arguments<'s>,
         site: Inference<'_>,
         at: Node<'s>,
     ) -> Result<(Resolved, Code, Ty)> {
@@ -521,9 +567,9 @@ impl<'s> Body<'s, '_, '_> {
             crate::diagnostic::lint::unchecked(self.class, self.symbols, at, &self.locals);
         }
         let crate::symbols::Call {
-            mut method,
+            method,
             params,
-            mut ret,
+            ret,
             spread,
             ..
         } = call;
@@ -556,44 +602,78 @@ impl<'s> Body<'s, '_, '_> {
                 .starts_with("([Ljava/lang/Object;)");
         let targets = if polymorphic { &types } else { &params };
         for ((fragment, from), to) in fragments.iter_mut().zip(&types).zip(targets) {
-            if let Fragment::Code(code, Some(erased)) = fragment
+            if let Fragment::Code(code, Some(erased), _) = fragment
                 && let Some(name) = self.coercion(from, erased, to, at)?
             {
                 code.checkcast(&name);
             }
         }
         if polymorphic {
-            if ret.class_name() == Some("java/lang/Object") {
-                ret = self.polymorphic_result(at)?;
-            }
-            let mut descriptor = String::from("(");
-            let mut code = Code::new();
-            let mut slots = 1;
-            for (arg, fragment) in types.iter().zip(fragments) {
-                slots += if arg.wide() { 2 } else { 1 };
-                if slots > 255 {
-                    return Err(crate::error(
-                        at,
-                        "too many argument slots for method handle",
-                    ));
-                }
-                if *arg == Ty::Null {
-                    descriptor.push_str("Ljava/lang/Void;");
-                } else {
-                    descriptor.push_str(&arg.descriptor());
-                }
-                fragment.load(arg, arg, &mut code);
-            }
-            descriptor.push(')');
-            descriptor.push_str(&ret.descriptor());
-            method.member.descriptor = descriptor;
-            return Ok((method, code, ret));
+            return self.polymorphic_call(method, ret, &types, fragments, at);
         }
         if let Some((_, component)) = &spread {
             self.symbols
                 .check_reference_access(self.class.unit, component, at)?;
+        } else if method.member.access & access::VARARGS != 0
+            && let (Some(actual), Some(formal @ Ty::Array(element))) = (types.last(), params.last())
+            && actual.erasure() != formal.erasure()
+            && self.symbols.assignable(actual, element, at)?
+            && let Some(last) = fragments.last().and_then(|f| j::Expression::cast(f.site()))
+        {
+            // Check.checkMethod warns when a fixed-arity call's final
+            // argument could also stand for one element of the array.
+            crate::diagnostic::lint::inexact_call(
+                self.class.unit.source,
+                self.symbols,
+                last,
+                element,
+            );
         }
-        let code = convert_arguments(fragments, types, params, spread, at)?;
+        let code = convert_arguments(
+            self.class.unit.lexical,
+            fragments,
+            types,
+            params,
+            spread,
+            at,
+        )?;
+        Ok((method, code, ret))
+    }
+
+    // JVMS §2.9.3. Signature-polymorphic invocation uses a descriptor
+    // formed from the actual arguments and the calling context.
+    fn polymorphic_call(
+        &mut self,
+        mut method: Resolved,
+        mut ret: Ty,
+        types: &[Ty],
+        fragments: Vec<Fragment<'s>>,
+        at: Node<'s>,
+    ) -> Result<(Resolved, Code, Ty)> {
+        if ret.class_name() == Some("java/lang/Object") {
+            ret = self.polymorphic_result(at)?;
+        }
+        let mut descriptor = String::from("(");
+        let mut code = Code::new();
+        let mut slots = 1;
+        for (arg, fragment) in types.iter().zip(fragments) {
+            slots += if arg.wide() { 2 } else { 1 };
+            if slots > 255 {
+                return Err(crate::error(
+                    at,
+                    "too many argument slots for method handle",
+                ));
+            }
+            if *arg == Ty::Null {
+                descriptor.push_str("Ljava/lang/Void;");
+            } else {
+                descriptor.push_str(&arg.descriptor());
+            }
+            fragment.load(arg, arg, &mut code, self.class.unit.lexical);
+        }
+        descriptor.push(')');
+        descriptor.push_str(&ret.descriptor());
+        method.member.descriptor = descriptor;
         Ok((method, code, ret))
     }
 

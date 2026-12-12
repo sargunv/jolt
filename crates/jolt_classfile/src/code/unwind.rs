@@ -54,12 +54,6 @@ impl Code {
         }
     }
 
-    /// Gen skips the exceptional copy for an empty try body.
-    #[must_use]
-    pub fn has_code(&self, start: Label, end: Label) -> bool {
-        self.position(start) != self.position(end)
-    }
-
     fn position(&self, label: Label) -> Option<usize> {
         self.labels
             .get(label.0.checked_sub(self.label_base)?)
@@ -142,7 +136,14 @@ impl Code {
                 cursor = next;
             }
         }
-        if cursor < stop {
+        // Gen.genTry compares bytecode offsets after curCP resolves all
+        // pending branches. Neither scope ends nor a goto compacted into
+        // its immediate successor (e.g. an empty constant if) count.
+        if (cursor..stop).any(|pc| match self.insns[pc] {
+            Insn::Resolve => false,
+            Insn::Jump(None, target, _) => self.position(target) != Some(pc + 1),
+            _ => true,
+        }) {
             ranges.push((from, end));
         }
         self.labels.extend(endpoints);
@@ -215,6 +216,9 @@ impl Code {
                 if at > first {
                     copy.insert_local(first, at - first)?;
                 }
+                // Gen.genFinalizer starts the gap with Code.curCP(),
+                // even for a plain try/catch with an empty finalizer.
+                rewritten.insns.push(Insn::Resolve);
                 rewritten.append(copy);
             } else {
                 rewritten.insns.push(op);

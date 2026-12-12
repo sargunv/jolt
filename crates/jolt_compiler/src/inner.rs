@@ -344,7 +344,7 @@ impl Declaration<'_> {
                     code.load(Kind::Ref, 0);
                 }
                 code.load(Kind::Ref, 1);
-                check_qualifier(code);
+                check_qualifier(code, None);
                 if retain {
                     code.field(Field::PutField, &self.name, field, &descriptor);
                 } else {
@@ -367,8 +367,12 @@ pub(super) fn needs_null_check(expr: j::Expression<'_>, ty: &Ty, current: &str) 
     }
 }
 
-pub(super) fn check_qualifier(code: &mut Code) {
+pub(super) fn check_qualifier(code: &mut Code, line: Option<u16>) {
     code.emit(Op::Dup);
+    // Gen.genNullCheck attributes requireNonNull to its operand.
+    if let Some(line) = line {
+        code.line(line);
+    }
     discard_qualifier(code);
 }
 
@@ -451,7 +455,10 @@ impl<'s> Body<'s, '_, '_> {
             Ty::Class(name)
         };
         if needs_null_check(q, &value, &self.class.name) {
-            check_qualifier(&mut code);
+            check_qualifier(
+                &mut code,
+                self.class.unit.lexical.line(crate::body::expression_pos(q)),
+            );
         }
         if owner == enclosing && value.enclosing_type().is_some() {
             return Ok((allocated.with_owner(value.clone()), (value, code)));

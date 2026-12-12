@@ -39,6 +39,111 @@ use jolt_classpath::{Constant, Deprecation};
 use jolt_java_syntax::{self as j, JavaSyntaxKind as K};
 use jolt_syntax::{AstNode, SyntaxToken, TextSize};
 
+/// Overrides are matched before source annotations and their constant
+/// arguments are available. Keep a stable method table index until Attr.
+pub(crate) struct Override {
+    pub site: jolt_syntax::NodeId,
+    pub owner: String,
+    pub index: usize,
+    pub deprecated: bool,
+    pub unchecked: bool,
+}
+
+fn overrides(class: &Declaration<'_>, symbols: &mut Symbols<'_>) {
+    let at = class.header.node;
+    let mut abstract_methods = Vec::new();
+    for lint in &class.override_lints {
+        let site = at.node(lint.site);
+        let Ok(owner) = symbols.get(&lint.owner, site) else {
+            continue;
+        };
+        let parent = &owner.methods[lint.index];
+        // Check.checkImplementations runs under the class's lint scope.
+        // Check.checkOverride augments the scope for deprecation warnings.
+        let scope = if parent.access & jolt_classfile::access::ABSTRACT != 0 {
+            at
+        } else {
+            site
+        };
+        if lint.deprecated
+            && let Some(status) = parent.deprecation
+        {
+            if status == Deprecation::Removal && scope == at {
+                abstract_methods.push((lint, parent.clone()));
+            } else {
+                let member = parent.clone();
+                check_deprecated(
+                    class,
+                    symbols,
+                    site,
+                    &[],
+                    &lint.owner,
+                    status,
+                    Some(&member),
+                );
+            }
+        }
+        if lint.unchecked {
+            unchecked(class, symbols, scope, &[]);
+        }
+    }
+    // Check.checkImplementations visits the closure by descending rank,
+    // then qualified name. A scope enumerates members in reverse order.
+    if abstract_methods.len() > 1 {
+        let mut ranks = std::collections::HashMap::new();
+        abstract_methods.sort_by_cached_key(|(lint, _)| {
+            (
+                std::cmp::Reverse(rank(&lint.owner, symbols, at, &mut ranks)),
+                lint.owner.replace(['/', '$'], "."),
+                std::cmp::Reverse(lint.index),
+            )
+        });
+    }
+    for (lint, member) in abstract_methods {
+        check_deprecated(
+            class,
+            symbols,
+            at.node(lint.site),
+            &[],
+            &lint.owner,
+            Deprecation::Removal,
+            Some(&member),
+        );
+    }
+}
+
+/// Types.rank is the longest supertype path to Object. Visit each
+/// reachable declaration at most twice, even for a binary cycle.
+fn rank(
+    name: &str,
+    symbols: &mut Symbols<'_>,
+    at: Node<'_>,
+    ranks: &mut std::collections::HashMap<String, usize>,
+) -> usize {
+    let mut pending = vec![(name.to_owned(), false)];
+    while let Some((ty, finish)) = pending.pop() {
+        if !finish && ranks.contains_key(&ty) {
+            continue;
+        }
+        let Ok(class) = symbols.get(&ty, at) else {
+            continue;
+        };
+        let parents = class.super_name.iter().chain(&class.interfaces);
+        if finish {
+            let rank = parents
+                .filter_map(|p| ranks.get(p))
+                .max()
+                .map_or(0, |r| r + 1);
+            ranks.insert(ty, rank);
+        } else {
+            ranks.insert(ty.clone(), 0);
+            pending.push((ty, true));
+            pending.extend(parents.map(|parent| (parent.clone(), false)));
+        }
+    }
+    ranks.get(name).copied().unwrap_or_default()
+}
+
 pub(crate) fn class(
     class: &Declaration<'_>,
     metadata: &crate::annotations::Metadata<'_>,
@@ -46,6 +151,7 @@ pub(crate) fn class(
 ) {
     type_uses(class, symbols, &class.type_uses);
     let at = class.header.node;
+    overrides(class, symbols);
     if let Some((modifiers, keyword)) = type_declaration(at) {
         if explicit(modifiers) {
             strictfp(class, symbols, at, keyword);
@@ -235,6 +341,23 @@ pub(crate) fn unchecked(
     if !suppressed(class, symbols, at, locals, "unchecked") {
         symbols.log.unchecked(class.unit.source);
     }
+}
+
+/// The warning belongs to the final argument itself. javac positions
+/// method invocations on the opening parenthesis and selections on the dot.
+pub(crate) fn inexact_call(
+    source: &Source,
+    symbols: &mut Symbols<'_>,
+    last: j::Expression<'_>,
+    element: &Ty,
+) {
+    let element = element.to_string().replace('$', ".").replace(", ", ",");
+    symbols.log.at(source, crate::Error {
+        offset: crate::body::expression_pos(last),
+        kind: crate::DiagnosticKind::Warning,
+        message: format!("inexact argument type for non-varargs call. Cast to {element} for a varargs call or {element}[] for a non-varargs call"),
+        detail: Some(Box::new(super::Detail::InexactNonVarargsCall { element, order: last.syntax().text_range().end() })),
+    });
 }
 
 /// Lint.augment adds the keys of each declaration on the lexical path.
@@ -490,10 +613,19 @@ fn check_deprecated(
         return;
     }
     let (symbol, location, order) = if let Some(m) = member {
+        let order = if let Some(name) = method_name(at) {
+            if m.access & jolt_classfile::access::ABSTRACT != 0 {
+                class.header.node.text_range().start()
+            } else {
+                name.text_range().start()
+            }
+        } else {
+            at.text_range().end()
+        };
         (
             member_name(owner, m, at),
             owner.replace(['/', '$'], "."),
-            at.text_range().end(),
+            order,
         )
     } else if let Ok(c) = symbols.get(owner, at) {
         let (name, location) = type_location(c);
@@ -588,6 +720,9 @@ fn type_order(at: Node<'_>) -> TextSize {
 
 // javac positions a qualified selection on the dot preceding its last name.
 fn use_position(at: Node<'_>) -> jolt_syntax::TextSize {
+    if let Some(name) = method_name(at) {
+        return name.text_range().start();
+    }
     let call =
         j::QualifiedMethodInvocation::cast(at).or_else(
             || match j::MethodInvocationExpression::cast(at)?.form()? {

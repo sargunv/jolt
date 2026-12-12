@@ -35,12 +35,15 @@ mod overload;
 mod reference;
 mod serialization;
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, HashMap, HashSet},
+};
 
 use jolt_classfile::{Class, Code, MethodHandle, TypeAnnotation, access};
 use jolt_classpath::Member;
 use jolt_java_syntax::{self as j, JavaSyntaxKind as K};
-use jolt_syntax::AstNode;
+use jolt_syntax::{AstNode, TextSize};
 
 use crate::{
     Node, Required, Result,
@@ -56,11 +59,17 @@ use crate::{
 
 const MAX_LAMBDA_DEPTH: usize = 32;
 
+// LambdaToMethod.KlassInfo prepends each method after translating its
+// children. Recover that postorder from source ends (inner first for a
+// shared end), since Gen emits field initializers inside constructors
+// and <clinit>, out of declaration order.
+type Position = (TextSize, Reverse<TextSize>);
+
 #[derive(Default)]
 pub(super) struct Lambdas<'s> {
     pending: Option<Box<chain::Child<'s>>>,
     projections: HashMap<jolt_syntax::NodeId, Ty>,
-    methods: Vec<(Member, Code, Vec<TypeAnnotation>)>,
+    methods: BTreeMap<Position, (Member, Code, Vec<TypeAnnotation>)>,
     names: Option<Box<Names>>,
     depth: usize,
     serialization: Option<Box<serialization::Serialization>>,
@@ -71,10 +80,7 @@ impl Lambdas<'_> {
         if let Some(serialization) = self.serialization {
             serialization.write(out);
         }
-        // LambdaToMethod prepends each implementation when its body
-        // finishes. This places parents before children and reverses
-        // siblings, including lambdas in distinct source methods.
-        for (method, code, types) in self.methods.into_iter().rev() {
+        for (method, code, types) in self.methods.into_values().rev() {
             out.method_with_metadata(
                 method.access,
                 &method.name,
@@ -105,6 +111,12 @@ struct Names {
 
 impl Body<'_, '_, '_> {
     fn synthetic_name(&mut self, at: Node<'_>, serializable: bool) -> Result<String> {
+        // A single instance initializer can run in several constructors.
+        // It was translated only once before Gen.normalizeMethod copied it.
+        // Separate source sites stay distinct when emitting line numbers.
+        if let Some((method, ..)) = self.lambdas.methods.get(&crate::constants::position(at)) {
+            return Ok(method.name.clone());
+        }
         let names = self.lambdas.names.get_or_insert_with(|| {
             let mut names = Names::default();
             for m in &self.class.methods {
@@ -347,9 +359,10 @@ impl<'s> Body<'s, '_, '_> {
             descriptor.push_str(&sam.result.descriptor());
         }
         self.bind_lambda(sam, &method, name, &captures)?;
-        self.lambdas
-            .methods
-            .push((method.member, code, annotations));
+        self.lambdas.methods.insert(
+            crate::constants::position(at),
+            (method.member, code, annotations),
+        );
         Ok((refinement, inferred.unchecked))
     }
 
@@ -609,6 +622,9 @@ impl<'s> Body<'s, '_, '_> {
         } else {
             self.lambda_return(value)?;
         }
+        // makeLambdaExpressionBody puts the return at the expression
+        // start, even if a nested invocation changed the current line.
+        self.line(at);
         self.code.return_value(self.method.ret.kind());
         Ok(false)
     }

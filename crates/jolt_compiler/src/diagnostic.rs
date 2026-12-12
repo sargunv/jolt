@@ -104,6 +104,10 @@ pub(super) enum Detail {
         variadic: bool,
     },
     Strictfp,
+    InexactNonVarargsCall {
+        element: String,
+        order: jolt_syntax::TextSize,
+    },
     Proprietary {
         symbol: String,
         order: jolt_syntax::TextSize,
@@ -209,6 +213,10 @@ impl fmt::Display for Detail {
                 f.write_str("compiler.err.record.cant.declare.field.modifiers")
             }
             Self::Strictfp => f.write_str("compiler.warn.strictfp"),
+            Self::InexactNonVarargsCall { element, .. } => write!(
+                f,
+                "compiler.warn.inexact.non-varargs.call: {element}, {element}[]"
+            ),
             Self::Proprietary { symbol, .. } => {
                 write!(f, "compiler.warn.sun.proprietary: {symbol}")
             }
