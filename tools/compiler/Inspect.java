@@ -64,6 +64,14 @@ public class Inspect {
                 for (var method : model.methods()) {
                     if (method.flags().has(AccessFlag.PRIVATE)
                             || method.methodName().equalsString("<clinit>")) continue;
+                    // javac may lower a qualified super access to a
+                    // package-private static helper. Other compilers can
+                    // use the JVM field or invocation instruction directly.
+                    var flags = method.flags();
+                    if (flags.has(AccessFlag.SYNTHETIC) && flags.has(AccessFlag.STATIC)
+                            && !flags.has(AccessFlag.PUBLIC) && !flags.has(AccessFlag.PROTECTED)
+                            && !flags.has(AccessFlag.BRIDGE)
+                            && method.methodName().stringValue().matches("access\\$[0-9]+")) continue;
                     api.add(owner + " method " + method.flags().flagsMask() + " "
                             + method.methodName() + " " + method.methodType() + metadata(method)
                             + method.findAttribute(Attributes.exceptions())

@@ -96,7 +96,10 @@ components and permitted subclasses, generic signatures, non-private method and
 field descriptors, constant values, declared exceptions, deprecation, and
 visible and invisible declaration and parameter annotations with their values
 and defaults. Synthetic helper classes such as javac’s enum switch maps are
-verified but excluded from API comparison. Bridge methods remain in the
+verified but excluded from API comparison. The inspector also omits
+package-private synthetic static accessors named `access$` followed by digits.
+For example, javac can generate one for a qualified superclass field update.
+Bridge methods and source-declared methods with similar names remain in the
 comparison. The inspector compares type annotation targets and paths in class,
 field and method signatures. Type annotations inside code, debug tables, private
 implementation details and bytecode identity are outside the comparison. Only
@@ -110,6 +113,26 @@ message, and leave no class files. Wording and exact columns can differ.
 Unsupported features, crashes, timeouts, and mismatches all fail the run.
 Passing a suite establishes agreement on these observations for these programs.
 It does not establish Java conformance.
+
+## Running library clients
+
+```sh
+mise run compiler:clients
+mise exec -- python tools/compiler/clients.py --case 'commons-*' --jolt target/release/jolt
+```
+
+This separate suite **runs code from ten pinned third-party libraries**. Each
+[local client](clients/) exercises a library built from its sources JAR. The
+harness builds and runs the client with all four pairings of javac and Jolt as
+the library and client compilers. It checks class APIs, JVM verification, exit
+status, stdout and stderr against the javac-only pairing. Failures retain their
+sources, classes and report under `target/compiler-clients/`.
+
+The clients cover ANTLR token streams, parse trees and rewriting, JSON-java and
+minimal-json parsing, RE2/J matching, Murmur hashing, Commons Codec, CSV and
+CLI, jopt-simple and SLF4J message formatting. No upstream test suites or build
+scripts run. The `library` and `all` oracle suites keep third-party classes
+uninitialized.
 
 ## Sweeping Spring sources
 
