@@ -39,6 +39,38 @@ fn long_operand_and_receiver_chains() {
 }
 
 #[test]
+fn nested_generic_invocations_fit_the_worker_stack() {
+    let chain = format!("{}p{}", "and(p,".repeat(50), ")".repeat(50));
+    compile_members(&format!(
+        "interface P<A, B> {{}}
+         static <X, Y> P<X, Y> and(P<? super X, ? super Y> a, P<? super X, ? super Y> b) {{
+             return null;
+         }}
+         void f(P<Integer, Integer> p) {{ {chain}; }}"
+    ))
+    .unwrap();
+}
+
+#[test]
+fn expanding_nested_type_arguments_fail_with_a_diagnostic() {
+    let chain = format!("{}1{}", "duplicate(".repeat(18), ")".repeat(18));
+    let diagnostic = compile_members(&format!(
+        "static class Pair<A, B> {{}}
+         static <T> Pair<T, T> duplicate(T value) {{ return null; }}
+         Object f() {{ return {chain}; }}"
+    ))
+    .err()
+    .expect("exponential type expansion");
+    assert!(
+        diagnostic.kind == jolt_compiler::DiagnosticKind::Unsupported
+            && diagnostic
+                .message
+                .contains("nested invocation type expansion"),
+        "{diagnostic}"
+    );
+}
+
+#[test]
 fn nested_expressions_fail_with_diagnostics() {
     for expr in [
         format!("{}n", "b ? n : ".repeat(120)),

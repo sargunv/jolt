@@ -8,6 +8,8 @@ def generic_cases():
     yield from common_bounds()
     yield from projected_bounds()
     yield from supplier_exception_cases()
+    yield from functional_result_cases()
+    yield from dependent_lambda_cases()
     yield from lexical_cases()
     yield from poly_invocations()
     yield from capture_cases()
@@ -2160,6 +2162,205 @@ def projected_bounds():
             <U> Box(T value, U ignored) { this.value = value; }
         }
         """,
+    )
+
+
+def dependent_lambda_cases():
+    chain = """
+        interface Stream<E, S extends Stream<E, S>> {}
+        static class Chars implements Stream<String, Chars> {
+            Counts lengths() { return new Counts(); }
+        }
+        static class Counts implements Stream<Integer, Counts> {
+            int[] finish() { return new int[] { 42 }; }
+        }
+        static <A, B, S extends Stream<A, S>, T extends Stream<B, T>, R>
+        R chain(S input, java.util.function.Function<S, T> map, java.util.function.Function<T, R> end) {
+            return end.apply(map.apply(input));
+        }
+        """
+    yield program(
+        "infer-lambda-chain-stream",
+        """
+        var lengths = chain(new Chars(), s -> s.lengths(), s -> s.finish());
+        System.out.println(lengths[0]);
+        """,
+        chain,
+    )
+    yield invalid(
+        "infer-lambda-chain-stream-input",
+        "cant.resolve.location.args",
+        chain
+        + "Object result = chain(new Chars(), s -> s.lengths(), s -> s.lengths());",
+    )
+    supplier = """
+        static <T> T run(java.util.function.Function<String, java.util.function.Supplier<T>> f) {
+            return f.apply("now").get();
+        }
+        static <T> java.util.function.Supplier<T> inner(
+                java.util.function.Function<T, java.util.function.Supplier<T>> f) {
+            return f.apply(null);
+        }
+        """
+    yield program(
+        "infer-lambda-chain-supplier",
+        """
+        java.util.function.Supplier<String> source = () -> "ok";
+        var word = run((String name) -> {
+            if (name.isEmpty()) return source;
+            return inner(value -> { return source; });
+        });
+        System.out.println(word.length());
+        """,
+        supplier,
+    )
+    yield invalid(
+        "infer-lambda-chain-supplier-explicit",
+        "cant.apply.symbol",
+        supplier
+        + """
+        java.util.function.Supplier<String> source = () -> "ok";
+        Object wrong = inner((Object value) -> source);
+        """,
+    )
+    yield invalid(
+        "infer-lambda-chain-supplier-mismatch",
+        "prob.found.req",
+        supplier
+        + """
+        java.util.function.Supplier<String> source = () -> "ok";
+        Integer wrong = run(name -> source);
+        """,
+    )
+    yield program(
+        "infer-lambda-chain-diamond",
+        """
+        java.util.Map<String, java.util.List<String>> index = new java.util.HashMap<>();
+        index.computeIfAbsent("key", key -> new java.util.ArrayList<>()).add("ok");
+        System.out.println(index.get("key").get(0).length());
+        """,
+    )
+    yield invalid(
+        "infer-lambda-chain-diamond-mismatch",
+        "cant.apply.symbol",
+        """
+        void store(java.util.Map<String, java.util.List<String>> index) {
+            index.computeIfAbsent("key", key -> new java.util.ArrayList<Integer>());
+        }
+        """,
+    )
+
+
+def functional_result_cases():
+    run = """
+        interface Step<R, A> { R run(A input); }
+        static <R, A> R run(Step<R, A> step, A input) { return step.run(input); }
+        """
+    yield program(
+        "infer-result-primitive",
+        """
+        int offset = args.length + 1;
+        int answer = run((Integer n) -> n + offset, 41);
+        long wide = run((Integer n) -> { return n; }, answer);
+        double fraction = run((Integer n) -> { return n / 2.0; }, 5);
+        boolean positive = run((Integer n) -> n > 0, answer);
+        System.out.println(wide + fraction);
+        System.out.println(positive);
+        """,
+        run,
+    )
+    yield program(
+        "infer-result-block",
+        """
+        var text = run((Integer n) -> {
+            if (n < 0) return null;
+            if (n == 0) return "zero";
+            return "positive";
+        }, args.length);
+        System.out.println(text.length());
+        System.out.println(run(String::length, "abc").intValue());
+        """,
+        run,
+    )
+    box = """
+        interface Transform<A, R> { R apply(A value); }
+        static class Box<T> {
+            final T value;
+            Box(T value) { this.value = value; }
+            T get() { return value; }
+            <R> Box<R> map(Transform<T, R> f) { return new Box<>(f.apply(value)); }
+        }
+        """
+    yield program(
+        "infer-result-projected-reference",
+        """
+        Box<? extends Box<? extends Number>> b = new Box<>(new Box<>(42));
+        Number fromRef = b.map(Box::get).get();
+        Number fromLambda = b.map(item -> item.get()).get();
+        System.out.println(fromRef.intValue() + fromLambda.intValue());
+        """,
+        box,
+    )
+    yield invalid(
+        "infer-result-projected-narrow",
+        "prob.found.req",
+        box
+        + """
+        Integer wrong(Box<? extends Box<? extends Number>> b) {
+            return b.map(Box::get).get();
+        }
+        """,
+    )
+    yield invalid(
+        "infer-result-explicit-object",
+        "prob.found.req",
+        run + "int x = Bad.<Object, Integer>run((Integer n) -> n, 4);",
+    )
+    yield invalid(
+        "infer-result-primitive-narrow",
+        "prob.found.req",
+        run + "int x = run((Integer n) -> { return n.longValue(); }, 4);",
+    )
+    yield program(
+        "infer-result-concrete-object",
+        """
+        java.util.List<Object> values = list(() -> "ok");
+        System.out.println(values.get(0));
+        System.out.println(get(() -> 42));
+        """,
+        """
+        static <T> java.util.List<T> list(java.util.function.Supplier<T> f) {
+            return java.util.List.of(f.get());
+        }
+        static Object get(java.util.function.Supplier<Object> f) { return f.get(); }
+        """,
+    )
+    inherited = """
+        interface Typed { Iterable apply(java.util.List<String> list); }
+        interface Raw { Iterable<String> apply(java.util.List list); }
+        interface First extends Typed, Raw {}
+        interface Second extends Raw, Typed {}
+        """
+    yield program(
+        "infer-result-raw-subsignature",
+        """
+        First first = (java.util.List items) -> java.util.List.of("first");
+        Second second = (java.util.List items) -> java.util.List.of("second");
+        System.out.println(((Raw) first).apply(null).iterator().next().length());
+        System.out.println(((Raw) second).apply(null).iterator().next().length());
+        """,
+        inherited,
+    )
+    yield invalid(
+        "infer-result-raw-subsignature-input",
+        "prob.found.req",
+        inherited + "First wrong = (java.util.List<String> xs) -> xs;",
+    )
+    yield invalid(
+        "infer-result-raw-subsignature-output",
+        "prob.found.req",
+        inherited
+        + "First wrong = (java.util.List xs) -> new java.util.ArrayList<Integer>();",
     )
 
 

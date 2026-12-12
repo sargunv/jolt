@@ -1,5 +1,7 @@
 //! Expression attribution and lowering. Resolve assignable locations once,
 //! preserving Java's left-to-right receiver, index and argument evaluation.
+mod arguments;
+
 use crate::{
     Node, Required, Result,
     body::{Assignment, Body, ConditionalContext},
@@ -8,7 +10,7 @@ use crate::{
     generics::Inference,
     inner::Access,
     item, literals,
-    symbols::{Invocation, MethodLookup, Phase, Resolved, dimensions},
+    symbols::{MethodLookup, Phase, Resolved, dimensions},
     types::Ty,
 };
 use jolt_classfile::{Code, Field, Invoke, Kind, Op, TypeTarget, access};
@@ -1369,15 +1371,26 @@ impl<'s> Body<'s, '_, '_> {
             },
             _ => MethodLookup::Type(&owner),
         };
-        let (mut method, arguments, ret) = self.arguments(lookup, name, args, site, at)?;
+        let resolved = self.arguments(lookup, name, args, site, at)?;
+        self.emit_call(receiver, lookup, resolved, target, at)
+    }
+
+    fn emit_call(
+        &mut self,
+        receiver: &Receiver,
+        lookup: MethodLookup<'_>,
+        (mut method, arguments, ret): (Resolved, Code, Ty),
+        target: Option<&Ty>,
+        at: Node<'s>,
+    ) -> Result<Operand> {
         self.prepare_receiver(receiver, &method, at)?;
         self.code.append(arguments);
         self.invoke_method(receiver, lookup, &mut method, at)?;
         // JLS §15.12.2.6 gives Object.getClass its receiver's erased type.
-        if name == "getClass" && method.owner == "java/lang/Object" {
+        if method.member.name == "getClass" && method.owner == "java/lang/Object" {
             let erased = match receiver {
                 Receiver::Value(ty @ Ty::Array(_)) => Ty::parse(&ty.descriptor(), at)?,
-                _ => Ty::Class(owner),
+                _ => Ty::Class(lookup.owner(at)?.to_owned()),
             };
             return Ok(Operand {
                 ty: Ty::Applied(
@@ -1509,11 +1522,12 @@ impl<'s> Body<'s, '_, '_> {
         &mut self,
         lookup: MethodLookup<'_>,
         name: &str,
-        arity: usize,
+        expressions: &[j::Expression<'s>],
         arg: j::Expression<'s>,
         site: Inference<'_>,
         at: Node<'_>,
     ) -> Result<Option<Ty>> {
+        let arity = expressions.len();
         let owner = lookup.owner(at)?;
         let prior = site.prior;
         let index = prior.len();
@@ -1526,6 +1540,7 @@ impl<'s> Body<'s, '_, '_> {
             }
             _ => None,
         };
+        let unique = candidates.len() == 1;
         let mut target = None;
         for candidate in candidates {
             let (params, _) = self.symbols.source_parameters(
@@ -1558,6 +1573,26 @@ impl<'s> Body<'s, '_, '_> {
                 }
                 continue;
             }
+            let hints;
+            let site = if unique
+                && index == 0
+                && arity > 1
+                && site.explicit.is_empty()
+                && candidate.member.access & access::VARARGS == 0
+                && let Some(sig) = candidate
+                    .member
+                    .signature
+                    .as_deref()
+                    .filter(|sig| sig.starts_with('<'))
+            {
+                hints = self.parameterized_operands(sig, expressions);
+                Inference {
+                    hints: &hints,
+                    ..site
+                }
+            } else {
+                site
+            };
             let mut param = self
                 .symbols
                 .contextual_parameter(owner, &candidate, slot, &params, site, at)?;
@@ -1594,109 +1629,6 @@ impl<'s> Body<'s, '_, '_> {
             _ => self.operand(arg, target.as_ref())?.ty,
         };
         Ok((ty, Phase::Strict))
-    }
-
-    pub(super) fn arguments(
-        &mut self,
-        lookup: MethodLookup<'_>,
-        name: &str,
-        args: Option<j::ArgumentList<'s>>,
-        site: Inference<'_>,
-        at: Node<'s>,
-    ) -> Result<(Resolved, Code, Ty)> {
-        let owner = lookup.owner(at)?;
-        let expressions: Vec<_> = args
-            .and_then(j::ArgumentList::arguments)
-            .into_iter()
-            .flat_map(j::ExpressionList::elements)
-            .filter_map(item)
-            .collect();
-        let mut types = Vec::with_capacity(expressions.len());
-        let mut fragments = Vec::with_capacity(expressions.len());
-        let mut targets = None;
-        let mut phase = Phase::Strict;
-        for &expr in &expressions {
-            let mut arg = expr;
-            while let j::Expression::ParenthesizedExpression(p) = arg {
-                arg = p.expression().at(p.syntax())?;
-            }
-            let outer = std::mem::take(&mut self.code);
-            let ty = if functional_operand(arg) {
-                let selected = match &targets {
-                    Some(targets) => targets,
-                    None => targets.insert(self.functional_targets(
-                        lookup,
-                        name,
-                        &expressions,
-                        &types,
-                        Inference {
-                            functional: true,
-                            ..site
-                        },
-                        at,
-                    )?),
-                };
-                let target = selected[types.len()].clone();
-                self.functional_argument(arg, target)?
-            } else if matches!(
-                arg,
-                j::Expression::MethodInvocationExpression(_)
-                    | j::Expression::ObjectCreationExpression(_)
-                    | j::Expression::ConditionalExpression(_)
-                    | j::Expression::SwitchExpression(_)
-            ) {
-                let nested = Inference {
-                    prior: &types,
-                    ..site
-                };
-                let target =
-                    self.argument_target(lookup, name, expressions.len(), arg, nested, at)?;
-                let (ty, first) = self.poly_argument(arg, target)?;
-                phase = phase.max(first);
-                ty
-            } else {
-                self.expr(arg)?
-            };
-            types.push(ty);
-            fragments.push(std::mem::replace(&mut self.code, outer));
-        }
-        let invocation = Invocation {
-            args: &types,
-            receiver: site.receiver,
-            first: phase,
-        };
-        let (call, thrown) =
-            self.symbols
-                .with_argument_bounds(self.class.unit, &types, at, |symbols| {
-                    let mut call =
-                        symbols.overload(&self.class.name, lookup, name, invocation, at)?;
-                    let thrown = symbols.specialize_call(owner, &mut call, site, &types, at)?;
-                    Ok((call, thrown))
-                })?;
-        let crate::symbols::Call {
-            method,
-            params,
-            ret,
-            spread,
-        } = call;
-        if !method.member.exceptions.is_empty() || !thrown.is_empty() {
-            let receiver = Ty::Applied(owner.to_owned(), site.receiver.to_vec());
-            for exception in self.symbols.effective_throws(
-                &receiver,
-                &method.owner,
-                &method.member,
-                thrown,
-                at,
-            )? {
-                self.check_throw(&exception, at)?;
-            }
-        }
-        if let Some((_, component)) = &spread {
-            self.symbols
-                .check_reference_access(self.class.unit, component, at)?;
-        }
-        let code = convert_arguments(fragments, types, params, spread, at)?;
-        Ok((method, code, ret))
     }
 }
 
@@ -1778,24 +1710,29 @@ pub(super) fn functional_operand(expr: j::Expression<'_>) -> bool {
             c.then_expression().is_some_and(functional_operand)
                 || c.else_expression().is_some_and(functional_operand)
         }
-        E::SwitchExpression(s) => s.body().is_some_and(functional_switch),
+        E::SwitchExpression(s) => s
+            .body()
+            .is_some_and(|b| switch_results(b, functional_operand)),
         _ => false,
     }
 }
 
 /// Only results of this switch receive its target type. Skip operands in
 /// nested statements and expressions such as a lambda passed to a call.
-fn functional_switch(block: j::SwitchBlock<'_>) -> bool {
+pub(super) fn switch_results<'s>(
+    block: j::SwitchBlock<'s>,
+    mut predicate: impl FnMut(j::Expression<'s>) -> bool,
+) -> bool {
     let mut pending = vec![block.syntax()];
     while let Some(node) = pending.pop() {
         if let Some(y) = j::YieldStatement::cast(node) {
-            if y.expression().is_some_and(functional_operand) {
+            if y.expression().is_some_and(&mut predicate) {
                 return true;
             }
         } else if let Some(j::SwitchRuleBody::Expression(expr)) =
             j::SwitchRule::cast(node).and_then(j::SwitchRule::body)
         {
-            if functional_operand(expr) {
+            if predicate(expr) {
                 return true;
             }
         } else if j::Expression::cast(node).is_none() && j::ClassBody::cast(node).is_none() {

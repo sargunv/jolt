@@ -4,7 +4,9 @@ use super::Functional;
 use crate::{
     Node, Required, Result,
     body::Body,
-    error, item,
+    error,
+    expression::{functional_operand, switch_results},
+    item,
     lambda::statement_expression,
     literals,
     symbols::{MethodLookup, Symbols, dimensions},
@@ -25,7 +27,10 @@ pub(super) enum Shape {
         literal: Option<(Ty, jolt_classpath::Constant)>,
     },
     Reference(Vec<Prototype>),
-    Conditional,
+    Alternatives {
+        results: Vec<Shape>,
+        switch: bool,
+    },
 }
 
 pub(super) struct Prototype {
@@ -40,6 +45,11 @@ impl Shape {
         match self {
             Self::Lambda { params, .. } if !params.is_empty() => params.iter().cloned().collect(),
             Self::Reference(methods) if self.exact() => Some(methods[0].params.clone()),
+            Self::Alternatives { results, .. } => {
+                let mut inputs = results.iter().filter_map(Self::inputs);
+                let first = inputs.next()?;
+                inputs.all(|v| v == first).then_some(first)
+            }
             _ => None,
         }
     }
@@ -50,18 +60,36 @@ impl Shape {
             Self::Reference(methods) => {
                 matches!(methods.as_slice(), [m] if !m.varargs && !m.inexact)
             }
+            // javac 25 checks switch results for applicability, but does
+            // not use them to break ties between unrelated SAMs.
+            Self::Alternatives {
+                results,
+                switch: false,
+            } => results.iter().all(Self::exact),
             _ => false,
         }
     }
 
     pub(super) fn unresolved(&self) -> bool {
-        matches!(self, Self::Conditional)
-            || matches!(self, Self::Lambda {returns,..} if self.exact() && returns.iter().any(Option::is_none))
+        match self {
+            Self::Alternatives { results, .. } => results
+                .iter()
+                .any(|r| matches!(r, Self::Argument(None)) || r.unresolved()),
+            Self::Lambda { returns, .. } => self.exact() && returns.iter().any(Option::is_none),
+            _ => false,
+        }
     }
 
     pub(super) fn reference_result(&self) -> Option<bool> {
         match self {
             Self::Reference(methods) => Some(methods.first()?.result.kind() == Kind::Ref),
+            Self::Alternatives { results, .. } => {
+                let first = results.first()?.reference_result()?;
+                results
+                    .iter()
+                    .all(|r| r.reference_result() == Some(first))
+                    .then_some(first)
+            }
             Self::Lambda { returns, .. } => {
                 let first = returns.first()?.as_ref()?.kind() == Kind::Ref;
                 returns
@@ -69,7 +97,27 @@ impl Shape {
                     .all(|r| r.as_ref().is_some_and(|t| (t.kind() == Kind::Ref) == first))
                     .then_some(first)
             }
-            _ => None,
+            Self::Argument(_) => None,
+        }
+    }
+
+    // Potential compatibility applies even when explicit type checks
+    // have to wait for the invocation target (JLS §15.12.2.1).
+    fn potential(&self, arity: usize, is_void: bool) -> bool {
+        match self {
+            Self::Lambda {
+                params,
+                void,
+                value,
+                ..
+            } => arity == params.len() && if is_void { *void } else { *value },
+            Self::Reference(methods) => methods
+                .iter()
+                .any(|m| arity == m.params.len() || m.varargs && arity + 1 >= m.params.len()),
+            Self::Alternatives { results, .. } => {
+                results.iter().all(|r| r.potential(arity, is_void))
+            }
+            Self::Argument(_) => true,
         }
     }
 
@@ -81,19 +129,33 @@ impl Shape {
         generic: bool,
         at: Node<'_>,
     ) -> Result<bool> {
-        let arity = sam.parameters.len();
         let void = sam.result == Ty::Void;
+        if !self.potential(sam.parameters.len(), void) {
+            return Ok(false);
+        }
         match self {
+            Self::Alternatives { results, .. } => {
+                // A single implicit lambda or inexact reference makes the
+                // entire expression non-pertinent (JLS §15.12.2.2).
+                if results
+                    .iter()
+                    .any(|r| !matches!(r, Self::Argument(_)) && !r.exact())
+                {
+                    return Ok(true);
+                }
+                for result in results {
+                    if !result.accepts(symbols, sam, target, generic, at)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
             Self::Lambda {
                 params,
-                void: statement,
-                value,
                 returns,
                 literal,
+                ..
             } => {
-                if arity != params.len() || (void && !statement) || (!void && !value) {
-                    return Ok(false);
-                }
                 // JLS §15.12.2.2: an implicitly typed lambda is not
                 // pertinent to applicability. Check only syntactic shape.
                 if !self.exact() {
@@ -140,14 +202,9 @@ impl Shape {
             }
             Self::Reference(methods) => {
                 if !self.exact() {
-                    return Ok(methods.iter().any(|m| {
-                        arity == m.params.len() || m.varargs && arity + 1 >= m.params.len()
-                    }));
+                    return Ok(true);
                 }
                 let m = &methods[0];
-                if arity != m.params.len() {
-                    return Ok(false);
-                }
                 symbols.with_sam_bounds(&sam.bounds, |symbols| {
                     for (actual, expected) in sam.parameters.iter().zip(&m.params) {
                         if !symbols.convertible(actual, expected, at)? {
@@ -163,12 +220,23 @@ impl Shape {
                     Ok(void || symbols.convertible(&m.result, &sam.result, at)?)
                 })
             }
-            Self::Conditional | Self::Argument(_) => Ok(true),
+            Self::Argument(Some(ty)) => symbols.convertible(ty, target, at),
+            Self::Argument(None) => Ok(true),
         }
     }
 }
 
 impl<'s> Body<'s, '_, '_> {
+    pub(super) fn ordinary_bound(&mut self, expr: E<'s>) -> Result<Option<Ty>> {
+        Ok(match self.standalone(expr, &[])? {
+            None | Some(Ty::Null | Ty::Void) => None,
+            Some(ty) => Some(match ty.wrapper() {
+                Some(wrapper) => Ty::Class(wrapper.into()),
+                None => ty,
+            }),
+        })
+    }
+
     pub(super) fn argument_shape(&mut self, mut expr: E<'s>) -> Result<Shape> {
         while let E::ParenthesizedExpression(p) = expr {
             expr = p.expression().at(p.syntax())?;
@@ -176,10 +244,31 @@ impl<'s> Body<'s, '_, '_> {
         Ok(match expr {
             E::LambdaExpression(l) => self.lambda_shape(l)?,
             E::MethodReferenceExpression(r) => self.reference_shape(r)?,
-            E::ConditionalExpression(_) | E::SwitchExpression(_)
-                if crate::expression::functional_operand(expr) =>
-            {
-                Shape::Conditional
+            E::ConditionalExpression(_) | E::SwitchExpression(_) if functional_operand(expr) => {
+                // Flatten once, before probing any overload. Nested result
+                // expressions receive the same functional target.
+                let mut results = vec![];
+                let mut pending = vec![expr];
+                let mut switch = false;
+                while let Some(child) = pending.pop() {
+                    let at = child.syntax();
+                    match child {
+                        E::ParenthesizedExpression(p) => pending.push(p.expression().at(at)?),
+                        E::ConditionalExpression(c) => {
+                            pending.push(c.else_expression().at(at)?);
+                            pending.push(c.then_expression().at(at)?);
+                        }
+                        E::SwitchExpression(s) => {
+                            switch = true;
+                            switch_results(s.body().at(at)?, |e| {
+                                pending.push(e);
+                                false
+                            });
+                        }
+                        _ => results.push(self.argument_shape(child)?),
+                    }
+                }
+                Shape::Alternatives { results, switch }
             }
             _ => Shape::Argument(self.standalone(expr, &[])?),
         })
@@ -220,7 +309,11 @@ impl<'s> Body<'s, '_, '_> {
                             || r.target().is_some_and(|t| t.kind() == K::NewKw.to_raw()))
                     {
                         let sam = self.symbols.functional(open, r.syntax())?;
-                        constrain_result(&sam.result, &method.result, bindings);
+                        // A constructor result is only a lower bound. In
+                        // BiFunction<U,T,T> the input can require a wider T.
+                        if !sam.parameters.contains(&sam.result) {
+                            constrain_result(&sam.result, &method.result, bindings);
+                        }
                     }
                     Ok(shape.inputs())
                 }
@@ -279,6 +372,38 @@ impl<'s> Body<'s, '_, '_> {
                 Ok((self.class.unit.text(p.name().at(at)?), ty))
             })
             .collect()
+    }
+
+    /// When only one method is in play, the result of a later lambda
+    /// can constrain an earlier inexact method reference (§18.5.2).
+    /// Probe an expression body only if its type is independent of the
+    /// unknown inputs. Null slots leave the remaining constraints open.
+    pub(crate) fn lambda_hint(
+        &mut self,
+        lambda: j::LambdaExpression<'s>,
+        formal: &Ty,
+    ) -> Result<Option<Ty>> {
+        let at = lambda.syntax();
+        let Some(expr) = lambda.body().and_then(|b| E::cast(b.syntax())) else {
+            return Ok(None);
+        };
+        let sam = self.symbols.functional(formal, at)?;
+        if !matches!(sam.result, Ty::Variable(..)) || sam.parameters.contains(&sam.result) {
+            return Ok(None);
+        }
+        let Some(slot) = formal.arguments().iter().position(|arg| *arg == sam.result) else {
+            return Ok(None);
+        };
+        let bindings = self.lambda_bindings(lambda)?;
+        let Some(value) = self.standalone(expr, &bindings)? else {
+            return Ok(None);
+        };
+        if matches!(value, Ty::Void | Ty::Null) {
+            return Ok(None);
+        }
+        let mut args = vec![Ty::Null; formal.arguments().len()];
+        args[slot] = value.wrapper().map_or(value, |w| Ty::Class(w.into()));
+        Ok(Some(Ty::Applied(formal.class_name().at(at)?.into(), args)))
     }
 
     fn lambda_shape(&mut self, l: j::LambdaExpression<'s>) -> Result<Shape> {
@@ -443,7 +568,25 @@ impl<'s> Body<'s, '_, '_> {
         receiver: Node<'s>,
     ) -> Result<(Ty, bool)> {
         let at = r.syntax();
-        let probe = if let Some(ty) = self.reference_variable(receiver)? {
+        // A constructor qualifier is a type even when represented as
+        // field accesses. Resolve the whole name without evaluating it.
+        let probe = if r.target().is_some_and(|t| t.kind() == K::NewKw.to_raw())
+            && let Some(mut expr) = E::cast(receiver)
+        {
+            let mut names = vec![];
+            while let E::FieldAccessExpression(f) = expr {
+                names.push(self.class.unit.text(f.name().at(at)?));
+                expr = f.receiver().at(at)?;
+            }
+            let E::NameExpression(head) = expr else {
+                return Err(unsupported(at, "constructor reference qualifier"));
+            };
+            names.push(self.class.unit.text(head.identifier().at(at)?));
+            names.reverse();
+            self.symbols
+                .resolve(self.class.unit, &names.join("/"), at)?
+                .map(|name| (Ty::Class(name), true))
+        } else if let Some(ty) = self.reference_variable(receiver)? {
             Some((ty, true))
         } else {
             self.probe_receiver(receiver, &[])?

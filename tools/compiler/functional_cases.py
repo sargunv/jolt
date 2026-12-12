@@ -10,6 +10,8 @@ def functional_cases():
     yield from serialization_cases()
     yield from generic_sam_cases()
     yield from early_capture_cases()
+    yield from conditional_cases()
+    yield from input_inference_cases()
     yield program(
         "functional-typed-parameters",
         """
@@ -248,6 +250,155 @@ def functional_cases():
             + """); }
             """,
         )
+
+
+def input_inference_cases():
+    yield program(
+        "functional-input-constructor",
+        """
+        build(Tree.Node::new, "x", new Tree.Leaf());
+        """,
+        """
+        interface Tree {
+            record Node(String label, Tree child) implements Tree {}
+            record Leaf() implements Tree {}
+        }
+        static <A, T> void build(java.util.function.BiFunction<A, T, T> fn, A a, T t) {
+            System.out.println(fn.apply(a, t));
+        }
+        """,
+    )
+    yield program(
+        "functional-input-cycle",
+        """
+        apply(s -> s, s -> s, "abc");
+        apply(s -> s, s -> s, 42);
+        """,
+        """
+        static <T, R> void apply(java.util.function.Function<T, R> f,
+                                 java.util.function.Function<R, T> g, R r) {
+            System.out.println(f.apply(g.apply(r)));
+        }
+        """,
+    )
+    yield invalid(
+        "functional-input-cycle-implicit",
+        "cant.resolve.location.args",
+        """
+        <T, R> void apply(java.util.function.Function<T, R> f,
+                          java.util.function.Function<R, T> g, R r) {}
+        void test() { apply(x -> x.trim(), x -> x, "abc"); }
+        """,
+    )
+    yield program(
+        "functional-input-boxing",
+        """
+        use(Main::print, 42L);
+        Main.<Integer>use(Main::print, 42);
+        use(i -> print(i), 42);
+        """,
+        """
+        static void print(long i) { System.out.println(i); }
+        static <T> void use(java.util.function.Consumer<T> f, T n) { f.accept(n); }
+        """,
+    )
+    for order, args in [("first", "Bad::print, 1"), ("last", "1, Bad::print")]:
+        params = (
+            "java.util.function.Consumer<T> f, T n"
+            if order == "first"
+            else "T n, java.util.function.Consumer<T> f"
+        )
+        yield invalid(
+            "functional-input-boxing-" + order,
+            "cant.apply.symbol",
+            f"""
+            static void print(long i) {{}}
+            <T> void use({params}) {{}}
+            void test() {{ use({args}); }}
+            """,
+        )
+
+
+def conditional_cases():
+    yield program(
+        "functional-conditional-specificity",
+        """
+        boolean b = args.length == 0;
+        pick((b ? receiver()::length : b ? (() -> 1) : ("abc"::length)));
+        pick(!b ? receiver()::length : () -> 42);
+        pick(b ? Main::boxed : () -> boxed());
+        """,
+        """
+        static String receiver() { System.out.println("receiver"); return "abcd"; }
+        static Integer boxed() { return 12; }
+        static void pick(java.util.function.Supplier<Integer> s) {
+            System.out.println("boxed " + s.get());
+        }
+        static void pick(java.util.function.IntSupplier s) {
+            System.out.println("primitive " + s.getAsInt());
+        }
+        """,
+    )
+    yield program(
+        "functional-conditional-applicability",
+        """
+        boolean b = args.length == 0;
+        pick(b ? () -> 7 : "abc"::length);
+        pick(b ? Main::new : () -> new Main());
+        pick(switch (args.length) {
+            case 0 -> () -> 42;
+            default -> { yield "abc"::length; }
+        });
+        """,
+        """
+        interface Get<T> { T get(); }
+        interface Text<T> extends Get<T> {}
+        static <T> void pick(Get<T> s) { System.out.println(s.get().getClass().getName()); }
+        static <T extends String> void pick(Text<T> s) { System.out.println("text"); }
+        """,
+    )
+    yield program(
+        "functional-conditional-later-argument",
+        """
+        boolean b = args.length == 0;
+        use(b ? Main::print : Main::print, "text");
+        use(b ? id(b ? Main::print : Main::print) : Main::print, 42);
+        use(b ? s -> print(s) : Main::print, "inferred");
+        """,
+        """
+        static void print(String s) { System.out.println("String " + s); }
+        static void print(Integer i) { System.out.println("Integer " + i); }
+        static <T> T id(T value) { return value; }
+        static <T> void use(java.util.function.Consumer<T> action, T arg) { action.accept(arg); }
+        """,
+    )
+    for name, expr in [
+        ("mixed", "b ? () -> 1 : Bad::boxed"),
+        ("inexact", "b ? () -> 1 : Bad::overloaded"),
+        ("null", "b ? () -> 1 : null"),
+        ("switch", "switch (n) { case 0 -> () -> 1; default -> () -> 2; }"),
+    ]:
+        yield invalid(
+            "functional-conditional-ambiguous-" + name,
+            "ref.ambiguous",
+            """
+            static Integer boxed() { return 1; }
+            static int overloaded() { return 1; }
+            static int overloaded(String s) { return 2; }
+            void pick(java.util.function.Supplier<Integer> s) {}
+            void pick(java.util.function.IntSupplier s) {}
+            """
+            + f"void test(boolean b, int n) {{ pick({expr}); }}",
+        )
+    yield invalid(
+        "functional-conditional-arity",
+        "cant.apply.symbols",
+        """
+        void pick(Runnable r) {}
+        void pick(java.util.function.Consumer<String> c) {}
+        void test(boolean b) { pick(b ? () -> {} : x -> {}); }
+        """,
+    )
 
 
 def generic_sam_cases():

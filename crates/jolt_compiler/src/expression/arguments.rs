@@ -1,0 +1,415 @@
+//! Argument evaluation and conversion. Lower a trailing chain of implicit
+//! calls iteratively. Each call evaluates its earlier arguments in source
+//! order, supplies the final argument's target, then resumes in reverse
+//! order for overload selection. The parser bounds pending calls to its
+//! expression nesting limit, independently of the Rust worker stack.
+
+use super::{Receiver, convert_arguments, functional_operand};
+use crate::{
+    Node, Required, Result,
+    body::Body,
+    generics::Inference,
+    item,
+    symbols::{Invocation, MethodLookup, Phase, Resolved, Symbols},
+    types::Ty,
+};
+use jolt_classfile::{Code, access};
+use jolt_java_syntax as j;
+use jolt_syntax::AstNode;
+
+struct Arguments {
+    types: Vec<Ty>,
+    fragments: Vec<Code>,
+    phase: Phase,
+}
+
+struct Implicit<'s> {
+    name: &'s str,
+    args: Option<j::ArgumentList<'s>>,
+    at: Node<'s>,
+}
+
+type Tail<'s> = Option<(Implicit<'s>, Option<Ty>)>;
+
+/// Substitution can double the size of a type at each call, e.g. when
+/// T becomes Pair<T, T>. Bound each type passed to the next step in
+/// either direction, independently of the call chain's source depth.
+fn check_chain_type(ty: &Ty, at: Node<'_>) -> Result<()> {
+    fn fits(ty: &Ty, depth: usize, remaining: &mut usize) -> bool {
+        if depth == 0 || *remaining == 0 {
+            return false;
+        }
+        *remaining -= 1;
+        match ty {
+            Ty::Array(inner) | Ty::Super(inner) | Ty::Extends(inner) => {
+                fits(inner, depth - 1, remaining)
+            }
+            Ty::Applied(..) | Ty::Inner(..) => ty
+                .enclosing_type()
+                .into_iter()
+                .chain(ty.arguments())
+                .all(|child| fits(child, depth - 1, remaining)),
+            _ => true,
+        }
+    }
+    if fits(ty, 64, &mut 4096) {
+        Ok(())
+    } else {
+        Err(crate::unsupported(
+            at,
+            "nested invocation type expansion exceeds compiler limit",
+        ))
+    }
+}
+
+impl<'s> Body<'s, '_, '_> {
+    fn implicit_invocation(&mut self, arg: j::Expression<'s>) -> Result<Option<Implicit<'s>>> {
+        let j::Expression::MethodInvocationExpression(call) = arg else {
+            return Ok(None);
+        };
+        let at = call.syntax();
+        let Some(j::MethodInvocationFormSyntax::UnqualifiedMethodInvocation(u)) = call.form()
+        else {
+            return Ok(None);
+        };
+        if u.type_arguments().is_some() {
+            return Ok(None);
+        }
+        let name = self
+            .class
+            .unit
+            .text(u.name().at(at)?.element().first_token().at(at)?);
+        if !matches!(
+            self.symbols
+                .lexical_method(self.class.unit, &self.class.name, name, at)?,
+            Receiver::Implicit
+        ) {
+            return Ok(None);
+        }
+        Ok(Some(Implicit {
+            name,
+            args: u.arguments(),
+            at,
+        }))
+    }
+
+    /// Later invariant arguments may fix the target of the first poly
+    /// operand. Probe each sibling once without evaluating an expression
+    /// or speculatively lowering an invocation. Unknowns supply no bound.
+    pub(super) fn parameterized_operands(
+        &mut self,
+        sig: &str,
+        expressions: &[j::Expression<'s>],
+    ) -> Vec<Ty> {
+        let mut hints = Vec::new();
+        let Some(parameters) = Symbols::invariant_parameters(sig) else {
+            return hints;
+        };
+        for ((i, &expr), formal) in expressions.iter().enumerate().skip(1).zip(parameters) {
+            if formal
+                .arguments()
+                .iter()
+                .any(|arg| matches!(arg, Ty::Variable(..)))
+                && let Ok(Some(ty)) = self.invariant_operand(expr, &formal)
+                && !ty.arguments().is_empty()
+                && ty
+                    .arguments()
+                    .iter()
+                    .all(|t| !matches!(t, Ty::Wildcard | Ty::Super(_) | Ty::Extends(_)))
+            {
+                hints.resize(i, Ty::Null);
+                hints.push(ty);
+            }
+        }
+        hints
+    }
+
+    /// A unary method with the same parameter and result shape, e.g.
+    /// Set<T> copy(Set<T>), propagates invariant arguments from the leaf.
+    /// Stop on a branch, diamond or competing overload. No argument of
+    /// such a chain is itself a later sibling, so probes never recurse.
+    fn invariant_operand(
+        &mut self,
+        mut expr: j::Expression<'s>,
+        formal: &Ty,
+    ) -> Result<Option<Ty>> {
+        use j::Expression as E;
+        let mut projections = Vec::new();
+        let mut actual = loop {
+            let at = expr.syntax();
+            match expr {
+                E::ParenthesizedExpression(p) => expr = p.expression().at(at)?,
+                E::LambdaExpression(l) if projections.is_empty() => {
+                    return self.lambda_hint(l, formal);
+                }
+                E::NameExpression(n) => {
+                    let name = self.class.unit.text(n.identifier().at(at)?);
+                    let Some(local) = self.locals.iter().rev().find(|l| l.name == name) else {
+                        return Ok(None);
+                    };
+                    break local.ty.clone();
+                }
+                E::ObjectCreationExpression(o)
+                    if o.qualifier().is_none() && o.body().is_none() && !super::uses_diamond(o) =>
+                {
+                    let ty = j::Type::cast(o.r#type().at(at)?.syntax()).at(at)?;
+                    break self.symbols.ty(self.class.unit, ty)?;
+                }
+                E::CastExpression(c) => {
+                    break self.symbols.ty(self.class.unit, c.r#type().at(at)?)?;
+                }
+                E::MethodInvocationExpression(_) => {
+                    let Some(call) = self.implicit_invocation(expr)? else {
+                        return Ok(None);
+                    };
+                    let Some(args) = call.args.and_then(j::ArgumentList::arguments) else {
+                        return Ok(None);
+                    };
+                    let mut args = args.elements().filter_map(item);
+                    let (Some(child), None) = (args.next(), args.next()) else {
+                        return Ok(None);
+                    };
+                    let mut projection = None;
+                    for candidate in self.symbols.candidates(
+                        MethodLookup::Type(&self.class.name),
+                        call.name,
+                        at,
+                    )? {
+                        let (params, ret) = Ty::method(&candidate.member.descriptor, at)?;
+                        if candidate.member.access & access::VARARGS != 0 {
+                            return Ok(None);
+                        }
+                        if params.len() != 1 {
+                            continue;
+                        }
+                        let Some((input, output)) = candidate
+                            .member
+                            .signature
+                            .as_deref()
+                            .and_then(|sig| sig.split_once('('))
+                            .and_then(|(_, s)| s.split_once(')'))
+                        else {
+                            return Ok(None);
+                        };
+                        if projection.is_some()
+                            || !input.starts_with('L')
+                            || !input.contains('<')
+                            || output.split('^').next() != Some(input)
+                        {
+                            return Ok(None);
+                        }
+                        projection = Some(ret.class_name().at(at)?.to_owned());
+                    }
+                    let Some(owner) = projection else {
+                        return Ok(None);
+                    };
+                    projections.push(owner);
+                    expr = child;
+                }
+                _ => return Ok(None),
+            }
+        };
+        for owner in projections.into_iter().rev() {
+            if actual.class_name() != Some(&owner) {
+                let Some(projected) = self.symbols.supertype(&actual, &owner, expr.syntax())?
+                else {
+                    return Ok(None);
+                };
+                actual = projected;
+            }
+        }
+        Ok(Some(actual))
+    }
+
+    pub(crate) fn arguments(
+        &mut self,
+        lookup: MethodLookup<'_>,
+        name: &str,
+        args: Option<j::ArgumentList<'s>>,
+        site: Inference<'_>,
+        at: Node<'s>,
+    ) -> Result<(Resolved, Code, Ty)> {
+        let (mut operands, tail) = self.evaluate_arguments(lookup, name, args, site, at)?;
+        if tail.is_some() {
+            self.trailing_calls(tail, &mut operands)?;
+        }
+        self.finish_arguments(lookup, name, operands, site, at)
+    }
+
+    fn trailing_calls(&mut self, mut tail: Tail<'s>, outer: &mut Arguments) -> Result<()> {
+        let owner = &self.class.name;
+        let lookup = MethodLookup::Type(owner);
+        let receiver = self.symbols.implicit_arguments(owner);
+        let enclosing = self.symbols.implicit_owner(owner);
+        let context = Inference {
+            receiver: &receiver,
+            enclosing: enclosing.as_ref(),
+            ..Inference::default()
+        };
+        let mut pending = Vec::new();
+        while let Some((call, target)) = tail {
+            if let Some(ty) = &target {
+                check_chain_type(ty, call.at)?;
+            }
+            let site = Inference {
+                target: target.as_ref(),
+                ..context
+            };
+            let (arguments, next) =
+                self.evaluate_arguments(lookup, call.name, call.args, site, call.at)?;
+            pending.push((call, target, arguments));
+            tail = next;
+        }
+        while let Some((call, target, arguments)) = pending.pop() {
+            let site = Inference {
+                target: target.as_ref(),
+                ..context
+            };
+            let resolved = self.finish_arguments(lookup, call.name, arguments, site, call.at)?;
+            let previous = std::mem::take(&mut self.code);
+            let result =
+                self.emit_call(&Receiver::Implicit, lookup, resolved, site.target, call.at)?;
+            check_chain_type(&result.ty, call.at)?;
+            let parent = pending.last_mut().map_or(&mut *outer, |(_, _, args)| args);
+            parent.types.push(result.ty);
+            parent
+                .fragments
+                .push(std::mem::replace(&mut self.code, previous));
+        }
+        Ok(())
+    }
+
+    fn evaluate_arguments(
+        &mut self,
+        lookup: MethodLookup<'_>,
+        name: &str,
+        args: Option<j::ArgumentList<'s>>,
+        site: Inference<'_>,
+        at: Node<'s>,
+    ) -> Result<(Arguments, Tail<'s>)> {
+        let expressions: Vec<_> = args
+            .and_then(j::ArgumentList::arguments)
+            .into_iter()
+            .flat_map(j::ExpressionList::elements)
+            .filter_map(item)
+            .collect();
+        let mut types = Vec::with_capacity(expressions.len());
+        let mut fragments = Vec::with_capacity(expressions.len());
+        let mut targets = None;
+        let mut phase = Phase::Strict;
+        let mut tail = None;
+        for &expr in &expressions {
+            let mut arg = expr;
+            while let j::Expression::ParenthesizedExpression(p) = arg {
+                arg = p.expression().at(p.syntax())?;
+            }
+            let outer = std::mem::take(&mut self.code);
+            let ty = if functional_operand(arg) {
+                let selected = match &mut targets {
+                    Some(targets) => targets,
+                    None => targets.insert(self.functional_targets(
+                        lookup,
+                        name,
+                        &expressions,
+                        &types,
+                        Inference {
+                            functional: true,
+                            ..site
+                        },
+                        at,
+                    )?),
+                };
+                let target = selected.target(types.len());
+                let mut actual = self.functional_argument(arg, target)?;
+                selected.refine(types.len(), arg, &mut actual);
+                actual
+            } else if matches!(
+                arg,
+                j::Expression::MethodInvocationExpression(_)
+                    | j::Expression::ObjectCreationExpression(_)
+                    | j::Expression::ConditionalExpression(_)
+                    | j::Expression::SwitchExpression(_)
+            ) {
+                let nested = Inference {
+                    prior: &types,
+                    ..site
+                };
+                let target = self.argument_target(lookup, name, &expressions, arg, nested, at)?;
+                if types.len() + 1 == expressions.len()
+                    && let Some(call) = self.implicit_invocation(arg)?
+                {
+                    self.code = outer;
+                    tail = Some((call, target));
+                    break;
+                }
+                let (ty, first) = self.poly_argument(arg, target)?;
+                phase = phase.max(first);
+                ty
+            } else {
+                self.expr(arg)?
+            };
+            types.push(ty);
+            fragments.push(std::mem::replace(&mut self.code, outer));
+        }
+        Ok((
+            Arguments {
+                types,
+                fragments,
+                phase,
+            },
+            tail,
+        ))
+    }
+
+    fn finish_arguments(
+        &mut self,
+        lookup: MethodLookup<'_>,
+        name: &str,
+        Arguments {
+            types,
+            fragments,
+            phase,
+        }: Arguments,
+        site: Inference<'_>,
+        at: Node<'s>,
+    ) -> Result<(Resolved, Code, Ty)> {
+        let owner = lookup.owner(at)?;
+        let invocation = Invocation {
+            args: &types,
+            receiver: site.receiver,
+            first: phase,
+        };
+        let (call, thrown) =
+            self.symbols
+                .with_argument_bounds(self.class.unit, &types, at, |symbols| {
+                    let mut call =
+                        symbols.overload(&self.class.name, lookup, name, invocation, at)?;
+                    let thrown = symbols.specialize_call(owner, &mut call, site, &types, at)?;
+                    Ok((call, thrown))
+                })?;
+        let crate::symbols::Call {
+            method,
+            params,
+            ret,
+            spread,
+        } = call;
+        if !method.member.exceptions.is_empty() || !thrown.is_empty() {
+            let receiver = Ty::Applied(owner.to_owned(), site.receiver.to_vec());
+            for exception in self.symbols.effective_throws(
+                &receiver,
+                &method.owner,
+                &method.member,
+                thrown,
+                at,
+            )? {
+                self.check_throw(&exception, at)?;
+            }
+        }
+        if let Some((_, component)) = &spread {
+            self.symbols
+                .check_reference_access(self.class.unit, component, at)?;
+        }
+        let code = convert_arguments(fragments, types, params, spread, at)?;
+        Ok((method, code, ret))
+    }
+}

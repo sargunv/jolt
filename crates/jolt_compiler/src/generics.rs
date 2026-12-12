@@ -14,8 +14,11 @@ use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
 use std::{collections::HashMap, sync::Arc};
 
+mod functional;
 mod inference;
 mod lub;
+
+pub(super) use functional::FunctionalTargets;
 
 impl Ty {
     pub(super) fn signature(&self) -> String {
@@ -122,11 +125,9 @@ impl Ty {
     pub(super) fn infer_lambda_result(&self, target: &Ty) -> bool {
         self.class_name() == Some("java/lang/Object")
             || self.has_open_argument()
-            || self.exception_bound()
-                && target
-                    .arguments()
-                    .iter()
-                    .any(|arg| matches!(arg, Ty::Extends(_)))
+            || matches!(self, Ty::Class(_)) && target.arguments().iter().any(|arg| {
+                matches!(arg, Ty::Extends(bound) if **bound == *self || self.exception_bound())
+            })
     }
 
     pub(super) fn enclosing_type(&self) -> Option<&Self> {
@@ -315,7 +316,13 @@ struct Signature<'a> {
 #[derive(PartialEq, Eq)]
 enum ReadMode {
     Infer,
-    References(std::collections::HashSet<String>),
+    // A wildcard target contributes an inequality. Resolve an exact
+    // occurrence of the same variable first (JLS §18.2.3).
+    Target(Vec<(String, Ty)>),
+    References {
+        names: std::collections::HashSet<String>,
+        dependent: bool,
+    },
     Constraints {
         upper: Vec<(String, Ty)>,
         lower: Vec<(String, Ty)>,
@@ -349,6 +356,20 @@ impl<'a> Signature<'a> {
                 .map(|(name, _)| name)
                 .collect(),
         )
+    }
+
+    /// The interface parameter returned directly by a SAM, e.g. slot
+    /// one in Function<A, R>. A method variable may shadow that name.
+    fn result_slot(mut self, method: &Member) -> Option<usize> {
+        let sig = method.signature.as_deref()?.strip_prefix('(')?;
+        let (inputs, result) = sig.split_once(")T")?;
+        let (variable, _) = result.split_once(';')?;
+        // An implicitly typed lambda cannot use its body to infer
+        // its own parameter type during applicability (§15.12.2.2).
+        if inputs.contains(&format!("T{variable};")) {
+            return None;
+        }
+        self.parameters()?.iter().position(|&name| name == variable)
     }
 
     /// Bind all method variables before reading any bounds. JLS §8.4.4
@@ -418,6 +439,13 @@ impl<'a> Signature<'a> {
                     bounds.clear();
                     self.mode = ReadMode::Ground { dependent: false };
                 }
+                // Only a dependent bound can be recursive. An independent
+                // intersection already has its final identity.
+                if let ReadMode::References { dependent, .. } = &mut self.mode
+                    && !std::mem::take(dependent)
+                {
+                    bounds.clear();
+                }
                 names.push((name, bounds));
             }
         }
@@ -481,6 +509,11 @@ impl<'a> Signature<'a> {
         let (tag, rest) = self.rest.split_at_checked(1)?;
         self.rest = rest;
         let hint = match (&mut self.mode, tag, hint) {
+            (ReadMode::Target(ranges), "T", Some(Ty::Super(bound) | Ty::Extends(bound))) => {
+                let (name, _) = self.rest.split_once(';')?;
+                ranges.push((name.into(), *bound.clone()));
+                None
+            }
             (ReadMode::Constraints { lower, .. }, "+", arg) => {
                 if let Some(arg) = arg
                     && *arg != Ty::Null
@@ -519,7 +552,8 @@ impl<'a> Signature<'a> {
                 }
                 let (var, rest) = self.rest.split_once(';')?;
                 self.rest = rest;
-                if let ReadMode::References(names) = &mut self.mode {
+                if let ReadMode::References { names, dependent } = &mut self.mode {
+                    *dependent = true;
                     names.insert(var.to_owned());
                 }
                 // An abrupt or null-only lambda leaves its SAM result
@@ -832,6 +866,9 @@ pub(super) struct Inference<'a> {
     pub explicit: &'a [Ty],
     /// Already attributed operands constrain the target of a later poly expression.
     pub prior: &'a [Ty],
+    /// Parameterized operands known before lowering the first argument.
+    /// Null supplies no constraint for an unknown expression.
+    pub hints: &'a [Ty],
     pub diamond: bool,
     pub functional: bool,
 }
@@ -1083,7 +1120,6 @@ impl Symbols<'_> {
     ) -> Result<Ty> {
         let mut args = vec![];
         let sig = self.get(owner, at)?.signature.as_deref().at(at)?;
-        let mut intersections = vec![];
         let mut free = Vec::new();
         for ((name, bounds), constraint) in Signature::new(sig)
             .declarations()
@@ -1097,15 +1133,11 @@ impl Symbols<'_> {
                 constraint.clone()
             } else if let Some(actual) = bindings.get(name) {
                 actual.clone()
-            } else if bounds.len() > 1 && bounds.iter().all(|b| b.class_name().is_some()) {
-                intersections.push((args.len(), bounds));
-                Ty::Wildcard
             } else {
-                let first = bounds.into_iter().next().at(at)?;
-                if !first.arguments().is_empty() {
+                if bounds.len() > 1 || bounds.iter().any(|bound| !bound.arguments().is_empty()) {
                     free.push(args.len());
                 }
-                first
+                bounds.into_iter().next().at(at)?
             };
             args.push(ty);
         }
@@ -1126,9 +1158,6 @@ impl Symbols<'_> {
             for (i, name) in free.into_iter().zip(slots) {
                 args[i] = substitutions.remove(&name).at(at)?;
             }
-        }
-        for (index, bounds) in intersections {
-            args[index] = self.intersection(bounds);
         }
         let ty = Ty::Applied(owner.into(), args);
         self.validate_arguments(&ty, at)?;
@@ -1262,7 +1291,13 @@ impl Symbols<'_> {
             while !output.eat(')') {
                 output.read(None, 0).ok_or_else(failed)?;
             }
+            output.mode = ReadMode::Target(Vec::new());
             output.read(Some(target), 0).ok_or_else(failed)?;
+            if let ReadMode::Target(ranges) = output.mode {
+                for (name, bound) in ranges {
+                    output.bindings.entry(name).or_insert(bound);
+                }
+            }
             for (name, bounds) in &variables {
                 if let Some(value) = output.bindings.remove(*name) {
                     // A target List<?> supplies no element constraint on
@@ -1287,6 +1322,35 @@ impl Symbols<'_> {
         Ok((reader, variables))
     }
 
+    /// Invariant type arguments in later parameters can supply equality
+    /// constraints before the first poly expression has a type. A direct
+    /// T or ? extends T contributes a lower bound and cannot pin T alone.
+    pub(super) fn invariant_parameters(sig: &str) -> Option<Vec<Ty>> {
+        let mut input = Signature::new(sig);
+        for (name, bounds) in input.declarations()? {
+            let owner = bounds.first()?.class_name()?;
+            input
+                .bindings
+                .insert(name.into(), Ty::Variable(name.into(), owner.into()));
+        }
+        if !input.eat('(') || !input.rest.starts_with('L') {
+            return None;
+        }
+        let first = input.read(None, 0)?;
+        if !first
+            .arguments()
+            .iter()
+            .any(|a| matches!(a, Ty::Variable(..)))
+        {
+            return None;
+        }
+        let mut parameters = Vec::new();
+        while !input.eat(')') {
+            parameters.push(input.read(None, 0)?);
+        }
+        Some(parameters)
+    }
+
     pub(super) fn parameter_target(
         &mut self,
         owner: &str,
@@ -1298,8 +1362,13 @@ impl Symbols<'_> {
         let (mut reader, variables) = self.method_signature(owner, sig, site, at)?;
         // Expanded varargs may provide more operands than declared parameters.
         let prior = &site.prior[..site.prior.len().min(index)];
-        if !prior.is_empty() && site.explicit.is_empty() && !variables.is_empty() {
-            self.constrain_arguments(&mut reader, &variables, prior, Vec::new(), at)?;
+        let known = if site.hints.is_empty() {
+            prior
+        } else {
+            site.hints
+        };
+        if !known.is_empty() && site.explicit.is_empty() && !variables.is_empty() {
+            self.constrain_arguments(&mut reader, &variables, known, Vec::new(), at)?;
         }
         // As in final invocation inference, read the actual operands after
         // collecting constraints. A lower bound from ? extends T supplies
@@ -1310,6 +1379,26 @@ impl Symbols<'_> {
             reader.read(prior.get(i), 0).ok_or_else(failed)?;
         }
         self.incorporate_bounds(&mut reader, &variables, sig, at)?;
+        // For U extends T, a later operand that constrains T supplies
+        // an upper bound for the earlier Consumer<U>. Substitute once,
+        // after equality constraints, without guessing a lower bound.
+        let variables = if !site.hints.is_empty() && variables.len() > 1 {
+            let parameters = std::mem::replace(&mut reader.rest, sig);
+            let resolved = reader.declarations().ok_or_else(failed)?;
+            reader.rest = parameters;
+            resolved
+        } else {
+            variables
+        };
+        let result = if site.functional
+            && variables
+                .iter()
+                .any(|(name, _)| !reader.bindings.contains_key(*name))
+        {
+            self.functional_result(reader.rest, &variables, &reader.bindings, at)?
+        } else {
+            None
+        };
         for (name, bounds) in variables {
             let bounds_len = bounds.len();
             if bounds_len > 1 {
@@ -1323,13 +1412,9 @@ impl Symbols<'_> {
                 continue;
             }
             if let Some(first) = bounds.into_iter().next() {
-                // A poly argument may still supply checked exception
-                // constraints (JLS §18.2.5). Keep this upper bound open.
-                let bound = if bounds_len == 1
-                    && matches!(
-                        first.class_name(),
-                        Some("java/lang/Exception" | "java/lang/Throwable")
-                    ) {
+                // A functional argument can supply result and checked
+                // exception constraints (JLS §§18.2.1 and 18.2.5).
+                let bound = if first.exception_bound() {
                     let variable = format!("T{name};");
                     let parameters = inputs.split_once(')').at(at)?.0;
                     if parameters.matches(&variable).take(2).count() > 1 {
@@ -1349,7 +1434,13 @@ impl Symbols<'_> {
                 reader.bindings.entry(name.to_owned()).or_insert(bound);
             }
         }
-        reader.read(None, 0).ok_or_else(failed)
+        let mut target = reader.read(None, 0).ok_or_else(failed)?;
+        if let (Some((index, result)), Ty::Applied(_, args)) = (result, &mut target)
+            && let Some(slot) = args.get_mut(index)
+        {
+            *slot = result;
+        }
+        Ok(target)
     }
 
     /// Diamond makes the class's unbound variables available for
@@ -1377,19 +1468,26 @@ impl Symbols<'_> {
         Ok(Some(format!("{formals}{sig}")))
     }
 
-    /// A reference can constrain a nested argument such as T in
-    /// `IntFunction<T[]>` or `Supplier<List<T>>`. Keep concrete constraints
-    /// from the invocation target and from previous operands.
+    /// Reopen the same T in an ordinary parameter and a functional one,
+    /// including nested slots such as `IntFunction<T[]>`. Keep concrete
+    /// constraints from the invocation target and previous operands.
     pub(super) fn open_functional_parameter(sig: &str, index: usize, target: &Ty) -> Option<Ty> {
-        let Ty::Applied(name, args) = target else {
-            return None;
-        };
-        if !args.iter().any(|arg| {
-            matches!(arg, Ty::Array(_) | Ty::Applied(..) | Ty::Super(_))
-                || arg.class_name() == Some("java/lang/Object")
-        }) {
+        if target.class_name() != Some("java/lang/Object")
+            && !target.arguments().iter().any(|arg| {
+                matches!(arg, Ty::Array(_) | Ty::Applied(..) | Ty::Super(_))
+                    || arg.class_name() == Some("java/lang/Object")
+            })
+        {
             return None;
         }
+        let mut open = target.clone();
+        open.substitute_functional(&Self::functional_formal(sig, index)?, None);
+        (open != *target).then_some(open)
+    }
+
+    /// Preserve inference variables even when another argument has supplied
+    /// a lower bound. An exact method reference can impose an upper bound.
+    pub(super) fn functional_formal(sig: &str, index: usize) -> Option<Ty> {
         let mut reader = Signature::new(sig);
         for (var, bounds) in reader.declarations()? {
             if let [Ty::Class(bound)] = bounds.as_slice()
@@ -1407,15 +1505,7 @@ impl Symbols<'_> {
         for _ in 0..index {
             reader.read(None, 0)?;
         }
-        let Ty::Applied(owner, formals) = reader.read(None, 0)? else {
-            return None;
-        };
-        if owner != *name {
-            return None;
-        }
-        let mut open = target.clone();
-        open.substitute_functional(&Ty::Applied(owner, formals), None);
-        (open != *target).then_some(open)
+        reader.read(None, 0)
     }
 
     /// Read types fixed by the receiver and explicit method arguments.
@@ -1759,12 +1849,6 @@ impl Symbols<'_> {
         let Ty::Applied(owner, args) = target else {
             return Ok(None);
         };
-        let Some((_, ret)) = method.signature.as_deref().and_then(|s| s.split_once(")T")) else {
-            return Ok(None);
-        };
-        let Some((var, _)) = ret.split_once(';') else {
-            return Ok(None);
-        };
         let class = self.get(owner, at)?;
         if !class
             .methods
@@ -1776,8 +1860,7 @@ impl Symbols<'_> {
         let Some(index) = class
             .signature
             .as_deref()
-            .and_then(|s| Signature::new(s).parameters())
-            .and_then(|names| names.iter().position(|&name| name == var))
+            .and_then(|s| Signature::new(s).result_slot(method))
         else {
             return Ok(None);
         };

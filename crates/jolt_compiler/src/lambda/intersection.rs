@@ -2,8 +2,15 @@
 //! Its abstract contract can depend on defaults supplied by another bound.
 use super::Functional;
 use crate::{
-    Node, Required, Result, body::Body, error, expression::functional_operand, item,
-    symbols::Symbols, types::Ty, unsupported,
+    Node, Required, Result,
+    body::Body,
+    error,
+    expression::functional_operand,
+    item,
+    symbols::Symbols,
+    types::Ty,
+    unsupported,
+    validate::{erased_parameters, same_parameters},
 };
 use jolt_classfile::{Kind, TypeTarget, access};
 use jolt_java_syntax as j;
@@ -143,9 +150,16 @@ impl Symbols<'_> {
             if let Some(current) = &mut selected {
                 let thrown =
                     self.intersect_throws(&current.throws, &candidate.throws, &mut budget, at)?;
-                if candidate.result == current.result
-                    || self.assignable(&current.result, &candidate.result, at)?
-                {
+                // A raw subsignature overrides a parameterized method.
+                // Only compare covariant results among declarations
+                // with equivalent parameter types (§9.9).
+                let keep = if same_parameters(&current.parameters, &candidate.parameters) {
+                    candidate.result == current.result
+                        || self.assignable(&current.result, &candidate.result, at)?
+                } else {
+                    erased_parameters(&current.parameters)
+                };
+                if keep {
                     current.throws = thrown;
                     continue;
                 }

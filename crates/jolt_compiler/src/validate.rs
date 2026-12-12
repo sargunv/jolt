@@ -391,8 +391,17 @@ pub(super) fn same_parameter(a: &Ty, b: &Ty) -> bool {
     }
 }
 
-fn same_parameters(a: &[Ty], b: &[Ty]) -> bool {
+pub(super) fn same_parameters(a: &[Ty], b: &[Ty]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_parameter(x, y))
+}
+
+pub(super) fn erased_parameters(params: &[Ty]) -> bool {
+    params.iter().all(|mut t| {
+        while let Ty::Array(component) = t {
+            t = component;
+        }
+        t.kind() != Kind::Ref || matches!(t, Ty::Class(_))
+    })
 }
 
 /// The erased descriptor alone cannot distinguish `List<String>` from
@@ -402,10 +411,8 @@ fn compatible_parameters(child: &Inherited, parent: &Inherited) -> bool {
         return parent.generic_key.as_ref() == Some(key);
     }
     match (&child.specialized, &parent.specialized) {
-        (Some((a, _)), Some((b, _))) => {
-            same_parameters(a, b) || a.iter().all(|t| t.signature() == t.descriptor())
-        }
-        (Some((a, _)), None) => a.iter().all(|t| t.signature() == t.descriptor()),
+        (Some((a, _)), Some((b, _))) => same_parameters(a, b) || erased_parameters(a),
+        (Some((a, _)), None) => erased_parameters(a),
         _ => true,
     }
 }
@@ -472,6 +479,33 @@ impl Symbols<'_> {
                 right.clone()
             },
         )
+    }
+
+    /// Resolve two independent upper bounds of a free result variable
+    /// (§§18.3.1, 18.4). Class bounds must be comparable. Two paths to a
+    /// generic interface must agree on its arguments. Unlike a source cast,
+    /// this need not have a non-null inhabitant.
+    pub(super) fn result_intersection(
+        &mut self,
+        target: &Ty,
+        declared: &Ty,
+        at: Node<'_>,
+    ) -> Result<Ty> {
+        if self.assignable(declared, target, at)? {
+            return Ok(declared.clone());
+        }
+        if self.get(target.class_name().at(at)?, at)?.access & a::INTERFACE == 0
+            && self.get(declared.class_name().at(at)?, at)?.access & a::INTERFACE == 0
+        {
+            return Err(error(
+                at,
+                format!("incompatible upper bounds {target} and {declared}"),
+            ));
+        }
+        // Invocation lowering must cast the erased result to its target.
+        let bounds = vec![target.clone(), declared.clone()];
+        Declaration::inherited(None, self, bounds.clone(), at)?;
+        Ok(self.intersection(bounds))
     }
 
     /// JLS §§4.9 and 9.8. Group methods by substituted source parameters.

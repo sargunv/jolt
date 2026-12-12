@@ -11,7 +11,7 @@ use crate::{
     body::Body,
     error,
     expression::functional_operand,
-    generics::Inference,
+    generics::{FunctionalTargets, Inference},
     symbols::{MethodLookup, Phase, Symbols},
     types::Ty,
     unsupported,
@@ -33,9 +33,9 @@ struct Choice {
 impl Choice {
     /// Exact inputs constrain every occurrence of a method variable, including
     /// a supplier or implicitly typed lambda elsewhere in the same invocation.
-    fn targets(mut self) -> Vec<Ty> {
+    fn targets(mut self) -> FunctionalTargets {
         let Some(sig) = self.generic.as_deref().filter(|_| !self.inputs.is_empty()) else {
-            return self.params;
+            return FunctionalTargets::new(self.params, self.generic);
         };
         for (i, param) in self.params.iter_mut().enumerate() {
             let Some(open) = Symbols::open_functional_parameter(sig, i, param) else {
@@ -43,7 +43,7 @@ impl Choice {
             };
             param.substitute_functional(&open, Some(&self.inputs));
         }
-        self.params
+        FunctionalTargets::new(self.params, self.generic)
     }
 }
 
@@ -123,17 +123,27 @@ impl Symbols<'_> {
 }
 
 impl<'s> Body<'s, '_, '_> {
-    // A unique target needs no overload probes. Only direct type
-    // variables may need a constraint from an explicit input.
+    // A unique target needs no overload probes. Infer its inputs before
+    // lowering the first functional expression, regardless of source order.
     fn unique_target(
         &mut self,
         mut choice: Choice,
         expressions: &[j::Expression<'s>],
+        first: usize,
         at: Node<'_>,
-    ) -> Result<Vec<Ty>> {
+    ) -> Result<FunctionalTargets> {
         if let Some(sig) = &choice.generic {
+            let mut lower = HashMap::new();
             for (i, (ty, &expr)) in choice.params.iter_mut().zip(expressions).enumerate() {
-                let Some(open) = Symbols::open_functional_parameter(sig, i, ty) else {
+                let formal = if first > 0
+                    && matches!(expr, j::Expression::MethodReferenceExpression(_))
+                    && ty.arguments().iter().any(|arg| arg.primitive().is_some())
+                {
+                    Symbols::functional_formal(sig, i).filter(|p| p.class_name() == ty.class_name())
+                } else {
+                    Symbols::open_functional_parameter(sig, i, ty)
+                };
+                let Some(open) = formal else {
                     continue;
                 };
                 // Class<T> pins T by equality even if its class literal
@@ -148,6 +158,18 @@ impl<'s> Body<'s, '_, '_> {
                         _ => Ty::Class(actual.wrapper().unwrap_or("java/lang/Void").into()),
                     };
                     choice.inputs.insert(name.clone(), actual);
+                } else if let Ty::Variable(name, _) = open {
+                    // g(Consumer<T>, T) may need the later T before an
+                    // inexact reference in the first argument can resolve.
+                    if i > first
+                        && let Some(actual) = self.ordinary_bound(expr)?
+                    {
+                        let bound = match lower.get(&name) {
+                            Some(prev) => self.symbols.join_reference(prev, &actual, at)?,
+                            None => actual,
+                        };
+                        lower.insert(name, bound);
+                    }
                 } else if functional_operand(expr)
                     && let Some(inputs) = self.exact_inputs(expr, &open, &mut choice.inputs)?
                 {
@@ -155,8 +177,49 @@ impl<'s> Body<'s, '_, '_> {
                         .infer_inputs(inputs, &open, ty, &mut choice.inputs, at)?;
                 }
             }
+            if !lower.is_empty() {
+                self.later_inputs(&mut choice, expressions, lower, at)?;
+            }
         }
         Ok(choice.targets())
+    }
+
+    /// Resolve input variables in source order (§18.5.2.2). A variable
+    /// first encountered as an output can still widen when that lambda
+    /// is checked, e.g. R in (Function<T,R>, Function<R,T>, R).
+    fn later_inputs(
+        &mut self,
+        choice: &mut Choice,
+        expressions: &[j::Expression<'s>],
+        mut lower: HashMap<String, Ty>,
+        at: Node<'_>,
+    ) -> Result<()> {
+        let sig = choice.generic.as_deref().at(at)?;
+        for (i, (ty, &expr)) in choice.params.iter().zip(expressions).enumerate() {
+            if !functional_operand(expr) || !matches!(ty, Ty::Applied(..)) {
+                continue;
+            }
+            let Some(formal) =
+                Symbols::functional_formal(sig, i).filter(|p| p.class_name() == ty.class_name())
+            else {
+                continue;
+            };
+            let sam = self.symbols.functional(&formal, at)?;
+            for input in sam.parameters {
+                if let Ty::Variable(name, _) = input
+                    && let Some(actual) = lower.remove(&name)
+                {
+                    choice.inputs.entry(name).or_insert(actual);
+                }
+            }
+            if let Ty::Variable(name, _) = sam.result {
+                lower.remove(&name);
+            }
+            if lower.is_empty() {
+                break;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn functional_targets(
@@ -167,7 +230,7 @@ impl<'s> Body<'s, '_, '_> {
         prior: &[Ty],
         site: Inference<'_>,
         at: Node<'_>,
-    ) -> Result<Vec<Ty>> {
+    ) -> Result<FunctionalTargets> {
         let mut choices = self.symbols.potential_targets(
             &self.class.name,
             lookup,
@@ -186,7 +249,7 @@ impl<'s> Body<'s, '_, '_> {
             return Err(missing());
         }
         if choices.len() == 1 {
-            return self.unique_target(choices.pop().at(at)?, expressions, at);
+            return self.unique_target(choices.pop().at(at)?, expressions, prior.len(), at);
         }
         let mut shapes = vec![];
         for (i, &expr) in expressions.iter().enumerate() {
@@ -280,15 +343,19 @@ impl Symbols<'_> {
             let Ty::Variable(name, _) = formal else {
                 continue;
             };
-            if actual.kind() != Kind::Ref {
-                continue;
-            }
+            // For an inference variable, compatibility with a primitive
+            // input is reduced to its wrapper (§18.2.2). Widening after
+            // unboxing is available only once the target is fixed.
+            let primitive = actual.wrapper();
+            let actual = primitive.map_or(actual, |w| Ty::Class(w.into()));
             for (arg, source) in args.iter_mut().zip(open.arguments()) {
                 let (source, arg) = match (source, arg) {
                     (Ty::Super(s), Ty::Super(a)) => (&**s, &mut **a),
                     pair => pair,
                 };
-                if source == formal && matches!(arg, Ty::Class(n) if n=="java/lang/Object") {
+                if source == formal
+                    && (primitive.is_some() || matches!(arg, Ty::Class(n) if n=="java/lang/Object"))
+                {
                     arg.clone_from(&actual);
                     bindings
                         .entry(name.clone())

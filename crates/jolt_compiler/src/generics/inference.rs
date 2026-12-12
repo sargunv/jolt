@@ -310,17 +310,22 @@ impl Symbols<'_> {
         at: Node<'_>,
     ) -> Result<()> {
         let mut input = Signature::new(sig);
-        input.mode = ReadMode::References(std::collections::HashSet::new());
+        input.mode = ReadMode::References {
+            names: std::collections::HashSet::new(),
+            dependent: false,
+        };
         let declarations = input.declarations().at(at)?;
-        let ReadMode::References(references) = std::mem::replace(&mut input.mode, ReadMode::Infer)
+        let ReadMode::References {
+            names: references, ..
+        } = std::mem::replace(&mut input.mode, ReadMode::Infer)
         else {
             unreachable!()
         };
         let mut slots: HashMap<_, _> = free.iter().map(|s| (s.as_str(), None)).collect();
         for (name, bounds) in declarations {
             if let Some(slot) = slots.get_mut(name)
-                && let [first] = &bounds[..]
-                && !first.arguments().is_empty()
+                && let Some(first) = bounds.first()
+                && bounds.iter().any(|bound| !bound.arguments().is_empty())
                 && references.contains(name)
             {
                 let id = self.captures.fresh();
@@ -339,10 +344,11 @@ impl Symbols<'_> {
             if let Some(slot) = slots.remove(name) {
                 if let Some(id) = slot {
                     self.captures.wildcard_bounds.insert(id, bounds.into());
-                } else if let [first] = &bounds[..]
-                    && !first.arguments().is_empty()
+                } else if (bounds.len() > 1
+                    || bounds.iter().any(|bound| !bound.arguments().is_empty()))
+                    && bounds.iter().all(|bound| bound.class_name().is_some())
                 {
-                    bindings.insert(name.into(), first.clone());
+                    bindings.insert(name.into(), self.intersection(bounds));
                 }
             }
         }
@@ -377,11 +383,23 @@ impl Symbols<'_> {
         let parameterized = sig
             .split_once('(')
             .is_some_and(|(header, _)| header.matches('<').nth(1).is_some());
+        let result_name = reader
+            .rest
+            .strip_prefix('T')
+            .and_then(|s| s.split_once(';'))
+            .map(|(name, _)| name);
         for (name, bounds) in variables {
             if reader.bindings.contains_key(name) {
                 continue;
             }
-            if reader.rest.contains(&format!("^T{name};"))
+            if result_name == Some(name)
+                && !parameterized
+                && let Some(target @ Ty::Class(_)) = target
+                && let [declared @ Ty::Class(_)] = &bounds[..]
+            {
+                let result = self.result_intersection(target, declared, at)?;
+                reader.bindings.insert(name.to_owned(), result);
+            } else if reader.rest.contains(&format!("^T{name};"))
                 && bounds.iter().all(|t| {
                     matches!(
                         t.class_name(),
@@ -396,6 +414,9 @@ impl Symbols<'_> {
                     Ty::Class("java/lang/RuntimeException".into()),
                 );
             } else if bounds.len() > 1 && bounds.iter().all(|b| b.class_name().is_some()) {
+                if parameterized {
+                    free.push(name.to_owned());
+                }
                 reader
                     .bindings
                     .insert(name.to_owned(), self.intersection(bounds));

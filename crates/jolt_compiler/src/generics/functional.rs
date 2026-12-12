@@ -1,0 +1,193 @@
+//! Functional operands contribute constraints after overload selection (JLS §18.2.1).
+use super::{Signature, Variables};
+use crate::{Node, Required, Result, item, symbols::Symbols, types::Ty};
+use jolt_java_syntax as j;
+use std::collections::HashMap;
+
+impl Signature<'_> {
+    fn open_variables(&mut self, variables: &Variables<'_>, open: impl Fn(&str) -> bool) {
+        for (name, bounds) in variables {
+            if let [bound] = &bounds[..]
+                && let Some(owner) = bound.class_name()
+                && open(name)
+            {
+                self.bindings.insert(
+                    (*name).into(),
+                    Ty::Variable(format!("#inv:{name}"), owner.into()),
+                );
+            }
+        }
+    }
+}
+
+/// Keep the selected overload fixed. A lambda result can still constrain
+/// inputs of later operands, e.g. `compose(x -> x.items(), s -> s.count())`.
+/// Walk each parameter once, without re-attributing any expression.
+pub(crate) struct FunctionalTargets {
+    params: Vec<Ty>,
+    formals: Vec<Ty>,
+    bindings: HashMap<String, Ty>,
+}
+
+impl FunctionalTargets {
+    pub(crate) fn new(params: Vec<Ty>, sig: Option<String>) -> Self {
+        let mut formals = vec![];
+        // A lone direct producer needs no propagation table.
+        let shared = |(i, ty): (usize, &Ty)| {
+            let later = i + 1 < params.len();
+            ty.arguments()
+                .iter()
+                .any(|arg| matches!(arg, Ty::Extends(t) if later || t.has_open_argument()))
+        };
+        if let Some(sig) = sig
+            && params.iter().enumerate().any(shared)
+        {
+            let mut reader = Signature::new(&sig);
+            if let Some(vars) = reader.declarations()
+                && reader.eat('(')
+            {
+                reader.open_variables(&vars, |_| true);
+                while !reader.eat(')') {
+                    let Some(formal) = reader.read(None, 0) else {
+                        break;
+                    };
+                    formals.push(formal);
+                }
+            }
+        }
+        Self {
+            params,
+            formals,
+            bindings: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn target(&self, i: usize) -> Ty {
+        let mut target = self.params[i].clone();
+        self.apply(i, &mut target);
+        target
+    }
+
+    fn apply(&self, i: usize, target: &mut Ty) {
+        if self.bindings.is_empty() {
+            return;
+        }
+        if let (Some(formal), Ty::Applied(_, args)) = (self.formals.get(i), target) {
+            for (arg, pattern) in args.iter_mut().zip(formal.arguments()) {
+                if let Ty::Variable(name, bound) = pattern
+                    && matches!(arg, Ty::Class(owner) if owner == bound)
+                    && let Some(ty) = self.bindings.get(name)
+                {
+                    arg.clone_from(ty);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn refine(&mut self, i: usize, arg: j::Expression<'_>, actual: &mut Ty) {
+        let Some(formal) = self.formals.get(i) else {
+            return;
+        };
+        let mut correlated = false;
+        for ((pattern, original), value) in formal
+            .arguments()
+            .iter()
+            .zip(self.params[i].arguments())
+            .zip(actual.arguments())
+        {
+            if !matches!(original, Ty::Extends(_)) || *value == Ty::Null {
+                continue;
+            }
+            match pattern {
+                Ty::Variable(name, _) => {
+                    self.bindings
+                        .entry(name.clone())
+                        .or_insert_with(|| value.clone());
+                }
+                Ty::Applied(owner, nested) if value.class_name() == Some(owner) => {
+                    for (key, val) in nested.iter().zip(value.arguments()) {
+                        if let Ty::Variable(name, _) = key {
+                            self.bindings
+                                .entry(name.clone())
+                                .or_insert_with(|| val.clone());
+                            correlated = true;
+                        }
+                    }
+                }
+                _ => (),
+            }
+        }
+        // An invariant result can also fix the implicitly typed input of
+        // Function<T, Supplier<T>>. A written parameter is an equality.
+        if correlated
+            && let j::Expression::LambdaExpression(lambda) = arg
+            && lambda
+                .parameters()
+                .is_some_and(|ps| ps.elements().filter_map(item).all(|p| p.r#type().is_none()))
+        {
+            self.apply(i, actual);
+        }
+    }
+}
+
+impl Symbols<'_> {
+    /// Open the SAM result alone. For Function<A, Supplier<R>>, the
+    /// result has type Supplier<? extends Object> until a return
+    /// expression supplies R. Its input A keeps its exact binding.
+    pub(super) fn functional_result(
+        &mut self,
+        parameter: &str,
+        variables: &Variables<'_>,
+        bindings: &HashMap<String, Ty>,
+        at: Node<'_>,
+    ) -> Result<Option<(usize, Ty)>> {
+        if !parameter.starts_with('L') {
+            return Ok(None);
+        }
+        let mut reader = Signature::new(parameter);
+        reader.open_variables(variables, |name| !bindings.contains_key(name));
+        let Ty::Applied(owner, args) = reader.read(None, 0).at(at)? else {
+            return Ok(None);
+        };
+        let class = self.get(&owner, at)?;
+        let Some(signature) = class.signature.as_deref() else {
+            return Ok(None);
+        };
+        let Some(index) = class
+            .methods
+            .iter()
+            .filter(|m| m.access & jolt_classfile::access::ABSTRACT != 0)
+            .find_map(|m| Signature::new(signature).result_slot(m))
+        else {
+            return Ok(None);
+        };
+        let Some(result) = args.get(index) else {
+            return Ok(None);
+        };
+        let later = reader.rest.split_once(')').at(at)?.0;
+        let shared = |name: &str| later.contains(&format!("T{name};"));
+        if let Ty::Variable(name, bound) = result
+            && let Some(var) = name.strip_prefix("#inv:")
+            && (bound == "java/lang/Object" || shared(var))
+            && args.iter().filter(|arg| *arg == result).count() == 1
+        {
+            return Ok(Some((
+                index,
+                Ty::Extends(Box::new(Ty::Class(bound.clone()))),
+            )));
+        }
+        // An invariant nested result may fix its own implicit input.
+        // Keep the original contextual target if a later operand also
+        // consumes that nested variable and can impose an equality.
+        if let Ty::Applied(container, nested) = result
+            && let [Ty::Variable(name, bound)] = &nested[..]
+            && bound == "java/lang/Object"
+            && name.strip_prefix("#inv:").is_some_and(|n| !shared(n))
+        {
+            let slot = Ty::Extends(Box::new(Ty::Class(bound.clone())));
+            let open = Ty::Applied(container.clone(), vec![slot]);
+            return Ok(Some((index, Ty::Extends(Box::new(open)))));
+        }
+        Ok(None)
+    }
+}

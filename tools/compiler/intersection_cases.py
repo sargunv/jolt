@@ -4,6 +4,61 @@ from cases import invalid, program
 
 
 def intersection_cases():
+    yield from nested_invocations()
+    yield program(
+        "intersection-inferred-recursive",
+        """
+        System.out.println(box().get());
+        System.out.println(new Queue<>().isEmpty());
+        System.out.println(alternate() == null);
+        """,
+        """
+        interface Tag {}
+        static class Box<T extends Comparable<?>> {
+            T get() { return null; }
+        }
+        static <T extends Comparable<T> & Tag> Box<T> box() { return new Box<>(); }
+        static <T extends Tag & Comparable<T>> T alternate() { return null; }
+        static class Queue<T extends Comparable<T> & Tag> {
+            T first;
+            boolean isEmpty() { return first == null; }
+        }
+        """,
+    )
+    yield invalid(
+        "intersection-inferred-write",
+        "cant.apply.symbol",
+        """
+        interface Tag {}
+        static class Box<T> { void put(T v) {} }
+        static <T extends Comparable<T> & Tag> Box<T> box() { return null; }
+        void test() { box().put("unrelated"); }
+        """,
+    )
+    yield program(
+        "intersection-collector-equality",
+        """
+        java.util.List<Number> values = java.util.List.of(1, 2, 3).stream()
+            .collect(java.util.stream.Collectors.toList());
+        values.add(0.5);
+        System.out.println(values);
+        Pair<? super Integer, java.util.List<Number>> pair = make();
+        System.out.println(pair);
+        """,
+        """
+        static class Pair<X, Y> {}
+        static <T> Pair<T, java.util.List<T>> make() { return null; }
+        """,
+    )
+    yield invalid(
+        "intersection-collector-conflict",
+        "prob.found.req",
+        """
+        static class Pair<X, Y> {}
+        static <T> Pair<T, java.util.List<T>> make() { return null; }
+        Pair<? super String, java.util.List<Number>> value = make();
+        """,
+    )
     yield program(
         "intersection-cast",
         """
@@ -189,3 +244,75 @@ def intersection_cases():
             "interface A {} interface B {} interface F { void f(int x); } "
             + body,
         )
+
+
+def nested_invocations():
+    declarations = """
+    static class Box<T> {
+        T value;
+        Box() {}
+        Box(T v) { value = v; }
+    }
+    static <T> Box<T> copy(Box<T> x) { System.out.print("c"); return x; }
+    static <T extends Number> T copy() { return null; }
+    static <T> T choose(Box<T> a, Box<T> b) { return b.value; }
+    """
+    yield program(
+        "intersection-nested-invariant",
+        """
+        System.out.println(choose(copy(copy(new Box<>())),
+            copy(copy(new Box<String>("yes")))).length());
+        Box<String> later = new Box<>("later");
+        System.out.println(choose(copy(new Box<>()), later).toUpperCase());
+        """,
+        declarations,
+    )
+    yield program(
+        "intersection-nested-projection",
+        """
+        System.out.println(join(keep(new java.util.ArrayList<>()),
+            keep(new java.util.ArrayList<String>(java.util.List.of("x")))).length());
+        """,
+        """
+        static <T> java.util.List<T> keep(java.util.List<T> value) { return value; }
+        static <T> T join(java.util.List<T> a, java.util.List<T> b) { return b.get(0); }
+        """,
+    )
+    yield invalid(
+        "intersection-nested-conflict",
+        "cant.apply.symbol",
+        declarations
+        + """
+        Object bad() { return choose(copy(new Box<Integer>(1)), copy(new Box<String>("s"))); }
+        """,
+    )
+    chain = "combine(mark(), " * 50 + "leaf()" + ")" * 50
+    yield program(
+        "intersection-nested-order",
+        "System.out.println(new Main().test());",
+        f"""
+        int count;
+        Integer mark() {{ return ++count; }}
+        Integer leaf() {{ return count; }}
+        <T> T combine(T first, T second) {{ System.out.println(first); return second; }}
+        Integer test() {{ return {chain}; }}
+        """,
+    )
+    yield invalid(
+        "intersection-nested-throws",
+        "unreported.exception.need.to.catch.or.throw",
+        """
+        int read() throws Exception { return 1; }
+        int wrap(int n) { return n; }
+        int bad() { return wrap(wrap(read())); }
+        """,
+    )
+    yield invalid(
+        "intersection-nested-uninitialized",
+        "var.might.not.have.been.initialized",
+        """
+        int combine(int a, int b) { return b; }
+        int wrap(int n) { return n; }
+        int bad() { int n; return combine(n, wrap(n = 1)); }
+        """,
+    )

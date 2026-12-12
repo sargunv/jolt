@@ -5,6 +5,129 @@ from cases import Case, invalid, program
 
 def conformance():
     yield program(
+        "conformance-result-later-lambda",
+        """
+        route(wrap(Main::log), n -> "text");
+        route(wrap(Main::log), n -> 42);
+        indirect(identity(Main::log), n -> "dependent");
+        """,
+        """
+        static void log(Integer value) { System.out.println(value + 1); }
+        static void log(String value) { System.out.println(value.toUpperCase()); }
+        static <A> java.util.function.Consumer<A> wrap(java.util.function.Consumer<A> c) {
+            return c;
+        }
+        static <A> A identity(A x) { return x; }
+        static <T> void route(java.util.function.Consumer<T> c,
+                              java.util.function.Function<Integer, T> make) {
+            c.accept(make.apply(0));
+        }
+        static <R, S extends R> void indirect(java.util.function.Consumer<S> c,
+                                              java.util.function.Function<Integer, R> make) {
+            System.out.println(make.apply(1));
+        }
+        """,
+    )
+    yield invalid(
+        "conformance-result-later-mismatch",
+        "prob.found.req",
+        """
+        static void log(String x) {}
+        static void log(Integer x) {}
+        <T> T identity(T t) { return t; }
+        <T> void use(java.util.function.Consumer<T> sink, java.util.function.Supplier<T> f) {}
+        void probe() { use(identity(Bad::log), () -> true); }
+        """,
+    )
+    yield program(
+        "conformance-result-projected",
+        """
+        System.out.println(read(make(new Both())));
+        try {
+            Other result = make(new Marker() {});
+            System.out.println(result);
+        } catch (ClassCastException expected) {
+            System.out.println("checked");
+        }
+        """,
+        """
+        interface Marker {}
+        interface Other { int n(); }
+        static class Both implements Marker, Other {
+            public int n() { return 42; }
+        }
+        @SuppressWarnings("unchecked")
+        static <T extends Marker> T make(Marker m) { return (T) m; }
+        static int read(Other x) { return x.n(); }
+        static int read(int x) { return x; }
+        """,
+    )
+    yield program(
+        "conformance-result-intersection",
+        """
+        Final target = value();
+        System.out.println(target == null);
+        consume(choose(new Box<Long>(), new Box<Integer>()));
+        """,
+        """
+        interface Tag {}
+        static final class Final {}
+        static <S extends Tag> S value() { return null; }
+        static class Box<T> {}
+        static <S> S choose(S x, S y) { return x; }
+        static <T extends Number & Comparable<?>,
+                S extends Number & Comparable<? extends T>> void consume(Box<S> x) {
+            System.out.println(x != null);
+        }
+        """,
+    )
+    yield invalid(
+        "conformance-result-input",
+        "ref.ambiguous",
+        """
+        interface Mapping<T> { T apply(T x); }
+        <T> T infer(Mapping<T> op) { return null; }
+        void use(String s) {}
+        void use(Integer n) {}
+        void test() { use(infer(x -> "value")); }
+        """,
+    )
+    for name, body in (
+        (
+            "class",
+            "static <T extends Number> T get() { return null; } String x = get();",
+        ),
+        (
+            "inherited",
+            """
+            interface Key<T> {}
+            interface A extends Key<String> {}
+            interface B extends Key<Integer> {}
+            <T extends A> T get() { return null; }
+            B x = get();
+            """,
+        ),
+        (
+            "fixed",
+            """
+            interface A {}
+            interface B {}
+            <T extends A> T id(T t) { return t; }
+            B x = id(new A() {});
+            """,
+        ),
+        (
+            "explicit",
+            """
+            interface A {}
+            interface B {}
+            <T extends A> T get() { return null; }
+            B x = this.<A>get();
+            """,
+        ),
+    ):
+        yield invalid("conformance-result-" + name, "prob.found.req", body)
+    yield program(
         "conformance-bridge-reordered-bounds",
         """
         Parent p = new Child();
@@ -712,6 +835,43 @@ def conformance():
             Op(long value) { n = value; }
             abstract long apply(int x);
         }
+        """,
+    )
+    yield program(
+        "conformance-enum-member-scope",
+        """
+        System.out.println(Mode.FAST.worker().read());
+        System.out.println(Mode.SLOW.worker().read());
+        """,
+        """
+        enum Mode {
+            FAST {
+                Worker worker() {
+                    return new Worker() { int read() { return step() + 1; } };
+                }
+            },
+            SLOW {
+                Worker worker() {
+                    return new Worker() { int read() { return step(); } };
+                }
+            };
+            abstract Worker worker();
+            private abstract class Worker {
+                int step() { return ordinal() * 10; }
+                abstract int read();
+            }
+        }
+        """,
+    )
+    yield program(
+        "conformance-enum-local-scope",
+        """
+        enum Status {
+            UP { Code code() { return new Code(42); } };
+            abstract Code code();
+            record Code(int number) {}
+        }
+        System.out.println(Status.UP.code().number());
         """,
     )
     yield program(
