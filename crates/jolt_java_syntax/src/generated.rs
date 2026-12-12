@@ -6543,6 +6543,7 @@ fn is_expression(kind: JavaSyntaxKind) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AssignmentTargetSyntax<'a> {
+    ParenthesizedExpression(ParenthesizedExpression<'a>),
     NameExpression(NameExpression<'a>),
     FieldAccessExpression(FieldAccessExpression<'a>),
     ArrayAccessExpression(ArrayAccessExpression<'a>),
@@ -6553,11 +6554,18 @@ impl<'a> AstNode<'a> for AssignmentTargetSyntax<'a> {
     fn can_cast(kind: RawSyntaxKind) -> bool {
         matches!(
             K::from_raw(kind),
-            K::NameExpression | K::FieldAccessExpression | K::ArrayAccessExpression | K::Bogus
+            K::ParenthesizedExpression
+                | K::NameExpression
+                | K::FieldAccessExpression
+                | K::ArrayAccessExpression
+                | K::Bogus
         )
     }
     fn cast(node: SyntaxNode<'a>) -> Option<Self> {
         Some(match K::from_raw(node.kind()) {
+            K::ParenthesizedExpression => {
+                Self::ParenthesizedExpression(ParenthesizedExpression(node))
+            }
             K::NameExpression => Self::NameExpression(NameExpression(node)),
             K::FieldAccessExpression => Self::FieldAccessExpression(FieldAccessExpression(node)),
             K::ArrayAccessExpression => Self::ArrayAccessExpression(ArrayAccessExpression(node)),
@@ -6567,6 +6575,7 @@ impl<'a> AstNode<'a> for AssignmentTargetSyntax<'a> {
     }
     fn syntax(self) -> SyntaxNode<'a> {
         match self {
+            Self::ParenthesizedExpression(node) => node.syntax(),
             Self::NameExpression(node) => node.syntax(),
             Self::FieldAccessExpression(node) => node.syntax(),
             Self::ArrayAccessExpression(node) => node.syntax(),
@@ -6584,7 +6593,11 @@ impl<'a> AssignmentTargetSyntax<'a> {
 fn is_assignment_target_syntax(kind: JavaSyntaxKind) -> bool {
     matches!(
         kind,
-        K::NameExpression | K::FieldAccessExpression | K::ArrayAccessExpression | K::Bogus
+        K::ParenthesizedExpression
+            | K::NameExpression
+            | K::FieldAccessExpression
+            | K::ArrayAccessExpression
+            | K::Bogus
     )
 }
 

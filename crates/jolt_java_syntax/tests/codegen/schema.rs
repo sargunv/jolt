@@ -201,6 +201,7 @@ pub(crate) fn java() -> Schema {
             category(
                 "AssignmentTargetSyntax",
                 &[
+                    "ParenthesizedExpression",
                     "NameExpression",
                     "FieldAccessExpression",
                     "ArrayAccessExpression",

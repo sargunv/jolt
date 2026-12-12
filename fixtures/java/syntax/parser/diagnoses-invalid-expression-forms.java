@@ -5,7 +5,7 @@ class InvalidExpressions {
         new C()();
         1 = x;
         a + b = c;
-        (a) = b;
+        f() = b;
         new C;
         new C {};
         new int();

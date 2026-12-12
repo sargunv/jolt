@@ -175,9 +175,12 @@ impl Parser<'_> {
     pub(super) fn is_assignment_left_hand_side(kind: RawSyntaxKind) -> bool {
         matches!(
             JavaSyntaxKind::from_raw(kind),
+            // Parentheses preserve a variable expression (§15.8.5).
+            // Whether the operand denotes a variable requires attribution.
             JavaSyntaxKind::NameExpression
                 | JavaSyntaxKind::FieldAccessExpression
                 | JavaSyntaxKind::ArrayAccessExpression
+                | JavaSyntaxKind::ParenthesizedExpression
         )
     }
 

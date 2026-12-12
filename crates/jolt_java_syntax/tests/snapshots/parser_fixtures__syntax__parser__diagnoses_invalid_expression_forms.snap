@@ -10,7 +10,7 @@ class InvalidExpressions {
         new C()();
         1 = x;
         a + b = c;
-        (a) = b;
+        f() = b;
         new C;
         new C {};
         new int();
@@ -133,11 +133,14 @@ CompilationUnit
                   ExpressionStatement
                     AssignmentExpression
                       Bogus
-                        ParenthesizedExpression
-                          LParen "(" @ 152..153 leading=[Newline "\n", Whitespace "        "]
-                          NameExpression
-                            Identifier "a" @ 153..154
-                          RParen ")" @ 154..155 trailing=[Whitespace " "]
+                        MethodInvocationExpression
+                          UnqualifiedMethodInvocation
+                            NameExpression
+                              Identifier "f" @ 152..153 leading=[Newline "\n", Whitespace "        "]
+                            ArgumentList
+                              LParen "(" @ 153..154
+                              ExpressionList
+                              RParen ")" @ 154..155 trailing=[Whitespace " "]
                       Assign "=" @ 156..157 trailing=[Whitespace " "]
                       NameExpression
                         Identifier "b" @ 158..159
