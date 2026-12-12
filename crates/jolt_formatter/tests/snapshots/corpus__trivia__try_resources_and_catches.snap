@@ -6,7 +6,8 @@ formatted:
 class TryTrivia {
   void run() throws Exception {
     try (
-      /* JOLT-TRIVIA:try-open */ Resource first = open() /* JOLT-TRIVIA:resource-first */;
+      /* JOLT-TRIVIA:try-open */ Resource first =
+        open() /* JOLT-TRIVIA:resource-first */;
       Resource second = open() /* JOLT-TRIVIA:resource-second */
     ) {
       first.close();

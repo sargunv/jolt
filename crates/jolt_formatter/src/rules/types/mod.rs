@@ -28,6 +28,6 @@ pub(crate) use modifiers::{
 pub(crate) use names::{name, name_key, qualified_name, qualified_name_segment_node};
 pub(crate) use patterns::{component_pattern, match_all_pattern, record_pattern, type_pattern};
 pub(crate) use variables::{
-    formal_parameter, receiver_parameter, record_component, variable_declarator,
+    formal_parameter, initialized, receiver_parameter, record_component, variable_declarator,
     variable_declarator_list, variable_initializer,
 };

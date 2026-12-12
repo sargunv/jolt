@@ -11,7 +11,7 @@ use jolt_syntax::{AstNode, SyntaxElement};
 use crate::Formatter;
 use crate::helpers::lists::{joined, list_item, parenthesized};
 use crate::helpers::spaced;
-use crate::rules::types::inline_modifiers;
+use crate::rules::types::{initialized, inline_modifiers};
 
 /// `try {` … `} catch (…) {` … `} finally {` … `}`.
 pub(crate) fn try_statement<'a>(f: &mut Formatter<'a>, node: TryStatement<'a>) -> Doc {
@@ -116,8 +116,6 @@ pub(crate) fn resource<'a>(f: &mut Formatter<'a>, node: Resource<'a>) -> Doc {
     f.fmt_opt(node.value())
 }
 
-/// `modifiers Type name = initializer`; the initializer never breaks after
-/// `=`.
 pub(crate) fn resource_variable_declaration<'a>(
     f: &mut Formatter<'a>,
     node: ResourceVariableDeclaration<'a>,
@@ -126,20 +124,8 @@ pub(crate) fn resource_variable_declaration<'a>(
     let ty = f.element_opt(node.r#type().map(ResourceVariableType::element));
     let name = f.token_opt(node.name());
     let dimensions = f.fmt_opt(node.dimensions());
-    let assign = f.token_opt(node.assign());
-    let initializer = f.fmt_opt(node.initializer());
-    cat![
-        f;
-        modifiers,
-        ty,
-        Doc::SPACE,
-        name,
-        dimensions,
-        Doc::SPACE,
-        assign,
-        Doc::SPACE,
-        initializer,
-    ]
+    let left = cat![f; modifiers, ty, Doc::SPACE, name, dimensions];
+    initialized(f, left, node.assign(), node.initializer())
 }
 
 pub(crate) fn variable_access<'a>(f: &mut Formatter<'a>, node: VariableAccess<'a>) -> Doc {

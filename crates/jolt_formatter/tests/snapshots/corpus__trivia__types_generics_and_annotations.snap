@@ -4,7 +4,8 @@ expression: snapshot
 ---
 formatted:
 @Flag(
-  /* JOLT-TRIVIA:annotation-open */ value = "type" /* JOLT-TRIVIA:annotation-value */
+  /* JOLT-TRIVIA:annotation-open */ value =
+    "type" /* JOLT-TRIVIA:annotation-value */
 )
 class TypeTrivia<
   T /* JOLT-TRIVIA:type-param-name */ extends Comparable<

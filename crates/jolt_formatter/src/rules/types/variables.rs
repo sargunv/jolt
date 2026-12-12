@@ -103,15 +103,24 @@ pub(crate) fn variable_declarator<'a>(f: &mut Formatter<'a>, node: VariableDecla
     let name = f.token_opt(node.name());
     let dimensions = f.fmt_opt(node.dimensions());
     let left = cat![f; name, dimensions];
-    if node.assign().is_none() && node.initializer().is_none() {
+    initialized(f, left, node.assign(), node.initializer())
+}
+
+/// Local, field and resource declarations all hang the initializer after `=`.
+pub(crate) fn initialized<'a>(
+    f: &mut Formatter<'a>,
+    left: Doc,
+    assign: Option<SyntaxToken<'a>>,
+    initializer: Option<VariableInitializer<'a>>,
+) -> Doc {
+    if assign.is_none() && initializer.is_none() {
         return left;
     }
-    let initializer = node.initializer();
     let value = initializer
         .and_then(VariableInitializer::value)
         .map(AstNode::syntax);
     let right = f.fmt_opt(initializer);
-    assignment_like(f, left, node.assign(), value, right)
+    assignment_like(f, left, assign, value, right)
 }
 
 pub(crate) fn variable_initializer<'a>(

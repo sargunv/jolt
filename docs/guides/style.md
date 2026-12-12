@@ -225,6 +225,15 @@ synchronized native sealed non-sealed strictfp
 - Parameter modifiers (`final` and annotations) keep their order.
 - Element value arrays in annotations have a space inside the braces
   (`{ 1, 2 }`). An argument list that doesn't fit breaks like a call's.
+  A long named argument can break after `=`, like an [assignment](#assignment).
+
+```java
+@ImportConfig(
+  configurationClass =
+    TransactionalAnnotatedConfigClassesWithoutAtConfigurationTests.Config.class
+)
+class ServiceTest {}
+```
 
 ### Type declarations
 
@@ -543,11 +552,17 @@ try (
 ) {
   copy(input, output);
 }
+try (
+  AnnotationConfigApplicationContext context =
+    new AnnotationConfigApplicationContext(Config.class)
+) {
+  use(context);
+}
 ```
 
 - The resources stay on the `try` line if they fit. Otherwise they break like a
   list: `try (`, one resource per line, then `) {`. A `;` after the last
-  resource is removed.
+  resource is removed. Resource initializers wrap like [assignments](#assignment).
 - A `catch` parameter that doesn't fit breaks inside the parentheses, before
   each `|`.
 
