@@ -38,6 +38,7 @@ pub(super) struct Pool {
     pub(super) referenced: Vec<String>,
     strings: HashTable<Name>,
     names: Vec<Utf8>,
+    nested_names: Vec<String>,
     text: Vec<u8>,
     scratch: Vec<u8>,
     items: HashMap<Item, u16>,
@@ -58,6 +59,7 @@ struct Utf8 {
     start: usize,
     length: u16,
     index: u16,
+    nested: Option<u16>,
 }
 
 impl Utf8 {
@@ -98,6 +100,7 @@ impl Pool {
             referenced: Vec::new(),
             strings: HashTable::with_capacity(12),
             names: Vec::with_capacity(12),
+            nested_names: Vec::new(),
             text: Vec::with_capacity(128),
             scratch: Vec::new(),
             items: HashMap::with_capacity(12),
@@ -111,7 +114,7 @@ impl Pool {
     }
 
     pub(super) fn utf8(&mut self, text: &str) -> u16 {
-        let name = self.name(text);
+        let name = self.spelling(text);
         self.intern(Item::Utf8(name))
     }
 
@@ -120,7 +123,7 @@ impl Pool {
         self.intern(Item::Utf8(name))
     }
 
-    pub(super) fn name(&mut self, text: &str) -> Name {
+    fn spelling(&mut self, text: &str) -> Name {
         if text.is_ascii() && !text.as_bytes().contains(&0) {
             self.encoded(text.as_bytes())
         } else {
@@ -161,6 +164,7 @@ impl Pool {
             start: self.text.len(),
             length,
             index: 0,
+            nested: None,
         });
         self.text.extend_from_slice(text);
         entry.insert(Name(id));
@@ -208,6 +212,9 @@ impl Pool {
                 self.bytes.extend_from_slice(text.bytes(&self.text));
             }
             Item::Named(tag, name) => {
+                if matches!(tag, 7 | 16) {
+                    self.enter_inner(name, tag == 16);
+                }
                 self.bytes.push(tag);
                 self.reference(Item::Utf8(name));
             }
@@ -221,6 +228,7 @@ impl Pool {
                 self.reference(Item::Member(member));
             }
             Item::NameAndType(name, descriptor) => {
+                self.enter_inner(descriptor, true);
                 self.bytes.push(12);
                 self.reference(Item::Utf8(name));
                 self.reference(Item::Utf8(descriptor));
@@ -255,21 +263,34 @@ impl Pool {
                 Item::Bits64(6, 0x7ff8_0000_0000_0000_u64.to_be_bytes())
             }
             Constant::Double(double) => Item::Bits64(6, double.to_be_bytes()),
-            Constant::String(text) => Item::Named(8, self.name(text)),
+            Constant::String(text) => Item::Named(8, self.spelling(text)),
             Constant::Utf16(units) => Item::Named(8, self.modified(units.iter().copied())),
         };
         self.intern(key)
     }
 
-    // A binary name can contain '$' even at top level. Only the symbol
-    // table can confirm a declaring class and the source-level simple name.
-    fn reference_type(&mut self, name: &str) {
-        if name.contains('$') {
-            if name.starts_with('[') {
-                self.refer_descriptor(name);
-            } else {
-                self.referenced.push(name.into());
-            }
+    // Bootstrap arguments and stack-map types can be named long before
+    // they get a constant pool entry. Retain the original UTF-8 spelling
+    // only for possible nested types, once per interned name.
+    pub(super) fn name(&mut self, text: &str) -> Name {
+        let name = self.spelling(text);
+        let entry = &mut self.names[usize::from(name.0)];
+        if entry.nested.is_none() && text.contains('$') {
+            entry.nested = u16::try_from(self.nested_names.len()).ok();
+            self.nested_names.push(text.into());
+        }
+        name
+    }
+
+    fn enter_inner(&mut self, name: Name, descriptor: bool) {
+        let Some(i) = self.names[usize::from(name.0)].nested else {
+            return;
+        };
+        let text = std::mem::take(&mut self.nested_names[usize::from(i)]);
+        if descriptor || text.starts_with('[') {
+            self.refer_descriptor(&text);
+        } else if !text.is_empty() {
+            self.referenced.push(text);
         }
     }
 
@@ -291,7 +312,6 @@ impl Pool {
     }
 
     pub(super) fn class(&mut self, name: &str) -> u16 {
-        self.reference_type(name);
         let name = self.name(name);
         self.named_class(name)
     }
@@ -301,22 +321,20 @@ impl Pool {
     }
 
     pub(super) fn module(&mut self, name: &str) -> u16 {
-        let name = self.name(name);
+        let name = self.spelling(name);
         self.intern(Item::Named(19, name))
     }
 
     pub(super) fn package(&mut self, name: &str) -> u16 {
-        let name = self.name(name);
+        let name = self.spelling(name);
         self.intern(Item::Named(20, name))
     }
 
     fn member_key(&mut self, tag: u8, owner: &str, name: &str, descriptor: &str) -> Member {
-        self.reference_type(owner);
-        self.refer_descriptor(descriptor);
         Member {
             tag,
             owner: self.name(owner),
-            name: self.name(name),
+            name: self.spelling(name),
             descriptor: self.name(descriptor),
         }
     }
@@ -327,7 +345,7 @@ impl Pool {
     }
 
     pub(super) fn name_and_type(&mut self, name: &str, descriptor: &str) -> u16 {
-        let name = self.name(name);
+        let name = self.spelling(name);
         let descriptor = self.name(descriptor);
         self.intern(Item::NameAndType(name, descriptor))
     }
@@ -335,21 +353,15 @@ impl Pool {
     fn bootstrap_argument(&mut self, arg: &BootstrapArg) -> Item {
         match arg {
             BootstrapArg::Int(value) => Item::Bits32(3, value.to_be_bytes()),
-            BootstrapArg::Class(name) => {
-                self.reference_type(name);
-                Item::Named(7, self.name(name))
-            }
-            BootstrapArg::String(text) => Item::Named(8, self.name(text)),
+            BootstrapArg::Class(name) => Item::Named(7, self.name(name)),
+            BootstrapArg::String(text) => Item::Named(8, self.spelling(text)),
             BootstrapArg::Utf16(units) => Item::Named(8, self.modified(units.iter().copied())),
             BootstrapArg::GetField {
                 owner,
                 name,
                 descriptor,
             } => Item::Handle(1, self.member_key(9, owner, name, descriptor)),
-            BootstrapArg::MethodType(signature) => {
-                self.refer_descriptor(signature);
-                Item::Named(16, self.name(signature))
-            }
+            BootstrapArg::MethodType(signature) => Item::Named(16, self.name(signature)),
             BootstrapArg::Method(handle) => {
                 let tag = match handle.kind {
                     Invoke::StaticInterface | Invoke::SpecialInterface | Invoke::Interface => 11,
@@ -368,7 +380,6 @@ impl Pool {
         bootstrap: &Bootstrap,
     ) -> Result<u16> {
         count(bootstrap.arguments.len(), "too many bootstrap arguments")?;
-        self.refer_descriptor(descriptor);
         let key = BootstrapKey {
             method: self.member_key(10, &bootstrap.owner, &bootstrap.name, &bootstrap.descriptor),
             arguments: bootstrap
@@ -391,7 +402,7 @@ impl Pool {
                 id
             }
         };
-        let name = self.name(name);
+        let name = self.spelling(name);
         let descriptor = self.name(descriptor);
         Ok(self.intern(Item::Dynamic(index, name, descriptor)))
     }

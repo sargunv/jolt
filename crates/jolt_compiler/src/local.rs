@@ -40,17 +40,6 @@ pub(super) struct LocalClass {
     pub captures: Arc<[Capture]>,
 }
 
-impl LocalClass {
-    pub(super) fn nest_entry<'a>(
-        &'a self,
-        name: &'a str,
-        flags: u16,
-    ) -> (&'a str, &'a str, &'a str, u16) {
-        let owner = if self.member { self.owner.as_str() } else { "" };
-        (name, owner, &self.simple, flags & !a::SUPER)
-    }
-}
-
 impl LocalTypes {
     pub(super) fn has_bindings(&self) -> bool {
         !self.scopes.is_empty()
@@ -177,7 +166,7 @@ impl<'s> Body<'s, '_, '_> {
             }
             return Err(error(at, format!("duplicate local class {}", root.name)));
         }
-        let count = self.class.sites().local.get(&at.id()).at(at)?;
+        let count = self.class.sites(self.symbols).local.get(&at.id()).at(at)?;
         let binary = format!("{owner}${count}{}", root.name);
         let mut classes = self.enter_local_family(&headers, Some(scope), &binary)?;
         self.finish_local_family(&mut classes)

@@ -33,6 +33,7 @@ jobs:
       - run: mise run check
       - run: mise run test
       - run: mise run compiler:parity
+      - run: mise run compiler:enum-switch
       - run: mise run compiler:oracle --suite local
       - run: mise run compiler:modules
       - run: mise run compiler:platform

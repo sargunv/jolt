@@ -221,6 +221,146 @@ class Twice {
         None,
     )
 
+    # Lower uses direct ordinals for enums declared in the same top-level
+    # class. Other enum types need a runtime map shared by the nest.
+    yield Case(
+        "enum-switch-direct",
+        {
+            "Direct.java": """class Direct {
+    enum Size { SMALL, MEDIUM, LARGE }
+
+    static int code(Size size) {
+        switch (size) {
+            case LARGE: return 3;
+            case SMALL: return 1;
+            default: return 2;
+        }
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "enum-declarations",
+        {
+            "E.java": """@Deprecated
+enum E {
+    FIRST(1),
+    SECOND(2);
+    final int value;
+    static final int k = FIRST.value;
+    int plus() { return value + 1; }
+    E(final int x) {
+        value = x;
+    }
+}
+enum Empty {}
+enum Clash { $VALUES, $VALUES$; private static void $values(int i) {} }
+enum Body {
+    A(1) { int get() { return 1; } }, B(2);
+    Body(int... args) {}
+    int get() { return 2; }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "enum-switch-shared",
+        {
+            "app/Shared.java": """package app;
+import java.lang.Thread.State;
+import java.time.DayOfWeek;
+
+public class Shared {
+    static int day(DayOfWeek d) {
+        switch (d) {
+            case SUNDAY: return 1;
+            case MONDAY: return 2;
+            default: return 0;
+        }
+    }
+
+    static class Member {
+        static int day(DayOfWeek d) {
+            switch (d) {
+                case MONDAY: return 4;
+                case FRIDAY: return 5;
+                default: return 0;
+            }
+        }
+
+        static int state(State s) {
+            switch (s) {
+                case BLOCKED: return 2;
+                case RUNNABLE: return 1;
+                default: return 0;
+            }
+        }
+    }
+}
+"""
+        },
+        None,
+    )
+    for name, method in (
+        ("empty", "static void run(DayOfWeek d) { switch (d) {} }"),
+        (
+            "default",
+            "static int run(DayOfWeek d) { return switch (d) { default -> 1; }; }",
+        ),
+        (
+            "nullable",
+            """static int run(DayOfWeek d) {
+        return switch (d) {
+            case null -> -1;
+            case THURSDAY -> 4;
+            default -> 0;
+        };
+    }""",
+        ),
+        (
+            "expression",
+            """static int run(DayOfWeek d) {
+        return switch (d) {
+            case SATURDAY, SUNDAY -> 2;
+            case FRIDAY -> 1;
+            default -> 0;
+        };
+    }""",
+        ),
+    ):
+        yield Case(
+            "enum-switch-" + name,
+            {
+                "Schedule.java": f"""import java.time.DayOfWeek;
+class Schedule {{
+    {method}
+}}
+"""
+            },
+            None,
+        )
+
+    # The annotation, its enum argument and its class literal are the
+    # only references to these member types in the annotated class.
+    yield Case(
+        "nested-annotation-descriptors",
+        {
+            "Tagged.java": """class Annotations {
+    @interface Tag {
+        Thread.State state();
+        Class<?> type();
+    }
+}
+@Annotations.Tag(state = Thread.State.NEW, type = java.util.Map.Entry.class)
+class Tagged {}
+"""
+        },
+        None,
+    )
+
 
 def extended():
     yield from parity()

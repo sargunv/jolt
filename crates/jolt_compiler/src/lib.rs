@@ -9,6 +9,7 @@ mod constants;
 mod control;
 mod declarations;
 mod diagnostic;
+mod enum_mapping;
 mod enums;
 mod expression;
 mod files;
@@ -20,6 +21,7 @@ mod literals;
 mod local;
 mod modules;
 mod operators;
+mod outer_cache;
 mod patterns;
 mod records;
 mod sealed;
@@ -351,9 +353,13 @@ fn emit_nests(
         // Check bodies in declaration order. Delay constructor prefixes
         // and nest attributes until all enclosing-instance uses are known.
         let source = nest[0].unit.source;
+        symbols.begin_cache(&nest[0]);
         for class in nest {
             pending.push(class.lower(symbols).map_err(|e| source.diagnostic(e))?);
         }
+        symbols
+            .emit_cache(&nest[0])
+            .map_err(|e| source.diagnostic(e))?;
         for lowered in pending.drain(..) {
             files.push(lowered.finish(symbols).map_err(|e| source.diagnostic(e))?);
         }

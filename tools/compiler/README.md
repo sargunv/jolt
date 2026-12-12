@@ -7,7 +7,7 @@ clear ambient JVM and classpath options, and disable annotation processing.
 
 ```sh
 mise run compiler:parity
-mise run compiler:parity --self-test --suite extended
+mise exec -- python tools/compiler/parity.py --self-test --suite extended
 mise run compiler:parity --suite core --count 512
 mise run compiler:parity --suite langtools-multi
 mise run compiler:parity --suite library --case guava
@@ -40,6 +40,33 @@ diagnostic keys and positions, changed paths and first byte offsets. The raw
 files determine the verdict. For the first changed class, compare the two full
 `javap.txt` files or read the bounded `candidate.javap.diff`. The
 [parity ledger](PARITY.md) reports the wider gaps.
+
+## Enum switches and binary compatibility
+
+```sh
+mise run compiler:parity --case 'enum-switch-*'
+mise run compiler:enum-switch
+mise exec -- python tools/compiler/enum_switch.py --self-test
+```
+
+The default parity suite checks direct ordinals for an enum declared in the same
+top-level class, shared mapping tables for separately compiled enums, empty
+switches, default-only switches, nullable selectors and switch expressions. The
+shared case uses both `DayOfWeek` and the nested `Thread.State` enum.
+
+CI also runs `enum_switch.py`. It builds `api.Color` with javac, then compiles
+an independent client with javac and Jolt. Both `app/Client.class` and the
+synthetic `app/Client$1.class` must match javac byte for byte. Two switches
+reuse one mapping table. Removing its first constant tests whether the remaining
+entries still initialize.
+
+The runner keeps the client and driver binaries unchanged and starts a fresh JVM
+with `-Xverify:all` for each enum version. It tests the original order,
+reordered constants, a removed constant and an added constant. A null selector
+must throw `NullPointerException` in each run. The runner compares the API and
+output streams and checks the client hashes after execution. Find `case.json`,
+source files, class files and runtime observations under
+`target/compiler-enum-switch/`. Use `--self-test` for a javac-only control.
 
 ## Verification and runtime behavior
 

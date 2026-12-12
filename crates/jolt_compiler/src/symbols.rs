@@ -77,6 +77,7 @@ pub(super) struct Symbols<'a> {
     /// of dependent bounds such as U extends T where T extends Number.
     pub type_parameters: Table<'a, Vec<Ty>>,
     pub generated: Vec<crate::ClassFile>,
+    pub outer_cache: crate::outer_cache::OuterCache,
     pub local_types: crate::local::LocalTypes,
     pub nests: Table<'a, crate::inner::Nest>,
     pub accessors: HashMap<String, crate::inner::Accessors>,
@@ -137,6 +138,7 @@ impl<'a> Symbols<'a> {
             local_types: crate::local::LocalTypes::default(),
             captures: crate::generics::Captures::default(),
             generated: Vec::new(),
+            outer_cache: crate::outer_cache::OuterCache::default(),
             source: Table::new(),
             type_parameters: Table::new(),
         }

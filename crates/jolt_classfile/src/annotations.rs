@@ -223,7 +223,7 @@ pub(super) fn attribute(
 
 impl Annotation {
     fn write(&self, out: &mut Vec<u8>, pool: &mut Pool) -> Result<()> {
-        u2(out, pool.utf8(&self.descriptor));
+        u2(out, pool.descriptor(&self.descriptor));
         u2(
             out,
             count(self.elements.len(), "too many annotation elements")?,
@@ -255,11 +255,11 @@ impl ElementValue {
             }
             Self::Class(descriptor) => {
                 out.push(b'c');
-                u2(out, pool.utf8(descriptor));
+                u2(out, pool.descriptor(descriptor));
             }
             Self::Enum(descriptor, constant) => {
                 out.push(b'e');
-                u2(out, pool.utf8(descriptor));
+                u2(out, pool.descriptor(descriptor));
                 u2(out, pool.utf8(constant));
             }
             Self::Annotation(value) => {

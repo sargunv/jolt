@@ -21,14 +21,21 @@ formatter and parser, retain their own licenses.
 | ------------------------------------- | ---------------------------------------------------------------------------------------------- |
 | `jolt_classfile/src/lib.rs`           | `jvm/ClassWriter.java`, `comp/TypeEnter.java`                                                  |
 | `jolt_classfile/src/annotations.rs`   | `jvm/ClassWriter.java`                                                                         |
-| `jolt_classfile/src/inner.rs`         | `jvm/ClassWriter.java`, `jvm/PoolWriter.java`                                                  |
+| `jolt_classfile/src/inner.rs`         | `jvm/ClassWriter.java`, `jvm/PoolWriter.java`, `code/Types.java`                               |
 | `jolt_classfile/src/pool.rs`          | `jvm/PoolWriter.java`, `jvm/PoolConstant.java`, `jvm/ClassWriter.java`, `util/ByteBuffer.java` |
 | `jolt_classfile/src/concat.rs`        | `jvm/StringConcat.java`                                                                        |
 | `jolt_classfile/src/code/mod.rs`      | `jvm/Code.java`, `jvm/Gen.java`                                                                |
 | `jolt_classfile/src/code/assemble.rs` | `jvm/Code.java`, `jvm/ClassWriter.java`, `jvm/Gen.java`, `jvm/Items.java`                      |
 | `jolt_compiler/src/records.rs`        | `comp/TypeEnter.java`, `comp/Lower.java`, `jvm/Gen.java`, `jvm/ClassWriter.java`               |
-| `jolt_compiler/src/body.rs`           | `jvm/Gen.java`, `comp/Flow.java`, `comp/Attr.java`                                             |
-| `jolt_compiler/src/declarations.rs`   | `comp/TypeEnter.java`, `jvm/ClassWriter.java`                                                  |
+| `jolt_compiler/src/body.rs`           | `jvm/Gen.java`, `comp/Flow.java`, `comp/Attr.java`, `comp/Lower.java`                          |
+| `jolt_compiler/src/declarations.rs`   | `comp/TypeEnter.java`, `jvm/ClassWriter.java`, `comp/Lower.java`                               |
+| `jolt_compiler/src/anonymous.rs`      | `comp/Check.java`                                                                              |
+| `jolt_compiler/src/control.rs`        | `jvm/Gen.java`, `comp/Lower.java`                                                              |
+| `jolt_compiler/src/control/enums.rs`  | `comp/Lower.java`, `comp/TransPatterns.java`                                                   |
+| `jolt_compiler/src/enum_mapping.rs`   | `comp/Lower.java`                                                                              |
+| `jolt_compiler/src/enums.rs`          | `comp/Lower.java`, `comp/TypeEnter.java`, `jvm/ClassWriter.java`                               |
+| `jolt_compiler/src/outer_cache.rs`    | `comp/Lower.java`, `comp/Check.java`                                                           |
+| `jolt_classfile/src/code/frame.rs`    | `jvm/Code.java`                                                                                |
 | `jolt_compiler/src/operators.rs`      | `jvm/Gen.java`, `jvm/Items.java`, `jvm/StringConcat.java`                                      |
 | `jolt_compiler/src/expression.rs`     | `jvm/Gen.java`, `jvm/Items.java`                                                               |
 | `jolt_compiler/src/diagnostic.rs`     | `parser/JavacParser.java`, `util/RawDiagnosticFormatter.java`                                  |

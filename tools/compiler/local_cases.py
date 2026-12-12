@@ -1,10 +1,47 @@
 """Local types, captured variables and enclosing instances (JLS §14.3)."""
 
-from cases import invalid, program
+from cases import Case, invalid, program
 
 
 def local_cases():
     yield from anonymous_members()
+    # A source type can occupy a generated binary name. The anonymous
+    # class, enum switch map and each local simple name share the enclosing
+    # binary prefix, but only the map continues the anonymous sequence.
+    yield Case(
+        "local-binary-name-collisions",
+        {
+            "Names.java": """import java.time.DayOfWeek;
+public class Names {
+    static Object value = new Object() {};
+
+    static int day(DayOfWeek d) {
+        switch (d) {
+            case FRIDAY: return 5;
+            default: return 0;
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        System.out.println(value.getClass().getName());
+        { class Cell {} System.out.println(Cell.class.getName()); }
+        { class Cell {} System.out.println(Cell.class.getName()); }
+        { class Item {} System.out.println(Item.class.getName()); }
+        System.out.println(Shade.DARK.getClass().getName());
+        System.out.println(day(DayOfWeek.FRIDAY));
+        System.out.println(Class.forName("Names$3").isSynthetic());
+    }
+}
+enum Shade { DARK {}, LIGHT }
+""",
+            "Occupied.java": """class Names$1 {}
+class Names$1Cell {}
+class Names$3Cell {}
+class Shade$1 {}
+""",
+        },
+        "Names",
+    )
     yield program(
         "local-constructor-reference",
         """

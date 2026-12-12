@@ -43,6 +43,8 @@ use std::collections::{HashMap, HashSet};
 
 pub(super) struct Lexical {
     pub lines: LineIndex,
+    pub may_need_cache: bool,
+    class_bodies: Vec<jolt_syntax::TextSize>,
     names: HashMap<TokenId, String>,
     /// Only walk a signature for type paths if the parse contains annotations there.
     pub annotated: HashSet<NodeId>,
@@ -109,6 +111,8 @@ impl Lexical {
     pub(super) fn new(source: &Source, parse: &j::JavaParse<'_>) -> Result<Self> {
         let mut lexical = Self {
             lines: LineIndex::new(&source.text),
+            may_need_cache: false,
+            class_bodies: Vec::new(),
             names: HashMap::new(),
             annotated: HashSet::new(),
             checks: crate::annotations::Checks::default(),
@@ -118,6 +122,21 @@ impl Lexical {
                 && let std::borrow::Cow::Owned(name) = j::lexical_text(token)
             {
                 lexical.names.insert(token.id(), name);
+            } else if matches!(
+                j::JavaSyntaxKind::from_raw(token.kind()),
+                j::JavaSyntaxKind::SwitchKw | j::JavaSyntaxKind::AssertKw
+            ) {
+                lexical.may_need_cache = true;
+            } else if token.kind() == j::JavaSyntaxKind::LBrace.to_raw()
+                && matches!(
+                    j::JavaSyntaxKind::from_raw(token.parent().kind()),
+                    j::JavaSyntaxKind::ClassBody
+                        | j::JavaSyntaxKind::EnumBody
+                        | j::JavaSyntaxKind::InterfaceBody
+                        | j::JavaSyntaxKind::RecordBody
+                )
+            {
+                lexical.class_bodies.push(token.text_range().start());
             } else if token.kind() == j::JavaSyntaxKind::UnderscoreKw.to_raw() {
                 check_unnamed(token.parent())?;
                 if token.text() != "_" {
@@ -132,6 +151,18 @@ impl Lexical {
             }
         }
         Ok(lexical)
+    }
+
+    /// Lower.noClassDefIn must preserve declarations even in a dead arm.
+    /// Index the starts once so an else-if ladder never rescans its tail.
+    pub(super) fn no_class_def_in(&self, node: Node<'_>) -> bool {
+        let range = node.text_range();
+        let i = self
+            .class_bodies
+            .partition_point(|&start| start < range.start());
+        self.class_bodies
+            .get(i)
+            .is_none_or(|&start| start >= range.end())
     }
 
     fn text<'s>(&'s self, token: SyntaxToken<'s>) -> &'s str {
@@ -900,9 +931,6 @@ impl<'s> Declaration<'s> {
         if j::EnumBody::cast(h.members).is_none() {
             self.members(&mut class, symbols)?;
         }
-        if h.flags & a::ENUM != 0 {
-            crate::enums::declare(self, &mut class)?;
-        }
         if j::RecordDeclaration::cast(h.node).is_some() {
             crate::records::declare(self, &mut class, symbols)?;
         }
@@ -933,6 +961,9 @@ impl<'s> Declaration<'s> {
                     Implementation::Constructor(None),
                 ),
             );
+        }
+        if h.flags & a::ENUM != 0 {
+            crate::enums::declare(self, &mut class, symbols)?;
         }
         self.declare_static_initializer();
         if self.is_inner {
@@ -1458,82 +1489,66 @@ impl<'s> Declaration<'s> {
 
     fn emit_nest(&self, symbols: &Symbols<'_>, generated: &[ClassFile], out: &mut Writer) {
         let host = symbols.nest_host(&self.name);
-        let mut entries = vec![];
-        if let Some(local) = symbols.local_types.get(&self.name) {
+        if let Some(local) = symbols.local_types.get(&self.name)
+            && !local.member
+        {
+            out.enclosing_method(
+                &local.owner,
+                local.method.as_ref().map(|(n, d)| (n.as_str(), d.as_str())),
+            );
+        }
+        if generated.is_empty() && symbols.source[&self.name].member_types.is_empty() {
+            out.nest(host, &[]);
+            return;
+        }
+
+        // Lower prepends locals to their lexical owner's trans_local list.
+        // Initializers can be generated out of source order, so recover
+        // declaration order before walking each owner's list backwards.
+        let mut locals: HashMap<&str, Vec<_>> = HashMap::new();
+        let mut synthetic = Vec::new();
+        for file in generated {
+            let Some(local) = symbols.local_types.get(&file.name) else {
+                synthetic.push(file.name.as_str());
+                continue;
+            };
             if !local.member {
-                out.enclosing_method(
-                    &local.owner,
-                    local.method.as_ref().map(|(n, d)| (n.as_str(), d.as_str())),
-                );
-            }
-            entries.push(local.nest_entry(&self.name, symbols.source[&self.name].access));
-            for (simple, binary) in &symbols.source[&self.name].member_types {
-                entries.push((
-                    binary,
-                    &self.name,
-                    simple,
-                    symbols.source[binary].access & !a::SUPER,
-                ));
-            }
-        } else {
-            let unit = self.unit;
-            // A compact unit and its first member can start at the same
-            // token. The containing declaration precedes its descendants.
-            let order = |h: &Header<'_>| {
-                let range = h.node.text_range();
-                (range.start(), std::cmp::Reverse(range.end()))
-            };
-            let key = order(&self.header);
-            let start = unit.classes.partition_point(|h| order(h) < key);
-            // The host lists all descendants. Members list their own chain
-            // of declaring types and their direct children (JVMS §4.7.6).
-            let entry = |i: usize, parent: usize| {
-                let h = unit.classes[i];
-                (
-                    unit.names[i].as_str(),
-                    unit.names[parent].as_str(),
-                    h.name,
-                    symbols.source[&unit.names[i]].access & !a::SUPER,
-                )
-            };
-            let mut i = start;
-            while let Some(parent) = unit.classes[i].outer {
-                entries.push(entry(i, parent));
-                i = parent;
-            }
-            if self.header.outer.is_none() {
-                for i in start + 1..unit.classes.len() {
-                    let Some(parent) = unit.classes[i].outer else {
-                        break;
-                    };
-                    entries.push(entry(i, parent));
-                }
-            } else {
-                for (simple, binary) in &symbols.source[&self.name].member_types {
-                    entries.push((
-                        binary,
-                        &self.name,
-                        simple,
-                        symbols.source[binary].access & !a::SUPER,
-                    ));
-                }
+                let pos = self.header.node.node(local.site).text_range().start();
+                locals
+                    .entry(&local.owner)
+                    .or_default()
+                    .push((pos, file.name.as_str()));
             }
         }
-        entries.extend(generated.iter().map(|c| {
-            if let Some(local) = symbols.local_types.get(&c.name) {
-                return local.nest_entry(&c.name, symbols.source[&c.name].access);
+
+        // ClassWriter.listNested visits members in reverse entry order,
+        // each followed by its descendants, then the owner's locals.
+        // Synthetic cache classes are already in reverse entry order.
+        let mut entries = Vec::new();
+        let mut pending = vec![(self.name.as_str(), host)];
+        while let Some((name, owner)) = pending.pop() {
+            if name != self.name {
+                entries.push((name, owner));
+                if self.name != host {
+                    continue;
+                }
             }
-            (
-                c.name.as_str(),
-                "",
-                "",
-                // Synthetic assertion holders have no Java declaration.
-                symbols
-                    .source
-                    .get(&c.name)
-                    .map_or(a::STATIC, |decl| decl.access & (a::ENUM | a::FINAL)),
-            )
-        }));
+            if let Some(children) = locals.get_mut(name) {
+                children.sort_unstable_by_key(|&(pos, _)| pos);
+                pending.extend(children.iter().map(|&(_, child)| (child, name)));
+            }
+            if let Some(class) = symbols.source.get(name) {
+                pending.extend(
+                    class
+                        .member_types
+                        .iter()
+                        .map(|(_, child)| (child.as_str(), name)),
+                );
+            }
+            if name == host {
+                pending.extend(synthetic.iter().rev().map(|&child| (child, name)));
+            }
+        }
         out.nest(host, &entries);
     }
 
@@ -1575,6 +1590,10 @@ impl<'s> Declaration<'s> {
                 None,
             );
         }
+        let is_enum = j::EnumDeclaration::cast(at).is_some();
+        if is_enum {
+            crate::enums::emit_values_array(self, c, &mut out)?;
+        }
         let mut lambdas = crate::lambda::Lambdas::default();
         // Inner constructors need a prefix only known once every method
         // has been lowered: a method may retain the enclosing instance.
@@ -1590,16 +1609,12 @@ impl<'s> Declaration<'s> {
                 constructors.push((m, code.at(m.node)?));
                 continue;
             }
-            let descriptor;
-            let desc = if self.header.flags & a::ENUM != 0
-                && matches!(m.body, Implementation::Constructor(_))
-            {
-                descriptor = crate::enums::descriptor(&m.member.descriptor);
-                &descriptor
-            } else {
-                &m.member.descriptor
-            };
             let mut attributes = crate::annotations::method(self, m, symbols)?;
+            let descriptor = if self.header.flags & a::ENUM != 0 {
+                crate::enums::method(m, &mut attributes)?
+            } else {
+                m.member.descriptor.as_str().into()
+            };
             if matches!(m.body, Implementation::Record) {
                 metadata.record_method(self.unit, m, &mut attributes);
             }
@@ -1614,7 +1629,7 @@ impl<'s> Declaration<'s> {
             out.method_with_metadata(
                 m.member.access,
                 &m.member.name,
-                desc,
+                &descriptor,
                 code,
                 &m.member.exceptions,
                 attributes,
@@ -1625,6 +1640,8 @@ impl<'s> Declaration<'s> {
                 m.member.name == "<init>" && j::RecordDeclaration::cast(m.node).is_some()
             });
             out.order_record_constructors(implicit);
+        } else if is_enum {
+            out.order_enum_methods();
         }
         self.emit_initializer(&mut out, initializer, symbols)?;
         for bridge in &self.bridges {
@@ -1673,24 +1690,7 @@ impl Lowered<'_, '_> {
         decl.emit_nest(symbols, members, &mut out);
         let at = decl.header.node;
         let bytes = out
-            .finish_with(|name| {
-                let class = if let Some(class) = symbols.source.get(name) {
-                    Some(class)
-                } else {
-                    symbols.path.lookup(name).map_err(|e| {
-                        jolt_classfile::Error::Invalid(format!("reading {name}: {e}"))
-                    })?
-                };
-                Ok(class.and_then(|c| {
-                    c.member_of
-                        .as_ref()
-                        .map(|(owner, simple)| jolt_classfile::MemberClass {
-                            owner: owner.clone(),
-                            simple: simple.clone(),
-                            flags: c.access & !a::SUPER,
-                        })
-                }))
-            })
+            .finish_with(|name| symbols.member_class(name))
             .map_err(|e| {
                 let location = match &e {
                     jolt_classfile::Error::Limit {

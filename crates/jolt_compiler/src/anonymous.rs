@@ -1,3 +1,30 @@
+/*
+ * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! Anonymous classes (JLS §15.9.5). Attribution happens at the allocation
 //! site, where the target type and the values in lexical scope are known.
 use crate::{
@@ -6,6 +33,7 @@ use crate::{
     declarations::{Declaration, Finals, Header, Implementation, Method},
     error,
     generics::Inference,
+    symbols::Symbols,
     types::Ty,
 };
 use jolt_classfile::{Code, Invoke, Kind, Op, access as a};
@@ -13,6 +41,7 @@ use jolt_classpath::Member;
 use jolt_java_syntax as j;
 use jolt_syntax::{AstNode, TextRange, TextSize};
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
 
 /// An unqualified invocation has a `NameExpression` in the syntax tree,
 /// but its identifier belongs to the method namespace (JLS §6.5).
@@ -50,6 +79,7 @@ pub(super) struct Capture {
 #[derive(Default)]
 pub(super) struct Sites {
     anonymous: HashMap<jolt_syntax::NodeId, usize>,
+    last_anonymous: usize,
     pub local: HashMap<jolt_syntax::NodeId, usize>,
 }
 
@@ -79,10 +109,23 @@ impl Declaration<'_> {
 
     /// Number bodies in source order even though initializers lower with
     /// their constructor or `<clinit>`. Nested types have a separate sequence.
-    pub(super) fn sites(&self) -> &Sites {
+    pub(super) fn sites(&self, symbols: &Symbols<'_>) -> &Sites {
         self.sites.get_or_init(|| {
             let mut sites = Sites::default();
             let mut counts = HashMap::new();
+            // Check.localClassName uses one increasing sequence per
+            // enclosing class and simple name (empty for anonymous classes).
+            // Each skipped index belongs to a source declaration, so each
+            // occupied binary name is checked at most once per sequence.
+            let mut candidate = String::new();
+            let mut next = |last: &mut usize, simple: &str| loop {
+                *last += 1;
+                candidate.clear();
+                write!(candidate, "{}${last}{simple}", self.name).unwrap();
+                if !symbols.source.contains_key(&candidate) {
+                    break *last;
+                }
+            };
             let root = j::EnumDeclaration::cast(self.header.node)
                 .and_then(j::EnumDeclaration::body)
                 .map_or(self.header.members, AstNode::syntax);
@@ -92,16 +135,16 @@ impl Declaration<'_> {
                     if let Some(decl) = local.declaration()
                         && let Some(name) = self.unit.declared_name(decl.syntax())
                     {
-                        let count = counts.entry(name).or_insert(0);
-                        *count += 1;
-                        sites.local.insert(decl.syntax().id(),*count);
+                        let index = next(counts.entry(name).or_insert(0), name);
+                        sites.local.insert(decl.syntax().id(), index);
                     }
                 } else if j::ClassBody::cast(node).is_some() {
                     if node.parent().is_some_and(|p| {
                         j::ObjectCreationExpression::cast(p).is_some()
                             || j::EnumConstant::cast(p).is_some()
                     }) {
-                        sites.anonymous.insert(node.id(), sites.anonymous.len() + 1);
+                        let index = next(&mut sites.last_anonymous, "");
+                        sites.anonymous.insert(node.id(), index);
                     }
                 } else if let Some(o) = j::ObjectCreationExpression::cast(node)
                     && let Some(body) = o.body()
@@ -141,10 +184,12 @@ impl Declaration<'_> {
         })
     }
 
-    pub(super) fn anonymous_name(&self, body: Option<j::ClassBody<'_>>) -> String {
-        let sites = &self.sites().anonymous;
-        // Interface assertions use an additional compiler-generated class.
-        let index = body.map_or_else(|| sites.len() + 1, |b| sites[&b.syntax().id()]);
+    pub(super) fn last_anonymous_index(&self, symbols: &Symbols<'_>) -> usize {
+        self.sites(symbols).last_anonymous
+    }
+
+    pub(super) fn anonymous_name(&self, body: j::ClassBody<'_>, symbols: &Symbols<'_>) -> String {
+        let index = self.sites(symbols).anonymous[&body.syntax().id()];
         format!("{}${index}", self.name)
     }
 }
@@ -195,7 +240,7 @@ impl<'s> Body<'s, '_, '_> {
         } else {
             allocated.clone()
         };
-        let name = self.class.anonymous_name(Some(body));
+        let name = self.class.anonymous_name(body, self.symbols);
         // The creation expression has the anonymous class's own type.
         // Its declared members are selectable, its parent's private ones
         // are not inherited (JLS §15.9.1).
@@ -410,7 +455,9 @@ impl<'s> Body<'s, '_, '_> {
         ctor: Method<'s>,
     ) -> Result<()> {
         let decl = &mut classes[0];
-        decl.methods.push(ctor);
+        // The implicit constructor precedes declared methods, including
+        // overrides in a constant-specific enum body.
+        decl.methods.insert(0, ctor);
         decl.declare_static_initializer();
         class.methods = decl.methods.iter().map(|m| m.member.clone()).collect();
         self.symbols.source.insert(decl.name.clone(), class);
@@ -904,6 +951,11 @@ fn qualified(at: crate::Node<'_>) -> bool {
 
 pub(super) fn constructor(b: &mut Body<'_, '_, '_>) -> Result<Code> {
     let at = b.method.node;
+    // The implicit constructor starts at the opening brace of the
+    // anonymous class, which can be on a later line than the allocation.
+    if let Some(creation) = j::ObjectCreationExpression::cast(at) {
+        b.line(creation.body().at(at)?.syntax());
+    }
     let info = b.class.anonymous.as_ref().at(at)?;
     // A qualified superclass receives a dedicated constructor parameter.
     // An unqualified inner superclass uses the lexical enclosing instance.

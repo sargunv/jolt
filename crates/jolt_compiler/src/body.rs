@@ -265,6 +265,9 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             Implementation::Lambda(expr) => b.lambda_body(expr)?,
             Implementation::Abstract => return Ok((None, inferred)),
             Implementation::Anonymous => {
+                if class.header.flags & access::ENUM != 0 {
+                    b.line(method.node);
+                }
                 return Ok((Some(crate::anonymous::constructor(&mut b)?), inferred));
             }
             Implementation::Enum => return Ok((Some(crate::enums::compile(&mut b)?), inferred)),
@@ -440,6 +443,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             .or_else(|| {
                 j::RecordDeclaration::cast(at).and_then(j::RecordDeclaration::record_keyword)
             })
+            .or_else(|| j::EnumDeclaration::cast(at).and_then(j::EnumDeclaration::enum_keyword))
         {
             self.line_at(keyword.text_range().start());
         } else {
@@ -791,10 +795,19 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             Some((Ty::Boolean, jolt_classpath::Constant::Integer(1)))
         );
         let skip = self.code.label();
-        if !always {
+        if !always && !self.symbols.outer_cache.pruned {
             let holder = self.class.assertions.get_or_init(|| {
                 if self.class.header.flags & access::INTERFACE != 0 {
-                    self.class.anonymous_name(None)
+                    let line = self
+                        .class
+                        .unit
+                        .lexical
+                        .lines
+                        .line_col(at.text_range().start())
+                        .line
+                        + 1;
+                    self.symbols
+                        .assertion_holder(&self.class.name, u16::try_from(line).unwrap_or_default())
                 } else {
                     self.class.name.clone()
                 }
@@ -809,7 +822,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         self.code.new_object("java/lang/AssertionError");
         self.code.emit(Op::Dup);
         let descriptor = if let Some(message) = statement.message() {
-            match self.expr(message)? {
+            match self.with_pruned_arm(always, |body| body.expr(message))? {
                 Ty::Void => {
                     return Err(error(
                         message.syntax(),
@@ -880,6 +893,18 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         }
     }
 
+    fn with_pruned_arm<T>(
+        &mut self,
+        pruned: bool,
+        check: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let enclosing = self.symbols.outer_cache.pruned;
+        self.symbols.outer_cache.pruned |= pruned;
+        let result = check(self);
+        self.symbols.outer_cache.pruned = enclosing;
+        result
+    }
+
     fn if_statement(&mut self, mut i: j::IfStatement<'s>) -> Result<bool> {
         // Like the parser, walk an arbitrarily long else-if ladder without
         // recursion. Every arm that completes flows to the same join.
@@ -889,13 +914,23 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         let mut bindings = Vec::new();
         let mut scope = base;
         let mut first = true;
+        let enclosing = self.symbols.outer_cache.pruned;
         let falls = loop {
             let at = i.syntax();
             let start = self.locals.len();
             let otherwise = self.code.label();
             let negative = self.condition(i.condition().at(at)?, false, otherwise)?;
-            let yes = self.scoped_statement(i.then_branch().at(at)?)?;
+            let positive = i.then_branch().at(at)?;
             let branch = i.else_branch();
+            let constant = negative.constant;
+            let prune = constant == Some(false)
+                && self.class.unit.lexical.no_class_def_in(positive.syntax());
+            let yes = self.with_pruned_arm(prune, |body| body.scoped_statement(positive))?;
+            if constant == Some(true)
+                && branch.is_some_and(|b| self.class.unit.lexical.no_class_def_in(b.syntax()))
+            {
+                self.symbols.outer_cache.pruned = true;
+            }
             if yes {
                 // Only the outer if's patterns can escape, and only when
                 // exactly one of its branches can complete normally.
@@ -925,6 +960,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 None => break true,
             }
         };
+        self.symbols.outer_cache.pruned = enclosing;
         self.code.bind(end);
         self.locals.truncate(scope);
         if let Some(assigned) = joined {
@@ -1293,6 +1329,8 @@ impl Body<'_, '_, '_> {
 /// boolean condition (JLS §§6.3, 16). The complementary, fall-through
 /// edge remains in the Body so the next operand can use its bindings.
 pub(super) struct Guard<'s> {
+    /// The translated condition's truth value, independent of jump sense.
+    constant: Option<bool>,
     pub(super) assigned: Vec<Assignment>,
     bindings: Vec<Local<'s>>,
 }
@@ -1400,12 +1438,25 @@ impl<'s> Body<'s, '_, '_> {
         let otherwise = self.code.label();
         let done = self.code.label();
         let negative = self.condition(c.condition().at(at)?, false, otherwise)?;
-        let yes = self.operand(c.then_expression().at(at)?, target)?;
+        let test = negative.constant;
+        let positive = c.then_expression().at(at)?;
+        let yes = self.with_pruned_arm(
+            test == Some(false) && self.class.unit.lexical.no_class_def_in(positive.syntax()),
+            |body| body.operand(positive, target),
+        )?;
         self.locals.truncate(base);
         let after = self.assigned();
         self.follow(negative);
         let outer = std::mem::take(&mut self.code);
-        let no = self.operand(alternative, target)?;
+        let no = self.with_pruned_arm(
+            test == Some(true)
+                && self
+                    .class
+                    .unit
+                    .lexical
+                    .no_class_def_in(alternative.syntax()),
+            |body| body.operand(alternative, target),
+        )?;
         let fragment = std::mem::replace(&mut self.code, outer);
         self.locals.truncate(base);
         self.merge(&after);
@@ -1496,6 +1547,7 @@ impl<'s> Body<'s, '_, '_> {
                 self.code
                     .jump(if sense { Condition::Ne } else { Condition::Eq }, target);
                 return Ok(Guard {
+                    constant: None,
                     assigned,
                     bindings: Vec::new(),
                 });
@@ -1504,7 +1556,9 @@ impl<'s> Body<'s, '_, '_> {
                 return self.condition(p.expression().at(at)?, sense, target);
             }
             E::UnaryExpression(u) if u.operator().is_some_and(|op| j::lexical_text(op) == "!") => {
-                return self.condition(u.operand().at(at)?, !sense, target);
+                let mut guard = self.condition(u.operand().at(at)?, !sense, target)?;
+                guard.constant = guard.constant.map(|b| !b);
+                return Ok(guard);
             }
             E::BinaryExpression(b) => {
                 let op = j::lexical_text(b.operator().at(at)?);
@@ -1534,7 +1588,8 @@ impl<'s> Body<'s, '_, '_> {
         // Keep attributing both branches. The JVM verifier must see only
         // the possible edge, since the other one can read uninitialized slots.
         let mut assigned;
-        if let Some(value) = self.constant_boolean(expr)? {
+        let constant = self.constant_boolean(expr)?;
+        if let Some(value) = constant {
             assigned = self.assigned();
             if value == sense {
                 self.code.goto(target);
@@ -1558,6 +1613,7 @@ impl<'s> Body<'s, '_, '_> {
             assigned = self.assigned();
         }
         Ok(Guard {
+            constant,
             assigned,
             bindings: Vec::new(),
         })
@@ -1577,14 +1633,28 @@ impl<'s> Body<'s, '_, '_> {
         let otherwise = self.code.label();
         let done = self.code.label();
         let negative = self.condition(test, false, otherwise)?;
-        let mut taken = self.condition(yes, sense, target)?;
+        let test = negative.constant;
+        let mut taken = self.with_pruned_arm(
+            test == Some(false) && self.class.unit.lexical.no_class_def_in(yes.syntax()),
+            |body| body.condition(yes, sense, target),
+        )?;
         self.locals.truncate(base);
         let fallthrough = self.assigned();
         taken.assigned.truncate(fallthrough.len());
         self.code.goto(done);
         self.code.bind(otherwise);
         self.follow(negative);
-        let alternative = self.condition(no, sense, target)?;
+        let alternative = self.with_pruned_arm(
+            test == Some(true) && self.class.unit.lexical.no_class_def_in(no.syntax()),
+            |body| body.condition(no, sense, target),
+        )?;
+        taken.constant = test.and_then(|value| {
+            if value {
+                taken.constant
+            } else {
+                alternative.constant
+            }
+        });
         self.locals.truncate(base);
         self.code.bind(done);
         self.merge(&fallthrough);
@@ -1621,11 +1691,22 @@ impl<'s> Body<'s, '_, '_> {
         }
         let mut left = self.condition(expr, short, skip)?;
         for operand in operands.into_iter().rev() {
-            let next = self.condition(operand, short, skip)?;
+            let next = self.with_pruned_arm(left.constant == Some(short), |body| {
+                body.condition(operand, short, skip)
+            })?;
+            if left.constant == Some(!short) {
+                left.constant = next.constant;
+            }
             left.merge_short(next, operand.syntax())?;
         }
         let in_scope = self.locals.len();
-        let mut right = self.condition(b.right().at(at)?, sense, target)?;
+        let mut right = self.with_pruned_arm(left.constant == Some(short), |body| {
+            body.condition(b.right().at(at)?, sense, target)
+        })?;
+        if left.constant == Some(!short) {
+            left.constant = right.constant;
+        }
+        right.constant = left.constant;
         if short == sense {
             left.merge_short(right, at)?;
             return Ok(left);
@@ -1678,7 +1759,11 @@ impl<'s> Body<'s, '_, '_> {
         } else {
             Vec::new()
         };
-        Ok(Guard { assigned, bindings })
+        Ok(Guard {
+            constant: None,
+            assigned,
+            bindings,
+        })
     }
 
     /// A failed test branches with the original locals. On success the
@@ -1727,7 +1812,7 @@ const ASSERTIONS_DISABLED: &str = "$assertionsDisabled";
 
 /// The default value enables assertions during recursive initialization
 /// (JLS §14.10). The first active use fixes the flag for this class.
-fn assertion_flag(out: &mut jolt_classfile::Class, host: &str, holder: &str) -> Code {
+pub(super) fn assertion_flag(out: &mut jolt_classfile::Class, host: &str, holder: &str) -> Code {
     out.field(
         access::STATIC | access::FINAL | access::SYNTHETIC,
         ASSERTIONS_DISABLED,
@@ -1742,8 +1827,14 @@ fn assertion_flag(out: &mut jolt_classfile::Class, host: &str, holder: &str) -> 
         "desiredAssertionStatus",
         "()Z",
     );
+    let enabled = code.label();
+    let join = code.label();
+    code.jump(Condition::Ne, enabled);
     code.int(1);
-    code.emit(Op::IXor);
+    code.goto(join);
+    code.bind(enabled);
+    code.int(0);
+    code.bind(join);
     code.field(Field::PutStatic, holder, ASSERTIONS_DISABLED, "Z");
     code
 }
@@ -1775,27 +1866,7 @@ impl Declaration<'_> {
             }
             assertion_flag(out, host, holder)
         } else {
-            // Interface fields are public. Keep this compiler detail out of
-            // the interface API and force initialization before user code.
-            if symbols.source.contains_key(holder) {
-                return Err(error(self.header.node, "duplicate assertion holder class"));
-            }
-            let mut helper = jolt_classfile::Class::new(
-                access::SUPER | access::SYNTHETIC,
-                holder,
-                "java/lang/Object",
-            );
-            let mut init = assertion_flag(&mut helper, host, holder);
-            init.return_value(Kind::Void);
-            helper.method(access::STATIC, "<clinit>", "()V", Some(init));
-            helper.enclosing_method(&self.name, None);
-            helper.nest(host, &[(holder, "", "", access::STATIC)]);
-            symbols.generated.push(crate::ClassFile {
-                name: holder.clone(),
-                bytes: helper
-                    .finish()
-                    .map_err(|e| crate::diagnostic::encoding(self.header.node, e))?,
-            });
+            // Force initialization of the holder before any user code.
             let mut code = Code::new();
             code.field(Field::GetStatic, holder, ASSERTIONS_DISABLED, "Z");
             code.emit(Op::Pop);

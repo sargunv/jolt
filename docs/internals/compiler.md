@@ -260,12 +260,16 @@ A Java 25 constructor can check arguments, declare locals and assign fields of
 its own class before calling the superclass constructor. The early assignment
 rules forbid reading the uninitialized instance. An enum with constant-specific
 class bodies is implicitly sealed. Each body supplies a final anonymous
-subclass.
+subclass. The class initializer calls a private factory to build the array of
+constants. `values()` clones the array. Each enum constructor receives the
+constant name and ordinal before its source parameters. The descriptor includes
+those two synthetic arguments and the generic signature omits them.
 
 Assertions use the assertion status of the top-level type. The compiler
 initializes a synthetic flag before user static initializers and skips both
 expressions when assertions are disabled. For interface methods a synthetic
-class holds the flag so it stays out of the public interface.
+class in the top-level nest holds the flag so it stays out of the public
+interface. This class can also hold enum switch tables.
 
 A call to `super.method()` uses the direct superclass as the owner of the
 `invokespecial` instruction. A superclass implementation takes precedence over
@@ -376,6 +380,17 @@ expression computes a common result type from its arms. Constants before the
 first pattern can share an integer or hash dispatch. Constants after a guarded
 pattern must wait for the guard to fail. Enum labels identify the declaring enum
 and the constant name, including through a sealed interface.
+
+An ordinary switch on an enum declared in the same top-level nest uses the
+constant ordinals directly, except inside a constant-specific subclass. For a
+separately compiled enum, the compiler generates a shared `$SwitchMap$` array.
+The synthetic class initializes one entry per referenced constant and catches
+`NoSuchFieldError` at each store. Reordering or removing constants therefore
+preserves the meaning of the other labels in a previously compiled client. New
+constants select the default branch. In an exhaustive switch without a source
+default, the compiler generates a branch that throws `MatchException`. An enum
+switch with `case null` and no patterns uses `SwitchBootstraps.enumSwitch`. The
+bootstrap returns −1 for a null selector.
 
 For record patterns, Jolt infers component types from the selector. It checks
 dominance against individual unguarded patterns. To check exhaustiveness, it

@@ -15,12 +15,12 @@ harness failures.
 
 | Selection                          | Exact cases | Javac classes | Identical | Changed | Missing |
 | ---------------------------------- | ----------: | ------------: | --------: | ------: | ------: |
-| Default parity                     |       35/35 |            29 |        29 |       0 |       0 |
-| Extended parity                    |       17/20 |            17 |        17 |       0 |       0 |
-| Core                               |       18/20 |           395 |        70 |     325 |       0 |
-| OpenJDK multi-file compile actions |       11/30 |            80 |        56 |      14 |      10 |
-| Guava 33.4.8-jre, 615 sources      |         0/1 |         1,914 |       312 |   1,589 |      13 |
-| Spring combined, 1,325 sources     |         0/1 |         1,758 |       614 |   1,133 |      11 |
+| Default parity                     |       43/43 |            49 |        49 |       0 |       0 |
+| Extended parity                    |       25/28 |            37 |        37 |       0 |       0 |
+| Core                               |       18/20 |           395 |       201 |     194 |       0 |
+| OpenJDK multi-file compile actions |       12/30 |            80 |        61 |       9 |      10 |
+| Guava 33.4.8-jre, 615 sources      |         0/1 |         1,914 |       511 |   1,403 |       0 |
+| Spring combined, 1,325 sources     |         0/1 |         1,758 |       700 |   1,058 |       0 |
 
 The default selection includes nine single-error rejections. CI also runs the
 independent semantic oracle. Neither selection establishes Java language
@@ -39,7 +39,20 @@ conformance. The compiler checkpoint for comparison is `38f7f50c`.
   named by selected actions. The report records the reason for each path. All 30
   acceptance decisions agree. Javac can write classes from valid files in a
   rejected batch, while Jolt withholds all output.
-- All 24 missing library classes contain javac's synthetic `$SwitchMap$` fields.
-  Jolt dispatches ordinary enum switches by name. Guava also produces 46 javac
-  warnings and four notes. Use the per-class offsets and decoded diffs to
-  investigate changed files independently.
+- All 13 Guava and 11 Spring switch mapping classes match javac. Guava also
+  produces 46 javac warnings and four notes. Use the per-class offsets and
+  decoded diffs to investigate changed files independently.
+
+## Limits of the enum checks
+
+The [replacement test](README.md#enum-switches-and-binary-compatibility)
+compares the unchanged client and its helper and runs both with four versions of
+an enum. The local oracle also checks initializer order and dead branches. When
+several switches use the same enum, the order in which Jolt checks bodies can
+still differ from javac's traversal of the enclosing type. This can change
+numeric keys and the assignment of tables to interface assertion holders.
+
+The JVM can reject a class even when its bytes match javac. For example, two
+enums named `a.b.E` and `a$b.E` in different packages both produce the field
+name `$SwitchMap$a$b$E` in a shared helper. Both compilers emit duplicate fields
+in that case. The JVM reports `ClassFormatError` under JVMS §4.5.

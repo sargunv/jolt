@@ -339,6 +339,7 @@ struct Catch {
 
 #[derive(Debug)]
 enum FrameHint {
+    Entry(usize),
     Local(u16, String),
     Operand(usize, String),
     LocalEnd(usize, u16),
@@ -376,6 +377,12 @@ impl Code {
             Some(slot @ None) => *slot = Some(self.insns.len()),
             _ => self.invalid = true,
         }
+    }
+
+    /// Record a javac Code.entryPoint even when no jump to the start
+    /// of this block survives lowering (e.g. an unguarded pattern switch).
+    pub fn entry_point(&mut self) {
+        self.hints.push(FrameHint::Entry(self.insns.len()));
     }
 
     /// Give this slot its declared reference type for stack-map joins.
@@ -450,6 +457,7 @@ impl Code {
         }
         self.hints
             .extend(other.hints.into_iter().map(|hint| match hint {
+                FrameHint::Entry(pc) => FrameHint::Entry(pc + base),
                 FrameHint::Operand(pc, ty) => FrameHint::Operand(pc + base, ty),
                 FrameHint::LocalEnd(pc, slot) => FrameHint::LocalEnd(pc + base, slot),
                 local @ FrameHint::Local(..) => local,
@@ -506,6 +514,56 @@ impl Code {
         offsets.extend(rewritten.len()..=rewritten.len() + original.len());
         rewritten.extend(original);
         self.insns = rewritten;
+        self.relocate(&offsets);
+    }
+
+    /// Code.branch merges pending forward jumps when emitting a goto.
+    /// Visit destinations first so a chain takes linear time. Back edges
+    /// and switch targets denote fixed entry points, not pending jumps.
+    /// Code.resolve also compacts a goto to the next instruction. Wait
+    /// for result conversions so branches still enter their conversions.
+    fn compact_jumps(&mut self) {
+        if self.labels.is_empty() {
+            return;
+        }
+        let mut compact = false;
+        for i in (0..self.insns.len()).rev() {
+            let Insn::Jump(condition, label) = self.insns[i] else {
+                continue;
+            };
+            let Some(&Some(target)) = self.labels.get(label.0) else {
+                continue;
+            };
+            if target <= i {
+                continue;
+            }
+            if condition.is_none() && target == i + 1 {
+                compact = true;
+            } else if let Some(&Insn::Jump(None, next)) = self.insns.get(target)
+                && self
+                    .labels
+                    .get(next.0)
+                    .is_some_and(|to| to.is_some_and(|pc| pc > target))
+            {
+                self.insns[i] = Insn::Jump(condition, next);
+            }
+        }
+        if !compact {
+            return;
+        }
+        let mut offsets = Vec::with_capacity(self.insns.len() + 1);
+        let mut next = 0;
+        self.insns.retain(|op| {
+            offsets.push(next);
+            let keep = !matches!(op, Insn::Jump(None,label) if self.labels.get(label.0) == Some(&Some(offsets.len())));
+            next += usize::from(keep);
+            keep
+        });
+        offsets.push(next);
+        self.relocate(&offsets);
+    }
+
+    fn relocate(&mut self, offsets: &[usize]) {
         for pc in self.labels.iter_mut().flatten() {
             *pc = offsets[*pc];
         }
@@ -513,12 +571,14 @@ impl Code {
             *pc = offsets[*pc];
         }
         for hint in &mut self.hints {
-            if let FrameHint::Operand(pc, _) | FrameHint::LocalEnd(pc, _) = hint {
+            if let FrameHint::Entry(pc) | FrameHint::Operand(pc, _) | FrameHint::LocalEnd(pc, _) =
+                hint
+            {
                 *pc = offsets[*pc];
             }
         }
         if let Some(sites) = &mut self.sites {
-            sites.relocate(&offsets);
+            sites.relocate(offsets);
         }
     }
 
@@ -587,7 +647,7 @@ impl Code {
         });
         let frames = self.hints.iter_mut().filter_map(|r| match r {
             FrameHint::Local(slot, _) | FrameHint::LocalEnd(_, slot) => Some(slot),
-            FrameHint::Operand(_, _) => None,
+            FrameHint::Entry(_) | FrameHint::Operand(_, _) => None,
         });
         let annotations = self.sites.iter_mut().flat_map(|s| s.local_slots());
         insns.chain(frames).chain(annotations)

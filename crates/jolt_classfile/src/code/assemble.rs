@@ -93,6 +93,7 @@ impl Code {
         name: &str,
         descriptor: &str,
     ) -> Result<Prepared> {
+        self.compact_jumps();
         let sites = self.sites.take();
         let signature = types::signature(descriptor, flags & access::STATIC == 0)?;
         let mut flow = self.analyze(owner, name, flags, &signature)?;

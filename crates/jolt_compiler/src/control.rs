@@ -1,3 +1,30 @@
+/*
+ * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! Control transfers involving more than one statement. Keep a stack of
 //! lexical destinations so a switch nested in a loop intercepts break but
 //! leaves continue targeting the loop.
@@ -357,6 +384,7 @@ impl<'s> Body<'s, '_, '_> {
             }
             (Some(expr), ret) => self.expect(expr, ret)?,
         }
+        self.line(at);
         // A finally block may still initialize blank final fields, or
         // discard the return. Check only paths that reach the actual exit.
         self.transfer(Transfer::Return, self.finals.assigned.clone(), at)?;
@@ -500,14 +528,21 @@ impl<'s> Body<'s, '_, '_> {
                     )
                 });
         let prefix = protected.then(|| Box::new(std::mem::take(&mut self.code)));
-        let selector_ty = self.expr(selector)?;
+        let (selector_ty, selector_code) = self.fragment(selector)?;
         let exit = self.code.label();
         let (mut entries, cases) = self.switch_labels(block, &selector_ty)?;
-        let typed = cases.enhanced || !cases.tests.is_empty();
+        let typed = cases.enhanced
+            || cases
+                .tests
+                .iter()
+                .any(|(_, test)| !matches!(test, LabelTest::Variant { .. }));
+        let nullable_enum = !typed && cases.enum_selector && cases.null.is_some();
+        let switch_slot = self.next_slot;
         let exhaustive = expression || cases.null.is_some() || typed;
         let unmatched = (exhaustive && cases.default.is_none()).then(|| self.code.label());
         let default = cases.default.or(unmatched);
         if typed {
+            self.code.append(selector_code);
             self.pattern_dispatch(&selector_ty, cases, &mut entries, default.at(at)?, at)?;
         } else {
             if unmatched.is_some()
@@ -515,22 +550,22 @@ impl<'s> Body<'s, '_, '_> {
             {
                 return Err(error(at, "non-exhaustive switch"));
             }
-            self.dispatch(&selector_ty, cases, default.unwrap_or(exit), at)?;
+            let fallback = default.unwrap_or(exit);
+            if cases.enum_selector {
+                self.enum_dispatch(
+                    (selector_ty.class_name().at(at)?, selector_code),
+                    &cases,
+                    &entries,
+                    fallback,
+                    at.parent().unwrap_or(at),
+                )?;
+            } else {
+                self.code.append(selector_code);
+                self.dispatch(&selector_ty, cases, fallback, at)?;
+            }
         }
         if let Some(label) = unmatched {
-            // Separately compiled enum and sealed hierarchies can grow.
-            self.code.bind(label);
-            self.code.new_object("java/lang/MatchException");
-            self.code.emit(Op::Dup);
-            self.code.emit(Op::AConstNull);
-            self.code.emit(Op::AConstNull);
-            self.code.invoke(
-                Invoke::Special,
-                "java/lang/MatchException",
-                "<init>",
-                "(Ljava/lang/String;Ljava/lang/Throwable;)V",
-            );
-            self.code.emit(Op::AThrow);
+            self.unmatched_switch(label);
         }
         if let Some(result) = result {
             self.control.expressions.push(SwitchValue {
@@ -552,6 +587,11 @@ impl<'s> Body<'s, '_, '_> {
         let first = self.next_slot;
         let falls = self.switch_entries(entries, expression, &before, exit)?;
         self.code.end_locals(first);
+        if nullable_enum {
+            for slot in switch_slot..first {
+                self.code.release_local(slot);
+            }
+        }
         self.locals.truncate(locals);
         if expression {
             if falls {
@@ -574,6 +614,22 @@ impl<'s> Body<'s, '_, '_> {
         } else {
             Ok((false, None))
         }
+    }
+
+    fn unmatched_switch(&mut self, label: Label) {
+        // Separately compiled enum and sealed hierarchies can grow.
+        self.code.bind(label);
+        self.code.new_object("java/lang/MatchException");
+        self.code.emit(Op::Dup);
+        self.code.emit(Op::AConstNull);
+        self.code.emit(Op::AConstNull);
+        self.code.invoke(
+            Invoke::Special,
+            "java/lang/MatchException",
+            "<init>",
+            "(Ljava/lang/String;Ljava/lang/Throwable;)V",
+        );
+        self.code.emit(Op::AThrow);
     }
 
     fn switch_labels(
@@ -697,7 +753,7 @@ impl<'s> Body<'s, '_, '_> {
                 continue;
             }
             if cases.enum_selector || cases.enhanced {
-                self.switch_variant(expr, selector, cases, arm, label)?;
+                self.switch_variant(expr, selector, cases, arm)?;
             } else {
                 self.switch_constant(expr, ty, cases, arm, label)?;
             }
@@ -752,7 +808,6 @@ impl<'s> Body<'s, '_, '_> {
         Ok(())
     }
 
-    /// Enum names survive binary reordering and ignore overridden toString.
     /// String.hashCode operates on UTF-16 code units. Dispatch by hash, then
     /// test each colliding constant for equality before entering its arm.
     fn dispatch(&mut self, ty: &Ty, cases: Cases<'s>, default: Label, at: Node<'_>) -> Result<()> {
@@ -767,14 +822,6 @@ impl<'s> Body<'s, '_, '_> {
             self.code
                 .switch(cases.integers.into_iter().collect(), default);
             return Ok(());
-        }
-        if cases.enum_selector {
-            self.code.invoke(
-                Invoke::Virtual,
-                "java/lang/Enum",
-                "name",
-                "()Ljava/lang/String;",
-            );
         }
         let slot = self.temp(&Ty::string(), at)?;
         self.code.emit(Op::Dup);
@@ -872,7 +919,10 @@ impl<'s> Body<'s, '_, '_> {
                 }
                 j::SwitchEntrySyntax::SwitchRule(rule) => {
                     let completes = match rule.body().at(at)? {
-                        j::SwitchRuleBody::Expression(e) if expression => self.yield_value(e)?,
+                        j::SwitchRuleBody::Expression(e) if expression => {
+                            self.line(e.syntax());
+                            self.yield_value(e)?
+                        }
                         j::SwitchRuleBody::Expression(e) => {
                             self.discard(e)?;
                             true

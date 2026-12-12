@@ -144,7 +144,7 @@ struct EnclosingMethod {
 
 struct Nest {
     host: String,
-    members: Vec<(String, String, String, u16)>,
+    members: Vec<(String, bool)>,
 }
 
 struct Component {
@@ -237,15 +237,16 @@ impl Class {
         });
     }
 
-    /// Members give the binary name, declaring type, simple name and flags.
-    /// Local types have no declaring type. Anonymous types also lack a name.
-    pub fn nest(&mut self, host: &str, members: &[(&str, &str, &str, u16)]) {
-        if !members.is_empty() {
+    /// Supply (binary name, enclosing class) pairs in `NestMembers` order.
+    /// The host lists its whole nest. Other classes need only their direct
+    /// declarations for `InnerClasses`.
+    pub fn nest(&mut self, host: &str, members: &[(&str, &str)]) {
+        if host != self.name || !members.is_empty() {
             self.nest = Some(Nest {
                 host: host.into(),
                 members: members
                     .iter()
-                    .map(|&(n, o, s, f)| (n.into(), o.into(), s.into(), f))
+                    .map(|&(name, owner)| (name.into(), owner == self.name))
                     .collect(),
             });
         }
@@ -374,6 +375,9 @@ impl Class {
         u2(out, pool.class(&self.name));
         u2(out, self.parent.as_ref().map_or(0, |name| pool.class(name)));
         write_classes(out, pool, &self.interfaces, "too many interfaces")?;
+        if let Some(nest) = &self.nest {
+            nest.enter_inner(pool);
+        }
         u2(out, count(self.fields.len(), "too many fields")?);
         for field in self.fields {
             code::types::field(&field.component.descriptor, field.value.as_ref())
@@ -453,7 +457,7 @@ impl Class {
             })?;
             attributes += 1;
         }
-        attributes += inner::write(out, pool, self.nest, resolve)?;
+        attributes += inner::write(out, pool, resolve)?;
         out[start..start + 2].copy_from_slice(&attributes.to_be_bytes());
         serialize(self.pool, data)
     }
@@ -546,6 +550,16 @@ impl MethodInfo {
 }
 
 impl Nest {
+    // ClassWriter enters direct declarations after bytecode and the class
+    // header, before the descriptors of the fields and methods.
+    fn enter_inner(&self, pool: &mut Pool) {
+        for (name, direct) in &self.members {
+            if *direct {
+                pool.referenced.push(name.clone());
+            }
+        }
+    }
+
     fn write_host(&self, out: &mut Vec<u8>, pool: &mut Pool, class: &str) -> Result<()> {
         if self.host == class {
             annotations::attribute(out, pool, "NestMembers", |out, pool| {
@@ -565,12 +579,21 @@ impl Nest {
 }
 
 fn write_signature(out: &mut Vec<u8>, pool: &mut Pool, signature: &str) {
+    inner::signature(pool, signature);
     u2(out, pool.utf8("Signature"));
     u4(out, 2);
     u2(out, pool.utf8(signature));
 }
 
 impl Class {
+    /// The synthetic enum array factory is generated first, but enters
+    /// the class after the public enum methods and all source members.
+    pub fn order_enum_methods(&mut self) {
+        if !self.methods.is_empty() {
+            self.methods.rotate_left(1);
+        }
+    }
+
     /// Record constructors are entered before other methods. An implicit
     /// canonical constructor is generated first but entered after every
     /// source constructor. Reorder prepared methods so their instruction

@@ -4,6 +4,44 @@ from cases import Case, invalid, program
 
 
 def switch_cases():
+    # A dead arm still needs attribution, but Lower must not generate a
+    # mapping whose static initializer would touch the discarded enum.
+    yield Case(
+        "switch-enum-initialization-order",
+        {
+            "Main.java": """enum Unused {
+    A;
+    static { System.out.println("unexpected"); }
+}
+enum First {
+    A;
+    static { System.out.println("first"); }
+}
+enum Second {
+    B;
+    static { System.out.println("second"); }
+}
+public class Main {
+    static class Nested {
+        static int f(First e) {
+            return switch (e) { case A -> 1; };
+        }
+    }
+    static int g(Second e) {
+        if (false) return switch (Unused.A) { case A -> 2; };
+        if (false && switch (Unused.A) { case A -> true; }) return 3;
+        assert true : switch (Unused.A) { case A -> 4; };
+        return true ? switch (e) { case B -> 5; } : switch (Unused.A) { case A -> 6; };
+    }
+    public static void main(String[] args) {
+        try { g(null); } catch (NullPointerException expected) { }
+        System.out.println(g(Second.B) + Nested.f(First.A));
+    }
+}
+"""
+        },
+        "Main",
+    )
     yield program(
         "switch-enum-sealed",
         """

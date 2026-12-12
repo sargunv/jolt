@@ -26,7 +26,7 @@
 // See licenses/openjdk for source files and additional notices.
 
 //! Nested classes referenced by a class file (JVMS §4.7.6).
-use super::{Nest, Pool, Result, annotations, count, u2};
+use super::{Pool, Result, annotations, count, u2};
 use hashbrown::HashSet;
 
 /// The class's own `InnerClasses` entry identifies its owner and simple name.
@@ -35,23 +35,63 @@ pub struct MemberClass {
     pub owner: String,
     pub simple: String,
     pub flags: u16,
+    /// Local and anonymous types have an enclosing class but no declaring
+    /// class in the `InnerClasses` attribute.
+    pub local: bool,
+}
+
+/// A signature can reference member types absent from its erased descriptor
+/// (JVMS §4.7.9.1). A suffix such as `LOuter<TT;>.Inner;` completes the name
+/// at the original class position, before any of its type arguments.
+pub(super) fn signature(pool: &mut Pool, signature: &str) {
+    if !signature.contains(['$', '.']) {
+        return;
+    }
+    let mut owners = Vec::new();
+    let mut current: Option<usize> = None;
+    let mut start = 0;
+    let mut suffix = false;
+    for (end, delimiter) in signature.match_indices(['<', '>', ';', ':', '.']) {
+        let part = &signature[start..end];
+        start = end + 1;
+        if suffix {
+            if let Some(i) = current {
+                pool.referenced[i].push('$');
+                pool.referenced[i].push_str(part);
+            }
+        } else if delimiter != ":"
+            && let Some(i) = part.find(['L', 'T'])
+            && let Some(name) = part[i..].strip_prefix('L')
+        {
+            // Only class names can have suffixes. A formal parameter name
+            // ends at ':' and a type variable starts with 'T'.
+            current = Some(pool.referenced.len());
+            pool.referenced.push(name.into());
+        }
+        suffix = delimiter == ".";
+        match delimiter {
+            "<" => owners.push(current.take()),
+            ">" => current = owners.pop().flatten(),
+            ";" | ":" => current = None,
+            _ => {}
+        }
+    }
 }
 
 pub(super) fn write(
     out: &mut Vec<u8>,
     pool: &mut Pool,
-    nest: Option<Nest>,
     mut resolve: impl FnMut(&str) -> Result<Option<MemberClass>>,
 ) -> Result<u16> {
-    let mut entries = nest.map_or_else(Vec::new, |n| n.members);
-    let mut seen: HashSet<_> = entries.iter().map(|entry| entry.0.clone()).collect();
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
     for mut name in std::mem::take(&mut pool.referenced) {
         let start = entries.len();
         while name.contains('$') && !seen.contains(&name) {
             seen.insert(name.clone());
             let Some(member) = resolve(&name)? else { break };
-            let owner = member.owner;
-            entries.push((name, owner.clone(), member.simple, member.flags));
+            let owner = member.owner.clone();
+            entries.push((name, member));
             name = owner;
         }
         // PoolWriter.enterInner visits owners first. The visited set also
@@ -63,25 +103,25 @@ pub(super) fn write(
     }
     annotations::attribute(out, pool, "InnerClasses", |out, pool| {
         u2(out, count(entries.len(), "too many nested types")?);
-        for (name, owner, simple, flags) in entries {
+        for (name, member) in entries {
             u2(out, pool.class(&name));
             u2(
                 out,
-                if owner.is_empty() || simple.is_empty() {
+                if member.local {
                     0
                 } else {
-                    pool.class(&owner)
+                    pool.class(&member.owner)
                 },
             );
             u2(
                 out,
-                if simple.is_empty() {
+                if member.simple.is_empty() {
                     0
                 } else {
-                    pool.utf8(&simple)
+                    pool.utf8(&member.simple)
                 },
             );
-            u2(out, flags);
+            u2(out, member.flags);
         }
         Ok(())
     })?;
