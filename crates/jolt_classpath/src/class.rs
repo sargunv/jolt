@@ -264,15 +264,16 @@ impl<'a> Pool<'a> {
         member_types: &mut Vec<(String, String)>,
     ) -> Result<()> {
         const MEMBER_FLAGS: u16 = 0x000f;
+        let name = self.class_name_index(this)?;
         for _ in 0..data.u16()? {
             let inner = data.u16()?;
             let outer = data.u16()?;
             let simple = data.u16()?;
             let flags = data.u16()?;
-            if outer == this && simple != 0 {
+            if outer != 0 && simple != 0 && self.class_named(outer, name)? {
                 member_types.push((self.text(simple)?, self.class(inner)?));
             }
-            if inner == this {
+            if self.class_named(inner, name)? {
                 if outer != 0 && flags & 0x0008 == 0 {
                     *enclosing_class = Some(self.class(outer)?);
                 }
@@ -342,17 +343,26 @@ impl<'a> Pool<'a> {
             .map_err(|_| invalid("invalid or unrepresentable modified UTF-8"))
     }
 
-    fn class(&mut self, index: u16) -> Result<String> {
+    fn class_name_index(&self, index: u16) -> Result<u16> {
         match *self.entry(index)? {
-            [7, hi, lo] => {
-                let name = self.text(u16::from_be_bytes([hi, lo]))?;
-                if !valid_name(&name) {
-                    return Err(invalid("invalid class or supertype name"));
-                }
-                Ok(name)
-            }
+            [7, hi, lo] => Ok(u16::from_be_bytes([hi, lo])),
             _ => Err(invalid("expected CONSTANT_Class")),
         }
+    }
+
+    // Both Class and Utf8 constants can be duplicated. Compare the encoded
+    // binary names without allocating strings for unrelated inner classes.
+    fn class_named(&mut self, index: u16, name: u16) -> Result<bool> {
+        let candidate = self.class_name_index(index)?;
+        Ok(candidate == name || self.symbol(candidate)? == self.utf8(name)?)
+    }
+
+    fn class(&mut self, index: u16) -> Result<String> {
+        let name = self.text(self.class_name_index(index)?)?;
+        if !valid_name(&name) {
+            return Err(invalid("invalid class or supertype name"));
+        }
+        Ok(name)
     }
 
     // Java strings can contain isolated surrogate halves. Decode only these

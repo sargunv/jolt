@@ -104,6 +104,58 @@ fn jdk(tool: &str, dir: &Path, args: &[&str]) {
 }
 
 #[test]
+fn member_types_follow_binary_names_across_duplicate_constants() -> io::Result<()> {
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("Outer.java"),
+        "package sample;
+         public class Outer<T> {
+             public class Pair<U> { public T first; public U second; }
+         }",
+    )?;
+    jdk(
+        "javac",
+        dir.path(),
+        &["-proc:none", "-g:none", "-d", ".", "Outer.java"],
+    );
+    // Give this_class its own Class and Utf8 constants. InnerClasses
+    // still uses the original indices for both sides of the relationship.
+    for name in ["sample/Outer", "sample/Outer$Pair"] {
+        let file = dir.path().join(format!("{name}.class"));
+        let mut bytes = fs::read(&file)?;
+        let word = |i| u16::from_be_bytes([bytes[i], bytes[i + 1]]);
+        let count = word(8);
+        let mut end = 10;
+        for _ in 1..count {
+            end += match bytes[end] {
+                1 => 3 + usize::from(word(end + 1)),
+                7 => 3,
+                9 | 10 | 12 => 5,
+                tag => panic!("unexpected constant tag {tag} in {name}"),
+            };
+        }
+        bytes[8..10].copy_from_slice(&(count + 2).to_be_bytes());
+        bytes[end + 2..end + 4].copy_from_slice(&count.to_be_bytes());
+        let mut constants = vec![7];
+        constants.extend((count + 1).to_be_bytes());
+        constants.push(1);
+        constants.extend(u16::try_from(name.len()).unwrap().to_be_bytes());
+        constants.extend(name.as_bytes());
+        bytes.splice(end..end, constants);
+        fs::write(file, bytes)?;
+    }
+    let mut path = ClassPath::new(&home(), &[dir.path().to_owned()])?;
+    let outer = path.lookup("sample/Outer")?.unwrap();
+    assert_eq!(
+        outer.member_types,
+        [("Pair".into(), "sample/Outer$Pair".into())]
+    );
+    let pair = path.lookup("sample/Outer$Pair")?.unwrap();
+    assert_eq!(pair.enclosing_class.as_deref(), Some("sample/Outer"));
+    Ok(())
+}
+
+#[test]
 fn sealed_binary_metadata() -> io::Result<()> {
     let dir = tempdir()?;
     fs::write(
