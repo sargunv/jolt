@@ -79,6 +79,20 @@ SLF4J_API = Jar(
     "7b751d952061954d5abfed7181c1f645d336091b679891591d63329c622eb832",
 )
 
+JACKSON_ANNOTATIONS = Jar(
+    "com.fasterxml.jackson.core:jackson-annotations:2.18.3",
+    "8aa5740d80b5a5025508b41bbadbaa1fb3772267c628b2e30681a4f45f8b8931",
+)
+JACKSON_CORE = Jar(
+    "com.fasterxml.jackson.core:jackson-core:2.18.3",
+    "056bc4d3e5e53ce821450fa97b3f9e0f8dde125cf6da6884353bb1f09582e1d9",
+)
+JACKSON_DATABIND = Jar(
+    "com.fasterxml.jackson.core:jackson-databind:2.18.3",
+    "510bdda75a7a6186c5bf33b851239488a1450906ae5757121f2e1cc48a7e108f",
+)
+JACKSON_DEPS = (JACKSON_CORE, JACKSON_ANNOTATIONS, JACKSON_DATABIND)
+
 # Library hashes cover the sources JAR. Jar hashes cover the binary JARs
 # in classpath order, including any required transitive dependencies.
 LIBRARIES = {
@@ -97,6 +111,99 @@ LIBRARIES = {
     "javapoet": Library(
         "com.squareup:javapoet:1.13.0",
         "d1699067787846453fdcc104aeba3946f070fb2c167cfb3445838e4c86bb1f11",
+    ),
+    "jackson-annotations": Library(
+        JACKSON_ANNOTATIONS.coordinate,
+        "af8d284623e54c317ec2209b3c6640f956080a46da5fb4a3001a0c9b645e53f6",
+    ),
+    "jackson-core": Library(
+        JACKSON_CORE.coordinate,
+        "10f173582248ac18958cc45adf9a4a6ebeecfdd54df4cda604ede609d0b6540a",
+        # Jackson shades this dependency after compiling its sources.
+        (
+            Jar(
+                "ch.randelshofer:fastdoubleparser:1.0.90",
+                "e06f1063e1df20b187ef5d06c56c0a3feed079dfaf85a01a6948f3dcb602472f",
+            ),
+        ),
+    ),
+    "jackson-databind": Library(
+        JACKSON_DATABIND.coordinate,
+        "c2906e8d0c3ff5c35658e3627f06870377e744243565198aaad00a90e5dc1d46",
+        (JACKSON_ANNOTATIONS, JACKSON_CORE),
+    ),
+    "jackson-dataformat-cbor": Library(
+        "com.fasterxml.jackson.dataformat:jackson-dataformat-cbor:2.18.3",
+        "2f3ad18835884789c39fca805d8a3abc9323e8c6ec08abaef940670f0edf8ca2",
+        JACKSON_DEPS,
+    ),
+    "jackson-dataformat-csv": Library(
+        "com.fasterxml.jackson.dataformat:jackson-dataformat-csv:2.18.3",
+        "3f29628e2789a60b97df8abadacd3a79cabd236a2d9d9a78643b138ee47be1a9",
+        JACKSON_DEPS,
+    ),
+    "jackson-dataformat-properties": Library(
+        "com.fasterxml.jackson.dataformat:jackson-dataformat-properties:2.18.3",
+        "4f8190debe9d9772695ccebbaee3a401083fbeef88b65aaae87800caf9e7a7ff",
+        JACKSON_DEPS,
+    ),
+    "jackson-dataformat-smile": Library(
+        "com.fasterxml.jackson.dataformat:jackson-dataformat-smile:2.18.3",
+        "dd093e63af43e818808219dd937d8451baa1918480efcef9620969e3a1c8213e",
+        JACKSON_DEPS,
+    ),
+    "jackson-dataformat-xml": Library(
+        "com.fasterxml.jackson.dataformat:jackson-dataformat-xml:2.18.3",
+        "ed3bc424469cea5780bcbd0184a01557fd15c91d10c69cd2075bb59498c184a8",
+        (
+            *JACKSON_DEPS,
+            Jar(
+                "org.codehaus.woodstox:stax2-api:4.2.2",
+                "a61c48d553efad78bc01fffc4ac528bebbae64cbaec170b2a5e39cf61eb51abe",
+            ),
+            Jar(
+                "com.fasterxml.woodstox:woodstox-core:7.0.0",
+                "eeb3853282c24964a93a6eb4c1bbcb60c8d09fd8e0ffc75ab64ad21045a1fa78",
+            ),
+        ),
+    ),
+    "jackson-dataformat-yaml": Library(
+        "com.fasterxml.jackson.dataformat:jackson-dataformat-yaml:2.18.3",
+        "d0cc17d710f15b908940bfaf37290ddcf0f6d15c27a57c53136743687fad228b",
+        (
+            *JACKSON_DEPS,
+            Jar(
+                "org.yaml:snakeyaml:2.3",
+                "63a76fe66b652360bd4c2c107e6f0258daa7d4bb492008ba8c26fcd230ff9146",
+            ),
+        ),
+    ),
+    "jackson-datatype-jdk8": Library(
+        "com.fasterxml.jackson.datatype:jackson-datatype-jdk8:2.18.3",
+        "c3a2cc2adb931186811adf956b819068bcbefa392c1217468b0dc9adae4cfeb3",
+        JACKSON_DEPS,
+    ),
+    "jackson-datatype-jsr310": Library(
+        "com.fasterxml.jackson.datatype:jackson-datatype-jsr310:2.18.3",
+        "b0804c86a62b2a3cfdcaa9b40eade3b03f64fcc53ad873f3cbfcfa8e0adc9570",
+        JACKSON_DEPS,
+    ),
+    "jackson-datatype-jsr353": Library(
+        "com.fasterxml.jackson.datatype:jackson-datatype-jsr353:2.18.3",
+        "aa3abbbc3364db75287ebd1961371488062f11ee480c226ceb85805b987824da",
+        (
+            *JACKSON_DEPS,
+            # GlassFish provides the JSON-P API and its runtime in one JAR.
+            Jar(
+                "org.glassfish:javax.json:1.1.4",
+                "17fdeb7e22375a7fb40bb0551306f6dcf2b5743078668adcdf6c642c9a9ec955",
+            ),
+        ),
+    ),
+    "jackson-module-parameter-names": Library(
+        "com.fasterxml.jackson.module:jackson-module-parameter-names:2.18.3",
+        "2d4730860882753faa87940bf2e2df9bdb7de616156fd0f0ab6dffeeb2b4637a",
+        JACKSON_DEPS,
     ),
     "jopt-simple": Library(
         "net.sf.jopt-simple:jopt-simple:5.0.4",

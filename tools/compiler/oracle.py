@@ -203,9 +203,9 @@ def difference(expected, actual):
 def classpath_for(case: Case, root):
     """Use one explicit classpath for compilation, inspection and any client."""
     if case.classpath:
-        if case.dependency or case.main is not None or case.client:
+        if case.dependency or (case.main is not None) != bool(case.client):
             raise ValueError(
-                "external dependencies are for compile-only fixtures"
+                "external dependencies require compile-only sources or a local client"
             )
         return os.pathsep.join(map(str, case.classpath))
     empty = root / "empty"

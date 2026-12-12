@@ -51,6 +51,8 @@ class files and failure report under `target/compiler-oracle/`.
   (Apache-2.0),
   [Gson 2.10.1](https://repo.maven.apache.org/maven2/com/google/code/gson/gson/2.10.1/)
   (Apache-2.0),
+  [Jackson 2.18.3](https://repo.maven.apache.org/maven2/com/fasterxml/jackson/)
+  (Apache-2.0),
   [jopt-simple 5.0.4](https://repo.maven.apache.org/maven2/net/sf/jopt-simple/jopt-simple/5.0.4/)
   (MIT),
   [lz4-java 1.8.0](https://repo.maven.apache.org/maven2/org/lz4/lz4-java/1.8.0/)
@@ -78,6 +80,14 @@ class files and failure report under `target/compiler-oracle/`.
   `slf4j-reload4j` also uses reload4j 1.2.22. `slf4j-ext` uses cal10n-api 0.8.1
   and Javassist 3.4.GA. The lz4-java sources JAR omits generated compressors.
   Its case covers the published sources only.
+
+  The Jackson cases build each module independently. Core compiles against
+  FastDoubleParser 1.0.90, which Jackson bundles after compilation. Databind
+  uses the published Annotations and Core JARs. The six data formats, three
+  data types and Parameter Names module use all three published JARs. YAML
+  also needs SnakeYAML 2.3, XML needs Stax2 API 4.2.2 and Woodstox 7.0.0,
+  and JSR 353 uses GlassFish JSON-P 1.1.4. Each module's own binary stays
+  off its classpath.
 - `all` runs all suites, including `library`. Add `--self-test` to use javac on
   both sides to check the fixtures and environment. The oracle runs up to four
   cases concurrently by default. Use `--jobs 1` to serialize them.
@@ -145,12 +155,14 @@ It does not establish Java conformance.
 ```sh
 mise run compiler:clients
 mise exec -- python tools/compiler/clients.py --case 'commons-*' --jolt target/release/jolt
+mise exec -- python tools/compiler/clients.py --case 'jackson-*' --jolt target/release/jolt
 ```
 
-This separate suite **runs code from fourteen pinned third-party libraries**.
+This separate suite **runs code from pinned third-party libraries**.
 Each [local client](clients/) exercises a library built from its sources JAR.
 The harness builds and runs the client with all four pairings of javac and Jolt
-as the library and client compilers. It checks class APIs, JVM verification,
+as the library and client compilers. The same pinned dependencies are on the
+classpath for each pairing. It checks class APIs, JVM verification,
 exit status, stdout and stderr against the javac-only pairing. Failures retain
 their sources, classes and report under `target/compiler-clients/`.
 
@@ -159,7 +171,14 @@ SnakeYAML aliases and round trips, ANTLR token streams, parse trees and
 rewriting, JSON-java and minimal-json parsing, RE2/J matching, Murmur hashing,
 Commons Codec, CSV and CLI, Commons Lang string normalization, object diffs,
 stream collectors and reflective varargs, jopt-simple and SLF4J message
-formatting. No upstream test suites or build scripts run. The `library` and
+formatting.
+
+Jackson clients exercise annotation reflection, streaming JSON, record
+binding, generic types and parameter names. The format clients read and
+write CBOR, CSV, Java properties, Smile, XML and YAML. The data type clients
+cover Java optionals and streams, dates and times, and JSON-P values.
+
+No upstream test suites or build scripts run. The `library` and
 `all` oracle suites keep third-party classes uninitialized.
 
 ## Sweeping Spring sources

@@ -10,17 +10,30 @@ import argparse
 import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from fnmatch import fnmatchcase
 from pathlib import Path
 
-from cases import ROOT, Case
-from libraries import LIBRARIES
+from cases import ROOT, library
 from oracle import DEFAULT_JOLT, HERE, compare, prepare
 
 # A missing client must fail the suite, even when running offline.
 CLIENTS = {
     "antlr": "Antlr",
     "javapoet": "Poet",
+    "jackson-annotations": "JacksonAnnotations",
+    "jackson-core": "JacksonCore",
+    "jackson-databind": "JacksonDatabind",
+    "jackson-dataformat-cbor": "JacksonCbor",
+    "jackson-dataformat-csv": "JacksonCsv",
+    "jackson-dataformat-properties": "JacksonProperties",
+    "jackson-dataformat-smile": "JacksonSmile",
+    "jackson-dataformat-xml": "JacksonXml",
+    "jackson-dataformat-yaml": "JacksonYaml",
+    "jackson-datatype-jdk8": "JacksonJdk8",
+    "jackson-datatype-jsr310": "JacksonJavaTime",
+    "jackson-datatype-jsr353": "JacksonJsonp",
+    "jackson-module-parameter-names": "JacksonParameterNames",
     "gson": "GsonClient",
     "snakeyaml": "YamlClient",
     "json": "JsonOrg",
@@ -39,7 +52,7 @@ CLIENTS = {
 def check(name, work, jolt):
     main = CLIENTS[name]
     client = (HERE / "clients" / f"{main}.java").read_text(encoding="utf-8")
-    case = Case(name, LIBRARIES[name].sources(), main, client=client)
+    case = replace(next(library(name)), main=main, client=client)
     root = work / name
     try:
         status, detail = compare(case, root, work, jolt)
