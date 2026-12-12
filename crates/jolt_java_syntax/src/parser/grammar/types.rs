@@ -346,6 +346,9 @@ impl Parser<'_> {
             let initializer = self.start();
             self.bump();
             let values = self.start();
+            if self.at(JavaSyntaxKind::Comma) && self.nth(1) == JavaSyntaxKind::RBrace {
+                self.bump();
+            }
             let mut guard = self.loop_guard();
             while !self.at_expression_list_close(JavaSyntaxKind::RBrace) && self.check(&mut guard) {
                 self.parse_annotation_element_value(JavaSyntaxKind::RBrace);

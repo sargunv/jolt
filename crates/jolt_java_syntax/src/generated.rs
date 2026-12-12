@@ -4174,7 +4174,7 @@ impl<'a> EnumConstantList<'a> {
     /// Items, separators, and missing elements in order.
     pub fn elements(self) -> impl Iterator<Item = ListElement<'a, EnumConstant<'a>>> + 'a {
         self.0.slots().enumerate().map(|(index, element)| {
-            if index % 2 == 0 {
+            if index % 2 == 0 && !matches!(element, Some(SyntaxElement::Token(_))) {
                 ListElement::item(element, cast::<EnumConstant<'a>>)
             } else {
                 ListElement::separator(element)
@@ -5735,7 +5735,7 @@ impl<'a> AnnotationElementValueList<'a> {
         self,
     ) -> impl Iterator<Item = ListElement<'a, AnnotationElementValue<'a>>> + 'a {
         self.0.slots().enumerate().map(|(index, element)| {
-            if index % 2 == 0 {
+            if index % 2 == 0 && !matches!(element, Some(SyntaxElement::Token(_))) {
                 ListElement::item(element, cast::<AnnotationElementValue<'a>>)
             } else {
                 ListElement::separator(element)
@@ -5956,7 +5956,7 @@ impl<'a> VariableInitializerList<'a> {
         self,
     ) -> impl Iterator<Item = ListElement<'a, VariableInitializerValue<'a>>> + 'a {
         self.0.slots().enumerate().map(|(index, element)| {
-            if index % 2 == 0 {
+            if index % 2 == 0 && !matches!(element, Some(SyntaxElement::Token(_))) {
                 ListElement::item(element, cast::<VariableInitializerValue<'a>>)
             } else {
                 ListElement::separator(element)
@@ -9900,7 +9900,7 @@ impl SyntaxFactory for JavaSyntaxFactory {
             K::EnumConstantList => sink.separated_list(
                 raw,
                 i.len(),
-                1,
+                0,
                 Trailing::Optional,
                 |c| node(i, c) == Some(K::EnumConstant) || node(i, c) == Some(K::Bogus),
                 |c| token(i, c) == Some(K::Comma),

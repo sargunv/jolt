@@ -752,7 +752,7 @@ pub(crate) fn java() -> Schema {
                     req("close_brace", t("RBrace")),
                 ],
             ),
-            list("EnumConstantList", 1, n("EnumConstant")).separated("Comma", Trailing::Optional),
+            list("EnumConstantList", 0, n("EnumConstant")).separated("Comma", Trailing::Optional),
             node(
                 "EnumConstant",
                 vec![

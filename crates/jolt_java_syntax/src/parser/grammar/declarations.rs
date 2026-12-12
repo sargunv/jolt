@@ -864,18 +864,27 @@ impl Parser<'_> {
     pub(super) fn parse_enum_body_contents(&mut self, type_name: Option<usize>) {
         if !self.at(JavaSyntaxKind::Semicolon) && !self.at(JavaSyntaxKind::RBrace) {
             let list = self.start();
-            // Unguarded: every further iteration first eats a `,`.
-            loop {
-                self.parse_enum_constant();
-                if !self.eat(JavaSyntaxKind::Comma)
-                    || self.at(JavaSyntaxKind::Semicolon)
-                    || self.at(JavaSyntaxKind::RBrace)
-                {
-                    break;
+            // The comma in EnumBody is independent of the constants (§8.9).
+            if self.at(JavaSyntaxKind::Comma)
+                && matches!(
+                    self.nth(1),
+                    JavaSyntaxKind::Semicolon | JavaSyntaxKind::RBrace
+                )
+            {
+                self.bump();
+            } else {
+                // Unguarded: every further iteration first eats a `,`.
+                loop {
+                    self.parse_enum_constant();
+                    if !self.eat(JavaSyntaxKind::Comma)
+                        || self.at(JavaSyntaxKind::Semicolon)
+                        || self.at(JavaSyntaxKind::RBrace)
+                    {
+                        break;
+                    }
                 }
             }
             self.complete(list, JavaSyntaxKind::EnumConstantList);
-            self.eat(JavaSyntaxKind::Comma);
         }
 
         let has_body_separator = self.eat(JavaSyntaxKind::Semicolon);

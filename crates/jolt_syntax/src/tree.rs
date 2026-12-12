@@ -444,6 +444,11 @@ impl NodeSink<'_> {
         separator: impl Fn(usize) -> bool,
     ) -> NodeId {
         let input = self.input;
+        // An optional list with an independent trailing separator admits
+        // that separator alone. There is no missing item to recover.
+        if len == 1 && minimum == 0 && trailing == Trailing::Optional && separator(0) {
+            return self.push(kind, std::iter::once(Some(input[0].slot)), false);
+        }
         let mut slots = std::mem::take(self.scratch);
         slots.clear();
         let mut cursor = 0;

@@ -1,0 +1,29 @@
+---
+source: crates/jolt_formatter/tests/corpus.rs
+expression: snapshot
+---
+formatted:
+@interface Tags {
+  int[] value() default { , };
+}
+
+@Tags({ , })
+class Empty {
+  int[] xs = { , };
+  int[][] rows = { { /* empty */, }, new int[] { , } };
+
+  enum NoValues {
+    ,
+  }
+
+  enum WithMethod {
+    ,;
+
+    int n() {
+      return 0;
+    }
+  }
+}
+
+diagnostics:
+(none)
