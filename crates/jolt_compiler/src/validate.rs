@@ -88,6 +88,70 @@ fn check_override(
     Ok(())
 }
 
+/// A package-private abstract method is invisible outside its package but
+/// still prevents instantiation (§8.1.1.1). An intervening class in that
+/// package may have overridden it, even with a wider abstract declaration
+/// whose implementation is checked by the ordinary inheritance rules.
+fn check_hidden_abstract(
+    owner: &str,
+    method: &Member,
+    seen: &HashMap<String, Ty>,
+    symbols: &mut Symbols<'_>,
+    at: Node<'_>,
+) -> Result<()> {
+    // Only nearer superclasses have been visited at this point.
+    for name in seen.keys() {
+        if name == owner || package(name) != package(owner) {
+            continue;
+        }
+        let class = symbols.get(name, at)?;
+        if class.access & a::INTERFACE != 0 {
+            continue;
+        }
+        let candidate =
+            |m: &Member| m.name == method.name && m.access & (a::PRIVATE | a::STATIC) == 0;
+        let mut overloads = class.methods.iter().filter(|m| candidate(m)).peekable();
+        if overloads.peek().is_none() {
+            continue;
+        }
+        if overloads.any(|m| key(m) == key(method)) {
+            return Ok(());
+        }
+        if method.signature.is_some() {
+            // Substitute in the intermediate declaration, not the final
+            // subclass, where an unrelated overload might also match.
+            let receiver = symbols.implicit_type(name);
+            let parent = symbols.supertype(&receiver, owner, at)?.at(at)?;
+            let (params, _) = symbols.member_signature(&parent, method, at)?;
+            let mut descriptor = String::from("(");
+            descriptor.extend(params.iter().map(Ty::descriptor));
+            if symbols
+                .get(name, at)?
+                .methods
+                .iter()
+                .any(|m| candidate(m) && key(m).1 == descriptor)
+            {
+                return Ok(());
+            }
+        }
+    }
+    let mut failure = error(
+        at,
+        format!(
+            "missing implementation of package-private method {}.{}{}",
+            owner.replace('/', "."),
+            method.name,
+            method.descriptor
+        ),
+    );
+    if let Some(keyword) =
+        j::ClassDeclaration::cast(at).and_then(j::ClassDeclaration::class_keyword)
+    {
+        failure.offset = keyword.text_range().start();
+    }
+    Err(failure)
+}
+
 /// The inherited method as seen from the source class and the erased
 /// descriptor used by callers compiled against its declaring class.
 struct Inherited {
@@ -629,6 +693,7 @@ impl Declaration<'_> {
             // ancestor already exposes more distant public implementations
             // through its own visibility bridges.
             exposed |= parent.access & (a::PUBLIC | a::INTERFACE) == a::PUBLIC;
+            let mut hidden = Vec::new();
             for m in &parent.methods {
                 if m.name.starts_with('<')
                     || m.access & a::PRIVATE != 0
@@ -638,8 +703,17 @@ impl Declaration<'_> {
                         && name == "java/lang/Object" && m.access & a::PUBLIC == 0)
                     || (parent.access & a::INTERFACE != 0
                         && m.access & (a::BRIDGE | a::STATIC) != 0)
-                    || (visibility(m.access) == 1 && declaration.is_none_or(|d| package(&name) != d.unit.package))
                 {
+                    continue;
+                }
+                if visibility(m.access) == 1
+                    && declaration.is_none_or(|d| package(&name) != d.unit.package)
+                {
+                    if m.access & a::ABSTRACT != 0
+                        && declaration.is_some_and(|d| d.header.flags & a::ABSTRACT == 0)
+                    {
+                        hidden.push(m.clone());
+                    }
                     continue;
                 }
                 if m.access & a::ABSTRACT != 0
@@ -656,6 +730,9 @@ impl Declaration<'_> {
                         m.clone(),
                     ));
                 }
+            }
+            for method in hidden {
+                check_hidden_abstract(&name, &method, &seen, symbols, at)?;
             }
         }
         inherited

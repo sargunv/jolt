@@ -667,6 +667,102 @@ def conformance():
         }
         static class Raw extends Generic {}""",
     )
+    hidden = """
+        package base;
+        public abstract class Base {
+            abstract String value();
+            public String read() { return value(); }
+        }
+    """
+    yield Case(
+        "conformance-hidden-abstract-direct",
+        {
+            "base/Base.java": hidden,
+            "other/Child.java": """
+                package other;
+                public class Child extends base.Base {
+                    String value() { return "unrelated"; }
+                }
+            """,
+        },
+        None,
+        "does.not.override.abstract",
+    )
+    for suffix, package, method in [
+        ("foreign", "other", 'public String value() { return "unrelated"; }'),
+        ("overload", "base", 'String value(int i) { return "unrelated"; }'),
+        ("redeclaration", "base", "abstract String value();"),
+    ]:
+        yield Case(
+            f"conformance-hidden-abstract-{suffix}",
+            {
+                "base/Base.java": hidden,
+                f"{package}/Mid.java": f"package {package}; public abstract class Mid extends base.Base {{ {method} }}",
+                "Main.java": f'public class Main extends {package}.Mid {{ public String value() {{ return "main"; }} }}',
+            },
+            None,
+            "does.not.override.abstract",
+        )
+    for suffix, method in [
+        ("implemented", 'String value() { return "base"; }'),
+        ("widened", "protected abstract String value();"),
+    ]:
+        yield Case(
+            f"conformance-hidden-abstract-{suffix}",
+            {
+                "base/Base.java": hidden,
+                "base/Mid.java": f"package base; public abstract class Mid extends Base {{ {method} }}",
+                "Main.java": """
+                    public class Main extends base.Mid {
+                        public String value() { return "main"; }
+                        public static void main(String[] args) {
+                            System.out.println(new Main().read());
+                        }
+                    }
+                """,
+            },
+        )
+    generic_base = """
+        package base;
+        public abstract class Base<T> {
+            abstract int length(T value);
+            public int read(T value) { return length(value); }
+        }
+    """
+    yield Case(
+        "conformance-hidden-abstract-late-substitution",
+        {
+            "base/Base.java": generic_base,
+            "base/Mid.java": """
+                package base;
+                public abstract class Mid<U> extends Base<U> {
+                    int length(String value) { return value.length(); }
+                }
+            """,
+            "Main.java": "public class Main extends base.Mid<String> {}",
+        },
+        None,
+        "does.not.override.abstract",
+    )
+    yield Case(
+        "conformance-hidden-abstract-specialized",
+        {
+            "base/Base.java": generic_base,
+            "base/Mid.java": """
+                package base;
+                public class Mid extends Base<String> {
+                    int length(String value) { return value.length(); }
+                }
+            """,
+            "Main.java": """
+                public class Main extends base.Mid {
+                    public static void main(String[] args) {
+                        System.out.println(new Main().read("abc"));
+                    }
+                }
+            """,
+        },
+    )
     yield program(
         "conformance-loop-variable-bound",
         """
