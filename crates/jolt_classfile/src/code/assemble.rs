@@ -56,6 +56,9 @@ impl Code {
                         wide,
                     });
                 }
+                Insn::Spill | Insn::Restore(..) => {
+                    flow.expand(self, i, |op| encode(&op, pool, out))?;
+                }
                 Insn::Switch(table) => dispatch(table, out, base, &mut jumps)?,
                 _ => encode(insn, pool, out)?,
             }
@@ -134,28 +137,26 @@ fn jump(out: &mut Vec<u8>, condition: Option<Condition>, wide: bool) -> usize {
     }
 }
 
+fn local(out: &mut Vec<u8>, kind: super::Kind, slot: u16, base: u8, compact: u8) {
+    if let Ok(index) = u8::try_from(slot) {
+        if index < 4 {
+            out.push(compact + 4 * (kind as u8) + index);
+        } else {
+            out.extend([base + kind as u8, index]);
+        }
+    } else {
+        out.extend([0xc4, base + kind as u8]);
+        u2(out, slot);
+    }
+}
+
 fn encode(insn: &Insn, pool: &mut Pool, out: &mut Vec<u8>) -> Result<()> {
     match insn {
         Insn::Plain(op) => out.push(*op as u8),
         Insn::Constant(value) => constant(out, pool, value),
         Insn::ClassLiteral(name) => ldc(out, pool.class(name)),
-        Insn::Load(kind, slot) | Insn::Store(kind, slot) => {
-            let (base, compact) = if matches!(insn, Insn::Load(..)) {
-                (0x15, 0x1a)
-            } else {
-                (0x36, 0x3b)
-            };
-            if let Ok(index) = u8::try_from(*slot) {
-                if index < 4 {
-                    out.push(compact + 4 * (*kind as u8) + index);
-                } else {
-                    out.extend([base + *kind as u8, index]);
-                }
-            } else {
-                out.extend([0xc4, base + *kind as u8]);
-                u2(out, *slot);
-            }
-        }
+        Insn::Load(kind, slot) => local(out, *kind, *slot, 0x15, 0x1a),
+        Insn::Store(kind, slot) => local(out, *kind, *slot, 0x36, 0x3b),
         Insn::Increment(slot, change) => {
             if let (Ok(index), Ok(delta)) = (u8::try_from(*slot), i8::try_from(*change)) {
                 out.extend([0x84, index, delta.to_be_bytes()[0]]);
@@ -232,7 +233,9 @@ fn encode(insn: &Insn, pool: &mut Pool, out: &mut Vec<u8>) -> Result<()> {
             );
         }
         Insn::Return(kind) => out.push(0xac + *kind as u8),
-        Insn::Jump(..) | Insn::Switch(_) => return Err("unrelocated branch".into()),
+        Insn::Jump(..) | Insn::Switch(_) | Insn::Spill | Insn::Restore(..) => {
+            return Err("unexpanded instruction".into());
+        }
     }
     Ok(())
 }

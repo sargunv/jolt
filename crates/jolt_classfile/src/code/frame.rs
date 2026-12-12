@@ -1,6 +1,8 @@
 //! Forward type propagation over basic blocks (JVMS §4.10). The worklist
 //! revisits a block only when its entry loses precision at a join.
 
+mod spill;
+
 use super::{
     Code, Condition, Constant, Field, Insn, Invoke, Kind, Op,
     types::{self, Signature, Ty},
@@ -100,6 +102,7 @@ impl<'a> Frame<'a> {
 
     fn step(&mut self, insn: &'a Insn, pc: usize, owner: &'a str, result: Kind) -> Result<()> {
         match insn {
+            Insn::Spill | Insn::Restore(..) => return Err("unexpanded stack spill".into()),
             Insn::Plain(op) => self.plain(*op)?,
             Insn::ClassLiteral(_) => self.push(Ty::Object("java/lang/Class")),
             Insn::Constant(value) => self.push(match value {
@@ -406,6 +409,7 @@ pub(super) struct Handler<'a> {
 }
 
 pub(super) struct Flow<'a> {
+    spills: Option<Box<spill::Spills>>,
     local_types: Vec<Option<&'a str>>,
     results: Vec<Option<&'a str>>,
     pub(super) handlers: Vec<Handler<'a>>,
@@ -508,17 +512,8 @@ impl Code {
             .ok_or_else(|| "jump to missing instruction".into())
     }
 
-    pub(super) fn analyze<'a>(
-        &'a self,
-        owner: &'a str,
-        name: &str,
-        flags: u16,
-        signature: &Signature<'a>,
-    ) -> Result<Flow<'a>> {
+    fn block_starts(&self) -> Result<Vec<bool>> {
         let len = self.insns.len();
-        if self.invalid || len == 0 || len > usize::from(u16::MAX) {
-            return Err("invalid label, empty code or too many instructions".into());
-        }
         let mut starts = vec![false; len];
         for (i, op) in self.insns.iter().enumerate() {
             if let Insn::Switch(table) = op {
@@ -534,10 +529,26 @@ impl Code {
                 }
             }
         }
+        Ok(starts)
+    }
+
+    pub(super) fn analyze<'a>(
+        &'a self,
+        owner: &'a str,
+        name: &str,
+        flags: u16,
+        signature: &Signature<'a>,
+    ) -> Result<Flow<'a>> {
+        let len = self.insns.len();
+        if self.invalid || len == 0 || len > usize::from(u16::MAX) {
+            return Err("invalid label, empty code or too many instructions".into());
+        }
+        let mut starts = self.block_starts()?;
         let handlers = self.handlers(&mut starts)?;
         let exception_edges = exception_edges(&handlers, &starts, &self.insns)?;
         let mut exception = Frame::default();
         let mut flow = Flow {
+            spills: None,
             local_types: Vec::new(),
             results: Vec::new(),
             handlers,
@@ -585,9 +596,11 @@ impl Code {
                     std::mem::swap(&mut exception.locals, &mut state.locals);
                 }
                 flow.live[pc] = true;
-                state
-                    .step(insn, pc, owner, result)
-                    .map_err(|e| format!("instruction {pc}: {e}"))?;
+                match insn {
+                    Insn::Spill | Insn::Restore(..) => flow.spill(self, pc, &mut state),
+                    _ => state.step(insn, pc, owner, result),
+                }
+                .map_err(|e| format!("instruction {pc}: {e}"))?;
                 flow.max_stack = flow.max_stack.max(state.depth);
                 flow.max_locals = flow.max_locals.max(state.locals.len());
                 match insn {
@@ -641,7 +654,10 @@ fn exception_edges(
                 || starts[pc]
                 || matches!(
                     insns[pc - 1],
-                    Insn::Store(..) | Insn::Invoke(Invoke::Special, _)
+                    Insn::Store(..)
+                        | Insn::Spill
+                        | Insn::Restore(..)
+                        | Insn::Invoke(Invoke::Special, _)
                 )
             {
                 edges[pc].push(index);

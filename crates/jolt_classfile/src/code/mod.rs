@@ -238,6 +238,8 @@ enum Insn {
     Load(Kind, u16),
     Store(Kind, u16),
     Increment(u16, i16),
+    Spill,
+    Restore(Label, Kind),
     New(String),
     CheckCast(String),
     InstanceOf(String),
@@ -363,7 +365,7 @@ impl Code {
             }
             for insn in &mut other.insns {
                 match insn {
-                    Insn::Jump(_, label) => label.0 += self.labels.len(),
+                    Insn::Jump(_, label) | Insn::Restore(label, _) => label.0 += self.labels.len(),
                     Insn::Switch(table) => {
                         table.default.0 += self.labels.len();
                         for (_, label) in &mut table.cases {
@@ -392,6 +394,83 @@ impl Code {
             .extend(other.labels.into_iter().map(|pos| pos.map(|i| i + base)));
         self.lines
             .extend(other.lines.into_iter().map(|(i, line)| (i + base, line)));
+    }
+
+    /// Insert straight-line value conversions at their original expression
+    /// sites after the common result type becomes known. Sites must be in
+    /// instruction order. A branch to a site enters its conversion, and a
+    /// surrounding exception region covers it. Relocate all offsets once.
+    pub fn insert_conversions(&mut self, conversions: impl IntoIterator<Item = (Label, Self)>) {
+        if self.invalid {
+            return;
+        }
+        let mut offsets = Vec::with_capacity(self.insns.len() + 1);
+        let mut original = std::mem::take(&mut self.insns).into_iter();
+        let mut rewritten = Vec::with_capacity(original.len());
+        for (site, code) in conversions {
+            let Some(&Some(pc)) = self.labels.get(site.0) else {
+                self.invalid = true;
+                return;
+            };
+            if pc < offsets.len()
+                || pc - offsets.len() >= original.len()
+                || code.invalid
+                || !code.labels.is_empty()
+                || !code.catches.is_empty()
+                || !code.references.is_empty()
+                || !code.lines.is_empty()
+                || code.sites.is_some()
+                || !code
+                    .insns
+                    .iter()
+                    .all(|i| matches!(i, Insn::Plain(_) | Insn::Invoke(..) | Insn::Store(..)))
+            {
+                self.invalid = true;
+                return;
+            }
+            let preceding = pc - offsets.len();
+            offsets.extend(rewritten.len()..=rewritten.len() + preceding);
+            rewritten.extend(original.by_ref().take(preceding));
+            rewritten.extend(code.insns);
+            rewritten.extend(original.by_ref().take(1));
+        }
+        offsets.extend(rewritten.len()..=rewritten.len() + original.len());
+        rewritten.extend(original);
+        self.insns = rewritten;
+        for pc in self.labels.iter_mut().flatten() {
+            *pc = offsets[*pc];
+        }
+        for (pc, _) in &mut self.lines {
+            *pc = offsets[*pc];
+        }
+        for reference in &mut self.references {
+            if let Reference::Operand(pc, _) = reference {
+                *pc = offsets[*pc];
+            }
+        }
+        if let Some(sites) = &mut self.sites {
+            sites.relocate(&offsets);
+        }
+    }
+
+    /// Save pending operands across an expression containing exception
+    /// handlers. A handler discards the operand stack, including operands
+    /// owned by the caller of a relocatable fragment. Only the final frame
+    /// pass knows their number, kinds and uninitialized-object identities.
+    #[must_use]
+    pub fn spill_stack(&mut self) -> Label {
+        let start = self.label();
+        self.bind(start);
+        self.insns.push(Insn::Spill);
+        // The number of stores and loads is unknown until frame analysis.
+        // Use wide branches in methods containing these variable-size pairs.
+        self.switch_bytes += 32768;
+        start
+    }
+
+    /// Restore saved operands underneath the single expression result.
+    pub fn restore_stack(&mut self, start: Label, result: Kind) {
+        self.insns.push(Insn::Restore(start, result));
     }
 
     pub fn emit(&mut self, op: Op) {

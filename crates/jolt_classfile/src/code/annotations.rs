@@ -12,6 +12,15 @@ pub(super) struct Sites {
 }
 
 impl Sites {
+    pub(super) fn relocate(&mut self, offsets: &[usize]) {
+        for (location, _) in &mut self.entries {
+            match location {
+                Location::Instruction(i) | Location::ScopeEnd(i) => *i = offsets[*i],
+                Location::Handler(_) => (),
+            }
+        }
+    }
+
     pub(super) fn local_slots(&mut self) -> impl Iterator<Item = &mut u16> {
         fn local(t: &mut TypeAnnotation) -> Option<&mut u16> {
             match &mut t.target {

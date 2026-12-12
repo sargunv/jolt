@@ -364,3 +364,64 @@ fn verified_exception_handlers_are_ordered() {
     class.method(PUBLIC_STATIC, "main", "([Ljava/lang/String;)V", Some(code));
     assert_eq!(verify_and_run(class), "12\n0\n-1\n");
 }
+
+#[test]
+fn protected_expression_preserves_wide_operands_and_constructor_aliases() {
+    // The caller keeps a receiver, a long, a double and both references
+    // to a not-yet-initialized object live across a separately built
+    // expression. Its catch handler sees only a throwable.
+    let mut code = Code::new();
+    let entry = code.label();
+    code.bind(entry);
+    output(&mut code);
+    code.constant(Constant::Long(100));
+    code.constant(Constant::Double(3.5));
+    code.new_object("java/lang/Long");
+    code.emit(Op::Dup);
+
+    let mut fragment = Code::new();
+    let saved = fragment.spill_stack();
+    let start = fragment.label();
+    let handler = fragment.label();
+    let done = fragment.label();
+    fragment.bind(start);
+    fragment.int(0);
+    fragment.store(Kind::Int, 300);
+    fragment.int(1);
+    fragment.load(Kind::Int, 300);
+    fragment.emit(Op::IDiv);
+    fragment.emit(Op::I2L);
+    fragment.goto(done);
+    fragment.bind(handler);
+    fragment.emit(Op::Pop);
+    fragment.constant(Constant::Long(7));
+    fragment.bind(done);
+    fragment.catch(start, handler, handler, None);
+    fragment.restore_stack(saved, Kind::Long);
+    code.append(fragment);
+
+    code.invoke(Invoke::Special, "java/lang/Long", "<init>", "(J)V");
+    code.invoke(Invoke::Virtual, "java/lang/Long", "longValue", "()J");
+    code.emit(Op::L2D);
+    code.emit(Op::DAdd);
+    code.emit(Op::D2L);
+    code.emit(Op::LAdd);
+    println(&mut code, "(J)V");
+    code.return_value(Kind::Void);
+    let mut probe = class();
+    probe.method(PUBLIC_STATIC, "main", "([Ljava/lang/String;)V", Some(code));
+    assert_eq!(verify_and_run(probe), "110\n");
+}
+
+#[test]
+fn reject_malformed_protected_expression() {
+    reject(
+        |code| {
+            let saved = code.spill_stack();
+            code.int(1);
+            code.restore_stack(saved, Kind::Long);
+            code.return_value(Kind::Void);
+        },
+        "protected expression",
+    );
+}
