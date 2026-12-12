@@ -105,6 +105,9 @@ other rejections.
 
 ## Measuring clean builds
 
+See the [measured results](RESULTS.md) for one run with the exact inputs and
+machine.
+
 ```sh
 mise run compiler:bench --files 1
 mise exec -- python tools/compiler/bench.py --library slf4j

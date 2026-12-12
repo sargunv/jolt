@@ -1,6 +1,6 @@
 # Jolt Vision
 
-## Now: a Java formatter
+## Java formatter
 
 Jolt is a fast, opinionated Java formatter, shipped as a static native CLI and
 as a dprint WebAssembly plugin built from the same code.
@@ -24,9 +24,33 @@ once before layout, and a Wadler/Prettier-style document printer. The syntax
 crate supplies the tree and parser primitives. Java layout, markup and printing
 are private modules of the same formatter.
 
-## Later
+## Experimental Java compiler
 
-These are directions, not commitments. None of them exist yet.
+The goal is a fast native Java 25 compiler in Rust that emits ordinary JVM class
+files. The compiler shares the Java parser with the formatter. It reads the JDK
+and dependencies directly. The
+[compiler design](../../docs/internals/compiler.md) lists supported features and
+limitations.
+
+The [differential harness](../../tools/compiler/README.md) uses javac as the
+reference and the JVM as the verifier. Preserve negative programs as well as
+positive ones. Exercise binary compatibility by compiling a client and its
+library separately with each compiler. Measure both fresh command invocations
+and warm APIs on identical inputs, with fresh output directories.
+
+These priorities guide the work toward broader use.
+
+1. Expand independent coverage of invalid programs, inference, overloads,
+   definite assignment and linkage. Minimize disagreements into regression tests
+   and distinguish unsupported features from source errors.
+2. Compile larger dependency-backed libraries, including non-static member
+   classes, type-use annotations and module descriptors. Track the full input
+   set and explain any exclusions.
+3. Profile successful clean builds and common edits separately. Protect
+   deterministic output, source order for errors and isolation between builds
+   when adding parallelism or reuse.
+
+## Other directions
 
 - **More JVM languages.** Kotlin, and perhaps Scala, as formatters sharing the
   syntax primitives and each with its own written style.
