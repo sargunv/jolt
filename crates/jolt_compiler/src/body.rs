@@ -40,6 +40,12 @@ pub(super) struct Local<'s> {
     pub constant: Option<jolt_classpath::Constant>,
 }
 
+#[derive(Default)]
+pub(super) struct LambdaInference {
+    pub result: Option<Ty>,
+    pub thrown: Vec<Ty>,
+}
+
 pub(super) struct Body<'s, 'b, 'p> {
     pub class: &'b Declaration<'s>,
     pub method: &'b Method<'s>,
@@ -48,6 +54,9 @@ pub(super) struct Body<'s, 'b, 'p> {
     pub locals: Vec<Local<'s>>,
     pub(super) control: Control<'s>,
     pub(super) finals: Finals,
+    /// A lambda reads blank final fields at the point of capture. Its
+    /// own writes and returns cannot initialize its enclosing class.
+    pub(super) captured_finals: Option<&'b Finals>,
     pub(super) next_slot: u16,
     pub(super) before_super: bool,
     /// Whether the enclosing field or block initializer is static. Lambda
@@ -63,7 +72,8 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         symbols: &'b mut Symbols<'p>,
         lambdas: &'b mut crate::lambda::Lambdas,
         initializing: Option<bool>,
-    ) -> Result<(Option<Code>, Option<Ty>)> {
+        captured_finals: Option<&'b Finals>,
+    ) -> Result<(Option<Code>, LambdaInference)> {
         let mut b = Self {
             class,
             method,
@@ -72,6 +82,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             locals: vec![],
             control: Control::default(),
             finals: Finals::new(class, method),
+            captured_finals,
             code: Code::new(),
             next_slot: u16::from(method.member.access & access::STATIC == 0),
             before_super: false,
@@ -94,7 +105,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 method.node,
             )?;
         }
-        let mut inferred = None;
+        let mut inferred = LambdaInference::default();
         let falls = match method.body {
             Implementation::Constructor(block) => b.constructor(block)?,
             Implementation::StaticInit => {
@@ -107,17 +118,18 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             Implementation::Block(block) => b.block(block)?,
             Implementation::Lambda(expr) => {
                 let (falls, ty) = b.lambda_body(expr)?;
-                inferred = ty;
+                inferred.result = ty;
+                inferred.thrown = std::mem::take(&mut b.control.lambda_throws);
                 falls
             }
-            Implementation::Abstract => return Ok((None, None)),
+            Implementation::Abstract => return Ok((None, inferred)),
             Implementation::Anonymous => {
-                return Ok((Some(crate::anonymous::constructor(&mut b)?), None));
+                return Ok((Some(crate::anonymous::constructor(&mut b)?), inferred));
             }
-            Implementation::Enum => return Ok((Some(crate::enums::compile(&mut b)?), None)),
+            Implementation::Enum => return Ok((Some(crate::enums::compile(&mut b)?), inferred)),
             Implementation::Record => {
                 crate::records::compile(&mut b)?;
-                return Ok((Some(b.code), None));
+                return Ok((Some(b.code), inferred));
             }
         };
         if falls {
@@ -920,7 +932,7 @@ impl Body<'_, '_, '_> {
         self.join_reference(x, y, at)
     }
 
-    fn join_reference(&mut self, left: &Ty, right: &Ty, at: Node<'_>) -> Result<Ty> {
+    pub(super) fn join_reference(&mut self, left: &Ty, right: &Ty, at: Node<'_>) -> Result<Ty> {
         if self.symbols.assignable(left, right, at)? {
             return Ok(right.clone());
         }
@@ -1046,6 +1058,13 @@ impl<'s> Body<'s, '_, '_> {
         target: Option<&Ty>,
     ) -> Result<Ty> {
         let at = c.syntax();
+        // The shared parser can represent an assignment in either arm.
+        // Only the middle operand admits an unparenthesized assignment
+        // (JLS §15.25). Otherwise the assignment targets the whole conditional.
+        let alternative = c.else_expression().at(at)?;
+        if matches!(alternative, j::Expression::AssignmentExpression(_)) {
+            return Err(error(at, "cannot assign to a conditional expression"));
+        }
         let base = self.locals.len();
         let otherwise = self.code.label();
         let done = self.code.label();
@@ -1055,7 +1074,7 @@ impl<'s> Body<'s, '_, '_> {
         let after = self.assigned();
         self.follow(negative);
         let outer = std::mem::take(&mut self.code);
-        let no = self.arm(c.else_expression().at(at)?, target)?;
+        let no = self.arm(alternative, target)?;
         let fragment = std::mem::replace(&mut self.code, outer);
         self.locals.truncate(base);
         self.merge(&after);

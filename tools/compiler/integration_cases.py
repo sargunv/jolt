@@ -133,6 +133,7 @@ def integration():
     from cast_cases import cast_cases
     from conformance_cases import conformance
     from flow_cases import flow
+    from functional_cases import functional_cases
     from generic_cases import generic_cases
     from import_cases import import_cases
     from inner_cases import inner_cases
@@ -148,6 +149,7 @@ def integration():
     yield from sealed_cases()
     yield from deconstruction()
     yield from lambda_cases()
+    yield from functional_cases()
     yield program(
         "jdk-buffer",
         """

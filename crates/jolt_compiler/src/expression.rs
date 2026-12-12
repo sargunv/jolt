@@ -25,9 +25,35 @@ pub(super) enum Receiver {
     Type(String),
     Value(Ty),
     Super,
+    InterfaceSuper(String),
     Implicit,
     Enclosing(String),
     Imported(Vec<Resolved>),
+}
+
+pub(super) fn invocation(flags: u16, interface: bool) -> Invoke {
+    match (flags & access::STATIC != 0, interface) {
+        (true, false) => Invoke::Static,
+        (true, true) => Invoke::StaticInterface,
+        (false, false) => Invoke::Virtual,
+        (false, true) => Invoke::Interface,
+    }
+}
+
+impl Receiver {
+    fn invocation<'a>(&'a self, method: &'a Resolved) -> (Invoke, &'a str) {
+        // Special interface references must name the direct superinterface,
+        // even for a method inherited from its parent.
+        if let Self::InterfaceSuper(interface) = self {
+            return (Invoke::SpecialInterface, interface);
+        }
+        let kind = if matches!(self, Self::Super) && method.member.access & access::STATIC == 0 {
+            Invoke::Special
+        } else {
+            invocation(method.member.access, method.interface)
+        };
+        (kind, &method.owner)
+    }
 }
 
 enum Selector<'s> {
@@ -103,7 +129,19 @@ impl<'s> Body<'s, '_, '_> {
                 let target = self.symbols.ty(self.class.unit, c.r#type().at(at)?)?;
                 let operand = c.expression().at(at)?;
                 if functional_operand(operand) {
-                    self.expect(operand, &target)?;
+                    // A cast supplies a target to a lambda or method reference
+                    // directly. A conditional in a casting context is standalone.
+                    let mut inner = operand;
+                    while let E::ParenthesizedExpression(p) = inner {
+                        inner = p.expression().at(at)?;
+                    }
+                    if let E::ConditionalExpression(c) = inner {
+                        return Err(error(
+                            c.syntax(),
+                            "conditional operands lack a functional target",
+                        ));
+                    }
+                    self.expect(inner, &target)?;
                 } else {
                     let from = self.expr(operand)?;
                     self.check_catch_cast(operand, &target, at)?;
@@ -156,9 +194,11 @@ impl<'s> Body<'s, '_, '_> {
         }
         if let j::Expression::NameExpression(n) = operand {
             let name = self.class.unit.text(n.identifier().at(at)?);
-            if let Some((_, alternatives)) = self.control.catches.iter().find(|(id, _)| *id == name)
+            if let Some(catch) = self.control.catches.iter().find(|catch| catch.name == name)
+                && catch.alternatives.len() > 1
             {
-                self.symbols.check_catch_cast(alternatives, target, at)?;
+                self.symbols
+                    .check_catch_cast(&catch.alternatives, target, at)?;
             }
         }
         Ok(())
@@ -520,11 +560,7 @@ impl<'s> Body<'s, '_, '_> {
     ) -> Result<Receiver> {
         let at = expr.syntax();
         if let j::Expression::SuperExpression(s) = expr {
-            if s.qualifier().is_some() {
-                return Err(unsupported(at, "qualified superclass member access"));
-            }
-            self.load_this(at)?;
-            return Ok(Receiver::Super);
+            return self.super_receiver(s);
         }
         if let j::Expression::NameExpression(n) = expr {
             let first = self.class.unit.text(n.identifier().at(at)?);
@@ -561,6 +597,7 @@ impl<'s> Body<'s, '_, '_> {
     fn owner<'a>(&'a self, receiver: &'a Receiver, at: Node<'_>) -> Result<&'a str> {
         match receiver {
             Receiver::Type(name)
+            | Receiver::InterfaceSuper(name)
             | Receiver::Enclosing(name)
             | Receiver::Value(
                 Ty::Class(name) | Ty::Applied(name, _) | Ty::Inner(name, _) | Ty::Variable(_, name),
@@ -579,7 +616,17 @@ impl<'s> Body<'s, '_, '_> {
         member: &Resolved,
         at: Node<'_>,
     ) -> Result<()> {
-        if matches!(receiver, Receiver::Super) && member.member.access & access::ABSTRACT != 0 {
+        if let Receiver::Value(Ty::Class(owner) | Ty::Applied(owner, _) | Ty::Inner(owner, _)) =
+            receiver
+        {
+            self.symbols.check_type_access(self.class.unit, owner, at)?;
+        }
+        if let Receiver::InterfaceSuper(qualifier) = receiver {
+            self.check_default_call(qualifier, member, at)?;
+        }
+        if matches!(receiver, Receiver::Super | Receiver::InterfaceSuper(_))
+            && member.member.access & access::ABSTRACT != 0
+        {
             return Err(error(at, "cannot invoke an abstract superclass method"));
         }
         if member.interface
@@ -650,6 +697,19 @@ impl<'s> Body<'s, '_, '_> {
         }
         crate::inner::check_qualifier(&mut self.code);
         Ok(())
+    }
+
+    /// A resource access evaluates its owner and reads the variable once,
+    /// before the synthetic cleanup scope opens (JLS §14.20.3).
+    pub(super) fn resource_access(&mut self, expr: j::Expression<'s>) -> Result<Ty> {
+        let at = expr.syntax();
+        let place = self.place(expr)?;
+        match &place {
+            Place::Local(i) if !self.locals[*i].reassigned => self.locals[*i].is_final = true,
+            Place::Field(r, _) if r.member.access & access::FINAL != 0 => (),
+            _ => return Err(error(at, "resource must be final or effectively final")),
+        }
+        self.read(&place, at, false)
     }
 
     fn place(&mut self, mut expr: j::Expression<'s>) -> Result<Place> {
@@ -752,7 +812,10 @@ impl<'s> Body<'s, '_, '_> {
                 None
             } else {
                 match receiver {
-                    Receiver::Implicit | Receiver::Super | Receiver::Enclosing(_) => {
+                    Receiver::Implicit
+                    | Receiver::Super
+                    | Receiver::InterfaceSuper(_)
+                    | Receiver::Enclosing(_) => {
                         implicit = self.this_type(match receiver {
                             Receiver::Enclosing(name) => name,
                             _ => &self.class.name,
@@ -813,7 +876,20 @@ impl<'s> Body<'s, '_, '_> {
                     {
                         return Err(error(at, "record component is not initialized"));
                     }
-                    self.finals.read(&r.member.name, at)?;
+                    self.captured_finals
+                        .unwrap_or(&self.finals)
+                        .read(&r.member.name, at)?;
+                } else if r.member.access & access::FINAL != 0
+                    && j::NameExpression::cast(at).is_some()
+                    && matches!(
+                        self.method.body,
+                        crate::declarations::Implementation::Anonymous
+                    )
+                    && let Some(enclosing) = &self.class.anonymous
+                    && r.owner == enclosing.owner
+                {
+                    // Only initializers run immediately at the allocation site.
+                    enclosing.finals.read(&r.member.name, at)?;
                 }
                 if retain && !is_static {
                     self.code.emit(Op::Dup);
@@ -1006,7 +1082,7 @@ impl<'s> Body<'s, '_, '_> {
                 implicit = self.symbols.implicit_arguments(&owner);
                 &implicit[..]
             }
-            Receiver::Super => {
+            Receiver::Super | Receiver::InterfaceSuper(_) => {
                 implicit = self.symbols.supertype_arguments(
                     &self.this_type(&self.class.name),
                     &owner,
@@ -1038,7 +1114,7 @@ impl<'s> Body<'s, '_, '_> {
             enclosing,
             target,
             explicit: &explicit,
-            diamond: false,
+            ..Inference::default()
         };
         let lookup = match receiver {
             Receiver::Imported(methods) => MethodLookup::Imported(methods),
@@ -1050,15 +1126,9 @@ impl<'s> Body<'s, '_, '_> {
             method.qualify(self.symbols, &self.class.name, &owner, at)?;
         }
         self.code.append(arguments);
-        let kind = match (method.member.access & access::STATIC != 0, method.interface) {
-            (true, true) => Invoke::StaticInterface,
-            (true, false) => Invoke::Static,
-            (false, true) => Invoke::Interface,
-            (false, false) if matches!(receiver, Receiver::Super) => Invoke::Special,
-            _ => Invoke::Virtual,
-        };
+        let (kind, link) = receiver.invocation(&method);
         self.code
-            .invoke(kind, &method.owner, name, &method.member.descriptor);
+            .invoke(kind, link, name, &method.member.descriptor);
         // JLS §15.12.2.6 gives Object.getClass its receiver's erased type.
         if name == "getClass" && method.owner == "java/lang/Object" {
             let erased = match receiver {
@@ -1076,6 +1146,10 @@ impl<'s> Body<'s, '_, '_> {
                 .descriptor
                 .ends_with(&format!("){}", ret.descriptor()))
         {
+            if let Some(target) = target {
+                self.symbols
+                    .check_reference_access(self.class.unit, target, at)?;
+            }
             self.code
                 .checkcast(ret.class_name().unwrap_or(&ret.descriptor()));
         }
@@ -1086,7 +1160,7 @@ impl<'s> Body<'s, '_, '_> {
         &mut self,
         owner: &str,
         args: Option<j::ArgumentList<'s>>,
-        at: Node<'_>,
+        at: Node<'s>,
     ) -> Result<()> {
         let receiver = if owner == "java/lang/Object" {
             Vec::new()
@@ -1119,7 +1193,7 @@ impl<'s> Body<'s, '_, '_> {
         owner: &str,
         args: Option<j::ArgumentList<'s>>,
         site: Inference<'_>,
-        at: Node<'_>,
+        at: Node<'s>,
     ) -> Result<Ty> {
         let (method, arguments, result) =
             self.arguments(MethodLookup::Type(owner), "<init>", args, site, at)?;
@@ -1182,7 +1256,7 @@ impl<'s> Body<'s, '_, '_> {
         name: &str,
         args: Option<j::ArgumentList<'s>>,
         site: Inference<'_>,
-        at: Node<'_>,
+        at: Node<'s>,
     ) -> Result<(Resolved, Code, Ty)> {
         let owner = lookup.owner(at)?;
         let expressions: Vec<_> = args
@@ -1193,12 +1267,24 @@ impl<'s> Body<'s, '_, '_> {
             .collect();
         let mut types = Vec::with_capacity(expressions.len());
         let mut fragments = Vec::with_capacity(expressions.len());
+        let mut targets = None;
         for &arg in &expressions {
             let (ty, code) = if functional_operand(arg) {
-                let target = self
-                    .symbols
-                    .argument_target(lookup, name, &expressions, &types, site, at)?
-                    .ok_or_else(|| unsupported(at, "ambiguous functional argument target"))?;
+                let selected = match &targets {
+                    Some(targets) => targets,
+                    None => targets.insert(self.functional_targets(
+                        lookup,
+                        name,
+                        &expressions,
+                        &types,
+                        Inference {
+                            functional: true,
+                            ..site
+                        },
+                        at,
+                    )?),
+                };
+                let target = selected[types.len()].clone();
                 let outer = std::mem::take(&mut self.code);
                 let actual = self.functional_argument(arg, target)?;
                 (actual, std::mem::replace(&mut self.code, outer))
@@ -1208,7 +1294,7 @@ impl<'s> Body<'s, '_, '_> {
                     | j::Expression::ObjectCreationExpression(_)
             ) && let Some(target) =
                 self.symbols
-                    .argument_target(lookup, name, &expressions, &types, site, at)?
+                    .argument_target(lookup, name, expressions.len(), &types, site, at)?
                 && !matches!(&target,Ty::Class(c) if c=="java/lang/Object")
             {
                 let outer = std::mem::take(&mut self.code);
@@ -1241,14 +1327,21 @@ impl<'s> Body<'s, '_, '_> {
             ret,
             spread,
         } = call;
-        if thrown.is_empty() {
-            for exception in &method.member.exceptions {
-                self.check_throw(&Ty::Class(exception.clone()), at)?;
-            }
-        } else {
-            for exception in thrown {
+        if !method.member.exceptions.is_empty() || !thrown.is_empty() {
+            let receiver = Ty::Applied(owner.to_owned(), site.receiver.to_vec());
+            for exception in self.symbols.effective_throws(
+                &receiver,
+                &method.owner,
+                &method.member,
+                thrown,
+                at,
+            )? {
                 self.check_throw(&exception, at)?;
             }
+        }
+        if let Some((_, component)) = &spread {
+            self.symbols
+                .check_reference_access(self.class.unit, component, at)?;
         }
         let code = convert_arguments(fragments, types, params, spread, at)?;
         Ok((method, code, ret))

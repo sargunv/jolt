@@ -1,0 +1,398 @@
+//! Potential compatibility and functional specificity (JLS §§15.12.2.1–5).
+//! Resolve all functional operands together, without speculative lowering.
+//! In particular a probe must never capture a variable, emit an anonymous
+//! class, or evaluate a receiver a second time.
+mod shape;
+
+use super::Functional;
+use crate::{
+    Node, Required, Result,
+    body::Body,
+    error,
+    expression::functional_operand,
+    generics::Inference,
+    symbols::{MethodLookup, Phase, Symbols},
+    types::Ty,
+    unsupported,
+};
+use jolt_classfile::{Kind, access};
+use jolt_java_syntax as j;
+use jolt_syntax::AstNode;
+
+use shape::Shape;
+
+struct Choice {
+    params: Vec<Ty>,
+    spread: bool,
+    generic: Option<String>,
+}
+
+struct FunctionTypes {
+    ground: Functional,
+    declared: Option<Functional>,
+}
+
+struct Applicable {
+    params: Vec<Ty>,
+    sams: Vec<Option<FunctionTypes>>,
+    phase: Phase,
+}
+
+impl Symbols<'_> {
+    fn potential_targets(
+        &mut self,
+        caller: &str,
+        lookup: MethodLookup<'_>,
+        name: &str,
+        expressions: &[j::Expression<'_>],
+        site: Inference<'_>,
+        at: Node<'_>,
+    ) -> Result<Vec<Choice>> {
+        let owner = lookup.owner(at)?;
+        let arity = expressions.len();
+        let mut choices = vec![];
+        for method in self.candidates(lookup, name, at)? {
+            if !self.accessible(caller, &method, at)? {
+                continue;
+            }
+            let (mut params, _) =
+                self.source_parameters(&method.owner, name, &method.member.descriptor, at)?;
+            let varargs = method.member.access & access::VARARGS != 0;
+            // A lambda cannot itself be the array argument of a fixed
+            // arity call. Each trailing operand targets the component.
+            let spread = varargs
+                && (params.len() != arity
+                    || expressions.last().is_some_and(|&e| functional_operand(e)));
+            if spread {
+                if params.len() > arity + 1 {
+                    continue;
+                }
+            } else if params.len() != arity {
+                continue;
+            }
+            let sig = method.member.signature.as_deref().unwrap_or_default();
+            for i in 0..params.len() {
+                if expressions.get(i).is_some_and(|&e| functional_operand(e))
+                    || spread && i + 1 == params.len()
+                {
+                    params[i] = self.contextual_parameter(owner, &method, i, &params, site, at)?;
+                }
+            }
+            if spread {
+                let Some(Ty::Array(element)) = params.pop() else {
+                    return Err(unsupported(at, "functional varargs signature"));
+                };
+                params.resize(arity, *element);
+            }
+            if expressions
+                .iter()
+                .zip(&params)
+                .any(|(&e, t)| functional_operand(e) && t.kind() != Kind::Ref)
+            {
+                continue;
+            }
+            if sig.starts_with('<')
+                && sig.contains(";:")
+                && expressions.iter().zip(&params).any(|(&e, t)| {
+                    functional_operand(e) && t.class_name() == Some("java/lang/Object")
+                })
+            {
+                return Err(unsupported(at, "functional intersection bound"));
+            }
+            choices.push(Choice {
+                params,
+                spread,
+                generic: method
+                    .member
+                    .signature
+                    .filter(|s| s.starts_with('<') && site.explicit.is_empty()),
+            });
+        }
+        Ok(choices)
+    }
+}
+
+impl<'s> Body<'s, '_, '_> {
+    // A unique target needs no overload probes. Only direct type
+    // variables may need a constraint from an explicit input.
+    fn unique_target(
+        &mut self,
+        mut choice: Choice,
+        expressions: &[j::Expression<'s>],
+        at: Node<'_>,
+    ) -> Result<Vec<Ty>> {
+        if let Some(sig) = &choice.generic {
+            for (i, (ty, &expr)) in choice.params.iter_mut().zip(expressions).enumerate() {
+                if !functional_operand(expr) {
+                    continue;
+                }
+                let Some(open) = Symbols::open_functional_parameter(sig, i, ty) else {
+                    continue;
+                };
+                if let Some(inputs) = self.exact_inputs(expr)? {
+                    self.symbols.infer_inputs(inputs, &open, ty, at)?;
+                }
+            }
+        }
+        Ok(choice.params)
+    }
+
+    pub(crate) fn functional_targets(
+        &mut self,
+        lookup: MethodLookup<'_>,
+        name: &str,
+        expressions: &[j::Expression<'s>],
+        prior: &[Ty],
+        site: Inference<'_>,
+        at: Node<'_>,
+    ) -> Result<Vec<Ty>> {
+        let mut choices = self.symbols.potential_targets(
+            &self.class.name,
+            lookup,
+            name,
+            expressions,
+            site,
+            at,
+        )?;
+        let missing = || {
+            error(
+                expressions[prior.len()].syntax(),
+                format!("no applicable method {name} for functional argument"),
+            )
+        };
+        if choices.is_empty() {
+            return Err(missing());
+        }
+        if choices.len() == 1 {
+            return self.unique_target(choices.pop().at(at)?, expressions, at);
+        }
+        let mut shapes = vec![];
+        for (i, &expr) in expressions.iter().enumerate() {
+            shapes.push(if let Some(ty) = prior.get(i) {
+                Shape::Argument(Some(ty.clone()))
+            } else {
+                self.argument_shape(expr)?
+            });
+        }
+        let mut applicable = vec![];
+        for choice in choices {
+            if let Some(candidate) = self.symbols.compatible(choice, &shapes, at)? {
+                applicable.push(candidate);
+            }
+        }
+        let phase = applicable
+            .iter()
+            .map(|c| c.phase)
+            .min()
+            .ok_or_else(missing)?;
+        applicable.retain(|c| c.phase == phase);
+        // An unknown later argument may still eliminate an overload. Do
+        // not commit to a target using only the earlier arguments.
+        for (i, shape) in shapes.iter().enumerate() {
+            if matches!(shape, Shape::Argument(None))
+                && applicable
+                    .iter()
+                    .any(|c| c.params[i] != applicable[0].params[i])
+            {
+                return Err(unsupported(
+                    at,
+                    "overload depends on a later poly expression",
+                ));
+            }
+        }
+        // Linear tournament, followed by a proof against every rival.
+        // No declaration-order tie break for unrelated interfaces.
+        let mut best = 0;
+        for i in 1..applicable.len() {
+            if self
+                .symbols
+                .prefers(&applicable[i], &applicable[best], &shapes, at)?
+            {
+                best = i;
+            }
+        }
+        for (i, other) in applicable.iter().enumerate() {
+            if i == best || other.params == applicable[best].params {
+                continue;
+            }
+            if !self
+                .symbols
+                .prefers(&applicable[best], other, &shapes, at)?
+                || self
+                    .symbols
+                    .prefers(other, &applicable[best], &shapes, at)?
+            {
+                if shapes.iter().any(Shape::unresolved) {
+                    return Err(unsupported(
+                        at,
+                        "functional overload needs additional type constraints",
+                    ));
+                }
+                return Err(error(at, format!("ambiguous call to {name}")));
+            }
+        }
+        Ok(applicable.swap_remove(best).params)
+    }
+}
+
+impl Symbols<'_> {
+    /// Direct equality constraints only. The invocation's ordinary
+    /// specialization validates all uses of the variable and its bounds.
+    fn infer_inputs(
+        &mut self,
+        inputs: Vec<Ty>,
+        open: &Ty,
+        target: &mut Ty,
+        at: Node<'_>,
+    ) -> Result<Option<Functional>> {
+        let Ty::Applied(_, args) = target else {
+            return Ok(None);
+        };
+        let sam = self.functional(open, at)?;
+        if sam.parameters.len() != inputs.len() {
+            return Ok(None);
+        }
+        let mut inferred = false;
+        for (formal, actual) in sam.parameters.iter().zip(inputs) {
+            if !matches!(formal, Ty::Variable(..)) || actual.kind() != Kind::Ref {
+                continue;
+            }
+            for (arg, source) in args.iter_mut().zip(open.arguments()) {
+                if source == formal {
+                    arg.clone_from(&actual);
+                    inferred = true;
+                }
+            }
+        }
+        Ok(inferred.then_some(sam))
+    }
+
+    fn compatible(
+        &mut self,
+        mut choice: Choice,
+        shapes: &[Shape],
+        at: Node<'_>,
+    ) -> Result<Option<Applicable>> {
+        let mut phase = if choice.spread {
+            Phase::Varargs
+        } else {
+            Phase::Strict
+        };
+        let mut sams = vec![];
+        for (i, (shape, target)) in shapes.iter().zip(&mut choice.params).enumerate() {
+            if let Shape::Argument(actual) = shape {
+                if let Some(actual) = actual
+                    && !self.assignable(actual, target, at)?
+                {
+                    if !self.convertible(actual, target, at)? {
+                        return Ok(None);
+                    }
+                    if !choice.spread {
+                        phase = Phase::Loose;
+                    }
+                }
+                sams.push(None);
+                continue;
+            }
+            let Some(interface) = target.class_name() else {
+                return Ok(None);
+            };
+            let descriptor = match self.functional_method(interface, at) {
+                Ok(descriptor) => descriptor,
+                Err(e) if e.kind == crate::DiagnosticKind::Error => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            if descriptor
+                .1
+                .signature
+                .as_deref()
+                .is_some_and(|s| s.starts_with('<'))
+            {
+                return Err(unsupported(at, "overload with generic function type"));
+            }
+            let declared = if let Some(sig) = &choice.generic
+                && let Some(inputs) = shape.inputs()
+                && let Some(open) = Self::open_functional_parameter(sig, i, target)
+            {
+                self.infer_inputs(inputs, &open, target, at)?
+            } else {
+                None
+            };
+            let sam = match self.instantiate_functional(target, descriptor, at) {
+                Ok(sam) => sam,
+                Err(e) if e.kind == crate::DiagnosticKind::Error => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            if !shape.accepts(self, &sam, target, choice.generic.is_some(), at)? {
+                return Ok(None);
+            }
+            sams.push(Some(FunctionTypes {
+                ground: sam,
+                declared,
+            }));
+        }
+        Ok(Some(Applicable {
+            params: choice.params,
+            sams,
+            phase,
+        }))
+    }
+
+    fn prefers(
+        &mut self,
+        a: &Applicable,
+        b: &Applicable,
+        shapes: &[Shape],
+        at: Node<'_>,
+    ) -> Result<bool> {
+        for (i, shape) in shapes.iter().enumerate() {
+            if self.assignable(&a.params[i], &b.params[i], at)? {
+                continue;
+            }
+            let (Some(left), Some(right)) = (&a.sams[i], &b.sams[i]) else {
+                return Ok(false);
+            };
+            // Compare the declaration on the left to the instantiation
+            // inferred for the competing candidate (JLS §18.5.4).
+            let left = left.declared.as_ref().unwrap_or(&left.ground);
+            let right = &right.ground;
+            // JLS §15.12.2.5 compares the captured function type of the
+            // proposed winner to the grounded rival. Grounding both would
+            // equate distinct wildcard arguments with their upper bounds.
+            let captured;
+            let left = if a.params[i]
+                .arguments()
+                .iter()
+                .any(|t| matches!(t, Ty::Wildcard | Ty::Extends(_)))
+            {
+                let mut ty = a.params[i].clone();
+                self.capture_arguments(std::slice::from_mut(&mut ty), at)?;
+                captured = self.functional(&ty, at)?;
+                &captured
+            } else {
+                left
+            };
+            if !shape.exact()
+                || left.parameters != right.parameters
+                || self.assignable(&b.params[i], &a.params[i], at)?
+            {
+                return Ok(false);
+            }
+            if right.result == Ty::Void {
+                continue;
+            }
+            if left.result == Ty::Void {
+                return Ok(false);
+            }
+            let left_ref = left.result.kind() == Kind::Ref;
+            if left_ref != (right.result.kind() == Kind::Ref) {
+                if shape.reference_result() != Some(left_ref) {
+                    return Ok(false);
+                }
+            } else if !self.assignable(&left.result, &right.result, at)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}

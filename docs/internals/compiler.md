@@ -119,6 +119,24 @@ initializes a synthetic flag before user static initializers and skips both
 expressions when assertions are disabled. For interface methods a synthetic
 class holds the flag so it stays out of the public interface.
 
+Calls to a default method through `Interface.super` name the direct
+superinterface in the JVM instruction. A method inherited from an ancestor can
+therefore run without dispatching back to the override. The compiler rejects a
+qualifier that would bypass a more specific override.
+
+Overload resolution considers functional arguments together. It uses lambda
+arity, explicit parameter types, return expressions and the signatures of exact
+method references to select a target before emitting code. A candidate check
+cannot capture a local or evaluate a receiver. Some combinations of inexact
+references and generic methods still lack a unique inferred target.
+
+Checked exceptions flow through each try body and its resource cleanup. Catch
+clauses consume matching exceptions in order. Rethrowing an effectively final
+catch parameter preserves the set of exceptions that can reach that handler. An
+abrupt exit from a finally block can supersede an earlier throw, return or jump.
+Inference for generic throws clauses is incomplete when several functional
+arguments constrain the same type variables.
+
 Anonymous subclasses of inner classes, some combinations of enclosing generic
 types and deeply nested declarations remain unsupported.
 
@@ -144,7 +162,10 @@ expected source location without writing classes.
 
 `mise run compiler:oracle --suite all --count 512` includes pinned third-party
 sources. The harness verifies imported classes without executing their
-application code. The
+application code. A separate `mise run compiler:clients` suite runs local
+clients against ten pinned third-party libraries built from source. Each
+compiler builds the client against both versions of the library. All four
+combinations must produce the same output as the javac-only build. The
 [OpenJDK compiler test sweep](https://github.com/sargunv/jolt/blob/main/tools/compiler/langtools.md)
 checks isolated compiler tests from the JDK 25 sources. It reports false
 acceptances, false rejections, unsupported inputs, diagnostic locations,

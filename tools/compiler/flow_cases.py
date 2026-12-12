@@ -2,7 +2,6 @@
 
 from cases import Case, invalid, program
 
-
 SHAPES = """
     static class Base { int value() { return 0; } }
     static class Left extends Base { int value() { return 1; } }
@@ -11,6 +10,7 @@ SHAPES = """
 
 
 def flow():
+    yield from exception_flow()
     yield program(
         "flow-expression-chains",
         """
@@ -952,4 +952,361 @@ def flow():
         "flow-type-switch-missing-subtype",
         "not.exhaustive",
         "sealed interface S permits A, B {} record A() implements S {} record B() implements S {} int f(S s) { return switch(s) { case A a -> 1; }; }",
+    )
+
+
+def exception_flow():
+    yield program(
+        "flow-exception-finally",
+        """
+        System.out.println(replace(false));
+        System.out.println(replace(true));
+        try { escape(); } catch (B expected) { System.out.println("B"); }
+        try { propagate(); } catch (A expected) { System.out.println("A"); }
+        """,
+        """
+        static class A extends Exception {}
+        static class B extends Exception {}
+        static int replace(boolean first) {
+            try {
+                if (first) throw new A();
+                return 1;
+            } catch (A e) { throw new B(); }
+            finally { return 2; }
+        }
+        static void escape() throws B {
+            try { throw new A(); }
+            finally { throw new B(); }
+        }
+        static void propagate() throws A {
+            try { throw new A(); }
+            finally { System.out.println("cleanup"); }
+        }
+        """,
+    )
+    yield program(
+        "flow-exception-precise",
+        """
+        for (int i = 0; i < 3; i++) {
+            try { relay(i); }
+            catch (A a) { System.out.println("A"); }
+            catch (B b) { System.out.println("B"); }
+        }
+        try { unchecked(); }
+        catch (IllegalStateException e) { System.out.println("unchecked"); }
+        """,
+        """
+        static class A extends Exception {}
+        static class B extends Exception {}
+        static class C extends Exception {}
+        static void relay(int n) throws A, B {
+            try {
+                try {
+                    if (n == 0) throw new A();
+                    if (n == 1) throw new B();
+                    throw new C();
+                } catch (C ignored) { System.out.println("C"); }
+                catch (Exception e) { throw e; }
+            } catch (A | B e) { throw e; }
+        }
+        static void unchecked() {
+            try { throw new IllegalStateException(); }
+            catch (Throwable t) { throw t; }
+        }
+        """,
+    )
+    yield program(
+        "flow-exception-narrow",
+        """
+        try { narrow(); } catch (B expected) { System.out.println("B"); }
+        """,
+        """
+        static class A extends Exception {}
+        static class B extends A {}
+        static void broad() throws A { throw new B(); }
+        static void narrow() throws B {
+            try { broad(); } catch (B b) { throw b; } catch (A a) {}
+        }
+        """,
+    )
+    for name, code, members in [
+        (
+            "discarded",
+            "except.never.thrown.in.try",
+            """
+            void f() {
+                try {
+                    try { throw new A(); } finally { return; }
+                } catch (A e) {}
+            }
+            """,
+        ),
+        (
+            "discarded-catch",
+            "except.never.thrown.in.try",
+            """
+            void f() {
+                try {
+                    try { throw new A(); }
+                    catch (A e) { throw new B(); }
+                    finally { return; }
+                } catch (B e) {}
+            }
+            """,
+        ),
+        (
+            "precise-sibling",
+            "except.never.thrown.in.try",
+            """
+            void f() throws Exception {
+                try { throw new A(); }
+                catch (Exception e) {
+                    try { throw e; } catch (B unrelated) {}
+                }
+            }
+            """,
+        ),
+        (
+            "reassigned",
+            "unreported.exception.need.to.catch.or.throw",
+            """
+            void f(boolean b) throws A {
+                try { throw new A(); }
+                catch (Exception e) {
+                    if (b) throw e;
+                    e = new B();
+                }
+            }
+            """,
+        ),
+        (
+            "conditional-finally",
+            "unreported.exception.need.to.catch.or.throw",
+            """
+            void f(boolean b) {
+                try { throw new A(); }
+                finally { if (b) return; }
+            }
+            """,
+        ),
+        (
+            "inside-finally",
+            "unreported.exception.need.to.catch.or.throw",
+            """
+            void f() {
+                try { throw new A(); }
+                finally { throw new B(); }
+            }
+            """,
+        ),
+        (
+            "partial",
+            "unreported.exception.need.to.catch.or.throw",
+            """
+            void broad() throws Exception {}
+            void f() throws A {
+                try { broad(); }
+                catch (A a) {}
+                catch (Exception e) { throw e; }
+            }
+            """,
+        ),
+    ]:
+        yield invalid(
+            "flow-exception-" + name,
+            code,
+            "static class A extends Exception {} static class B extends Exception {}"
+            + members,
+        )
+    yield invalid(
+        "flow-exception-finally-break",
+        "unreachable.stmt",
+        "void f() { done: try { break done; } finally { return; } f(); }",
+    )
+    yield program(
+        "flow-exception-finally-jump",
+        """
+        final int x;
+        done: try {
+            try { break done; }
+            finally { x = 42; }
+        } finally { System.out.println("outer"); }
+        System.out.println(x);
+        int i = 0;
+        while (true) {
+            try { if (i == 2) break; continue; }
+            finally { i++; }
+        }
+        System.out.println(i);
+        """,
+    )
+    yield program(
+        "flow-exception-inherited",
+        """
+        Both<A> f = new Provider();
+        try { f.get(); } catch (A e) { System.out.println("A"); }
+        try { close(new Resource<B>(new B())); }
+        catch (B e) { System.out.println("B"); }
+        """,
+        """
+        static class A extends Exception {}
+        static class B extends Exception {}
+        interface Wide { int get() throws Throwable; }
+        interface Narrow<X extends Throwable> { int get() throws X; }
+        interface Both<T extends Throwable> extends Wide, Narrow<T> {}
+        static class Provider implements Both<A> {
+            public int get() throws A { throw new A(); }
+        }
+        static class Resource<E extends Exception> implements AutoCloseable {
+            E e;
+            Resource(E e) { this.e = e; }
+            public void close() throws E { throw e; }
+        }
+        static <E extends Exception> void close(Resource<E> r) throws E {
+            try (r) { System.out.println("closing"); }
+        }
+        """,
+    )
+    yield invalid(
+        "flow-exception-inherited-variable",
+        "unreported.exception.need.to.catch.or.throw",
+        """
+        interface Wide { Integer get() throws Throwable; }
+        interface Narrow<E extends Throwable> { Object get() throws E; }
+        interface Both<E extends Throwable> extends Wide, Narrow<E> {}
+        <E extends Throwable> void f() {
+            Both<E> callback = () -> { throw new Throwable(); };
+        }
+        """,
+    )
+    yield invalid(
+        "flow-exception-type-variable",
+        "unreported.exception.need.to.catch.or.throw",
+        "<E extends Exception> void f() throws E { throw new Exception(); }",
+    )
+    yield program(
+        "flow-exception-infer",
+        """
+        run(() -> run(() -> System.out.println("nested")));
+        run(Main::empty);
+        try { run(Main::checked); }
+        catch (A a) { System.out.println("reference"); }
+        try {
+            run(() -> {
+                try { checked(); }
+                catch (Throwable t) { throw t; }
+            });
+        } catch (A a) { System.out.println("precise"); }
+        try { both(Main::mixed); }
+        catch (A a) { System.out.println("A"); }
+        catch (B b) { System.out.println("B"); }
+        """,
+        """
+        static class A extends Exception {}
+        static class B extends Exception {}
+        interface Task<E extends Throwable> { void get() throws E; }
+        interface Pair<E extends Exception> { void get() throws E, B; }
+        static <E extends Throwable> void run(Task<E> t) throws E { t.get(); }
+        static <E extends Exception> void both(Pair<E> p) throws E, B { p.get(); }
+        static <E extends Throwable> void empty() throws E { System.out.println("empty"); }
+        static void checked() throws A { throw new A(); }
+        static void mixed() throws A, B { throw new B(); }
+        """,
+    )
+    for name, bound, action in [
+        ("bound", "java.io.IOException", "() -> {}"),
+        ("caught", "Exception", "() -> { throw new java.io.IOException(); }"),
+        ("ref", "Exception", "Bad::checked"),
+    ]:
+        yield invalid(
+            "flow-exception-infer-" + name,
+            "unreported.exception.need.to.catch.or.throw",
+            """
+            interface Task<E extends Exception> { void get() throws E; }
+            static void checked() throws java.io.IOException {}
+            """
+            + f"static <E extends {bound}> void run(Task<E> t) throws E {{ t.get(); }}"
+            + f"void f() {{ run({action}); }}",
+        )
+    yield program(
+        "flow-exception-correlated",
+        "both(() -> {}, e -> System.out.println(e.getMessage()));",
+        """
+        interface Task<T extends Exception> { void run() throws T; }
+        interface Handler<T> { void accept(T t); }
+        static <E extends Exception> void both(Task<E> task, Handler<E> handler) {
+            try { task.run(); } catch (Exception e) { throw new RuntimeException(e); }
+        }
+        """,
+    )
+    yield program(
+        "flow-exception-resource-bound",
+        """
+        try {
+            use(first);
+            try (first; holder().other) { System.out.println("fields"); }
+        } catch (Exception e) { throw new AssertionError(e); }
+        """,
+        """
+        interface Named { String name(); }
+        static class Handle implements Named, AutoCloseable {
+            String id;
+            Handle(String id) { this.id = id; }
+            public String name() { return id; }
+            public void close() { System.out.println(id); }
+        }
+        static final Handle first = new Handle("first");
+        final Handle other = new Handle("other");
+        static Main holder() { System.out.println("evaluate"); return new Main(); }
+        static <T extends Named & AutoCloseable> void use(T resource) throws Exception {
+            try (resource) { System.out.println("intersection"); }
+        }
+        """,
+    )
+    yield invalid(
+        "flow-exception-resource-field",
+        "try.with.resources.expr.effectively.final.var",
+        "AutoCloseable resource; void f() throws Exception { try (resource) {} }",
+    )
+    yield program(
+        "flow-exception-unchecked-rethrow",
+        """
+        for (int i = 0; i < 3; i++) {
+            try { relay(i); }
+            catch (RuntimeException e) { System.out.println(e.getMessage()); }
+            catch (AssertionError e) { System.out.println(e.getMessage()); }
+        }
+        """,
+        """
+        static void task(int i) throws Throwable {
+            if (i == 0) throw new IllegalStateException("unchecked");
+            if (i == 1) throw new AssertionError("error");
+            throw new Exception("checked");
+        }
+        static void relay(int i) {
+            try { task(i); }
+            catch (RuntimeException | Error e) { throw e; }
+            catch (Throwable e) { throw new RuntimeException("wrapped " + e.getMessage()); }
+        }
+        """,
+    )
+    yield program(
+        "flow-exception-abstract-inherited",
+        "new Concrete().call();",
+        """
+        static class A extends Exception {}
+        static class B extends Exception {}
+        static class C extends Exception {}
+        abstract static class Base { public abstract void run() throws A, B; }
+        interface Task { void run() throws B, C; }
+        abstract static class Combined extends Base implements Task {
+            void call() {
+                try { run(); }
+                catch (B e) { System.out.println("caught"); }
+            }
+        }
+        static class Concrete extends Combined {
+            public void run() throws B { throw new B(); }
+        }
+        """,
     )

@@ -3,7 +3,7 @@
 use crate::{
     Required, Result,
     body::{Assignment, Body},
-    declarations::{Declaration, Header, Implementation, Method},
+    declarations::{Declaration, Finals, Header, Implementation, Method},
     error, feature,
     generics::Inference,
     symbols::Resolved,
@@ -22,6 +22,7 @@ pub(super) struct Enclosing {
     pub diamond: bool,
     pub method: Option<(String, String)>,
     pub captures: Vec<Capture>,
+    pub finals: Finals,
 }
 
 #[derive(Clone)]
@@ -85,13 +86,26 @@ impl<'s> Body<'s, '_, '_> {
         let name = self.class.next_anonymous_name();
         let (mut decl, mut class) = self.enter_anonymous(at, body, name, &base, flags)?;
         let ctor = self.anonymous_constructor(expr, body, &base, &mut decl, &mut class, diamond)?;
+        // The creation expression has the anonymous class's own type.
+        // Its declared members are selectable, its parent's private ones
+        // are not inherited (JLS §15.9.1).
+        // Diamond in an invocation context participates in inference as
+        // the parameterized base (JLS §18.5.2). A standalone expression
+        // or explicit class arguments keep the anonymous type.
+        let ty = if diamond
+            && std::iter::successors(at.parent(), |n| n.parent())
+                .find(|&n| j::ParenthesizedExpression::cast(n).is_none())
+                .is_some_and(|n| n.kind() == j::JavaSyntaxKind::ExpressionList.to_raw())
+        {
+            base.clone()
+        } else {
+            Ty::Class(decl.name.clone())
+        };
         if !base.arguments().is_empty() {
-            self.symbols
-                .anonymous_bases
-                .insert(decl.name.clone(), base.clone());
+            self.symbols.anonymous_bases.insert(decl.name.clone(), base);
         }
         self.finish_anonymous(decl, class, ctor)?;
-        Ok(base)
+        Ok(ty)
     }
 
     fn check_anonymous_site(&self, at: crate::Node<'_>) -> Result<()> {
@@ -265,6 +279,7 @@ impl<'s> Body<'s, '_, '_> {
             method: (method.name != "<clinit>" && self.initializing.is_none())
                 .then(|| (method.name.clone(), method.descriptor.clone())),
             captures,
+            finals: self.finals.clone(),
         });
         Ok(ctor)
     }

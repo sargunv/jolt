@@ -4,7 +4,7 @@ use crate::{
     Required, Result,
     anonymous::Enclosing,
     body::Body,
-    declarations::{Declaration, Implementation, Method},
+    declarations::{Declaration, Finals, Implementation, Method},
     error,
     generics::Inference,
     item,
@@ -57,8 +57,8 @@ pub(super) fn declare(decl: &mut Declaration<'_>, class: &mut Class) -> Result<(
         }
         let name = decl.unit.text(value.name().at(at)?);
         if decl
-            .field_ends
-            .insert(name, (value.syntax().text_range().end(), true))
+            .field_sites
+            .insert(name, (value.syntax(), true))
             .is_some()
         {
             return Err(error(value.syntax(), "duplicate enum constant"));
@@ -230,6 +230,7 @@ fn constant_body<'s>(
         diamond: false,
         method: None,
         captures: Vec::new(),
+        finals: Finals::default(),
     });
     b.finish_anonymous(decl, class, ctor)
 }

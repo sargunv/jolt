@@ -82,6 +82,46 @@ impl Symbols<'_> {
 }
 
 impl Declaration<'_> {
+    /// javac rejects a field with the exact name and descriptor of a
+    /// superclass's synthetic enclosing instance. A constructor argument
+    /// alone does not cause a conflict. Check after lowering the whole nest,
+    /// when uses of enclosing instances in sibling classes are known.
+    pub(super) fn check_capture_conflict(&self, symbols: &mut Symbols<'_>) -> Result<()> {
+        if !self
+            .field_sites
+            .keys()
+            .any(|name| name.starts_with("this$"))
+        {
+            return Ok(());
+        }
+        let at = self.header.node;
+        let mut parent = self.parent.clone();
+        while let Some(class) = symbols.source.get(&parent) {
+            let next = class.super_name.clone();
+            if let Some(nest) = symbols.nests.get(&parent)
+                && let Some(capture) = &nest.capture
+                && symbols.source[&self.name]
+                    .fields
+                    .iter()
+                    .any(|f| f.name == capture.field && f.descriptor == format!("L{};", nest.owner))
+            {
+                let name = capture.field.clone();
+                if capture.retained
+                    || symbols.hierarchy(&parent, at, |c| c.name == "java/io/Serializable")?
+                {
+                    let (site, _) = self.field_sites.get(name.as_str()).copied().at(at)?;
+                    return Err(error(
+                        site,
+                        format!("{name} conflicts with an enclosing instance field"),
+                    ));
+                }
+            }
+            let Some(super_name) = next else { break };
+            parent = super_name;
+        }
+        Ok(())
+    }
+
     pub(super) fn emit_inner(
         &self,
         symbols: &mut Symbols<'_>,
@@ -293,9 +333,7 @@ impl<'s> Body<'s, '_, '_> {
         Err(error(at, format!("no enclosing instance of {outer}")))
     }
 
-    pub(super) fn qualified_this(&mut self, t: j::ThisExpression<'s>) -> Result<Ty> {
-        let at = t.syntax();
-        let mut q = t.qualifier().at(at)?;
+    fn qualifier_type(&mut self, mut q: j::Expression<'s>, at: Node<'_>) -> Result<String> {
         let mut parts = vec![];
         while let j::Expression::FieldAccessExpression(f) = q {
             parts.push(self.class.unit.text(f.name().at(at)?));
@@ -306,15 +344,99 @@ impl<'s> Body<'s, '_, '_> {
         };
         parts.push(self.class.unit.text(n.identifier().at(at)?));
         parts.reverse();
-        let name = self
-            .symbols
+        self.symbols
             .resolve(self.class.unit, &parts.join("/"), at)?
-            .ok_or_else(|| error(at, "no such enclosing instance"))?;
+            .ok_or_else(|| error(at, "cannot resolve qualifying type"))
+    }
+
+    pub(super) fn qualified_this(&mut self, t: j::ThisExpression<'s>) -> Result<Ty> {
+        let at = t.syntax();
+        let name = self.qualifier_type(t.qualifier().at(at)?, at)?;
         if self.class.name == name {
             self.load_this(at)?;
         } else {
             self.load_outer(&name, at)?;
         }
         Ok(self.this_type(&name))
+    }
+
+    /// A class qualifier selects an enclosing instance. An interface
+    /// qualifier selects a direct superinterface of the current type
+    /// for a non-virtual default method invocation (JLS §15.12.1).
+    pub(super) fn super_receiver(
+        &mut self,
+        expr: j::SuperExpression<'s>,
+    ) -> Result<crate::expression::Receiver> {
+        use crate::expression::Receiver;
+        let at = expr.syntax();
+        if let Some(qualifier) = expr.qualifier() {
+            let owner = self.qualifier_type(qualifier, at)?;
+            if self.symbols.get(&owner, at)?.access & access::INTERFACE != 0 {
+                if !self.symbols.source[&self.class.name]
+                    .interfaces
+                    .contains(&owner)
+                {
+                    return Err(error(at, "expected a direct superinterface"));
+                }
+                self.load_this(at)?;
+                return Ok(Receiver::InterfaceSuper(owner));
+            }
+            if self.class.name != owner {
+                self.load_outer(&owner, at)?;
+                return Err(unsupported(at, "superclass member of an enclosing class"));
+            }
+        } else if self.class.header.flags & access::INTERFACE != 0 {
+            return Err(error(at, "interface requires a qualified super invocation"));
+        }
+        self.load_this(at)?;
+        Ok(Receiver::Super)
+    }
+
+    /// JLS §15.12.3 forbids bypassing a more specific implementation
+    /// inherited through another direct supertype.
+    pub(super) fn check_default_call(
+        &mut self,
+        qualifier: &str,
+        method: &crate::symbols::Resolved,
+        at: Node<'_>,
+    ) -> Result<()> {
+        let m = &method.member;
+        if !m.descriptor.starts_with('(') || m.access & (access::PRIVATE | access::STATIC) != 0 {
+            return Err(error(at, "interface super requires an instance method"));
+        }
+        let current = &self.symbols.source[&self.class.name];
+        let others: Vec<_> = current
+            .interfaces
+            .iter()
+            .chain(&current.super_name)
+            .filter(|ty| ty.as_str() != qualifier)
+            .cloned()
+            .collect();
+        for other in others {
+            let mut overrides = Vec::new();
+            if self.symbols.hierarchy(&other, at, |ty| {
+                if ty.name != method.owner
+                    && method.owner != "java/lang/Object"
+                    && ty.methods.iter().any(|candidate| {
+                        candidate.access & (access::PRIVATE | access::STATIC) == 0
+                            && crate::validate::key(candidate) == crate::validate::key(m)
+                    })
+                {
+                    overrides.push(ty.name.clone());
+                }
+                ty.name == qualifier
+            })? {
+                return Err(error(at, "redundant superinterface qualifier"));
+            }
+            for candidate in overrides {
+                if self
+                    .symbols
+                    .hierarchy(&candidate, at, |ty| ty.name == method.owner)?
+                {
+                    return Err(error(at, "default method overridden in a direct supertype"));
+                }
+            }
+        }
+        Ok(())
     }
 }

@@ -181,13 +181,13 @@ impl Symbols<'_> {
             return Ok(found);
         }
         let local = unit.qualify(name);
-        if self.lookup(&local, at)?.is_some() {
+        if self.top_level(&local, at)?.is_some() {
             self.check_type_access(unit, &local, at)?;
             return Ok(Some(local));
         }
         for pkg in &imports.packages {
             let full = format!("{pkg}/{name}");
-            if let Some(class) = self.lookup(&full, at)?
+            if let Some(class) = self.top_level(&full, at)?
                 && class.access & access::PUBLIC != 0
             {
                 merge(&mut found, full, name, at)?;

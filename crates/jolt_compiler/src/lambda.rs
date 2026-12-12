@@ -2,6 +2,8 @@
 //! method takes captures followed by the functional interface parameters.
 //! The JVM links captures with `LambdaMetafactory` at the `invokedynamic` site.
 
+mod overload;
+
 use std::collections::{HashMap, HashSet};
 
 use jolt_classfile::{Bootstrap, BootstrapArg, Class, Code, Invoke, Kind, Op, access};
@@ -14,7 +16,7 @@ use crate::{
     body::{Assignment, Body},
     declarations::{Implementation, Method},
     error,
-    expression::Receiver,
+    expression::{Receiver, invocation},
     item,
     symbols::{Call, Symbols, dimensions},
     types::Ty,
@@ -130,7 +132,13 @@ impl<'s> Body<'s, '_, '_> {
             sam.result.clone(),
             Implementation::Lambda(expr),
         );
-        method.member.exceptions.clone_from(&sam.method.exceptions);
+        method.member.exceptions = sam
+            .throws
+            .iter()
+            .filter_map(Ty::class_name)
+            .map(str::to_owned)
+            .collect();
+        method.generic_throws.clone_from(&sam.throws);
         let captures = self.captures(expr, &mut method)?;
         self.lambda_parameters(expr, &sam.parameters, &mut method)?;
         let args: String = method
@@ -147,16 +155,18 @@ impl<'s> Body<'s, '_, '_> {
             self.symbols,
             self.lambdas,
             self.initializing,
+            Some(self.captured_finals.unwrap_or(&self.finals)),
         );
         self.lambdas.depth -= 1;
         let (code, inferred) = body?;
         let code = code.at(at)?;
-        let refinement = if let Some(result) = inferred {
+        let mut refinement = if let Some(result) = inferred.result {
             self.symbols
                 .refine_lambda_result(target, &sam.method, result, at)?
         } else {
             None
         };
+        self.refine_throws(target, &sam, &inferred.thrown, &mut refinement, at)?;
         let is_interface = self.symbols.source[&self.class.name].access & access::INTERFACE != 0;
         let kind = invocation(method.member.access, is_interface);
         sam.bind(
@@ -171,6 +181,42 @@ impl<'s> Body<'s, '_, '_> {
         );
         self.lambdas.methods.push((method.member, code));
         Ok(refinement)
+    }
+
+    /// JLS §§18.2.5 and 18.4. Concrete throws clauses cover their own
+    /// exceptions. Remaining checked exceptions constrain the open variable.
+    fn refine_throws(
+        &mut self,
+        target: &Ty,
+        sam: &Functional,
+        thrown: &[Ty],
+        refinement: &mut Option<Ty>,
+        at: Node<'_>,
+    ) -> Result<()> {
+        let Some((slot, variable)) = self.symbols.lambda_throws_slot(target, &sam.method, at)?
+        else {
+            return Ok(());
+        };
+        let mut inferred = None;
+        'exception: for ty in thrown {
+            if self.unchecked(ty, at)? {
+                continue;
+            }
+            for (i, other) in sam.throws.iter().enumerate() {
+                if i != variable && self.symbols.assignable(ty, other, at)? {
+                    continue 'exception;
+                }
+            }
+            inferred = Some(if let Some(prev) = inferred {
+                self.join_reference(&prev, ty, at)?
+            } else {
+                ty.clone()
+            });
+        }
+        if let Ty::Applied(_, args) = refinement.get_or_insert_with(|| target.clone()) {
+            args[slot] = inferred.unwrap_or_else(|| Ty::Class("java/lang/RuntimeException".into()));
+        }
+        Ok(())
     }
 
     // Traverse lexical references in source order, including those needed
@@ -326,14 +372,7 @@ impl<'s> Body<'s, '_, '_> {
         let value = j::Expression::cast(at).at(at)?;
         self.line(at);
         if self.method.ret == Ty::Void {
-            let statement = matches!(
-                value,
-                j::Expression::AssignmentExpression(_)
-                    | j::Expression::MethodInvocationExpression(_)
-                    | j::Expression::ObjectCreationExpression(_)
-                    | j::Expression::PostfixExpression(_)
-            ) || matches!(value,j::Expression::UnaryExpression(u) if u.operator().is_some_and(|t|matches!(K::from_raw(t.kind()),K::PlusPlus|K::MinusMinus)));
-            if !statement {
+            if !statement_expression(value) {
                 return Err(error(at, "void lambda requires a statement expression"));
             }
             self.discard(value)?;
@@ -355,9 +394,22 @@ impl<'s> Body<'s, '_, '_> {
         Ok((false, inferred))
     }
 }
+
+fn statement_expression(value: j::Expression<'_>) -> bool {
+    matches!(
+        value,
+        j::Expression::AssignmentExpression(_)
+            | j::Expression::MethodInvocationExpression(_)
+            | j::Expression::ObjectCreationExpression(_)
+            | j::Expression::PostfixExpression(_)
+    ) || matches!(value, j::Expression::UnaryExpression(u)
+                if u.operator().is_some_and(|t| matches!(K::from_raw(t.kind()), K::PlusPlus | K::MinusMinus)))
+}
+
 /// Keep the erased declaration and instantiated types together. The JVM
 /// links the former, then adapts the implementation to the latter.
 struct Functional {
+    throws: Vec<Ty>,
     interface: String,
     method: Member,
     parameters: Vec<Ty>,
@@ -391,21 +443,22 @@ impl Functional {
     }
 }
 
-fn invocation(flags: u16, interface: bool) -> Invoke {
-    match (flags & access::STATIC != 0, interface) {
-        (true, false) => Invoke::Static,
-        (true, true) => Invoke::StaticInterface,
-        (false, false) => Invoke::Virtual,
-        (false, true) => Invoke::Interface,
-    }
-}
-
 impl Symbols<'_> {
     fn functional(&mut self, target: &Ty, at: Node<'_>) -> Result<Functional> {
         let interface = target
             .class_name()
             .ok_or_else(|| error(at, "expected a functional interface"))?;
-        let (owner, method, serializable) = self.functional_method(interface, at)?;
+        let descriptor = self.functional_method(interface, at)?;
+        self.instantiate_functional(target, descriptor, at)
+    }
+
+    fn instantiate_functional(
+        &mut self,
+        target: &Ty,
+        (owner, method, serializable): (String, Member, bool),
+        at: Node<'_>,
+    ) -> Result<Functional> {
+        let interface = target.class_name().at(at)?;
         if serializable {
             return Err(unsupported(at, "serializable lambda"));
         }
@@ -416,10 +469,47 @@ impl Symbols<'_> {
         {
             return Err(error(at, "generic method cannot be a lambda target"));
         }
-        // JLS §9.9: ground the wildcard arguments before instantiating the
-        // function type. Consumer<? super E> accepts E at the lambda boundary.
-        let mut args = self.supertype_arguments(target, &owner, at)?;
-        for arg in &mut args {
+        let ground = self.ground_functional(target, &method, at)?;
+        let target = ground.as_ref().unwrap_or(target);
+        let args = self.supertype_arguments(target, &owner, at)?;
+        let (parameters, result) = self.member_signature(&owner, &method, &args, at)?;
+        let throws = self.effective_throws(target, &owner, &method, vec![], at)?;
+        Ok(Functional {
+            throws,
+            interface: interface.to_string(),
+            method,
+            parameters,
+            result,
+        })
+    }
+
+    // JLS §9.9. Ground at the declared interface before projecting to the
+    // owner of its abstract method. For Child<T> extends Parent<List<T>>,
+    // grounding Child<?> must substitute T inside List as well.
+    fn ground_functional(
+        &mut self,
+        target: &Ty,
+        method: &Member,
+        at: Node<'_>,
+    ) -> Result<Option<Ty>> {
+        let Ty::Applied(name, args) = target else {
+            return Ok(None);
+        };
+        if !args
+            .iter()
+            .any(|t| matches!(t, Ty::Wildcard | Ty::Extends(_) | Ty::Super(_)))
+        {
+            return Ok(None);
+        }
+        let bounds = self.functional_bounds(name, at)?;
+        // With no dependent bounds or type variables in the descriptor,
+        // no inferred argument (even an intersection) can affect the SAM.
+        if method.signature.is_none() && bounds.iter().all(|b| !b.is_empty()) {
+            return Ok(None);
+        }
+        let mut args = args.clone();
+        for (arg, bounds) in args.iter_mut().zip(bounds) {
+            let upper = matches!(arg, Ty::Wildcard | Ty::Extends(_));
             // A substituted lower bound may itself be a captured wildcard,
             // e.g. Function<? super T, R> on Stream<? extends Widget>.
             let mut ground = &*arg;
@@ -427,14 +517,23 @@ impl Symbols<'_> {
                 ground = bound;
             }
             *arg = ground.clone().read_type();
+            if upper {
+                for bound in bounds {
+                    if self.assignable(&bound, arg, at)? {
+                        *arg = bound;
+                    } else if !self.assignable(arg, &bound, at)?
+                        && self.check_cast(arg, &bound, at).is_ok()
+                    {
+                        return Err(unsupported(at, "functional intersection type argument"));
+                    }
+                }
+            }
         }
-        let (parameters, result) = self.member_signature(&owner, &method, &args, at)?;
-        Ok(Functional {
-            interface: interface.to_string(),
-            method,
-            parameters,
-            result,
-        })
+        // Grounding can violate a dependent bound, e.g. V extends List<T>
+        // where V becomes ArrayList<? extends String> and T becomes String.
+        let grounded = Ty::Applied(name.clone(), args);
+        self.validate_arguments(&grounded, at)?;
+        Ok(Some(grounded))
     }
 
     // A Type::name reference may be a static method, or its first
@@ -469,18 +568,17 @@ impl Symbols<'_> {
         Ok(direct)
     }
 
-    fn check_exceptions(&mut self, method: &Member, sam: &Member, at: Node<'_>) -> Result<()> {
-        'throws: for name in &method.exceptions {
-            let ty = Ty::Class(name.clone());
-            for allowed in ["java/lang/RuntimeException", "java/lang/Error"]
-                .into_iter()
-                .chain(sam.exceptions.iter().map(String::as_str))
-            {
-                if self.assignable(&ty, &Ty::Class(allowed.to_owned()), at)? {
+    fn check_exceptions(&mut self, thrown: &[Ty], sam: &Functional, at: Node<'_>) -> Result<()> {
+        'throws: for ty in thrown {
+            for allowed in sam.throws.iter().chain(&[
+                Ty::Class("java/lang/RuntimeException".into()),
+                Ty::Class("java/lang/Error".into()),
+            ]) {
+                if self.assignable(ty, allowed, at)? {
                     continue 'throws;
                 }
             }
-            return Err(error(at, format!("unreported exception {name}")));
+            return Err(error(at, format!("unreported exception {ty}")));
         }
         Ok(())
     }
@@ -517,28 +615,17 @@ impl<'s> Body<'s, '_, '_> {
         })
     }
 
-    pub(super) fn method_reference(
+    fn reference_target(
         &mut self,
-        expr: j::MethodReferenceExpression<'s>,
-        target: &Ty,
-    ) -> Result<Option<Ty>> {
-        let at = expr.syntax();
-        if expr.receiver_type_arguments().is_some() || expr.target_type_arguments().is_some() {
-            return Err(unsupported(at, "explicit method reference type arguments"));
-        }
-        let sam = self.symbols.functional(target, at)?;
-        let interface = target;
-        let target = expr.target().at(at)?;
-        let new = target.kind() == K::NewKw.to_raw();
-        let receiver = self.reference_receiver(expr, new)?;
-        let name = if new {
-            "<init>"
-        } else {
-            self.class.unit.text(target)
-        };
+        receiver: &Receiver,
+        name: &str,
+        sam: &Functional,
+        at: Node<'_>,
+    ) -> Result<(Call, String)> {
         let caller = &self.class.name;
+        let new = name == "<init>";
         let mut captures = String::new();
-        let mut call = match &receiver {
+        let call = match receiver {
             Receiver::Type(owner) if new => {
                 if self.symbols.get(owner, at)?.access & (access::ABSTRACT | access::ENUM) != 0 {
                     return Err(error(at, "cannot instantiate abstract type"));
@@ -573,10 +660,53 @@ impl<'s> Body<'s, '_, '_> {
             }
             _ => return Err(unsupported(at, "method reference receiver")),
         };
+        // For a generic constructor or method, project the constraints
+        // from a parameterized SAM return type onto the produced class.
+        // A raw conversion must not hide incompatible type arguments.
+        if !sam.result.arguments().is_empty()
+            && (new
+                || call.method.member.signature.as_deref().is_some_and(|s| {
+                    s.starts_with('<')
+                        && s.split_once(')')
+                            .is_some_and(|(_, r)| r.starts_with('L') && r.contains('<'))
+                }))
+            && let Some(class) = call.ret.class_name()
+            && self.symbols.raw_receiver(class, &[], at)?
+        {
+            let args = self
+                .symbols
+                .diamond_arguments(class, Some(&sam.result), at)?;
+            self.symbols
+                .validate_arguments(&Ty::Applied(class.into(), args), at)?;
+        }
+        Ok((call, captures))
+    }
+
+    pub(super) fn method_reference(
+        &mut self,
+        expr: j::MethodReferenceExpression<'s>,
+        target: &Ty,
+    ) -> Result<Option<Ty>> {
+        let at = expr.syntax();
+        if expr.receiver_type_arguments().is_some() || expr.target_type_arguments().is_some() {
+            return Err(unsupported(at, "explicit method reference type arguments"));
+        }
+        let sam = self.symbols.functional(target, at)?;
+        let interface = target;
+        let target = expr.target().at(at)?;
+        let new = target.kind() == K::NewKw.to_raw();
+        let receiver = self.reference_receiver(expr, new)?;
+        let name = if new {
+            "<init>"
+        } else {
+            self.class.unit.text(target)
+        };
+        let caller = &self.class.name;
+        let (mut call, captures) = self.reference_target(&receiver, name, &sam, at)?;
         if sam.result != Ty::Void && !self.symbols.convertible(&call.ret, &sam.result, at)? {
             return Err(error(at, "incompatible return type for method reference"));
         }
-        let refinement = if sam.result.class_name() == Some("java/lang/Object") {
+        let mut refinement = if sam.result.class_name() == Some("java/lang/Object") {
             let result = call
                 .ret
                 .wrapper()
@@ -586,15 +716,48 @@ impl<'s> Body<'s, '_, '_> {
         } else {
             None
         };
-        let resolved = &mut call.method;
-        let owner = match &receiver {
-            Receiver::Type(name) => name,
-            Receiver::Value(ty) => ty.class_name().at(at)?,
+        let unbound = matches!(receiver, Receiver::Type(_))
+            && !new
+            && call.method.member.access & access::STATIC == 0;
+        let receiver = match &receiver {
+            Receiver::Type(name) => Ty::Class(name.clone()),
+            Receiver::Value(ty) => ty.clone(),
             _ => return Err(unsupported(at, "method reference receiver")),
         };
+        let owner = receiver.class_name().at(at)?;
+        let specialized = if call
+            .method
+            .member
+            .signature
+            .as_deref()
+            .is_some_and(|sig| sig.starts_with('<') && sig.contains("^T"))
+        {
+            let site = crate::generics::Inference {
+                receiver: receiver.arguments(),
+                target: Some(&sam.result),
+                ..crate::generics::Inference::default()
+            };
+            self.symbols.specialize_call(
+                owner,
+                &mut call,
+                site,
+                &sam.parameters[usize::from(unbound)..],
+                at,
+            )?
+        } else {
+            vec![]
+        };
+        let thrown = self.symbols.effective_throws(
+            &receiver,
+            &call.method.owner,
+            &call.method.member,
+            specialized,
+            at,
+        )?;
+        self.symbols.check_exceptions(&thrown, &sam, at)?;
+        self.refine_throws(interface, &sam, &thrown, &mut refinement, at)?;
+        let resolved = &mut call.method;
         let needs_adapter = resolved.qualify(self.symbols, caller, owner, at)?;
-        self.symbols
-            .check_exceptions(&resolved.member, &sam.method, at)?;
         let kind = if new {
             Invoke::Special
         } else {

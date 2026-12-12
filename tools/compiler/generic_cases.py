@@ -4,6 +4,7 @@ from cases import Case, invalid, program
 
 
 def generic_cases():
+    yield from inheritance_cases()
     yield from argument_conversions()
     yield Case(
         "infer-inner-owner",
@@ -829,4 +830,191 @@ def argument_conversions():
         "infer-getclass-invariant",
         "prob.found.req",
         "Class<Number> f(Number value) { return value.getClass(); }",
+    )
+
+
+def inheritance_cases():
+    yield Case(
+        "infer-inheritance-invocation",
+        {
+            "Main.java": """
+                interface Source<T, E extends Exception> { T read() throws E; }
+                class Fixed implements Source<String, Exception> {
+                    public String read() { return "fixed"; }
+                }
+                class Reversed<E extends Exception, T> implements Source<T, E> {
+                    T value;
+                    Reversed(T value) { this.value = value; }
+                    public T read() { return value; }
+                }
+                public class Main {
+                    static <T, E extends Exception> T get(Source<T, E> s) throws E {
+                        return s.read();
+                    }
+                    public static void main(String[] args) throws Exception {
+                        System.out.println(get(new Fixed()).length());
+                        System.out.println(get(new Reversed<Exception, String>("abc")).length());
+                        System.out.println(get(new Source<String, java.io.IOException>() {
+                            public String read() { return "anonymous"; }
+                        }).length());
+                    }
+                }
+            """
+        },
+    )
+    for suffix, code, declarations in [
+        (
+            "diamond",
+            "cant.inherit.diff.arg",
+            """
+            interface Base<T> {}
+            interface Left<X> extends Base<java.util.List<X>> {}
+            interface Right extends Base<java.util.List<Integer>> {}
+            interface Both extends Left<String>, Right {}
+            """,
+        ),
+        (
+            "diamond-raw",
+            "cant.inherit.diff.arg",
+            """
+            interface Base<T> {}
+            interface Left extends Base {}
+            interface Right extends Base<String> {}
+            abstract class Both implements Left, Right {}
+            """,
+        ),
+        (
+            "intersection-class",
+            "cant.inherit.diff.arg",
+            "class Bad<T extends String & Comparable<Bad>> {}",
+        ),
+        (
+            "intersection-results",
+            "types.incompatible",
+            """
+            interface A { Number read(); }
+            interface B { String read(); }
+            class Bad<T extends A & B> {}
+            """,
+        ),
+        (
+            "intersection-method",
+            "types.incompatible",
+            """
+            interface A { long read(); }
+            interface B { int read(); }
+            class Bad { <T extends A & B> void consume(T reader) {} }
+            """,
+        ),
+        (
+            "intersection-capture",
+            "types.incompatible",
+            """
+            interface A<T> { T read(); }
+            interface B<T> { T read(); }
+            class Bad<V extends A<?> & B<?>> {}
+            """,
+        ),
+        (
+            "intersection-method-bounds",
+            "name.clash.same.erasure.no.override",
+            """
+            interface A { <T extends Number> T get(); }
+            interface B { <U> U get(); }
+            class Bad<V extends A & B> {}
+            """,
+        ),
+        (
+            "inherited-method-bounds",
+            "name.clash.same.erasure.no.override",
+            """
+            interface A { <T extends Number> T get(); }
+            interface B { <U> U get(); }
+            abstract class Bad implements A, B {}
+            """,
+        ),
+        (
+            "override-method-bounds",
+            "name.clash.same.erasure.no.override",
+            """
+            interface Base { <T> T get(); }
+            abstract class Bad implements Base { public abstract <N extends Number> N get(); }
+            """,
+        ),
+        (
+            "override-capture",
+            "override.incompatible.ret",
+            """
+            class Box<S> {}
+            class Lists<T> extends Box<java.util.List<T>> {}
+            class Parent { Box<java.util.List<?>> get() { return null; } }
+            class Bad extends Parent { Lists<?> get() { return null; } }
+            """,
+        ),
+        (
+            "overload-collapse",
+            "concrete.inheritance.conflict",
+            """
+            class Base<T> { void set(String value) {} }
+            class Parent<T> extends Base<T> { void set(T value) {} }
+            class Bad extends Parent<String> {}
+            """,
+        ),
+        (
+            "unordered-bounds",
+            "already.defined",
+            """
+            interface Left {}
+            interface Right {}
+            class Bad {
+                <T extends Left & Right> void set(T value) {}
+                <U extends Right & Left> void set(U value) {}
+            }
+            """,
+        ),
+        (
+            "inner-throwable",
+            "generic.throwable",
+            "class Outer<T> { class Failure extends Exception {} }",
+        ),
+    ]:
+        yield Case(
+            "infer-inheritance-" + suffix, {"Bad.java": declarations}, None, code
+        )
+    yield Case(
+        "infer-inheritance-resolution",
+        {
+            "Main.java": """
+                interface Base<T> { T get(); }
+                interface Left<T> extends Base<T> {}
+                interface Right<T> extends Base<T> {}
+                interface Both extends Left<String>, Right<String> {}
+                interface Wide { Number get(); }
+                interface Narrow { Integer get(); }
+                interface First { <X extends Comparable<X>> X pick(X x); }
+                interface Second { <Y extends Comparable<Y>> Y pick(Y y); }
+                interface Alias extends First, Second {}
+                abstract class Renamed implements Alias {
+                    public abstract <U extends Comparable<U>> U pick(U u);
+                }
+                class Box<S> {}
+                class Lists<T> extends Box<java.util.List<T>> {}
+                class ParentBox { Box<? extends java.util.List<?>> get() { return null; } }
+                class ChildBox extends ParentBox { Lists<?> get() { return null; } }
+                class Range<T extends Wide & Narrow> {}
+                class Outer<T> { static class Failure extends Exception {} }
+                class Settings extends java.util.Properties {}
+                class Parent<T> { void set(String s) {} }
+                class Child<T> extends Parent<T> { void set(T t) {} }
+                class Resolves extends Child<String> {
+                    void set(String s) { System.out.println(s); }
+                }
+                public class Main {
+                    public static void main(String[] args) {
+                        Resolves result = new Resolves();
+                        result.set("ok");
+                    }
+                }
+            """
+        },
     )

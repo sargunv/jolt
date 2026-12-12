@@ -569,7 +569,7 @@ pub(super) struct Declaration<'s> {
     pub(super) assertions: std::sync::OnceLock<String>,
     pub(super) anonymous: Option<crate::anonymous::Enclosing>,
     pub initializers: Vec<Initializer<'s>>,
-    pub(super) field_ends: HashMap<&'s str, (jolt_syntax::TextSize, bool)>,
+    pub(super) field_sites: HashMap<&'s str, (Node<'s>, bool)>,
 }
 
 pub(super) enum Initializer<'s> {
@@ -587,6 +587,8 @@ pub(super) struct Method<'s> {
     pub member: Member,
     pub params: Vec<(SyntaxToken<'s>, Ty, bool)>,
     pub ret: Ty,
+    /// Source-level throws clause when erasure loses a type variable.
+    pub generic_throws: Vec<Ty>,
     pub delegates_to: std::sync::OnceLock<String>,
     pub body: Implementation<'s>,
 }
@@ -696,7 +698,7 @@ impl<'s> Declaration<'s> {
             assertions: std::sync::OnceLock::new(),
             anonymous: None,
             initializers: vec![],
-            field_ends: HashMap::new(),
+            field_sites: HashMap::new(),
             finals: vec![],
         })
     }
@@ -973,9 +975,12 @@ impl<'s> Declaration<'s> {
     /// JLS §8.3.3. Compare against each declarator, including comma-separated
     /// ones, so both self references and reads of later fields are rejected.
     pub(super) fn forward_read(&self, name: &str, site: Node<'_>, static_init: bool) -> bool {
-        self.field_ends.get(name).is_some_and(|&(end, is_static)| {
-            static_init == is_static && site.text_range().start() < end
-        })
+        self.field_sites
+            .get(name)
+            .is_some_and(|&(site_of_field, is_static)| {
+                static_init == is_static
+                    && site.text_range().start() < site_of_field.text_range().end()
+            })
     }
 
     fn fields(
@@ -1002,10 +1007,9 @@ impl<'s> Declaration<'s> {
         for var in field.declarators().at(at)?.elements().filter_map(item) {
             let ty = base.clone().array(dimensions(var.dimensions()), at)?;
             let name = self.unit.text(var.name().at(at)?);
-            let end = var.syntax().text_range().end();
             if self
-                .field_ends
-                .insert(name, (end, flags & a::STATIC != 0))
+                .field_sites
+                .insert(name, (var.syntax(), flags & a::STATIC != 0))
                 .is_some()
             {
                 return Err(error(var.syntax(), format!("duplicate field {name}")));
@@ -1193,10 +1197,11 @@ impl<'s> Declaration<'s> {
         signature.push(')');
         signature.push_str(&method.ret.signature());
         if exceptions.iter().any(|t| matches!(t, Ty::Variable(..))) {
-            for ty in exceptions {
+            for ty in &exceptions {
                 signature.push('^');
                 signature.push_str(&ty.signature());
             }
+            method.generic_throws = exceptions;
         }
         method.member.signature = (signature != desc).then_some(signature);
         method.member.descriptor = desc;
@@ -1308,7 +1313,7 @@ impl<'s> Declaration<'s> {
         let mut constructors = Vec::new();
         let mut initializer = None;
         for m in &self.methods {
-            let (code, _) = Body::compile(self, m, symbols, &mut lambdas, None)?;
+            let (code, _) = Body::compile(self, m, symbols, &mut lambdas, None, None)?;
             if matches!(m.body, Implementation::StaticInit) {
                 initializer = code;
                 continue;
@@ -1367,6 +1372,7 @@ impl Lowered<'_, '_> {
             constructors,
             generated,
         } = self;
+        decl.check_capture_conflict(symbols)?;
         if decl.is_inner {
             decl.emit_inner(symbols, &mut out, constructors)?;
         }
@@ -1408,6 +1414,7 @@ impl<'s> Method<'s> {
             member,
             params: vec![],
             ret,
+            generic_throws: vec![],
             body,
             delegates_to: std::sync::OnceLock::new(),
         }
@@ -1416,6 +1423,7 @@ impl<'s> Method<'s> {
 
 /// Definite assignment of blank final fields during initialization. Fields
 /// with a declaration initializer are never assignable by the constructor.
+#[derive(Clone, Default)]
 pub(super) struct Finals {
     names: Vec<String>,
     pub(super) assigned: Vec<Assignment>,
@@ -1424,7 +1432,7 @@ pub(super) struct Finals {
 impl Finals {
     pub(super) fn new(class: &Declaration<'_>, method: &Method<'_>) -> Self {
         let mode = match method.body {
-            Implementation::Constructor(_) => Some(false),
+            Implementation::Constructor(_) | Implementation::Anonymous => Some(false),
             Implementation::StaticInit => Some(true),
             _ => None,
         };

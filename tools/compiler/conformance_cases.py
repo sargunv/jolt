@@ -535,3 +535,293 @@ def conformance():
         "already.defined",
         "void f(int i) { int i = 0; }\n    class Inner { int broken() {} }",
     )
+    yield program(
+        "conformance-super-defaults",
+        """
+        System.out.println(new Both().value());
+        System.out.println(new Both().count());
+        """,
+        """
+        interface Base<T> { default T id(T x) { return x; } }
+        interface Left extends Base<String> { default String value() { return "left"; } }
+        interface Right { default String value() { return "right"; } }
+        static class Parent { int n = 6; }
+        static class Both extends Parent implements Left, Right {
+            int n;
+            public String value() {
+                return Left.super.id(Left.super.value()) + ":" + Right.super.value();
+            }
+            int count() { Both.super.n++; return super.n; }
+        }
+        """,
+    )
+    yield program(
+        "conformance-super-lambda",
+        """
+        Worker w = new Worker();
+        w.make().run();
+        System.out.println(w.type() == Worker.class);
+        """,
+        """
+        interface Base { default int n() { return 42; } }
+        interface Child extends Base {
+            default int n() { return 7; }
+            default Runnable make() { return () -> System.out.println(Base.super.n()); }
+            default Class<?> type() { return Base.super.getClass(); }
+        }
+        static class Worker implements Child {}
+        """,
+    )
+    for suffix, code, decl in [
+        (
+            "field",
+            "not.encl.class",
+            "interface A { int n = 1; } static class B implements A { int x = A.super.n; }",
+        ),
+        (
+            "static",
+            "illegal.static.intf.meth.call",
+            "interface A { static int n() { return 7; } } static class B implements A { int x = A.super.n(); }",
+        ),
+        (
+            "redundant",
+            "illegal.default.super.call",
+            "interface A { default int n() { return 1; } } interface B extends A {} static class C implements A, B { int x = A.super.n(); }",
+        ),
+        (
+            "overridden",
+            "illegal.default.super.call",
+            "interface A { default int n() { return 1; } } interface B extends A {} interface C extends A { default int n() { return 2; } } static class D implements B, C { int x = B.super.n(); }",
+        ),
+        (
+            "abstract",
+            "abstract.cant.be.accessed.directly",
+            "interface A { int n(); } static abstract class B implements A { int x = A.super.n(); }",
+        ),
+    ]:
+        yield invalid("conformance-super-" + suffix, code, decl)
+
+    yield Case(
+        "conformance-dollar-name",
+        {
+            "Main.java": "class Cash$Value { static int v = 2; } class Main { public static void main(String[] args) { System.out.println(Cash$Value.v); } }"
+        },
+    )
+    for suffix, code, source in [
+        (
+            "instance",
+            "cant.resolve.location",
+            "package p; class Host { class Value {} } class Bad { p.Host$Value v; }",
+        ),
+        (
+            "static",
+            "cant.resolve.location",
+            "class Host { static class Value {} } class Bad { Host$Value v; }",
+        ),
+        (
+            "platform",
+            "cant.resolve.location",
+            "class Bad { java.util.Map$Entry e; }",
+        ),
+        (
+            "private-field",
+            "not.def.access.class.intf.cant.access",
+            "class Host { private class Value { public int n; } Value v; } class Bad { int f(Host h){return h.v.n;} }",
+        ),
+        (
+            "private-call",
+            "not.def.access.class.intf.cant.access",
+            "class Host { private class Value {} Value v; } class Bad { int f(Host h){return h.v.hashCode();} }",
+        ),
+    ]:
+        yield Case(
+            "conformance-access-" + suffix, {"Bad.java": source}, None, code
+        )
+
+    yield invalid(
+        "conformance-conditional-assignment",
+        "unexpected.type",
+        "int f(boolean b, int i) { return b ? i = 1 : i = 2; }",
+    )
+    yield program(
+        "conformance-conditional-parentheses",
+        """
+        int i;
+        int result = args.length == 0 ? i = 3 : (i = 5);
+        System.out.println(result + i);
+        """,
+    )
+    yield program(
+        "conformance-anonymous-type",
+        """
+        var point = new Object() { int x = 3; int twice() { return 2 * x; } };
+        System.out.println(point.twice() + point.x);
+        System.out.println(new Object() { String message() { return "hello"; } }.message());
+        """,
+    )
+    yield invalid(
+        "conformance-anonymous-private-reference",
+        "invalid.mref",
+        "interface I { private void m() {} } Runnable task = new I() {}::m;",
+    )
+    yield program(
+        "conformance-varargs-override",
+        """
+        Parent base = new Child();
+        base.show(1, 2);
+        new Child().show(new int[]{3});
+        new Grandchild().show(4);
+        """,
+        """
+        static class Parent { void show(int... xs) {} }
+        static class Child extends Parent {
+            void show(int[] xs) { System.out.println(xs.length); }
+        }
+        static class Grandchild extends Child {
+            void show(int... xs) { System.out.println(xs[0]); }
+        }
+        """,
+    )
+    yield invalid(
+        "conformance-varargs-hidden",
+        "cant.apply.symbol",
+        "class A { void f(int... a) {} } class B extends A { void f(int[] a) {} } class C extends B { void test() { f(1); } }",
+    )
+    for suffix, code, stmt in [
+        ("packed", "cant.apply.symbol", "Outer.pack(Outer.get());"),
+        ("empty", "cant.apply.symbol", "Outer.pack();"),
+        ("generic-cast", "report.access", "Outer.take(box.get());"),
+    ]:
+        yield Case(
+            "conformance-hidden-type-" + suffix,
+            {
+                "Bad.java": f"""
+                class Outer {{
+                    private static class Hidden {{}}
+                    static class Shown extends Hidden {{}}
+                    static Hidden get() {{ return null; }}
+                    static void pack(Hidden... args) {{}}
+                    static void take(Hidden arg) {{}}
+                }}
+                class Box<T> {{ T get() {{return null;}} }}
+                class Bad {{ void f(Box<Outer.Shown> box) {{ {stmt} }} }}
+            """
+            },
+            None,
+            code,
+        )
+    yield Case(
+        "conformance-hidden-type-direct",
+        {
+            "Main.java": """
+            class Outer {
+                private static class Hidden {}
+                static Hidden get() { return null; }
+                static void take(Hidden h) { System.out.println(h == null); }
+                static void pack(Hidden... args) { System.out.println(args == null); }
+            }
+            class Main {
+                public static void main(String[] args) {
+                    Outer.take(Outer.get());
+                    Outer.pack(null);
+                }
+            }
+        """
+        },
+    )
+    yield invalid(
+        "conformance-anonymous-diamond-invocation",
+        "cant.resolve.location.args",
+        "static class X<T> {} void f() { java.util.List.of(new X<>() { private int n() {return 1;} }).get(0).n(); }",
+    )
+    yield program(
+        "conformance-anonymous-diamond-standalone",
+        """
+        var x = new X<>() { private int n() { return 3; } };
+        System.out.println(x.n());
+        System.out.println(java.util.List.of(new X<Integer>() {
+            private int n() { return 7; }
+        }).get(0).n());
+        """,
+        "static class X<T> {}",
+    )
+    for suffix, decl in [
+        ("lambda", "final Runnable show = () -> System.out.println(value);"),
+        (
+            "nested",
+            "java.util.function.Supplier<Runnable> f = () -> () -> System.out.println(value);",
+        ),
+        ("anonymous", "Object o = new Object() { int field = value; };"),
+        (
+            "static",
+            "static final int a; static Runnable f = () -> System.out.println(a); static { a = 1; }",
+        ),
+    ]:
+        yield invalid(
+            "conformance-blank-final-" + suffix,
+            "var.might.not.have.been.initialized",
+            "final int value; " + decl + " { value = 1; }",
+        )
+    yield program(
+        "conformance-blank-final-assigned",
+        """
+        Main m = new Main();
+        m.r.run();
+        System.out.println(m.get.getAsInt());
+        """,
+        """
+        final int value;
+        final java.util.function.IntSupplier get = new java.util.function.IntSupplier() {
+            public int getAsInt() { return value; }
+        };
+        final Runnable r;
+        Main() {
+            value = 42;
+            r = () -> System.out.println(value);
+        }
+        """,
+    )
+    yield invalid(
+        "conformance-cast-conditional-lambda",
+        "unexpected.lambda",
+        "Runnable f(boolean b) { return (Runnable) (b ? () -> {} : () -> {}); }",
+    )
+    yield program(
+        "conformance-cast-conditional-arms",
+        """
+        Runnable f = (Runnable) (args.length == 0 ?
+            (Runnable) (() -> System.out.println(42)) :
+            (Runnable) (() -> System.out.println(0)));
+        f.run();
+        """,
+    )
+    yield invalid(
+        "conformance-outer-name-conflict",
+        "cannot.generate.class",
+        """
+        class Base { Object o = Bad.this; }
+        static class Child extends Base {
+            Child(Bad b) { b.super(); }
+            Bad this$0;
+        }""",
+    )
+    yield program(
+        "conformance-outer-name-distinct",
+        """
+        Main main = new Main();
+        System.out.println(new Child(main).this$0);
+        System.out.println(new Other(main).this$0 == null);
+        """,
+        """
+        class Base { Object o = Main.this; }
+        static class Child extends Base {
+            Child(Main outer) { outer.super(); }
+            int this$0 = 42;
+        }
+        class Empty {}
+        static class Other extends Empty {
+            Other(Main outer) { outer.super(); }
+            Main this$0;
+        }
+        """,
+    )

@@ -2,7 +2,7 @@
 use crate::{
     Node, Required, Result,
     declarations::Declaration,
-    error,
+    error, generics, item,
     symbols::{Symbols, package, qualified},
     types::Ty,
 };
@@ -94,6 +94,7 @@ struct Inherited {
     interface: bool,
     member: Member,
     specialized: Option<(Vec<Ty>, Ty)>,
+    generic_key: Option<String>,
 }
 
 impl Inherited {
@@ -225,7 +226,10 @@ fn check_inherited(
     at: Node<'_>,
 ) -> Result<bool> {
     let class = group.iter().copied().find(|m| !m.interface);
-    if let Some(implementation) = class {
+    // Only an inherited concrete method implements the interface. An
+    // abstract superclass method contributes to the inherited function
+    // type and suppresses competing defaults (JLS §8.4.8.4).
+    if let Some(implementation) = class.filter(|m| m.member.access & a::ABSTRACT == 0) {
         for intf in group.iter().filter(|m| m.interface) {
             if !compatible_parameters(implementation, intf) {
                 return Err(error(
@@ -243,7 +247,6 @@ fn check_inherited(
             // A newly implemented interface can introduce a different
             // erased descriptor even if this class declares no methods.
             if implementation.member.descriptor != intf.member.descriptor
-                && implementation.member.access & a::ABSTRACT == 0
                 && !symbols.hierarchy(superclass, at, |c| c.name == intf.owner)?
                 && !group
                     .iter()
@@ -255,7 +258,7 @@ fn check_inherited(
                 bridges.push(implementation.forward(&intf.member, at)?);
             }
         }
-        return Ok(implementation.member.access & a::ABSTRACT != 0);
+        return Ok(false);
     }
     let mut remaining = Vec::new();
     'candidate: for &m in group {
@@ -269,24 +272,35 @@ fn check_inherited(
         remaining.push(m);
     }
     if remaining.len() > 1 {
-        if remaining.iter().any(|m| m.member.access & a::ABSTRACT == 0) {
+        if class.is_none() && remaining.iter().any(|m| m.member.access & a::ABSTRACT == 0) {
             return Err(error(at, "conflicting inherited interface methods"));
         }
-        let mut compatible = false;
+        let mut subsignature = false;
         'subtype: for &method in &remaining {
+            if !remaining
+                .iter()
+                .all(|other| compatible_parameters(method, other))
+            {
+                continue;
+            }
+            subsignature = true;
             for &other in &remaining {
-                if !compatible_parameters(method, other)
-                    || !return_subtype(method, other, symbols, at)?
-                {
+                if !return_subtype(method, other, symbols, at)? {
                     continue 'subtype;
                 }
             }
-            compatible = true;
-            break;
+            return Ok(true);
         }
-        if !compatible {
-            return Err(error(at, "incompatible inherited return types"));
+        if !subsignature {
+            return Err(error(
+                at,
+                format!(
+                    "inherited methods named {} clash after erasure",
+                    remaining[0].member.name
+                ),
+            ));
         }
+        return Err(error(at, "incompatible inherited return types"));
     }
     Ok(remaining.iter().any(|m| m.member.access & a::ABSTRACT != 0))
 }
@@ -318,6 +332,9 @@ fn same_parameters(a: &[Ty], b: &[Ty]) -> bool {
 /// The erased descriptor alone cannot distinguish `List<String>` from
 /// `List<Integer>`. Raw subsignatures remain valid for migration (JLS §8.4.2).
 fn compatible_parameters(child: &Inherited, parent: &Inherited) -> bool {
+    if let Some(key) = &child.generic_key {
+        return parent.generic_key.as_ref() == Some(key);
+    }
     match (&child.specialized, &parent.specialized) {
         (Some((a, _)), Some((b, _))) => {
             same_parameters(a, b) || a.iter().all(|t| t.signature() == t.descriptor())
@@ -357,27 +374,42 @@ fn return_subtype(
 }
 
 impl Declaration<'_> {
-    fn inherited(&self, symbols: &mut Symbols<'_>) -> Result<Vec<Inherited>> {
-        let at = self.header.node;
-        let class = &symbols.source[&self.name];
-        let mut queue = class.interfaces.clone();
-        let interfaces = !queue.is_empty();
-        queue.push(self.parent.clone());
-        let mut seen = HashSet::new();
+    /// Walk instantiated supertypes once. A diamond must agree on the
+    /// instantiation of each common ancestor, even a marker interface.
+    fn inherited(
+        &self,
+        symbols: &mut Symbols<'_>,
+        mut queue: Vec<Ty>,
+        intersection: bool,
+        at: Node<'_>,
+    ) -> Result<Vec<Inherited>> {
+        let interfaces = intersection || !symbols.source[&self.name].interfaces.is_empty();
+        let mut seen = HashMap::new();
         let mut inherited = Vec::new();
-        while let Some(name) = queue.pop() {
-            if name == self.name {
+        let mut budget = 4096_usize;
+        queue.reverse();
+        while let Some(ty) = queue.pop() {
+            let name = ty.class_name().at(at)?.to_owned();
+            if !intersection && name == self.name {
                 return Err(error(
                     at,
                     format!("cyclic inheritance involving {}", self.name),
                 ));
             }
-            if !seen.insert(name.clone()) {
+            if let Some(previous) = seen.get(&name) {
+                if !same_parameter(previous, &ty) {
+                    return Err(error(
+                        at,
+                        format!("cannot inherit both {previous} and {ty}"),
+                    ));
+                }
                 continue;
             }
+            let start = queue.len();
+            symbols.direct_supertypes(&ty, &mut queue, &mut budget, at)?;
+            queue[start..].reverse();
+            seen.insert(name.clone(), ty);
             let parent = symbols.get(&name, at)?;
-            queue.extend(parent.interfaces.iter().cloned());
-            queue.extend(parent.super_name.iter().cloned());
             for m in &parent.methods {
                 if m.name.starts_with('<')
                     || m.access & a::PRIVATE != 0
@@ -399,39 +431,76 @@ impl Declaration<'_> {
                 }
             }
         }
-        let mut arguments = HashMap::new();
-        let current = Ty::Applied(self.name.clone(), symbols.implicit_arguments(&self.name));
         inherited
             .into_iter()
             .map(|(owner, interface, member)| {
                 let mut specialized = None;
-                if member
-                    .signature
-                    .as_ref()
-                    .is_some_and(|sig| sig.starts_with('('))
-                {
-                    let args = match arguments.entry(owner.clone()) {
-                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(e) => {
-                            let args = symbols.supertype_arguments(&current, e.key(), at)?;
-                            e.insert(args)
-                        }
-                    };
-                    specialized = Some(symbols.member_signature(&owner, &member, args, at)?);
+                let mut generic_key = None;
+                if let Some(sig) = &member.signature {
+                    if sig.starts_with('(') {
+                        specialized = Some(symbols.member_signature(
+                            &owner,
+                            &member,
+                            seen[&owner].arguments(),
+                            at,
+                        )?);
+                    } else if sig.starts_with('<')
+                        && !symbols.raw_receiver(&owner, seen[&owner].arguments(), at)?
+                    {
+                        generic_key = Some(symbols.method_key(&seen[&owner], sig, at)?);
+                    }
                 }
                 Ok(Inherited {
                     owner,
                     interface,
                     member,
                     specialized,
+                    generic_key,
                 })
             })
             .collect()
     }
 
-    /// A substitution can collapse two different erased overloads in
-    /// one declaring class into a single inherited signature (JLS §8.4.8.4).
+    /// A type variable with multiple bounds inherits the methods of the
+    /// intersection as if declared by a single abstract type (JLS §4.4).
+    fn check_bounds(&self, node: Node<'_>, symbols: &mut Symbols<'_>) -> Result<()> {
+        for parameter in generics::parameters(node)
+            .and_then(j::TypeParameterList::parameters)
+            .into_iter()
+            .flat_map(j::TypeParameterSeparatedList::elements)
+            .filter_map(item)
+        {
+            let Some(list) = parameter.bounds() else {
+                continue;
+            };
+            if !matches!(list.bounds(), Some(j::TypeBound::IntersectionType(_))) {
+                continue;
+            }
+            let at = parameter.syntax();
+            let mut roots = generics::bounds(list)?
+                .into_iter()
+                .map(|bound| symbols.ty(self.unit, bound))
+                .collect::<Result<Vec<_>>>()?;
+            symbols.capture_arguments(&mut roots, at)?;
+            let parents = self.inherited(symbols, roots, true, at)?;
+            let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+            for parent in &parents {
+                groups
+                    .entry(parent.dispatch_key())
+                    .or_default()
+                    .push(parent);
+            }
+            for group in groups.values().filter(|group| group.len() > 1) {
+                check_inherited(group, "java/lang/Object", &mut vec![], symbols, at)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Substitution may collapse distinct overloads into a single inherited
+    /// signature (JLS §8.4.8.4). A declared override resolves the conflict.
     fn check_specializations(
+        &self,
         parents: &[Inherited],
         symbols: &mut Symbols<'_>,
         at: Node<'_>,
@@ -455,11 +524,36 @@ impl Declaration<'_> {
             } else {
                 Cow::Borrowed(desc)
             };
-            let Some(other) = instantiated.insert((&parent.owner, name, params), parent) else {
+            let Some(other) = instantiated.insert((name, params), parent) else {
                 continue;
             };
-            if (name, desc) == key(&other.member) {
+            if (name, desc) == key(&other.member)
+                || self
+                    .methods
+                    .iter()
+                    .any(|m| parent.matches(m) && other.matches(m))
+            {
                 continue;
+            }
+            if parent.owner != other.owner {
+                // The nearer declaration may already have overridden this
+                // method before substitution in the current class.
+                let declaring = symbols.implicit_type(&other.owner);
+                let args = symbols.supertype_arguments(&declaring, &parent.owner, at)?;
+                if parent
+                    .member
+                    .signature
+                    .as_ref()
+                    .is_some_and(|s| s.starts_with('('))
+                {
+                    let (params, _) =
+                        symbols.member_signature(&parent.owner, &parent.member, &args, at)?;
+                    let mut descriptor = String::from("(");
+                    descriptor.extend(params.iter().map(Ty::descriptor));
+                    if descriptor == key(&other.member).1 {
+                        continue;
+                    }
+                }
             }
             let compatible = match (
                 parent.member.access & a::ABSTRACT != 0,
@@ -492,13 +586,37 @@ impl Declaration<'_> {
         {
             return Err(error(at, "uninitialized static final field"));
         }
-        if symbols.type_parameters.contains_key(&self.name)
+        if (symbols.type_parameters.contains_key(&self.name)
+            || symbols.implicit_owner(&self.name).is_some())
             && symbols.hierarchy(&self.parent, at, |c| c.name == "java/lang/Throwable")?
         {
             return Err(error(at, "a generic class cannot extend Throwable"));
         }
-        let parents = self.inherited(symbols)?;
-        Self::check_specializations(&parents, symbols, at)?;
+        self.check_bounds(at, symbols)?;
+        let receiver = symbols.implicit_type(&self.name);
+        let mut roots = vec![];
+        symbols.direct_supertypes(&receiver, &mut roots, &mut 4096, at)?;
+        let parents = self.inherited(symbols, roots, false, at)?;
+        let mut generic_methods = HashSet::new();
+        for m in &self.methods {
+            if let Some(sig) = m.member.signature.as_deref().filter(|s| s.starts_with('<')) {
+                self.check_bounds(m.node, symbols)?;
+                let signature = symbols.method_key(&receiver, sig, m.node)?;
+                if parents.iter().any(|p| {
+                    key(&p.member) == key(&m.member)
+                        && p.generic_key.as_ref().is_some_and(|key| *key != signature)
+                }) {
+                    return Err(error(
+                        m.node,
+                        "generic method clashes with an inherited method after erasure",
+                    ));
+                }
+                if !generic_methods.insert((&m.member.name, signature)) {
+                    return Err(error(m.node, "duplicate generic method signature"));
+                }
+            }
+        }
+        self.check_specializations(&parents, symbols, at)?;
         self.check_overrides(&parents, concrete, symbols)?;
         for m in &self.methods {
             for exception in &m.member.exceptions {

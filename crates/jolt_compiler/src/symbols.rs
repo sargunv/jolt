@@ -247,6 +247,14 @@ impl Symbols<'_> {
         Ok(result)
     }
 
+    /// A binary name containing `$` can denote a legal top-level class.
+    /// Only the declaration, not the character, distinguishes member types.
+    pub(super) fn top_level(&mut self, name: &str, at: Node<'_>) -> Result<Option<&Class>> {
+        Ok(self
+            .lookup(name, at)?
+            .filter(|c| c.enclosing_class.is_none() && c.access & access::STATIC == 0))
+    }
+
     pub(super) fn resolve(
         &mut self,
         unit: &Unit<'_>,
@@ -272,7 +280,7 @@ impl Symbols<'_> {
                     return Ok(None);
                 };
                 member
-            } else if self.lookup(&name[..end], at)?.is_some() {
+            } else if self.top_level(&name[..end], at)?.is_some() {
                 name[..end].to_owned()
             } else {
                 continue;
@@ -303,6 +311,23 @@ impl Symbols<'_> {
         }
         if visibility & access::PUBLIC == 0 && package(candidate) != unit.package {
             return Err(error(at, format!("inaccessible class {candidate}")));
+        }
+        Ok(())
+    }
+
+    /// Array creation and casts require access to the erased reference
+    /// type named by the instruction, including an array's leaf component.
+    pub(super) fn check_reference_access(
+        &mut self,
+        unit: &Unit<'_>,
+        mut ty: &Ty,
+        at: Node<'_>,
+    ) -> Result<()> {
+        while let Ty::Array(component) = ty {
+            ty = component;
+        }
+        if let Some(owner) = ty.class_name() {
+            self.check_type_access(unit, owner, at)?;
         }
         Ok(())
     }
@@ -670,7 +695,21 @@ impl Symbols<'_> {
                 {
                     return Ok(unchecked);
                 }
-                let args = self.supertype_arguments(from, t, at)?;
+                // Capture before substituting in a direct supertype (§4.10.2).
+                // If C<T> extends B<List<T>>, C<?> is a B<List<CAP>>, which
+                // cannot be used as a B<List<?>> to store arbitrary lists.
+                let args = if f != t
+                    && from
+                        .arguments()
+                        .iter()
+                        .any(|arg| matches!(arg, Ty::Wildcard | Ty::Extends(_)))
+                {
+                    let mut captured = from.clone();
+                    self.capture_arguments(std::slice::from_mut(&mut captured), at)?;
+                    self.supertype_arguments(&captured, t, at)?
+                } else {
+                    self.supertype_arguments(from, t, at)?
+                };
                 if args.is_empty() {
                     return Ok(unchecked);
                 }
@@ -722,7 +761,7 @@ impl Symbols<'_> {
         }
     }
 
-    fn accessible(&mut self, caller: &str, r: &Resolved, at: Node<'_>) -> Result<bool> {
+    pub(super) fn accessible(&mut self, caller: &str, r: &Resolved, at: Node<'_>) -> Result<bool> {
         let flags = r.member.access;
         if caller == r.owner || flags & access::PUBLIC != 0 {
             return Ok(true);
@@ -845,93 +884,73 @@ impl Symbols<'_> {
         Ok(true)
     }
 
-    /// A poly argument gets context only when feasible signatures of this
-    /// arity agree. Ordinary overloaded calls can still resolve after lowering.
+    /// A nested invocation can receive a target before lowering if every
+    /// still-applicable signature supplies the same parameter type.
     pub(super) fn argument_target(
         &mut self,
         lookup: MethodLookup<'_>,
         name: &str,
-        expressions: &[j::Expression<'_>],
+        arity: usize,
         prior: &[Ty],
         site: crate::generics::Inference<'_>,
         at: Node<'_>,
     ) -> Result<Option<Ty>> {
         let owner = lookup.owner(at)?;
         let index = prior.len();
-        let operand = expressions[index];
-        let functional = crate::expression::functional_operand(operand);
-        let candidates = self.candidates(lookup, name, at)?;
         let mut target = None;
-        for candidate in candidates {
-            let declaring = candidate.owner;
-            let flags = candidate.member.access;
-            let signature = candidate.member.signature;
+        for candidate in self.candidates(lookup, name, at)? {
             let (params, _) =
-                self.source_parameters(&declaring, name, &candidate.member.descriptor, at)?;
-            if params.len() != expressions.len()
+                self.source_parameters(&candidate.owner, name, &candidate.member.descriptor, at)?;
+            if params.len() != arity
+                || params[index].kind() != Kind::Ref
                 || !self.applicable(prior, &params[..index], Phase::Loose, at)?
             {
                 continue;
             }
-            let Some(param) = params.get(index) else {
-                continue;
-            };
-            if param.kind() != Kind::Ref {
-                continue;
-            }
-            let param = if let Some(sig) = signature
-                && (flags & access::STATIC != 0
-                    || site.diamond
-                    || !self.raw_receiver(owner, site.receiver, at)?)
-            {
-                let inherited;
-                let receiver = if owner == declaring || flags & access::STATIC != 0 {
-                    site.receiver
-                } else {
-                    inherited = self.supertype_arguments(
-                        &Ty::Applied(owner.into(), site.receiver.to_vec()),
-                        &declaring,
-                        at,
-                    )?;
-                    &inherited[..]
-                };
-                self.parameter_target(
-                    &declaring,
-                    &sig,
-                    index,
-                    crate::generics::Inference { receiver, ..site },
-                    at,
-                )?
-            } else {
-                param.clone()
-            };
-            // JLS §15.12.2.1: discard candidates which cannot accept a
-            // lambda or method reference before assigning its target type.
-            if functional {
-                let Some(interface) = param.class_name() else {
-                    continue;
-                };
-                let Ok((_, method, _)) = self.functional_method(interface, at) else {
-                    continue;
-                };
-                if let j::Expression::LambdaExpression(expr) = operand
-                    && Ty::method(&method.descriptor, at)?.0.len()
-                        != expr
-                            .parameters()
-                            .at(at)?
-                            .elements()
-                            .filter_map(item)
-                            .count()
-                {
-                    continue;
-                }
-            }
+            let param = self.contextual_parameter(owner, &candidate, index, &params, site, at)?;
             if target.as_ref().is_some_and(|t| *t != param) {
                 return Ok(None);
             }
             target = Some(param);
         }
         Ok(target)
+    }
+
+    pub(super) fn contextual_parameter(
+        &mut self,
+        owner: &str,
+        candidate: &Resolved,
+        index: usize,
+        params: &[Ty],
+        site: crate::generics::Inference<'_>,
+        at: Node<'_>,
+    ) -> Result<Ty> {
+        let declaring = &candidate.owner;
+        let is_static = candidate.member.access & access::STATIC != 0;
+        if let Some(sig) = candidate.member.signature.as_deref()
+            && (is_static || site.diamond || !self.raw_receiver(owner, site.receiver, at)?)
+        {
+            let inherited;
+            let receiver = if owner == declaring || is_static {
+                site.receiver
+            } else {
+                inherited = self.supertype_arguments(
+                    &Ty::Applied(owner.into(), site.receiver.to_vec()),
+                    declaring,
+                    at,
+                )?;
+                &inherited[..]
+            };
+            self.parameter_target(
+                declaring,
+                sig,
+                index,
+                crate::generics::Inference { receiver, ..site },
+                at,
+            )
+        } else {
+            Ok(params[index].clone())
+        }
     }
 
     /// Variable arity specificity includes the element type even when
@@ -969,7 +988,7 @@ impl Symbols<'_> {
                     && (class.access & access::INTERFACE == 0 || m.access & access::STATIC == 0))
     }
 
-    fn candidates(
+    pub(super) fn candidates(
         &mut self,
         lookup: MethodLookup<'_>,
         name: &str,
@@ -992,6 +1011,25 @@ impl Symbols<'_> {
             }
             name == "<init>"
         })?;
+        // A fixed-arity override hides the inherited variable-arity
+        // declaration even in the final applicability phase (§15.12.2.4).
+        for index in 0..candidates.len() {
+            let inherited = &candidates[index];
+            if inherited.member.access & access::VARARGS == 0 || inherited.owner == owner {
+                continue;
+            }
+            for candidate in &candidates {
+                if candidate.member.access & access::VARARGS == 0
+                    && crate::validate::key(&candidate.member)
+                        == crate::validate::key(&inherited.member)
+                    && (candidate.owner == owner
+                        || self.hierarchy(&candidate.owner, at, |c| c.name == inherited.owner)?)
+                {
+                    candidates[index].member.access &= !access::VARARGS;
+                    break;
+                }
+            }
+        }
         Ok(candidates)
     }
 
@@ -1083,8 +1121,8 @@ impl Symbols<'_> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Phase {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Phase {
     Strict,
     Loose,
     Varargs,
