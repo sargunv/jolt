@@ -398,6 +398,7 @@ impl<'a> Frame<'a> {
 }
 
 pub(super) struct Handler<'a> {
+    pub(super) source: usize,
     pub(super) start: usize,
     pub(super) end: usize,
     pub(super) target: usize,
@@ -476,7 +477,7 @@ impl Code {
                 .flatten()
                 .ok_or("unbound exception range")
         };
-        for catch in &self.catches {
+        for (source, catch) in self.catches.iter().enumerate() {
             let start = offset(catch.start)?;
             let end = offset(catch.end)?;
             if start == end {
@@ -488,6 +489,7 @@ impl Code {
             let target = self.target(catch.target)?;
             starts[target] = true;
             handlers.push(Handler {
+                source,
                 start,
                 end,
                 target,

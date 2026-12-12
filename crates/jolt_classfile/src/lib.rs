@@ -8,12 +8,14 @@ pub mod access;
 mod annotations;
 mod code;
 mod concat;
+mod module;
 mod pool;
 
 pub use annotations::{
     Annotation, Annotations, ElementValue, MethodMetadata, TypeAnnotation, TypeStep, TypeTarget,
 };
 pub use code::{Bootstrap, BootstrapArg, Code, Condition, Field, Invoke, Kind, Label, Op};
+pub use module::{Exports, Module, Provides, Requires};
 use pool::Pool;
 
 type Result<T> = std::result::Result<T, String>;
@@ -41,7 +43,6 @@ pub struct Class {
     fields: Members,
     methods: Members,
     attributes: Members,
-    canonical: Option<(String, Vec<u16>)>,
     sealed: bool,
     error: Option<String>,
 }
@@ -82,22 +83,29 @@ impl Members {
 impl Class {
     #[must_use]
     pub fn new(flags: u16, name: &str, super_name: &str) -> Self {
+        let mut class = Self::header(
+            flags,
+            name,
+            (name != "java/lang/Object").then_some(super_name),
+        );
+        if flags & access::MODULE != 0 {
+            class.error = Some("module-info requires a Module attribute".into());
+        }
+        class
+    }
+
+    fn header(flags: u16, name: &str, parent: Option<&str>) -> Self {
         let mut pool = Pool::default();
         Self {
             flags,
             name: name.into(),
             this: pool.class(name),
-            parent: if name == "java/lang/Object" {
-                0
-            } else {
-                pool.class(super_name)
-            },
+            parent: parent.map_or(0, |name| pool.class(name)),
             pool,
             interfaces: Vec::new(),
             fields: Members::default(),
             methods: Members::default(),
             attributes: Members::default(),
-            canonical: None,
             sealed: false,
             error: None,
         }
@@ -199,31 +207,40 @@ impl Class {
         self.attribute("PermittedSubclasses", &words);
     }
 
-    /// Record components in declaration order. The canonical constructor
-    /// also carries this list of parameter names (JVMS §§4.7.24, 4.7.30).
+    /// Record components in declaration order (JVMS §4.7.30).
     pub fn record<'a>(
         &mut self,
-        components: impl ExactSizeIterator<Item = (&'a str, &'a str, Option<&'a str>)>,
+        components: impl ExactSizeIterator<
+            Item = (&'a str, &'a str, Option<&'a str>, Option<&'a Annotations>),
+        >,
     ) {
-        let Ok(n) = u8::try_from(components.len()) else {
-            self.error = Some("too many record components".into());
-            return;
-        };
-        let mut words = vec![u16::from(n)];
-        let mut descriptor = String::from("(");
-        let mut params = Vec::with_capacity(components.len());
-        for (name, ty, signature) in components {
-            let index = self.pool.utf8(name);
-            words.extend([index, self.pool.utf8(ty), u16::from(signature.is_some())]);
-            if let Some(signature) = signature {
-                words.extend([self.pool.utf8("Signature"), 0, 2, self.pool.utf8(signature)]);
-            }
-            descriptor.push_str(ty);
-            params.push(index);
+        self.attributes.count += 1;
+        let result = annotations::attribute(
+            &mut self.attributes.bytes,
+            &mut self.pool,
+            "Record",
+            |out, pool| {
+                u2(out, count(components.len(), "too many record components")?);
+                for (name, ty, signature, annotations) in components {
+                    u2(out, pool.utf8(name));
+                    u2(out, pool.utf8(ty));
+                    u2(
+                        out,
+                        u16::from(signature.is_some()) + annotations.map_or(0, Annotations::count),
+                    );
+                    if let Some(signature) = signature {
+                        write_signature(out, pool, signature);
+                    }
+                    if let Some(annotations) = annotations {
+                        annotations.write(out, pool)?;
+                    }
+                }
+                Ok(())
+            },
+        );
+        if let Err(error) = result {
+            self.error = Some(error);
         }
-        descriptor.push_str(")V");
-        self.canonical = Some((descriptor, params));
-        self.attribute("Record", &words);
     }
 
     pub fn field(&mut self, flags: u16, name: &str, descriptor: &str, value: Option<Constant>) {
@@ -300,10 +317,7 @@ impl Class {
             ));
             return;
         }
-        let parameters = self
-            .canonical
-            .as_ref()
-            .filter(|(desc, params)| name == "<init>" && desc == descriptor && !params.is_empty());
+        let parameters = &metadata.method_parameters;
         self.methods.header(
             flags,
             self.pool.utf8(name),
@@ -311,7 +325,7 @@ impl Class {
             u16::from(body.is_some())
                 + u16::from(!exceptions.is_empty())
                 + u16::from(metadata.signature.is_some())
-                + u16::from(parameters.is_some())
+                + u16::from(!parameters.is_empty())
                 + metadata.count(),
         );
         if let Err(e) = metadata.write(&mut self.methods.bytes, &mut self.pool) {
@@ -321,18 +335,18 @@ impl Class {
         if let Some(signature) = metadata.signature {
             write_signature(&mut self.methods.bytes, &mut self.pool, signature);
         }
-        if let Some((_, params)) = parameters {
+        if !parameters.is_empty() {
             let out = &mut self.methods.bytes;
-            let Ok(n) = u8::try_from(params.len()) else {
-                self.error = Some("too many record components".into());
+            let Ok(n) = u8::try_from(parameters.len()) else {
+                self.error = Some("too many method parameters".into());
                 return;
             };
             u2(out, self.pool.utf8("MethodParameters"));
             u4(out, 1 + 4 * u32::from(n));
             out.push(n);
-            for &param in params {
-                u2(out, param);
-                u2(out, 0);
+            for &(name, flags) in parameters {
+                u2(out, self.pool.utf8(name));
+                u2(out, flags);
             }
         }
         if !exceptions.is_empty() {
@@ -367,6 +381,11 @@ impl Class {
     /// # Errors
     /// Reports an invalid instruction sequence or a JVM encoding limit.
     pub fn finish(mut self) -> Result<Vec<u8>> {
+        if self.flags == access::MODULE
+            && (!self.interfaces.is_empty() || self.fields.count != 0 || self.methods.count != 0)
+        {
+            return Err("module-info cannot declare interfaces, fields or methods".into());
+        }
         let words = self.pool.take_bootstraps();
         if !words.is_empty() {
             self.attribute("BootstrapMethods", &words);

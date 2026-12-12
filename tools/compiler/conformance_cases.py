@@ -825,3 +825,161 @@ def conformance():
         }
         """,
     )
+    yield invalid(
+        "conformance-overload-collapsed",
+        "ref.ambiguous",
+        'interface Pick<T> { void pick(T arg); void pick(String arg); } void test(Pick<String> p) { p.pick("x"); }',
+    )
+    yield program(
+        "conformance-overload-subtype",
+        """
+        Pick<Integer> p = new Pick<>();
+        System.out.println(p.pick(1));
+        System.out.println(p.pick(1.0));
+        """,
+        """
+        static class Pick<T> {
+            String pick(T x) { return "T"; }
+            String pick(Number n) { return "Number"; }
+        }
+        """,
+    )
+    yield program(
+        "conformance-covariant-inherited-order",
+        """
+        show(new Both());
+        """,
+        """
+        interface A { Number value(); }
+        interface B { Integer value(); }
+        interface Left extends A, B {}
+        interface Right extends B, A {}
+        static class Both implements Left, Right { public Integer value() { return 21; } }
+        static void show(Both value) {
+            Left left = value;
+            Right right = value;
+            int a = left.value();
+            int b = right.value();
+            System.out.println(a + b);
+        }
+        """,
+    )
+    yield invalid(
+        "conformance-inherited-raw-return",
+        "prob.found.req",
+        """
+        interface A { java.util.List<Number> values(); }
+        interface B { java.util.ArrayList values(); }
+        interface AB extends A, B {}
+        Number first(AB value) { return value.values().get(0); }
+        """,
+    )
+    for suffix, bound, target in [
+        ("different", "Box<String>", "Box<Integer>"),
+        ("recursive", "Box<Box<? super T>>", "Box<? super T>"),
+    ]:
+        yield invalid(
+            "conformance-bound-assignment-" + suffix,
+            "prob.found.req",
+            "interface Box<U> {} <T extends "
+            + bound
+            + "> void f(T t) { "
+            + target
+            + " box = t; }",
+        )
+    yield program(
+        "conformance-bound-assignment",
+        """
+        System.out.println(test("x"));
+        """,
+        """
+        static <T extends Comparable<T>> int test(T t) {
+            Comparable<? super T> c = t;
+            return c.compareTo(t);
+        }
+        """,
+    )
+    yield program(
+        "conformance-conditional-poly",
+        """
+        boolean pick = args.length == 0;
+        Integer result = pick ? nullable() : 42;
+        System.out.println(result);
+        show(pick ? nullable() : 1);
+        try {
+            Object o = pick ? integer() : 1;
+            System.out.println(o);
+        } catch (NullPointerException e) {
+            System.out.println("unboxed");
+        }
+        String[] input = {"a", "b"};
+        java.util.List<String> items = pick
+                ? java.util.Arrays.asList(input)
+                : java.util.Collections.emptyList();
+        System.out.println(items);
+        Class<? extends Number> type = pick ? Double.class : Integer.class;
+        System.out.println(type.getName());
+        """,
+        """
+        static <T extends Integer> T nullable() {return null;}
+        static Integer integer() {return null;}
+        static void show(Object o) { System.out.println(o); }
+        """,
+    )
+    yield program(
+        "conformance-conditional-numeric",
+        """
+        java.util.List<Integer> list = java.util.List.of(42);
+        System.out.println(pick(args.length == 0 ? list.get(0) : 1));
+        System.out.println(pick(args.length != 0 ? 1 : list.get(0)));
+        """,
+        """
+        static String pick(Object o) {return "Object";}
+        static String pick(int x) {return "int";}
+        """,
+    )
+    for suffix, args in [
+        ("left", "b ? maybe() : 0"),
+        ("right", "b ? 0 : maybe()"),
+    ]:
+        yield invalid(
+            "conformance-conditional-ambiguous-" + suffix,
+            "ref.ambiguous",
+            "void f(Object o) {} void f(int i) {} <T extends Integer> T maybe() {return null;} void g(boolean b) {f("
+            + args
+            + ");}",
+        )
+    yield Case(
+        "conformance-empty-trailing-comma",
+        {
+            "Main.java": """
+                import java.lang.annotation.*;
+                @Retention(RetentionPolicy.RUNTIME)
+                @interface Tags { int[] value() default {,}; }
+                @Tags({,})
+                class Main {
+                    enum NoValues {,}
+                    enum WithMethod {,; int n() { return 0; }}
+                    public static void main(String[] args) {
+                        int[] xs = {,};
+                        int[][] rows = { {,}, new int[] {,} };
+                        System.out.println(xs.length + rows[0].length + rows[1].length);
+                        System.out.println(NoValues.values().length + WithMethod.values().length);
+                        System.out.println(Main.class.getAnnotation(Tags.class).value().length);
+                    }
+                }
+            """
+        },
+    )
+    for kind in ["class", "interface"]:
+        yield Case(
+            "conformance-self-cycle-" + kind,
+            {
+                "Cycles.java": (
+                    f"{kind} First extends First {{}}\n"
+                    "class Second implements Second.Inner { interface Inner {} }"
+                )
+            },
+            None,
+            "cyclic.inheritance",
+        )

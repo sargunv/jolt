@@ -2,15 +2,14 @@
 //! preserving Java's left-to-right receiver, index and argument evaluation.
 use crate::{
     Node, Required, Result,
-    body::{Assignment, Body},
+    body::{Assignment, Body, ConditionalContext},
     error, feature,
     generics::Inference,
     item, literals,
-    symbols::{MethodLookup, Resolved, dimensions},
+    symbols::{Invocation, MethodLookup, Phase, Resolved, dimensions},
     types::Ty,
-    unsupported,
 };
-use jolt_classfile::{Code, Field, Invoke, Kind, Op, access};
+use jolt_classfile::{Code, Field, Invoke, Kind, Op, TypeTarget, access};
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
 
@@ -56,6 +55,13 @@ impl Receiver {
     }
 }
 
+/// An invocation returning a method type parameter is a reference
+/// operand of ?: even when inference produces a numeric wrapper (§15.25).
+pub(super) struct Operand {
+    pub ty: Ty,
+    pub generic_result: bool,
+}
+
 enum Selector<'s> {
     Field(j::FieldAccessExpression<'s>),
     Call(j::QualifiedMethodInvocation<'s>),
@@ -87,7 +93,7 @@ impl<'s> Body<'s, '_, '_> {
                 let place = self.place(expr)?;
                 self.read(&place, at, false)
             }
-            E::MethodInvocationExpression(m) => self.invoke(m),
+            E::MethodInvocationExpression(m) => Ok(self.call(m, None)?.ty),
             E::ObjectCreationExpression(o) => self.create_object(o, None),
             E::ThisExpression(t) => self.qualified_this(t),
             E::ArrayCreationExpression(a) => self.create_array(a),
@@ -110,7 +116,9 @@ impl<'s> Body<'s, '_, '_> {
                 Ok(ty)
             }
             E::BinaryExpression(b) => self.binary(b),
-            E::ConditionalExpression(c) => self.conditional(c, None),
+            E::ConditionalExpression(c) => {
+                Ok(self.conditional(c, ConditionalContext::Standalone)?.0)
+            }
             E::UnaryExpression(u) => {
                 let op = &*j::lexical_text(u.operator().at(at)?);
                 let operand = u.operand().at(at)?;
@@ -125,30 +133,7 @@ impl<'s> Body<'s, '_, '_> {
                 &j::lexical_text(p.operator().at(at)?),
                 false,
             ),
-            E::CastExpression(c) => {
-                let target = self.symbols.ty(self.class.unit, c.r#type().at(at)?)?;
-                let operand = c.expression().at(at)?;
-                if functional_operand(operand) {
-                    // A cast supplies a target to a lambda or method reference
-                    // directly. A conditional in a casting context is standalone.
-                    let mut inner = operand;
-                    while let E::ParenthesizedExpression(p) = inner {
-                        inner = p.expression().at(at)?;
-                    }
-                    if let E::ConditionalExpression(c) = inner {
-                        return Err(error(
-                            c.syntax(),
-                            "conditional operands lack a functional target",
-                        ));
-                    }
-                    self.expect(inner, &target)?;
-                } else {
-                    let from = self.expr(operand)?;
-                    self.check_catch_cast(operand, &target, at)?;
-                    self.cast(&from, &target, at)?;
-                }
-                Ok(target)
-            }
+            E::CastExpression(c) => self.cast_expression(c),
             E::InstanceofExpression(i)
                 if matches!(
                     i.target(),
@@ -165,6 +150,53 @@ impl<'s> Body<'s, '_, '_> {
         }
     }
 
+    fn cast_expression(&mut self, c: j::CastExpression<'s>) -> Result<Ty> {
+        use j::Expression as E;
+        let at = c.syntax();
+        let ty = c.r#type().at(at)?;
+        let target = self.symbols.ty(self.class.unit, ty)?;
+        let operand = c.expression().at(at)?;
+        if functional_operand(operand) {
+            // A cast supplies a target to a lambda or method reference
+            // directly. A conditional in a casting context is standalone.
+            let mut inner = operand;
+            while let E::ParenthesizedExpression(p) = inner {
+                inner = p.expression().at(at)?;
+            }
+            if let E::ConditionalExpression(c) = inner {
+                return Err(error(
+                    c.syntax(),
+                    "conditional operands lack a functional target",
+                ));
+            }
+            self.expect(inner, &target)?;
+        } else {
+            let from = self.expr(operand)?;
+            self.check_catch_cast(operand, &target, at)?;
+            // A reference cast targets checkcast. Other conversions have
+            // no checkcast for the annotated type, so mark the first use
+            // of the converted value, as javac does for numeric casts.
+            if from.kind() == Kind::Ref && target.kind() == Kind::Ref {
+                self.annotate_type(at, ty, TypeTarget::Cast)?;
+                // null is assignment-compatible with every reference. Keep
+                // its annotated downcast from Object as an instruction.
+                if from == Ty::Null
+                    && target.class_name() != Some("java/lang/Object")
+                    && self.class.unit.lexical.annotated.contains(&at.id())
+                {
+                    self.code
+                        .checkcast(target.class_name().unwrap_or(&target.descriptor()));
+                } else {
+                    self.cast(&from, &target, at)?;
+                }
+                return Ok(target);
+            }
+            self.cast(&from, &target, at)?;
+        }
+        self.annotate_type(at, ty, TypeTarget::Cast)?;
+        Ok(target)
+    }
+
     fn instance_of(&mut self, i: j::InstanceofExpression<'s>) -> Result<Ty> {
         let at = i.syntax();
         let ty = self.expr(i.expression().at(at)?)?;
@@ -175,6 +207,7 @@ impl<'s> Body<'s, '_, '_> {
         let target = self.symbols.ty(self.class.unit, t)?;
         self.check_catch_cast(i.expression().at(at)?, &target, at)?;
         self.check_type_test(&ty, &target, at)?;
+        self.annotate_type(at, t, TypeTarget::InstanceOf)?;
         self.code
             .instance_of(target.class_name().unwrap_or(&target.descriptor()));
         Ok(Ty::Boolean)
@@ -225,13 +258,10 @@ impl<'s> Body<'s, '_, '_> {
         target: Option<&Ty>,
     ) -> Result<Ty> {
         let at = o.syntax();
-        if o.constructor_type_arguments().is_some() {
-            return Err(feature(at));
-        }
         let ty = j::Type::cast(o.r#type().at(at)?.syntax()).at(at)?;
         let (allocated, qualifier) = if let Some(q) = o.qualifier() {
-            let (allocated, code) = self.qualified_new(q, ty)?;
-            (allocated, Some(code))
+            let (allocated, qualifier) = self.qualified_new(q, ty)?;
+            (allocated, Some(qualifier))
         } else {
             (self.symbols.ty(self.class.unit, ty)?, None)
         };
@@ -243,65 +273,46 @@ impl<'s> Body<'s, '_, '_> {
         {
             return Err(error(at, "wildcard in constructor type"));
         }
-        let diamond = allocated.arguments().is_empty()
-            && j::ClassType::cast(ty.syntax())
-                .and_then(j::ClassType::segments)
-                .is_some_and(|list| {
-                    list.elements()
-                        .filter_map(item)
-                        .last()
-                        .is_some_and(|s| s.type_arguments().is_some())
-                });
+        let diamond = allocated.arguments().is_empty() && uses_diamond(o);
         let inferred;
+        let explicit =
+            self.symbols
+                .invocation_types(self.class.unit, o.constructor_type_arguments(), at)?;
+        if diamond && !explicit.is_empty() {
+            return Err(error(
+                at,
+                "diamond cannot be combined with explicit constructor type arguments",
+            ));
+        }
         let receiver = if diamond {
             inferred = self.symbols.diamond_arguments(name, target, at)?;
             &inferred[..]
         } else {
             allocated.arguments()
         };
+        let site = Inference {
+            receiver,
+            enclosing: allocated.enclosing_type(),
+            diamond,
+            explicit: &explicit,
+            ..Inference::default()
+        };
+        self.annotate_new(o, ty, name)?;
+        self.annotate_invocation(o.constructor_type_arguments())?;
         if let Some(body) = o.body() {
-            if self.symbols.get(name, at)?.enclosing_class.is_some() {
-                return Err(unsupported(at, "anonymous subclass of an inner class"));
-            }
-            let base = if diamond {
-                let base = self.symbols.complete_diamond(
-                    name,
-                    receiver,
-                    &std::collections::HashMap::new(),
-                    at,
-                )?;
-                for arg in base.arguments() {
-                    if let Some(owner) = arg.class_name() {
-                        self.symbols.check_type_access(self.class.unit, owner, at)?;
-                    }
-                }
-                base
-            } else {
-                allocated
-            };
-            return self.anonymous(o, body, base, diamond);
+            return self.anonymous(o, body, &allocated, site, qualifier);
         }
         if self.symbols.get(name, at)?.access & (access::ABSTRACT | access::ENUM) != 0 {
             return Err(error(at, "cannot instantiate abstract type"));
         }
         self.code.new_object(name);
         self.code.emit(Op::Dup);
-        if let Some(code) = qualifier {
+        if let Some((_, code)) = qualifier {
             self.code.append(code);
         } else {
             self.implicit_outer(name, false, at)?;
         }
-        let result = self.construct_as(
-            name,
-            o.arguments(),
-            Inference {
-                receiver,
-                enclosing: allocated.enclosing_type(),
-                diamond,
-                ..Inference::default()
-            },
-            at,
-        )?;
+        let result = self.construct_as(name, o.arguments(), site, at)?;
         Ok(if !diamond {
             allocated
         } else if let Ty::Inner(_, inner) = allocated {
@@ -342,51 +353,15 @@ impl<'s> Body<'s, '_, '_> {
         Ok((ty, std::mem::replace(&mut self.code, outer)))
     }
 
-    pub(super) fn expect(&mut self, mut expr: j::Expression<'s>, target: &Ty) -> Result<()> {
-        use j::Expression as E;
-        while let E::ParenthesizedExpression(p) = expr {
-            expr = p.expression().at(p.syntax())?;
-        }
-        match expr {
-            E::MethodReferenceExpression(reference) => {
-                return self.method_reference(reference, target).map(drop);
-            }
-            E::LambdaExpression(lambda) => {
-                return self
-                    .nested_expression(lambda.syntax(), |body| body.lambda(lambda, target))
-                    .map(drop);
-            }
-            E::ConditionalExpression(c)
-                if target.kind() == Kind::Ref
-                    && (functional_operand(expr)
-                        || matches!(
-                            (c.then_expression(), c.else_expression()),
-                            (
-                                Some(E::ObjectCreationExpression(_)),
-                                Some(
-                                    E::ObjectCreationExpression(_)
-                                        | E::MethodInvocationExpression(_)
-                                )
-                            ) | (
-                                Some(E::MethodInvocationExpression(_)),
-                                Some(E::ObjectCreationExpression(_))
-                            )
-                        )) =>
-            {
-                self.nested_expression(c.syntax(), |body| body.conditional(c, Some(target)))?;
-                return Ok(());
-            }
-            _ => {}
-        }
-        let ty = match expr {
-            E::MethodInvocationExpression(m) => self.targeted_call(m, Some(target))?,
-            E::ObjectCreationExpression(o) => {
-                self.nested_expression(o.syntax(), |body| body.create_object(o, Some(target)))?
-            }
-            _ => self.expr(expr)?,
-        };
+    pub(super) fn expect(&mut self, expr: j::Expression<'s>, target: &Ty) -> Result<()> {
+        let ty = self.operand(expr, Some(target))?.ty;
         let at = expr.syntax();
-        if self.symbols.convertible(&ty, target, at)? {
+        let converts = if matches!(ty, Ty::Variable(..)) && !target.arguments().is_empty() {
+            self.variable_assignment(&ty, target, at)?
+        } else {
+            self.symbols.convertible(&ty, target, at)?
+        };
+        if converts {
             ty.adapt(target, &mut self.code);
             return Ok(());
         }
@@ -446,6 +421,7 @@ impl<'s> Body<'s, '_, '_> {
         let at = a.syntax();
         let base = j::Type::cast(a.r#type().at(at)?.syntax()).at(at)?;
         let ty = self.symbols.ty(self.class.unit, base)?;
+        self.annotate_array(a, base)?;
         let mut dims = a
             .dimension_expressions()
             .into_iter()
@@ -514,6 +490,7 @@ impl<'s> Body<'s, '_, '_> {
                     else {
                         break;
                     };
+                    self.annotate_invocation(q.type_arguments())?;
                     chain.push(Selector::Call(q));
                     q.receiver().at(at)?
                 }
@@ -540,6 +517,7 @@ impl<'s> Body<'s, '_, '_> {
                         .unit
                         .text(q.name().at(at)?.element().first_token().at(at)?);
                     self.method_call(&receiver, name, q.arguments(), q.type_arguments(), None, at)?
+                        .ty
                 }
                 Selector::Index(a) => {
                     let Receiver::Value(array) = receiver else {
@@ -728,8 +706,7 @@ impl<'s> Body<'s, '_, '_> {
                 {
                     self.load_this(at)?;
                     let field = capture.resolved(&self.class.name);
-                    let ty = self.symbols.field_type(&field, None, at)?;
-                    return Ok(Place::Field(field, ty));
+                    return Ok(Place::Field(field, capture.ty.clone()));
                 }
                 (Receiver::Implicit, name)
             }
@@ -1011,33 +988,70 @@ impl<'s> Body<'s, '_, '_> {
         Ok(ty)
     }
 
-    fn invoke(&mut self, m: j::MethodInvocationExpression<'s>) -> Result<Ty> {
-        self.call(m, None)
+    pub(super) fn operand(
+        &mut self,
+        mut expr: j::Expression<'s>,
+        target: Option<&Ty>,
+    ) -> Result<Operand> {
+        use j::Expression as E;
+        while let E::ParenthesizedExpression(p) = expr {
+            expr = p.expression().at(p.syntax())?;
+        }
+        let at = expr.syntax();
+        let ty = match (expr, target) {
+            (E::MethodInvocationExpression(m), _) => {
+                return self.nested_expression(at, |body| body.call(m, target));
+            }
+            (E::ObjectCreationExpression(o), _) => {
+                self.nested_expression(at, |body| body.create_object(o, target))?
+            }
+            (E::ConditionalExpression(c), Some(target)) => {
+                self.nested_expression(at, |body| {
+                    body.conditional(c, ConditionalContext::Assignment(target))
+                })?
+                .0
+            }
+            (E::LambdaExpression(lambda), Some(target)) => {
+                self.nested_expression(at, |body| body.lambda(lambda, target))?;
+                target.clone()
+            }
+            (E::MethodReferenceExpression(reference), Some(target)) => {
+                self.method_reference(reference, target)?;
+                target.clone()
+            }
+            _ => self.expr(expr)?,
+        };
+        Ok(Operand {
+            ty,
+            generic_result: false,
+        })
     }
 
-    fn targeted_call(
+    fn call(
         &mut self,
         m: j::MethodInvocationExpression<'s>,
         target: Option<&Ty>,
-    ) -> Result<Ty> {
-        self.nested_expression(m.syntax(), |body| body.call(m, target))
-    }
-
-    fn call(&mut self, m: j::MethodInvocationExpression<'s>, target: Option<&Ty>) -> Result<Ty> {
+    ) -> Result<Operand> {
         let at = m.syntax();
         let (receiver, name, args, explicit) = match m.form().at(at)? {
-            j::MethodInvocationFormSyntax::QualifiedMethodInvocation(q) => (
-                self.receiver(q.receiver().at(at)?)?,
-                q.name().at(at)?.element(),
-                q.arguments(),
-                q.type_arguments(),
-            ),
-            j::MethodInvocationFormSyntax::UnqualifiedMethodInvocation(u) => (
-                Receiver::Implicit,
-                u.name().at(at)?.element(),
-                u.arguments(),
-                u.type_arguments(),
-            ),
+            j::MethodInvocationFormSyntax::QualifiedMethodInvocation(q) => {
+                self.annotate_invocation(q.type_arguments())?;
+                (
+                    self.receiver(q.receiver().at(at)?)?,
+                    q.name().at(at)?.element(),
+                    q.arguments(),
+                    q.type_arguments(),
+                )
+            }
+            j::MethodInvocationFormSyntax::UnqualifiedMethodInvocation(u) => {
+                self.annotate_invocation(u.type_arguments())?;
+                (
+                    Receiver::Implicit,
+                    u.name().at(at)?.element(),
+                    u.arguments(),
+                    u.type_arguments(),
+                )
+            }
             j::MethodInvocationFormSyntax::Bogus(_) => return Err(feature(at)),
         };
         let name = self.class.unit.text(name.first_token().at(at)?);
@@ -1050,6 +1064,46 @@ impl<'s> Body<'s, '_, '_> {
         self.method_call(&receiver, name, args, explicit, target, at)
     }
 
+    fn receiver_arguments<'a>(
+        &mut self,
+        receiver: &'a Receiver,
+        owner: &str,
+        at: Node<'_>,
+    ) -> Result<std::borrow::Cow<'a, [Ty]>> {
+        use std::borrow::Cow;
+        Ok(match receiver {
+            Receiver::Implicit | Receiver::Enclosing(_) => {
+                Cow::Owned(self.symbols.implicit_arguments(owner))
+            }
+            Receiver::Super | Receiver::InterfaceSuper(_) => Cow::Owned(
+                self.symbols
+                    .supertype_arguments(&self.this_type(&self.class.name), owner, at)?,
+            ),
+            Receiver::Value(Ty::Variable(name, _)) => {
+                Cow::Owned(self.symbols.bound_arguments(self.class.unit, name, at)?)
+            }
+            Receiver::Value(t) => Cow::Borrowed(t.arguments()),
+            Receiver::Type(_) | Receiver::Imported(_) => Cow::Borrowed(&[]),
+        })
+    }
+
+    fn secondary_receiver(
+        &mut self,
+        receiver: &Receiver,
+        method: &str,
+        at: Node<'s>,
+    ) -> Result<Option<Receiver>> {
+        if let Receiver::Value(Ty::Variable(name, erasure)) = receiver
+            && let Some(bound) =
+                self.symbols
+                    .secondary_method_bound(self.class.unit, name, erasure, method, at)?
+        {
+            self.code.checkcast(bound.class_name().at(at)?);
+            return Ok(Some(Receiver::Value(bound)));
+        }
+        Ok(None)
+    }
+
     fn method_call(
         &mut self,
         receiver: &Receiver,
@@ -1058,7 +1112,7 @@ impl<'s> Body<'s, '_, '_> {
         explicit: Option<j::TypeArgumentList<'s>>,
         target: Option<&Ty>,
         at: Node<'s>,
-    ) -> Result<Ty> {
+    ) -> Result<Operand> {
         // Array clone is public, returns the array type and throws no
         // checked exceptions (JLS §10.7). The JVM descriptor still returns Object.
         if let Receiver::Value(ty @ Ty::Array(_)) = receiver
@@ -1073,30 +1127,15 @@ impl<'s> Body<'s, '_, '_> {
             self.code
                 .invoke(Invoke::Virtual, &owner, "clone", "()Ljava/lang/Object;");
             self.code.checkcast(&owner);
-            return Ok(ty.clone());
+            return Ok(Operand {
+                ty: ty.clone(),
+                generic_result: false,
+            });
         }
+        let secondary = self.secondary_receiver(receiver, name, at)?;
+        let receiver = secondary.as_ref().unwrap_or(receiver);
         let owner = self.owner(receiver, at)?.to_owned();
-        let implicit;
-        let type_args = match receiver {
-            Receiver::Implicit | Receiver::Enclosing(_) => {
-                implicit = self.symbols.implicit_arguments(&owner);
-                &implicit[..]
-            }
-            Receiver::Super | Receiver::InterfaceSuper(_) => {
-                implicit = self.symbols.supertype_arguments(
-                    &self.this_type(&self.class.name),
-                    &owner,
-                    at,
-                )?;
-                &implicit[..]
-            }
-            Receiver::Value(Ty::Variable(name, _)) => {
-                implicit = self.symbols.bound_arguments(self.class.unit, name, at)?;
-                &implicit[..]
-            }
-            Receiver::Value(t) => t.arguments(),
-            Receiver::Type(_) | Receiver::Imported(_) => &[],
-        };
+        let type_args = self.receiver_arguments(receiver, &owner, at)?;
         let explicit = self
             .symbols
             .invocation_types(self.class.unit, explicit, at)?;
@@ -1110,7 +1149,7 @@ impl<'s> Body<'s, '_, '_> {
             _ => None,
         };
         let site = Inference {
-            receiver: type_args,
+            receiver: &type_args,
             enclosing,
             target,
             explicit: &explicit,
@@ -1118,27 +1157,39 @@ impl<'s> Body<'s, '_, '_> {
         };
         let lookup = match receiver {
             Receiver::Imported(methods) => MethodLookup::Imported(methods),
+            Receiver::Enclosing(owner) => MethodLookup::Enclosing(owner),
             _ => MethodLookup::Type(&owner),
         };
         let (mut method, arguments, ret) = self.arguments(lookup, name, args, site, at)?;
         self.prepare_receiver(receiver, &method, at)?;
-        if !matches!(lookup, MethodLookup::Imported(_)) {
-            method.qualify(self.symbols, &self.class.name, &owner, at)?;
-        }
         self.code.append(arguments);
-        let (kind, link) = receiver.invocation(&method);
-        self.code
-            .invoke(kind, link, name, &method.member.descriptor);
+        if let Receiver::Enclosing(outer) = receiver
+            && method.member.access & access::PROTECTED != 0
+            && crate::symbols::package(&method.owner) != self.class.unit.package
+        {
+            self.symbols
+                .invoke_protected(outer, &method.member, &mut self.code, at)?;
+        } else {
+            if !matches!(lookup, MethodLookup::Imported(_)) {
+                method.qualify(self.symbols, &self.class.name, &owner, at)?;
+            }
+            let (kind, link) = receiver.invocation(&method);
+            self.code
+                .invoke(kind, link, name, &method.member.descriptor);
+        }
         // JLS §15.12.2.6 gives Object.getClass its receiver's erased type.
         if name == "getClass" && method.owner == "java/lang/Object" {
             let erased = match receiver {
                 Receiver::Value(ty @ Ty::Array(_)) => Ty::parse(&ty.descriptor(), at)?,
                 _ => Ty::Class(owner),
             };
-            return Ok(Ty::Applied(
-                "java/lang/Class".into(),
-                vec![Ty::Extends(Box::new(erased))],
-            ));
+            return Ok(Operand {
+                ty: Ty::Applied(
+                    "java/lang/Class".into(),
+                    vec![Ty::Extends(Box::new(erased))],
+                ),
+                generic_result: false,
+            });
         }
         if ret.kind() == Kind::Ref
             && !method
@@ -1153,7 +1204,16 @@ impl<'s> Body<'s, '_, '_> {
             self.code
                 .checkcast(ret.class_name().unwrap_or(&ret.descriptor()));
         }
-        Ok(ret)
+        let generic_result = method.member.signature.as_deref().is_some_and(|sig| {
+            sig.starts_with('<')
+                && sig
+                    .split_once(')')
+                    .is_some_and(|(_, result)| result.starts_with('T'))
+        });
+        Ok(Operand {
+            ty: ret,
+            generic_result,
+        })
     }
 
     pub(super) fn construct(
@@ -1162,6 +1222,11 @@ impl<'s> Body<'s, '_, '_> {
         args: Option<j::ArgumentList<'s>>,
         at: Node<'s>,
     ) -> Result<()> {
+        let explicit = self.symbols.invocation_types(
+            self.class.unit,
+            j::ConstructorInvocation::cast(at).and_then(j::ConstructorInvocation::type_arguments),
+            at,
+        )?;
         let receiver = if owner == "java/lang/Object" {
             Vec::new()
         } else {
@@ -1181,6 +1246,7 @@ impl<'s> Body<'s, '_, '_> {
             args,
             Inference {
                 receiver: &receiver,
+                explicit: &explicit,
                 ..Inference::default()
             },
             at,
@@ -1197,14 +1263,7 @@ impl<'s> Body<'s, '_, '_> {
     ) -> Result<Ty> {
         let (method, arguments, result) =
             self.arguments(MethodLookup::Type(owner), "<init>", args, site, at)?;
-        if method.member.access & access::PROTECTED != 0
-            && crate::symbols::package(owner) != self.class.unit.package
-            && at != self.method.node
-        {
-            return Err(error(at, "protected constructor cannot be called here"));
-        }
-        if at == self.method.node && owner == self.class.name && self.method.member.name == "<init>"
-        {
+        if j::ConstructorInvocation::cast(at).is_some() && owner == self.class.name {
             self.method
                 .delegates_to
                 .set(method.member.descriptor.clone())
@@ -1224,11 +1283,8 @@ impl<'s> Body<'s, '_, '_> {
 
     /// A poly expression contributes its ground target type to inference.
     /// It does not introduce fresh wildcard captures.
-    fn functional_argument(&mut self, mut arg: j::Expression<'s>, target: Ty) -> Result<Ty> {
+    fn functional_argument(&mut self, arg: j::Expression<'s>, target: Ty) -> Result<Ty> {
         use j::Expression as E;
-        while let E::ParenthesizedExpression(p) = arg {
-            arg = p.expression().at(p.syntax())?;
-        }
         let refined = match arg {
             E::LambdaExpression(lambda) => {
                 self.nested_expression(lambda.syntax(), |body| body.lambda(lambda, &target))?
@@ -1268,8 +1324,14 @@ impl<'s> Body<'s, '_, '_> {
         let mut types = Vec::with_capacity(expressions.len());
         let mut fragments = Vec::with_capacity(expressions.len());
         let mut targets = None;
-        for &arg in &expressions {
-            let (ty, code) = if functional_operand(arg) {
+        let mut phase = Phase::Strict;
+        for &expr in &expressions {
+            let mut arg = expr;
+            while let j::Expression::ParenthesizedExpression(p) = arg {
+                arg = p.expression().at(p.syntax())?;
+            }
+            let outer = std::mem::take(&mut self.code);
+            let ty = if functional_operand(arg) {
                 let selected = match &targets {
                     Some(targets) => targets,
                     None => targets.insert(self.functional_targets(
@@ -1285,39 +1347,40 @@ impl<'s> Body<'s, '_, '_> {
                     )?),
                 };
                 let target = selected[types.len()].clone();
-                let outer = std::mem::take(&mut self.code);
-                let actual = self.functional_argument(arg, target)?;
-                (actual, std::mem::replace(&mut self.code, outer))
+                self.functional_argument(arg, target)?
             } else if matches!(
                 arg,
                 j::Expression::MethodInvocationExpression(_)
                     | j::Expression::ObjectCreationExpression(_)
-            ) && let Some(target) =
-                self.symbols
+                    | j::Expression::ConditionalExpression(_)
+            ) {
+                let target = self
+                    .symbols
                     .argument_target(lookup, name, expressions.len(), &types, site, at)?
-                && !matches!(&target,Ty::Class(c) if c=="java/lang/Object")
-            {
-                let outer = std::mem::take(&mut self.code);
-                let ty = match arg {
-                    j::Expression::MethodInvocationExpression(nested) => {
-                        self.targeted_call(nested, Some(&target))?
-                    }
-                    j::Expression::ObjectCreationExpression(o) => self
-                        .nested_expression(o.syntax(), |body| {
-                            body.create_object(o, Some(&target))
-                        })?,
-                    _ => return Err(feature(at)),
-                };
-                (ty, std::mem::replace(&mut self.code, outer))
+                    .filter(|t| !matches!(t, Ty::Class(c) if c == "java/lang/Object"));
+                if let j::Expression::ConditionalExpression(c) = arg {
+                    let (ty, first) = self.nested_expression(c.syntax(), |body| {
+                        body.conditional(c, ConditionalContext::Argument(target.as_ref()))
+                    })?;
+                    phase = phase.max(first);
+                    ty
+                } else {
+                    self.operand(arg, target.as_ref())?.ty
+                }
             } else {
-                self.fragment(arg)?
+                self.expr(arg)?
             };
             types.push(ty);
-            fragments.push(code);
+            fragments.push(std::mem::replace(&mut self.code, outer));
         }
+        let invocation = Invocation {
+            args: &types,
+            receiver: site.receiver,
+            first: phase,
+        };
         let mut call = self
             .symbols
-            .overload(&self.class.name, lookup, name, &types, at)?;
+            .overload(&self.class.name, lookup, name, invocation, at)?;
         let thrown = self
             .symbols
             .specialize_call(owner, &mut call, site, &types, at)?;
@@ -1346,6 +1409,18 @@ impl<'s> Body<'s, '_, '_> {
         let code = convert_arguments(fragments, types, params, spread, at)?;
         Ok((method, code, ret))
     }
+}
+
+pub(super) fn uses_diamond(o: j::ObjectCreationExpression<'_>) -> bool {
+    o.r#type()
+        .and_then(|ty| j::ClassType::cast(ty.syntax()))
+        .and_then(j::ClassType::segments)
+        .and_then(|list| list.elements().filter_map(item).last())
+        .and_then(j::ClassTypeSegmentNode::type_arguments)
+        .is_some_and(|args| {
+            args.arguments()
+                .is_none_or(|l| l.elements().next().is_none())
+        })
 }
 
 /// Reassemble evaluated fragments in source order after overload resolution

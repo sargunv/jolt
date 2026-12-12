@@ -21,6 +21,65 @@ impl<'s> Body<'s, '_, '_> {
         Ok(Cow::Borrowed(ty))
     }
 
+    /// When assigning X to a parameterized type, its erasure proves only
+    /// the raw relation. Check containment using the declared bound. Each
+    /// '? super X' argument can introduce another obligation on X itself.
+    /// A circular proof supplies no evidence of a subtype (§4.10.2).
+    pub(super) fn variable_assignment(
+        &mut self,
+        source: &Ty,
+        target: &Ty,
+        at: Node<'_>,
+    ) -> Result<bool> {
+        let bound = self.cast_bound(source, at)?;
+        if bound.arguments().is_empty() {
+            return self.symbols.assignable(source, target, at);
+        }
+        self.check_lower_bounds(source, &bound, target, &mut Vec::new(), &mut 128, at)
+    }
+
+    fn check_lower_bounds(
+        &mut self,
+        source: &Ty,
+        bound: &Ty,
+        target: &Ty,
+        active: &mut Vec<Ty>,
+        budget: &mut usize,
+        at: Node<'_>,
+    ) -> Result<bool> {
+        // Bound both depth and total work for branching recursive bounds.
+        *budget = budget
+            .checked_sub(1)
+            .ok_or_else(|| crate::unsupported(at, "complex type variable bounds"))?;
+        if active.contains(target) || !self.symbols.assignable(bound, target, at)? {
+            return Ok(false);
+        }
+        if !target
+            .arguments()
+            .iter()
+            .any(|t| matches!(t, Ty::Super(t) if **t == *source))
+        {
+            return Ok(true);
+        }
+        if active.len() == 16 {
+            return Err(crate::unsupported(at, "recursive type variable bounds"));
+        }
+        active.push(target.clone());
+        let args = self
+            .symbols
+            .supertype_arguments(bound, target.class_name().at(at)?, at)?;
+        for (actual, required) in args.iter().zip(target.arguments()) {
+            if matches!(required, Ty::Super(t) if **t == *source)
+                && !actual.arguments().is_empty()
+                && !self.check_lower_bounds(source, bound, actual, active, budget, at)?
+            {
+                return Ok(false);
+            }
+        }
+        active.pop();
+        Ok(true)
+    }
+
     pub(super) fn cast(&mut self, from: &Ty, to: &Ty, at: Node<'_>) -> Result<()> {
         if from.numeric() && to.numeric() {
             from.convert(to, &mut self.code);

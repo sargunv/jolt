@@ -5,6 +5,7 @@ import java.lang.classfile.Attributes;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.TypeAnnotation;
 import java.lang.classfile.constantpool.ClassEntry;
+import java.lang.module.ModuleDescriptor;
 import java.lang.reflect.AccessFlag;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -23,6 +24,33 @@ public class Inspect {
                 String owner = model.thisClass().asInternalName();
                 if (!root.resolve(owner + ".class").equals(file)) {
                     throw new IllegalArgumentException("wrong class path for " + owner + ": " + file);
+                }
+                // A module descriptor is not a loadable class. Validate it with
+                // the module system and compare every directive, including flags,
+                // target modules and provider order, independent of pool indices.
+                if (owner.equals("module-info")) {
+                    try (var bytes = Files.newInputStream(file)) {
+                        var module = ModuleDescriptor.read(bytes);
+                        api.add(owner + " " + model.majorVersion() + "." + model.minorVersion()
+                                + " " + model.flags().flagsMask() + " " + module.name()
+                                + " " + module.modifiers().stream().sorted().toList()
+                                + " " + module.rawVersion() + " " + module.mainClass() + metadata(model));
+                        for (var r : module.requires()) {
+                            api.add("requires " + r.name() + " " + r.modifiers().stream().sorted().toList()
+                                    + " " + r.rawCompiledVersion());
+                        }
+                        for (var e : module.exports()) {
+                            api.add("exports " + e.source() + " " + e.modifiers().stream().sorted().toList()
+                                    + " " + e.targets().stream().sorted().toList());
+                        }
+                        for (var o : module.opens()) {
+                            api.add("opens " + o.source() + " " + o.modifiers().stream().sorted().toList()
+                                    + " " + o.targets().stream().sorted().toList());
+                        }
+                        module.uses().forEach(service -> api.add("uses " + service));
+                        module.provides().forEach(p -> api.add("provides " + p.service() + " " + p.providers()));
+                    }
+                    continue;
                 }
                 var type = Class.forName(owner.replace('/', '.'), false, Inspect.class.getClassLoader());
                 type.getDeclaredMethods();

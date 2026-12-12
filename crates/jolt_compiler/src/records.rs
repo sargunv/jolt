@@ -2,7 +2,7 @@
 //! Generated object methods read component fields directly, so overriding an
 //! accessor changes neither equality nor the record's printed representation.
 
-use jolt_classfile::{Bootstrap, BootstrapArg, Class as Writer, Code, Field, Invoke, Kind, access};
+use jolt_classfile::{Bootstrap, BootstrapArg, Code, Field, Invoke, Kind, access};
 use jolt_classpath::{Class, Member, RecordComponent};
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
@@ -14,7 +14,7 @@ use crate::{
     error, item,
     symbols::Symbols,
     types::Ty,
-    unsupported,
+    validate::{same_parameter, visibility},
 };
 
 pub(super) const RECORD: &str = "java/lang/Record";
@@ -57,14 +57,16 @@ pub(super) fn declare(
         if class.fields.iter().any(|f| f.name == name) {
             return Err(error(node, format!("duplicate field {name}")));
         }
-        if component
-            .modifiers()
-            .is_some_and(|m| m.syntax().tokens().next().is_some())
-            || component
-                .varargs_annotations()
-                .is_some_and(|annotations| annotations.syntax().tokens().next().is_some())
-        {
-            return Err(unsupported(node, "annotated record component"));
+        // javac 25 treats a Javadoc @deprecated tag here as a forbidden
+        // field modifier. An @Deprecated annotation alone is legal.
+        if node.first_token().is_some_and(j::has_deprecated_tag) {
+            return Err(error(
+                node,
+                "use @Deprecated instead of a record component @deprecated tag",
+            ));
+        }
+        if crate::declarations::final_modifier(component.modifiers())? {
+            return Err(error(node, "record component cannot be final"));
         }
         if constructor.member.access & access::VARARGS != 0 {
             return Err(error(node, "variable arity component must be last"));
@@ -95,6 +97,7 @@ pub(super) fn declare(
             exceptions: vec![],
             access: access::PRIVATE | access::FINAL,
         });
+        decl.finals.push((name.into(), false));
         components.push(component);
         add_method(decl, name, ty, false)?;
     }
@@ -103,7 +106,7 @@ pub(super) fn declare(
     signature.push_str(")V");
     constructor.member.signature = (signature != descriptor).then_some(signature);
     constructor.member.descriptor = descriptor;
-    decl.methods.push(constructor);
+    install_constructor(decl, constructor)?;
     add_method(decl, "equals", Ty::Boolean, true)?;
     add_method(decl, "hashCode", Ty::Int, true)?;
     add_method(decl, "toString", Ty::string(), true)?;
@@ -159,12 +162,6 @@ fn constructor<'s>(
             ctor.modifiers(),
             access::PUBLIC | access::PROTECTED | access::PRIVATE,
         )?;
-        let visibility = |bits| match bits {
-            access::PUBLIC => 3,
-            access::PROTECTED => 2,
-            access::PRIVATE => 0,
-            _ => 1,
-        };
         if visibility(declared) < visibility(flags) {
             return Err(error(at, "record constructor reduces visibility"));
         }
@@ -178,6 +175,87 @@ fn constructor<'s>(
         Ty::Void,
         Implementation::Record,
     ))
+}
+
+/// The derived canonical constructor is also the contract for an explicit
+/// declaration (JLS §8.10.4). Erasure identifies a colliding constructor,
+/// but its component names, source types and variable arity must match.
+fn install_constructor<'s>(decl: &mut Declaration<'s>, derived: Method<'s>) -> Result<()> {
+    let mut explicit = false;
+    for method in &decl.methods {
+        let Implementation::Constructor(Some(body)) = method.body else {
+            continue;
+        };
+        let at = method.node;
+        let invocation = body
+            .entries()
+            .at(at)?
+            .items()
+            .find_map(|entry| match entry {
+                j::ConstructorBodyEntry::ConstructorInvocation(call) => Some(call),
+                _ => None,
+            });
+        if method.member.descriptor != derived.member.descriptor {
+            if invocation
+                .and_then(j::ConstructorInvocation::target)
+                .is_none_or(|token| j::lexical_text(token) != "this")
+            {
+                return Err(error(
+                    at,
+                    "noncanonical record constructor must delegate to this",
+                ));
+            }
+            continue;
+        }
+        if j::CompactConstructorDeclaration::cast(derived.node).is_some() {
+            return Err(error(at, "duplicate canonical record constructor"));
+        }
+        if invocation.is_some() {
+            return Err(error(
+                at,
+                "canonical constructor cannot invoke another constructor",
+            ));
+        }
+        if j::ConstructorDeclaration::cast(at)
+            .at(at)?
+            .type_parameters()
+            .is_some()
+        {
+            return Err(error(
+                at,
+                "canonical constructor cannot declare type parameters",
+            ));
+        }
+        if !method.member.exceptions.is_empty() {
+            return Err(error(
+                at,
+                "canonical constructor cannot declare a throws clause",
+            ));
+        }
+        if visibility(method.member.access) < visibility(derived.member.access) {
+            return Err(error(at, "canonical constructor reduces visibility"));
+        }
+        if (method.member.access ^ derived.member.access) & access::VARARGS != 0 {
+            return Err(error(
+                at,
+                "canonical constructor must match component variable arity",
+            ));
+        }
+        for ((name, ty, _), (component, expected, _)) in method.params.iter().zip(&derived.params) {
+            if decl.unit.text(*name) != decl.unit.text(*component) || !same_parameter(ty, expected)
+            {
+                return Err(error(
+                    name.parent(),
+                    "canonical parameter must match component name and type",
+                ));
+            }
+        }
+        explicit = true;
+    }
+    if !explicit {
+        decl.methods.push(derived);
+    }
+    Ok(())
 }
 
 /// An explicit implementation suppresses only the matching method, never
@@ -214,18 +292,6 @@ fn add_method(decl: &mut Declaration<'_>, name: &str, ret: Ty, object_method: bo
     method.member.signature = (signature != method.member.descriptor).then_some(signature);
     decl.methods.push(method);
     Ok(())
-}
-
-pub(super) fn metadata(class: &Class, out: &mut Writer) {
-    if let Some(components) = &class.record_components {
-        out.record(components.iter().map(|m| {
-            (
-                m.name.as_str(),
-                m.descriptor.as_str(),
-                m.signature.as_deref(),
-            )
-        }));
-    }
 }
 
 pub(super) fn compile(body: &mut Body<'_, '_, '_>) -> Result<()> {

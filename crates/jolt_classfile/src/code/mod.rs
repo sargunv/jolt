@@ -1,6 +1,7 @@
 //! Symbolic JVM instructions. Concrete opcodes for loads, branches and
 //! constants are selected when the method is assembled.
 
+mod annotations;
 mod assemble;
 mod frame;
 pub(super) mod types;
@@ -261,6 +262,7 @@ pub struct Code {
     insns: Vec<Insn>,
     labels: Vec<Option<usize>>,
     lines: Vec<(usize, u16)>,
+    sites: Option<Box<annotations::Sites>>,
     catches: Vec<Catch>,
     references: Vec<Reference>,
     invalid: bool,
@@ -323,6 +325,7 @@ impl Code {
         if base == 0
             && self.labels.is_empty()
             && self.lines.is_empty()
+            && self.sites.is_none()
             && self.catches.is_empty()
             && self.references.is_empty()
             && !self.invalid
@@ -360,6 +363,9 @@ impl Code {
                     local @ Reference::Local(..) => local,
                 }),
         );
+        if let Some(sites) = other.sites {
+            self.append_sites(*sites);
+        }
         self.insns.extend(other.insns);
         self.catches.extend(other.catches);
         self.labels

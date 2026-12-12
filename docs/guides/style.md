@@ -323,8 +323,8 @@ enum Color {
 - Constants go one per line. Without members, every constant is followed by a
   comma, including the last, and a `;` after the constants is removed, its
   comments where they were. With members, the last constant is followed by `;`,
-  then a blank line and the members. An enum with no constants can still
-  contain a comma. Jolt keeps it before any required `;`.
+  then a blank line and the members. An enum with no constants can still contain
+  a comma. Jolt keeps it before any required `;`.
 - A comment after the last constant stays on its line, after the comma or `;`.
   With members, when a comment is on the comma after the last constant or on the
   `;`, both stay as written, and the `;` goes on its own line after the comma:

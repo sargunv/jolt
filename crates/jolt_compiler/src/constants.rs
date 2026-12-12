@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use crate::{
     Result,
     body::{Body, Local},
-    declarations::{Declaration, Implementation, Initializer, Unit},
+    declarations::{Declaration, Implementation, Initializer},
     error, literals,
     symbols::Symbols,
     types::Ty,
@@ -26,7 +26,7 @@ type Key<'a> = (&'a str, &'a str);
 const DEPTH: usize = 64;
 
 struct Field<'a> {
-    unit: &'a Unit<'a>,
+    class: &'a Declaration<'a>,
     ty: &'a Ty,
     expression: Option<E<'a>>,
     index: usize,
@@ -41,9 +41,8 @@ struct Eval<'a, 'p> {
 
 #[derive(Clone, Copy)]
 struct Scope<'a> {
-    initializer: Option<(&'a Declaration<'a>, bool)>,
-    unit: &'a Unit<'a>,
-    owner: &'a str,
+    initializer: Option<bool>,
+    class: &'a Declaration<'a>,
     index: Option<usize>,
     is_static: bool,
 }
@@ -83,7 +82,7 @@ pub(super) fn fields(
                 pending.entry(key.0).or_default().insert(
                     key.1,
                     Field {
-                        unit: class.unit,
+                        class,
                         ty,
                         expression: Some(expression),
                         index,
@@ -157,8 +156,7 @@ pub(super) fn annotation(
 ) -> Result<C> {
     let scope = Scope {
         initializer: None,
-        unit: class.unit,
-        owner: &class.name,
+        class,
         index: None,
         is_static: true,
     };
@@ -191,9 +189,8 @@ pub(super) fn expression(body: &mut Body<'_, '_, '_>, expr: E<'_>) -> Result<Opt
         _ => return Ok(None),
     }
     let scope = Scope {
-        initializer: body.initializing.map(|mode| (body.class, mode)),
-        unit: body.class.unit,
-        owner: &body.class.name,
+        initializer: body.initializing,
+        class: body.class,
         index: None,
         is_static: body.is_static(),
     };
@@ -215,9 +212,9 @@ impl Eval<'_, '_> {
         let (owner, name) = key;
         let field = self.pending.get_mut(owner)?.get_mut(name)?;
         let expression = field.expression.take()?;
-        let (unit, index, ty) = (field.unit, field.index, field.ty);
+        let (class, index, ty) = (field.class, field.index, field.ty);
         if depth == 0 {
-            self.failure = Some(unit.source.diagnostic(unsupported(
+            self.failure = Some(class.unit.source.diagnostic(unsupported(
                 expression.syntax(),
                 "constant dependency depth",
             )));
@@ -225,8 +222,7 @@ impl Eval<'_, '_> {
         }
         let scope = Scope {
             initializer: None,
-            owner,
-            unit,
+            class,
             index: Some(index),
             is_static: self.symbols.source[owner].fields[index].access & access::STATIC != 0,
         };
@@ -243,18 +239,18 @@ impl Eval<'_, '_> {
             E::LiteralExpression(lit) => literal(lit, false),
             E::ParenthesizedExpression(p) => self.eval(scope, p.expression()?, depth),
             E::NameExpression(n) => {
-                let name = scope.unit.text(n.identifier()?);
+                let name = scope.class.unit.text(n.identifier()?);
                 if let Some(local) = self.locals.iter().rev().find(|l| l.name == name) {
                     return Some((local.ty.clone(), local.constant.clone()?));
                 }
                 if scope
                     .initializer
-                    .is_some_and(|(d, mode)| d.forward_read(name, at, mode))
+                    .is_some_and(|mode| scope.class.forward_read(name, at, mode))
                 {
                     // The ordinary read path diagnoses this simple name.
                     return None;
                 }
-                self.reference(scope, scope.owner, name, true, expr, depth)
+                self.reference(scope, &scope.class.name, name, true, expr, depth)
             }
             E::FieldAccessExpression(f) => self.qualified_field(scope, f, depth),
             E::UnaryExpression(u) => {
@@ -278,6 +274,7 @@ impl Eval<'_, '_> {
                 {
                     self.failure = Some(
                         scope
+                            .class
                             .unit
                             .source
                             .diagnostic(error(at, "constant string too long")),
@@ -296,9 +293,14 @@ impl Eval<'_, '_> {
                 conditional(test != 0, yes, no, at)
             }
             E::CastExpression(c) => {
-                let target = self.symbols.ty(scope.unit, c.r#type()?).ok()?;
+                let target = self.symbols.ty(scope.class.unit, c.r#type()?).ok()?;
                 let value = self.eval(scope, c.expression()?, depth)?;
-                Some((target.clone(), convert(value, &target)?))
+                let result = convert(value, &target)?;
+                if scope.class.unit.lexical.annotated.contains(&at.id()) {
+                    crate::annotations::constant_cast(scope.class, self.symbols, self.locals, c)
+                        .ok()?;
+                }
+                Some((target, result))
             }
             _ => None,
         }
@@ -318,17 +320,17 @@ impl Eval<'_, '_> {
             if parts.len() == 32 {
                 return None;
             }
-            parts.push(scope.unit.text(part.name()?));
+            parts.push(scope.class.unit.text(part.name()?));
             head = part.receiver()?;
         }
         let E::NameExpression(n) = head else {
             return None;
         };
-        let name = scope.unit.text(n.identifier()?);
+        let name = scope.class.unit.text(n.identifier()?);
         if self.locals.iter().any(|l| l.name == name)
             || self
                 .symbols
-                .simple_field(scope.unit, scope.owner, name, at)
+                .simple_field(scope.class.unit, &scope.class.name, name, at)
                 .ok()?
                 .is_some()
         {
@@ -338,12 +340,12 @@ impl Eval<'_, '_> {
         parts.reverse();
         let owner = self
             .symbols
-            .resolve(scope.unit, &parts.join("/"), at)
+            .resolve(scope.class.unit, &parts.join("/"), at)
             .ok()??;
         self.reference(
             scope,
             &owner,
-            scope.unit.text(f.name()?),
+            scope.class.unit.text(f.name()?),
             false,
             E::FieldAccessExpression(f),
             depth,
@@ -364,12 +366,13 @@ impl Eval<'_, '_> {
             && let Some(index) = scope.index
             && let Some(field) = self.pending.get(owner).and_then(|map| map.get(name))
         {
-            let fields = &self.symbols.source[scope.owner].fields;
+            let fields = &self.symbols.source[&scope.class.name].fields;
             let target = &fields[field.index];
             if (fields[index].access ^ target.access) & access::STATIC == 0 && field.index >= index
             {
                 self.failure = Some(
                     scope
+                        .class
                         .unit
                         .source
                         .diagnostic(error(at, "illegal forward reference")),
@@ -386,10 +389,12 @@ impl Eval<'_, '_> {
         }
         let r = if simple {
             self.symbols
-                .simple_field(scope.unit, scope.owner, name, at)
+                .simple_field(scope.class.unit, &scope.class.name, name, at)
                 .ok()??
         } else {
-            self.symbols.field(scope.owner, owner, name, at).ok()??
+            self.symbols
+                .field(&scope.class.name, owner, name, at)
+                .ok()??
         };
         if r.member.access & access::FINAL == 0
             || (r.member.access & access::STATIC == 0 && (!simple || scope.is_static))

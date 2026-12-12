@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 pub(super) struct Imports {
     pub types: HashMap<String, String>,
     packages: Vec<String>,
+    module_packages: Vec<String>,
     members: Vec<String>,
     statics: Vec<StaticImport>,
 }
@@ -95,11 +96,22 @@ impl Symbols<'_> {
         }
         let mut imports = Imports::default();
         imports.packages.push("java/lang".into());
+        let mut modules = Vec::new();
+        if let Some(header) = unit.classes.first()
+            && jolt_java_syntax::CompilationUnit::cast(header.node).is_some()
+        {
+            modules.push(("java.base".to_owned(), header.node));
+        }
         for (index, import) in unit.imports.iter().enumerate() {
             let at = import.syntax();
             let name = qualified(import.name().at(at)?);
             let wildcard = import.star().is_some();
-            if import.static_keyword().is_some() {
+            if import.module_keyword().is_some() {
+                if import.static_keyword().is_some() {
+                    return Err(error(at, "static module import"));
+                }
+                modules.push((name.replace('/', "."), at));
+            } else if import.static_keyword().is_some() {
                 let (ty, member) = if wildcard {
                     (name.as_str(), None)
                 } else {
@@ -129,15 +141,19 @@ impl Symbols<'_> {
                 }
             } else if wildcard
                 && (packages.contains(name.as_str())
-                    || self
-                        .path
-                        .is_package(&name)
-                        .map_err(|e| unsupported(at, format!("reading package {name}: {e}")))?)
+                    || self.readable.is_none_or(|r| r.packages.contains(&name))
+                        && self
+                            .path
+                            .is_package(&name)
+                            .map_err(|e| unsupported(at, format!("reading package {name}: {e}")))?)
             {
                 imports.packages.push(name);
             } else {
                 return Err(error(at, format!("cannot resolve import {name}")));
             }
+        }
+        if !modules.is_empty() {
+            imports.module_packages = crate::modules::imported(self.path, self.readable, modules)?;
         }
         let _ = unit.bindings.set(imports);
         Ok(())
@@ -201,6 +217,17 @@ impl Symbols<'_> {
         for import in imports.statics.iter().filter(|i| i.member.is_none()) {
             if let Some(ty) = self.imported_member_type(unit, &import.owner, name, true, at)? {
                 merge(&mut found, ty, name, at)?;
+            }
+        }
+        // Ordinary on-demand imports shadow module imports (JLS §6.4.1).
+        if found.is_none() {
+            for pkg in &imports.module_packages {
+                let full = format!("{pkg}/{name}");
+                if let Some(class) = self.top_level(&full, at)?
+                    && class.access & access::PUBLIC != 0
+                {
+                    merge(&mut found, full, name, at)?;
+                }
             }
         }
         Ok(found)

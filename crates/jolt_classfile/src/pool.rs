@@ -107,6 +107,16 @@ impl Pool {
         self.intern(Item::One(7, utf8))
     }
 
+    pub(super) fn module(&mut self, name: &str) -> u16 {
+        let utf8 = self.utf8(name);
+        self.intern(Item::One(19, utf8))
+    }
+
+    pub(super) fn package(&mut self, name: &str) -> u16 {
+        let utf8 = self.utf8(name);
+        self.intern(Item::One(20, utf8))
+    }
+
     pub(super) fn member(&mut self, tag: u8, owner: &str, name: &str, descriptor: &str) -> u16 {
         let owner = self.class(owner);
         let ty = self.name_and_type(name, descriptor);

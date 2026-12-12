@@ -3,14 +3,14 @@ use super::{Constant, Pool, Result, count, u2, u4};
 
 /// A single use, identified by a JVM type descriptor. Omitted elements
 /// take their defaults from the annotation interface at lookup time.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Annotation {
     pub descriptor: String,
     pub elements: Vec<(String, ElementValue)>,
 }
 
 /// A JVM `element_value` (JVMS §4.7.16.1).
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum ElementValue {
     /// The tag distinguishes integral types sharing one constant pool entry.
     /// Strings use `s`, primitives use their one-byte descriptor.
@@ -34,9 +34,9 @@ pub struct Annotations {
     pub types: Vec<TypeAnnotation>,
 }
 
-/// A declaration's type annotation. The target identifies a signature type,
+/// A type annotation. The target identifies a signature or code location,
 /// the path selects a component of that type (JVMS §4.7.20).
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct TypeAnnotation {
     pub target: TypeTarget,
     pub path: Vec<TypeStep>,
@@ -44,7 +44,7 @@ pub struct TypeAnnotation {
     pub annotation: Annotation,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum TypeTarget {
     ClassParameter(usize),
     MethodParameter(usize),
@@ -57,9 +57,17 @@ pub enum TypeTarget {
     Receiver,
     FormalParameter(usize),
     Throws(usize),
+    Local(u16),
+    Resource(u16),
+    Catch(usize),
+    InstanceOf,
+    New,
+    Cast,
+    ConstructorArgument(usize),
+    MethodArgument(usize),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum TypeStep {
     Array,
     Inner,
@@ -67,8 +75,17 @@ pub enum TypeStep {
     Argument(usize),
 }
 
+/// Code positions are known only after branch relocation and dead code removal.
+#[derive(Clone, Copy)]
+pub(crate) enum Position<'a> {
+    Signature,
+    Instruction(u16),
+    Ranges(&'a [(u16, u16)]),
+    Handler(u16),
+}
+
 impl TypeAnnotation {
-    fn write(&self, out: &mut Vec<u8>, pool: &mut Pool) -> Result<()> {
+    fn write(&self, out: &mut Vec<u8>, pool: &mut Pool, position: Position<'_>) -> Result<()> {
         let index = |i| u8::try_from(i).map_err(|_| "type annotation index exceeds u1");
         match self.target {
             TypeTarget::ClassParameter(i) => out.extend([0, index(i)?]),
@@ -88,6 +105,45 @@ impl TypeAnnotation {
                 out.push(0x17);
                 u2(out, count(i, "throws index exceeds u2")?);
             }
+            TypeTarget::Local(slot) | TypeTarget::Resource(slot) => {
+                let Position::Ranges(ranges) = position else {
+                    return Err("missing local type annotation range".into());
+                };
+                out.push(if matches!(self.target, TypeTarget::Resource(_)) {
+                    0x41
+                } else {
+                    0x40
+                });
+                u2(out, count(ranges.len(), "too many annotated local ranges")?);
+                for &(start, end) in ranges {
+                    u2(out, start);
+                    u2(out, end - start);
+                    u2(out, slot);
+                }
+            }
+            TypeTarget::Catch(_) => {
+                let Position::Handler(i) = position else {
+                    return Err("missing exception handler".into());
+                };
+                out.push(0x42);
+                u2(out, i);
+            }
+            target => {
+                let Position::Instruction(pc) = position else {
+                    return Err("missing type annotation offset".into());
+                };
+                let (tag, arg) = match target {
+                    TypeTarget::InstanceOf => (0x43, None),
+                    TypeTarget::New => (0x44, None),
+                    TypeTarget::Cast => (0x47, Some(0)),
+                    TypeTarget::ConstructorArgument(i) => (0x48, Some(index(i)?)),
+                    TypeTarget::MethodArgument(i) => (0x49, Some(index(i)?)),
+                    _ => return Err("invalid instruction type annotation".into()),
+                };
+                out.push(tag);
+                u2(out, pc);
+                out.extend(arg);
+            }
         }
         out.push(index(self.path.len())?);
         for step in &self.path {
@@ -106,6 +162,8 @@ impl TypeAnnotation {
 #[derive(Default)]
 pub struct MethodMetadata<'a> {
     pub signature: Option<&'a str>,
+    /// Explicit `MethodParameters` names and flags (JVMS §4.7.24).
+    pub method_parameters: Vec<(&'a str, u16)>,
     pub annotations: Annotations,
     pub default: Option<ElementValue>,
     /// If any parameter carries annotations, include every parameter in order.
@@ -113,7 +171,7 @@ pub struct MethodMetadata<'a> {
 }
 
 /// Reserve the attribute length, then fill it without a temporary payload.
-fn attribute(
+pub(super) fn attribute(
     out: &mut Vec<u8>,
     pool: &mut Pool,
     name: &str,
@@ -218,24 +276,39 @@ impl Annotations {
                 attribute(out, pool, name, |out, pool| write_list(out, pool, list))?;
             }
         }
-        for (name, visible) in [
-            ("RuntimeVisibleTypeAnnotations", true),
-            ("RuntimeInvisibleTypeAnnotations", false),
-        ] {
-            let uses = self.types.iter().filter(|t| t.visible == visible);
-            let n = uses.clone().count();
-            if n != 0 {
-                attribute(out, pool, name, |out, pool| {
-                    u2(out, count(n, "too many type annotations")?);
-                    for t in uses {
-                        t.write(out, pool)?;
-                    }
-                    Ok(())
-                })?;
-            }
-        }
+        write_types(
+            out,
+            pool,
+            &self.types.iter().map(|t| (t, Position::Signature)),
+        )?;
         Ok(())
     }
+}
+
+pub(crate) fn write_types<'a>(
+    out: &mut Vec<u8>,
+    pool: &mut Pool,
+    types: &(impl Iterator<Item = (&'a TypeAnnotation, Position<'a>)> + Clone),
+) -> Result<u16> {
+    let mut attributes = 0;
+    for (name, visible) in [
+        ("RuntimeVisibleTypeAnnotations", true),
+        ("RuntimeInvisibleTypeAnnotations", false),
+    ] {
+        let uses = types.clone().filter(|(t, _)| t.visible == visible);
+        let n = uses.clone().count();
+        if n != 0 {
+            attributes += 1;
+            attribute(out, pool, name, |out, pool| {
+                u2(out, count(n, "too many type annotations")?);
+                for (t, position) in uses {
+                    t.write(out, pool, position)?;
+                }
+                Ok(())
+            })?;
+        }
+    }
+    Ok(attributes)
 }
 
 impl MethodMetadata<'_> {

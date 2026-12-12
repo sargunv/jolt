@@ -6,7 +6,7 @@ use jolt_classfile::{Annotations, MethodMetadata, TypeAnnotation, TypeStep as St
 use jolt_java_syntax as j;
 use jolt_syntax::{AstNode, NodeId};
 
-/// Identify signatures that need attribution during the existing lexical
+/// Identify uses that need attribution during the existing lexical
 /// scan. Stop at any syntax without an emission path, even for SOURCE uses.
 pub(crate) fn check_site(ann: j::Annotation<'_>) -> Result<Option<NodeId>> {
     use j::JavaSyntaxKind as K;
@@ -15,25 +15,37 @@ pub(crate) fn check_site(ann: j::Annotation<'_>) -> Result<Option<NodeId>> {
     let mut node = list.parent().at(at)?;
     match K::from_raw(list.kind()) {
         K::AnnotationElementValue => return Ok(None),
+        K::AnnotationList if j::PackageDeclaration::cast(node).is_some() => return Ok(None),
         K::AnnotationList if j::EnumConstant::cast(node).is_some() => return Ok(None),
-        K::ParameterModifierList
-            if matches!(
-                K::from_raw(node.kind()),
-                K::CatchParameter
-                    | K::LocalVariableDeclaration
-                    | K::EnhancedForVariable
-                    | K::ResourceVariableDeclaration
-                    | K::TypePattern
-            ) =>
-        {
-            return Ok(None);
-        }
+        K::ParameterModifierList if j::TypePattern::cast(node).is_some() => return Ok(None),
         K::AnnotationList | K::ModifierList | K::ParameterModifierList => (),
         _ => return Err(unsupported(at, "annotation at this location")),
     }
     loop {
         match K::from_raw(node.kind()) {
-            K::FieldDeclaration
+            K::TypeArgumentList
+                if node.parent().is_some_and(|p| {
+                    matches!(
+                        K::from_raw(p.kind()),
+                        K::QualifiedMethodInvocation
+                            | K::UnqualifiedMethodInvocation
+                            | K::ObjectCreationExpression
+                            | K::ConstructorInvocation
+                    )
+                }) =>
+            {
+                return Ok(Some(node.id()));
+            }
+            K::RecordComponent
+            | K::CastExpression
+            | K::InstanceofExpression
+            | K::ObjectCreationExpression
+            | K::ArrayCreationExpression
+            | K::CatchParameter
+            | K::LocalVariableDeclaration
+            | K::EnhancedForVariable
+            | K::ResourceVariableDeclaration
+            | K::FieldDeclaration
             | K::MethodDeclaration
             | K::AnnotationElementDeclaration
             | K::ConstructorDeclaration
@@ -44,6 +56,11 @@ pub(crate) fn check_site(ann: j::Annotation<'_>) -> Result<Option<NodeId>> {
             | K::AnnotationInterfaceDeclaration
             | K::EnumDeclaration => return Ok(Some(node.id())),
             K::ClassType
+            | K::DimExpression
+            | K::DimExpressionList
+            | K::UnionType
+            | K::TypeBarList
+            | K::CatchTypeList
             | K::ClassTypeSegmentList
             | K::ClassTypeSegmentNode
             | K::PrimitiveType
@@ -72,6 +89,21 @@ pub(crate) fn check_site(ann: j::Annotation<'_>) -> Result<Option<NodeId>> {
             | K::FormalParameter
             | K::ReceiverParameter
             | K::FormalParameterList => node = node.parent().at(at)?,
+            K::NameExpression => {
+                // A type qualifier of a method reference may carry a type
+                // annotation. An ordinary expression name cannot (JLS §9.7.4).
+                let mut outer = node;
+                while let Some(p) = outer.parent() {
+                    match K::from_raw(p.kind()) {
+                        K::FieldAccessExpression => outer = p,
+                        K::MethodReferenceExpression => {
+                            return Err(unsupported(at, "annotated method reference"));
+                        }
+                        _ => break,
+                    }
+                }
+                return Err(error(at, "cannot annotate an expression name"));
+            }
             _ => return Err(unsupported(at, "annotation at this location")),
         }
     }
@@ -86,6 +118,17 @@ impl Uses<'_, '_, '_> {
 
     pub(super) fn class_signature(&mut self, out: &mut Annotations) -> Result<()> {
         let h = self.d.header;
+        if let Some(o) = j::ObjectCreationExpression::cast(h.node) {
+            // An anonymous class inherits its annotated superclass or
+            // superinterface from the type in the creation expression.
+            let target = if self.symbols.source[&self.d.name].interfaces.is_empty() {
+                Target::Superclass
+            } else {
+                Target::Interface(0)
+            };
+            let ty = j::Type::cast(o.r#type().at(h.node)?.syntax()).at(h.node)?;
+            return self.visit(ty, target, &mut vec![], vec![], &mut out.types);
+        }
         self.parameters(h.node, false, &mut out.types)?;
         if let Some(parent) = h.parent {
             let ty = parent
@@ -186,14 +229,12 @@ impl Uses<'_, '_, '_> {
                         &mut local.types,
                     )?;
                     self.array_suffix(p.dimensions(), target, &mut local)?;
-                    if p.ellipsis().is_some() {
-                        for t in &mut local.types {
-                            t.path.insert(0, Step::Array);
-                        }
-                        local
-                            .types
-                            .extend(self.explicit(p.varargs_annotations(), target)?);
-                    }
+                    self.varargs(
+                        p.varargs_annotations(),
+                        p.ellipsis().is_some(),
+                        target,
+                        &mut local,
+                    )?;
                     anns.types.append(&mut local.types);
                     if !local.visible.is_empty() || !local.invisible.is_empty() {
                         out.parameters.resize_with(count, Annotations::default);
@@ -203,6 +244,22 @@ impl Uses<'_, '_, '_> {
                 }
                 j::FormalParameterSyntax::Bogus(_) => return Err(feature(param.syntax())),
             }
+        }
+        Ok(())
+    }
+
+    pub(super) fn varargs(
+        &mut self,
+        list: Option<j::AnnotationList<'_>>,
+        variadic: bool,
+        target: Target,
+        out: &mut Annotations,
+    ) -> Result<()> {
+        if variadic {
+            for t in &mut out.types {
+                t.path.insert(0, Step::Array);
+            }
+            out.types.extend(self.explicit(list, target)?);
         }
         Ok(())
     }
@@ -279,7 +336,11 @@ impl Uses<'_, '_, '_> {
         Ok(())
     }
 
-    fn explicit(&mut self, list: Option<j::AnnotationList<'_>>, target: Target) -> Result<Types> {
+    pub(super) fn explicit(
+        &mut self,
+        list: Option<j::AnnotationList<'_>>,
+        target: Target,
+    ) -> Result<Types> {
         let Some(list) = list else { return Ok(vec![]) };
         Ok(self
             .list(Some(list.syntax()), "TYPE_USE", Some(target))?
@@ -305,7 +366,7 @@ impl Uses<'_, '_, '_> {
         Ok(())
     }
 
-    fn dimensions(
+    pub(super) fn dimensions(
         &mut self,
         dims: j::ArrayDimensions<'_>,
         target: Target,
@@ -319,7 +380,7 @@ impl Uses<'_, '_, '_> {
         Ok(())
     }
 
-    fn visit(
+    pub(super) fn visit(
         &mut self,
         ty: j::Type<'_>,
         target: Target,
@@ -371,17 +432,7 @@ impl Uses<'_, '_, '_> {
                             }
                         }
                     }
-                    if let Some(args) = segment
-                        .type_arguments()
-                        .and_then(j::TypeArgumentList::arguments)
-                    {
-                        for (i, arg) in args.elements().filter_map(item).enumerate() {
-                            path.push(Step::Argument(i));
-                            let leading = self.explicit(arg.annotations(), target)?;
-                            self.visit(arg.r#type().at(at)?, target, path, leading, out)?;
-                            path.pop();
-                        }
-                    }
+                    self.visit_arguments(segment, target, path, out)?;
                 }
             }
             j::Type::VoidType(_) if leading.is_empty() => (),
@@ -389,6 +440,27 @@ impl Uses<'_, '_, '_> {
             _ => return Err(feature(at)),
         }
         path.truncate(start);
+        Ok(())
+    }
+
+    pub(super) fn visit_arguments(
+        &mut self,
+        segment: j::ClassTypeSegmentNode<'_>,
+        target: Target,
+        path: &mut Vec<Step>,
+        out: &mut Types,
+    ) -> Result<()> {
+        if let Some(args) = segment
+            .type_arguments()
+            .and_then(j::TypeArgumentList::arguments)
+        {
+            for (i, arg) in args.elements().filter_map(item).enumerate() {
+                path.push(Step::Argument(i));
+                let leading = self.explicit(arg.annotations(), target)?;
+                self.visit(arg.r#type().at(arg.syntax())?, target, path, leading, out)?;
+                path.pop();
+            }
+        }
         Ok(())
     }
 
@@ -400,6 +472,9 @@ impl Uses<'_, '_, '_> {
         let list = ann.parent().at(ann)?;
         let node = list.parent().at(ann)?;
         let ty = match K::from_raw(node.kind()) {
+            K::RecordComponent if j::ParameterModifierList::cast(list).is_some() => {
+                j::RecordComponent::cast(node).and_then(j::RecordComponent::r#type)
+            }
             K::FieldDeclaration => {
                 j::FieldDeclaration::cast(node).and_then(j::FieldDeclaration::r#type)
             }
@@ -411,6 +486,32 @@ impl Uses<'_, '_, '_> {
             K::FormalParameter if j::ParameterModifierList::cast(list).is_some() => {
                 j::FormalParameter::cast(node).and_then(j::FormalParameter::r#type)
             }
+            K::CatchParameter => j::CatchParameter::cast(node)
+                .and_then(j::CatchParameter::types)
+                .and_then(j::CatchTypeList::types)
+                .and_then(|t| match t {
+                    j::CatchParameterTypes::ClassType(t) => Some(j::Type::ClassType(t)),
+                    j::CatchParameterTypes::UnionType(t) => t.first_type(),
+                    j::CatchParameterTypes::Bogus(_) => None,
+                }),
+            K::LocalVariableDeclaration => j::LocalVariableDeclaration::cast(node)
+                .and_then(j::LocalVariableDeclaration::r#type)
+                .and_then(|t| match t {
+                    j::LocalVariableType::Type(t) => Some(t),
+                    j::LocalVariableType::Token(_) => None,
+                }),
+            K::ResourceVariableDeclaration => j::ResourceVariableDeclaration::cast(node)
+                .and_then(j::ResourceVariableDeclaration::r#type)
+                .and_then(|t| match t {
+                    j::ResourceVariableType::Type(t) => Some(t),
+                    j::ResourceVariableType::Token(_) => None,
+                }),
+            K::EnhancedForVariable => j::EnhancedForVariable::cast(node)
+                .and_then(j::EnhancedForVariable::r#type)
+                .and_then(|t| match t {
+                    j::EnhancedForVariableType::Type(t) => Some(t),
+                    j::EnhancedForVariableType::Token(_) => None,
+                }),
             K::ReceiverParameter => {
                 j::ReceiverParameter::cast(node).and_then(j::ReceiverParameter::r#type)
             }
@@ -444,20 +545,25 @@ impl Uses<'_, '_, '_> {
         // Static nested types and package segments are scoping names.
         // Only non-static enclosing instances add INNER_TYPE steps.
         let name = crate::symbols::qualified(name);
-        let mut depth = 0;
         if self
             .symbols
             .variable_type(self.d.unit, &name, at)?
-            .is_none()
+            .is_some()
         {
-            let mut owner = self.symbols.resolve(self.d.unit, &name, at)?.at(at)?;
-            while let Some(parent) = self.symbols.get(&owner, at)?.enclosing_class.clone() {
-                depth += 1;
-                if depth > 255 {
-                    return Err(unsupported(at, "deeply nested type path"));
-                }
-                owner = parent;
+            return Ok(0);
+        }
+        let owner = self.symbols.resolve(self.d.unit, &name, at)?.at(at)?;
+        self.owner_depth(owner, at)
+    }
+
+    pub(super) fn owner_depth(&mut self, mut owner: String, at: Node<'_>) -> Result<usize> {
+        let mut depth = 0;
+        while let Some(parent) = self.symbols.get(&owner, at)?.enclosing_class.clone() {
+            depth += 1;
+            if depth > 255 {
+                return Err(unsupported(at, "deeply nested type path"));
             }
+            owner = parent;
         }
         Ok(depth)
     }
@@ -503,7 +609,7 @@ impl Uses<'_, '_, '_> {
     }
 }
 
-fn attach(out: &mut Types, path: &[Step], mut annotations: Types) {
+pub(super) fn attach(out: &mut Types, path: &[Step], mut annotations: Types) {
     for ann in &mut annotations {
         ann.path.extend_from_slice(path);
     }

@@ -129,7 +129,20 @@ def observe(
         return result
     results = {"api": api.stdout}
     for options in ((), ("-ea",)) if assertions else ((),):
-        executed = run([*java, cp, *options, main], timeout=5)
+        command = (
+            [
+                "java",
+                "-Xverify:all",
+                "--module-path",
+                output,
+                *options,
+                "-m",
+                main,
+            ]
+            if "/" in main
+            else [*java, cp, *options, main]
+        )
+        executed = run(command, timeout=5)
         suffix = " -ea" if options else ""
         results["stdout" + suffix] = executed.stdout
         results["stderr" + suffix] = executed.stderr

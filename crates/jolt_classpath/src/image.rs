@@ -67,6 +67,12 @@ impl Image {
         Ok(false)
     }
 
+    pub(super) fn descriptor(&mut self, name: &str) -> Result<Option<Vec<u8>>> {
+        self.find(&format!("/{name}/module-info.class"))?
+            .map(|row| self.read(&row))
+            .transpose()
+    }
+
     pub(super) fn lookup(&mut self, name: &str) -> Result<Option<Class>> {
         let Some((package, _)) = name.rsplit_once('/') else {
             return Ok(None);

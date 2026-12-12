@@ -4,6 +4,139 @@ from cases import Case
 
 
 def annotations():
+    # Compare Code annotations separately from the API. Branch widths and
+    # constant pool indices can differ, so resolve labels to opcodes and
+    # exception indices to caught types before comparing sorted entries.
+    yield Case(
+        "annotation-code",
+        {
+            "Example.java": """
+                import java.lang.annotation.*;
+                @Target(ElementType.TYPE_USE)
+                @Retention(RetentionPolicy.RUNTIME)
+                @interface Visible {}
+                @Target(ElementType.TYPE_USE)
+                @interface Hidden {}
+                @Target(ElementType.TYPE_USE)
+                @Retention(RetentionPolicy.SOURCE)
+                @interface Source {}
+                @Target({ElementType.TYPE_USE, ElementType.LOCAL_VARIABLE})
+                @interface Local {}
+                public class Example {
+                    <T> Example(T t) {}
+                    Example() { <@Visible String>this("ok"); }
+                    static Example run(long x) { return new <@Hidden Long>Example(x); }
+                    static <T> void pass() {}
+                    static Object consume(Object obj) { return obj; }
+                    static void run(int x) {
+                        @Local var inferred = x;
+                        @Hidden int last = inferred;
+                    }
+                    static int run(double x) {
+                        return (@Visible int) x;
+                    }
+                    static String run() {
+                        return (@Visible String) null;
+                    }
+                    static int run(boolean flag) {
+                        @Hidden int delayed;
+                        if (flag) delayed = 1;
+                        else delayed = 2;
+                        return (@Visible int) delayed;
+                    }
+                    static Object run(Object obj) throws java.io.IOException {
+                        @Visible String @Hidden [] items = new @Hidden String @Visible [2];
+                        @Hidden String text = (@Visible String) obj;
+                        Example.<java.util.List<@Visible String @Hidden []>>pass();
+                        try (java.io.@Visible ByteArrayInputStream in =
+                                new java.io.@Hidden ByteArrayInputStream(new byte[1])) {
+                            if (in.read() < 0) return consume(new @Hidden Object());
+                        }
+                        try {} catch (@Visible RuntimeException unused) {}
+                        try {
+                            if (obj instanceof @Visible String) {
+                                items[0] = new @Hidden String(text);
+                                return new @Source Object();
+                            }
+                        } catch (@Hidden NullPointerException | @Visible IllegalArgumentException ex) {
+                            return ex;
+                        }
+                        return new java.lang.@Visible String[1];
+                    }
+                }
+            """
+        },
+        main="Client",
+        client="""
+            import java.lang.classfile.*;
+            import java.lang.classfile.attribute.*;
+            import java.util.*;
+            public class Client {
+                static String describe(CodeAttribute code, TypeAnnotation a) {
+                    TypeAnnotation.TargetInfo target = a.targetInfo();
+                    String text = a.annotation().className().stringValue() + target.targetType().name();
+                    if (target instanceof TypeAnnotation.OffsetTarget t) {
+                        text += ":" + (code.codeArray()[code.labelToBci(t.target())] & 255);
+                    } else if (target instanceof TypeAnnotation.TypeArgumentTarget t) {
+                        text += ":" + (code.codeArray()[code.labelToBci(t.target())] & 255) + ":" + t.typeArgumentIndex();
+                    } else if (target instanceof TypeAnnotation.CatchTarget t) {
+                        text += ":" + code.exceptionHandlers().get(t.exceptionTableIndex()).catchType().get().asInternalName();
+                    } else if (target instanceof TypeAnnotation.LocalVarTarget t) {
+                        for (var range : t.table()) {
+                            if (code.labelToBci(range.startLabel()) >= code.labelToBci(range.endLabel())) {
+                                throw new IllegalArgumentException();
+                            }
+                            text += ":" + range.index();
+                        }
+                    }
+                    for (var step : a.targetPath()) {
+                        text += "/" + step.typePathKind().name() + ":" + step.typeArgumentIndex();
+                    }
+                    return text;
+                }
+                public static void main(String[] args) throws Exception {
+                    var file = ClassFile.of().parse(Example.class.getResourceAsStream("Example.class").readAllBytes());
+                    for (var m : file.methods()) {
+                        if (!m.methodName().stringValue().equals("run")
+                                && !m.methodName().stringValue().equals("<init>")) continue;
+                        CodeAttribute code = m.findAttribute(Attributes.code()).get();
+                        var rows = new ArrayList<String>();
+                        var runtime = code.findAttribute(Attributes.runtimeVisibleTypeAnnotations());
+                        if (runtime.isPresent()) {
+                            for (var a : runtime.get().annotations()) rows.add("runtime " + describe(code, a));
+                        }
+                        var hidden = code.findAttribute(Attributes.runtimeInvisibleTypeAnnotations());
+                        if (hidden.isPresent()) {
+                            for (var a : hidden.get().annotations()) rows.add("class " + describe(code, a));
+                        }
+                        Collections.sort(rows);
+                        System.out.println(rows);
+                    }
+                }
+            }
+        """,
+    )
+    yield Case(
+        "annotation-created-types",
+        {
+            "Factory.java": """
+                import java.lang.annotation.*;
+                @Target(ElementType.TYPE_USE) @interface Mark {}
+                class Outer {
+                    class Member<E> {}
+                }
+                class Factory {
+                    Object anonymous = new @Mark Runnable() {
+                        public void run() {}
+                    };
+                    Object member(Outer outer) {
+                        return outer.new @Mark Member<@Mark String>();
+                    }
+                }
+            """
+        },
+        main=None,
+    )
     yield Case(
         "annotation-type-signatures",
         {
@@ -218,7 +351,138 @@ def annotations():
             }
         """,
     )
+    # Include the private backing field, which isn't part of the public API.
+    yield Case(
+        "annotation-record-propagation",
+        {
+            "Implicit.java": """
+                import java.lang.annotation.*;
+                import static java.lang.annotation.ElementType.*;
+                @Retention(RetentionPolicy.RUNTIME)
+                @Target({FIELD,METHOD,PARAMETER,RECORD_COMPONENT,TYPE_USE})
+                @interface Mark { int value(); }
+                @Retention(RetentionPolicy.RUNTIME) @Target(FIELD) @interface F {}
+                @Retention(RetentionPolicy.RUNTIME) @Target(METHOD) @interface M {}
+                @Retention(RetentionPolicy.RUNTIME) @Target(PARAMETER) @interface P {}
+                @Retention(RetentionPolicy.RUNTIME) @Target(RECORD_COMPONENT) @interface R {}
+                @Retention(RetentionPolicy.RUNTIME) @Target(TYPE_USE) @interface T {}
+                @Retention(RetentionPolicy.RUNTIME) @interface Plain {}
+                record Implicit(@Mark(1) @F @M @P @R @T @Plain @Deprecated String s) {}
+                record Compact(@Mark(2) @F @M @P @R @T @Plain String s) {
+                    @Plain Compact {}
+                }
+                record Explicit(@Mark(3) @F @M @P @R @T @Plain String s) {
+                    Explicit(@Mark(4) String s) { this.s = s; }
+                    @Override @Mark(5) public String s() { return s; }
+                }
+            """
+        },
+        main="Client",
+        client="""
+            import java.lang.reflect.*;
+            import java.util.*;
+            public class Client {
+                static void dump(AnnotatedElement e) {
+                    var labels = new ArrayList<String>();
+                    for (var a : e.getDeclaredAnnotations()) labels.add(a.annotationType().getName());
+                    Collections.sort(labels);
+                    System.out.println(labels);
+                    System.out.println(e.getAnnotation(Mark.class).value());
+                }
+                static void inspect(Class<?> type) throws Exception {
+                    var component = type.getRecordComponents()[0];
+                    var field = type.getDeclaredField("s");
+                    var accessor = type.getDeclaredMethod("s");
+                    var parameter = type.getDeclaredConstructor(String.class).getParameters()[0];
+                    dump(component);
+                    dump(component.getAnnotatedType());
+                    dump(field);
+                    dump(field.getAnnotatedType());
+                    dump(accessor);
+                    dump(accessor.getAnnotatedReturnType());
+                    dump(parameter);
+                    dump(parameter.getAnnotatedType());
+                }
+                public static void main(String[] args) throws Exception {
+                    inspect(Implicit.class);
+                    inspect(Compact.class);
+                    inspect(Explicit.class);
+                }
+            }
+        """,
+    )
+    yield Case(
+        "annotation-record-paths",
+        {
+            "Row.java": """
+                import java.lang.annotation.*;
+                @Target(ElementType.TYPE_USE) @interface T {}
+                @Retention(RetentionPolicy.SOURCE) @interface Gone {}
+                @Repeatable(Tags.class) @interface Tag { int value(); }
+                @interface Tags { Tag[] value(); }
+                record Row<E>(int id, @Tag(1) @Tag(2) @Gone java.util.@T List<@T E @T []> names,
+                              @Tag(3) @T int @T ... tail) {}
+                @Target({ElementType.RECORD_COMPONENT, ElementType.TYPE_USE})
+                @interface Prefix {}
+                record Qualified(@Prefix java.lang.String text) {
+                    Qualified(String text) { this.text = text; }
+                    public String text() { return text; }
+                }
+            """
+        },
+        main=None,
+    )
     for name, reason, src in [
+        (
+            "record-target",
+            "annotation.type.not.applicable",
+            "import java.lang.annotation.*; @Target(ElementType.TYPE) @interface A {} record R(@A int n) {}",
+        ),
+        (
+            "record-scope",
+            "type.annotation.inadmissible",
+            "import java.lang.annotation.*; @Target(ElementType.TYPE_USE) @interface A {} record R(@A java.lang.String s) {}",
+        ),
+        (
+            "record-varargs",
+            "varargs.invalid.trustme.anno",
+            "record R(@SafeVarargs int... n) {}",
+        ),
+        (
+            "inferred-local",
+            "annotation.type.not.applicable",
+            "import java.lang.annotation.*; @Target(ElementType.TYPE_USE) @interface A {} class C { void f() { @A var n = 1; } }",
+        ),
+        (
+            "local-dimension",
+            "duplicate.annotation.missing.container",
+            "import java.lang.annotation.*; @Target(ElementType.TYPE_USE) @interface A {} class C { void f() { String @A @A [] s; } }",
+        ),
+        (
+            "new-target",
+            "annotation.type.not.applicable.to.type",
+            "@interface A {} class C { Object o = new @A int[1]; }",
+        ),
+        (
+            "folded-cast",
+            "annotation.type.not.applicable.to.type",
+            "@interface A {} class C { static final int I = (@A int) 1.5; }",
+        ),
+        (
+            "invocation-target",
+            "annotation.type.not.applicable.to.type",
+            "@interface A {} class C { <T> void f() {} void g() { this.<@A String>f(); } }",
+        ),
+        (
+            "catch-target",
+            "annotation.type.not.applicable",
+            "import java.lang.annotation.*; @Target(ElementType.FIELD) @interface A {} class C { void f() { try {} catch (@A RuntimeException ex) {} } }",
+        ),
+        (
+            "package-file",
+            "pkg.annotations.sb.in.package-info.java",
+            "@Deprecated package example;",
+        ),
         (
             "void-return",
             "annotation.type.not.applicable",

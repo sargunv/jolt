@@ -65,29 +65,63 @@ impl<T> std::ops::Index<&str> for Table<'_, T> {
 }
 
 pub(super) struct Symbols<'a> {
+    /// Platform packages exported to this named module, if compiling one.
+    pub readable: Option<&'a crate::modules::Readable>,
     /// Shared by methods compiled recursively for lambdas and anonymous classes.
     pub body_depth: usize,
     pub pending_bounds: Option<Vec<(jolt_syntax::TextSize, Ty)>>,
+    pub headers: Headers,
     pub source: Table<'a, Class>,
     /// Formal types of generic source classes, including the resolved erasure
     /// of dependent bounds such as U extends T where T extends Number.
     pub type_parameters: Table<'a, Vec<Ty>>,
     pub generated: Vec<crate::ClassFile>,
     pub nests: Table<'a, crate::inner::Nest>,
+    pub accessors: HashMap<String, crate::inner::Accessors>,
     /// Anonymous classes can use type variables from the enclosing class
     /// or method that are absent from their own type parameter list.
-    pub anonymous_bases: HashMap<String, Ty>,
+    pub anonymous_scopes: HashMap<String, crate::generics::AnonymousScope>,
+    pub captures: crate::generics::Captures,
     pub path: &'a mut ClassPath,
+}
+
+/// Only populated during supertype resolution. Member types are entered
+/// immediately, but looking past them requires the owner's inheritance edges.
+#[derive(Default)]
+pub(super) struct Headers {
+    pub pending: HashMap<String, HeaderState>,
+    pub dependency: Option<HeaderState>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum HeaderState {
+    Waiting(usize),
+    Active(usize),
+}
+
+impl Headers {
+    fn require(&mut self, owner: &str, qualifier: bool, at: Node<'_>) -> Result<()> {
+        // A superclass or superinterface depends on its qualifying
+        // type too (JLS §8.1.4). Type arguments and bounds do not.
+        if let Some(&state) = self.pending.get(owner)
+            && (qualifier || matches!(state, HeaderState::Waiting(_)))
+        {
+            self.dependency = Some(state);
+            return Err(unsupported(at, "too many forward member-type dependencies"));
+        }
+        Ok(())
+    }
 }
 
 impl Symbols<'_> {
     /// Generated binary names do not enter the source scope of later
     /// top-level classes, even when those classes share the same worker.
     pub(super) fn finish_nest(&mut self, files: &mut Vec<crate::ClassFile>) {
+        self.captures = crate::generics::Captures::default();
         for file in self.generated.drain(..) {
             self.source.local.remove(&file.name);
             self.nests.local.remove(&file.name);
-            self.anonymous_bases.remove(&file.name);
+            self.anonymous_scopes.remove(&file.name);
             files.push(file);
         }
     }
@@ -98,14 +132,24 @@ impl Symbols<'_> {
 #[derive(Clone, Copy)]
 pub(super) enum MethodLookup<'a> {
     Type(&'a str),
+    Enclosing(&'a str),
     Imported(&'a [Resolved]),
 }
 
 impl<'a> MethodLookup<'a> {
     pub(super) fn owner(self, at: Node<'_>) -> Result<&'a str> {
         match self {
-            Self::Type(owner) => Ok(owner),
+            Self::Type(owner) | Self::Enclosing(owner) => Ok(owner),
             Self::Imported(methods) => Ok(&methods.first().at(at)?.owner),
+        }
+    }
+
+    /// An unqualified invocation inherited by a lexically enclosing
+    /// subclass has that subclass's protected access (JLS §6.6.2.1).
+    pub(super) fn caller(self, current: &'a str) -> &'a str {
+        match self {
+            Self::Enclosing(owner) => owner,
+            _ => current,
         }
     }
 }
@@ -192,6 +236,18 @@ impl Symbols<'_> {
             .ok_or_else(|| error(at, format!("cannot find class {name}")))
     }
 
+    fn member_owner(&mut self, owner: &str, name: &str, at: Node<'_>) -> Result<Option<&Class>> {
+        if self.headers.pending.contains_key(owner)
+            && !self.source[owner]
+                .member_types
+                .iter()
+                .any(|(n, _)| n == name)
+        {
+            self.headers.require(owner, false, at)?;
+        }
+        self.lookup(owner, at)
+    }
+
     /// Look up member types along each inheritance path, stopping at
     /// the first declaration on each path (JLS §§8.5, 9.5).
     pub(super) fn member_type_name(
@@ -200,7 +256,7 @@ impl Symbols<'_> {
         name: &str,
         at: Node<'_>,
     ) -> Result<Option<String>> {
-        let Some(class) = self.lookup(owner, at)? else {
+        let Some(class) = self.member_owner(owner, name, at)? else {
             return Ok(None);
         };
         if let Some((_, member)) = class.member_types.iter().find(|(n, _)| n == name) {
@@ -226,7 +282,9 @@ impl Symbols<'_> {
             if parent == "java/lang/Object" || !seen.insert(parent.clone()) {
                 continue;
             }
-            let class = self.get(&parent, at)?;
+            let class = self
+                .member_owner(&parent, name, at)?
+                .ok_or_else(|| error(at, format!("cannot find class {parent}")))?;
             if let Some((_, nested)) = class.member_types.iter().find(|(n, _)| n == name) {
                 let nested = nested.clone();
                 let flags = self.get(&nested, at)?.access;
@@ -276,6 +334,11 @@ impl Symbols<'_> {
             .chain([name.len()])
         {
             let next = if let Some(binary) = &owner {
+                if !self.headers.pending.is_empty()
+                    && at.parent().and_then(j::TypeList::cast).is_some()
+                {
+                    self.headers.require(binary, true, at)?;
+                }
                 let Some(member) = self.member_type_name(binary, &name[start..end], at)? else {
                     return Ok(None);
                 };
@@ -298,6 +361,15 @@ impl Symbols<'_> {
         candidate: &str,
         at: Node<'_>,
     ) -> Result<()> {
+        if let Some(exports) = self.readable
+            && !self.source.contains_key(candidate)
+            && !exports.packages.contains(package(candidate))
+        {
+            return Err(error(
+                at,
+                format!("package of {candidate} is not visible to this module"),
+            ));
+        }
         let visibility = self.get(candidate, at)?.access;
         if visibility & access::PRIVATE != 0
             && !unit.classes.iter().any(|h| {
@@ -665,8 +737,16 @@ impl Symbols<'_> {
         if from.widens_to(to) {
             return Ok(true);
         }
+        if let Ty::Variable(name, _) = to
+            && let Some(lower) = self.captures.lower_bounds.get(name).cloned()
+        {
+            return self.widening(from, &lower, at, unchecked);
+        }
         match (from, to) {
             (Ty::Null, _) => Ok(to.kind() == Kind::Ref),
+            (Ty::Variable(f, from), Ty::Variable(t, to)) if from == to => {
+                crate::generics::variable_subtype(f, t, at)
+            }
             (_, Ty::Class(t)) if t == "java/lang/Object" => Ok(from.kind() == Kind::Ref),
             (
                 Ty::Class(f) | Ty::Applied(f, _) | Ty::Inner(f, _) | Ty::Variable(_, f),
@@ -702,7 +782,7 @@ impl Symbols<'_> {
                     && from
                         .arguments()
                         .iter()
-                        .any(|arg| matches!(arg, Ty::Wildcard | Ty::Extends(_)))
+                        .any(|arg| matches!(arg, Ty::Wildcard | Ty::Extends(_) | Ty::Super(_)))
                 {
                     let mut captured = from.clone();
                     self.capture_arguments(std::slice::from_mut(&mut captured), at)?;
@@ -773,6 +853,18 @@ impl Symbols<'_> {
             return Ok(true);
         }
         if flags & access::PROTECTED != 0 {
+            // JLS §6.6.2.2. Outside the package, a protected constructor
+            // can be called by super(...) or by an anonymous subclass.
+            // Filter ordinary new and constructor references before ranking
+            // overloads so an applicable public overload can still win.
+            if r.member.name == "<init>" {
+                if let Some(creation) = j::ObjectCreationExpression::cast(at) {
+                    return Ok(creation.body().is_some());
+                }
+                if j::MethodReferenceExpression::cast(at).is_some() {
+                    return Ok(false);
+                }
+            }
             return self.hierarchy(caller, at, |c| c.name == r.owner);
         }
         Ok(false)
@@ -897,6 +989,7 @@ impl Symbols<'_> {
     ) -> Result<Option<Ty>> {
         let owner = lookup.owner(at)?;
         let index = prior.len();
+        let site = crate::generics::Inference { prior, ..site };
         let mut target = None;
         for candidate in self.candidates(lookup, name, at)? {
             let (params, _) =
@@ -960,6 +1053,22 @@ impl Symbols<'_> {
         if !self.applicable(&left.params, &right.params, Phase::Strict, at)? {
             return Ok(false);
         }
+        if left.params == right.params && left.spread.is_none() && right.spread.is_none() {
+            let a = &left.method;
+            let b = &right.method;
+            // Distinct overloads on one class can acquire identical parameter
+            // types on substitution. Neither overrides the other.
+            if a.owner == b.owner
+                && crate::validate::key(&a.member) != crate::validate::key(&b.member)
+            {
+                return Ok(false);
+            }
+            // Among override-equivalent abstract methods prefer a covariant
+            // return, independent of the order of the superinterfaces.
+            if a.member.access & b.member.access & access::ABSTRACT != 0 && left.ret != right.ret {
+                return self.assignable(&left.ret, &right.ret, at);
+            }
+        }
         if let (Some((_, a)), Some((_, b))) = (&left.spread, &right.spread) {
             return Ok(self.assignable(a, b, at)?
                 && (a != b
@@ -978,7 +1087,17 @@ impl Symbols<'_> {
         args: &[Ty],
         at: Node<'_>,
     ) -> Result<Call> {
-        self.overload(caller, MethodLookup::Type(owner), name, args, at)
+        self.overload(
+            caller,
+            MethodLookup::Type(owner),
+            name,
+            Invocation {
+                args,
+                receiver: &[],
+                first: Phase::Strict,
+            },
+            at,
+        )
     }
 
     pub(super) fn method_visible_on(owner: &str, class: &Class, m: &Member) -> bool {
@@ -995,7 +1114,7 @@ impl Symbols<'_> {
         at: Node<'_>,
     ) -> Result<Vec<Resolved>> {
         let owner = match lookup {
-            MethodLookup::Type(owner) => owner,
+            MethodLookup::Type(owner) | MethodLookup::Enclosing(owner) => owner,
             MethodLookup::Imported(methods) => return Ok(methods.to_vec()),
         };
         let mut candidates = Vec::new();
@@ -1038,39 +1157,43 @@ impl Symbols<'_> {
         caller: &str,
         lookup: MethodLookup<'_>,
         name: &str,
-        args: &[Ty],
+        invocation: Invocation<'_>,
         at: Node<'_>,
     ) -> Result<Call> {
+        let Invocation {
+            args,
+            receiver,
+            first,
+        } = invocation;
         let owner = lookup.owner(at)?;
         let imported = matches!(lookup, MethodLookup::Imported(_));
         let candidates = self.candidates(lookup, name, at)?;
         let overloaded = candidates.len() > 1;
         let mut choices = vec![];
         for candidate in candidates {
-            if !self.accessible(caller, &candidate, at)? {
+            if !self.accessible(lookup.caller(caller), &candidate, at)? {
                 continue;
             }
             let (mut params, ret) =
                 self.source_parameters(owner, name, &candidate.member.descriptor, at)?;
-            if overloaded && let Some(sig) = candidate.member.signature.as_deref() {
-                crate::generics::closed_parameters(sig, &mut params);
+            if overloaded && !params.is_empty() && candidate.member.signature.is_some() {
+                self.closed_parameters(owner, receiver, &candidate, &mut params, at)?;
             }
-            if !imported && params == args {
-                return Ok(Call {
-                    method: candidate,
-                    params,
-                    ret,
-                    spread: None,
-                });
-            }
-            choices.push(Call {
+            let choice = Call {
                 method: candidate,
                 params,
                 ret,
                 spread: None,
-            });
+            };
+            if !overloaded && choice.params == args {
+                return Ok(choice);
+            }
+            choices.push(choice);
         }
         for phase in [Phase::Strict, Phase::Loose, Phase::Varargs] {
+            if phase < first {
+                continue;
+            }
             let mut best = None;
             for (index, choice) in choices.iter_mut().enumerate() {
                 if phase == Phase::Varargs && !choice.expand(args.len()) {
@@ -1126,6 +1249,15 @@ pub(super) enum Phase {
     Strict,
     Loose,
     Varargs,
+}
+
+/// Actual types after argument attribution. A mixed poly conditional may
+/// already require loose invocation before overload selection.
+#[derive(Clone, Copy)]
+pub(super) struct Invocation<'a> {
+    pub args: &'a [Ty],
+    pub receiver: &'a [Ty],
+    pub first: Phase,
 }
 
 pub(super) struct Call {

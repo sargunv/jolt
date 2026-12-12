@@ -86,6 +86,18 @@ LIBRARIES = {
         "org.antlr:antlr4-runtime:4.13.2",
         "4100b1df2f38152d8502e89195b94654d9aa22f5b6c47aca7b6a7f3194b5fbb0",
     ),
+    "snakeyaml": Library(
+        "org.yaml:snakeyaml:2.4",
+        "0a3c537e86cbb13a9a31ab138c13cee0b2c2cedc17dba38e0dc1f24a2053d8af",
+    ),
+    "gson": Library(
+        "com.google.code.gson:gson:2.10.1",
+        "eee1cc5c1f4267ee194cc245777e68084738ef390acd763354ce0ff6bfb7bcc1",
+    ),
+    "javapoet": Library(
+        "com.squareup:javapoet:1.13.0",
+        "d1699067787846453fdcc104aeba3946f070fb2c167cfb3445838e4c86bb1f11",
+    ),
     "jopt-simple": Library(
         "net.sf.jopt-simple:jopt-simple:5.0.4",
         "06b283801a5a94ef697b7f2c79a048c4e2f848b3daddda61cab74d882bdd97a5",

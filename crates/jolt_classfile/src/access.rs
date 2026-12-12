@@ -18,3 +18,10 @@ pub const STRICT: u16 = 0x0800;
 pub const SYNTHETIC: u16 = 0x1000;
 pub const ANNOTATION: u16 = 0x2000;
 pub const ENUM: u16 = 0x4000;
+
+// Module descriptors and directives (JVMS §4.7.25).
+pub const MODULE: u16 = 0x8000;
+pub const MANDATED: u16 = 0x8000;
+pub const OPEN: u16 = 0x0020;
+pub const TRANSITIVE: u16 = 0x0020;
+pub const STATIC_PHASE: u16 = 0x0040;

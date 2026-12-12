@@ -60,6 +60,33 @@ mise exec -- java -Xverify:all -cp out/app:out/lib Client
 The client prints `42` and `0`. The zero multiplier guard returns before
 evaluating a null operand. On Windows use `"out/app;out/lib"` for the classpath.
 
+## Compile a named module
+
+Include one `module-info.java` alongside the sources in their named packages.
+For example, add this file to the `demo.Main` example.
+
+```java
+module example {
+  exports demo;
+}
+```
+
+```sh
+mise run jolt compile -d out/module module-info.java Main.java
+mise exec -- java -Xverify:all --module-path out/module -m example/demo.Main Java
+```
+
+Jolt reads dependencies from the JDK image or JMODs. The module graph includes
+`java.base`, each required platform module and their transitive requirements. An
+explicit `import module` makes exported types available by simple name. Ordinary
+on-demand imports take precedence. Compact source files implicitly import
+`java.base`.
+
+Jolt emits `requires`, `exports`, `opens`, `uses` and `provides` directives. The
+JVM uses the order of providers in a `provides` directive during service
+discovery. Dependencies on application modules, module annotations and compiling
+several named modules together are outside the supported subset.
+
 ## How a batch compiles
 
 1. **Parse.** `jolt_compiler::compile` keeps the source and parse buffers alive
@@ -133,6 +160,13 @@ method references to select a target before emitting code. A candidate check
 cannot capture a local or evaluate a receiver. Some combinations of inexact
 references and generic methods still lack a unique inferred target.
 
+A generic call uses the receiver's inherited type arguments and constraints from
+the arguments and result context. Capture conversion keeps separate upper and
+lower bounds for wildcard arguments. The compiler discards fresh captures after
+each nest. Conditional expressions in an assignment or invocation context can
+pass the target type to both branches. A generic call returning a boxed number
+can then keep a null result without an implicit unboxing step.
+
 Checked exceptions flow through each try body and its resource cleanup. Catch
 clauses consume matching exceptions in order. Rethrowing an effectively final
 catch parameter preserves the set of exceptions that can reach that handler. An
@@ -140,13 +174,18 @@ abrupt exit from a finally block can supersede an earlier throw, return or jump.
 Inference for generic throws clauses is incomplete when several functional
 arguments constrain the same type variables.
 
-Anonymous subclasses of inner classes, some combinations of enclosing generic
-types and deeply nested declarations remain unsupported.
+Records support implicit, compact and explicit canonical constructors. Other
+constructors must delegate. A component's declaration annotations propagate to
+generated fields, accessors and constructor parameters according to their
+targets. Explicit members carry their own annotations.
 
-Generic records support implicit and compact constructors. Explicit canonical
-constructors and annotated components are unsupported. Other gaps include module
-declarations, annotation processing, type annotations inside method bodies, and
-parts of generic inference, overload resolution and flow analysis.
+Type annotations in method bodies can describe casts, `instanceof` tests, object
+and array creation, explicit method type arguments, catch parameters, local
+variables and resources. Assembly resolves instruction offsets, handler indices
+and local variable ranges after laying out the code. Annotated method
+references, some combinations of nested declarations, local classes and
+annotation processing remain unsupported. Generic inference, overload resolution
+and flow analysis are incomplete.
 
 Sealed types, type and record patterns, guards and switch exhaustiveness work
 for common cases. Exhaustiveness is incomplete for nested record patterns and
@@ -166,7 +205,7 @@ expected source location without writing classes.
 `mise run compiler:oracle --suite all --count 512` includes pinned third-party
 sources. The harness verifies imported classes without executing their
 application code. A separate `mise run compiler:clients` suite runs local
-clients against ten pinned third-party libraries built from source. Each
+clients against thirteen pinned third-party libraries built from source. Each
 compiler builds the client against both versions of the library. All four
 combinations must produce the same output as the javac-only build. The
 [OpenJDK compiler test sweep](https://github.com/sargunv/jolt/blob/main/tools/compiler/langtools.md)

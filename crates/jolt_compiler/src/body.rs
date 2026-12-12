@@ -5,7 +5,7 @@ use crate::{
     control::{Control, intersect},
     declarations::{Declaration, Finals, Implementation, Initializer, Method},
     error, feature, item,
-    symbols::{Symbols, dimensions},
+    symbols::{Phase, Symbols, dimensions},
     types::Ty,
     unsupported,
 };
@@ -28,6 +28,13 @@ impl Assignment {
             *self = Self::Maybe;
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ConditionalContext<'a> {
+    Standalone,
+    Assignment(&'a Ty),
+    Argument(Option<&'a Ty>),
 }
 
 pub(super) struct Local<'s> {
@@ -109,7 +116,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         let falls = match method.body {
             Implementation::Constructor(block) => b.constructor(block)?,
             Implementation::StaticInit => {
-                if class.header.flags & access::ENUM != 0 {
+                if class.header.flags & access::ENUM != 0 && class.anonymous.is_none() {
                     crate::enums::initialize(&mut b)?;
                 }
                 b.initialize(true)?;
@@ -218,13 +225,39 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             .into_iter()
             .flat_map(j::ConstructorBodyEntryList::items)
             .peekable();
+        // A delegating constructor may validate or transform its arguments
+        // before this(...) (JLS §8.8.7). Its prologue shares the scope of
+        // the epilogue, but cannot use the uninitialized receiver.
+        if self.class.parent == crate::records::RECORD
+            && block
+                .and_then(j::ConstructorBody::entries)
+                .is_some_and(|list| {
+                    list.items()
+                        .any(|e| matches!(e, j::ConstructorBodyEntry::ConstructorInvocation(_)))
+                })
+        {
+            self.before_super = true;
+            while let Some(j::ConstructorBodyEntry::BlockStatement(stmt)) = entries.peek().copied()
+            {
+                entries.next();
+                if !self.block_statement(stmt, true)? {
+                    return Err(error(
+                        stmt.syntax(),
+                        "constructor invocation is unreachable",
+                    ));
+                }
+            }
+        }
         let mut args = None;
+        let mut invocation_site = self.method.node;
         let mut qualifier = None;
         let mut delegates = false;
         if let Some(j::ConstructorBodyEntry::ConstructorInvocation(invocation)) =
             entries.peek().copied()
         {
             qualifier = invocation.qualifier();
+            invocation_site = invocation.syntax();
+            self.annotate_invocation(invocation.type_arguments())?;
             delegates = j::lexical_text(invocation.target().at(invocation.syntax())?) == "this";
             if delegates && qualifier.is_some() {
                 return Err(error(
@@ -252,7 +285,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             self.code.load(Kind::Ref, 1);
             self.code.load(Kind::Int, 2);
             if delegates {
-                self.construct(owner, args, self.method.node)?;
+                self.construct(owner, args, invocation_site)?;
             } else {
                 self.code
                     .invoke(Invoke::Special, owner, "<init>", "(Ljava/lang/String;I)V");
@@ -263,7 +296,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             } else {
                 self.implicit_outer(owner, true, self.method.node)?;
             }
-            self.construct(owner, args, self.method.node)?;
+            self.construct(owner, args, invocation_site)?;
         }
         self.before_super = false;
         if delegates {
@@ -323,6 +356,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
 
     pub(super) fn block(&mut self, block: j::Block<'s>) -> Result<bool> {
         let start = self.locals.len();
+        let first = self.next_slot;
         let mut falls = true;
         for s in block
             .statements()
@@ -331,6 +365,14 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             .filter_map(item)
         {
             falls = self.block_statement(s, falls)?;
+        }
+        // Top-level locals also cover an implicit return emitted by compile().
+        if !block
+            .syntax()
+            .parent()
+            .is_some_and(|n| n.id() == self.method.node.id())
+        {
+            self.code.end_locals(first);
         }
         self.locals.truncate(start);
         Ok(falls)
@@ -364,13 +406,23 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
 
     fn local(&mut self, decl: j::LocalVariableDeclaration<'s>) -> Result<()> {
         let at = decl.syntax();
-        let is_final = self.local_modifiers(decl.modifiers())?;
-        let declared = match decl.r#type().at(at)? {
-            j::LocalVariableType::Type(ty) => Some(self.symbols.ty(self.class.unit, ty)?),
+        let is_final = crate::declarations::final_modifier(decl.modifiers())?;
+        let source = match decl.r#type().at(at)? {
+            j::LocalVariableType::Type(t) => Some(t),
             j::LocalVariableType::Token(_) => None,
         };
+        let declared = source
+            .map(|ty| self.symbols.ty(self.class.unit, ty))
+            .transpose()?;
         for v in decl.declarators().at(at)?.elements().filter_map(item) {
             let name = self.class.unit.text(v.name().at(at)?);
+            self.annotate_variable(
+                at,
+                decl.modifiers(),
+                source,
+                v.dimensions(),
+                jolt_classfile::TypeTarget::Local(self.next_slot),
+            )?;
             if let Some(base) = &declared {
                 let ty = base.clone().array(dimensions(v.dimensions()), at)?;
                 let slot = self.declare(name, ty.clone(), is_final, false, at)?;
@@ -441,6 +493,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                     }
                 };
                 let start = self.locals.len();
+                let first = self.next_slot;
                 if let Some(init) = form.initializer().and_then(j::ForInitializer::value) {
                     match init {
                         j::ForInitializerValue::LocalVariableDeclaration(d) => self.local(d)?,
@@ -455,6 +508,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                     form.body().at(at)?,
                     form.update().and_then(j::ForUpdate::expressions),
                 )?;
+                self.code.end_locals(first);
                 self.locals.drain(start..init_end);
                 Ok(falls)
             }
@@ -482,7 +536,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         if !always {
             let holder = self.class.assertions.get_or_init(|| {
                 if self.class.header.flags & access::INTERFACE != 0 {
-                    self.class.next_anonymous_name()
+                    self.class.anonymous_name(None)
                 } else {
                     self.class.name.clone()
                 }
@@ -781,7 +835,18 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         }
         element.adapt(&ty, &mut self.code);
         let before = self.assigned();
-        let is_final = self.local_modifiers(var.modifiers())?;
+        let is_final = crate::declarations::final_modifier(var.modifiers())?;
+        let source = match var.r#type().at(at)? {
+            j::EnhancedForVariableType::Type(t) => Some(t),
+            j::EnhancedForVariableType::Token(_) => None,
+        };
+        self.annotate_variable(
+            var.syntax(),
+            var.modifiers(),
+            source,
+            var.dimensions(),
+            jolt_classfile::TypeTarget::Local(self.next_slot),
+        )?;
         let kind = ty.kind();
         let slot = self.declare(
             self.class.unit.text(var.name().at(at)?),
@@ -803,6 +868,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             self.code.goto(top);
         }
         self.code.bind(exit);
+        self.code.end_locals(slot);
         self.locals.pop();
         self.restore(&before);
         if let Some(breaks) = state.breaks {
@@ -1055,8 +1121,13 @@ impl<'s> Body<'s, '_, '_> {
     pub(super) fn conditional(
         &mut self,
         c: j::ConditionalExpression<'s>,
-        target: Option<&Ty>,
-    ) -> Result<Ty> {
+        context: ConditionalContext<'_>,
+    ) -> Result<(Ty, Phase)> {
+        let target = match context {
+            ConditionalContext::Standalone => None,
+            ConditionalContext::Assignment(ty) => Some(ty),
+            ConditionalContext::Argument(ty) => ty,
+        };
         let at = c.syntax();
         // The shared parser can represent an assignment in either arm.
         // Only the middle operand admits an unparenthesized assignment
@@ -1069,35 +1140,50 @@ impl<'s> Body<'s, '_, '_> {
         let otherwise = self.code.label();
         let done = self.code.label();
         let negative = self.condition(c.condition().at(at)?, false, otherwise)?;
-        let yes = self.arm(c.then_expression().at(at)?, target)?;
+        let yes = self.operand(c.then_expression().at(at)?, target)?;
         self.locals.truncate(base);
         let after = self.assigned();
         self.follow(negative);
         let outer = std::mem::take(&mut self.code);
-        let no = self.arm(alternative, target)?;
+        let no = self.operand(alternative, target)?;
         let fragment = std::mem::replace(&mut self.code, outer);
         self.locals.truncate(base);
         self.merge(&after);
-        let ty = self.join_type(&yes, &no, at)?;
-        if ty == Ty::Void {
+        let generic = yes.generic_result || no.generic_result;
+        let (yes, no) = (yes.ty, no.ty);
+        if yes == Ty::Void || no == Ty::Void {
             return Err(error(at, "void conditional expression"));
         }
+        let primitive_arm = (yes.kind() == Kind::Ref) != (no.kind() == Kind::Ref);
+        let mut phase = Phase::Strict;
+        let ty = if generic && primitive_arm && !matches!(context, ConditionalContext::Standalone) {
+            // One arm must box or unbox for every possible target. Strict
+            // invocation cannot choose an overload from just one arm.
+            phase = Phase::Loose;
+            let boxed = |ty: &Ty| {
+                ty.wrapper()
+                    .map_or_else(|| ty.clone(), |w| Ty::Class(w.into()))
+            };
+            self.join_reference(&boxed(&yes), &boxed(&no), at)?
+        } else if let Some(target) = target
+            && target.kind() == Kind::Ref
+            && !primitive_arm
+            && yes.kind() == Kind::Ref
+            && self.symbols.convertible(&yes, target, at)?
+            && self.symbols.convertible(&no, target, at)?
+            && (generic || yes.primitive().is_none() || no.primitive().is_none())
+        {
+            target.clone()
+        } else {
+            self.join_type(&yes, &no, at)?
+        };
         yes.adapt(&ty, &mut self.code);
         self.code.goto(done);
         self.code.bind(otherwise);
         self.code.append(fragment);
         no.adapt(&ty, &mut self.code);
         self.bind_result(done, &ty);
-        Ok(ty)
-    }
-
-    fn arm(&mut self, expr: j::Expression<'s>, target: Option<&Ty>) -> Result<Ty> {
-        if let Some(ty) = target {
-            self.expect(expr, ty)?;
-            Ok(ty.clone())
-        } else {
-            self.expr(expr)
-        }
+        Ok((ty, phase))
     }
 
     pub(super) fn boolean_value(&mut self, expr: j::Expression<'s>) -> Result<Ty> {

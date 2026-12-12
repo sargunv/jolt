@@ -255,7 +255,10 @@ impl<'s> Body<'s, '_, '_> {
             self.code.goto(label);
         } else {
             match transfer {
-                Transfer::Return => self.code.return_value(self.method.ret.kind()),
+                Transfer::Return => {
+                    self.finals.complete_edge(&assigned, at)?;
+                    self.code.return_value(self.method.ret.kind());
+                }
                 Transfer::Jump {
                     target,
                     is_continue,
@@ -279,6 +282,9 @@ impl<'s> Body<'s, '_, '_> {
         if j::CompactConstructorDeclaration::cast(self.method.node).is_some() {
             return Err(error(at, "return in compact constructor"));
         }
+        if self.before_super {
+            return Err(error(at, "cannot return before constructor invocation"));
+        }
         if !self.control.expressions.is_empty() {
             return Err(error(at, "return inside switch expression"));
         }
@@ -287,8 +293,9 @@ impl<'s> Body<'s, '_, '_> {
             (None, _) | (_, Ty::Void) => return Err(error(at, "incompatible return value")),
             (Some(expr), ret) => self.expect(expr, ret)?,
         }
-        self.finals.complete(at)?;
-        self.transfer(Transfer::Return, Vec::new(), at)?;
+        // A finally block may still initialize blank final fields, or
+        // discard the return. Check only paths that reach the actual exit.
+        self.transfer(Transfer::Return, self.finals.assigned.clone(), at)?;
         Ok(false)
     }
 
@@ -378,7 +385,9 @@ impl<'s> Body<'s, '_, '_> {
         }
         let before = self.assigned();
         let locals = self.locals.len();
+        let first = self.next_slot;
         let falls = self.switch_entries(entries, expression, &before, exit)?;
+        self.code.end_locals(first);
         self.locals.truncate(locals);
         if expression {
             if falls {
@@ -834,6 +843,7 @@ impl<'s> Body<'s, '_, '_> {
     ) -> Result<bool> {
         let node = clause.syntax();
         let target = self.code.label();
+        self.annotate_catch(clause.parameter().at(node)?)?;
         for handler in alternatives {
             if !handler.used {
                 return Err(error(node, "exception never thrown by try body"));
@@ -843,7 +853,8 @@ impl<'s> Body<'s, '_, '_> {
         }
         self.bind_result(target, &ty);
         let param = clause.parameter().at(node)?;
-        let is_final = self.local_modifiers(param.modifiers())? || alternatives.len() > 1;
+        let is_final =
+            crate::declarations::final_modifier(param.modifiers())? || alternatives.len() > 1;
         let slot = self.declare(
             self.class.unit.text(param.name().at(node)?),
             ty,
@@ -1010,6 +1021,7 @@ impl<'s> Body<'s, '_, '_> {
                 self.code.goto(done);
             }
             self.finally(Cleanup::Resource(slot), start, done, falls, at)?;
+            self.code.end_locals(slot);
         }
         self.locals.truncate(keep);
         Ok(falls)
@@ -1019,7 +1031,18 @@ impl<'s> Body<'s, '_, '_> {
         let at = resource.syntax();
         let (ty, slot) = match resource.value().at(at)? {
             j::ResourceValueSyntax::ResourceVariableDeclaration(v) => {
-                self.local_modifiers(v.modifiers())?;
+                crate::declarations::final_modifier(v.modifiers())?;
+                let source = match v.r#type().at(at)? {
+                    j::ResourceVariableType::Type(t) => Some(t),
+                    j::ResourceVariableType::Token(_) => None,
+                };
+                self.annotate_variable(
+                    v.syntax(),
+                    v.modifiers(),
+                    source,
+                    v.dimensions(),
+                    jolt_classfile::TypeTarget::Resource(self.next_slot),
+                )?;
                 let name = self.class.unit.text(v.name().at(at)?);
                 let init = v.initializer().at(at)?;
                 match v.r#type().at(at)? {

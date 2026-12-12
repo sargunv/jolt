@@ -43,6 +43,12 @@ class files and failure report under `target/compiler-oracle/`.
   (Apache-2.0),
   [ANTLR runtime 4.13.2](https://repo.maven.apache.org/maven2/org/antlr/antlr4-runtime/4.13.2/)
   (BSD-3-Clause),
+  [JavaPoet 1.13.0](https://repo.maven.apache.org/maven2/com/squareup/javapoet/1.13.0/)
+  (Apache-2.0),
+  [SnakeYAML 2.4](https://repo.maven.apache.org/maven2/org/yaml/snakeyaml/2.4/)
+  (Apache-2.0),
+  [Gson 2.10.1](https://repo.maven.apache.org/maven2/com/google/code/gson/gson/2.10.1/)
+  (Apache-2.0),
   [jopt-simple 5.0.4](https://repo.maven.apache.org/maven2/net/sf/jopt-simple/jopt-simple/5.0.4/)
   (MIT),
   [lz4-java 1.8.0](https://repo.maven.apache.org/maven2/org/lz4/lz4-java/1.8.0/)
@@ -101,9 +107,19 @@ package-private synthetic static accessors named `access$` followed by digits.
 For example, javac can generate one for a qualified superclass field update.
 Bridge methods and source-declared methods with similar names remain in the
 comparison. The inspector compares type annotation targets and paths in class,
-field and method signatures. Type annotations inside code, debug tables, private
-implementation details and bytecode identity are outside the comparison. Only
-local and generated test programs run a main method. Both runs must exit
+field and method signatures. Debug tables, private implementation details, type
+annotations inside code and bytecode identity are outside the general
+comparison. The `annotation-code` case uses a separate Java Class-File API
+client to check code annotations, including retention, type paths, opcodes,
+catch targets and local ranges.
+
+The inspector reads `module-info.class` with `ModuleDescriptor.read`. It
+compares the module name and flags, versions, dependencies, exports, opens, uses
+and ordered service providers. A local main specified as `module/class` runs on
+the module path with full JVM verification. The `module-service` case exercises
+discovery through both a constructor and a provider factory.
+
+Only local and generated test programs run a main method. Both runs must exit
 successfully and produce identical stdout and stderr bytes. Assertion probes run
 twice, once with the JVM defaults and once with `-ea`.
 
@@ -121,18 +137,19 @@ mise run compiler:clients
 mise exec -- python tools/compiler/clients.py --case 'commons-*' --jolt target/release/jolt
 ```
 
-This separate suite **runs code from ten pinned third-party libraries**. Each
-[local client](clients/) exercises a library built from its sources JAR. The
-harness builds and runs the client with all four pairings of javac and Jolt as
-the library and client compilers. It checks class APIs, JVM verification, exit
-status, stdout and stderr against the javac-only pairing. Failures retain their
-sources, classes and report under `target/compiler-clients/`.
+This separate suite **runs code from thirteen pinned third-party libraries**.
+Each [local client](clients/) exercises a library built from its sources JAR.
+The harness builds and runs the client with all four pairings of javac and Jolt
+as the library and client compilers. It checks class APIs, JVM verification,
+exit status, stdout and stderr against the javac-only pairing. Failures retain
+their sources, classes and report under `target/compiler-clients/`.
 
-The clients cover ANTLR token streams, parse trees and rewriting, JSON-java and
-minimal-json parsing, RE2/J matching, Murmur hashing, Commons Codec, CSV and
-CLI, jopt-simple and SLF4J message formatting. No upstream test suites or build
-scripts run. The `library` and `all` oracle suites keep third-party classes
-uninitialized.
+The clients cover JavaPoet source generation, Gson record serialization,
+SnakeYAML aliases and round trips, ANTLR token streams, parse trees and
+rewriting, JSON-java and minimal-json parsing, RE2/J matching, Murmur hashing,
+Commons Codec, CSV and CLI, jopt-simple and SLF4J message formatting. No
+upstream test suites or build scripts run. The `library` and `all` oracle suites
+keep third-party classes uninitialized.
 
 ## Sweeping Spring sources
 

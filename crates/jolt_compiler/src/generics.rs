@@ -90,6 +90,20 @@ impl Ty {
 
 type Variables<'a> = Vec<(&'a str, Vec<Ty>)>;
 
+/// A capture has a fresh identity at every use, even for two reads of
+/// the same receiver (JLS §5.1.10). Only lower-bounded captures need
+/// extra storage. Their erasure governs reads and the lower bound writes.
+#[derive(Default)]
+pub(super) struct Captures {
+    next: usize,
+    pub lower_bounds: HashMap<String, Ty>,
+}
+
+pub(super) struct AnonymousScope {
+    base: Ty,
+    variables: HashMap<String, Ty>,
+}
+
 // The grammar is self-delimiting. Bound nesting independently of source
 // parser depth since signatures may originate in third-party JARs.
 struct Signature<'a> {
@@ -98,10 +112,10 @@ struct Signature<'a> {
     mode: ReadMode,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 enum ReadMode {
     Infer,
-    SkipLowerBounds,
+    Constraints(Vec<(String, Ty)>),
     Closed,
     Ground { dependent: bool },
 }
@@ -211,16 +225,30 @@ impl<'a> Signature<'a> {
         }
         let (tag, rest) = self.rest.split_at_checked(1)?;
         self.rest = rest;
-        let hint = if self.mode == ReadMode::SkipLowerBounds && tag == "+" {
-            None
-        } else {
-            hint
+        let hint = match (&mut self.mode, tag, hint) {
+            (ReadMode::Constraints(_), "+", _) => None,
+            (ReadMode::Constraints(upper), "-", Some(arg)) if self.rest.starts_with('T') => {
+                let (name, _) = self.rest[1..].split_once(';')?;
+                upper.push((name.into(), arg.clone()));
+                None
+            }
+            _ => hint,
         };
         let ty = match tag {
             "*" => Ty::Wildcard,
             "+" => Ty::Extends(Box::new(self.read(hint, depth + 1)?)),
-            "-" => Ty::Super(Box::new(self.read(hint, depth + 1)?)),
-            "T" if self.mode == ReadMode::Closed => return None,
+            "-" => {
+                let lower = self.read(hint, depth + 1)?;
+                Ty::Super(match lower {
+                    Ty::Extends(upper) => upper,
+                    other => Box::new(other),
+                })
+            }
+            "T" if self.mode == ReadMode::Closed => {
+                let (name, rest) = self.rest.split_once(';')?;
+                self.rest = rest;
+                self.bindings.get(name)?.clone()
+            }
             "T" => {
                 if let ReadMode::Ground { dependent } = &mut self.mode {
                     *dependent = true;
@@ -270,25 +298,60 @@ impl<'a> Signature<'a> {
     }
 }
 
-/// A concrete parameterized formal constrains overload selection before
-/// erasure. Keep the descriptor types where method or receiver variables
-/// still require inference, which runs after selection.
-pub(super) fn closed_parameters(signature: &str, params: &mut [Ty]) {
-    let Some((inputs, _)) = signature.strip_prefix('(').and_then(|s| s.split_once(')')) else {
-        return;
-    };
-    if !inputs.contains('<') {
-        return;
-    }
-    let mut input = Signature::new(inputs);
-    input.mode = ReadMode::Closed;
-    for param in params {
-        let Some(formal) = input.read(None, 0) else {
-            break;
+impl Symbols<'_> {
+    /// Overload selection sees the class's actual type arguments before
+    /// erasure (§15.12.2). Method variables still need inference and are
+    /// handled when specializing the chosen method.
+    pub(super) fn closed_parameters(
+        &mut self,
+        owner: &str,
+        receiver: &[Ty],
+        candidate: &crate::symbols::Resolved,
+        params: &mut [Ty],
+        at: Node<'_>,
+    ) -> Result<()> {
+        let Some(inputs) = candidate
+            .member
+            .signature
+            .as_deref()
+            .and_then(|s| s.strip_prefix('('))
+            .and_then(|s| s.split_once(')'))
+            .map(|(params, _)| params)
+        else {
+            return Ok(());
         };
-        if formal != *param && formal.descriptor() == param.descriptor() {
+        let mut input = Signature::new(inputs);
+        input.mode = ReadMode::Closed;
+        if inputs.contains('T') && candidate.member.access & jolt_classfile::access::STATIC == 0 {
+            let inherited;
+            let args = if candidate.owner == owner {
+                receiver
+            } else {
+                inherited = self.supertype_arguments(
+                    &Ty::Applied(owner.to_owned(), receiver.to_vec()),
+                    &candidate.owner,
+                    at,
+                )?;
+                &inherited
+            };
+            if !args.is_empty()
+                && let Some(sig) = &self.get(&candidate.owner, at)?.signature
+            {
+                let names = Signature::new(sig).parameters().at(at)?;
+                for (name, arg) in names.into_iter().zip(args) {
+                    if !matches!(arg, Ty::Wildcard | Ty::Extends(_) | Ty::Super(_)) {
+                        input.bindings.insert(name.to_owned(), arg.clone());
+                    }
+                }
+            }
+        }
+        for param in params {
+            let Some(formal) = input.read(None, 0) else {
+                break;
+            };
             *param = formal;
         }
+        Ok(())
     }
 }
 
@@ -315,6 +378,49 @@ pub(super) fn parameter_shape(signature: &str) -> Option<(usize, bool)> {
 }
 
 impl Symbols<'_> {
+    /// An anonymous class declares no type parameters. Unqualified type
+    /// variables in its members belong to the scope at the allocation site.
+    pub(super) fn enter_anonymous_scope(
+        &mut self,
+        unit: &Unit<'_>,
+        owner: &str,
+        base: Ty,
+        at: Node<'_>,
+    ) -> Result<()> {
+        let mut variables = HashMap::new();
+        for node in std::iter::successors(at.parent(), |n| n.parent()) {
+            for parameter in parameters(node)
+                .and_then(j::TypeParameterList::parameters)
+                .into_iter()
+                .flat_map(j::TypeParameterSeparatedList::elements)
+                .filter_map(item)
+            {
+                let name = j::lexical_text(parameter.name().at(at)?);
+                if !variables.contains_key(name.as_ref())
+                    && let Some(ty) = self.variable_type(unit, &name, at)?
+                {
+                    variables.insert(name.into_owned(), ty);
+                }
+            }
+            if static_boundary(node) {
+                break;
+            }
+        }
+        if !variables.is_empty() || !base.arguments().is_empty() {
+            self.anonymous_scopes
+                .insert(owner.into(), AnonymousScope { base, variables });
+        }
+        Ok(())
+    }
+
+    fn member_reader<'s>(&self, owner: &str, signature: &'s str) -> Signature<'s> {
+        let mut reader = Signature::new(signature);
+        if let Some(scope) = self.anonymous_scopes.get(owner) {
+            reader.bindings.clone_from(&scope.variables);
+        }
+        reader
+    }
+
     /// JLS §4.8. Instance members selected on a raw declaring type have
     /// their erased types, even when the member has its own type parameters.
     pub(super) fn raw_receiver(&mut self, owner: &str, args: &[Ty], at: Node<'_>) -> Result<bool> {
@@ -356,7 +462,7 @@ impl Symbols<'_> {
         let Some(signature) = signature else {
             return Ty::parse(descriptor, at);
         };
-        let mut reader = Signature::new(signature);
+        let mut reader = self.member_reader(owner, signature);
         let mut substituted = false;
         if let Some(ty) = receiver {
             if ty.class_name() == Some(owner) {
@@ -400,6 +506,8 @@ pub(super) struct Inference<'a> {
     pub enclosing: Option<&'a Ty>,
     pub target: Option<&'a Ty>,
     pub explicit: &'a [Ty],
+    /// Already attributed operands constrain the target of a later poly expression.
+    pub prior: &'a [Ty],
     pub diamond: bool,
     pub functional: bool,
 }
@@ -632,7 +740,7 @@ impl Symbols<'_> {
         site: Inference<'_>,
         at: Node<'_>,
     ) -> Result<(Signature<'m>, Variables<'m>)> {
-        let mut reader = Signature::new(signature);
+        let mut reader = self.member_reader(owner, signature);
         if site.enclosing.is_some() && self.get(owner, at)?.enclosing_class.is_some() {
             self.bind_enclosing(&mut reader, site.enclosing, at)?;
         }
@@ -712,6 +820,19 @@ impl Symbols<'_> {
         at: Node<'_>,
     ) -> Result<Ty> {
         let (mut reader, variables) = self.method_signature(owner, sig, site, at)?;
+        // Expanded varargs may provide more operands than declared parameters.
+        let prior = &site.prior[..site.prior.len().min(index)];
+        if !prior.is_empty() && site.explicit.is_empty() && !variables.is_empty() {
+            self.constrain_arguments(&mut reader, &variables, prior, at)?;
+        }
+        // As in final invocation inference, read the actual operands after
+        // collecting constraints. A lower bound from ? extends T supplies
+        // T only if equality and the target have left it unresolved.
+        let failed = || unsupported(at, "generic parameter type");
+        let inputs = reader.rest;
+        for i in 0..index {
+            reader.read(prior.get(i), 0).ok_or_else(failed)?;
+        }
         for (name, bounds) in variables {
             let bounds_len = bounds.len();
             if let Some(first) = bounds.into_iter().next() {
@@ -723,7 +844,7 @@ impl Symbols<'_> {
                         Some("java/lang/Exception" | "java/lang/Throwable")
                     ) {
                     let variable = format!("T{name};");
-                    let parameters = reader.rest.split_once(')').at(at)?.0;
+                    let parameters = inputs.split_once(')').at(at)?.0;
                     if parameters.matches(&variable).take(2).count() > 1 {
                         // Correlated operands need a single binding. Keep
                         // the shared bound until all of them are checked.
@@ -740,10 +861,6 @@ impl Symbols<'_> {
                 };
                 reader.bindings.entry(name.to_owned()).or_insert(bound);
             }
-        }
-        let failed = || unsupported(at, "generic parameter type");
-        for _ in 0..index {
-            reader.read(None, 0).ok_or_else(failed)?;
         }
         reader.read(None, 0).ok_or_else(failed)
     }
@@ -811,18 +928,32 @@ impl Symbols<'_> {
             }
             return Ok(vec![]);
         }
+        let mut captured;
+        let receiver = if !site.diamond
+            && method.member.access & jolt_classfile::access::STATIC == 0
+            && site
+                .receiver
+                .iter()
+                .any(|arg| matches!(arg, Ty::Wildcard | Ty::Extends(_) | Ty::Super(_)))
+        {
+            captured = site.receiver.to_vec();
+            self.capture_parameters(owner, &mut captured, at)?;
+            &captured[..]
+        } else {
+            site.receiver
+        };
         let inherited;
         let receiver = if owner != method.owner
             && method.member.access & jolt_classfile::access::STATIC == 0
         {
             inherited = self.supertype_arguments(
-                &Ty::Applied(owner.into(), site.receiver.to_vec()),
+                &Ty::Applied(owner.into(), receiver.to_vec()),
                 &method.owner,
                 at,
             )?;
             &inherited[..]
         } else {
-            site.receiver
+            receiver
         };
         let mut boxed: Vec<_> = types
             .iter()
@@ -837,11 +968,12 @@ impl Symbols<'_> {
                 }
             })
             .collect();
-        if method
-            .member
-            .signature
-            .as_deref()
-            .is_some_and(|s| s.starts_with('<'))
+        if site.diamond
+            || method
+                .member
+                .signature
+                .as_deref()
+                .is_some_and(|s| s.starts_with('<'))
         {
             self.capture_arguments(&mut boxed, at)?;
         }
@@ -863,36 +995,46 @@ impl Symbols<'_> {
     /// identity. Two Class<?> values need not describe the same class.
     /// Capture only the top level, never the contents of nested arguments.
     pub(super) fn capture_arguments(&mut self, args: &mut [Ty], at: Node<'_>) -> Result<()> {
-        let mut index = 0;
         for arg in args {
-            let Ty::Applied(owner, arguments) = arg else {
-                continue;
-            };
-            if !arguments
-                .iter()
-                .any(|arg| matches!(arg, Ty::Wildcard | Ty::Extends(_)))
+            if let Ty::Applied(owner, arguments) = arg
+                && arguments
+                    .iter()
+                    .any(|a| matches!(a, Ty::Wildcard | Ty::Extends(_) | Ty::Super(_)))
             {
-                continue;
+                self.capture_parameters(owner, arguments, at)?;
             }
-            let sig = self.get(owner, at)?.signature.as_deref().at(at)?;
-            let params = Signature::new(sig).declarations().at(at)?;
-            for (argument, (_, bounds)) in arguments.iter_mut().zip(params) {
-                // A type variable stores a nominal erasure. Keep structured
-                // bounds and lower bounds intact for containment checks.
-                let erasure = match argument {
-                    Ty::Wildcard => bounds
-                        .first()
-                        .and_then(Ty::class_name)
-                        .unwrap_or("java/lang/Object"),
-                    Ty::Extends(upper) if matches!(**upper, Ty::Class(_)) => {
-                        upper.class_name().at(at)?
-                    }
-                    _ => continue,
-                };
-                let name = format!("capture#{}-{index}", at.text_range().start());
-                *argument = Ty::Variable(name, erasure.into());
-                index += 1;
+        }
+        Ok(())
+    }
+
+    fn capture_parameters(&mut self, owner: &str, args: &mut [Ty], at: Node<'_>) -> Result<()> {
+        let sig = self.get(owner, at)?.signature.as_deref().at(at)?;
+        let params: Vec<_> = Self::argument_bounds(sig, args, at)?
+            .into_iter()
+            .map(|(_, bounds)| bounds)
+            .collect();
+        for (argument, bounds) in args.iter_mut().zip(params) {
+            // Preserve structured upper bounds that a nominal erasure alone
+            // cannot represent, such as Class<? extends Enum<?>>.
+            let erasure = match argument {
+                Ty::Wildcard | Ty::Super(_) => bounds
+                    .first()
+                    .and_then(Ty::class_name)
+                    .unwrap_or("java/lang/Object"),
+                Ty::Extends(upper) if matches!(**upper, Ty::Class(_)) => {
+                    upper.class_name().at(at)?
+                }
+                _ => continue,
             }
+            .to_owned();
+            let name = format!("capture#{}", self.captures.next);
+            self.captures.next += 1;
+            if let Ty::Super(lower) = argument {
+                self.captures
+                    .lower_bounds
+                    .insert(name.clone(), *lower.clone());
+            }
+            *argument = Ty::Variable(name, erasure);
         }
         Ok(())
     }
@@ -938,13 +1080,20 @@ impl Symbols<'_> {
             return Ok(());
         }
         let mut input = Signature::new(reader.rest);
-        input.mode = ReadMode::SkipLowerBounds;
+        input.mode = ReadMode::Constraints(Vec::new());
         let mut direct = Vec::new();
         for arg in args {
-            if let Some((name, _)) = input.rest.strip_prefix('T').and_then(|s| s.split_once(';'))
-                && *arg != Ty::Null
+            let mut formal = input.rest;
+            let mut actual = arg;
+            while let (Some(component), Ty::Array(element)) = (formal.strip_prefix('['), actual) {
+                formal = component;
+                actual = element;
+            }
+            if let Some((name, _)) = formal.strip_prefix('T').and_then(|s| s.split_once(';'))
+                && *actual != Ty::Null
+                && actual.kind() == Kind::Ref
             {
-                direct.push((name, arg));
+                direct.push((name, actual));
             }
             // A non-generic class (including an anonymous one) may fix the
             // arguments of an inherited interface. A generic subclass may
@@ -965,6 +1114,39 @@ impl Symbols<'_> {
             };
             input.read(hint, 0).at(at)?;
         }
+        // Equality fixes T first. The lower bound from T or T[] comes
+        // next, before the upper bound from Comparator<? super T>.
+        for (name, arg) in direct {
+            if !reader.bindings.contains_key(name) {
+                input
+                    .bindings
+                    .entry(name.into())
+                    .or_insert_with(|| arg.clone());
+            }
+        }
+        if let ReadMode::Constraints(upper) = input.mode {
+            let mut candidates = HashMap::new();
+            for (name, ty) in upper {
+                if input.bindings.contains_key(&name) {
+                    continue;
+                }
+                // A compatible result target already satisfies this upper
+                // bound. Replacing it with a capture loses invariant types
+                // such as Comparator<Object> in comparing(String::valueOf).
+                if let Some(target) = reader.bindings.get(&name)
+                    && self.assignable(target, &ty, at)?
+                {
+                    continue;
+                }
+                let ty = if let Some(previous) = candidates.remove(&name) {
+                    self.common_upper(previous, ty, at)?
+                } else {
+                    ty
+                };
+                candidates.insert(name, ty);
+            }
+            input.bindings.extend(candidates);
+        }
         for (name, _) in variables {
             if let Some(actual) = input.bindings.remove(*name) {
                 if let Some(target) = reader.bindings.get(*name)
@@ -975,15 +1157,28 @@ impl Symbols<'_> {
                 reader.bindings.insert((*name).into(), actual);
             }
         }
-        // Direct arguments can determine an otherwise unconstrained T
-        // before a capture of '? extends T' would pin it too narrowly.
-        for (name, arg) in direct {
-            reader
-                .bindings
-                .entry(name.into())
-                .or_insert_with(|| arg.clone());
-        }
         Ok(())
+    }
+
+    // Two captures of ? super String are distinct. String itself is
+    // admissible under both, even when one also accepts CharSequence.
+    fn common_upper(&mut self, left: Ty, right: Ty, at: Node<'_>) -> Result<Ty> {
+        if self.assignable(&left, &right, at)? {
+            return Ok(left);
+        }
+        if self.assignable(&right, &left, at)? {
+            return Ok(right);
+        }
+        for (capture, other) in [(&left, &right), (&right, &left)] {
+            if let Ty::Variable(name, _) = capture
+                && let Some(lower) = self.captures.lower_bounds.get(name).cloned()
+                && self.assignable(&lower, other, at)?
+            {
+                return Ok(lower);
+            }
+        }
+        // The argument check will report the incompatible constraint.
+        Ok(left)
     }
 
     fn require_argument(&mut self, actual: &Ty, required: &Ty, at: Node<'_>) -> Result<()> {
@@ -1263,6 +1458,51 @@ impl Symbols<'_> {
         Ok(member.exceptions.iter().cloned().map(Ty::Class).collect())
     }
 
+    /// The anonymous constructor forwards the superclass's parameters
+    /// after class substitution (JLS §15.9.5.1). Its own type variables
+    /// erase to their bounds, regardless of the invocation's inferred types.
+    pub(super) fn anonymous_signature(
+        &mut self,
+        owner: &str,
+        member: &Member,
+        base: &Ty,
+        at: Node<'_>,
+    ) -> Result<(Vec<Ty>, Vec<Ty>)> {
+        let receiver = base.arguments();
+        let declared = || member.exceptions.iter().cloned().map(Ty::Class).collect();
+        if let Some(sig) = member.signature.as_deref()
+            && !self.raw_receiver(owner, receiver, at)?
+        {
+            let site = Inference {
+                receiver,
+                enclosing: base.enclosing_type(),
+                ..Inference::default()
+            };
+            let (mut reader, variables) = self.method_signature(owner, sig, site, at)?;
+            for (name, bounds) in variables {
+                reader
+                    .bindings
+                    .insert(name.into(), bounds.into_iter().next().at(at)?);
+            }
+            let mut params = vec![];
+            while !reader.eat(')') {
+                params.push(reader.read(None, 0).at(at)?);
+            }
+            reader.read(None, 0).at(at)?;
+            let thrown = if reader.rest.is_empty() {
+                declared()
+            } else {
+                Self::read_exceptions(&mut reader, member, at)?
+            };
+            return Ok((params, thrown));
+        }
+        Ok((
+            self.source_parameters(owner, "<init>", &member.descriptor, at)?
+                .0,
+            declared(),
+        ))
+    }
+
     pub(super) fn member_signature(
         &mut self,
         owner: &str,
@@ -1350,8 +1590,10 @@ impl Symbols<'_> {
         // The allocation site has already resolved the anonymous base
         // in its lexical scope. Reading its class signature in isolation
         // would erase free variables such as the T in new Source<T>() {}.
-        if let Some(base) = self.anonymous_bases.get(name) {
-            stack.push(base.clone());
+        if let Some(scope) = self.anonymous_scopes.get(name)
+            && !scope.base.arguments().is_empty()
+        {
+            stack.push(scope.base.clone());
             return Ok(());
         }
         // A member's supertype can name variables declared only by
@@ -1404,7 +1646,7 @@ impl Symbols<'_> {
     ) -> Result<String> {
         let failed = || unsupported(at, "generic method signature");
         let names = Signature::new(signature).parameters().ok_or_else(failed)?;
-        let mut reader = Signature::new(signature);
+        let mut reader = self.member_reader(receiver.class_name().at(at)?, signature);
         self.bind_enclosing(&mut reader, Some(receiver), at)?;
         for (index, name) in names.into_iter().enumerate() {
             reader.bindings.insert(
@@ -1441,6 +1683,10 @@ pub(super) fn parameters(node: Node<'_>) -> Option<jolt_java_syntax::TypeParamet
         })
         .or_else(|| {
             j::MethodDeclaration::cast(node).and_then(j::MethodDeclaration::type_parameters)
+        })
+        .or_else(|| {
+            j::ConstructorDeclaration::cast(node)
+                .and_then(j::ConstructorDeclaration::type_parameters)
         })
 }
 
@@ -1578,6 +1824,46 @@ pub(super) fn bounds(list: j::TypeBoundList<'_>) -> Result<Vec<j::Type<'_>>> {
     }
 }
 
+fn first_bound_name(list: j::TypeBoundList<'_>) -> Result<String> {
+    let at = list.syntax();
+    let j::Type::ClassType(c) = bounds(list)?[0] else {
+        return Err(error(at, "invalid bound"));
+    };
+    let mut owner = String::new();
+    for segment in c.segments().at(at)?.elements().filter_map(item) {
+        if !owner.is_empty() {
+            owner.push('/');
+        }
+        owner.push_str(&qualified(segment.name().at(at)?));
+    }
+    Ok(owner)
+}
+
+/// E extends T permits passing an E to a T parameter. The erasure alone
+/// cannot distinguish that case from unrelated variables sharing a bound.
+pub(super) fn variable_subtype(from: &str, to: &str, at: Node<'_>) -> Result<bool> {
+    // Constructor chaining is attributed at the constructor declaration.
+    let site = parameters(at).map_or(at, AstNode::syntax);
+    let (Some(mut source), Some(target)) = (variable(from, site), variable(to, site)) else {
+        return Ok(false);
+    };
+    // Each step searches a lexical scope. Bound the number of searches
+    // even when a source declares an unusually long chain of variables.
+    for _ in 0..64 {
+        let Some(bounds) = source.bounds() else {
+            return Ok(false);
+        };
+        let Some(parent) = variable(&first_bound_name(bounds)?, source.syntax()) else {
+            return Ok(false);
+        };
+        if parent == target {
+            return Ok(true);
+        }
+        source = parent;
+    }
+    Err(unsupported(at, "type parameter bound chain exceeds 64"))
+}
+
 impl Symbols<'_> {
     /// Read the first bound without descending into any arguments. This
     /// terminates on self-referential types such as `T extends Comparable<T>`.
@@ -1612,16 +1898,7 @@ impl Symbols<'_> {
             if !seen.insert(parameter) {
                 return Err(error(at, "cyclic type parameter bound"));
             }
-            let j::Type::ClassType(c) = bounds(list)?[0] else {
-                return Err(error(at, "invalid bound"));
-            };
-            let mut owner = String::new();
-            for segment in c.segments().at(at)?.elements().filter_map(item) {
-                if !owner.is_empty() {
-                    owner.push('/');
-                }
-                owner.push_str(&qualified(segment.name().at(at)?));
-            }
+            let owner = first_bound_name(list)?;
             if let Some(next) = variable(&owner, parameter.syntax()) {
                 parameter = next;
             } else {
@@ -1646,6 +1923,56 @@ impl Symbols<'_> {
             Ty::Applied(_, args) => args,
             _ => vec![],
         })
+    }
+
+    /// Type variables erase to their first bound. A method available only
+    /// through a secondary bound needs that interface as the receiver.
+    pub(super) fn secondary_method_bound(
+        &mut self,
+        unit: &Unit<'_>,
+        variable_name: &str,
+        erasure: &str,
+        method: &str,
+        at: Node<'_>,
+    ) -> Result<Option<Ty>> {
+        let Some(list) = variable(variable_name, at).and_then(j::TypeParameter::bounds) else {
+            return Ok(None);
+        };
+        let Some(j::TypeBound::IntersectionType(intersection)) = list.bounds() else {
+            return Ok(None);
+        };
+        let declares = |class: &jolt_classpath::Class| {
+            class.methods.iter().any(|m| {
+                m.name == method
+                    && m.access & (jolt_classfile::access::PRIVATE | jolt_classfile::access::STATIC)
+                        == 0
+            })
+        };
+        if self.hierarchy(erasure, at, declares)? {
+            return Ok(None);
+        }
+        let mut receiver = None;
+        for bound in intersection
+            .remaining_types()
+            .at(at)?
+            .elements()
+            .filter_map(item)
+        {
+            let ty = self.ty(unit, bound)?;
+            if !self.hierarchy(ty.class_name().at(at)?, at, declares)? {
+                continue;
+            }
+            if let Some(previous) = &receiver {
+                if self.assignable(previous, &ty, at)? {
+                    continue;
+                }
+                if !self.assignable(&ty, previous, at)? {
+                    return Err(unsupported(at, "overload across intersection bounds"));
+                }
+            }
+            receiver = Some(ty);
+        }
+        Ok(receiver)
     }
 
     pub(super) fn invocation_types(

@@ -16,6 +16,7 @@ mod imports;
 mod inner;
 mod lambda;
 mod literals;
+mod modules;
 mod operators;
 mod patterns;
 mod records;
@@ -103,7 +104,6 @@ pub fn compile(
     sources: &[Source],
     path: &mut ClassPath,
 ) -> std::result::Result<Vec<ClassFile>, Diagnostic> {
-    const MIN_NESTS: usize = 12;
     let parses = map_batch(sources, 16, |source| {
         let parse = java::parse(&source.text);
         if let Some(d) = parse.diagnostics().first() {
@@ -123,12 +123,17 @@ pub fn compile(
     for (source, (parse, names)) in sources.iter().zip(&parses) {
         units.push(Unit::new(source, parse.root(), names).map_err(|e| source.diagnostic(e))?);
     }
+    let (module, exports) = modules::enter(&units, path)?.unzip();
     let mut symbols = Symbols {
+        readable: exports.as_ref(),
         body_depth: 0,
         pending_bounds: Some(Vec::new()),
+        headers: symbols::Headers::default(),
         path,
         nests: Table::new(),
-        anonymous_bases: HashMap::new(),
+        accessors: HashMap::new(),
+        anonymous_scopes: HashMap::new(),
+        captures: generics::Captures::default(),
         generated: Vec::new(),
         source: Table::new(),
         type_parameters: Table::new(),
@@ -151,29 +156,7 @@ pub fn compile(
             .enter_imports(unit, &packages)
             .map_err(|e| unit.source.diagnostic(e))?;
     }
-    // A bound may depend on any other source class's superclass or
-    // interfaces. Check it once every source declaration is complete.
-    let mut pending = vec![];
-    // Complete every hierarchy before looking up inherited member types.
-    for phase in [Declaration::supertypes, Declaration::declare] {
-        for class in &mut classes {
-            phase(class, &mut symbols).map_err(|e| class.unit.source.diagnostic(e))?;
-            if let Some(checks) = &mut symbols.pending_bounds
-                && !checks.is_empty()
-            {
-                pending.push((class.unit.source, class.header.node, std::mem::take(checks)));
-            }
-        }
-    }
-    symbols.pending_bounds = None;
-    sealed::validate(&classes, &mut symbols)?;
-    for (source, node, checks) in pending {
-        for (offset, ty) in checks {
-            symbols
-                .validate_arguments(&ty, node)
-                .map_err(|e| source.diagnostic(Error { offset, ..e }))?;
-        }
-    }
+    enter_members(&mut classes, &mut symbols)?;
     for unit in &units {
         symbols
             .check_imports(unit)
@@ -186,22 +169,114 @@ pub fn compile(
             .map_err(|e| class.unit.source.diagnostic(e))?;
     }
     constants::fields(&mut classes, &mut symbols)?;
+    let descriptor = module.map(|m| m.finish(&mut symbols)).transpose()?;
+    let mut files = emit_classes(&classes, &mut symbols)?;
+    files.extend(descriptor);
+    Ok(files)
+}
+
+fn enter_members(
+    classes: &mut [Declaration<'_>],
+    symbols: &mut Symbols<'_>,
+) -> std::result::Result<(), Diagnostic> {
+    // A bound may depend on any other source class's superclass or
+    // interfaces. Check it once every source declaration is complete.
+    let mut pending = vec![];
+    let mut save_bounds = |index, symbols: &mut Symbols<'_>| {
+        if let Some(checks) = &mut symbols.pending_bounds
+            && !checks.is_empty()
+        {
+            pending.push((index, std::mem::take(checks)));
+        }
+    };
+    // A header such as "extends Derived.Member" may require an inherited
+    // member of a later class. Complete that dependency first and discard
+    // the interrupted header's provisional bound checks. Each suspension
+    // starts one new class, with at most 64 retries of any one header.
+    for (index, class) in classes.iter().enumerate() {
+        symbols
+            .headers
+            .pending
+            .insert(class.name.clone(), symbols::HeaderState::Waiting(index));
+    }
+    let mut stack = Vec::new();
+    for index in 0..classes.len() {
+        if !symbols.headers.pending.contains_key(&classes[index].name) {
+            continue;
+        }
+        stack.push((index, 0));
+        while let Some((index, retries)) = stack.pop() {
+            let class = &mut classes[index];
+            *symbols.headers.pending.get_mut(&class.name).unwrap() =
+                symbols::HeaderState::Active(index);
+            let result = class.supertypes(symbols);
+            match symbols.headers.dependency.take() {
+                Some(symbols::HeaderState::Active(start)) => {
+                    let root = &classes[start];
+                    return Err(root.unit.source.diagnostic(error(
+                        root.header.node,
+                        format!("cyclic inheritance involving {}", root.name),
+                    )));
+                }
+                Some(symbols::HeaderState::Waiting(next)) if retries < 64 => {
+                    symbols.pending_bounds = Some(Vec::new());
+                    stack.push((index, retries + 1));
+                    stack.push((next, 0));
+                    continue;
+                }
+                _ => (),
+            }
+            result.map_err(|e| class.unit.source.diagnostic(e))?;
+            symbols.headers.pending.remove(&class.name);
+            save_bounds(index, symbols);
+        }
+    }
+    symbols.headers = symbols::Headers::default();
+    for (index, class) in classes.iter_mut().enumerate() {
+        class
+            .declare(symbols)
+            .map_err(|e| class.unit.source.diagnostic(e))?;
+        save_bounds(index, symbols);
+    }
+    symbols.pending_bounds = None;
+    sealed::validate(classes, symbols)?;
+    for (index, checks) in pending {
+        let node = classes[index].header.node;
+        let source = classes[index].unit.source;
+        for (offset, ty) in checks {
+            symbols
+                .validate_arguments(&ty, node)
+                .map_err(|e| source.diagnostic(Error { offset, ..e }))?;
+        }
+    }
+    Ok(())
+}
+
+fn emit_classes(
+    classes: &[Declaration<'_>],
+    symbols: &mut Symbols<'_>,
+) -> std::result::Result<Vec<ClassFile>, Diagnostic> {
+    const MIN_NESTS: usize = 12;
     let nests: Vec<_> = classes
         .chunk_by(|_, next| next.header.outer.is_some())
         .collect();
     if nests.len() < 2 * MIN_NESTS {
-        return emit_nests(&nests, &mut symbols);
+        return emit_nests(&nests, symbols);
     }
     // Every named type and constant is complete. A worker only mutates
     // its own anonymous classes, enclosing-instance captures and output.
     chunks(&nests, MIN_NESTS, |chunk| {
         let mut path = symbols.path.worker();
         let mut worker = Symbols {
+            readable: symbols.readable,
             body_depth: 0,
             pending_bounds: None,
+            headers: symbols::Headers::default(),
             path: &mut path,
             nests: symbols.nests.worker(),
-            anonymous_bases: HashMap::new(),
+            accessors: HashMap::new(),
+            anonymous_scopes: HashMap::new(),
+            captures: generics::Captures::default(),
             generated: Vec::new(),
             source: symbols.source.worker(),
             type_parameters: symbols.type_parameters.worker(),

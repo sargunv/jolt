@@ -360,6 +360,10 @@ fn jmod_fallback() -> io::Result<()> {
         jmods.join("java.base.jmod"),
     )?;
     let mut path = ClassPath::new(temp.path(), &[])?;
+    let base = path.platform_module("java.base", "example")?.unwrap();
+    assert!(base.exports.iter().any(|p| p == "java/util"));
+    assert!(!base.exports.iter().any(|p| p == "jdk/internal/misc"));
+    assert!(path.platform_module("java.sql", "example")?.is_none());
     let class = path.lookup("java/lang/String")?.unwrap();
     assert!(
         class

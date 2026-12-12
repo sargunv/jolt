@@ -5,6 +5,313 @@ from cases import Case, invalid, program
 
 def inner_cases():
     yield program(
+        "inner-visibility-bridge",
+        """
+        System.out.println(new Second().read());
+        System.out.println(new PublicChild().read());
+        """,
+        """
+        static class Hidden { public int read() { return 42; } }
+        public static class First extends Hidden {}
+        public static class Second extends First {}
+        protected static class Protected extends Hidden {}
+        public static class PublicChild extends Protected {}
+        """,
+    )
+    yield program(
+        "inner-anonymous-object-method",
+        """
+        Contract obj = new Pending() { public int get() { return 42; } };
+        System.out.println(obj.equals(obj));
+        System.out.println(obj.get());
+        """,
+        """
+        interface Contract { boolean equals(Object other); int get(); }
+        abstract static class Pending implements Contract {}
+        """,
+    )
+    yield program(
+        "inner-anonymous-lambda",
+        """
+        Main m = new Main();
+        Runnable r = m.factory(40).apply(2);
+        System.out.println(r.getClass().getEnclosingMethod().getName());
+        r.run();
+        """,
+        """
+        int n;
+        java.util.function.IntFunction<Runnable> factory(int base) {
+            return delta -> new Runnable() {
+                public void run() { n = base + delta; System.out.println(n); }
+            };
+        }
+        """,
+    )
+    yield program(
+        "inner-anonymous-overloaded",
+        """
+        Main m = new Main(42);
+        System.out.println(m.task.getClass().getEnclosingConstructor().getParameterCount());
+        m.task.run();
+        """,
+        """
+        final Runnable task;
+        Main() { this(0); }
+        Main(int n) { task = new Runnable() { public void run() { System.out.println(n); } }; }
+        """,
+    )
+    yield program(
+        "inner-anonymous-order",
+        """
+        System.out.println(single.getClass().getName());
+        System.out.println(wrap().value.getClass().getName());
+        System.out.println(new Box<>(42) {}.value.intValue());
+        """,
+        """
+        static class Box<T> {
+            final T value;
+            Box(T value) { this.value = value; }
+        }
+        static Box<String> single = new Box<>("one") {};
+        static Box<Box<Integer>> wrap() {
+            return new Box<Box<Integer>>(new Box<>(42) {}) {};
+        }
+        """,
+    )
+    yield program(
+        "inner-anonymous-shadow",
+        """
+        System.out.println(make(3, 4, 5).read());
+        """,
+        """
+        static abstract class Base {
+            int value;
+            Base(int n) { value = n * 2; }
+            abstract int read();
+        }
+        static Base make(int value, int local, int n) {
+            Base b = new Base(value) {
+                int echo(int n) { return n; }
+                int read() {
+                    int sum = 0;
+                    for (int local : new int[]{1, 2}) sum += echo(local);
+                    return value + sum;
+                }
+            };
+            value++;
+            local++;
+            n++;
+            return b;
+        }
+        """,
+    )
+    yield program(
+        "inner-anonymous-static",
+        """
+        Runnable task = new Runnable() {
+            static final String LABEL = "value";
+            static final int BASE = 21;
+            static int current = BASE;
+            static { current *= 2; }
+            public void run() { System.out.println(LABEL + current++); }
+        };
+        task.run();
+        task.run();
+        """,
+    )
+    yield program(
+        "inner-anonymous-enclosing",
+        """
+        Main left = new Main();
+        left.n = 20;
+        Main right = new Main();
+        right.n = 21;
+        Scope s = left.new Scope();
+        System.out.println(s.local().read());
+        System.out.println(s.other(right).read());
+        System.out.println(new Main() {}.new Value<Integer>(2, 1L) {}.read());
+        try { s.other(null); }
+        catch (NullPointerException e) { System.out.println("null"); }
+        """,
+        """
+        int n;
+        class Value<T> {
+            long value;
+            Value(T t, long k) { value = n + k; }
+            long read() { return value; }
+        }
+        class Scope {
+            Value<String> local() { return new Value<>("a", 1L) {}; }
+            Value<String> other(Main m) { return m.new Value<>("b", 2L) {}; }
+        }
+        """,
+    )
+    yield program(
+        "inner-anonymous-explicit",
+        """
+        System.out.println(new Derived().value);
+        System.out.println(new <Integer>Base(42) {}.value);
+        """,
+        """
+        static class Base {
+            int value;
+            <N extends Number> Base(N n) { value = n.intValue(); }
+        }
+        static class Derived extends Base {
+            Derived() { <String>this("JAVA"); }
+            <K extends CharSequence> Derived(K k) { <Integer>super(k.length()); }
+        }
+        """,
+    )
+    yield invalid(
+        "inner-anonymous-bad-capture",
+        "cant.apply.diamond.1",
+        """
+        static class Box<T> { Box(T x) {} }
+        Object wrap(Box<? extends Integer> i) { return new Box<>(i) {}; }
+        """,
+    )
+    yield invalid(
+        "inner-anonymous-bad-enclosing",
+        "enclosing.class.type.non.denotable",
+        """
+        static class Box<T> { class Member {} }
+        Object make(Box<?> b) { return b.new Member() {}; }
+        """,
+    )
+    for name, use in [
+        ("new", 'Object f = new <Integer>Base("x") {};'),
+        (
+            "super",
+            'static class Child extends Base { Child() { <Integer>super("x"); } }',
+        ),
+    ]:
+        yield invalid(
+            f"inner-anonymous-bad-explicit-{name}",
+            "cant.apply.symbol",
+            f"""
+            static class Base {{ <T> Base(T x) {{}} }}
+            {use}
+            """,
+        )
+    yield Case(
+        "inner-anonymous-protected",
+        {
+            "lib/Base.java": """
+                package lib;
+                public class Base {
+                    protected Base(String s) { System.out.println("protected " + s); }
+                    public Base(Object o) { System.out.println("public " + o); }
+                }
+            """,
+            "Main.java": """
+                import lib.Base;
+                public class Main extends Base {
+                    Main() { super("super"); }
+                    public static void main(String[] args) {
+                        new Main();
+                        new Base("ordinary");
+                        new Base("anonymous") {};
+                        java.util.function.Function<String, Base> f = Base::new;
+                        f.apply("reference");
+                        new Unrelated().make();
+                    }
+                }
+                class Unrelated {
+                    Base make() { return new Base("subclass") {}; }
+                }
+            """,
+        },
+    )
+    yield Case(
+        "inner-anonymous-generic",
+        {
+            "lib/Value.java": """
+                package lib;
+                public abstract class Value<T> {
+                    private final T value;
+                    protected <U extends Number> Value(T value, U n, long count) {
+                        this.value = value;
+                        System.out.println(n.longValue() + count);
+                    }
+                    public T get() { return value; }
+                    public abstract String describe();
+                }
+            """,
+            "Main.java": """
+                import lib.Value;
+                public class Main {
+                    Value<String> make(String prefix) {
+                        return new Value<String>("java", 40, 2L) {
+                            public String describe() { return prefix + get(); }
+                        };
+                    }
+                    public static void main(String[] args) {
+                        System.out.println(new Main().make("hello ").describe());
+                    }
+                }
+            """,
+        },
+    )
+    yield program(
+        "inner-anonymous-varargs",
+        """
+        Item<String> xs = new Item<>(String.class, "a", "b") {};
+        System.out.println(xs.values[1].length());
+        """,
+        """
+        static class Item<T> {
+            final T[] values;
+            Item(Class<T> type, T... values) { this.values = values; }
+        }
+        """,
+    )
+    yield program(
+        "inner-anonymous-throws",
+        """
+        try { fail(); }
+        catch (java.io.IOException e) { System.out.println(e.getMessage()); }
+        """,
+        """
+        static class Fails<E extends Exception> {
+            Fails(E e) throws E { throw e; }
+        }
+        static void fail() throws java.io.IOException {
+            new Fails<java.io.IOException>(new java.io.IOException("checked")) {};
+        }
+        """,
+    )
+    for name, access, parent, expr in [
+        ("unrelated", "protected", "", "new Base()"),
+        ("subclass", "protected", "extends Base", "new Base()"),
+        ("private", "private", "", "new Base() {}"),
+        ("package", "", "", "new Base() {}"),
+    ]:
+        yield Case(
+            f"inner-anonymous-bad-{name}",
+            {
+                "lib/Base.java": f"package lib; public class Base {{ {access} Base() {{}} }}",
+                "Bad.java": f"""
+                    import lib.Base;
+                    class Bad {parent} {{
+                        Object make() {{ return {expr}; }}
+                    }}
+                """,
+            },
+            None,
+            "not.def.public.cant.access"
+            if name == "package"
+            else "report.access",
+        )
+    yield invalid(
+        "inner-anonymous-bad-type",
+        "cant.apply.symbol",
+        """
+        static class Box<T> { Box(T x) {} }
+        Object make() { return new Box<String>(42) {}; }
+        """,
+    )
+    yield program(
         "inner-private",
         """
         Main a = new Main();

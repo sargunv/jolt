@@ -18,6 +18,7 @@ use crate::{
 use jolt_classfile::{Kind, access};
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
+use std::collections::HashMap;
 
 use shape::Shape;
 
@@ -25,6 +26,33 @@ struct Choice {
     params: Vec<Ty>,
     spread: bool,
     generic: Option<String>,
+    inputs: HashMap<String, Ty>,
+}
+
+impl Choice {
+    /// Exact inputs constrain every occurrence of a method variable, including
+    /// a supplier or implicitly typed lambda elsewhere in the same invocation.
+    fn targets(mut self) -> Vec<Ty> {
+        let Some(sig) = self.generic.as_deref().filter(|_| !self.inputs.is_empty()) else {
+            return self.params;
+        };
+        for (i, param) in self.params.iter_mut().enumerate() {
+            let Some(open) = Symbols::open_functional_parameter(sig, i, param) else {
+                continue;
+            };
+            if let Ty::Applied(_, args) = param {
+                for (arg, source) in args.iter_mut().zip(open.arguments()) {
+                    if matches!(arg, Ty::Class(n) if n=="java/lang/Object")
+                        && let Ty::Variable(name, _) = source
+                        && let Some(ty) = self.inputs.get(name)
+                    {
+                        arg.clone_from(ty);
+                    }
+                }
+            }
+        }
+        self.params
+    }
 }
 
 struct FunctionTypes {
@@ -33,7 +61,7 @@ struct FunctionTypes {
 }
 
 struct Applicable {
-    params: Vec<Ty>,
+    choice: Choice,
     sams: Vec<Option<FunctionTypes>>,
     phase: Phase,
 }
@@ -52,7 +80,7 @@ impl Symbols<'_> {
         let arity = expressions.len();
         let mut choices = vec![];
         for method in self.candidates(lookup, name, at)? {
-            if !self.accessible(caller, &method, at)? {
+            if !self.accessible(lookup.caller(caller), &method, at)? {
                 continue;
             }
             let (mut params, _) =
@@ -102,6 +130,7 @@ impl Symbols<'_> {
             choices.push(Choice {
                 params,
                 spread,
+                inputs: HashMap::new(),
                 generic: method
                     .member
                     .signature
@@ -130,11 +159,12 @@ impl<'s> Body<'s, '_, '_> {
                     continue;
                 };
                 if let Some(inputs) = self.exact_inputs(expr)? {
-                    self.symbols.infer_inputs(inputs, &open, ty, at)?;
+                    self.symbols
+                        .infer_inputs(inputs, &open, ty, &mut choice.inputs, at)?;
                 }
             }
         }
-        Ok(choice.params)
+        Ok(choice.targets())
     }
 
     pub(crate) fn functional_targets(
@@ -151,7 +181,7 @@ impl<'s> Body<'s, '_, '_> {
             lookup,
             name,
             expressions,
-            site,
+            Inference { prior, ..site },
             at,
         )?;
         let missing = || {
@@ -192,7 +222,7 @@ impl<'s> Body<'s, '_, '_> {
             if matches!(shape, Shape::Argument(None))
                 && applicable
                     .iter()
-                    .any(|c| c.params[i] != applicable[0].params[i])
+                    .any(|c| c.choice.params[i] != applicable[0].choice.params[i])
             {
                 return Err(unsupported(
                     at,
@@ -212,7 +242,7 @@ impl<'s> Body<'s, '_, '_> {
             }
         }
         for (i, other) in applicable.iter().enumerate() {
-            if i == best || other.params == applicable[best].params {
+            if i == best || other.choice.params == applicable[best].choice.params {
                 continue;
             }
             if !self
@@ -231,7 +261,7 @@ impl<'s> Body<'s, '_, '_> {
                 return Err(error(at, format!("ambiguous call to {name}")));
             }
         }
-        Ok(applicable.swap_remove(best).params)
+        Ok(applicable.swap_remove(best).choice.targets())
     }
 }
 
@@ -243,6 +273,7 @@ impl Symbols<'_> {
         inputs: Vec<Ty>,
         open: &Ty,
         target: &mut Ty,
+        bindings: &mut HashMap<String, Ty>,
         at: Node<'_>,
     ) -> Result<Option<Functional>> {
         let Ty::Applied(_, args) = target else {
@@ -254,12 +285,18 @@ impl Symbols<'_> {
         }
         let mut inferred = false;
         for (formal, actual) in sam.parameters.iter().zip(inputs) {
-            if !matches!(formal, Ty::Variable(..)) || actual.kind() != Kind::Ref {
+            let Ty::Variable(name, _) = formal else {
+                continue;
+            };
+            if actual.kind() != Kind::Ref {
                 continue;
             }
             for (arg, source) in args.iter_mut().zip(open.arguments()) {
-                if source == formal {
+                if source == formal && matches!(arg, Ty::Class(n) if n=="java/lang/Object") {
                     arg.clone_from(&actual);
+                    bindings
+                        .entry(name.clone())
+                        .or_insert_with(|| actual.clone());
                     inferred = true;
                 }
             }
@@ -314,7 +351,7 @@ impl Symbols<'_> {
                 && let Some(inputs) = shape.inputs()
                 && let Some(open) = Self::open_functional_parameter(sig, i, target)
             {
-                self.infer_inputs(inputs, &open, target, at)?
+                self.infer_inputs(inputs, &open, target, &mut choice.inputs, at)?
             } else {
                 None
             };
@@ -332,7 +369,7 @@ impl Symbols<'_> {
             }));
         }
         Ok(Some(Applicable {
-            params: choice.params,
+            choice,
             sams,
             phase,
         }))
@@ -346,7 +383,7 @@ impl Symbols<'_> {
         at: Node<'_>,
     ) -> Result<bool> {
         for (i, shape) in shapes.iter().enumerate() {
-            if self.assignable(&a.params[i], &b.params[i], at)? {
+            if self.assignable(&a.choice.params[i], &b.choice.params[i], at)? {
                 continue;
             }
             let (Some(left), Some(right)) = (&a.sams[i], &b.sams[i]) else {
@@ -360,12 +397,12 @@ impl Symbols<'_> {
             // proposed winner to the grounded rival. Grounding both would
             // equate distinct wildcard arguments with their upper bounds.
             let captured;
-            let left = if a.params[i]
+            let left = if a.choice.params[i]
                 .arguments()
                 .iter()
                 .any(|t| matches!(t, Ty::Wildcard | Ty::Extends(_)))
             {
-                let mut ty = a.params[i].clone();
+                let mut ty = a.choice.params[i].clone();
                 self.capture_arguments(std::slice::from_mut(&mut ty), at)?;
                 captured = self.functional(&ty, at)?;
                 &captured
@@ -374,7 +411,7 @@ impl Symbols<'_> {
             };
             if !shape.exact()
                 || left.parameters != right.parameters
-                || self.assignable(&b.params[i], &a.params[i], at)?
+                || self.assignable(&b.choice.params[i], &a.choice.params[i], at)?
             {
                 return Ok(false);
             }

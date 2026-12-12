@@ -69,7 +69,11 @@ impl Code {
         offsets.push(length);
         exceptions(out, pool, &flow.handlers, &offsets)?;
         let maps = flow.entries.iter().flatten().count();
-        u2(out, u16::from(maps > 0) + u16::from(!self.lines.is_empty()));
+        let attributes = out.len();
+        u2(out, 0);
+        let mut n = u16::from(maps > 0) + u16::from(!self.lines.is_empty());
+        n += self.write_annotations(out, pool, &flow, &offsets)?;
+        out[attributes..attributes + 2].copy_from_slice(&n.to_be_bytes());
         if maps > 0 {
             let table = begin(out, pool.utf8("StackMapTable"));
             u2(out, count(maps, "too many stack maps")?);

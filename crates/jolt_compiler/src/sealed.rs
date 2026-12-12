@@ -57,7 +57,7 @@ fn explicit(
         if !seen.insert(child.clone()) {
             return Err(error(at, "duplicate permitted subtype"));
         }
-        if package(&child) != decl.unit.package {
+        if symbols.readable.is_none() && package(&child) != decl.unit.package {
             return Err(error(
                 at,
                 "permitted subtypes in the unnamed module must share a package",
@@ -234,7 +234,9 @@ fn check_child(
         }
         if let Some(allowed) = permits.get(parent) {
             restricted = true;
-            if !allowed.contains(&child.name) || package(parent) != child.unit.package {
+            if !allowed.contains(&child.name)
+                || symbols.readable.is_none() && package(parent) != child.unit.package
+            {
                 return Err(error(
                     at,
                     format!(

@@ -44,6 +44,7 @@ pub(super) struct Unit<'s> {
     pub lexical: &'s Lexical,
     pub source: &'s Source,
     pub lines: LineIndex,
+    pub module: Option<j::ModuleDeclaration<'s>>,
     pub package: String,
     pub package_site: Option<Node<'s>>,
     pub imports: Vec<j::ImportDeclaration<'s>>,
@@ -93,6 +94,7 @@ impl<'s> Unit<'s> {
             source,
             lexical,
             lines: LineIndex::new(&source.text),
+            module: None,
             package: String::new(),
             package_site: None,
             imports: vec![],
@@ -103,7 +105,23 @@ impl<'s> Unit<'s> {
         let mut compact = false;
         for entry in root.items().at(root.syntax())?.items() {
             let at = entry.syntax();
+            if unit.module.is_some() {
+                return Err(error(at, "declaration after module"));
+            }
             match entry {
+                I::ModuleDeclaration(m) => {
+                    if !source.path.ends_with("module-info.java")
+                        || unit.package_site.is_some()
+                        || !unit.classes.is_empty()
+                        || compact
+                    {
+                        return Err(error(
+                            at,
+                            "expected a modular compilation unit in module-info.java",
+                        ));
+                    }
+                    unit.module = Some(m);
+                }
                 I::PackageDeclaration(p) => {
                     if !unit.package.is_empty()
                         || !unit.imports.is_empty()
@@ -111,13 +129,18 @@ impl<'s> Unit<'s> {
                     {
                         return Err(error(at, "misplaced package declaration"));
                     }
+                    if p.annotations()
+                        .is_some_and(|a| a.elements().next().is_some())
+                    {
+                        if !source.path.ends_with("package-info.java") {
+                            return Err(error(at, "package annotations require package-info.java"));
+                        }
+                        return Err(unsupported(at, "package annotation metadata"));
+                    }
                     unit.package_site = Some(at);
                     unit.package = qualified(p.name().at(at)?);
                 }
                 I::ImportDeclaration(i) => {
-                    if i.module_keyword().is_some() {
-                        return Err(feature(at));
-                    }
                     if !unit.classes.is_empty() {
                         return Err(error(at, "import after type declaration"));
                     }
@@ -130,37 +153,11 @@ impl<'s> Unit<'s> {
                 I::FieldDeclaration(_) | I::MethodDeclaration(_) => compact = true,
                 I::InterfaceDeclaration(i) => unit.add_interface(i, None)?,
                 I::EmptyDeclaration(_) => (),
-                _ => return Err(feature(at)),
+                I::Bogus(_) => return Err(feature(at)),
             }
         }
         if compact {
-            let at = root.syntax();
-            if !unit.package.is_empty() || !unit.classes.is_empty() {
-                return Err(unsupported(
-                    at,
-                    "compact source with package or nested types",
-                ));
-            }
-            let name = source.path.file_stem().and_then(|s| s.to_str()).at(at)?;
-            if name.is_empty()
-                || name.starts_with(|c: char| c.is_numeric())
-                || !name
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
-            {
-                return Err(error(at, "invalid compact source name"));
-            }
-            unit.classes.push(Header {
-                node: at,
-                sealing: Sealing::Ordinary,
-                name,
-                flags: a::FINAL | a::SUPER,
-                source_flags: a::FINAL,
-                outer: None,
-                parent: None,
-                interfaces: None,
-                members: root.items().at(at)?.syntax(),
-            });
+            unit.add_compact(root)?;
         }
         unit.names.reserve(unit.classes.len());
         for h in &unit.classes {
@@ -170,6 +167,42 @@ impl<'s> Unit<'s> {
             });
         }
         Ok(unit)
+    }
+
+    fn add_compact(&mut self, root: j::CompilationUnit<'s>) -> Result<()> {
+        let at = root.syntax();
+        if !self.package.is_empty() || !self.classes.is_empty() {
+            return Err(unsupported(
+                at,
+                "compact source with package or nested types",
+            ));
+        }
+        let name = self
+            .source
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .at(at)?;
+        if name.is_empty()
+            || name.starts_with(|c: char| c.is_numeric())
+            || !name
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+        {
+            return Err(error(at, "invalid compact source name"));
+        }
+        self.classes.push(Header {
+            node: at,
+            sealing: Sealing::Ordinary,
+            name,
+            flags: a::FINAL | a::SUPER,
+            source_flags: a::FINAL,
+            outer: None,
+            parent: None,
+            interfaces: None,
+            members: root.items().at(at)?.syntax(),
+        });
+        Ok(())
     }
 
     /// Enter member types before resolving any declarations. Members of an
@@ -387,12 +420,6 @@ impl<'s> Unit<'s> {
                 0
             };
         let members = r.body().and_then(j::RecordBody::members).at(at)?;
-        if members
-            .items()
-            .any(|m| matches!(m, j::ClassBodyMember::ConstructorDeclaration(_)))
-        {
-            return Err(unsupported(at, "explicit record constructor"));
-        }
         self.add_header(Header {
             node: at,
             sealing: Sealing::Ordinary,
@@ -565,7 +592,7 @@ pub(super) struct Declaration<'s> {
     pub(super) methods: Vec<Method<'s>>,
     pub(super) finals: Vec<(String, bool)>,
     pub(super) is_inner: bool,
-    pub(super) anonymous_count: std::sync::atomic::AtomicUsize,
+    pub(super) anonymous_sites: std::sync::OnceLock<HashMap<jolt_syntax::NodeId, usize>>,
     pub(super) assertions: std::sync::OnceLock<String>,
     pub(super) anonymous: Option<crate::anonymous::Enclosing>,
     pub initializers: Vec<Initializer<'s>>,
@@ -694,7 +721,7 @@ impl<'s> Declaration<'s> {
             methods: vec![],
             bridges: vec![],
             is_inner,
-            anonymous_count: std::sync::atomic::AtomicUsize::new(0),
+            anonymous_sites: std::sync::OnceLock::new(),
             assertions: std::sync::OnceLock::new(),
             anonymous: None,
             initializers: vec![],
@@ -744,7 +771,18 @@ impl<'s> Declaration<'s> {
                 Implementation::Constructor(None),
             ));
         }
-        if h.flags & a::ENUM != 0
+        self.declare_static_initializer();
+        if self.is_inner {
+            symbols.prepare_inner(&self.name, &class.fields, &mut self.methods);
+        }
+        class.methods = self.methods.iter().map(|m| m.member.clone()).collect();
+        symbols.source.insert(self.name.clone(), class);
+        Ok(())
+    }
+
+    pub(super) fn declare_static_initializer(&mut self) {
+        let h = self.header;
+        if h.flags & a::ENUM != 0 && self.anonymous.is_none()
             || self.initializers.iter().any(|i| {
                 matches!(
                     i,
@@ -764,12 +802,6 @@ impl<'s> Declaration<'s> {
                 Implementation::StaticInit,
             ));
         }
-        if self.is_inner {
-            symbols.prepare_inner(&self.name, &class.fields, &mut self.methods);
-        }
-        class.methods = self.methods.iter().map(|m| m.member.clone()).collect();
-        symbols.source.insert(self.name.clone(), class);
-        Ok(())
     }
 
     pub(super) fn supertypes(&mut self, symbols: &mut Symbols<'_>) -> Result<()> {
@@ -787,6 +819,12 @@ impl<'s> Declaration<'s> {
             let owner = ty
                 .class_name()
                 .ok_or_else(|| error(h.node, "expected superclass"))?;
+            if owner == self.name {
+                return Err(error(
+                    h.node,
+                    format!("cyclic inheritance involving {}", self.name),
+                ));
+            }
             if matches!(ty, Ty::Variable(..))
                 || types.next().is_some()
                 || symbols.get(owner, h.node)?.access & (a::FINAL | a::INTERFACE) != 0
@@ -825,6 +863,12 @@ impl<'s> Declaration<'s> {
             let name = ty
                 .class_name()
                 .ok_or_else(|| error(h.node, "expected interface"))?;
+            if name == self.name {
+                return Err(error(
+                    h.node,
+                    format!("cyclic inheritance involving {}", self.name),
+                ));
+            }
             if matches!(ty, Ty::Variable(..))
                 || symbols.get(name, h.node)?.access & a::INTERFACE == 0
                 || class.interfaces.iter().any(|i| i == name)
@@ -934,9 +978,6 @@ impl<'s> Declaration<'s> {
             } else if let Some(c) = j::ConstructorDeclaration::cast(node) {
                 if self.unit.text(c.name().at(node)?) != h.name {
                     return Err(error(node, "constructor name differs from class"));
-                }
-                if c.type_parameters().is_some() {
-                    return Err(feature(node));
                 }
                 let method = Method::new(
                     node,
@@ -1279,7 +1320,7 @@ impl<'s> Declaration<'s> {
 
     pub(super) fn lower(&self, symbols: &mut Symbols<'_>) -> Result<Lowered<'_, 's>> {
         let at = self.header.node;
-        let metadata = crate::annotations::prepare(self, symbols)?;
+        let mut metadata = crate::annotations::prepare(self, symbols)?;
         let c = &symbols.source[&self.name];
         let mut out = Writer::new(self.header.flags, &self.name, &self.parent);
         out.permitted_subclasses(&c.permitted_subclasses);
@@ -1295,7 +1336,7 @@ impl<'s> Declaration<'s> {
             out.interface(i);
         }
         if j::RecordDeclaration::cast(at).is_some() {
-            crate::records::metadata(c, &mut out);
+            metadata.record(c, &mut out);
         }
         for f in &c.fields {
             out.field_with_metadata(
@@ -1331,13 +1372,31 @@ impl<'s> Declaration<'s> {
             } else {
                 &m.member.descriptor
             };
+            let mut attributes = crate::annotations::method(self, m, symbols)?;
+            if matches!(m.body, Implementation::Record) {
+                metadata.record_method(self.unit, m, &mut attributes);
+            }
+            // Every noncanonical constructor delegates. Only the canonical
+            // constructor publishes parameter names without -parameters.
+            if m.member.name == "<init>"
+                && j::RecordDeclaration::cast(at).is_some()
+                && m.delegates_to.get().is_none()
+            {
+                attributes.method_parameters = m
+                    .params
+                    .iter()
+                    .map(|(name, _, is_final)| {
+                        (self.unit.text(*name), if *is_final { a::FINAL } else { 0 })
+                    })
+                    .collect();
+            }
             out.method_with_metadata(
                 m.member.access,
                 &m.member.name,
                 desc,
                 code,
                 &m.member.exceptions,
-                &crate::annotations::method(self, m, symbols)?,
+                &attributes,
             );
         }
         self.emit_initializer(&mut out, initializer, symbols)?;
@@ -1373,6 +1432,9 @@ impl Lowered<'_, '_> {
             generated,
         } = self;
         decl.check_capture_conflict(symbols)?;
+        if let Some(accessors) = symbols.accessors.remove(&decl.name) {
+            accessors.emit(&mut out);
+        }
         if decl.is_inner {
             decl.emit_inner(symbols, &mut out, constructors)?;
         }
@@ -1453,7 +1515,11 @@ impl Finals {
     }
 
     pub(super) fn complete(&self, at: Node<'_>) -> Result<()> {
-        if let Some(i) = self.assigned.iter().position(|a| *a != Assignment::Always) {
+        self.complete_edge(&self.assigned, at)
+    }
+
+    pub(super) fn complete_edge(&self, assigned: &[Assignment], at: Node<'_>) -> Result<()> {
+        if let Some(i) = assigned.iter().position(|a| *a != Assignment::Always) {
             return Err(error(
                 at,
                 format!("{} might not have been initialized", self.names[i]),

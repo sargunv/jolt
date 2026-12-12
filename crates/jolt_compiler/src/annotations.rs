@@ -1,4 +1,6 @@
 //! Annotation interfaces and annotation uses (JLS §§9.6–9.7).
+mod code;
+mod records;
 mod signature;
 
 use crate::{
@@ -21,6 +23,7 @@ pub(super) use signature::check_site;
 pub(super) struct Metadata<'s> {
     pub class: Annotations,
     pub fields: HashMap<&'s str, Annotations>,
+    components: HashMap<&'s str, records::Component>,
 }
 
 pub(super) fn element<'s>(
@@ -224,7 +227,13 @@ pub(super) fn prepare<'s>(d: &Declaration<'s>, symbols: &mut Symbols<'_>) -> Res
             fields.insert(d.unit.text(value.name().at(at)?), anns);
         }
     }
-    Ok(Metadata { class, fields })
+    let mut metadata = Metadata {
+        class,
+        fields,
+        components: HashMap::new(),
+    };
+    uses.components(&mut metadata)?;
+    Ok(metadata)
 }
 
 pub(super) fn method<'m>(
@@ -264,31 +273,40 @@ pub(super) fn method<'m>(
     Ok(result)
 }
 
+/// A constant cast has no instruction to annotate. Check the use before
+/// folding, including when it appears inside an annotation element value.
+pub(super) fn constant_cast(
+    d: &Declaration<'_>,
+    symbols: &mut Symbols<'_>,
+    locals: &[crate::body::Local<'_>],
+    cast: j::CastExpression<'_>,
+) -> Result<()> {
+    if symbols.body_depth + 8 > 96 {
+        return Err(unsupported(cast.syntax(), "nested constant annotation"));
+    }
+    let ty = cast.r#type().at(cast.syntax())?;
+    symbols.body_depth += 8;
+    let result =
+        Uses { locals, d, symbols }.visit(ty, Target::Cast, &mut vec![], vec![], &mut vec![]);
+    symbols.body_depth -= 8;
+    result
+}
+
 impl crate::body::Body<'_, '_, '_> {
-    /// A local declaration's annotations must be checked, but even annotations
-    /// with runtime retention are absent from the class file (JLS §9.6.4.2).
+    /// A pattern's declaration annotations are checked but never enter
+    /// the class file (JLS §9.6.4.2).
     pub(super) fn local_modifiers(
         &mut self,
         mods: Option<j::ParameterModifierList<'_>>,
     ) -> Result<bool> {
         let Some(list) = mods else { return Ok(false) };
         if annotations(list.syntax()).next().is_some() {
-            let target = if list
-                .syntax()
-                .parent()
-                .and_then(j::CatchParameter::cast)
-                .is_some()
-            {
-                "CATCH"
-            } else {
-                "LOCAL_VARIABLE"
-            };
             Uses {
                 d: self.class,
                 symbols: self.symbols,
                 locals: &self.locals,
             }
-            .list(Some(list.syntax()), target, None)?;
+            .list(Some(list.syntax()), "PATTERN", None)?;
         }
         crate::declarations::final_modifier(mods)
     }
@@ -336,6 +354,16 @@ impl Uses<'_, '_, '_> {
         target: &str,
         type_target: Option<Target>,
     ) -> Result<Annotations> {
+        self.collect(mods, target, type_target, None)
+    }
+
+    fn collect<'n>(
+        &mut self,
+        mods: impl IntoIterator<Item = Node<'n>>,
+        target: &str,
+        type_target: Option<Target>,
+        mut generated: Option<&mut records::Generated<'_>>,
+    ) -> Result<Annotations> {
         let mut result = Annotations::default();
         let mut indices = HashMap::new();
         let mut groups: Vec<(String, Node<'_>, Vec<Annotation>)> = Vec::new();
@@ -359,8 +387,8 @@ impl Uses<'_, '_, '_> {
         for (owner, at, mut values) in groups {
             let ty = self.symbols.get(&owner, at)?.annotation.as_deref().at(at)?;
             let mut placement = applicable(ty, target, type_target, at)?;
-            let (retention, value) = if values.len() == 1 {
-                (ty.retention, values.pop().at(at)?)
+            let (effective, value) = if values.len() == 1 {
+                (ty, values.pop().at(at)?)
             } else {
                 let container = ty
                     .container
@@ -382,14 +410,20 @@ impl Uses<'_, '_, '_> {
                 placement = applicable(container_type, target, type_target, at)?;
                 let array = Value::Array(values.into_iter().map(Value::Annotation).collect());
                 (
-                    container_type.retention,
+                    container_type,
                     Annotation {
                         descriptor: format!("L{container};"),
                         elements: vec![("value".into(), array)],
                     },
                 )
             };
-            if !placement.declaration {
+            let retention = effective.retention;
+            let check = if let Some(generated) = generated.as_deref_mut() {
+                generated.propagate(at, effective, &value)? && placement.ty.is_some()
+            } else {
+                !placement.declaration
+            };
+            if check {
                 self.check_prefix(at)?;
             }
             if retention == Retention::Source {
@@ -685,11 +719,17 @@ fn applicable(
     let declaration = !explicit_type && targets.is_none_or(|t| includes(t, target));
     let type_use =
         targets.is_some_and(|t| includes(t, if explicit_type { target } else { "TYPE_USE" }));
-    if type_use && matches!(target, "LOCAL_VARIABLE" | "CATCH") {
-        return Err(unsupported(at, "type annotation in method body"));
+    if type_use && target == "PATTERN" {
+        return Err(unsupported(at, "type annotation on pattern variable"));
     }
     let ty = type_target.filter(|_| type_use);
-    if !declaration && ty.is_none() {
+    let generated = target == "RECORD_COMPONENT"
+        && targets.is_some_and(|t| {
+            ["FIELD", "METHOD", "PARAMETER"]
+                .iter()
+                .any(|&kind| t.contains(kind))
+        });
+    if !declaration && !generated && ty.is_none() {
         return Err(error(at, format!("annotation does not target {target}")));
     }
     Ok(Placement { declaration, ty })
@@ -698,6 +738,7 @@ fn applicable(
 fn includes(targets: &HashSet<String>, target: &str) -> bool {
     targets.contains(target)
         || target == "CATCH" && targets.contains("PARAMETER")
+        || target == "PATTERN" && targets.contains("LOCAL_VARIABLE")
         || target == "ENUM_CONSTANT" && (targets.contains("FIELD") || targets.contains("TYPE_USE"))
         || target == "ANNOTATION_TYPE" && targets.contains("TYPE")
         || matches!(target, "TYPE" | "ANNOTATION_TYPE" | "TYPE_PARAMETER")

@@ -1,0 +1,201 @@
+//! Relocate Code type annotations along with the instructions they describe.
+//! A fragment's instruction and handler numbers are independent. A slot is
+//! unique to its local for the entire body, including any appended fragment.
+
+use super::{Code, Insn, frame::Flow, types::Ty};
+use crate::{Pool, Result, TypeAnnotation, TypeTarget as Target, annotations::Position, count};
+
+#[derive(Debug, Default)]
+pub(super) struct Sites {
+    entries: Vec<(Location, TypeAnnotation)>,
+    open: Vec<(u16, TypeAnnotation)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Location {
+    Instruction(usize),
+    Handler(usize),
+    ScopeEnd(usize),
+}
+
+impl Code {
+    /// Attach type uses to the next instruction, upcoming catch alternatives,
+    /// or a local's slot. The slot's lifetime begins after its first store.
+    pub fn annotate(&mut self, types: Vec<TypeAnnotation>) {
+        if types.is_empty() {
+            return;
+        }
+        let sites = self.sites.get_or_insert_with(Box::default);
+        for t in types {
+            let site = match t.target {
+                Target::Local(slot) | Target::Resource(slot) => {
+                    sites.open.push((slot, t));
+                    continue;
+                }
+                Target::Catch(i) => Location::Handler(self.catches.len().saturating_add(i)),
+                Target::New
+                | Target::InstanceOf
+                | Target::Cast
+                | Target::ConstructorArgument(_)
+                | Target::MethodArgument(_) => Location::Instruction(self.insns.len()),
+                _ => {
+                    self.invalid = true;
+                    return;
+                }
+            };
+            sites.entries.push((site, t));
+        }
+    }
+
+    /// Close the lexical ranges of the locals allocated in this scope.
+    /// Unclosed locals extend to the end of the method.
+    pub fn end_locals(&mut self, first_slot: u16) {
+        if let Some(sites) = self.sites.as_mut() {
+            while sites
+                .open
+                .last()
+                .is_some_and(|&(slot, _)| slot >= first_slot)
+            {
+                if let Some((_, t)) = sites.open.pop() {
+                    sites
+                        .entries
+                        .push((Location::ScopeEnd(self.insns.len()), t));
+                }
+            }
+        }
+    }
+
+    pub(super) fn append_sites(&mut self, mut other: Sites) {
+        for (loc, _) in &mut other.entries {
+            match loc {
+                Location::Instruction(i) | Location::ScopeEnd(i) => *i += self.insns.len(),
+                Location::Handler(i) => *i = i.saturating_add(self.catches.len()),
+            }
+        }
+        let sites = self.sites.get_or_insert_with(Box::default);
+        sites.entries.append(&mut other.entries);
+        sites.open.append(&mut other.open);
+    }
+
+    pub(super) fn write_annotations(
+        &self,
+        out: &mut Vec<u8>,
+        pool: &mut Pool,
+        flow: &Flow<'_>,
+        offsets: &[u16],
+    ) -> Result<u16> {
+        let Some(sites) = &self.sites else {
+            return Ok(0);
+        };
+        let entries = sites.entries.iter().map(|(l, t)| (*l, t)).chain(
+            sites
+                .open
+                .iter()
+                .map(|(_, t)| (Location::ScopeEnd(self.insns.len()), t)),
+        );
+        let mut locals = Vec::new();
+        for (location, t) in entries.clone() {
+            if let (Location::ScopeEnd(i), Target::Local(slot) | Target::Resource(slot)) =
+                (location, t.target)
+            {
+                let slot = usize::from(slot);
+                if locals.len() <= slot {
+                    locals.resize_with(slot + 1, Ranges::default);
+                }
+                locals[slot].limit = offsets[i];
+            }
+        }
+        if !locals.is_empty() {
+            self.ranges(&mut locals, flow, offsets);
+        }
+        let mut exceptions = vec![None; self.catches.len()];
+        let mut next = 0;
+        for handler in &flow.handlers {
+            if offsets[handler.start] != offsets[handler.end] {
+                exceptions[handler.source] = Some(count(next, "too many catch annotations")?);
+                next += 1;
+            }
+        }
+        let mut result = Vec::with_capacity(sites.entries.len() + sites.open.len());
+        for (location, t) in entries {
+            let pos = match location {
+                Location::Instruction(i) => {
+                    let next = offsets.get(i + 1).ok_or("missing annotated instruction")?;
+                    if offsets[i] == *next {
+                        continue;
+                    }
+                    Position::Instruction(offsets[i])
+                }
+                Location::Handler(i) => {
+                    let Some(index) = exceptions.get(i).ok_or("missing annotated catch")? else {
+                        continue;
+                    };
+                    Position::Handler(*index)
+                }
+                Location::ScopeEnd(_) => {
+                    let (Target::Local(slot) | Target::Resource(slot)) = t.target else {
+                        return Err("invalid local variable annotation".into());
+                    };
+                    let ranges = &locals[usize::from(slot)].spans;
+                    if ranges.is_empty() {
+                        continue;
+                    }
+                    Position::Ranges(ranges)
+                }
+            };
+            result.push((t, pos));
+        }
+        crate::annotations::write_types(out, pool, &result.into_iter())
+    }
+
+    /// Within a basic block, a store initializes its slot until the next
+    /// frame. At a join only the initialized slots of the merged frame carry
+    /// over. The work is linear in instructions and retained frame entries.
+    fn ranges(&self, locals: &mut [Ranges], flow: &Flow<'_>, offsets: &[u16]) {
+        let mut frames = flow
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| f.as_ref().map(|frame| (i, frame)))
+            .peekable();
+        for (i, insn) in self.insns.iter().enumerate() {
+            if let Some((_, frame)) = frames.next_if(|(pc, _)| *pc == i) {
+                let end = offsets[frames.peek().map_or(self.insns.len(), |&(pc, _)| pc)];
+                for (ranges, ty) in locals.iter_mut().zip(&frame.locals) {
+                    if *ty != Ty::Top {
+                        ranges.extend(offsets[i], end);
+                    }
+                }
+            }
+            if let Insn::Store(_, slot) = insn
+                && flow.live[i]
+                && let Some(ranges) = locals.get_mut(usize::from(*slot))
+            {
+                let end = offsets[frames.peek().map_or(self.insns.len(), |&(pc, _)| pc)];
+                ranges.extend(offsets[i + 1], end);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Ranges {
+    limit: u16,
+    spans: Vec<(u16, u16)>,
+}
+
+impl Ranges {
+    fn extend(&mut self, start: u16, end: u16) {
+        let end = end.min(self.limit);
+        if start >= end {
+            return;
+        }
+        if let Some((_, prev)) = self.spans.last_mut()
+            && *prev >= start
+        {
+            *prev = end;
+        } else {
+            self.spans.push((start, end));
+        }
+    }
+}

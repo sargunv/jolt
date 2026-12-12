@@ -4,6 +4,9 @@ from cases import Case, invalid, program
 
 
 def generic_cases():
+    yield from lexical_cases()
+    yield from poly_invocations()
+    yield from capture_cases()
     yield from inheritance_cases()
     yield from argument_conversions()
     yield Case(
@@ -833,6 +836,401 @@ def argument_conversions():
     )
 
 
+def lexical_cases():
+    yield Case(
+        "infer-forward-member",
+        {
+            "Main.java": """
+                public class Main extends Middle {
+                    class Entry extends Middle.Entry {
+                        @Override int value() { return super.value() + 1; }
+                    }
+                    public static void main(String[] args) {
+                        System.out.println(new Main().new Entry().value());
+                    }
+                }
+                class Middle extends Later.Node {}
+                class Later extends Base {}
+                class Base {
+                    static class Node {
+                        protected class Entry { int value() { return 41; } }
+                    }
+                }
+            """
+        },
+    )
+    yield Case(
+        "infer-forward-member-ambiguous",
+        {
+            "Bad.java": """
+                class Bad extends Middle.Entry {}
+                class Middle extends Base implements More {}
+                class Base { static class Entry {} }
+                interface More { class Entry {} }
+            """
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "infer-forward-member-cycle",
+        {
+            "Bad.java": """
+                class Root { interface Tag {} }
+                class Bad extends Root implements Second.Tag {}
+                class Second extends Root implements Bad.Tag {}
+            """
+        },
+        None,
+        "cyclic.inheritance",
+    )
+    base = """
+        package api;
+        public class Base<T> {
+            protected T echo(T value, long tag) { return value; }
+            protected static long scale(long x, double factor) { return (long)(x * factor); }
+            protected int apply(java.util.function.IntSupplier f) { return f.getAsInt(); }
+        }
+    """
+    yield Case(
+        "infer-protected-outer",
+        {
+            "api/Base.java": base,
+            "Main.java": """
+                public class Main extends api.Base<String> {
+                    private static void access$0() {}
+                    class Inner {
+                        String text() {
+                            return echo("ok", 9L).toUpperCase() + echo("!", 7L)
+                                + scale(21L, 2.0) + apply(() -> 5);
+                        }
+                    }
+                    public static void main(String[] args) {
+                        Main instance = new Derived();
+                        System.out.println(instance.new Inner().text());
+                    }
+                }
+                class Derived extends Main {
+                    @Override protected String echo(String value, long tag) {
+                        return value + tag;
+                    }
+                }
+            """,
+        },
+    )
+    yield Case(
+        "infer-protected-outer-receiver",
+        {
+            "api/Base.java": base,
+            "Bad.java": """
+                class Bad extends api.Base<String> {
+                    class Inner {
+                        String text(api.Base<String> other) {
+                            return other.echo("no", 9L);
+                        }
+                    }
+                }
+            """,
+        },
+        None,
+        "report.access",
+    )
+    yield program(
+        "infer-anonymous-lexical",
+        """
+        System.out.println(wrap(text()).value().length());
+        System.out.println(extract("ok").toUpperCase());
+        """,
+        """
+        interface Source<T> { T value(); }
+        static Source<String> text() { return () -> "abc"; }
+        static <T extends CharSequence> Source<T> wrap(Source<T> source) {
+            return new Source<T>() {
+                Source<T> delegate = source;
+                private Source<T> delegate() { return delegate; }
+                public T value() {
+                    T value = source.value();
+                    return value == null ? delegate().value() : value;
+                }
+            };
+        }
+        static <T> T extract(T value) {
+            return new Object() {
+                T get() { return value; }
+            }.get();
+        }
+        """,
+    )
+    yield invalid(
+        "infer-anonymous-lexical-error",
+        "prob.found.req",
+        """
+        interface Source<T> { T value(); }
+        static <T> Object wrap(Source<T> source) {
+            return new Object() {
+                String value() { return source.value(); }
+            };
+        }
+        """,
+    )
+    yield program(
+        "infer-diamond-captured-token",
+        """
+        System.out.println(token(Number.class).type.getName());
+        """,
+        """
+        static class Token<T> {
+            final Class<T> type;
+            Token(Class<T> type) { this.type = type; }
+        }
+        static <T> Token<?> token(Class<? super T> type) {
+            return new Token<>(type);
+        }
+        """,
+    )
+    yield Case(
+        "infer-secondary-receiver",
+        {
+            "Main.java": """
+                import java.lang.reflect.AccessibleObject;
+                import java.lang.reflect.Member;
+                import java.lang.reflect.Modifier;
+
+                public class Main {
+                    static <M extends AccessibleObject & Member> boolean visible(M method) {
+                        return Modifier.isPublic(method.getModifiers());
+                    }
+                    static <N extends Number & Comparable<N>> int order(N a, N b) {
+                        return a.compareTo(b);
+                    }
+                    public static void main(String[] args) throws Exception {
+                        System.out.println(visible(String.class.getMethod("trim")));
+                        System.out.println(order(7, 8));
+                    }
+                }
+            """
+        },
+    )
+
+
+def poly_invocations():
+    yield program(
+        "infer-prior-extends-diamond",
+        """
+        java.util.List<java.util.List<String>> data = java.util.List.of(java.util.List.of("ok"));
+        show(data, new Child<>() {});
+        """,
+        """
+        static class Parent<T> {}
+        static class Child<T extends java.util.List<?>> extends Parent<T> {}
+        static <T extends java.util.List<?>> void show(
+                java.util.List<? extends T> data, Parent<T> target) {
+            System.out.println(target.getClass().getGenericSuperclass().getTypeName());
+        }
+        """,
+    )
+    yield program(
+        "infer-comparator-result",
+        """
+        System.out.println(ORDER.compare(2, 10) > 0);
+        System.out.println(ORDER.compare(null, "null"));
+        """,
+        """
+        static final java.util.Comparator<Object> ORDER =
+            java.util.Comparator.comparing(String::valueOf);
+        """,
+    )
+    yield Case(
+        "infer-comparator-array",
+        {
+            "Main.java": """
+                import java.lang.reflect.Method;
+                import java.util.Arrays;
+                import java.util.Comparator;
+
+                public class Main {
+                    public static void main(String[] args) throws Exception {
+                        Method[] methods = {
+                            String.class.getMethod("trim"),
+                            String.class.getMethod("length")
+                        };
+                        Arrays.sort(methods, Comparator.comparing(Method::getName));
+                        System.out.println(methods[0].getName());
+                        Arrays.sort(methods, (a, b) -> b.getName().compareTo(a.getName()));
+                        System.out.println(methods[0].getName());
+                    }
+                }
+            """
+        },
+    )
+    yield Case(
+        "infer-collector-inputs",
+        {
+            "Main.java": """
+                import java.util.stream.Collector;
+                import java.util.stream.Stream;
+
+                public class Main {
+                    static class Buffer {
+                        String value = "";
+                        void append(String part) { value += part; }
+                        Buffer merge(Buffer other) { append(other.value); return this; }
+                        String finish() { return value; }
+                    }
+                    static Collector<String, ?, String> concatenate() {
+                        return Collector.of(() -> new Buffer(), Buffer::append,
+                            Buffer::merge, buffer -> { return buffer.finish(); });
+                    }
+                    public static void main(String[] args) {
+                        String result = Stream.of("a", "b", "c").collect(concatenate());
+                        System.out.println(result);
+                    }
+                }
+            """
+        },
+    )
+    yield invalid(
+        "infer-collector-bad-supplier",
+        "cant.apply.symbols",
+        """
+        static class Buffer {
+            void add(String value) {}
+            Buffer merge(Buffer other) { return this; }
+            String finish() { return ""; }
+        }
+        java.util.stream.Collector<String, ?, String> concat() {
+            return java.util.stream.Collector.of(() -> new Object(), Buffer::add, Buffer::merge, Buffer::finish);
+        }
+        """,
+    )
+
+
+def capture_cases():
+    yield program(
+        "infer-capture-compare",
+        """
+        View<?> view = new View<String>();
+        Item<Item<String>> other = null;
+        System.out.println(view.get() == other);
+        """,
+        """
+        static class Item<T> {}
+        static class View<X> {
+            Item<? extends Item<X>> get() { return null; }
+        }
+        """,
+    )
+    yield invalid(
+        "infer-capture-incomparable",
+        "incomparable.types",
+        """
+        static class Item<T> {}
+        static class View<X> {
+            Item<? extends Item<X>> get() { return null; }
+        }
+        boolean compare(View<?> view, Item<Object> other) {
+            return view.get() == other;
+        }
+        """,
+    )
+    yield invalid(
+        "infer-capture-array-call",
+        "prob.found.req",
+        """
+        interface Box<T> { T[] array(); }
+        <T> T[] identity(T[] values) { return values; }
+        void f(Box<? extends Exception> b) {
+            identity(b.array())[0] = new Exception();
+        }
+        """,
+    )
+    yield invalid(
+        "infer-capture-read-lower",
+        "cant.resolve.location.args",
+        """
+        interface Cell<T> { java.util.List<T> list(); }
+        <T> T read(java.util.List<? super T> list) { return null; }
+        void f(Cell<? super String> value) {
+            read(value.list()).trim();
+        }
+        """,
+    )
+    for bound in ["extends", "super"]:
+        yield invalid(
+            "infer-capture-receiver-" + bound,
+            "cant.apply.symbol",
+            f"""
+            interface Cell<T> {{
+                Cell<T> copy();
+                void replace(Cell<T> other);
+            }}
+            void f(Cell<? {bound} String> value) {{
+                value.replace(value.copy());
+            }}
+            """,
+        )
+    for suffix, params, args in [
+        ("array", "T[] values, Comparator<? super T> cmp", "values, cmp"),
+        ("reverse", "Comparator<? super T> cmp, T[] values", "cmp, values"),
+        ("single", "T value, Comparator<? super T> cmp", "values[0], cmp"),
+    ]:
+        yield Case(
+            "infer-capture-raw-" + suffix,
+            {
+                "Bad.java": f"""
+                    import java.util.Comparator;
+                    class Bad {{
+                        <T> void order({params}) {{}}
+                        void f(Enum[] values, Comparator<Enum<?>> cmp) {{
+                            order({args});
+                        }}
+                    }}
+                """
+            },
+            None,
+            "cant.apply.symbol",
+        )
+    yield program(
+        "infer-capture-write-lower",
+        """
+        java.util.List<Object> list = new java.util.ArrayList<>();
+        java.util.List<? super String> text = list;
+        java.util.List<? super CharSequence> words = list;
+        text.add("line");
+        text.subList(0, 1).set(0, "updated");
+        String first = read(text);
+        System.out.println(first);
+        System.out.println(both(text, words).trim());
+        """,
+        """
+        static <T> T read(java.util.List<? super T> list) {
+            return (T) list.get(0);
+        }
+        static <T> T both(java.util.List<? super T> a, java.util.List<? super T> b) {
+            return (T) a.get(0);
+        }
+        """,
+    )
+    yield program(
+        "infer-capture-raw-equality",
+        """
+        Enum[] values = {Color.RED};
+        java.util.Comparator<Enum<?>> cmp = (a, b) -> a.name().compareTo(b.name());
+        System.out.println(first(values, cmp));
+        System.out.println(Main.<Enum<?>>ordered(values, cmp));
+        """,
+        """
+        enum Color { RED }
+        static <T> T first(T[] values, java.util.Comparator<T> cmp) {
+            return values[0];
+        }
+        static <T> T ordered(T[] values, java.util.Comparator<? super T> cmp) {
+            return values[0];
+        }
+        """,
+    )
+
+
 def inheritance_cases():
     yield Case(
         "infer-inheritance-invocation",
@@ -979,7 +1377,10 @@ def inheritance_cases():
         ),
     ]:
         yield Case(
-            "infer-inheritance-" + suffix, {"Bad.java": declarations}, None, code
+            "infer-inheritance-" + suffix,
+            {"Bad.java": declarations},
+            None,
+            code,
         )
     yield Case(
         "infer-inheritance-resolution",

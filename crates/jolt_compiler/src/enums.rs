@@ -52,8 +52,10 @@ pub(super) fn declare(decl: &mut Declaration<'_>, class: &mut Class) -> Result<(
         .flat_map(j::EnumConstantList::elements)
         .filter_map(item)
     {
-        if value.body().is_some() {
-            class.permitted_subclasses.push(decl.next_anonymous_name());
+        if let Some(body) = value.body() {
+            class
+                .permitted_subclasses
+                .push(decl.anonymous_name(Some(body)));
         }
         let name = decl.unit.text(value.name().at(at)?);
         if decl

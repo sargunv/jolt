@@ -39,7 +39,7 @@ fn has_override(node: Node<'_>) -> bool {
         })
 }
 
-fn visibility(flags: u16) -> u8 {
+pub(super) fn visibility(flags: u16) -> u8 {
     if flags & a::PUBLIC != 0 {
         3
     } else if flags & a::PROTECTED != 0 {
@@ -92,6 +92,7 @@ fn check_override(
 struct Inherited {
     owner: String,
     interface: bool,
+    exposed: bool,
     member: Member,
     specialized: Option<(Vec<Ty>, Ty)>,
     generic_key: Option<String>,
@@ -114,10 +115,10 @@ impl Inherited {
 
     /// Reflection must be able to reach a public implementation even
     /// when its declaring superclass is package-private.
-    fn visibility_bridge(&self, symbols: &mut Symbols<'_>, at: Node<'_>) -> Result<Option<Bridge>> {
+    fn visibility_bridge(&self, at: Node<'_>) -> Result<Option<Bridge>> {
         let m = &self.member;
         if m.access & (a::PUBLIC | a::ABSTRACT | a::FINAL | a::STATIC | a::BRIDGE) != a::PUBLIC
-            || symbols.get(&self.owner, at)?.access & a::PUBLIC != 0
+            || self.exposed
         {
             return Ok(None);
         }
@@ -306,8 +307,8 @@ fn check_inherited(
 }
 
 /// JLS §4.5.1. Keep the written wildcard in class-file signatures,
-/// but compare an unbounded wildcard as `? extends Object` in overrides.
-fn same_parameter(a: &Ty, b: &Ty) -> bool {
+/// but compare an unbounded wildcard as `? extends Object` in parameter types.
+pub(super) fn same_parameter(a: &Ty, b: &Ty) -> bool {
     match (a, b) {
         (Ty::Wildcard, Ty::Extends(t)) | (Ty::Extends(t), Ty::Wildcard) => {
             matches!(t.as_ref(), Ty::Class(name) if name == "java/lang/Object")
@@ -383,7 +384,8 @@ impl Declaration<'_> {
         intersection: bool,
         at: Node<'_>,
     ) -> Result<Vec<Inherited>> {
-        let interfaces = intersection || !symbols.source[&self.name].interfaces.is_empty();
+        let mut interfaces = intersection || !symbols.source[&self.name].interfaces.is_empty();
+        let mut exposed = false;
         let mut seen = HashMap::new();
         let mut inherited = Vec::new();
         let mut budget = 4096_usize;
@@ -410,6 +412,13 @@ impl Declaration<'_> {
             queue[start..].reverse();
             seen.insert(name.clone(), ty);
             let parent = symbols.get(&name, at)?;
+            // A superclass can introduce an interface whose abstract
+            // methods are implemented by Object, e.g. Collection.equals.
+            interfaces |= !parent.interfaces.is_empty();
+            // The superclass chain is visited nearest first. A public
+            // ancestor already exposes more distant public implementations
+            // through its own visibility bridges.
+            exposed |= parent.access & (a::PUBLIC | a::INTERFACE) == a::PUBLIC;
             for m in &parent.methods {
                 if m.name.starts_with('<')
                     || m.access & a::PRIVATE != 0
@@ -427,13 +436,18 @@ impl Declaration<'_> {
                         .iter()
                         .any(|method| method.member.name == m.name)
                 {
-                    inherited.push((name.clone(), parent.access & a::INTERFACE != 0, m.clone()));
+                    inherited.push((
+                        name.clone(),
+                        parent.access & a::INTERFACE != 0,
+                        exposed,
+                        m.clone(),
+                    ));
                 }
             }
         }
         inherited
             .into_iter()
-            .map(|(owner, interface, member)| {
+            .map(|(owner, interface, exposed, member)| {
                 let mut specialized = None;
                 let mut generic_key = None;
                 if let Some(sig) = &member.signature {
@@ -453,6 +467,7 @@ impl Declaration<'_> {
                 Ok(Inherited {
                     owner,
                     interface,
+                    exposed,
                     member,
                     specialized,
                     generic_key,
@@ -705,6 +720,12 @@ impl Declaration<'_> {
             // it carried @Override (JLS §15.9.5).
             if (!overrides || m.member.access & a::STATIC != 0)
                 && (has_override(m.node) || (diamond && m.member.access & a::PRIVATE == 0))
+                // An explicitly declared record accessor may carry @Override
+                // without a supertype declaring it (JLS §9.6.4.4).
+                && !(m.member.descriptor.starts_with("()")
+                    && symbols.source[&self.name].record_components.as_ref().is_some_and(|components| {
+                        components.iter().any(|c| c.name == m.member.name)
+                    }))
             {
                 return Err(error(m.node, "method does not override a supertype method"));
             }
@@ -727,10 +748,10 @@ impl Declaration<'_> {
             if check_inherited(group, &self.parent, &mut self.bridges, symbols, at)? && concrete {
                 self.missing_implementation(&group[0].member, symbols)?;
             }
-            if self.header.flags & a::PUBLIC != 0
+            if self.header.source_flags & a::PUBLIC != 0
                 && self.header.flags & a::INTERFACE == 0
                 && let Some(inherited) = group.iter().find(|m| !m.interface)
-                && let Some(bridge) = inherited.visibility_bridge(symbols, at)?
+                && let Some(bridge) = inherited.visibility_bridge(at)?
             {
                 self.bridges.push(bridge);
             }

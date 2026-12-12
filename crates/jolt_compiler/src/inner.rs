@@ -13,6 +13,89 @@ use jolt_classfile::{Class as Writer, Code, Field, Invoke, Kind, Op, access};
 use jolt_classpath::Member;
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
+use std::collections::{HashMap, HashSet};
+
+/// JVM protected access belongs to the subclass, even when the caller
+/// shares its nest (JVMS §5.4.4). Forward from a private nestmate method.
+pub(super) struct Accessors {
+    reserved: HashSet<String>,
+    methods: HashMap<(String, String), usize>,
+    emitted: Vec<(String, String, Code)>,
+    next: usize,
+}
+
+impl Accessors {
+    pub(super) fn emit(self, out: &mut Writer) {
+        for (name, descriptor, body) in self.emitted {
+            out.method(
+                access::PRIVATE | access::STATIC | access::SYNTHETIC,
+                &name,
+                &descriptor,
+                Some(body),
+            );
+        }
+    }
+}
+
+impl Symbols<'_> {
+    pub(super) fn invoke_protected(
+        &mut self,
+        owner: &str,
+        method: &Member,
+        code: &mut Code,
+        at: Node<'_>,
+    ) -> Result<()> {
+        let accessors = self
+            .accessors
+            .entry(owner.into())
+            .or_insert_with(|| Accessors {
+                reserved: self.source[owner]
+                    .methods
+                    .iter()
+                    .filter(|m| m.name.starts_with("access$"))
+                    .map(|m| m.name.clone())
+                    .collect(),
+                methods: HashMap::new(),
+                emitted: vec![],
+                next: 0,
+            });
+        let key = (method.name.clone(), method.descriptor.clone());
+        let index = if let Some(&index) = accessors.methods.get(&key) {
+            index
+        } else {
+            let name = loop {
+                let candidate = format!("access${}", accessors.next);
+                accessors.next += 1;
+                if !accessors.reserved.contains(&candidate) {
+                    break candidate;
+                }
+            };
+            let mut descriptor = method.descriptor.clone();
+            let dispatch = if method.access & access::STATIC != 0 {
+                Invoke::Static
+            } else {
+                descriptor.insert_str(1, &format!("L{owner};"));
+                Invoke::Virtual
+            };
+            let mut body = Code::new();
+            let (params, result) = Ty::method(&descriptor, at)?;
+            let mut slot = 0;
+            for param in params {
+                body.load(param.kind(), slot);
+                slot += 1 + u16::from(param.wide());
+            }
+            body.invoke(dispatch, owner, &method.name, &method.descriptor);
+            body.return_value(result.kind());
+            let index = accessors.emitted.len();
+            accessors.methods.insert(key, index);
+            accessors.emitted.push((name, descriptor, body));
+            index
+        };
+        let (name, descriptor, _) = &accessors.emitted[index];
+        code.invoke(Invoke::Static, owner, name, descriptor);
+        Ok(())
+    }
+}
 
 /// Lexical lookup follows the direct owner, private access the nest host.
 /// Only an inner class has an edge to an enclosing instance.
@@ -211,7 +294,7 @@ impl<'s> Body<'s, '_, '_> {
         &mut self,
         q: j::Expression<'s>,
         ty: j::Type<'s>,
-    ) -> Result<(Ty, Code)> {
+    ) -> Result<(Ty, (Ty, Code))> {
         let at = ty.syntax();
         let j::Type::ClassType(c) = ty else {
             return Err(feature(at));
@@ -244,7 +327,7 @@ impl<'s> Body<'s, '_, '_> {
         };
         if owner == enclosing && value.enclosing_type().is_some() {
             check_qualifier(&mut code);
-            return Ok((allocated.with_owner(value), code));
+            return Ok((allocated.with_owner(value.clone()), (value, code)));
         }
         let projected = self.symbols.supertype_arguments(&value, &enclosing, at)?;
         let allocated = if projected.is_empty() {
@@ -258,7 +341,7 @@ impl<'s> Body<'s, '_, '_> {
             allocated.with_owner(Ty::Applied(enclosing, projected))
         };
         check_qualifier(&mut code);
-        Ok((allocated, code))
+        Ok((allocated, (value, code)))
     }
 
     /// Only the first hop can use a constructor's hidden parameter.

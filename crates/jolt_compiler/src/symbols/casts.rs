@@ -121,6 +121,15 @@ impl Overlap<'_, '_, '_> {
     fn lower_fits(&mut self, lower: &Ty, upper: &Ty, depth: usize) -> Result<bool> {
         if let Ty::Variable(_, bound) = lower {
             self.possible(&Ty::Class(bound.clone()), upper, depth + 1)
+        } else if lower.class_name() == upper.class_name()
+            && upper
+                .arguments()
+                .iter()
+                .any(|t| matches!(t, Ty::Variable(..)))
+        {
+            // B<X> may overlap B<A> for some X even though neither is
+            // assignment-compatible with the other (JLS §4.5).
+            self.possible(lower, upper, depth + 1)
         } else {
             self.symbols.assignable(lower, upper, self.at)
         }

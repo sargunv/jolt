@@ -126,19 +126,7 @@ pub enum Constant {
 impl Class {
     pub(crate) fn parse(bytes: &[u8], expected: &str) -> Result<Self> {
         let mut input = Input(bytes);
-        if input.array()? != *b"\xca\xfe\xba\xbe" {
-            return Err(invalid("bad class file magic"));
-        }
-        let minor = input.u16()?;
-        let major = input.u16()?;
-        if !(45..=69).contains(&major) || major >= 56 && minor != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("unsupported: class file version {major}.{minor}, target is Java 25"),
-            ));
-        }
-
-        let mut pool = Pool::read(&mut input)?;
+        let (major, mut pool) = Pool::header(&mut input)?;
         let mut access = input.u16()?;
         let this = input.u16()?;
         let name = pool.class(this)?;
@@ -244,6 +232,29 @@ struct Pool<'a> {
 }
 
 impl<'a> Pool<'a> {
+    fn header(input: &mut Input<'a>) -> Result<(u16, Self)> {
+        if input.array()? != *b"\xca\xfe\xba\xbe" {
+            return Err(invalid("bad class file magic"));
+        }
+        let minor = input.u16()?;
+        let major = input.u16()?;
+        if !(45..=69).contains(&major) || major >= 56 && minor != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("unsupported: class file version {major}.{minor}, target is Java 25"),
+            ));
+        }
+
+        Ok((major, Self::read(input)?))
+    }
+
+    fn module_symbol(&mut self, index: u16, expected_tag: u8) -> Result<String> {
+        match *self.entry(index)? {
+            [tag, hi, lo] if tag == expected_tag => self.text(u16::from_be_bytes([hi, lo])),
+            _ => Err(invalid("expected module or package constant")),
+        }
+    }
+
     fn inner_classes(
         &mut self,
         mut data: Input<'a>,
@@ -607,4 +618,69 @@ impl<'a> Input<'a> {
 
 fn truncated() -> io::Error {
     invalid("truncated class file")
+}
+
+/// Readability information from a platform module (JVMS §4.7.25).
+#[derive(Debug)]
+pub struct PlatformModule {
+    /// Version recorded in a downstream module's requires table.
+    pub version: Option<String>,
+    /// Dotted module names made readable through requires transitive.
+    pub transitive: Vec<String>,
+    /// Slash-separated packages exported to the requesting module.
+    pub exports: Vec<String>,
+}
+
+impl PlatformModule {
+    pub(super) fn parse(bytes: &[u8], expected: &str, target: &str) -> Result<Self> {
+        let mut input = Input(bytes);
+        let (major, mut pool) = Pool::header(&mut input)?;
+        if major < 53
+            || input.u16()? != 0x8000
+            || pool.class(input.u16()?)? != "module-info"
+            || input.array::<8>()? != [0; 8]
+        {
+            return Err(invalid("invalid module descriptor"));
+        }
+        for _ in 0..input.u16()? {
+            let (attribute, mut data) = pool.attribute(&mut input)?;
+            if attribute != b"Module" {
+                continue;
+            }
+            if pool.module_symbol(data.u16()?, 19)? != expected {
+                return Err(invalid("unexpected platform module name"));
+            }
+            data.u16()?; // module_flags
+            let index = data.u16()?;
+            let version = (index != 0).then(|| pool.text(index)).transpose()?;
+            let mut transitive = Vec::new();
+            for _ in 0..data.u16()? {
+                let index = data.u16()?;
+                if data.u16()? & 0x0020 != 0 {
+                    transitive.push(pool.module_symbol(index, 19)?);
+                }
+                data.u16()?; // requires_version_index
+            }
+            let mut exports = Vec::new();
+            for _ in 0..data.u16()? {
+                let index = data.u16()?;
+                data.u16()?; // exports_flags
+                let count = data.u16()?;
+                let mut visible = count == 0;
+                for _ in 0..count {
+                    visible |= pool.module_symbol(data.u16()?, 19)? == target;
+                }
+                if visible {
+                    exports.push(pool.module_symbol(index, 20)?);
+                }
+            }
+            // Opens, uses and provides do not affect compilation of clients.
+            return Ok(Self {
+                version,
+                transitive,
+                exports,
+            });
+        }
+        Err(invalid("missing Module attribute"))
+    }
 }

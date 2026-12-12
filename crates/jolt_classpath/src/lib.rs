@@ -14,7 +14,9 @@ use std::{
 };
 
 use archive::Archive;
-pub use class::{AnnotationType, Class, Constant, Member, RecordComponent, Retention};
+pub use class::{
+    AnnotationType, Class, Constant, Member, PlatformModule, RecordComponent, Retention,
+};
 
 /// Platform classes followed by class directories and JARs in command-line order.
 pub struct ClassPath {
@@ -188,6 +190,40 @@ impl ClassPath {
             loader: Arc::clone(&self.loader),
             classes: HashMap::new(),
         }
+    }
+
+    /// Read the platform module's version, transitive dependencies and
+    /// packages exported to `target`. Only the JDK supplies named modules.
+    ///
+    /// # Errors
+    ///
+    /// Reports malformed module descriptors or unreadable JDK data.
+    pub fn platform_module(&self, name: &str, target: &str) -> Result<Option<PlatformModule>> {
+        let mut loader = self
+            .loader
+            .lock()
+            .map_err(|_| io::Error::other("class path lock poisoned"))?;
+        for location in &mut loader.locations {
+            let bytes = match location {
+                Location::Image(image) => image.descriptor(name)?,
+                Location::Archive {
+                    path,
+                    jmod: true,
+                    index,
+                } if path.file_stem().is_some_and(|stem| stem == name) => {
+                    let archive = match index {
+                        Some(archive) => archive,
+                        None => index.insert(Archive::open(path, true).map_err(|e| at(path, &e))?),
+                    };
+                    archive.read("module-info").map_err(|e| at(path, &e))?
+                }
+                _ => continue,
+            };
+            return bytes
+                .map(|b| PlatformModule::parse(&b, name, target))
+                .transpose();
+        }
+        Ok(None)
     }
 
     /// Whether an on-demand import of this slash-separated package can
