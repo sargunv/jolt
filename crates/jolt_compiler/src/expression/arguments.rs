@@ -169,7 +169,7 @@ impl<'s> Body<'s, '_, '_> {
     }
 
     /// A unary method with the same parameter and result shape, e.g.
-    /// Set<T> copy(Set<T>), propagates invariant arguments from the leaf.
+    /// `Set<T> copy(Set<T>)`, propagates invariant arguments from the leaf.
     /// Stop on a branch, diamond or competing overload. No argument of
     /// such a chain is itself a later sibling, so probes never recurse.
     fn invariant_operand(

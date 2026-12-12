@@ -239,6 +239,14 @@ impl ClassPath {
             .is_package(name)
     }
 
+    /// Borrow a class already resolved by this worker. Does no I/O,
+    /// allowing a traversal to hold references to multiple declarations.
+    /// A miss here must be resolved with [`Self::lookup`].
+    #[must_use]
+    pub fn cached(&self, name: &str) -> Option<&Class> {
+        self.classes.get(name)?.as_deref()
+    }
+
     /// Resolve a JVM internal name such as `java/lang/String`. Returns
     /// `Ok(None)` when no class declares that binary name.
     ///

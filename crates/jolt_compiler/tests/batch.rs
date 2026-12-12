@@ -142,3 +142,30 @@ fn class_generation_is_independent_of_batch_partitioning() {
     };
     assert_eq!(error.path, sources[14].path);
 }
+
+#[test]
+fn wide_diamond_preserves_inherited_methods_on_cold_and_warm_lookups() {
+    let home = PathBuf::from(env::var_os("JAVA_HOME").expect("run with mise to set JAVA_HOME"));
+    let mut path = ClassPath::new(&home, &[]).unwrap();
+    let mut text = String::from("interface Base { default int value() { return 7; } }");
+    let branches = (0..24)
+        .map(|index| format!("Branch{index}"))
+        .collect::<Vec<_>>();
+    for name in &branches {
+        write!(text, "interface {name} extends Base {{}}").unwrap();
+    }
+    write!(text, "interface Wide extends {} {{}}", branches.join(", ")).unwrap();
+    text.push_str("class Leaf implements Wide { int run() { return hashCode() + value(); } }");
+    let sources = [Source {
+        path: "Leaf.java".into(),
+        text,
+    }];
+    let cold = compile(&sources, &mut path).unwrap();
+    let warm = compile(&sources, &mut path).unwrap();
+    assert_eq!(cold.len(), branches.len() + 3);
+    assert_eq!(warm.len(), cold.len());
+    for (a, b) in cold.iter().zip(warm) {
+        assert_eq!(a.name, b.name);
+        assert_eq!(a.bytes, b.bytes, "{}", a.name);
+    }
+}

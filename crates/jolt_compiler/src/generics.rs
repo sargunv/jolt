@@ -2107,7 +2107,7 @@ impl Symbols<'_> {
     }
 
     /// Specialize a member in its declaring type, including the arguments
-    /// of enclosing instances. Outer<T>.Cursor may itself declare no variables.
+    /// of enclosing instances. `Outer<T>.Cursor` may itself declare no variables.
     pub(super) fn function_type(
         &mut self,
         declaring: &Ty,

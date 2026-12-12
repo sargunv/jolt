@@ -871,28 +871,48 @@ impl Symbols<'_> {
         at: Node<'_>,
         mut visit: impl FnMut(&Class) -> bool,
     ) -> Result<bool> {
-        // Constructors, exact matches and leaf types need no work list.
-        let root = self.get(name, at)?;
-        if visit(root) {
-            return Ok(true);
-        }
-        let mut queue: VecDeque<_> = root
-            .super_name
-            .iter()
-            .chain(&root.interfaces)
-            .cloned()
-            .collect();
-        let mut seen = HashSet::new();
-        while let Some(next) = queue.pop_front() {
-            if next == name || seen.contains(&next) {
-                continue;
+        // Most hierarchies fit in a short queue of borrowed names. Hold
+        // references only while all the declarations are already loaded.
+        // A cold classpath lookup or a wide graph spills the frontier to
+        // owned storage. No declaration is visited twice.
+        let mut queue = [name; 16];
+        let mut end = 1;
+        let mut start = 0;
+        while start < end {
+            let next = queue[start];
+            let Some(class) = self.source.get(next).or_else(|| self.path.cached(next)) else {
+                break;
+            };
+            if end + class.interfaces.len() + usize::from(class.super_name.is_some()) > queue.len()
+            {
+                break;
             }
-            let c = self.get(&next, at)?;
-            if visit(c) {
+            if visit(class) {
                 return Ok(true);
             }
-            queue.extend(c.super_name.iter().chain(&c.interfaces).cloned());
-            if !queue.is_empty() {
+            for parent in class.super_name.iter().chain(&class.interfaces) {
+                if !queue[..end].contains(&parent.as_str()) {
+                    queue[end] = parent;
+                    end += 1;
+                }
+            }
+            start += 1;
+        }
+        if start == end {
+            return Ok(false);
+        }
+        let mut pending: VecDeque<_> = queue[start..end].iter().map(|n| (*n).to_owned()).collect();
+        let mut seen: HashSet<_> = queue[..start].iter().map(|n| (*n).to_owned()).collect();
+        while let Some(next) = pending.pop_front() {
+            if seen.contains(&next) {
+                continue;
+            }
+            let class = self.get(&next, at)?;
+            if visit(class) {
+                return Ok(true);
+            }
+            pending.extend(class.super_name.iter().chain(&class.interfaces).cloned());
+            if !pending.is_empty() {
                 seen.insert(next);
             }
         }
@@ -1509,35 +1529,25 @@ impl Symbols<'_> {
             if phase < first {
                 continue;
             }
-            let mut best = None;
+            let mut competing = Vec::new();
             for (index, choice) in choices.iter_mut().enumerate() {
                 if phase == Phase::Varargs && !choice.expand(args.len()) {
                     continue;
                 }
                 if self.applicable_overload(owner, choice, invocation, phase, overloaded, at)? {
-                    best = Some(index);
-                    break;
+                    if !overloaded {
+                        return Ok(choices.swap_remove(index));
+                    }
+                    competing.push(index);
                 }
             }
-            let Some(mut best) = best else {
+            let Some((&first, rest)) = competing.split_first() else {
                 continue;
             };
-            let mut competing = vec![best];
-            for index in best + 1..choices.len() {
-                if phase == Phase::Varargs && !choices[index].expand(args.len()) {
-                    continue;
-                }
-                if !self.applicable_overload(
-                    owner,
-                    &choices[index],
-                    invocation,
-                    phase,
-                    overloaded,
-                    at,
-                )? {
-                    continue;
-                }
-                competing.push(index);
+            // First choose a prospective winner, then check it against
+            // every rival. Specificity is only a partial order.
+            let mut best = first;
+            for &index in rest {
                 if self.more_specific(&choices[index], &choices[best], at)?
                     && !self.more_specific(&choices[best], &choices[index], at)?
                 {
