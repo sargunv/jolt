@@ -25,7 +25,10 @@ def read(work):
     summary = json.loads((work / "summary.json").read_text(encoding="utf-8"))
     cache = json.loads((work / "cache.json").read_text(encoding="utf-8"))
     manifest = work / "reference.tsv"
-    if digest(manifest) != cache["sha256"]:
+    if (
+        digest(manifest) != cache["sha256"]
+        or digest(work / "sources.txt") != cache["key"]["sources.txt"]
+    ):
         raise ValueError(f"corrupt reference in {work}")
     expected = {}
     for index, line in enumerate(
@@ -57,6 +60,7 @@ def read(work):
         key["archive"],
         key["release"],
         key["modules"],
+        key["sources.txt"],
     ), rows
 
 

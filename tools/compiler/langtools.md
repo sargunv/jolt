@@ -6,6 +6,7 @@ Run from the repository root with the JDK pinned in `mise.toml`.
 mise exec -- cargo build --release -p jolt_cli
 mise exec -- python tools/compiler/langtools.py
 mise exec -- python tools/compiler/langtools.py --suite main
+mise exec -- python tools/compiler/langtools.py --suite multi
 mise exec -- python tools/compiler/langtools.py --case 'generics/InstanceOf1.java' --jolt target/debug/jolt
 ```
 
@@ -36,12 +37,26 @@ same file may precede the run directive. The harness never invokes that action
 or looks for a main method. These tests exercise code generation and linkage
 even when the upstream test checks runtime behavior.
 
-Files requiring other options, additional sources, other actions or special
-jtreg configuration are outside these checks. The optional `--case` glob matches
-the relative source path, including subdirectories. Quote it to prevent the
-shell from expanding it.
+The `--suite multi` selection checks 30 other test descriptions. Each names two
+to 32 source files in one compile action, in the same directory or below. For
+example, a description in `HiddenAbstractMethod/Test.java` requests a
+compilation of two other files.
 
-The harness runs one javac compilation per selected file with annotation
+```text
+@compile/fail/ref=Test.out -XDrawDiagnostics one/Parent.java two/Child.java
+```
+
+The harness passes both compilers the sources in the listed order. A diagnostic
+can refer to any listed file. Each basename must be unique within its action
+because javac identifies files by basename. The pinned suite has 84 source
+arguments across 77 distinct files, including shared helpers.
+
+Other options, implicit dependencies, multiple actions and special jtreg
+configuration are outside these checks. The optional `--case` glob matches the
+relative path of the test description, including subdirectories. Quote it to
+prevent the shell from expanding it.
+
+The harness runs one javac compilation per selected action with annotation
 processing disabled, empty class and source paths and a fresh output directory.
 A positive case needs a successful build and inspectable classes. A negative
 case needs the same first error key, source name, line and column as its
@@ -50,17 +65,20 @@ classes. In the default sweep with javac 25.0.3, 14 positive cases fail alone,
 11 negative cases report a different first error and one `package-info.java`
 emits only a synthetic descriptor. That leaves **624 positive and 867 negative
 cases**. In the main selection, 25 files fail to compile alone, leaving **483
-positive cases**. Selection and exclusions depend only on the upstream metadata
-and the javac reference. Each report accounts for all 5,554 files.
+positive cases**. The multi-source selection has **16 positive and 14 negative
+cases**. Selection and exclusions depend only on the upstream metadata and the
+javac reference. Each report accounts for all 5,554 files.
 
 ## Reading a report
 
 The first line of output gives the report directory. `summary.json` records the
 archive and Jolt binary digests, selection, exclusion counts and outcomes
-grouped by javac result. `excluded.tsv` gives the reason for every omitted
-source. `reference.tsv` lists the javac results in source order and `jolt.tsv`
-gives each comparison with its zero-based directory index. For example, to
-locate invalid programs that Jolt accepted, run this in the report directory.
+grouped by javac result. `excluded.tsv` gives the reason for every omitted test
+description or file without one. Each line in `sources.txt` lists the
+tab-separated inputs to one action. The corresponding line in `reference.tsv`
+gives its description path and javac result. `jolt.tsv` gives each comparison
+with its zero-based directory index. For example, to locate invalid programs
+that Jolt accepted, run this in the report directory.
 
 ```sh
 awk -F '\t' '$4 == "false acceptance" {print $1, $2}' jolt.tsv
@@ -92,11 +110,12 @@ establishes agreement on those inputs.
 ## Reusing a reference
 
 Pass `--reference` with the directory printed by an earlier run using the same
-source selection. The sweep checks the archive, source list, JDK release and
-modules, helper files, reference manifest and individual API digests. It copies
-the manifest and API listings into a fresh report, then reruns Jolt and JVM
-inspection. The original report retains the javac logs and class files. Use
-`--jobs 1` to serialize the comparisons. The default is four workers.
+source selection. The sweep checks the archive, ordered source groups, JDK
+release and modules, helper files, reference manifest and individual API
+digests. It copies the manifest and API listings into a fresh report, then
+reruns Jolt and JVM inspection. The original report retains the javac logs and
+class files. Use `--jobs 1` to serialize the comparisons. The default is four
+workers.
 
 ## Comparing reports
 

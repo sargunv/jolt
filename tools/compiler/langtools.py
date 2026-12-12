@@ -52,14 +52,14 @@ def fingerprint(work):
 
 
 def reference_case(work, index, test, row):
-    name, status = row.split("\t")
-    if name != test.path or status not in {"accepted", "rejected"}:
+    *sources, status = row.split("\t")
+    if tuple(sources) != test.sources or status not in {"accepted", "rejected"}:
         raise RuntimeError(f"invalid javac result for {test.path}")
     root = work / str(index)
     if status == "accepted":
         if test.diagnostic:
             return "excluded", "negative compiled in isolation"
-        if Path(name).name == "package-info.java":
+        if len(sources) == 1 and Path(sources[0]).name == "package-info.java":
             return "excluded", "synthetic package descriptor has no class API"
         if not any((root / "javac").rglob("*.class")):
             return "excluded", "no class files"
@@ -73,19 +73,14 @@ def reference_case(work, index, test, row):
         raise RuntimeError(f"javac failure for {test.path}: {message[:1000]}")
     if not test.diagnostic:
         return "excluded", "positive failed in isolation: " + error[0]
-    if error.groups() != (
-        Path(name).name,
-        str(test.line),
-        str(test.column),
-        test.diagnostic.removeprefix("compiler.err."),
-    ):
+    if error.groups() != test.diagnostic:
         return "excluded", "different isolated diagnostic: " + error[0]
     return "rejected", error[0]
 
 
 def reference(work, tests, previous, jobs):
     (work / "sources.txt").write_text(
-        "".join(t.path + "\n" for t in tests), encoding="utf-8"
+        "".join("\t".join(t.sources) + "\n" for t in tests), encoding="utf-8"
     )
     key = fingerprint(work)
     manifest = work / "reference.tsv"
@@ -150,10 +145,10 @@ def reference(work, tests, previous, jobs):
 def compare(work, jolt, index, test, expected):
     root = work / str(index)
     output = root / "jolt"
-    source = work / "src" / test.path
+    sources = [work / "src" / path for path in test.sources]
     try:
         result = run(
-            compile_command(jolt, output, work / "empty", [source]),
+            compile_command(jolt, output, work / "empty", sources),
             check=False,
             timeout=10,
         )
@@ -174,11 +169,7 @@ def compare(work, jolt, index, test, expected):
             return "unsupported", message
         if expected == "accepted":
             return "false rejection", message
-        if (
-            error[1] != source.name
-            or int(error[2]) != test.line
-            or int(error[3]) < 1
-        ):
+        if error.groups()[:2] != test.diagnostic[:2] or int(error[3]) < 1:
             return "diagnostic mismatch", message
         return "rejected", message
     # Check even incorrectly accepted sources for secondary verifier failures.
@@ -251,9 +242,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--suite",
-        choices=("compile", "main"),
+        choices=("compile", "main", "multi"),
         default="compile",
-        help="select compile actions or main tests (compile only, never execute)",
+        help="single-source, main or multi-source tests (compile only)",
     )
     parser.add_argument("--jolt", type=Path, default=DEFAULT_JOLT)
     parser.add_argument(

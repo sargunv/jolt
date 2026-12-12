@@ -58,12 +58,40 @@ def extract(cache, dest):
 
 @dataclass(frozen=True)
 class Test:
+    # A jtreg description need not be one of the files it compiles.
     path: str
-    # Empty for expected success. For a negative action, pin the upstream
-    # diagnostic so that a missing dependency cannot become a passing test.
-    diagnostic: str = ""
-    line: int = 0
-    column: int = 0
+    sources: tuple[str, ...]
+    # First error's basename, line, column and key from the upstream .out.
+    diagnostic: tuple[str, str, str, str] | None = None
+
+
+def configured(root, relative):
+    return any(
+        (root / p / "TEST.properties").exists() for p in relative.parents
+    )
+
+
+def multi_sources(root, path, names):
+    # Accept only explicit descendants. No options, response files, shell
+    # expansion or implicit source lookup. Preserve javac's argument order.
+    if not 2 <= len(names) <= 32:
+        return "outside multi-source action size"
+    if not all(
+        re.fullmatch(r"(?:[\w$][\w$.-]*/)*[\w$][\w$.-]*\.java", name)
+        for name in names
+    ):
+        return "other compile options or source paths"
+    files = [path.parent / name for name in names]
+    # -XDrawDiagnostics and jtreg .out files identify files by basename.
+    if len({f.name for f in files}) != len(files):
+        return "duplicate or ambiguous source names"
+    base = path.parent.resolve()
+    for file in files:
+        if not file.is_file() or not file.resolve().is_relative_to(base):
+            raise RuntimeError(f"missing or external compile input {file}")
+        if configured(root, file.relative_to(root)):
+            return "directory-specific jtreg configuration"
+    return tuple(f.relative_to(root).as_posix() for f in files)
 
 
 def main_test(relative, path, header):
@@ -83,7 +111,7 @@ def main_test(relative, path, header):
             [["main/othervm", path.stem]],
         ):
             return "other jtreg actions"
-    return Test(relative)
+    return Test(relative, (relative,))
 
 
 def select(root, path, suite):
@@ -101,9 +129,7 @@ def select(root, path, suite):
         return "no jtreg test header"
     if len(headers) != 1 or len(re.findall(r"@test\b", headers[0])) != 1:
         return "multiple test descriptions"
-    if any(
-        (root / p / "TEST.properties").exists() for p in Path(relative).parents
-    ):
+    if configured(root, Path(relative)):
         return "directory-specific jtreg configuration"
     header = re.sub(r"(?m)^[ \t]*\*?[ \t]*", "", headers[0])
     tags = re.findall(r"(?m)^@(\w+)", header)
@@ -123,25 +149,38 @@ def select(root, path, suite):
     action = re.search(
         r"^@compile(.*?)(?=^@|\Z)", header, re.MULTILINE | re.DOTALL
     )[1]
-    if action.split() == [path.name] and action[:1].isspace():
-        return Test(relative)
     negative = re.fullmatch(
         r"/fail/ref=([\w.$-]+\.out)\s+(.+)", action.strip(), re.DOTALL
     )
-    if not negative or sorted(negative[2].split()) != sorted(
-        ["-XDrawDiagnostics", path.name]
-    ):
+    if negative:
+        names = negative[2].split()
+        if names.count("-XDrawDiagnostics") != 1:
+            return "other compile options, files or expectations"
+        names.remove("-XDrawDiagnostics")
+    elif action[:1].isspace():
+        names = action.split()
+    else:
         return "other compile options, files or expectations"
+    if suite == "multi":
+        sources = multi_sources(root, path, names)
+        if isinstance(sources, str):
+            return sources
+    elif names == [path.name]:
+        sources = (relative,)
+    else:
+        return "other compile options, files or expectations"
+    if not negative:
+        return Test(relative, sources)
     ref = path.with_name(negative[1])
     if not ref.is_file():
         raise RuntimeError(f"missing negative test reference {ref}")
     first = re.search(
-        r"(?m)^(.+?\.java):(\d+):(\d+): (compiler\.err\.[\w.-]+)",
+        r"(?m)^(.+?\.java):(\d+):(\d+): compiler\.err\.([\w.-]+)",
         ref.read_text(encoding="utf-8"),
     )
-    if first is None or first[1] != path.name:
-        return "no primary diagnostic for this file"
-    return Test(relative, first[4], int(first[2]), int(first[3]))
+    if first is None or first[1] not in {Path(s).name for s in sources}:
+        return "no primary diagnostic for these sources"
+    return Test(relative, sources, first.groups())
 
 
 def inventory(root, suite):
@@ -157,7 +196,7 @@ def inventory(root, suite):
             tests.append(case)
         else:
             excluded[path.relative_to(root).as_posix()] = case
-    expected = {"compile": 1517, "main": 508}[suite]
+    expected = {"compile": 1517, "main": 508, "multi": 30}[suite]
     if len(tests) != expected:
         raise RuntimeError(
             f"expected {expected} {suite} tests, found {len(tests)}"
