@@ -152,6 +152,7 @@ pub fn compile(
         .map(|u| u.package.as_str())
         .collect();
     for unit in &units {
+        symbols.check_package(unit, &classes)?;
         symbols
             .enter_imports(unit, &packages)
             .map_err(|e| unit.source.diagnostic(e))?;
@@ -170,6 +171,13 @@ pub fn compile(
     let descriptor = module.map(|m| m.finish(&mut symbols)).transpose()?;
     let mut files = emit_classes(&classes, &mut symbols)?;
     files.extend(descriptor);
+    // Synthetic package descriptors aren't package members. Enter their
+    // annotation scopes only after ordinary source types have been resolved.
+    for unit in &units {
+        files.extend(
+            annotations::package(unit, &mut symbols).map_err(|e| unit.source.diagnostic(e))?,
+        );
+    }
     Ok(files)
 }
 

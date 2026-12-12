@@ -6,8 +6,8 @@ mod records;
 mod signature;
 
 use crate::{
-    Node, Required, Result, constants,
-    declarations::{Declaration, Implementation, Method, modifiers},
+    ClassFile, Node, Required, Result, constants,
+    declarations::{Declaration, Header, Implementation, Method, Unit, modifiers},
     error, feature, item, literals,
     symbols::{Symbols, dimensions, qualified},
     types::Ty,
@@ -30,19 +30,64 @@ pub(super) struct Metadata<'s> {
     components: HashMap<&'s str, records::Component>,
 }
 
-/// Module annotations share ordinary declaration attribution, but the
-/// module-info class has no Deprecated attribute, even for @Deprecated.
-pub(super) fn module(
-    d: &Declaration<'_>,
-    list: j::AnnotationList<'_>,
+const PACKAGE_FLAGS: u16 = a::INTERFACE | a::ABSTRACT | a::SYNTHETIC;
+
+/// Attribute descriptor annotations in their own import scope. Neither
+/// descriptor has a Deprecated attribute, even for @Deprecated.
+pub(super) fn descriptor<'s>(
+    unit: &'s Unit<'s>,
+    list: j::AnnotationList<'s>,
     symbols: &mut Symbols<'_>,
 ) -> Result<Annotations> {
+    let node = list.syntax().parent().at(list.syntax())?;
+    let (name, flags, target) = if j::PackageDeclaration::cast(node).is_some() {
+        ("package-info", PACKAGE_FLAGS, "PACKAGE")
+    } else {
+        ("module-info", a::MODULE, "MODULE")
+    };
+    let header = Header {
+        node,
+        name,
+        flags,
+        source_flags: flags,
+        sealing: crate::sealed::Sealing::Ordinary,
+        parent: None,
+        interfaces: None,
+        members: list.syntax(),
+        outer: None,
+    };
+    let scope = Declaration::enter_as(unit, header, unit.qualify(name), None, symbols)?;
     Uses {
-        d,
+        d: &scope,
         symbols,
         locals: &[],
     }
-    .list(Some(list.syntax()), "MODULE", None)
+    .list(Some(list.syntax()), target, None)
+}
+
+/// Javac's default package-info policy depends on the presence of an
+/// annotation in source, including one discarded by SOURCE retention.
+pub(super) fn package(unit: &Unit<'_>, symbols: &mut Symbols<'_>) -> Result<Option<ClassFile>> {
+    let Some(list) = unit
+        .package_site
+        .and_then(j::PackageDeclaration::cast)
+        .and_then(j::PackageDeclaration::annotations)
+        .filter(|list| list.elements().next().is_some())
+    else {
+        return Ok(None);
+    };
+    let at = list.syntax();
+    let name = unit.qualify("package-info");
+    if symbols.source.contains_key(&name) {
+        return Err(error(at, "package is already annotated"));
+    }
+    let mut writer = jolt_classfile::Class::new(PACKAGE_FLAGS, &name, "java/lang/Object");
+    writer.source_file("package-info.java");
+    writer.annotations(&descriptor(unit, list, symbols)?);
+    let bytes = writer
+        .finish()
+        .map_err(|e| crate::diagnostic::encoding(at, e))?;
+    Ok(Some(ClassFile { name, bytes }))
 }
 
 pub(super) fn element<'s>(

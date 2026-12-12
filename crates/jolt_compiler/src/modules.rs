@@ -2,7 +2,7 @@
 //! imports, then check services once every source member has been entered.
 use crate::{
     ClassFile, ClassPath, Diagnostic, Node, Required, Result,
-    declarations::{Declaration, Header, Unit},
+    declarations::Unit,
     error, feature, item,
     symbols::{Symbols, qualified},
     unsupported,
@@ -453,25 +453,13 @@ impl Named<'_> {
         if let Some(list) = self.syntax.annotations()
             && list.elements().next().is_some()
         {
-            // Attribute element values in the descriptor's own import scope.
-            // The module-info class has no Java members and never participates
-            // in ordinary type checking or class emission.
-            let header = Header {
-                node: at,
-                name: "module-info",
-                flags: access::MODULE,
-                source_flags: access::MODULE,
-                sealing: crate::sealed::Sealing::Ordinary,
-                parent: None,
-                interfaces: None,
-                members: self.syntax.directives().at(at)?.syntax(),
-                outer: None,
-            };
             let mut path = symbols.path.worker();
             let mut worker = symbols.worker(&mut path);
-            let scope =
-                Declaration::enter_as(self.unit, header, header.name.into(), None, &mut worker)?;
-            writer.annotations(&crate::annotations::module(&scope, list, &mut worker)?);
+            writer.annotations(&crate::annotations::descriptor(
+                self.unit,
+                list,
+                &mut worker,
+            )?);
         }
         let bytes = writer
             .finish()

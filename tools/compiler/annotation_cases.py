@@ -5,6 +5,7 @@ from cases import Case
 
 def annotations():
     yield from annotation_resolution()
+    yield from package_annotations()
     yield Case(
         "annotation-bridge-visibility",
         {
@@ -732,6 +733,123 @@ def annotations():
         ),
     ]:
         yield Case("annotation-" + name, {"Bad.java": src}, None, reason)
+
+
+def package_annotations():
+    yield Case(
+        "annotation-package-runtime",
+        {
+            "app/package-info.java": """
+                @Tag(PREFIX + "one")
+                @Tag("two")
+                @Deprecated(since = "3")
+                @Invisible
+                package app;
+
+                import meta.Tag;
+                import static meta.Tag.PREFIX;
+                @interface Invisible {}
+            """,
+            "meta/Tag.java": """
+                package meta;
+                import java.lang.annotation.*;
+                @Retention(RetentionPolicy.RUNTIME)
+                @Target(ElementType.PACKAGE)
+                @Repeatable(Tags.class)
+                public @interface Tag {
+                    String PREFIX = "test-";
+                    String value();
+                }
+            """,
+            "meta/Tags.java": """
+                package meta;
+                import java.lang.annotation.*;
+                @Retention(RetentionPolicy.RUNTIME)
+                @Target(ElementType.PACKAGE)
+                public @interface Tags { Tag[] value(); }
+            """,
+            "app/Main.java": """
+                package app;
+                public class Main {
+                    public static void main(String[] args) {
+                        Package p = Main.class.getPackage();
+                        for (meta.Tag tag : p.getAnnotationsByType(meta.Tag.class)) {
+                            System.out.println(tag.value());
+                        }
+                        System.out.println(p.getAnnotation(Deprecated.class).since());
+                        System.out.println(p.isAnnotationPresent(Invisible.class));
+                    }
+                }
+            """,
+        },
+        "app.Main",
+    )
+    yield Case(
+        "annotation-package-source",
+        {
+            "p/package-info.java": """
+                @Mark package p;
+                import java.lang.annotation.*;
+                @Target(ElementType.PACKAGE)
+                @Retention(RetentionPolicy.SOURCE)
+                @interface Mark {}
+            """,
+            "q/package-info.java": "/** Documentation only. */ package q;",
+            "Main.java": """
+                public class Main {
+                    public static void main(String[] args) throws Exception {
+                        Class<?> info = Class.forName("p.package-info");
+                        System.out.println(info.isInterface() && info.isSynthetic());
+                        System.out.println(info.getDeclaredAnnotations().length);
+                        try { Class.forName("q.package-info"); }
+                        catch (ClassNotFoundException e) { System.out.println("absent"); }
+                    }
+                }
+            """,
+        },
+    )
+    for label, source, code in [
+        ("target", "@Override", "annotation.type.not.applicable"),
+        ("unknown", "@Missing", "cant.resolve"),
+        (
+            "duplicate",
+            "@Deprecated\n@Deprecated",
+            "duplicate.annotation.missing.container",
+        ),
+        ("element", "@Deprecated(value = 2)", "cant.resolve.location.args"),
+    ]:
+        yield Case(
+            f"annotation-package-{label}",
+            {"p/package-info.java": source + "\npackage p;"},
+            None,
+            code,
+        )
+    yield Case(
+        "annotation-package-conflict",
+        {
+            "one/package-info.java": "@Deprecated package p;",
+            "two/package-info.java": "@Deprecated package p;",
+        },
+        None,
+        "already.annotated",
+    )
+    yield Case(
+        "annotation-package-type",
+        {
+            "p/nested/api/package-info.java": "@Deprecated\npackage p.nested.api;",
+            "p/nested.java": "package p;\npublic class nested {}",
+        },
+        None,
+        "clash.with.pkg.of.same.name",
+    )
+    yield Case(
+        "annotation-package-unnamed",
+        {
+            "p/package-info.java": "@Deprecated package p;",
+            "p.java": "public class p {}",
+        },
+        None,
+    )
 
 
 def annotation_resolution():

@@ -198,11 +198,9 @@ impl<'s> Unit<'s> {
                     }
                     if p.annotations()
                         .is_some_and(|a| a.elements().next().is_some())
+                        && !source.path.ends_with("package-info.java")
                     {
-                        if !source.path.ends_with("package-info.java") {
-                            return Err(error(at, "package annotations require package-info.java"));
-                        }
-                        return Err(unsupported(at, "package annotation metadata"));
+                        return Err(error(at, "package annotations require package-info.java"));
                     }
                     unit.package_site = Some(at);
                     unit.package = qualified(p.name().at(at)?);

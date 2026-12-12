@@ -58,7 +58,10 @@ public class Inspect {
                 type.getDeclaredFields();
                 // An enum switch may use a compiler-generated mapping class.
                 // Verify it above. Its existence is an implementation choice.
-                if (model.flags().has(AccessFlag.SYNTHETIC)) continue;
+                // A package descriptor is synthetic too, but its annotations
+                // are part of the package API, including CLASS retention.
+                if (model.flags().has(AccessFlag.SYNTHETIC)
+                        && !owner.endsWith("/package-info")) continue;
 
                 api.add(owner + " class " + model.majorVersion() + "." + model.minorVersion()
                         + " " + model.flags().flagsMask() + " "

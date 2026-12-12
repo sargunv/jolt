@@ -2,8 +2,8 @@
 //! imports against packages and canonical names, never other imports.
 //! Members can be inherited, so check static imports after member entry.
 use crate::{
-    Node, Required, Result,
-    declarations::Unit,
+    Diagnostic, Node, Required, Result,
+    declarations::{Declaration, Unit},
     error,
     expression::Receiver,
     symbols::{Resolved, Symbols, package, qualified},
@@ -80,33 +80,73 @@ impl Symbols<'_> {
         Ok(ty)
     }
 
+    /// A top-level type and a subpackage cannot share a name (§7.6).
+    /// Report the conflicting source declaration when both are in the
+    /// batch. A binary conflict can only be diagnosed at the package.
+    pub(super) fn check_package(
+        &mut self,
+        unit: &Unit<'_>,
+        classes: &[Declaration<'_>],
+    ) -> std::result::Result<(), Diagnostic> {
+        let Some(at) = unit.package_site else {
+            return Ok(());
+        };
+        let report = |mut e: crate::Error| {
+            if let Some(keyword) = jolt_java_syntax::PackageDeclaration::cast(at)
+                .and_then(jolt_java_syntax::PackageDeclaration::package_keyword)
+            {
+                e.offset = keyword.text_range().start();
+            }
+            unit.source.diagnostic(e)
+        };
+        let pkg = &unit.package;
+        if self
+            .path
+            .exported_package(pkg)
+            .map_err(|e| report(unsupported(at, format!("reading package {pkg}: {e}"))))?
+        {
+            return Err(report(error(
+                at,
+                format!(
+                    "package {} belongs to another readable module",
+                    pkg.replace('/', ".")
+                ),
+            )));
+        }
+        // The first segment cannot conflict with an unnamed-package type.
+        for end in pkg
+            .match_indices('/')
+            .map(|(i, _)| i)
+            .chain([pkg.len()])
+            .skip(1)
+        {
+            let prefix = &pkg[..end];
+            if self.visible_class(prefix, at).map_err(report)?.is_none() {
+                continue;
+            }
+            if (!unit.classes.is_empty() || unit.source.path.ends_with("package-info.java"))
+                && let Some(class) = classes
+                    .iter()
+                    .find(|d| d.header.outer.is_none() && d.name == prefix)
+            {
+                return Err(class.unit.source.diagnostic(error(
+                    class.header.node,
+                    format!("type clashes with package {}", prefix.replace('/', ".")),
+                )));
+            }
+            return Err(report(error(
+                at,
+                format!("package clashes with class {prefix}"),
+            )));
+        }
+        Ok(())
+    }
+
     pub(super) fn enter_imports(
         &mut self,
         unit: &Unit<'_>,
         packages: &HashSet<&str>,
     ) -> Result<()> {
-        if let Some(at) = unit.package_site {
-            let pkg = &unit.package;
-            if self
-                .path
-                .exported_package(pkg)
-                .map_err(|e| unsupported(at, format!("reading package {pkg}: {e}")))?
-            {
-                return Err(error(
-                    at,
-                    format!(
-                        "package {} belongs to another readable module",
-                        pkg.replace('/', ".")
-                    ),
-                ));
-            }
-            for end in pkg.match_indices('/').map(|(i, _)| i).chain([pkg.len()]) {
-                let prefix = &pkg[..end];
-                if self.visible_class(prefix, at)?.is_some() {
-                    return Err(error(at, format!("package clashes with class {prefix}")));
-                }
-            }
-        }
         let mut imports = Imports::default();
         imports.packages.push("java/lang".into());
         let mut modules = Vec::new();

@@ -59,8 +59,6 @@ def reference_case(work, index, test, row):
     if status == "accepted":
         if test.diagnostic:
             return "excluded", "negative compiled in isolation"
-        if len(sources) == 1 and Path(sources[0]).name == "package-info.java":
-            return "excluded", "synthetic package descriptor has no class API"
         if not any((root / "javac").rglob("*.class")):
             return "excluded", "no class files"
         # Inspect in an isolated JVM, without initializing any test class.
