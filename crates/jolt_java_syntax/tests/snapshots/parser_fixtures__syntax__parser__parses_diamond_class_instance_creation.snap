@@ -3,9 +3,13 @@ source: crates/jolt_java_syntax/tests/parser_fixtures.rs
 expression: snapshot
 ---
 input:
-class DiamondCreation {
+class DiamondCreation<T> {
+    class Cell<V> { Cell(V value) {} }
+
     void method() {
         Object list = new java.util.ArrayList<>();
+        Cell<Integer> cell = new DiamondCreation<T>.Cell<>(1);
+        Cell<String> text = new DiamondCreation<T>.Cell<String>("x") {};
     }
 }
 
@@ -14,18 +18,58 @@ CompilationUnit
   CompilationUnitItemList
     ClassDeclaration
       ClassKw "class" @ 0..5 trailing=[Whitespace " "]
-      Identifier "DiamondCreation" @ 6..21 trailing=[Whitespace " "]
+      Identifier "DiamondCreation" @ 6..21
+      TypeParameterList
+        Lt "<" @ 21..22
+        TypeParameterSeparatedList
+          TypeParameter
+            AnnotationList
+            Identifier "T" @ 22..23
+        Gt ">" @ 23..24 trailing=[Whitespace " "]
       ClassBody
-        LBrace "{" @ 22..23
+        LBrace "{" @ 25..26
         ClassBodyMemberList
+          ClassDeclaration
+            ClassKw "class" @ 31..36 leading=[Newline "\n", Whitespace "    "] trailing=[Whitespace " "]
+            Identifier "Cell" @ 37..41
+            TypeParameterList
+              Lt "<" @ 41..42
+              TypeParameterSeparatedList
+                TypeParameter
+                  AnnotationList
+                  Identifier "V" @ 42..43
+              Gt ">" @ 43..44 trailing=[Whitespace " "]
+            ClassBody
+              LBrace "{" @ 45..46 trailing=[Whitespace " "]
+              ClassBodyMemberList
+                ConstructorDeclaration
+                  Identifier "Cell" @ 47..51
+                  LParen "(" @ 51..52
+                  FormalParameterList
+                    FormalParameter
+                      ParameterModifierList
+                      ClassType
+                        ClassTypeSegmentList
+                          ClassTypeSegmentNode
+                            AnnotationList
+                            Name
+                              Identifier "V" @ 52..53 trailing=[Whitespace " "]
+                      AnnotationList
+                      Identifier "value" @ 54..59
+                  RParen ")" @ 59..60 trailing=[Whitespace " "]
+                  ConstructorBody
+                    LBrace "{" @ 61..62
+                    ConstructorBodyEntryList
+                    RBrace "}" @ 62..63 trailing=[Whitespace " "]
+              RBrace "}" @ 64..65
           MethodDeclaration
             VoidType
-              VoidKw "void" @ 28..32 leading=[Newline "\n", Whitespace "    "] trailing=[Whitespace " "]
-            Identifier "method" @ 33..39
-            LParen "(" @ 39..40
-            RParen ")" @ 40..41 trailing=[Whitespace " "]
+              VoidKw "void" @ 71..75 leading=[Newline "\n", Newline "\n", Whitespace "    "] trailing=[Whitespace " "]
+            Identifier "method" @ 76..82
+            LParen "(" @ 82..83
+            RParen ")" @ 83..84 trailing=[Whitespace " "]
             Block
-              LBrace "{" @ 42..43
+              LBrace "{" @ 85..86
               BlockStatementList
                 BlockStatement
                   LocalVariableDeclaration
@@ -35,14 +79,14 @@ CompilationUnit
                         ClassTypeSegmentNode
                           AnnotationList
                           Name
-                            Identifier "Object" @ 52..58 leading=[Newline "\n", Whitespace "        "] trailing=[Whitespace " "]
+                            Identifier "Object" @ 95..101 leading=[Newline "\n", Whitespace "        "] trailing=[Whitespace " "]
                     VariableDeclaratorList
                       VariableDeclarator
-                        Identifier "list" @ 59..63 trailing=[Whitespace " "]
-                        Assign "=" @ 64..65 trailing=[Whitespace " "]
+                        Identifier "list" @ 102..106 trailing=[Whitespace " "]
+                        Assign "=" @ 107..108 trailing=[Whitespace " "]
                         VariableInitializer
                           ObjectCreationExpression
-                            NewKw "new" @ 66..69 trailing=[Whitespace " "]
+                            NewKw "new" @ 109..112 trailing=[Whitespace " "]
                             ClassType
                               ClassTypeSegmentList
                                 ClassTypeSegmentNode
@@ -50,28 +94,164 @@ CompilationUnit
                                   QualifiedName
                                     QualifiedNameSegmentNode
                                       AnnotationList
-                                      Identifier "java" @ 70..74
-                                    Dot "." @ 74..75
+                                      Identifier "java" @ 113..117
+                                    Dot "." @ 117..118
                                     NameSegmentDotList
                                       QualifiedNameSegmentNode
                                         AnnotationList
-                                        Identifier "util" @ 75..79
-                                      Dot "." @ 79..80
+                                        Identifier "util" @ 118..122
+                                      Dot "." @ 122..123
                                       QualifiedNameSegmentNode
                                         AnnotationList
-                                        Identifier "ArrayList" @ 80..89
+                                        Identifier "ArrayList" @ 123..132
                                   TypeArgumentList
-                                    Lt "<" @ 89..90
+                                    Lt "<" @ 132..133
                                     TypeArgumentSeparatedList
-                                    Gt ">" @ 90..91
+                                    Gt ">" @ 133..134
                             ArgumentList
-                              LParen "(" @ 91..92
+                              LParen "(" @ 134..135
                               ExpressionList
-                              RParen ")" @ 92..93
-                  Semicolon ";" @ 93..94
-              RBrace "}" @ 99..100 leading=[Newline "\n", Whitespace "    "]
-        RBrace "}" @ 101..102 leading=[Newline "\n"]
-  Eof "" @ 103..103 leading=[Newline "\n"]
+                              RParen ")" @ 135..136
+                  Semicolon ";" @ 136..137
+                BlockStatement
+                  LocalVariableDeclaration
+                    ParameterModifierList
+                    ClassType
+                      ClassTypeSegmentList
+                        ClassTypeSegmentNode
+                          AnnotationList
+                          Name
+                            Identifier "Cell" @ 146..150 leading=[Newline "\n", Whitespace "        "]
+                          TypeArgumentList
+                            Lt "<" @ 150..151
+                            TypeArgumentSeparatedList
+                              TypeArgument
+                                AnnotationList
+                                ClassType
+                                  ClassTypeSegmentList
+                                    ClassTypeSegmentNode
+                                      AnnotationList
+                                      Name
+                                        Identifier "Integer" @ 151..158
+                            Gt ">" @ 158..159 trailing=[Whitespace " "]
+                    VariableDeclaratorList
+                      VariableDeclarator
+                        Identifier "cell" @ 160..164 trailing=[Whitespace " "]
+                        Assign "=" @ 165..166 trailing=[Whitespace " "]
+                        VariableInitializer
+                          ObjectCreationExpression
+                            NewKw "new" @ 167..170 trailing=[Whitespace " "]
+                            ClassType
+                              ClassTypeSegmentList
+                                ClassTypeSegmentNode
+                                  AnnotationList
+                                  Name
+                                    Identifier "DiamondCreation" @ 171..186
+                                  TypeArgumentList
+                                    Lt "<" @ 186..187
+                                    TypeArgumentSeparatedList
+                                      TypeArgument
+                                        AnnotationList
+                                        ClassType
+                                          ClassTypeSegmentList
+                                            ClassTypeSegmentNode
+                                              AnnotationList
+                                              Name
+                                                Identifier "T" @ 187..188
+                                    Gt ">" @ 188..189
+                                Dot "." @ 189..190
+                                ClassTypeSegmentNode
+                                  AnnotationList
+                                  Name
+                                    Identifier "Cell" @ 190..194
+                                  TypeArgumentList
+                                    Lt "<" @ 194..195
+                                    TypeArgumentSeparatedList
+                                    Gt ">" @ 195..196
+                            ArgumentList
+                              LParen "(" @ 196..197
+                              ExpressionList
+                                LiteralExpression
+                                  IntegerLiteral "1" @ 197..198
+                              RParen ")" @ 198..199
+                  Semicolon ";" @ 199..200
+                BlockStatement
+                  LocalVariableDeclaration
+                    ParameterModifierList
+                    ClassType
+                      ClassTypeSegmentList
+                        ClassTypeSegmentNode
+                          AnnotationList
+                          Name
+                            Identifier "Cell" @ 209..213 leading=[Newline "\n", Whitespace "        "]
+                          TypeArgumentList
+                            Lt "<" @ 213..214
+                            TypeArgumentSeparatedList
+                              TypeArgument
+                                AnnotationList
+                                ClassType
+                                  ClassTypeSegmentList
+                                    ClassTypeSegmentNode
+                                      AnnotationList
+                                      Name
+                                        Identifier "String" @ 214..220
+                            Gt ">" @ 220..221 trailing=[Whitespace " "]
+                    VariableDeclaratorList
+                      VariableDeclarator
+                        Identifier "text" @ 222..226 trailing=[Whitespace " "]
+                        Assign "=" @ 227..228 trailing=[Whitespace " "]
+                        VariableInitializer
+                          ObjectCreationExpression
+                            NewKw "new" @ 229..232 trailing=[Whitespace " "]
+                            ClassType
+                              ClassTypeSegmentList
+                                ClassTypeSegmentNode
+                                  AnnotationList
+                                  Name
+                                    Identifier "DiamondCreation" @ 233..248
+                                  TypeArgumentList
+                                    Lt "<" @ 248..249
+                                    TypeArgumentSeparatedList
+                                      TypeArgument
+                                        AnnotationList
+                                        ClassType
+                                          ClassTypeSegmentList
+                                            ClassTypeSegmentNode
+                                              AnnotationList
+                                              Name
+                                                Identifier "T" @ 249..250
+                                    Gt ">" @ 250..251
+                                Dot "." @ 251..252
+                                ClassTypeSegmentNode
+                                  AnnotationList
+                                  Name
+                                    Identifier "Cell" @ 252..256
+                                  TypeArgumentList
+                                    Lt "<" @ 256..257
+                                    TypeArgumentSeparatedList
+                                      TypeArgument
+                                        AnnotationList
+                                        ClassType
+                                          ClassTypeSegmentList
+                                            ClassTypeSegmentNode
+                                              AnnotationList
+                                              Name
+                                                Identifier "String" @ 257..263
+                                    Gt ">" @ 263..264
+                            ArgumentList
+                              LParen "(" @ 264..265
+                              ExpressionList
+                                LiteralExpression
+                                  StringLiteral "\"x\"" @ 265..268
+                              RParen ")" @ 268..269 trailing=[Whitespace " "]
+                            ClassBody
+                              LBrace "{" @ 270..271
+                              ClassBodyMemberList
+                              RBrace "}" @ 271..272
+                  Semicolon ";" @ 272..273
+              RBrace "}" @ 278..279 leading=[Newline "\n", Whitespace "    "]
+        RBrace "}" @ 280..281 leading=[Newline "\n"]
+  Eof "" @ 282..282 leading=[Newline "\n"]
 
 diagnostics:
 (none)

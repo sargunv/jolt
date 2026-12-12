@@ -754,12 +754,7 @@ impl Parser<'_> {
         lookahead.skip_annotations();
 
         if lookahead.at_name_segment() {
-            let segments = self.start();
-            let segment = self.start();
-            self.parse_annotations();
-            self.parse_class_type_to_instantiate_tail();
-            self.complete(segment, JavaSyntaxKind::ClassTypeSegmentNode);
-            self.complete(segments, JavaSyntaxKind::ClassTypeSegmentList);
+            self.parse_class_type_segments(true);
             return self.complete(ty, JavaSyntaxKind::ClassType);
         }
 
@@ -770,52 +765,6 @@ impl Parser<'_> {
         }
 
         self.complete(ty, JavaSyntaxKind::Bogus)
-    }
-
-    pub(super) fn parse_class_type_to_instantiate_tail(&mut self) {
-        if self.nth(1) != JavaSyntaxKind::Dot {
-            let name = self.start();
-            self.bump();
-            self.complete(name, JavaSyntaxKind::Name);
-            self.parse_optional_type_argument_list();
-            return;
-        }
-
-        let name = self.start();
-        let first_segment = self.start();
-        self.parse_annotations();
-        self.bump();
-        self.complete(first_segment, JavaSyntaxKind::QualifiedNameSegmentNode);
-        self.bump();
-
-        let remaining_segments = self.start();
-        // Unguarded: every further iteration first bumps a `.`.
-        loop {
-            let segment = self.start();
-            self.parse_annotations();
-            self.expect_type_identifier("expected class type segment");
-            if self.at(JavaSyntaxKind::Lt) && self.type_arguments_are_followed_by_dot() {
-                self.error_unexpected(
-                    "type arguments in class instance creation must appear on the final type segment",
-                );
-                self.parse_optional_type_argument_list();
-            }
-            self.complete(segment, JavaSyntaxKind::QualifiedNameSegmentNode);
-
-            if !self.at(JavaSyntaxKind::Dot) {
-                break;
-            }
-
-            if !self.dot_is_followed_by_annotated_name() {
-                break;
-            }
-
-            self.bump();
-        }
-
-        self.complete(remaining_segments, JavaSyntaxKind::NameSegmentDotList);
-        self.complete(name, JavaSyntaxKind::QualifiedName);
-        self.parse_optional_type_argument_list();
     }
 
     pub(super) fn parse_array_creation_expression_fragment(&mut self) -> CompletedMarker {

@@ -9,7 +9,7 @@ class InvalidExpressions {
         new C;
         new C {};
         new int();
-        Object invalidQualifiedCreation = new Outer<String>.Inner();
+        Object invalidQualifiedCreation = new Outer<>.Inner();
         Object validQualifiedCreation = new Outer.Inner<String>();
         int[] xs = new int[][3];
         int[] ys = new int[3] {1, 2};

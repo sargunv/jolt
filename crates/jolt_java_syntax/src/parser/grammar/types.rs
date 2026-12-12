@@ -1,6 +1,6 @@
 //! Types, type arguments, and annotation element values.
 
-use jolt_syntax::{CompletedMarker, Marker};
+use jolt_syntax::CompletedMarker;
 
 use super::{
     EXPRESSION_STOPS, JavaSyntaxKind, Parser, TYPE_STOPS,
@@ -15,10 +15,7 @@ impl Parser<'_> {
         let starts_class_type = lookahead.at_name_segment();
 
         let base_kind = if starts_class_type {
-            let segments = self.start();
-            let segment = self.start();
-            self.parse_annotations();
-            self.parse_class_type_tail_from(segments, segment);
+            self.parse_class_type_segments(false);
             JavaSyntaxKind::ClassType
         } else {
             self.parse_annotations();
@@ -55,10 +52,7 @@ impl Parser<'_> {
         lookahead.skip_annotations();
 
         if lookahead.at_name_segment() {
-            let segments = self.start();
-            let segment = self.start();
-            self.parse_annotations();
-            self.parse_class_type_tail_from(segments, segment);
+            self.parse_class_type_segments(false);
             let completed = self.complete(ty, JavaSyntaxKind::ClassType);
             if self.starts_array_dimensions() {
                 let error = self.precede(completed);
@@ -141,26 +135,37 @@ impl Parser<'_> {
         self.complete(union, JavaSyntaxKind::UnionType)
     }
 
-    fn parse_class_type_tail_from(&mut self, segments: Marker, mut segment: Marker) {
-        self.parse_class_type_name_run();
-        self.parse_optional_type_argument_list();
-        self.complete(segment, JavaSyntaxKind::ClassTypeSegmentNode);
-        while self.dot_is_followed_by_annotated_name() {
-            self.bump();
-            segment = self.start();
+    /// A parameterized enclosing type starts a new segment after its
+    /// arguments, including in `new Outer<T>.Inner<>()`. Only the last
+    /// segment of a class instance creation can use diamond.
+    pub(super) fn parse_class_type_segments(&mut self, creation: bool) {
+        let segments = self.start();
+        loop {
+            let segment = self.start();
             self.parse_annotations();
-            self.parse_class_type_name_run();
+            self.parse_class_type_name_run(creation);
+            let diamond =
+                creation && self.at(JavaSyntaxKind::Lt) && self.nth(1) == JavaSyntaxKind::Gt;
             self.parse_optional_type_argument_list();
             self.complete(segment, JavaSyntaxKind::ClassTypeSegmentNode);
+            if !self.dot_is_followed_by_annotated_name() {
+                break;
+            }
+            if diamond {
+                self.error_unexpected("diamond must appear on the final type segment");
+            }
+            self.bump();
         }
         self.complete(segments, JavaSyntaxKind::ClassTypeSegmentList);
     }
 
-    pub(super) fn parse_class_type_name_run(&mut self) {
+    fn parse_class_type_name_run(&mut self, creation: bool) {
         let name = self.start();
         let mut lookahead = self.lookahead();
         lookahead.bump();
-        let qualified = if lookahead.at(JavaSyntaxKind::Dot) {
+        let qualified = if creation {
+            lookahead.at(JavaSyntaxKind::Dot)
+        } else if lookahead.at(JavaSyntaxKind::Dot) {
             lookahead.bump();
             lookahead.skip_annotations();
             lookahead.at_name_segment()
@@ -183,7 +188,11 @@ impl Parser<'_> {
         loop {
             let segment = self.start();
             self.parse_annotations();
-            self.bump();
+            if creation {
+                self.expect_type_identifier("expected class type segment");
+            } else {
+                self.bump();
+            }
             self.complete(segment, JavaSyntaxKind::QualifiedNameSegmentNode);
             if self.at(JavaSyntaxKind::Lt) || !self.dot_is_followed_by_annotated_name() {
                 break;
