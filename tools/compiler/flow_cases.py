@@ -710,6 +710,13 @@ def flow():
         "Object partial = new int[0][1]" + "[]" * 253 + ";\n"
         "System.out.println(all.getClass() == partial.getClass());",
     )
+    array = "int" + "[]" * 255
+    yield program(
+        "flow-array-maximum-rank-call",
+        "System.out.println(size(create()));",
+        f"static {array} create() {{ return new int[2]{'[]' * 254}; }}\n"
+        f"static int size({array} x) {{ return x.length; }}",
+    )
     for name, code, expr in [
         ("long", "prob.found.req", "new int[1][2L]"),
         ("boolean", "prob.found.req", "new int[false][1]"),

@@ -35,24 +35,32 @@ type Tail<'s> = Option<(Implicit<'s>, Option<Ty>)>;
 /// T becomes Pair<T, T>. Bound each type passed to the next step in
 /// either direction, independently of the call chain's source depth.
 fn check_chain_type(ty: &Ty, at: Node<'_>) -> Result<()> {
-    fn fits(ty: &Ty, depth: usize, remaining: &mut usize) -> bool {
+    fn fits(mut ty: &Ty, depth: usize, mut dimensions: u8, remaining: &mut usize) -> bool {
+        // Each [] consumes a type node. Count array dimensions separately
+        // from generic nesting so a legal rank-255 descriptor fits.
+        while let Ty::Array(inner) = ty {
+            if dimensions == 0 || *remaining == 0 {
+                return false;
+            }
+            dimensions -= 1;
+            *remaining -= 1;
+            ty = inner;
+        }
         if depth == 0 || *remaining == 0 {
             return false;
         }
         *remaining -= 1;
         match ty {
-            Ty::Array(inner) | Ty::Super(inner) | Ty::Extends(inner) => {
-                fits(inner, depth - 1, remaining)
-            }
+            Ty::Super(inner) | Ty::Extends(inner) => fits(inner, depth - 1, dimensions, remaining),
             Ty::Applied(..) | Ty::Inner(..) => ty
                 .enclosing_type()
                 .into_iter()
                 .chain(ty.arguments())
-                .all(|child| fits(child, depth - 1, remaining)),
+                .all(|child| fits(child, depth - 1, dimensions, remaining)),
             _ => true,
         }
     }
-    if fits(ty, 64, &mut 4096) {
+    if fits(ty, 64, 255, &mut 4096) {
         Ok(())
     } else {
         Err(crate::unsupported(
