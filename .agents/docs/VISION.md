@@ -40,12 +40,13 @@ and warm APIs on identical inputs, with fresh output directories.
 
 These priorities guide the work toward broader use.
 
-1. Expand independent coverage of invalid programs, inference, overloads,
-   definite assignment and linkage. Minimize disagreements into regression tests
-   and distinguish unsupported features from source errors.
-2. Compile larger dependency-backed libraries, including non-static member
-   classes, type-use annotations and module descriptors. Track the full input
-   set and explain any exclusions.
+1. Reduce false acceptances in the
+   [OpenJDK sweep](../../tools/compiler/langtools.md). Minimize disagreements on
+   casts, generic bounds, definite assignment and linkage into regression tests.
+   Distinguish unsupported features from source errors.
+2. Compile larger dependency-backed libraries, including multiple levels of
+   member classes, method-body type annotations and module descriptors. Track
+   the full input set and explain any exclusions.
 3. Profile successful clean builds and common edits separately. Protect
    deterministic output, source order for errors and isolation between builds
    when adding parallelism or reuse.

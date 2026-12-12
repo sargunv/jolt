@@ -54,6 +54,19 @@ impl Image {
         }
     }
 
+    pub(super) fn is_package(&mut self, name: &str) -> Result<bool> {
+        let Some(row) = self.find(&format!("/packages/{}", name.replace('/', ".")))? else {
+            return Ok(false);
+        };
+        for owner in self.read(&row)?.chunks_exact(8) {
+            // A module with only subpackages cannot satisfy an on-demand import.
+            if word(owner, 0)? == 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) fn lookup(&mut self, name: &str) -> Result<Option<Class>> {
         let Some((package, _)) = name.rsplit_once('/') else {
             return Ok(None);

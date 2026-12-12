@@ -15,6 +15,11 @@ pub struct Class {
     pub annotation: Option<Box<AnnotationType>>,
     /// Internal name from `this_class`.
     pub name: String,
+    /// A non-static member class receives an instance of this type as
+    /// the first constructor parameter (JVMS §4.7.6, JLS §8.8.1).
+    pub enclosing_class: Option<String>,
+    /// Directly declared member types, by simple and binary name, including static ones.
+    pub member_types: Vec<(String, String)>,
     /// Generic signature from the optional JVMS §4.7.9 attribute.
     pub signature: Option<String>,
     /// JVMS §4.1 access flags, including member visibility from `InnerClasses`.
@@ -158,6 +163,8 @@ impl Class {
         let fields = pool.members(&mut input, true, None)?;
         let methods = pool.members(&mut input, false, annotation.as_deref_mut())?;
 
+        let mut enclosing_class = None;
+        let mut member_types = Vec::new();
         let mut signature = None;
         let mut permitted_subclasses = Vec::new();
         let mut record_components = None;
@@ -200,22 +207,21 @@ impl Class {
             {
                 pool.meta_annotations(data, ty)?;
             } else if attribute == b"InnerClasses" {
-                for _ in 0..data.u16()? {
-                    let inner = data.u16()?;
-                    data.take(4)?;
-                    let flags = data.u16()?;
-                    if inner == this {
-                        const MEMBER_FLAGS: u16 = 0x000f;
-                        access = (access & !MEMBER_FLAGS) | (flags & MEMBER_FLAGS);
-                    }
-                }
-                data.end()?;
+                pool.inner_classes(
+                    data,
+                    this,
+                    &mut access,
+                    &mut enclosing_class,
+                    &mut member_types,
+                )?;
             }
         }
         input.end()?;
         Ok(Self {
             annotation,
             name,
+            enclosing_class,
+            member_types,
             signature,
             access,
             super_name,
@@ -238,6 +244,33 @@ struct Pool<'a> {
 }
 
 impl<'a> Pool<'a> {
+    fn inner_classes(
+        &mut self,
+        mut data: Input<'a>,
+        this: u16,
+        access: &mut u16,
+        enclosing_class: &mut Option<String>,
+        member_types: &mut Vec<(String, String)>,
+    ) -> Result<()> {
+        const MEMBER_FLAGS: u16 = 0x000f;
+        for _ in 0..data.u16()? {
+            let inner = data.u16()?;
+            let outer = data.u16()?;
+            let simple = data.u16()?;
+            let flags = data.u16()?;
+            if outer == this && simple != 0 {
+                member_types.push((self.text(simple)?, self.class(inner)?));
+            }
+            if inner == this {
+                if outer != 0 && flags & 0x0008 == 0 {
+                    *enclosing_class = Some(self.class(outer)?);
+                }
+                *access = (*access & !MEMBER_FLAGS) | (flags & MEMBER_FLAGS);
+            }
+        }
+        data.end()
+    }
+
     fn read(input: &mut Input<'a>) -> Result<Self> {
         let count = usize::from(input.u16()?);
         let mut entries: Vec<&[u8]> = Vec::with_capacity(count);

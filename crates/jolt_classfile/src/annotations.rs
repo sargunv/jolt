@@ -1,4 +1,4 @@
-//! Declaration annotations (JVMS §§4.7.16–19, 4.7.22).
+//! Declaration and type annotations (JVMS §§4.7.16–22).
 use super::{Constant, Pool, Result, count, u2, u4};
 
 /// A single use, identified by a JVM type descriptor. Omitted elements
@@ -31,6 +31,75 @@ pub struct Annotations {
     pub deprecated: bool,
     pub visible: Vec<Annotation>,
     pub invisible: Vec<Annotation>,
+    pub types: Vec<TypeAnnotation>,
+}
+
+/// A declaration's type annotation. The target identifies a signature type,
+/// the path selects a component of that type (JVMS §4.7.20).
+#[derive(Clone)]
+pub struct TypeAnnotation {
+    pub target: TypeTarget,
+    pub path: Vec<TypeStep>,
+    pub visible: bool,
+    pub annotation: Annotation,
+}
+
+#[derive(Clone, Copy)]
+pub enum TypeTarget {
+    ClassParameter(usize),
+    MethodParameter(usize),
+    Superclass,
+    Interface(usize),
+    ClassBound(usize, usize),
+    MethodBound(usize, usize),
+    Field,
+    Return,
+    Receiver,
+    FormalParameter(usize),
+    Throws(usize),
+}
+
+#[derive(Clone, Copy)]
+pub enum TypeStep {
+    Array,
+    Inner,
+    Wildcard,
+    Argument(usize),
+}
+
+impl TypeAnnotation {
+    fn write(&self, out: &mut Vec<u8>, pool: &mut Pool) -> Result<()> {
+        let index = |i| u8::try_from(i).map_err(|_| "type annotation index exceeds u1");
+        match self.target {
+            TypeTarget::ClassParameter(i) => out.extend([0, index(i)?]),
+            TypeTarget::MethodParameter(i) => out.extend([1, index(i)?]),
+            TypeTarget::Superclass => out.extend([0x10, 0xff, 0xff]),
+            TypeTarget::Interface(i) => {
+                out.push(0x10);
+                u2(out, count(i, "superinterface index exceeds u2")?);
+            }
+            TypeTarget::ClassBound(i, j) => out.extend([0x11, index(i)?, index(j)?]),
+            TypeTarget::MethodBound(i, j) => out.extend([0x12, index(i)?, index(j)?]),
+            TypeTarget::Field => out.push(0x13),
+            TypeTarget::Return => out.push(0x14),
+            TypeTarget::Receiver => out.push(0x15),
+            TypeTarget::FormalParameter(i) => out.extend([0x16, index(i)?]),
+            TypeTarget::Throws(i) => {
+                out.push(0x17);
+                u2(out, count(i, "throws index exceeds u2")?);
+            }
+        }
+        out.push(index(self.path.len())?);
+        for step in &self.path {
+            out.extend(match *step {
+                TypeStep::Array => [0, 0],
+                TypeStep::Inner => [1, 0],
+                TypeStep::Wildcard => [2, 0],
+                TypeStep::Argument(i) => [3, index(i)?],
+            });
+        }
+        self.annotation.write(out, pool)
+    }
 }
 
 /// Optional generic signature and annotation attributes for a method.
@@ -133,6 +202,8 @@ impl Annotations {
         u16::from(!self.visible.is_empty())
             + u16::from(!self.invisible.is_empty())
             + u16::from(self.deprecated)
+            + u16::from(self.types.iter().any(|t| t.visible))
+            + u16::from(self.types.iter().any(|t| !t.visible))
     }
     pub(super) fn write(&self, out: &mut Vec<u8>, pool: &mut Pool) -> Result<()> {
         if self.deprecated {
@@ -145,6 +216,22 @@ impl Annotations {
         ] {
             if !list.is_empty() {
                 attribute(out, pool, name, |out, pool| write_list(out, pool, list))?;
+            }
+        }
+        for (name, visible) in [
+            ("RuntimeVisibleTypeAnnotations", true),
+            ("RuntimeInvisibleTypeAnnotations", false),
+        ] {
+            let uses = self.types.iter().filter(|t| t.visible == visible);
+            let n = uses.clone().count();
+            if n != 0 {
+                attribute(out, pool, name, |out, pool| {
+                    u2(out, count(n, "too many type annotations")?);
+                    for t in uses {
+                        t.write(out, pool)?;
+                    }
+                    Ok(())
+                })?;
             }
         }
         Ok(())

@@ -12,9 +12,11 @@ from pathlib import Path
 
 import sweep
 from cases import Case, library, spring
+from libraries import LIBRARIES
 from oracle import (
     DEFAULT_JOLT,
     HERE,
+    classpath_for,
     compile_command,
     difference,
     observe,
@@ -77,8 +79,9 @@ def fingerprint(output):
 def benchmark(work, jolt, warm_jolt, case, warmups, runs):
     files = write_sources(work / "src", case.sources)
     count = len(files)
-    cp = work / "empty"
-    cp.mkdir()
+    cp = classpath_for(case, work)
+    if case.classpath:
+        print("Binary dependencies:", ", ".join(p.name for p in case.classpath))
     print(f"{platform.platform()}, {os.cpu_count()} CPUs")
     print(
         f"{case.name}, {count} Java files, {sum(p.stat().st_size for p in files)} bytes"
@@ -157,9 +160,7 @@ def main():
     )
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--files", type=int, default=100)
-    inputs.add_argument(
-        "--library", choices=["fnv", "murmur", "slf4j", "spring"]
-    )
+    inputs.add_argument("--library", choices=["fnv", *LIBRARIES, "spring"])
     inputs.add_argument(
         "--spring-reference",
         type=Path,

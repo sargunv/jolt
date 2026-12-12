@@ -1,73 +1,259 @@
-//! Static imports (JLS §§7.5.3–4). Enclosing declarations take precedence
-//! over imports. A single-member import takes precedence over a wildcard.
+//! Compilation-unit and lexical lookup (JLS §§6.4–6.5, 7.5). Resolve
+//! imports against packages and canonical names, never other imports.
+//! Members can be inherited, so check static imports after member entry.
 use crate::{
     Node, Required, Result,
     declarations::Unit,
     error,
-    symbols::{Resolved, Symbols},
+    expression::Receiver,
+    symbols::{Resolved, Symbols, package, qualified},
     unsupported,
 };
 use jolt_classfile::access;
+use jolt_syntax::AstNode;
+use std::collections::{HashMap, HashSet};
 
-pub(super) struct StaticImport<'s> {
-    at: Node<'s>,
-    ty: String,
+#[derive(Default)]
+pub(super) struct Imports {
+    pub types: HashMap<String, String>,
+    packages: Vec<String>,
+    members: Vec<String>,
+    statics: Vec<StaticImport>,
+}
+
+struct StaticImport {
+    index: usize,
+    owner: String,
     member: Option<String>,
 }
 
-impl<'s> StaticImport<'s> {
-    pub(super) fn new(mut ty: String, wildcard: bool, at: Node<'s>) -> Result<Self> {
-        let member = if wildcard {
-            None
-        } else {
-            let name = ty.rfind('/').at(at)?;
-            let member = ty.split_off(name + 1);
-            ty.pop();
-            Some(member)
-        };
-        Ok(Self { at, ty, member })
-    }
+impl StaticImport {
     fn accepts(&self, name: &str, wildcard: bool) -> bool {
         match &self.member {
             Some(n) => !wildcard && n == name,
             None => wildcard,
         }
     }
-    fn owner(&self, unit: &Unit<'_>, symbols: &mut Symbols<'_>) -> Result<String> {
-        symbols
-            .resolve(unit, &self.ty, self.at)?
-            .ok_or_else(|| error(self.at, format!("cannot find class {}", self.ty)))
+}
+
+fn visible(flags: u16, owner: &str, unit: &Unit<'_>) -> bool {
+    flags & access::PRIVATE == 0 && (flags & access::PUBLIC != 0 || package(owner) == unit.package)
+}
+
+fn merge(found: &mut Option<String>, candidate: String, name: &str, at: Node<'_>) -> Result<()> {
+    if found.as_ref().is_some_and(|old| old != &candidate) {
+        return Err(error(at, format!("ambiguous type {name}")));
     }
+    *found = Some(candidate);
+    Ok(())
 }
 
 impl Symbols<'_> {
+    // Once a prefix denotes a type, the rest must name its direct
+    // members. A class with the same name as a package shadows it.
+    fn canonical(&mut self, unit: &Unit<'_>, name: &str, at: Node<'_>) -> Result<Option<String>> {
+        let mut ty = None;
+        for end in name.match_indices('/').map(|(i, _)| i).chain([name.len()]) {
+            let prefix = &name[..end];
+            let next = if let Some(owner) = ty.as_deref() {
+                let simple = prefix.rsplit('/').next().at(at)?;
+                self.get(owner, at)?
+                    .member_types
+                    .iter()
+                    .find(|(n, _)| n == simple)
+                    .map(|(_, member)| member.clone())
+                    .ok_or_else(|| error(at, format!("cannot resolve member type {prefix}")))?
+            } else if prefix.contains('/')
+                && let Some(c) = self.lookup(prefix, at)?
+            {
+                if c.enclosing_class.is_some() || c.access & access::STATIC != 0 {
+                    return Err(error(at, format!("expected canonical name for {prefix}")));
+                }
+                prefix.to_owned()
+            } else {
+                continue;
+            };
+            self.check_type_access(unit, &next, at)?;
+            ty = Some(next);
+        }
+        Ok(ty)
+    }
+
+    pub(super) fn enter_imports(
+        &mut self,
+        unit: &Unit<'_>,
+        packages: &HashSet<&str>,
+    ) -> Result<()> {
+        if let Some(at) = unit.package_site {
+            let pkg = &unit.package;
+            for end in pkg.match_indices('/').map(|(i, _)| i).chain([pkg.len()]) {
+                let prefix = &pkg[..end];
+                if self.lookup(prefix, at)?.is_some() {
+                    return Err(error(at, format!("package clashes with class {prefix}")));
+                }
+            }
+        }
+        let mut imports = Imports::default();
+        imports.packages.push("java/lang".into());
+        for (index, import) in unit.imports.iter().enumerate() {
+            let at = import.syntax();
+            let name = qualified(import.name().at(at)?);
+            let wildcard = import.star().is_some();
+            if import.static_keyword().is_some() {
+                let (ty, member) = if wildcard {
+                    (name.as_str(), None)
+                } else {
+                    let (ty, member) = name.rsplit_once('/').at(at)?;
+                    (ty, Some(member.to_owned()))
+                };
+                let owner = self
+                    .canonical(unit, ty, at)?
+                    .ok_or_else(|| error(at, format!("cannot find class {ty}")))?;
+                imports.statics.push(StaticImport {
+                    index,
+                    owner,
+                    member,
+                });
+            } else if let Some(ty) = self.canonical(unit, &name, at)? {
+                if wildcard {
+                    imports.members.push(ty);
+                } else {
+                    let simple = name.rsplit('/').next().at(at)?;
+                    if unit.classes.iter().any(|h| {
+                        h.outer.is_none() && h.name == simple && unit.qualify(simple) != ty
+                    }) || imports.types.get(simple).is_some_and(|old| old != &ty)
+                    {
+                        return Err(error(at, format!("conflicting import for {simple}")));
+                    }
+                    imports.types.insert(simple.to_owned(), ty);
+                }
+            } else if wildcard
+                && (packages.contains(name.as_str())
+                    || self
+                        .path
+                        .is_package(&name)
+                        .map_err(|e| unsupported(at, format!("reading package {name}: {e}")))?)
+            {
+                imports.packages.push(name);
+            } else {
+                return Err(error(at, format!("cannot resolve import {name}")));
+            }
+        }
+        let _ = unit.bindings.set(imports);
+        Ok(())
+    }
+
+    fn imported_member_type(
+        &mut self,
+        unit: &Unit<'_>,
+        owner: &str,
+        name: &str,
+        only_static: bool,
+        at: Node<'_>,
+    ) -> Result<Option<String>> {
+        let Some(member) = self.member_type_name(owner, name, at)? else {
+            return Ok(None);
+        };
+        let flags = self.get(&member, at)?.access;
+        Ok(
+            (visible(flags, &member, unit) && (!only_static || flags & access::STATIC != 0))
+                .then_some(member),
+        )
+    }
+
+    pub(super) fn simple_type(
+        &mut self,
+        unit: &Unit<'_>,
+        name: &str,
+        at: Node<'_>,
+    ) -> Result<Option<String>> {
+        let imports = unit.bindings.get().at(at)?;
+        if let Some(nested) = unit.nested(self, name, at)? {
+            return Ok(Some(nested.binary));
+        }
+        let mut found = imports.types.get(name).cloned();
+        for import in imports.statics.iter().filter(|i| i.accepts(name, false)) {
+            if let Some(ty) = self.imported_member_type(unit, &import.owner, name, true, at)? {
+                merge(&mut found, ty, name, at)?;
+            }
+        }
+        if found.is_some() {
+            return Ok(found);
+        }
+        let local = unit.qualify(name);
+        if self.lookup(&local, at)?.is_some() {
+            self.check_type_access(unit, &local, at)?;
+            return Ok(Some(local));
+        }
+        for pkg in &imports.packages {
+            let full = format!("{pkg}/{name}");
+            if let Some(class) = self.lookup(&full, at)?
+                && class.access & access::PUBLIC != 0
+            {
+                merge(&mut found, full, name, at)?;
+            }
+        }
+        for owner in &imports.members {
+            if let Some(ty) = self.imported_member_type(unit, owner, name, false, at)? {
+                merge(&mut found, ty, name, at)?;
+            }
+        }
+        for import in imports.statics.iter().filter(|i| i.member.is_none()) {
+            if let Some(ty) = self.imported_member_type(unit, &import.owner, name, true, at)? {
+                merge(&mut found, ty, name, at)?;
+            }
+        }
+        Ok(found)
+    }
+
     pub(super) fn check_imports(&mut self, unit: &Unit<'_>) -> Result<()> {
-        for import in &unit.statics {
-            let owner = import.owner(unit, self)?;
+        let Some(imports) = unit.bindings.get() else {
+            return Ok(());
+        };
+        for import in &imports.statics {
+            let owner = &import.owner;
+            let at = unit.imports[import.index].syntax();
             if let Some(name) = &import.member {
-                let found = self.hierarchy(&owner, import.at, |c| {
-                    c.fields.iter().chain(&c.methods).any(|m| {
+                if let Some(ty) = self.imported_member_type(unit, owner, name, true, at)? {
+                    if unit
+                        .classes
+                        .iter()
+                        .any(|h| h.outer.is_none() && h.name == name)
+                        || imports.types.get(name).is_some_and(|old| old != &ty)
+                    {
+                        return Err(error(at, format!("conflicting import for {name}")));
+                    }
+                    continue;
+                }
+                let found = self.hierarchy(owner, at, |c| {
+                    let methods = c
+                        .methods
+                        .iter()
+                        .filter(|_| c.name == *owner || c.access & access::INTERFACE == 0);
+                    c.fields.iter().chain(methods).any(|m| {
                         m.name == *name
-                            && m.access & (access::STATIC | access::PRIVATE) == access::STATIC
-                            && (m.access & access::PUBLIC != 0
-                                || crate::symbols::package(&c.name) == unit.package)
+                            && m.access & access::STATIC != 0
+                            && visible(m.access, &c.name, unit)
                     })
                 })?;
                 if !found {
-                    if self
-                        .resolve(unit, &format!("{owner}${name}"), import.at)?
-                        .is_some()
-                    {
-                        return Err(unsupported(import.at, "static import of a member type"));
-                    }
-                    return Err(error(
-                        import.at,
-                        format!("cannot import static member {name}"),
-                    ));
+                    return Err(error(at, format!("cannot import static member {name}")));
                 }
             }
         }
         Ok(())
+    }
+
+    fn lexical_owner(&self, caller: &str) -> Option<String> {
+        let host = self.nests.get(caller)?;
+        Some(
+            self.source
+                .get(caller)?
+                .enclosing_class
+                .as_ref()
+                .unwrap_or(host)
+                .clone(),
+        )
     }
 
     pub(super) fn simple_field(
@@ -77,23 +263,42 @@ impl Symbols<'_> {
         name: &str,
         at: Node<'_>,
     ) -> Result<Option<Resolved>> {
+        Ok(self
+            .lexical_field(unit, caller, name, at)?
+            .map(|(field, _)| field))
+    }
+
+    pub(super) fn lexical_field(
+        &mut self,
+        unit: &Unit<'_>,
+        caller: &str,
+        name: &str,
+        at: Node<'_>,
+    ) -> Result<Option<(Resolved, Receiver)>> {
         if let Some(r) = self.field(caller, caller, name, at)? {
-            return Ok(Some(r));
+            return Ok(Some((r, Receiver::Implicit)));
         }
-        let mut found: Option<Resolved> = None;
+        if let Some(owner) = self.lexical_owner(caller)
+            && let Some(r) = self.field(caller, &owner, name, at)?
+        {
+            return Ok(Some((r, Receiver::Enclosing(owner))));
+        }
+        let statics = &unit.bindings.get().at(at)?.statics;
+        let mut found: Option<(Resolved, Receiver)> = None;
         for wildcard in [false, true] {
-            for import in unit.statics.iter().filter(|i| i.accepts(name, wildcard)) {
-                let owner = import.owner(unit, self)?;
-                if let Some(field) = self.field(caller, &owner, name, at)?
+            for import in statics.iter().filter(|i| i.accepts(name, wildcard)) {
+                let owner = &import.owner;
+                if let Some(field) = self.find_field(owner, name, at)?
                     && field.member.access & access::STATIC != 0
+                    && visible(field.member.access, &field.owner, unit)
                 {
                     if found
                         .as_ref()
-                        .is_some_and(|other| other.owner != field.owner)
+                        .is_some_and(|(other, _)| other.owner != field.owner)
                     {
                         return Err(error(at, format!("ambiguous static import {name}")));
                     }
-                    found = Some(field);
+                    found = Some((field, Receiver::Type(owner.clone())));
                 }
             }
             if found.is_some() {
@@ -103,40 +308,63 @@ impl Symbols<'_> {
         Ok(found)
     }
 
-    pub(super) fn imported_method(
+    pub(super) fn lexical_method(
         &mut self,
         unit: &Unit<'_>,
         caller: &str,
         name: &str,
         at: Node<'_>,
-    ) -> Result<Option<String>> {
-        if unit.statics.is_empty()
+    ) -> Result<Receiver> {
+        let statics = &unit.bindings.get().at(at)?.statics;
+        let outer = self.lexical_owner(caller);
+        if statics.is_empty() && outer.is_none()
             || self.hierarchy(caller, at, |c| c.methods.iter().any(|m| m.name == name))?
         {
-            return Ok(None);
+            return Ok(Receiver::Implicit);
         }
-        let mut found = None;
+        if let Some(owner) = outer
+            && self.hierarchy(&owner, at, |c| c.methods.iter().any(|m| m.name == name))?
+        {
+            return Ok(Receiver::Enclosing(owner));
+        }
+        // The same method can be inherited through multiple imports.
+        // Deduplicate declarations, not signatures: two unrelated owners
+        // with an identical applicable method make the call ambiguous.
+        let mut seen = HashSet::new();
+        let mut candidates = Vec::new();
         for wildcard in [false, true] {
-            for import in unit.statics.iter().filter(|i| i.accepts(name, wildcard)) {
-                let owner = import.owner(unit, self)?;
-                if self.hierarchy(&owner, at, |c| {
-                    c.methods
-                        .iter()
-                        .any(|m| m.name == name && m.access & access::STATIC != 0)
-                })? {
-                    if found.as_ref().is_some_and(|other| *other != owner) {
-                        return Err(unsupported(
-                            at,
-                            "static overloads imported from multiple types",
-                        ));
+            for import in statics.iter().filter(|i| i.accepts(name, wildcard)) {
+                let owner = &import.owner;
+                let start = candidates.len();
+                let mut hidden = HashSet::new();
+                self.hierarchy(owner, at, |c| {
+                    let interface = c.access & access::INTERFACE != 0;
+                    if !interface || c.name == *owner {
+                        for m in &c.methods {
+                            if m.name == name
+                                && m.access & (access::STATIC | access::BRIDGE) == access::STATIC
+                                && visible(m.access, &c.name, unit)
+                                && hidden.insert(crate::validate::key(m).1.to_owned())
+                                && seen.insert((c.name.clone(), m.descriptor.clone()))
+                            {
+                                candidates.push(Resolved {
+                                    owner: c.name.clone(),
+                                    member: m.clone(),
+                                    interface,
+                                });
+                            }
+                        }
                     }
-                    found = Some(owner);
+                    false
+                })?;
+                for method in &mut candidates[start..] {
+                    method.qualify(self, caller, owner, at)?;
                 }
             }
-            if found.is_some() {
-                break;
+            if !candidates.is_empty() {
+                return Ok(Receiver::Imported(candidates));
             }
         }
-        Ok(found)
+        Ok(Receiver::Implicit)
     }
 }

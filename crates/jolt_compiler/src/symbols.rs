@@ -24,6 +24,24 @@ pub(super) struct Symbols<'a> {
     pub path: &'a mut ClassPath,
 }
 
+/// A method call searches either one receiver hierarchy or the visible
+/// static methods contributed by the selected set of imports.
+#[derive(Clone, Copy)]
+pub(super) enum MethodLookup<'a> {
+    Type(&'a str),
+    Imported(&'a [Resolved]),
+}
+
+impl<'a> MethodLookup<'a> {
+    pub(super) fn owner(self, at: Node<'_>) -> Result<&'a str> {
+        match self {
+            Self::Type(owner) => Ok(owner),
+            Self::Imported(methods) => Ok(&methods.first().at(at)?.owner),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct Resolved {
     pub owner: String,
     pub member: Member,
@@ -59,12 +77,29 @@ pub(super) fn package(name: &str) -> &str {
 
 pub(super) fn qualified(name: j::NameSyntax<'_>) -> String {
     let mut result = String::new();
-    for token in name.syntax().tokens() {
-        if token.kind() == j::JavaSyntaxKind::Dot.to_raw() {
-            result.push('/');
-        } else {
-            result.push_str(&j::lexical_text(token));
+    // A qualified type may contain annotations between the dot and the name.
+    match name {
+        j::NameSyntax::Name(name) => {
+            if let Some(token) = name.identifier() {
+                result.push_str(&j::lexical_text(token));
+            }
         }
+        j::NameSyntax::QualifiedName(name) => {
+            for segment in name.first_segment().into_iter().chain(
+                name.remaining_segments()
+                    .into_iter()
+                    .flat_map(j::NameSegmentDotList::elements)
+                    .filter_map(item),
+            ) {
+                if let Some(token) = segment.identifier() {
+                    if !result.is_empty() {
+                        result.push('/');
+                    }
+                    result.push_str(&j::lexical_text(token));
+                }
+            }
+        }
+        j::NameSyntax::Bogus(_) => (),
     }
     result
 }
@@ -74,7 +109,7 @@ pub(super) fn dimensions(dims: Option<j::ArrayDimensions<'_>>) -> usize {
 }
 
 impl Symbols<'_> {
-    fn lookup(&mut self, name: &str, at: Node<'_>) -> Result<Option<&Class>> {
+    pub(super) fn lookup(&mut self, name: &str, at: Node<'_>) -> Result<Option<&Class>> {
         if let Some(c) = self.source.get(name) {
             return Ok(Some(c));
         }
@@ -88,65 +123,119 @@ impl Symbols<'_> {
             .ok_or_else(|| error(at, format!("cannot find class {name}")))
     }
 
+    /// Look up member types along each inheritance path, stopping at
+    /// the first declaration on each path (JLS §§8.5, 9.5).
+    pub(super) fn member_type_name(
+        &mut self,
+        owner: &str,
+        name: &str,
+        at: Node<'_>,
+    ) -> Result<Option<String>> {
+        let Some(class) = self.lookup(owner, at)? else {
+            return Ok(None);
+        };
+        if let Some((_, member)) = class.member_types.iter().find(|(n, _)| n == name) {
+            return Ok(Some(member.clone()));
+        }
+        if class.interfaces.is_empty()
+            && class
+                .super_name
+                .as_deref()
+                .is_none_or(|n| n == "java/lang/Object")
+        {
+            return Ok(None);
+        }
+        let mut pending: Vec<_> = class
+            .super_name
+            .iter()
+            .chain(&class.interfaces)
+            .cloned()
+            .collect();
+        let mut seen = HashSet::new();
+        let mut result = None;
+        while let Some(parent) = pending.pop() {
+            if parent == "java/lang/Object" || !seen.insert(parent.clone()) {
+                continue;
+            }
+            let class = self.get(&parent, at)?;
+            if let Some((_, nested)) = class.member_types.iter().find(|(n, _)| n == name) {
+                let nested = nested.clone();
+                let flags = self.get(&nested, at)?.access;
+                if flags & access::PRIVATE != 0
+                    || (flags & (access::PUBLIC | access::PROTECTED) == 0
+                        && package(&parent) != package(owner))
+                {
+                    continue;
+                }
+                if result.as_ref().is_some_and(|other| *other != nested) {
+                    return Err(error(at, format!("ambiguous member type {name}")));
+                }
+                result = Some(nested);
+            } else {
+                pending.extend(class.super_name.iter().chain(&class.interfaces).cloned());
+            }
+        }
+        Ok(result)
+    }
+
     pub(super) fn resolve(
         &mut self,
         unit: &Unit<'_>,
         name: &str,
         at: Node<'_>,
     ) -> Result<Option<String>> {
-        let mut candidate = if name.contains('/') {
-            name.to_owned()
-        } else if let Some(nested) = unit.nested(name, at) {
-            return Ok(Some(nested));
-        } else if let Some(full) = unit.imports.get(name) {
-            full.clone()
-        } else {
-            let local = unit.qualify(name);
-            if self.lookup(&local, at)?.is_some() {
-                return Ok(Some(local));
-            }
-            let mut found = None;
-            for pkg in &unit.wildcards {
-                let full = format!("{pkg}/{name}");
-                if let Some(class) = self.lookup(&full, at)?
-                    && class.access & access::PUBLIC != 0
-                {
-                    if found.as_ref().is_some_and(|old| old != &full) {
-                        return Err(error(at, format!("ambiguous type {name}")));
-                    }
-                    found = Some(full);
-                }
-            }
-            return Ok(found);
+        let Some((head, _)) = name.split_once('/') else {
+            return self.simple_type(unit, name, at);
         };
-        // Canonical member type names use dots, binary names use '$'.
-        if self.lookup(&candidate, at)?.is_none() {
-            let Some((first, tail)) = candidate.split_once('/') else {
-                return Ok(None);
-            };
-            let owner = unit
-                .imports
-                .get(first)
-                .cloned()
-                .unwrap_or_else(|| unit.qualify(first));
-            if self.lookup(&owner, at)?.is_some() {
-                candidate = format!("{owner}${}", tail.replace('/', "$"));
+        // Once a prefix names a type, select its actual member types. A
+        // guessed '$' name misses inherited members and can alias a field
+        // with a differently cased class on case-insensitive filesystems.
+        let mut owner = self.simple_type(unit, head, at)?;
+        let mut start = head.len() + 1;
+        for end in name
+            .match_indices('/')
+            .skip(1)
+            .map(|(i, _)| i)
+            .chain([name.len()])
+        {
+            let next = if let Some(binary) = &owner {
+                let Some(member) = self.member_type_name(binary, &name[start..end], at)? else {
+                    return Ok(None);
+                };
+                member
+            } else if self.lookup(&name[..end], at)?.is_some() {
+                name[..end].to_owned()
             } else {
-                while let Some(index) = candidate.rfind('/') {
-                    candidate.replace_range(index..=index, "$");
-                    if self.lookup(&candidate, at)?.is_some() {
-                        break;
-                    }
-                }
-            }
+                continue;
+            };
+            self.check_type_access(unit, &next, at)?;
+            owner = Some(next);
+            start = end + 1;
         }
-        let Some(c) = self.lookup(&candidate, at)? else {
-            return Ok(None);
-        };
-        if c.access & access::PUBLIC == 0 && package(&candidate) != unit.package {
+        Ok(owner)
+    }
+
+    pub(super) fn check_type_access(
+        &mut self,
+        unit: &Unit<'_>,
+        candidate: &str,
+        at: Node<'_>,
+    ) -> Result<()> {
+        let visibility = self.get(candidate, at)?.access;
+        if visibility & access::PRIVATE != 0
+            && !unit.classes.iter().any(|h| {
+                h.outer.is_none()
+                    && self.nests.get(candidate) == Some(&unit.qualify(h.name))
+                    && h.node.text_range().start() <= at.text_range().start()
+                    && h.node.text_range().end() >= at.text_range().end()
+            })
+        {
             return Err(error(at, format!("inaccessible class {candidate}")));
         }
-        Ok(Some(candidate))
+        if visibility & access::PUBLIC == 0 && package(candidate) != unit.package {
+            return Err(error(at, format!("inaccessible class {candidate}")));
+        }
+        Ok(())
     }
 
     pub(super) fn class_literal(
@@ -213,32 +302,7 @@ impl Symbols<'_> {
                 "char" => Ty::Char,
                 _ => return Err(feature(at)),
             }),
-            j::Type::ClassType(c) => {
-                let mut name = String::new();
-                let mut args = None;
-                for segment in c.segments().at(at)?.elements().filter_map(item) {
-                    if args.is_some() {
-                        return Err(unsupported(at, "generic enclosing type"));
-                    }
-                    args = segment.type_arguments();
-                    if !name.is_empty() {
-                        name.push('/');
-                    }
-                    name.push_str(&qualified(segment.name().at(at)?));
-                }
-                if args.is_none()
-                    && let Some(ty) = self.variable_type(unit, &name, at)?
-                {
-                    return Ok(ty);
-                }
-                let owner = self
-                    .resolve(unit, &name, at)?
-                    .ok_or_else(|| error(at, format!("cannot resolve type {name}")))?;
-                let Some(args) = args else {
-                    return Ok(Ty::Class(owner));
-                };
-                self.applied_type(unit, owner, args, at)
-            }
+            j::Type::ClassType(c) => self.class_type(unit, c),
             j::Type::ArrayType(a) => {
                 let component = j::Type::cast(a.element_type().at(at)?.syntax()).at(at)?;
                 self.ty(unit, component)?
@@ -248,7 +312,125 @@ impl Symbols<'_> {
         }
     }
 
-    fn applied_type(
+    fn class_type(&mut self, unit: &Unit<'_>, c: j::ClassType<'_>) -> Result<Ty> {
+        let at = c.syntax();
+        let mut name = String::new();
+        let mut args = None;
+        let mut qualifier = None;
+        for segment in c.segments().at(at)?.elements().filter_map(item) {
+            if let Some(list) = args {
+                if qualifier.is_some() {
+                    return Err(unsupported(at, "multiple generic enclosing types"));
+                }
+                let outer = self
+                    .resolve(unit, &name, at)?
+                    .ok_or_else(|| error(at, format!("cannot resolve type {name}")))?;
+                qualifier = Some(self.applied_type(unit, outer, list, at)?);
+                name.clear();
+            }
+            args = segment.type_arguments();
+            if !name.is_empty() {
+                name.push('/');
+            }
+            name.push_str(&qualified(segment.name().at(at)?));
+        }
+        if qualifier.is_none()
+            && args.is_none()
+            && let Some(ty) = self.variable_type(unit, &name, at)?
+        {
+            return Ok(ty);
+        }
+        let binary = if let Some(outer) = &qualifier {
+            let member = self
+                .member_type_name(outer.class_name().at(at)?, &name, at)?
+                .ok_or_else(|| error(at, format!("cannot resolve member type {name}")))?;
+            self.check_type_access(unit, &member, at)?;
+            member
+        } else {
+            self.resolve(unit, &name, at)?
+                .ok_or_else(|| error(at, format!("cannot resolve type {name}")))?
+        };
+        let ty = if let Some(list) = args {
+            self.applied_type(unit, binary, list, at)?
+        } else {
+            Ty::Class(binary)
+        };
+        self.select_enclosing(unit, &name, ty, args.is_some(), qualifier, at)
+    }
+
+    fn select_enclosing(
+        &mut self,
+        unit: &Unit<'_>,
+        name: &str,
+        ty: Ty,
+        parameterized: bool,
+        mut qualifier: Option<Ty>,
+        at: Node<'_>,
+    ) -> Result<Ty> {
+        let member = ty.class_name().at(at)?;
+        if !member.contains('$') {
+            return Ok(ty);
+        }
+        let class = self.get(member, at)?;
+        let Some(outer) = class.enclosing_class.clone() else {
+            if qualifier.is_some() {
+                return Err(error(at, "static member of a parameterized type"));
+            }
+            return Ok(ty);
+        };
+        let raw = !parameterized
+            && class
+                .signature
+                .as_deref()
+                .is_some_and(|s| s.starts_with('<'));
+        if raw && qualifier.is_some() {
+            return Err(error(at, "missing inner type arguments"));
+        }
+        if !self
+            .get(&outer, at)?
+            .signature
+            .as_deref()
+            .is_some_and(|s| s.starts_with('<'))
+        {
+            return Ok(ty);
+        }
+        // A simple name may be inherited. Project the lexical receiver onto
+        // the actual declaring type, preserving any reordering of arguments.
+        if qualifier.is_none()
+            && !name.contains('/')
+            && let Some(nested) = unit.nested(self, name, at)?
+        {
+            let implicit = self.implicit_arguments(nested.scope);
+            if !implicit.is_empty()
+                && std::iter::successors(at.parent(), |n| n.parent())
+                    .take_while(|n| n.text_range() != nested.body)
+                    .any(crate::generics::static_boundary)
+            {
+                return Err(error(
+                    at,
+                    "inner type requires a parameterized enclosing type",
+                ));
+            }
+            qualifier = Some(Ty::Applied(nested.scope.into(), implicit));
+        }
+        if raw {
+            return Ok(ty);
+        }
+        let projected = if let Some(receiver) = qualifier {
+            self.supertype_arguments(&receiver, &outer, at)?
+        } else {
+            vec![]
+        };
+        if projected.is_empty() {
+            if !ty.arguments().is_empty() {
+                return Err(error(at, "type arguments on a member of a raw type"));
+            }
+            return Ok(ty);
+        }
+        Ok(ty.with_owner(Ty::Applied(outer, projected)))
+    }
+
+    pub(super) fn applied_type(
         &mut self,
         unit: &Unit<'_>,
         owner: String,
@@ -290,7 +472,12 @@ impl Symbols<'_> {
             }
             return Ok(Ty::Class(owner));
         }
-        if !bounded && (self.pending_bounds.is_none() || !self.source.contains_key(&owner)) {
+        // A receiver must use exactly the declaring class's own variables.
+        // Its declaration checks this directly, including intersection bounds
+        // that cannot be recovered from the erasure of a single variable.
+        if at.parent().and_then(j::ReceiverParameter::cast).is_some()
+            || !bounded && (self.pending_bounds.is_none() || !self.source.contains_key(&owner))
+        {
             return Ok(Ty::Applied(owner, types));
         }
         let ty = Ty::Applied(owner, types);
@@ -333,10 +520,16 @@ impl Symbols<'_> {
             (Ty::Null, _) => Ok(to.kind() == Kind::Ref),
             (_, Ty::Class(t)) if t == "java/lang/Object" => Ok(from.kind() == Kind::Ref),
             (
-                Ty::Class(f) | Ty::Applied(f, _) | Ty::Variable(_, f),
-                Ty::Class(t) | Ty::Applied(t, _),
+                Ty::Class(f) | Ty::Applied(f, _) | Ty::Inner(f, _) | Ty::Variable(_, f),
+                Ty::Class(t) | Ty::Applied(t, _) | Ty::Inner(t, _),
             ) => {
                 if !self.hierarchy(f, at, |c| c.name == *t)? {
+                    return Ok(false);
+                }
+                if let (Ty::Inner(_, a), Ty::Inner(_, b)) = (from, to)
+                    && f == t
+                    && !self.assignable(&a.owner, &b.owner, at)?
+                {
                     return Ok(false);
                 }
                 if to.arguments().is_empty() || matches!(from, Ty::Variable(..)) {
@@ -366,8 +559,17 @@ impl Symbols<'_> {
                     }
                     let fits = match required {
                         Ty::Wildcard => true,
-                        Ty::Extends(upper) => self.assignable(actual, upper, at)?,
-                        Ty::Super(lower) => self.assignable(lower, actual, at)?,
+                        Ty::Extends(upper) => match actual {
+                            Ty::Extends(inner) => self.assignable(inner, upper, at)?,
+                            Ty::Wildcard | Ty::Super(_) => {
+                                upper.class_name() == Some("java/lang/Object")
+                            }
+                            _ => self.assignable(actual, upper, at)?,
+                        },
+                        Ty::Super(lower) => match actual {
+                            Ty::Super(inner) => self.assignable(lower, inner, at)?,
+                            _ => self.assignable(lower, actual, at)?,
+                        },
                         _ => false,
                     };
                     if !fits {
@@ -461,6 +663,23 @@ impl Symbols<'_> {
         name: &str,
         at: Node<'_>,
     ) -> Result<Option<Resolved>> {
+        let found = self.find_field(owner, name, at)?;
+        if let Some(r) = &found
+            && !self.accessible(caller, r, at)?
+        {
+            return Err(error(at, format!("inaccessible field {name}")));
+        }
+        Ok(found)
+    }
+
+    /// Static wildcard imports filter out invisible declarations, whereas
+    /// ordinary field selection reports an access error at the use site.
+    pub(super) fn find_field(
+        &mut self,
+        owner: &str,
+        name: &str,
+        at: Node<'_>,
+    ) -> Result<Option<Resolved>> {
         let mut found = None;
         let mut queue = vec![owner.to_owned()];
         let mut seen = HashSet::new();
@@ -482,11 +701,6 @@ impl Symbols<'_> {
                 continue;
             }
             queue.extend(class.interfaces.iter().chain(&class.super_name).cloned());
-        }
-        if let Some(r) = &found
-            && !self.accessible(caller, r, at)?
-        {
-            return Err(error(at, format!("inaccessible field {name}")));
         }
         Ok(found)
     }
@@ -533,27 +747,28 @@ impl Symbols<'_> {
     /// arity agree. Ordinary overloaded calls can still resolve after lowering.
     pub(super) fn argument_target(
         &mut self,
-        owner: &str,
+        lookup: MethodLookup<'_>,
         name: &str,
-        arity: usize,
-        index: usize,
+        expressions: &[j::Expression<'_>],
+        prior: &[Ty],
         site: crate::generics::Inference<'_>,
         at: Node<'_>,
     ) -> Result<Option<Ty>> {
-        let mut descriptors = vec![];
-        self.hierarchy(owner, at, |c| {
-            descriptors.extend(
-                c.methods
-                    .iter()
-                    .filter(|m| m.name == name && m.access & access::BRIDGE == 0)
-                    .map(|m| (c.name.clone(), m.descriptor.clone(), m.signature.clone())),
-            );
-            name == "<init>"
-        })?;
+        let owner = lookup.owner(at)?;
+        let index = prior.len();
+        let operand = expressions[index];
+        let functional = crate::expression::functional_operand(operand);
+        let candidates = self.candidates(lookup, name, at)?;
         let mut target = None;
-        for (declaring, descriptor, signature) in descriptors {
-            let (params, _) = Ty::method(&descriptor, at)?;
-            if params.len() != arity {
+        for candidate in candidates {
+            let declaring = candidate.owner;
+            let flags = candidate.member.access;
+            let signature = candidate.member.signature;
+            let (params, _) =
+                self.source_parameters(&declaring, name, &candidate.member.descriptor, at)?;
+            if params.len() != expressions.len()
+                || !self.applicable(prior, &params[..index], Phase::Loose, at)?
+            {
                 continue;
             }
             let Some(param) = params.get(index) else {
@@ -562,9 +777,13 @@ impl Symbols<'_> {
             if param.kind() != Kind::Ref {
                 continue;
             }
-            let param = if let Some(sig) = signature {
+            let param = if let Some(sig) = signature
+                && (flags & access::STATIC != 0
+                    || site.diamond
+                    || !self.raw_receiver(owner, site.receiver, at)?)
+            {
                 let inherited;
-                let receiver = if owner == declaring {
+                let receiver = if owner == declaring || flags & access::STATIC != 0 {
                     site.receiver
                 } else {
                     inherited = self.supertype_arguments(
@@ -584,12 +803,50 @@ impl Symbols<'_> {
             } else {
                 param.clone()
             };
+            // JLS §15.12.2.1: discard candidates which cannot accept a
+            // lambda or method reference before assigning its target type.
+            if functional {
+                let Some(interface) = param.class_name() else {
+                    continue;
+                };
+                let Ok((_, method, _)) = self.functional_method(interface, at) else {
+                    continue;
+                };
+                if let j::Expression::LambdaExpression(expr) = operand
+                    && Ty::method(&method.descriptor, at)?.0.len()
+                        != expr
+                            .parameters()
+                            .at(at)?
+                            .elements()
+                            .filter_map(item)
+                            .count()
+                {
+                    continue;
+                }
+            }
             if target.as_ref().is_some_and(|t| *t != param) {
                 return Ok(None);
             }
             target = Some(param);
         }
         Ok(target)
+    }
+
+    /// Variable arity specificity includes the element type even when
+    /// no arguments were packed. Distinct declarations can expand to the
+    /// same parameter list and still be ambiguous (JLS §15.12.2.5).
+    fn more_specific(&mut self, left: &Call, right: &Call, at: Node<'_>) -> Result<bool> {
+        if !self.applicable(&left.params, &right.params, Phase::Strict, at)? {
+            return Ok(false);
+        }
+        if let (Some((_, a)), Some((_, b))) = (&left.spread, &right.spread) {
+            return Ok(self.assignable(a, b, at)?
+                && (a != b
+                    || left.params != right.params
+                    || crate::validate::key(&left.method.member)
+                        == crate::validate::key(&right.method.member)));
+        }
+        Ok(true)
     }
 
     pub(super) fn method(
@@ -600,6 +857,19 @@ impl Symbols<'_> {
         args: &[Ty],
         at: Node<'_>,
     ) -> Result<Call> {
+        self.overload(caller, MethodLookup::Type(owner), name, args, at)
+    }
+
+    fn candidates(
+        &mut self,
+        lookup: MethodLookup<'_>,
+        name: &str,
+        at: Node<'_>,
+    ) -> Result<Vec<Resolved>> {
+        let owner = match lookup {
+            MethodLookup::Type(owner) => owner,
+            MethodLookup::Imported(methods) => return Ok(methods.to_vec()),
+        };
         let mut candidates = Vec::new();
         self.hierarchy(owner, at, |class| {
             for m in &class.methods {
@@ -619,13 +889,28 @@ impl Symbols<'_> {
             }
             name == "<init>"
         })?;
+        Ok(candidates)
+    }
+
+    pub(super) fn overload(
+        &mut self,
+        caller: &str,
+        lookup: MethodLookup<'_>,
+        name: &str,
+        args: &[Ty],
+        at: Node<'_>,
+    ) -> Result<Call> {
+        let owner = lookup.owner(at)?;
+        let imported = matches!(lookup, MethodLookup::Imported(_));
+        let candidates = self.candidates(lookup, name, at)?;
         let mut choices = vec![];
         for candidate in candidates {
             if !self.accessible(caller, &candidate, at)? {
                 continue;
             }
-            let (params, ret) = Ty::method(&candidate.member.descriptor, at)?;
-            if params == args {
+            let (params, ret) =
+                self.source_parameters(owner, name, &candidate.member.descriptor, at)?;
+            if !imported && params == args {
                 return Ok(Call {
                     method: candidate,
                     params,
@@ -654,7 +939,7 @@ impl Symbols<'_> {
             let Some(mut best) = best else {
                 continue;
             };
-            let mut competing = vec![];
+            let mut competing = vec![best];
             for index in best + 1..choices.len() {
                 if phase == Phase::Varargs && !choices[index].expand(args.len()) {
                     continue;
@@ -664,19 +949,17 @@ impl Symbols<'_> {
                     continue;
                 }
                 competing.push(index);
-                if self.applicable(params, &choices[best].params, Phase::Strict, at)?
-                    && *params != choices[best].params
+                if self.more_specific(&choices[index], &choices[best], at)?
+                    && !self.more_specific(&choices[best], &choices[index], at)?
                 {
                     best = index;
                 }
             }
             for index in competing {
-                if !self.applicable(
-                    &choices[best].params,
-                    &choices[index].params,
-                    Phase::Strict,
-                    at,
-                )? {
+                if index != best
+                    && (!self.more_specific(&choices[best], &choices[index], at)?
+                        || imported && self.more_specific(&choices[index], &choices[best], at)?)
+                {
                     return Err(error(at, format!("ambiguous call to {owner}.{name}")));
                 }
             }

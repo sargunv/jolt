@@ -69,19 +69,24 @@ evaluating a null operand. On Windows use `"out/app;out/lib"` for the classpath.
    spelling unless Unicode translation or Java's identifier comparison rules
    change it.
 2. **Enter declarations.** Register every source type before resolving member
-   types. This lets the first file refer to the last. Source and binary symbols
-   share the same member representation. `jolt_classpath` looks up platform
-   types in the JDK runtime image or JMODs, then searches class directories and
-   JARs in order. Each classpath instance caches hits and misses. Create a fresh
+   types. Resolve imports and establish the superclass and interface graph for
+   the batch before resolving fields and methods. This lets the first file refer
+   to a member type inherited from the last. Source and binary symbols share the
+   same member representation. `jolt_classpath` looks up platform types in the
+   JDK runtime image or JMODs, then searches class directories and JARs in
+   order. Each classpath instance caches hits and misses. Create a fresh
    instance after changing a dependency.
 3. **Check declarations.** Resolve bounds, inheritance, overrides and
-   declaration annotations. Evaluate constant fields across the batch so a
-   client can inline a constant from a later file. Generate bridge methods where
-   callers use a different erased descriptor from the implementation.
+   declaration annotations. Type annotations on signatures carry a target and a
+   path to the annotated part of the type, such as an array component or a
+   wildcard bound. Evaluate constant fields across the batch so a client can
+   inline a constant from a later file. Generate bridge methods where callers
+   use a different erased descriptor from the implementation.
 4. **Check bodies and generate instructions.** Expression attribution determines
    types and emits symbolic JVM instructions. Local flow tracks definite
    assignment, reachability and pattern bindings. Argument fragments preserve
-   evaluation order while overload resolution chooses conversions. Generic
+   evaluation order while overload resolution chooses conversions. Named
+   transfers to an enclosing statement run intervening cleanup code. Generic
    signatures describe source types. Descriptors describe the types used at JVM
    linkage.
 5. **Assemble.** `jolt_classfile` owns each constant pool and encodes modified
@@ -93,17 +98,24 @@ evaluating a null operand. On Windows use `"out/app;out/lib"` for the classpath.
 ## Coverage and limits
 
 The oracle exercises packages, inheritance, overloaded calls, generics, arrays,
-boxing, varargs, annotations, records, enums, lambdas, method references,
-anonymous classes, loops, switches, synchronized blocks and exception handling.
+boxing, varargs, annotations, records, enums, lambdas, method references, member
+and anonymous classes, labeled loops, switches, synchronized blocks and
+exception handling. A non-static member class constructor receives the enclosing
+instance as its first JVM argument. Anonymous classes can also capture
+effectively final locals. The compiler supports a single level of named member
+classes. Anonymous subclasses of inner classes and some combinations of
+enclosing generic types remain unsupported.
+
 Generic records support implicit and compact constructors. Explicit canonical
 constructors and annotated components are unsupported. Other gaps include module
-declarations, annotation processing, non-static member classes, type-use
-annotations, and parts of generic inference, overload resolution and flow
-analysis. Sealed types, type and record patterns, guards and switch
-exhaustiveness work for common cases. Exhaustiveness is incomplete for nested
-record patterns and generic sealed hierarchies. Constant labels after pattern
-labels are unsupported. Very deep expressions can reach an explicit nesting
-limit. There is no fallback compiler.
+declarations, annotation processing, type annotations inside method bodies, and
+parts of generic inference, overload resolution and flow analysis.
+
+Sealed types, type and record patterns, guards and switch exhaustiveness work
+for common cases. Exhaustiveness is incomplete for nested record patterns and
+generic sealed hierarchies. Constant labels after pattern labels are
+unsupported. Very deep expressions can reach an explicit nesting limit. There is
+no fallback compiler.
 
 ## Verification and measurement
 
@@ -116,8 +128,13 @@ expected source location without writing classes.
 
 `mise run compiler:oracle --suite all --count 512` includes pinned third-party
 sources. The harness verifies imported classes without executing their
-application code. `mise run compiler:bench --library slf4j` times clean builds
-of the SLF4J API. It reports fresh CLI processes and warmed API calls for both
-compilers. The
+application code. The
+[OpenJDK compiler test sweep](https://github.com/sargunv/jolt/blob/main/tools/compiler/langtools.md)
+checks isolated compiler tests from the JDK 25 sources. It reports false
+acceptances, false rejections, unsupported inputs, diagnostic locations,
+verification failures and differences in the generated APIs separately.
+
+`mise run compiler:bench --library slf4j` times clean builds of the SLF4J API.
+It reports fresh CLI processes and warmed API calls for both compilers. The
 [compiler harness guide](https://github.com/sargunv/jolt/tree/main/tools/compiler)
 describes the measurements, the Spring sweep and how to reproduce failures.

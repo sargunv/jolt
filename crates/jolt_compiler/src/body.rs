@@ -46,7 +46,7 @@ pub(super) struct Body<'s, 'b, 'p> {
     pub symbols: &'b mut Symbols<'p>,
     pub code: Code,
     pub locals: Vec<Local<'s>>,
-    pub(super) control: Control,
+    pub(super) control: Control<'s>,
     pub(super) finals: Finals,
     pub(super) next_slot: u16,
     pub(super) before_super: bool,
@@ -63,7 +63,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         symbols: &'b mut Symbols<'p>,
         lambdas: &'b mut crate::lambda::Lambdas,
         initializing: Option<bool>,
-    ) -> Result<Option<Code>> {
+    ) -> Result<(Option<Code>, Option<Ty>)> {
         let mut b = Self {
             class,
             method,
@@ -80,6 +80,9 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         if class.header.flags & access::ENUM != 0 && method.member.name == "<init>" {
             b.next_slot += 2; // Enum name and ordinal precede source parameters.
         }
+        if class.inner.is_some() && method.member.name == "<init>" {
+            b.next_slot += 1; // JLS §8.8.1. The enclosing instance is slot 1.
+        }
         for (token, ty, is_final) in &method.params {
             b.declare(
                 class.unit.text(*token),
@@ -89,6 +92,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 method.node,
             )?;
         }
+        let mut inferred = None;
         let falls = match method.body {
             Implementation::Constructor(block) => b.constructor(block)?,
             Implementation::StaticInit => {
@@ -99,13 +103,19 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 true
             }
             Implementation::Block(block) => b.block(block)?,
-            Implementation::Lambda(expr) => b.lambda_body(expr)?,
-            Implementation::Abstract => return Ok(None),
-            Implementation::Anonymous => return Ok(Some(crate::anonymous::constructor(&mut b)?)),
-            Implementation::Enum => return Ok(Some(crate::enums::compile(&mut b)?)),
+            Implementation::Lambda(expr) => {
+                let (falls, ty) = b.lambda_body(expr)?;
+                inferred = ty;
+                falls
+            }
+            Implementation::Abstract => return Ok((None, None)),
+            Implementation::Anonymous => {
+                return Ok((Some(crate::anonymous::constructor(&mut b)?), None));
+            }
+            Implementation::Enum => return Ok((Some(crate::enums::compile(&mut b)?), None)),
             Implementation::Record => {
                 crate::records::compile(&mut b)?;
-                return Ok(Some(b.code));
+                return Ok((Some(b.code), None));
             }
         };
         if falls {
@@ -115,7 +125,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             b.finals.complete(method.node)?;
             b.code.return_value(Kind::Void);
         }
-        Ok(Some(b.code))
+        Ok((Some(b.code), inferred))
     }
 
     pub(super) fn is_static(&self) -> bool {
@@ -195,14 +205,19 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             .flat_map(j::ConstructorBodyEntryList::items)
             .peekable();
         let mut args = None;
+        let mut qualifier = None;
         let mut delegates = false;
         if let Some(j::ConstructorBodyEntry::ConstructorInvocation(invocation)) =
             entries.peek().copied()
         {
-            if invocation.qualifier().is_some() {
-                return Err(feature(invocation.syntax()));
-            }
+            qualifier = invocation.qualifier();
             delegates = j::lexical_text(invocation.target().at(invocation.syntax())?) == "this";
+            if delegates && qualifier.is_some() {
+                return Err(error(
+                    invocation.syntax(),
+                    "cannot qualify this constructor",
+                ));
+            }
             args = invocation.arguments();
             entries.next();
         }
@@ -229,6 +244,11 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                     .invoke(Invoke::Special, owner, "<init>", "(Ljava/lang/String;I)V");
             }
         } else {
+            if let Some(q) = qualifier {
+                self.qualified_super(owner, q)?;
+            } else {
+                self.implicit_outer(owner, self.method.node)?;
+            }
             self.construct(owner, args, self.method.node)?;
         }
         self.before_super = false;
@@ -247,7 +267,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         Ok(falls)
     }
 
-    fn initialize(&mut self, static_init: bool) -> Result<()> {
+    pub(super) fn initialize(&mut self, static_init: bool) -> Result<()> {
         self.initializing = Some(static_init);
         // Initializers are in class scope, outside the constructor parameters.
         let params = std::mem::take(&mut self.locals);
@@ -330,7 +350,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
 
     fn local(&mut self, decl: j::LocalVariableDeclaration<'s>) -> Result<()> {
         let at = decl.syntax();
-        let is_final = crate::declarations::final_modifier(decl.modifiers())?;
+        let is_final = self.local_modifiers(decl.modifiers())?;
         let declared = match decl.r#type().at(at)? {
             j::LocalVariableType::Type(ty) => Some(self.symbols.ty(self.class.unit, ty)?),
             j::LocalVariableType::Token(_) => None,
@@ -423,8 +443,13 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 self.locals.drain(start..init_end);
                 Ok(falls)
             }
-            S::BreakStatement(b) if b.label().is_none() => self.branch(false, at),
-            S::ContinueStatement(c) if c.label().is_none() => self.branch(true, at),
+            S::LabeledStatement(l) => self.labeled(l),
+            S::BreakStatement(b) => {
+                self.branch(false, b.label().map(|t| self.class.unit.text(t)), at)
+            }
+            S::ContinueStatement(c) => {
+                self.branch(true, c.label().map(|t| self.class.unit.text(t)), at)
+            }
             _ => Err(feature(at)),
         }
     }
@@ -676,15 +701,12 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 return Err(error(at, "var cannot have array dimensions"));
             }
         };
-        if !self.symbols.assignable(&element, &ty, at)? {
-            if index.is_none() {
-                return Err(unsupported(at, "generic Iterable element inference"));
-            }
+        if !self.symbols.convertible(&element, &ty, at)? {
             return Err(error(at, "incompatible enhanced-for element type"));
         }
-        element.convert(&ty, &mut self.code);
+        element.adapt(&ty, &mut self.code);
         let before = self.assigned();
-        let is_final = crate::declarations::final_modifier(var.modifiers())?;
+        let is_final = self.local_modifiers(var.modifiers())?;
         let kind = ty.kind();
         let slot = self.declare(
             self.class.unit.text(var.name().at(at)?),
@@ -735,7 +757,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             self.code.load(Kind::Ref, sequence);
             self.code.load(Kind::Int, index);
             self.code.emit(component.array_ops().0);
-            Ok((*component, Some(index)))
+            Ok((component.read_type(), Some(index)))
         } else if source != Ty::Null
             && self
                 .symbols
@@ -760,16 +782,20 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 "next",
                 "()Ljava/lang/Object;",
             );
-            let args = self
+            // Iterator.next returns Object. Read the wildcard's upper bound
+            // before selecting a cast target, just like an ordinary call.
+            let element = self
                 .symbols
-                .supertype_arguments(&source, "java/lang/Iterable", at)?;
-            let element = if let [arg] = args.as_slice() {
-                self.code
-                    .checkcast(arg.class_name().unwrap_or(&arg.descriptor()));
-                arg.clone()
-            } else {
-                Ty::Class("java/lang/Object".into())
-            };
+                .supertype_arguments(&source, "java/lang/Iterable", at)?
+                .into_iter()
+                .next()
+                .unwrap_or(Ty::Wildcard)
+                .read_type();
+            match element.class_name() {
+                Some("java/lang/Object") => (),
+                Some(name) => self.code.checkcast(name),
+                None => self.code.checkcast(&element.descriptor()),
+            }
             Ok((element, None))
         } else {
             Err(error(at, "enhanced for requires an array or Iterable"))
@@ -781,7 +807,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
 /// entire descriptor, including the dimensions.
 fn verification_type(ty: &Ty) -> Option<String> {
     match ty {
-        Ty::Class(name) | Ty::Applied(name, _) => Some(name.clone()),
+        Ty::Class(name) | Ty::Applied(name, _) | Ty::Inner(name, _) => Some(name.clone()),
         Ty::Array(_) => Some(ty.descriptor()),
         _ => None,
     }
@@ -1171,7 +1197,7 @@ impl<'s> Body<'s, '_, '_> {
         self.code.instance_of(&name);
         self.code.jump(Condition::Eq, miss);
         let id = self.class.unit.text(pattern.name().at(at)?);
-        let is_final = crate::declarations::final_modifier(pattern.modifiers())?;
+        let is_final = self.local_modifiers(pattern.modifiers())?;
         if id != "_" {
             let slot = self.declare(id, ty.clone(), is_final, true, at)?;
             self.code.load(Kind::Ref, temp);

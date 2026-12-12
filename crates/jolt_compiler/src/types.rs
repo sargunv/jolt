@@ -15,6 +15,9 @@ pub(super) enum Ty {
     Double,
     Class(String),
     Applied(String, Vec<Self>),
+    /// A non-static member selected through a parameterized enclosing type.
+    /// The binary name still uses '$', including in erased descriptors.
+    Inner(String, Box<InnerType>),
     /// Source type parameter name and the JVM internal name of its erasure.
     Variable(String, String),
     Wildcard,
@@ -22,6 +25,22 @@ pub(super) enum Ty {
     Super(Box<Self>),
     Array(Box<Self>),
     Null,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct InnerType {
+    pub owner: Ty,
+    pub arguments: Vec<Ty>,
+}
+
+impl InnerType {
+    pub(super) fn simple_name<'a>(&self, binary: &'a str) -> &'a str {
+        self.owner
+            .class_name()
+            .and_then(|outer| binary.strip_prefix(outer))
+            .and_then(|tail| tail.strip_prefix('$'))
+            .unwrap_or(binary)
+    }
 }
 
 impl Ty {
@@ -38,6 +57,7 @@ impl Ty {
             Self::Array(_)
             | Self::Class(_)
             | Self::Applied(_, _)
+            | Self::Inner(_, _)
             | Self::Variable(..)
             | Self::Wildcard
             | Self::Extends(_)
@@ -52,7 +72,13 @@ impl Ty {
     }
 
     pub(super) fn array(mut self, count: usize, at: Node<'_>) -> Result<Self> {
-        if count > 255 || self == Self::Void {
+        let mut rank = count;
+        let mut element = &self;
+        while let Self::Array(inner) = element {
+            rank += 1;
+            element = inner;
+        }
+        if rank > 255 || self == Self::Void {
             return Err(error(at, "invalid array type"));
         }
         for _ in 0..count {
@@ -72,11 +98,17 @@ impl Ty {
             Self::Long => "J",
             Self::Float => "F",
             Self::Double => "D",
-            Self::Class(name) | Self::Applied(name, _) | Self::Variable(_, name) => {
+            Self::Class(name)
+            | Self::Applied(name, _)
+            | Self::Inner(name, _)
+            | Self::Variable(_, name) => {
                 return format!("L{name};");
             }
             Self::Array(element) => return format!("[{}", element.descriptor()),
-            Self::Null | Self::Wildcard | Self::Extends(_) | Self::Super(_) => "Ljava/lang/Object;",
+            // Capture keeps the upper bound even under array dimensions.
+            // Reads of T[] may need a checkcast from Object[] to that array.
+            Self::Extends(bound) => return bound.descriptor(),
+            Self::Null | Self::Wildcard | Self::Super(_) => "Ljava/lang/Object;",
         }
         .into()
     }

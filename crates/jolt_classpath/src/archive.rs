@@ -1,7 +1,12 @@
 //! Index class names from the ZIP central directory once. Read, inflate and
 //! verify only the entries actually referenced by the sources.
 
-use std::{collections::HashMap, fs::File, io::Result, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::File,
+    io::Result,
+    path::Path,
+};
 
 use flate2::read::DeflateDecoder;
 use rawzip::{CompressionMethod, FileReader, ZipArchive, ZipArchiveEntryWayfinder};
@@ -13,6 +18,7 @@ type Zip = ZipArchive<FileReader>;
 pub(super) struct Archive {
     zip: Zip,
     index: HashMap<String, Entry>,
+    packages: Option<HashSet<String>>,
 }
 
 struct Entry {
@@ -88,7 +94,27 @@ impl Archive {
             versioned.sort_by_key(|(number, _, _)| *number);
             index.extend(versioned.into_iter().map(|(_, name, entry)| (name, entry)));
         }
-        Ok(Self { zip, index })
+        Ok(Self {
+            zip,
+            index,
+            packages: None,
+        })
+    }
+
+    pub(super) fn is_package(&mut self, name: &str) -> bool {
+        self.packages
+            .get_or_insert_with(|| {
+                let mut packages = HashSet::new();
+                for key in self.index.keys() {
+                    if let Some((package, _)) = key.rsplit_once('/')
+                        && !packages.contains(package)
+                    {
+                        packages.insert(package.to_owned());
+                    }
+                }
+                packages
+            })
+            .contains(name)
     }
 
     pub(super) fn read(&self, name: &str) -> Result<Option<Vec<u8>>> {

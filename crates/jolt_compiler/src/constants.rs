@@ -125,7 +125,10 @@ pub(super) fn fields(
             } => !folded.contains(name),
             _ => true,
         });
-        if !class.finals.iter().any(|(_, is_static)| *is_static)
+        // Enum constants are constructed by <clinit> independently of
+        // ordinary field initializers, including when all of those fold.
+        if class.header.flags & access::ENUM == 0
+            && !class.finals.iter().any(|(_, is_static)| *is_static)
             && !class.initializers.iter().any(|init| {
                 matches!(
                     init,
@@ -148,6 +151,7 @@ pub(super) fn fields(
 pub(super) fn annotation(
     class: &Declaration<'_>,
     symbols: &mut Symbols<'_>,
+    locals: &[Local<'_>],
     expr: E<'_>,
     ty: &Ty,
 ) -> Result<C> {
@@ -160,7 +164,7 @@ pub(super) fn annotation(
     };
     let mut eval = Eval {
         symbols,
-        locals: &[],
+        locals,
         pending: HashMap::new(),
         failure: None,
     };

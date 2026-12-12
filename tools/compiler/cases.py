@@ -1,14 +1,12 @@
 """Java compiler probes. Only hand-written and generated programs run main."""
 
-import hashlib
-import io
 import random
-import urllib.request
-import zipfile
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
 from textwrap import dedent, indent
+
+from libraries import LIBRARIES, pinned
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -21,6 +19,7 @@ class Case:
     error: str | None = None  # javac -XDrawDiagnostics code
     dependency: str | None = None  # directory or jar
     client: str | None = None  # separately compiled Client.java
+    classpath: tuple[Path, ...] = ()  # pinned binary dependencies, in order
 
 
 def program(name, body, members="", *, dependency=None):
@@ -686,21 +685,6 @@ def semantics():
     )
 
 
-def pinned(url, sha256):
-    cache = ROOT / "target/compiler-oracle/library" / url.rsplit("/", 1)[1]
-    if cache.exists():
-        data = cache.read_bytes()
-    else:
-        with urllib.request.urlopen(url, timeout=20) as response:
-            data = response.read(1 << 20)
-    if hashlib.sha256(data).hexdigest() != sha256:
-        raise ValueError(f"wrong SHA-256 for {url}, check {cache}")
-    if not cache.exists():
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        cache.write_bytes(data)
-    return data
-
-
 def library(pattern):
     # Entire production source sets. Verify and compare their APIs without
     # initializing any library classes or running upstream tests or builds.
@@ -710,28 +694,14 @@ def library(pattern):
             "0b2cb5506d94e6dc3a7dc6ca311785dd3bc78143/src/main/java/com/bitlove/FNV.java",
             "4b0c411b1873abf7975ae4299704fb674da71141b00218fa99c53a30ece59bcc",
         )
-        yield Case("fnv", {"FNV.java": source.decode()}, None)
-    for name, url, digest in [
-        (
-            "murmur",
-            "https://repo.maven.apache.org/maven2/com/sangupta/murmur/"
-            "1.0.0/murmur-1.0.0-sources.jar",
-            "09dac3f5b2bdea65f8e515ddaa7047768e1a6b499bed4e12b50d9adc1b14c86d",
-        ),
-        (
-            "slf4j",
-            "https://repo.maven.apache.org/maven2/org/slf4j/slf4j-api/"
-            "2.0.17/slf4j-api-2.0.17-sources.jar",
-            "db0d08d8efa05ad19d174d747bd9d8e68dbb02b596812fe7b3a681656e346694",
-        ),
-    ]:
-        if not fnmatchcase(name, pattern):
-            continue
-        archive = pinned(url, digest)
-        with zipfile.ZipFile(io.BytesIO(archive)) as jar:
-            sources = {
-                file: jar.read(file).decode()
-                for file in jar.namelist()
-                if file.endswith(".java")
-            }
-        yield Case(name, sources, None)
+        yield Case(
+            "fnv", {"FNV.java": source.read_text(encoding="utf-8")}, None
+        )
+    for name, spec in LIBRARIES.items():
+        if fnmatchcase(name, pattern):
+            yield Case(
+                name,
+                spec.sources(),
+                None,
+                classpath=tuple(jar.fetch() for jar in spec.dependencies),
+            )

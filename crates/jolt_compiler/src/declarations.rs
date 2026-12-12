@@ -11,36 +11,60 @@ use crate::{
 use jolt_classfile::{Class as Writer, access as a};
 use jolt_classpath::{Class, Member};
 use jolt_java_syntax as j;
-use jolt_syntax::{AstNode, LineIndex, SyntaxToken, TokenId};
-use std::collections::HashMap;
+use jolt_syntax::{AstNode, LineIndex, NodeId, SyntaxToken, TokenId};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Default)]
+pub(super) struct Lexical {
+    names: HashMap<TokenId, String>,
+    /// Only walk a signature for type paths if the parse contains annotations there.
+    pub annotated: HashSet<NodeId>,
+}
 
 // Retain only changed spellings. Ordinary names continue to borrow source
 // text, while all references and declarations can borrow for the parse lifetime.
-pub(super) fn translated_names(parse: &j::JavaParse<'_>) -> Result<HashMap<TokenId, String>> {
-    let mut names = HashMap::new();
+pub(super) fn translated_names(parse: &j::JavaParse<'_>) -> Result<Lexical> {
+    let mut lexical = Lexical::default();
     for token in parse.syntax().tokens() {
         if token.kind() == j::JavaSyntaxKind::Identifier.to_raw()
             && let std::borrow::Cow::Owned(name) = j::lexical_text(token)
         {
-            names.insert(token.id(), name);
+            lexical.names.insert(token.id(), name);
         } else if token.kind() == j::JavaSyntaxKind::At.to_raw()
             && let Some(ann) = j::Annotation::cast(token.parent())
+            && let Some(owner) = crate::annotations::check_site(ann)?
         {
-            crate::annotations::check_site(ann)?;
+            lexical.annotated.insert(owner);
         }
     }
-    Ok(names)
+    Ok(lexical)
 }
 
 pub(super) struct Unit<'s> {
-    names: &'s HashMap<TokenId, String>,
+    pub lexical: &'s Lexical,
     pub source: &'s Source,
     pub lines: LineIndex,
     pub package: String,
-    pub statics: Vec<crate::imports::StaticImport<'s>>,
-    pub imports: HashMap<String, String>,
-    pub wildcards: Vec<String>,
+    pub package_site: Option<Node<'s>>,
+    pub imports: Vec<j::ImportDeclaration<'s>>,
+    pub bindings: std::cell::OnceCell<crate::imports::Imports>,
     pub classes: Vec<Header<'s>>,
+    scopes: Vec<Scope>,
+}
+
+/// Parallel to the headers in source order. Lookups use a binary search
+/// followed by the containing scopes only, even in a large generated file.
+struct Scope {
+    owner: String,
+    outer: Option<usize>,
+}
+
+/// A lexical lookup also identifies the scope through which the type was
+/// selected. A subclass can inherit a member of a generic superclass.
+pub(super) struct NestedType<'a> {
+    pub binary: String,
+    pub scope: &'a str,
+    pub body: jolt_syntax::TextRange,
 }
 
 #[derive(Clone, Copy)]
@@ -58,7 +82,8 @@ pub(super) struct Header<'s> {
 
 impl<'s> Unit<'s> {
     pub(super) fn text(&self, token: SyntaxToken<'s>) -> &'s str {
-        self.names
+        self.lexical
+            .names
             .get(&token.id())
             .map_or_else(|| token.text(), String::as_str)
     }
@@ -66,18 +91,19 @@ impl<'s> Unit<'s> {
     pub(super) fn new(
         source: &'s Source,
         root: j::CompilationUnit<'s>,
-        names: &'s HashMap<TokenId, String>,
+        lexical: &'s Lexical,
     ) -> Result<Self> {
         use j::CompilationUnitItem as I;
         let mut unit = Self {
             source,
-            names,
+            lexical,
             lines: LineIndex::new(&source.text),
             package: String::new(),
-            imports: HashMap::new(),
-            statics: vec![],
-            wildcards: vec!["java/lang".into()],
+            package_site: None,
+            imports: vec![],
+            bindings: std::cell::OnceCell::new(),
             classes: vec![],
+            scopes: vec![],
         };
         let mut compact = false;
         for entry in root.items().at(root.syntax())?.items() {
@@ -86,11 +112,11 @@ impl<'s> Unit<'s> {
                 I::PackageDeclaration(p) => {
                     if !unit.package.is_empty()
                         || !unit.imports.is_empty()
-                        || !unit.statics.is_empty()
                         || !unit.classes.is_empty()
                     {
                         return Err(error(at, "misplaced package declaration"));
                     }
+                    unit.package_site = Some(at);
                     unit.package = qualified(p.name().at(at)?);
                 }
                 I::ImportDeclaration(i) => {
@@ -100,25 +126,7 @@ impl<'s> Unit<'s> {
                     if !unit.classes.is_empty() {
                         return Err(error(at, "import after type declaration"));
                     }
-                    let name = qualified(i.name().at(at)?);
-                    if i.static_keyword().is_some() {
-                        unit.statics.push(crate::imports::StaticImport::new(
-                            name,
-                            i.star().is_some(),
-                            at,
-                        )?);
-                    } else if i.star().is_some() {
-                        unit.wildcards.push(name);
-                    } else {
-                        let simple = name.rsplit('/').next().at(at)?.to_owned();
-                        if unit
-                            .imports
-                            .insert(simple, name.clone())
-                            .is_some_and(|n| n != name)
-                        {
-                            return Err(error(at, "conflicting imports"));
-                        }
-                    }
+                    unit.imports.push(i);
                 }
                 I::AnnotationInterfaceDeclaration(a) => unit.add_annotation(a, None)?,
                 I::EnumDeclaration(e) => unit.add_enum(e, None)?,
@@ -159,6 +167,17 @@ impl<'s> Unit<'s> {
                 members: root.items().at(at)?.syntax(),
             });
         }
+        let mut top = None;
+        unit.scopes.reserve(unit.classes.len());
+        for (index, header) in unit.classes.iter().enumerate() {
+            if header.outer.is_none() {
+                top = Some(index);
+            }
+            unit.scopes.push(Scope {
+                owner: unit.binary_name(*header),
+                outer: header.outer.and(top),
+            });
+        }
         Ok(unit)
     }
 
@@ -186,8 +205,6 @@ impl<'s> Unit<'s> {
                 }
                 header.flags |= a::PUBLIC;
                 header.source_flags |= a::PUBLIC | a::STATIC;
-            } else if header.source_flags & a::STATIC == 0 {
-                return Err(unsupported(header.node, "non-static inner class"));
             }
         }
         self.classes.push(header);
@@ -404,35 +421,31 @@ impl<'s> Unit<'s> {
         }
     }
 
-    pub(super) fn nested(&self, name: &str, site: Node<'_>) -> Option<String> {
-        let mut node = Some(site);
-        while let Some(current) = node {
-            if let Some(token) = j::ClassDeclaration::cast(current)
-                .and_then(j::ClassDeclaration::name)
-                .or_else(|| {
-                    j::InterfaceDeclaration::cast(current).and_then(j::InterfaceDeclaration::name)
-                })
-                .or_else(|| j::EnumDeclaration::cast(current).and_then(j::EnumDeclaration::name))
-                .or_else(|| {
-                    j::RecordDeclaration::cast(current).and_then(j::RecordDeclaration::name)
-                })
-                .or_else(|| {
-                    j::AnnotationInterfaceDeclaration::cast(current)
-                        .and_then(j::AnnotationInterfaceDeclaration::name)
-                })
+    pub(super) fn nested(
+        &self,
+        symbols: &mut Symbols<'_>,
+        name: &str,
+        site: Node<'_>,
+    ) -> Result<Option<NestedType<'_>>> {
+        let range = site.text_range();
+        let mut index = self
+            .classes
+            .partition_point(|h| h.members.text_range().start() <= range.start())
+            .checked_sub(1);
+        while let Some(i) = index {
+            let scope = &self.scopes[i];
+            if range.end() <= self.classes[i].members.text_range().end()
+                && let Some(member) = symbols.member_type_name(&scope.owner, name, site)?
             {
-                let outer = j::lexical_text(token);
-                if let Some(h) = self
-                    .classes
-                    .iter()
-                    .find(|h| h.outer == Some(outer.as_ref()) && h.name == name)
-                {
-                    return Some(self.binary_name(*h));
-                }
+                return Ok(Some(NestedType {
+                    binary: member,
+                    scope: &scope.owner,
+                    body: self.classes[i].members.text_range(),
+                }));
             }
-            node = current.parent();
+            index = scope.outer;
         }
-        None
+        Ok(None)
     }
 
     pub(super) fn qualify(&self, name: &str) -> String {
@@ -566,10 +579,11 @@ pub(super) struct Declaration<'s> {
     pub(super) bridges: Vec<crate::validate::Bridge>,
     pub(super) methods: Vec<Method<'s>>,
     pub(super) finals: Vec<(String, bool)>,
+    pub(super) inner: Option<crate::inner::Inner>,
     pub(super) anonymous_count: std::cell::Cell<usize>,
     pub(super) anonymous: Option<crate::anonymous::Enclosing>,
     pub initializers: Vec<Initializer<'s>>,
-    field_ends: HashMap<&'s str, (jolt_syntax::TextSize, bool)>,
+    pub(super) field_ends: HashMap<&'s str, (jolt_syntax::TextSize, bool)>,
 }
 
 pub(super) enum Initializer<'s> {
@@ -641,7 +655,14 @@ impl<'s> Declaration<'s> {
         } else {
             "java/lang/Object"
         };
+        let enclosing_class = header
+            .outer
+            .filter(|_| !header.name.is_empty() && header.source_flags & a::STATIC == 0)
+            .map(|outer| unit.qualify(outer));
+        let inner = enclosing_class.clone().map(crate::inner::Inner::new);
         let class = Class {
+            enclosing_class,
+            member_types: Vec::new(),
             permitted_subclasses: vec![],
             record_components: None,
             annotation: None,
@@ -650,7 +671,7 @@ impl<'s> Declaration<'s> {
                 (!prefix.is_empty()).then(|| format!("{prefix}L{parent};"))
             },
             name: name.clone(),
-            access: header.flags,
+            access: (header.flags & !VIS) | (header.source_flags & (VIS | a::STATIC)),
             super_name: Some(parent.into()),
             interfaces: if header.flags & a::ANNOTATION != 0 {
                 vec!["java/lang/annotation/Annotation".into()]
@@ -660,6 +681,16 @@ impl<'s> Declaration<'s> {
             fields: vec![],
             methods: vec![],
         };
+        if let Some(outer) = header.outer
+            && !header.name.is_empty()
+        {
+            symbols
+                .source
+                .get_mut(&unit.qualify(outer))
+                .at(header.node)?
+                .member_types
+                .push((header.name.to_owned(), name.clone()));
+        }
         if symbols.source.insert(name.clone(), class).is_some() {
             return Err(error(header.node, format!("duplicate class {name}")));
         }
@@ -670,6 +701,7 @@ impl<'s> Declaration<'s> {
             parent: parent.into(),
             methods: vec![],
             bridges: vec![],
+            inner,
             anonymous_count: std::cell::Cell::new(0),
             anonymous: None,
             initializers: vec![],
@@ -682,15 +714,9 @@ impl<'s> Declaration<'s> {
         let h = self.header;
         let interface = h.flags & a::INTERFACE != 0;
         let mut class = symbols.source[&self.name].clone();
-        for name in self.unit.imports.values() {
-            if symbols.resolve(self.unit, name, h.node)?.is_none() {
-                return Err(error(h.node, format!("cannot resolve import {name}")));
-            }
-        }
         if h.flags & a::ANNOTATION != 0 {
             class.annotation = Some(crate::annotations::annotation_type(self, symbols)?);
         }
-        self.supertypes(symbols, &mut class)?;
         if j::EnumBody::cast(h.members).is_none() {
             self.members(&mut class, symbols)?;
         }
@@ -745,34 +771,50 @@ impl<'s> Declaration<'s> {
                 Implementation::StaticInit,
             ));
         }
+        if let Some(inner) = &mut self.inner {
+            inner.prepare(&mut self.methods, &class.fields);
+        }
         class.methods = self.methods.iter().map(|m| m.member.clone()).collect();
         symbols.source.insert(self.name.clone(), class);
         Ok(())
     }
 
-    fn supertypes(&mut self, symbols: &mut Symbols<'_>, class: &mut Class) -> Result<()> {
+    pub(super) fn supertypes(&mut self, symbols: &mut Symbols<'_>) -> Result<()> {
         let h = self.header;
-        if h.parent.is_none() && h.interfaces.is_none() && class.signature.is_none() {
+        if h.parent.is_none()
+            && h.interfaces.is_none()
+            && symbols.source[&self.name].signature.is_none()
+        {
             return Ok(());
         }
+        let mut class = symbols.source[&self.name].clone();
         let parent = if let Some(ext) = h.parent {
             let mut types = ext.types().at(h.node)?.elements().filter_map(item);
             let ty = symbols.ty(self.unit, types.next().at(h.node)?)?;
             let owner = ty
                 .class_name()
                 .ok_or_else(|| error(h.node, "expected superclass"))?;
-            if types.next().is_some()
+            if matches!(ty, Ty::Variable(..))
+                || types.next().is_some()
                 || symbols.get(owner, h.node)?.access & (a::FINAL | a::INTERFACE) != 0
             {
                 return Err(error(h.node, "invalid superclass"));
             }
             self.parent = owner.to_owned();
             class.super_name = Some(owner.to_owned());
+            // A static import used in a bound can refer to an inherited
+            // member of this very class (JLS §7.5.3).
+            symbols
+                .source
+                .get_mut(&self.name)
+                .at(h.node)?
+                .super_name
+                .clone_from(&class.super_name);
             ty
         } else {
             Ty::Class(self.parent.clone())
         };
-        let mut generic = class.signature.is_some() || !parent.arguments().is_empty();
+        let mut generic = class.signature.is_some() || !matches!(parent, Ty::Class(_));
         let mut variables = Vec::new();
         let mut signature =
             crate::generics::prefix(h.node, Some((symbols, self.unit)), Some(&mut variables))?;
@@ -790,7 +832,8 @@ impl<'s> Declaration<'s> {
             let name = ty
                 .class_name()
                 .ok_or_else(|| error(h.node, "expected interface"))?;
-            if symbols.get(name, h.node)?.access & a::INTERFACE == 0
+            if matches!(ty, Ty::Variable(..))
+                || symbols.get(name, h.node)?.access & a::INTERFACE == 0
                 || class.interfaces.iter().any(|i| i == name)
             {
                 return Err(error(h.node, "invalid superinterface"));
@@ -800,6 +843,7 @@ impl<'s> Declaration<'s> {
             class.interfaces.push(name.into());
         }
         class.signature = generic.then_some(signature);
+        symbols.source.insert(self.name.clone(), class);
         Ok(())
     }
 
@@ -995,6 +1039,78 @@ impl<'s> Declaration<'s> {
         Ok(())
     }
 
+    /// The explicit receiver names an existing instance. It contributes
+    /// annotations but no argument to the source or JVM descriptor (JLS §8.4.1).
+    fn receiver_parameter(
+        &self,
+        receiver: j::ReceiverParameter<'s>,
+        index: usize,
+        method: &Method<'s>,
+        symbols: &mut Symbols<'_>,
+    ) -> Result<()> {
+        let at = receiver.syntax();
+        if index != 0 || method.member.access & a::STATIC != 0 {
+            return Err(error(at, "invalid receiver parameter"));
+        }
+        let qualifier = receiver.qualifier().map(|token| self.unit.text(token));
+        let ty = symbols.ty(self.unit, receiver.r#type().at(at)?)?;
+        let owner = if method.member.name == "<init>" {
+            if self.inner.is_none() || qualifier != self.header.outer {
+                return Err(error(at, "expected enclosing instance receiver"));
+            }
+            symbols.source[&self.name]
+                .enclosing_class
+                .as_deref()
+                .at(at)?
+        } else {
+            if qualifier.is_some() {
+                return Err(error(at, "unexpected receiver qualifier"));
+            }
+            &self.name
+        };
+        if ty.class_name() != Some(owner) {
+            return Err(error(at, "receiver type must match enclosing class"));
+        }
+        // Method type parameters can shadow class variables with the
+        // same name and erasure. A receiver cannot use those substitutes.
+        if let Some(params) = crate::generics::parameters(method.node) {
+            let shadowed: HashSet<_> = params
+                .parameters()
+                .at(at)?
+                .elements()
+                .filter_map(item)
+                .filter_map(j::TypeParameter::name)
+                .map(|n| self.unit.text(n))
+                .collect();
+            for arg in at
+                .descendants()
+                .filter_map(|n| j::TypeArgument::cast(n.as_node()?))
+            {
+                if let Some(j::Type::ClassType(c)) = arg.r#type()
+                    && let Some(part) = c.segments().at(at)?.elements().find_map(item)
+                    && let Some(j::NameSyntax::Name(name)) = part.name()
+                    && shadowed.contains(self.unit.text(name.identifier().at(at)?))
+                {
+                    return Err(error(at, "receiver uses a method type parameter"));
+                }
+            }
+        }
+        let mut part = &ty;
+        loop {
+            let class = part.class_name().at(at)?;
+            let expected = symbols
+                .type_parameters
+                .get(class)
+                .map_or(&[][..], Vec::as_slice);
+            if matches!(part, Ty::Variable(..)) || part.arguments() != expected {
+                return Err(error(at, "receiver must use declaring type parameters"));
+            }
+            let Ty::Inner(_, inner) = part else { break };
+            part = &inner.owner;
+        }
+        Ok(())
+    }
+
     fn add_method(
         &mut self,
         mut method: Method<'s>,
@@ -1018,11 +1134,16 @@ impl<'s> Declaration<'s> {
             exceptions.push(ty);
         }
         let mut desc = String::from("(");
-        for param in params
+        for (index, param) in params
             .into_iter()
             .flat_map(j::FormalParameterList::elements)
             .filter_map(item)
+            .enumerate()
         {
+            if let j::FormalParameterSyntax::ReceiverParameter(receiver) = param {
+                self.receiver_parameter(receiver, index, &method, symbols)?;
+                continue;
+            }
             let j::FormalParameterSyntax::FormalParameter(p) = param else {
                 return Err(feature(param.syntax()));
             };
@@ -1034,6 +1155,12 @@ impl<'s> Declaration<'s> {
                 return Err(error(node, "varargs parameter must be last"));
             }
             if p.ellipsis().is_some() {
+                if dimensions(p.dimensions()) != 0 {
+                    return Err(error(
+                        p.syntax(),
+                        "array dimensions after a varargs parameter name",
+                    ));
+                }
                 method.member.access |= a::VARARGS;
             }
             desc.push_str(&ty.descriptor());
@@ -1086,7 +1213,7 @@ impl<'s> Declaration<'s> {
                 &info.owner,
                 info.method.as_ref().map(|(n, d)| (n.as_str(), d.as_str())),
             );
-            out.nest(&info.owner, &[(&self.name, "", 0)]);
+            out.nest(&info.host, &[(&self.name, "", 0)]);
             return;
         }
         let host = self.header.outer.unwrap_or(self.header.name);
@@ -1111,7 +1238,7 @@ impl<'s> Declaration<'s> {
         let at = self.header.node;
         let metadata = crate::annotations::prepare(self, symbols)?;
         let c = &symbols.source[&self.name];
-        let mut out = Writer::new(c.access, &self.name, &self.parent);
+        let mut out = Writer::new(self.header.flags, &self.name, &self.parent);
         out.permitted_subclasses(&c.permitted_subclasses);
         if let Some(signature) = &c.signature {
             out.signature(signature);
@@ -1138,8 +1265,15 @@ impl<'s> Declaration<'s> {
             );
         }
         let mut lambdas = crate::lambda::Lambdas::default();
+        // Inner constructors need a prefix only known once every method
+        // has been lowered: a method may retain the enclosing instance.
+        let mut constructors = Vec::new();
         for m in &self.methods {
-            let code = Body::compile(self, m, symbols, &mut lambdas, None)?;
+            let (code, _) = Body::compile(self, m, symbols, &mut lambdas, None)?;
+            if self.inner.is_some() && m.member.name == "<init>" {
+                constructors.push((m, code.at(m.node)?));
+                continue;
+            }
             let descriptor;
             let desc = if self.header.flags & a::ENUM != 0 && m.member.name == "<init>" {
                 descriptor = crate::enums::descriptor(&m.member.descriptor);
@@ -1155,6 +1289,9 @@ impl<'s> Declaration<'s> {
                 &m.member.exceptions,
                 &crate::annotations::method(self, m, symbols)?,
             );
+        }
+        if let Some(inner) = &self.inner {
+            inner.emit(self, symbols, &mut out, constructors)?;
         }
         for bridge in &self.bridges {
             bridge.emit(&self.name, self.header.flags, &mut out);

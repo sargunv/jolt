@@ -13,6 +13,7 @@ mod expression;
 mod files;
 mod generics;
 mod imports;
+mod inner;
 mod lambda;
 mod literals;
 mod operators;
@@ -102,7 +103,7 @@ pub fn compile(
     sources: &[Source],
     path: &mut ClassPath,
 ) -> std::result::Result<Vec<ClassFile>, Diagnostic> {
-    let parses = map_batch(sources, 64, |source| {
+    let parses = map_batch(sources, 16, |source| {
         let parse = java::parse(&source.text);
         if let Some(d) = parse.diagnostics().first() {
             return Err(source.diagnostic(Error {
@@ -139,17 +140,28 @@ pub fn compile(
             classes.push(class);
         }
     }
+    let packages = units
+        .iter()
+        .filter(|unit| !unit.classes.is_empty())
+        .map(|u| u.package.as_str())
+        .collect();
+    for unit in &units {
+        symbols
+            .enter_imports(unit, &packages)
+            .map_err(|e| unit.source.diagnostic(e))?;
+    }
     // A bound may depend on any other source class's superclass or
     // interfaces. Check it once every source declaration is complete.
     let mut pending = vec![];
-    for class in &mut classes {
-        class
-            .declare(&mut symbols)
-            .map_err(|e| class.unit.source.diagnostic(e))?;
-        if let Some(checks) = &mut symbols.pending_bounds
-            && !checks.is_empty()
-        {
-            pending.push((class.unit.source, class.header.node, std::mem::take(checks)));
+    // Complete every hierarchy before looking up inherited member types.
+    for phase in [Declaration::supertypes, Declaration::declare] {
+        for class in &mut classes {
+            phase(class, &mut symbols).map_err(|e| class.unit.source.diagnostic(e))?;
+            if let Some(checks) = &mut symbols.pending_bounds
+                && !checks.is_empty()
+            {
+                pending.push((class.unit.source, class.header.node, std::mem::take(checks)));
+            }
         }
     }
     symbols.pending_bounds = None;

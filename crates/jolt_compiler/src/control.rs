@@ -19,15 +19,19 @@ use crate::{
 };
 
 #[derive(Default)]
-pub(super) struct Control {
-    targets: Vec<Target>,
+pub(super) struct Control<'s> {
+    targets: Vec<Target<'s>>,
     expressions: Vec<SwitchValue>,
     cleanups: Vec<Vec<(Transfer, Label)>>,
     handlers: Vec<Handler>,
     protected: Vec<Vec<Assignment>>,
 }
 
-pub(super) struct Target {
+pub(super) struct Target<'s> {
+    // Only labeled statements have a name. A label on a loop precedes
+    // that loop's own target, which carries its update/condition edge.
+    name: Option<&'s str>,
+    labels_loop: bool,
     exit: Label,
     next: Option<Label>,
     cleanup_depth: usize,
@@ -76,7 +80,7 @@ enum Transfer {
     Jump(Label, usize),
 }
 
-impl Control {
+impl Control<'_> {
     /// An assignment in a protected region can precede an abrupt exit.
     /// A catch or finally cannot assume this variable is still blank.
     pub(super) fn wrote(&mut self, index: usize) {
@@ -89,6 +93,8 @@ impl Control {
 
     pub(super) fn enter(&mut self, exit: Label, next: Option<Label>) {
         self.targets.push(Target {
+            name: None,
+            labels_loop: false,
             exit,
             next,
             cleanup_depth: self.cleanups.len(),
@@ -111,7 +117,7 @@ pub(super) fn intersect(previous: &mut Option<Vec<Assignment>>, incoming: Vec<As
 }
 
 impl<'s> Body<'s, '_, '_> {
-    pub(super) fn leave(&mut self, at: Node<'_>, falls: bool) -> Result<Target> {
+    pub(super) fn leave(&mut self, at: Node<'_>, falls: bool) -> Result<Target<'s>> {
         let target = self.control.targets.pop().at(at)?;
         if let Some(continues) = &target.continues {
             if falls {
@@ -123,23 +129,70 @@ impl<'s> Body<'s, '_, '_> {
         Ok(target)
     }
 
-    pub(super) fn branch(&mut self, is_continue: bool, at: Node<'_>) -> Result<bool> {
+    pub(super) fn labeled(&mut self, stmt: j::LabeledStatement<'s>) -> Result<bool> {
+        use j::Statement as S;
+        let at = stmt.syntax();
+        let name = self.class.unit.text(stmt.label().at(at)?);
+        if self.control.targets.iter().any(|t| t.name == Some(name)) {
+            return Err(error(at, format!("duplicate label {name}")));
+        }
+        let body = stmt.body().at(at)?;
+        let exit = self.code.label();
+        self.control.enter(exit, None);
+        let label = self.control.targets.last_mut().at(at)?;
+        label.name = Some(name);
+        label.labels_loop = matches!(
+            body,
+            S::ForStatement(_) | S::WhileStatement(_) | S::DoStatement(_)
+        );
+        let falls = self.statement(body)?;
+        let state = self.leave(at, falls)?;
+        self.code.bind(exit);
+        if let Some(breaks) = state.breaks {
+            if falls {
+                self.merge(&breaks);
+            } else {
+                self.restore(&breaks);
+            }
+            return Ok(true);
+        }
+        Ok(falls)
+    }
+
+    pub(super) fn branch(
+        &mut self,
+        is_continue: bool,
+        name: Option<&str>,
+        at: Node<'_>,
+    ) -> Result<bool> {
         let scope = self.control.expressions.last().map_or(0, |s| s.scope);
         let assigned = self.assigned();
-        let target = self.control.targets[scope..]
-            .iter_mut()
-            .rev()
-            .find(|t| !is_continue || t.next.is_some())
-            .ok_or_else(|| {
-                error(
-                    at,
-                    if is_continue {
-                        "continue outside loop"
-                    } else {
-                        "break outside loop or switch"
-                    },
-                )
-            })?;
+        let targets = &mut self.control.targets[scope..];
+        let target = if let Some(name) = name {
+            let index = targets
+                .iter()
+                .rposition(|t| t.name == Some(name))
+                .ok_or_else(|| error(at, format!("unknown label {name}")))?;
+            if is_continue && !targets[index].labels_loop {
+                return Err(error(at, format!("{name} does not label a loop")));
+            }
+            targets.get_mut(index + usize::from(is_continue)).at(at)?
+        } else {
+            targets
+                .iter_mut()
+                .rev()
+                .find(|t| t.name.is_none() && (!is_continue || t.next.is_some()))
+                .ok_or_else(|| {
+                    error(
+                        at,
+                        if is_continue {
+                            "continue outside loop"
+                        } else {
+                            "break outside loop or switch"
+                        },
+                    )
+                })?
+        };
         let label = if is_continue {
             intersect(&mut target.continues, assigned);
             target.next.at(at)?
@@ -210,7 +263,7 @@ impl<'s> Body<'s, '_, '_> {
         Ok(false)
     }
 
-    fn unchecked(&mut self, ty: &Ty, at: Node<'_>) -> Result<bool> {
+    pub(super) fn unchecked(&mut self, ty: &Ty, at: Node<'_>) -> Result<bool> {
         Ok(*ty == Ty::Null
             || self
                 .symbols
@@ -734,6 +787,9 @@ impl<'s> Body<'s, '_, '_> {
         let first = declared.len();
         for t in alternatives {
             let ty = self.symbols.ty(self.class.unit, t)?;
+            if matches!(ty, Ty::Variable(..)) {
+                return Err(error(t.syntax(), "cannot catch a type variable"));
+            }
             if !self
                 .symbols
                 .assignable(&ty, &Ty::Class("java/lang/Throwable".into()), at)?
@@ -788,8 +844,7 @@ impl<'s> Body<'s, '_, '_> {
         }
         self.bind_result(target, &ty);
         let param = clause.parameter().at(node)?;
-        let is_final =
-            crate::declarations::final_modifier(param.modifiers())? || alternatives.len() > 1;
+        let is_final = self.local_modifiers(param.modifiers())? || alternatives.len() > 1;
         let slot = self.declare(
             self.class.unit.text(param.name().at(node)?),
             ty,
@@ -959,6 +1014,7 @@ impl<'s> Body<'s, '_, '_> {
         let at = resource.syntax();
         let (ty, slot) = match resource.value().at(at)? {
             j::ResourceValueSyntax::ResourceVariableDeclaration(v) => {
+                self.local_modifiers(v.modifiers())?;
                 let name = self.class.unit.text(v.name().at(at)?);
                 let init = v.initializer().at(at)?;
                 match v.r#type().at(at)? {

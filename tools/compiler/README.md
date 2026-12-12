@@ -8,7 +8,7 @@ mise run compiler:oracle
 mise exec -- cargo build --release -p jolt_cli -p jolt_compiler --bin jolt --example warm
 mise exec -- python tools/compiler/oracle.py --suite all
 mise exec -- python tools/compiler/oracle.py --case 'generated*' --seed 15 --count 512
-mise exec -- python tools/compiler/oracle.py --suite library --case fnv --jolt target/debug/jolt
+mise exec -- python tools/compiler/oracle.py --suite library --case '*slf4j*' --jolt target/debug/jolt
 ```
 
 CI runs `--suite local`, combining `core`, `semantics`, `frontier` and
@@ -35,17 +35,49 @@ class files and failure report under `target/compiler-oracle/`.
   a guarded switch and record patterns.
 - `spring` uses ten files in eight independently compilable groups from the
   pinned Spring Framework import under `tools/import/.imports`.
-- `library` checks all Java sources from three libraries. It downloads
+- `library` compiles and verifies complete Java source sets without running
+  upstream programs, tests or build scripts. They include
   [fnv-java](https://github.com/jakedouglas/fnv-java/tree/0b2cb5506d94e6dc3a7dc6ca311785dd3bc78143)
-  (MIT), the
-  [Murmur 1.0.0 source JAR](https://repo.maven.apache.org/maven2/com/sangupta/murmur/1.0.0/)
-  (Apache-2.0) and the
-  [SLF4J API 2.0.17 source JAR](https://repo.maven.apache.org/maven2/org/slf4j/slf4j-api/2.0.17/)
-  (MIT) on demand. SHA-256 pins in `cases.py` cover downloads and cached copies
-  in `target/compiler-oracle/library`.
+  (MIT),
+  [Murmur 1.0.0](https://repo.maven.apache.org/maven2/com/sangupta/murmur/1.0.0/)
+  (Apache-2.0),
+  [Checker Framework qualifiers 3.49.2](https://repo.maven.apache.org/maven2/org/checkerframework/checker-qual/3.49.2/)
+  (MIT),
+  [RE2/J 1.8](https://repo.maven.apache.org/maven2/com/google/re2j/re2j/1.8/)
+  (BSD-3-Clause),
+  [minimal-json 0.9.5](https://repo.maven.apache.org/maven2/com/eclipsesource/minimal-json/minimal-json/0.9.5/)
+  (MIT),
+  [JSON-java 20250517](https://repo.maven.apache.org/maven2/org/json/json/20250517/)
+  (Public Domain),
+  [Apache Commons CLI 1.9.0](https://repo.maven.apache.org/maven2/commons-cli/commons-cli/1.9.0/)
+  (Apache-2.0),
+  [Apache Commons Codec 1.18.0](https://repo.maven.apache.org/maven2/commons-codec/commons-codec/1.18.0/)
+  (Apache-2.0),
+  [Apache Commons CSV 1.9.0](https://repo.maven.apache.org/maven2/org/apache/commons/commons-csv/1.9.0/)
+  (Apache-2.0) and
+  [SLF4J 2.0.17](https://repo.maven.apache.org/maven2/org/slf4j/) (MIT). The
+  `slf4j` case builds the API. The `slf4j-simple`, `slf4j-jdk14`, `slf4j-nop`,
+  `slf4j-ext`, `slf4j-reload4j`, `jcl-over-slf4j`, `jul-to-slf4j` and
+  `log4j-over-slf4j` cases each build against its published binary JAR.
+  `slf4j-reload4j` also uses reload4j 1.2.22. `slf4j-ext` uses cal10n-api 0.8.1
+  and Javassist 3.4.GA.
 - `all` runs all suites, including `library`. Add `--self-test` to use javac on
   both sides to check the fixtures and environment. The oracle runs up to four
   cases concurrently by default. Use `--jobs 1` to serialize them.
+
+Source and dependency downloads are selected by case name. The harness checks
+each SHA-256 pin on download and on each reuse of
+`target/compiler-oracle/library`. To add a Maven Central artifact, register its
+coordinate and sources JAR digest in `libraries.py`. List the binary `Jar`
+dependencies in classpath order, including any transitive dependencies needed
+for compilation and verification. The oracle and benchmark use this same list
+for both compilers and the JVM verifier.
+
+## Independent compiler tests
+
+The [OpenJDK sweep](langtools.md) checks isolated positive and negative tests
+from the JDK 25 compiler suite. Its denominator includes known disagreements and
+unsupported language features.
 
 ## What passes
 
@@ -58,10 +90,11 @@ field descriptors, constant values, declared exceptions, deprecation, and
 visible and invisible declaration and parameter annotations with their values
 and defaults. Synthetic helper classes such as javac’s enum switch maps are
 verified but excluded from API comparison. Bridge methods remain in the
-comparison. Type annotations, debug tables, private implementation details and
-bytecode identity are outside the comparison. Only local and generated test
-programs run a main method. Both runs must exit successfully and produce
-identical stdout and stderr bytes.
+comparison. The inspector compares type annotation targets and paths in class,
+field and method signatures. Type annotations inside code, debug tables, private
+implementation details and bytecode identity are outside the comparison. Only
+local and generated test programs run a main method. Both runs must exit
+successfully and produce identical stdout and stderr bytes.
 
 Negative cases pin javac's first diagnostic code. Jolt must exit with status 1,
 identify the same source file and line, provide a positive column and an error
@@ -110,21 +143,23 @@ machine.
 
 ```sh
 mise run compiler:bench --files 1
-mise exec -- python tools/compiler/bench.py --library slf4j
+mise exec -- python tools/compiler/bench.py --library slf4j-reload4j
 mise exec -- python tools/compiler/bench.py --spring-reference target/compiler-sweep/REPORT
 mise exec -- python tools/compiler/bench.py --files 1000 --warmups 5 --runs 10
 ```
 
 Each build reads identical sources and writes every class to an empty directory.
 `--files` generates short classes in one package with an entry point that
-exercises every method. `--library` selects `fnv`, `murmur`, `slf4j` or the ten
-`spring` sources from the oracle. To measure a larger batch, replace `REPORT`
-with the directory printed by `sweep.py`. This builds all the sources accepted
-by javac in isolation together in one invocation. Selection uses the javac
-reference only, even if Jolt failed on some inputs. The first round compares
-APIs and verifies all classes. Generated programs also run and must produce
-identical output. Subsequent class files must match that compiler's validated
-output byte for byte. Generation and validation are outside the timed interval.
+exercises every method. `--library` selects any library case by name or the ten
+`spring` sources from the oracle. Fetching and checking the dependencies happen
+before timing. The CLI and warm API builds use the same ordered classpath. To
+measure a larger batch, replace `REPORT` with the directory printed by
+`sweep.py`. This builds all the sources accepted by javac in isolation together
+in one invocation. Selection uses the javac reference only, even if Jolt failed
+on some inputs. The first round compares APIs and verifies all classes.
+Generated programs also run and must produce identical output. Subsequent class
+files must match that compiler's validated output byte for byte. Generation and
+validation are outside the timed interval.
 
 The two CLI rows include process startup and shutdown. Their order alternates.
 The API rows exclude startup. Each process runs full compilations, sharing a

@@ -1,4 +1,6 @@
 //! Annotation interfaces and annotation uses (JLS §§9.6–9.7).
+mod signature;
+
 use crate::{
     Node, Required, Result, constants,
     declarations::{Declaration, Implementation, Method, modifiers},
@@ -8,28 +10,13 @@ use crate::{
     unsupported,
 };
 use jolt_classfile::{Annotation, Annotations, ElementValue as Value, MethodMetadata, access as a};
+use jolt_classfile::{TypeAnnotation, TypeTarget as Target};
 use jolt_classpath::{AnnotationType, Retention};
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
 use std::collections::{HashMap, HashSet};
 
-/// Guard unsupported placements during the existing lexical pass. Every
-/// accepted use must have an attribution path, including SOURCE retention.
-pub(super) fn check_site(ann: j::Annotation<'_>) -> Result<()> {
-    let at = ann.syntax();
-    let list = at.parent().at(at)?;
-    if j::AnnotationElementValue::cast(list).is_some() || j::ModifierList::cast(list).is_some() {
-        return Ok(());
-    }
-    let parent = list.parent().at(at)?;
-    if j::AnnotationList::cast(list).is_some() && j::EnumConstant::cast(parent).is_some()
-        || j::ParameterModifierList::cast(list).is_some()
-            && j::FormalParameter::cast(parent).is_some()
-    {
-        return Ok(());
-    }
-    Err(unsupported(at, "annotation at this location"))
-}
+pub(super) use signature::check_site;
 
 pub(super) struct Metadata<'s> {
     pub class: Annotations,
@@ -120,7 +107,11 @@ pub(super) fn annotation_type(
                 .insert(d.unit.text(elem.name().at(elem.syntax())?).into());
         }
     }
-    let mut uses = Uses { d, symbols };
+    let mut uses = Uses {
+        d,
+        symbols,
+        locals: &[],
+    };
     for ann in mods(d.header.node).into_iter().flat_map(annotations) {
         let owner = uses.owner(ann)?;
         match owner.as_str() {
@@ -163,7 +154,11 @@ pub(super) fn annotation_type(
 
 pub(super) fn prepare<'s>(d: &Declaration<'s>, symbols: &mut Symbols<'_>) -> Result<Metadata<'s>> {
     let at = d.header.node;
-    let mut uses = Uses { d, symbols };
+    let mut uses = Uses {
+        d,
+        symbols,
+        locals: &[],
+    };
     let target = if j::AnnotationInterfaceDeclaration::cast(at).is_some() {
         "ANNOTATION_TYPE"
     } else {
@@ -176,9 +171,17 @@ pub(super) fn prepare<'s>(d: &Declaration<'s>, symbols: &mut Symbols<'_>) -> Res
         .cloned()
         && let Some(container) = &ty.container
     {
-        check_container(&d.name, &ty, uses.symbols.get(container, at)?, at)?;
+        for ann in mods(at).into_iter().flat_map(annotations) {
+            if uses.owner(ann)? == REPEATABLE {
+                check_container(&d.name, &ty, uses.symbols.get(container, at)?, ann.syntax())?;
+                break;
+            }
+        }
     }
-    let class = uses.declaration(at, mods(at), target)?;
+    let mut class = uses.declaration(at, mods(at), target, None)?;
+    if uses.annotated(at) {
+        uses.class_signature(&mut class)?;
+    }
     let mut fields = HashMap::new();
     for field in d
         .header
@@ -186,14 +189,21 @@ pub(super) fn prepare<'s>(d: &Declaration<'s>, symbols: &mut Symbols<'_>) -> Res
         .children()
         .filter_map(|n| j::FieldDeclaration::cast(n.as_node()?))
     {
-        let anns = uses.declaration(
+        let mut anns = uses.declaration(
             field.syntax(),
             field.modifiers().map(AstNode::syntax),
             "FIELD",
+            Some(Target::Field),
         )?;
-        if anns.deprecated || !anns.visible.is_empty() || !anns.invisible.is_empty() {
+        let annotated = uses.annotated(field.syntax());
+        if annotated {
+            uses.field_signature(field, &mut anns)?;
+        }
+        if annotated || anns.deprecated || !anns.visible.is_empty() || !anns.invisible.is_empty() {
             for var in field.declarators().at(at)?.elements().filter_map(item) {
-                fields.insert(d.unit.text(var.name().at(at)?), anns.clone());
+                let mut metadata = anns.clone();
+                uses.array_suffix(var.dimensions(), Target::Field, &mut metadata)?;
+                fields.insert(d.unit.text(var.name().at(at)?), metadata);
             }
         }
     }
@@ -207,7 +217,8 @@ pub(super) fn prepare<'s>(d: &Declaration<'s>, symbols: &mut Symbols<'_>) -> Res
         let anns = uses.declaration(
             value.syntax(),
             value.annotations().map(AstNode::syntax),
-            "FIELD",
+            "ENUM_CONSTANT",
+            None,
         )?;
         if anns.deprecated || !anns.visible.is_empty() || !anns.invisible.is_empty() {
             fields.insert(d.unit.text(value.name().at(at)?), anns);
@@ -222,7 +233,11 @@ pub(super) fn method<'m>(
     symbols: &mut Symbols<'_>,
 ) -> Result<MethodMetadata<'m>> {
     let at = m.node;
-    let mut uses = Uses { d, symbols };
+    let mut uses = Uses {
+        d,
+        symbols,
+        locals: &[],
+    };
     let mut result = MethodMetadata {
         signature: m.member.signature.as_deref(),
         ..MethodMetadata::default()
@@ -241,28 +256,46 @@ pub(super) fn method<'m>(
     } else {
         return Ok(result);
     };
-    result.annotations = uses.declaration(at, mods(at), target)?;
-    for (index, p) in parameters
-        .into_iter()
-        .flat_map(j::FormalParameterList::elements)
-        .filter_map(item)
-        .enumerate()
-    {
-        let j::FormalParameterSyntax::FormalParameter(p) = p else {
-            return Err(feature(p.syntax()));
-        };
-        let anns = uses.list(p.modifiers().map(AstNode::syntax), "PARAMETER")?;
-        if !anns.visible.is_empty() || !anns.invisible.is_empty() {
-            result
-                .parameters
-                .resize_with(m.params.len(), Annotations::default);
-            *result.parameters.get_mut(index).at(at)? = anns;
-        }
+    let ret = (target == "CONSTRUCTOR" || m.ret != Ty::Void).then_some(Target::Return);
+    result.annotations = uses.declaration(at, mods(at), target, ret)?;
+    if uses.annotated(at) {
+        uses.method_signature(at, parameters, m.params.len(), &mut result)?;
     }
     Ok(result)
 }
 
+impl crate::body::Body<'_, '_, '_> {
+    /// A local declaration's annotations must be checked, but even annotations
+    /// with runtime retention are absent from the class file (JLS §9.6.4.2).
+    pub(super) fn local_modifiers(
+        &mut self,
+        mods: Option<j::ParameterModifierList<'_>>,
+    ) -> Result<bool> {
+        let Some(list) = mods else { return Ok(false) };
+        if annotations(list.syntax()).next().is_some() {
+            let target = if list
+                .syntax()
+                .parent()
+                .and_then(j::CatchParameter::cast)
+                .is_some()
+            {
+                "CATCH"
+            } else {
+                "LOCAL_VARIABLE"
+            };
+            Uses {
+                d: self.class,
+                symbols: self.symbols,
+                locals: &self.locals,
+            }
+            .list(Some(list.syntax()), target, None)?;
+        }
+        crate::declarations::final_modifier(mods)
+    }
+}
+
 struct Uses<'a, 's, 'p> {
+    locals: &'a [crate::body::Local<'s>],
     d: &'a Declaration<'s>,
     symbols: &'a mut Symbols<'p>,
 }
@@ -281,8 +314,14 @@ impl Uses<'_, '_, '_> {
         at: Node<'_>,
         mods: Option<Node<'_>>,
         target: &str,
+        type_target: Option<Target>,
     ) -> Result<Annotations> {
-        let mut result = self.list(mods, target)?;
+        // After method type parameters, an annotation may still apply to
+        // the method declaration as well as (or instead of) its result.
+        let trailing = j::MethodDeclaration::cast(at)
+            .and_then(j::MethodDeclaration::return_annotations)
+            .map(AstNode::syntax);
+        let mut result = self.list(mods.into_iter().chain(trailing), target, type_target)?;
         result.deprecated = at.first_token().is_some_and(j::has_deprecated_tag)
             || result
                 .visible
@@ -291,7 +330,12 @@ impl Uses<'_, '_, '_> {
         Ok(result)
     }
 
-    fn list(&mut self, mods: Option<Node<'_>>, target: &str) -> Result<Annotations> {
+    fn list<'n>(
+        &mut self,
+        mods: impl IntoIterator<Item = Node<'n>>,
+        target: &str,
+        type_target: Option<Target>,
+    ) -> Result<Annotations> {
         let mut result = Annotations::default();
         let mut indices = HashMap::new();
         let mut groups: Vec<(String, Node<'_>, Vec<Annotation>)> = Vec::new();
@@ -302,15 +346,19 @@ impl Uses<'_, '_, '_> {
                 self.symbols.functional_method(&self.d.name, at)?;
             }
             let value = self.annotation(&owner, ann, 0)?;
-            let index = *indices.entry(owner.clone()).or_insert_with(|| {
+            let (index, _) = *indices.entry(owner.clone()).or_insert_with(|| {
                 groups.push((owner, at, Vec::new()));
-                groups.len() - 1
+                (groups.len() - 1, at)
             });
+            // Report duplicate uses at the first repetition.
+            if groups[index].2.len() == 1 {
+                groups[index].1 = at;
+            }
             groups[index].2.push(value);
         }
         for (owner, at, mut values) in groups {
             let ty = self.symbols.get(&owner, at)?.annotation.as_deref().at(at)?;
-            applicable(ty, target, at)?;
+            let mut placement = applicable(ty, target, type_target, at)?;
             let (retention, value) = if values.len() == 1 {
                 (ty.retention, values.pop().at(at)?)
             } else {
@@ -319,8 +367,11 @@ impl Uses<'_, '_, '_> {
                     .as_deref()
                     .ok_or_else(|| error(at, format!("duplicate annotation {owner}")))?
                     .to_owned();
-                if indices.contains_key(&container) {
-                    return Err(error(at, "repeated annotation and explicit container"));
+                if let Some(&(_, explicit)) = indices.get(&container) {
+                    return Err(error(
+                        explicit,
+                        "repeated annotation and explicit container",
+                    ));
                 }
                 let container_type = self
                     .symbols
@@ -328,7 +379,7 @@ impl Uses<'_, '_, '_> {
                     .annotation
                     .as_deref()
                     .at(at)?;
-                applicable(container_type, target, at)?;
+                placement = applicable(container_type, target, type_target, at)?;
                 let array = Value::Array(values.into_iter().map(Value::Annotation).collect());
                 (
                     container_type.retention,
@@ -338,10 +389,32 @@ impl Uses<'_, '_, '_> {
                     },
                 )
             };
-            match retention {
-                Retention::Runtime => result.visible.push(value),
-                Retention::Class => result.invisible.push(value),
-                Retention::Source => (),
+            if !placement.declaration {
+                self.check_prefix(at)?;
+            }
+            if retention == Retention::Source {
+                continue;
+            }
+            let visible = retention == Retention::Runtime;
+            if placement.declaration {
+                let values = if visible {
+                    &mut result.visible
+                } else {
+                    &mut result.invisible
+                };
+                if placement.ty.is_none() {
+                    values.push(value);
+                    continue;
+                }
+                values.push(value.clone());
+            }
+            if let Some(target) = placement.ty {
+                result.types.push(TypeAnnotation {
+                    target,
+                    path: vec![],
+                    visible,
+                    annotation: value,
+                });
             }
         }
         Ok(result)
@@ -479,13 +552,35 @@ impl Uses<'_, '_, '_> {
             return Ok(Value::Class(target.descriptor()));
         }
         if ty.numeric() || *ty == Ty::Boolean || ty.class_name() == Some("java/lang/String") {
-            let constant = constants::annotation(self.d, self.symbols, expr, ty)?;
+            let constant = constants::annotation(self.d, self.symbols, self.locals, expr, ty)?;
             let tag = if ty.class_name().is_some() {
                 b's'
             } else {
                 ty.descriptor().as_bytes()[0]
             };
             return Ok(Value::Constant(tag, literals::constant(&constant)));
+        }
+        self.enum_constant(expr, ty, at)
+    }
+
+    fn enum_constant(&mut self, expr: j::Expression<'_>, ty: &Ty, at: Node<'_>) -> Result<Value> {
+        if let j::Expression::NameExpression(id) = expr {
+            let name = self.d.unit.text(id.identifier().at(at)?);
+            if !self.locals.iter().any(|l| l.name == name)
+                && let Some(field) =
+                    self.symbols
+                        .simple_field(self.d.unit, &self.d.name, name, at)?
+                && field.member.access & a::ENUM != 0
+                && ty.class_name() == Some(&field.owner)
+                // The enum's own constants enter scope inside its body,
+                // after the annotations on the enum declaration (JLS §6.3).
+                && (field.owner != self.d.name || j::EnumDeclaration::cast(self.d.header.node)
+                    .and_then(j::EnumDeclaration::body)
+                    .is_some_and(|body| at.text_range().start() >= body.syntax().text_range().start()))
+            {
+                return Ok(Value::Enum(ty.descriptor(), name.into()));
+            }
+            return Err(error(at, "invalid enum constant"));
         }
         let j::Expression::FieldAccessExpression(field) = expr else {
             return Err(error(at, "enum constant required"));
@@ -573,21 +668,37 @@ pub(super) fn validate(classes: &[Declaration<'_>]) -> std::result::Result<(), c
     Ok(())
 }
 
-fn applicable(ty: &AnnotationType, target: &str, at: Node<'_>) -> Result<()> {
-    let Some(targets) = &ty.targets else {
-        return Ok(());
-    };
-    if !matches!(target, "TYPE" | "ANNOTATION_TYPE") && targets.contains("TYPE_USE") {
-        return Err(unsupported(at, "type-use annotation"));
+/// A modifier can annotate the declaration, its type, or both (JLS §9.7.4).
+struct Placement {
+    declaration: bool,
+    ty: Option<Target>,
+}
+
+fn applicable(
+    ty: &AnnotationType,
+    target: &str,
+    type_target: Option<Target>,
+    at: Node<'_>,
+) -> Result<Placement> {
+    let explicit_type = matches!(target, "TYPE_USE" | "TYPE_PARAMETER");
+    let targets = ty.targets.as_ref();
+    let declaration = !explicit_type && targets.is_none_or(|t| includes(t, target));
+    let type_use =
+        targets.is_some_and(|t| includes(t, if explicit_type { target } else { "TYPE_USE" }));
+    if type_use && matches!(target, "LOCAL_VARIABLE" | "CATCH") {
+        return Err(unsupported(at, "type annotation in method body"));
     }
-    if !includes(targets, target) {
+    let ty = type_target.filter(|_| type_use);
+    if !declaration && ty.is_none() {
         return Err(error(at, format!("annotation does not target {target}")));
     }
-    Ok(())
+    Ok(Placement { declaration, ty })
 }
 
 fn includes(targets: &HashSet<String>, target: &str) -> bool {
     targets.contains(target)
+        || target == "CATCH" && targets.contains("PARAMETER")
+        || target == "ENUM_CONSTANT" && (targets.contains("FIELD") || targets.contains("TYPE_USE"))
         || target == "ANNOTATION_TYPE" && targets.contains("TYPE")
         || matches!(target, "TYPE" | "ANNOTATION_TYPE" | "TYPE_PARAMETER")
             && targets.contains("TYPE_USE")

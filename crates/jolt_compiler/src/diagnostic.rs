@@ -97,6 +97,13 @@ impl fmt::Display for Ty {
             Self::Applied(name, args) => {
                 return write!(f, "{}<{}>", name.replace('/', "."), arguments(args));
             }
+            Self::Inner(name, inner) => {
+                write!(f, "{}.{}", inner.owner, inner.simple_name(name))?;
+                if !inner.arguments.is_empty() {
+                    write!(f, "<{}>", arguments(&inner.arguments))?;
+                }
+                return Ok(());
+            }
             Self::Extends(bound) => return write!(f, "? extends {bound}"),
             Self::Super(bound) => return write!(f, "? super {bound}"),
             Self::Array(t) => return write!(f, "{t}[]"),

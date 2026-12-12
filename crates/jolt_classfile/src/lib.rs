@@ -10,7 +10,9 @@ mod code;
 mod concat;
 mod pool;
 
-pub use annotations::{Annotation, Annotations, ElementValue, MethodMetadata};
+pub use annotations::{
+    Annotation, Annotations, ElementValue, MethodMetadata, TypeAnnotation, TypeStep, TypeTarget,
+};
 pub use code::{Bootstrap, BootstrapArg, Code, Condition, Field, Invoke, Kind, Label, Op};
 use pool::Pool;
 

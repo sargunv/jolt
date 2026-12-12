@@ -14,6 +14,10 @@ fn home() -> PathBuf {
 #[test]
 fn standard_library() -> io::Result<()> {
     let mut path = ClassPath::new(&home(), &[])?;
+    assert!(path.is_package("java/util")?);
+    assert!(!path.is_package("java")?);
+    assert!(!path.is_package("java/util/List")?);
+    assert!(path.is_package("..").is_err());
     let object = path.lookup("java/lang/Object")?.unwrap();
     assert_eq!(object.super_name, None);
     let system = path.lookup("java/lang/System")?.unwrap();
@@ -173,6 +177,8 @@ fn compile(dir: &Path, output: &str, version: u8) -> io::Result<()> {
 
 fn check_version(entries: &[PathBuf], expected: i32) -> io::Result<()> {
     let mut path = ClassPath::new(&home(), entries)?;
+    assert!(path.is_package("sample")?);
+    assert!(!path.is_package("sample/Library")?);
     let class = path.lookup("sample/Library")?.unwrap();
     let value = |name: &str| {
         class

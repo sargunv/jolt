@@ -53,7 +53,11 @@ pub(super) fn declare(decl: &mut Declaration<'_>, class: &mut Class) -> Result<(
             return Err(unsupported(value.syntax(), "enum constant with body"));
         }
         let name = decl.unit.text(value.name().at(at)?);
-        if class.fields.iter().any(|f| f.name == name) {
+        if decl
+            .field_ends
+            .insert(name, (value.syntax().text_range().end(), true))
+            .is_some()
+        {
             return Err(error(value.syntax(), "duplicate enum constant"));
         }
         class.fields.push(Member {

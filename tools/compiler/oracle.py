@@ -141,19 +141,33 @@ def difference(expected, actual):
     return None
 
 
+def classpath_for(case: Case, root):
+    """Use one explicit classpath for compilation, inspection and any client."""
+    if case.classpath:
+        if case.dependency or case.main is not None or case.client:
+            raise ValueError(
+                "external dependencies are for compile-only fixtures"
+            )
+        return os.pathsep.join(map(str, case.classpath))
+    empty = root / "empty"
+    empty.mkdir()
+    if not case.dependency:
+        return empty
+    files = write_sources(root / "dependency", LIBRARY)
+    classes = root / "library"
+    run(compile_command(None, classes, empty, files))
+    if case.dependency == "directory":
+        return classes
+    if case.dependency != "jar":
+        raise ValueError(f"unknown local dependency: {case.dependency}")
+    jar = root / "library.jar"
+    run(["jar", "--create", "--file", jar, "-C", classes, "."])
+    return jar
+
+
 def compare(case: Case, root, work, jolt):
     files = write_sources(root / "src", case.sources)
-    classpath = root / "empty"
-    classpath.mkdir()
-    if case.dependency:
-        library = write_sources(root / "dependency", LIBRARY)
-        classpath = root / "library"
-        run(compile_command(None, classpath, root / "empty", library))
-        if case.dependency == "jar":
-            jar = root / "library.jar"
-            run(["jar", "--create", "--file", jar, "-C", classpath, "."])
-            classpath = jar
-
+    classpath = classpath_for(case, root)
     reference = root / "javac"
     candidate = root / "candidate"
     ref = run(compile_command(None, reference, classpath, files), check=False)

@@ -3,6 +3,7 @@ import java.lang.classfile.AnnotationValue;
 import java.lang.classfile.AttributedElement;
 import java.lang.classfile.Attributes;
 import java.lang.classfile.ClassFile;
+import java.lang.classfile.TypeAnnotation;
 import java.lang.classfile.constantpool.ClassEntry;
 import java.lang.reflect.AccessFlag;
 import java.nio.file.Files;
@@ -36,6 +37,13 @@ public class Inspect {
                         + model.superclass().map(ClassEntry::asInternalName).orElse("-")
                         + " " + model.interfaces().stream().map(ClassEntry::asInternalName).toList()
                         + metadata(model));
+                // Each member must agree with its declaring class about its
+                // InnerClasses entry, including static and visibility flags.
+                if (type.isMemberClass()) {
+                    api.add(owner + " member " + type.getDeclaringClass().getName() + " "
+                            + type.getSimpleName() + " " + type.getModifiers() + " nest "
+                            + type.getNestHost().getName());
+                }
                 // Component order determines the canonical constructor's arguments.
                 // An empty Record attribute still distinguishes a zero-component record.
                 model.findAttribute(Attributes.record()).ifPresent(record ->
@@ -78,6 +86,10 @@ public class Inspect {
                         .map(a -> " visible " + annotations(a.annotations())).orElse("")
                 + element.findAttribute(Attributes.runtimeInvisibleAnnotations())
                         .map(a -> " invisible " + annotations(a.annotations())).orElse("")
+                + element.findAttribute(Attributes.runtimeVisibleTypeAnnotations())
+                        .map(a -> " visibleTypes " + typeAnnotations(a.annotations())).orElse("")
+                + element.findAttribute(Attributes.runtimeInvisibleTypeAnnotations())
+                        .map(a -> " invisibleTypes " + typeAnnotations(a.annotations())).orElse("")
                 + element.findAttribute(Attributes.runtimeVisibleParameterAnnotations())
                         .map(a -> " visibleParams " + a.parameterAnnotations().stream()
                                 .map(Inspect::annotations).toList()).orElse("")
@@ -90,6 +102,27 @@ public class Inspect {
 
     private static List<String> annotations(List<Annotation> list) {
         return list.stream().map(Inspect::annotation).sorted().toList();
+    }
+
+    // Attribute order may differ. The indices and path into a signature
+    // distinguish identically annotated arguments, bounds and array layers.
+    private static List<String> typeAnnotations(List<TypeAnnotation> list) {
+        return list.stream().map(a -> {
+            var target = a.targetInfo();
+            String index = switch (target) {
+                case TypeAnnotation.EmptyTarget t -> "";
+                case TypeAnnotation.SupertypeTarget t -> "" + t.supertypeIndex();
+                case TypeAnnotation.FormalParameterTarget t -> "" + t.formalParameterIndex();
+                case TypeAnnotation.TypeParameterTarget t -> "" + t.typeParameterIndex();
+                case TypeAnnotation.TypeParameterBoundTarget t ->
+                        t.typeParameterIndex() + "/" + t.boundIndex();
+                case TypeAnnotation.ThrowsTarget t -> "" + t.throwsTargetIndex();
+                default -> throw new IllegalArgumentException("unexpected type target " + target);
+            };
+            var path = a.targetPath().stream()
+                    .map(p -> p.typePathKind() + "/" + p.typeArgumentIndex()).toList();
+            return target.targetType() + " " + index + path + annotation(a.annotation());
+        }).sorted().toList();
     }
 
     private static String annotation(Annotation annotation) {

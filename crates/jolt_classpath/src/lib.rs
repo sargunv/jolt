@@ -19,6 +19,7 @@ pub use class::{AnnotationType, Class, Constant, Member, RecordComponent, Retent
 pub struct ClassPath {
     locations: Vec<Location>,
     classes: HashMap<String, Option<Class>>,
+    packages: HashMap<String, bool>,
 }
 
 enum Location {
@@ -37,6 +38,44 @@ impl Location {
             path,
             jmod,
             index: None,
+        }
+    }
+
+    fn is_package(&mut self, name: &str) -> Result<bool> {
+        match self {
+            Self::Image(image) => image.is_package(name),
+            Self::Directory(root) => {
+                let path = root.join(name);
+                match fs::read_dir(&path) {
+                    Ok(entries) => {
+                        for entry in entries {
+                            let entry = entry.map_err(|e| at(&path, &e))?;
+                            if entry.path().extension().is_some_and(|e| e == "class")
+                                && entry.path().is_file()
+                            {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        Ok(false)
+                    }
+                    Err(e) => Err(at(&path, &e)),
+                }
+            }
+            Self::Archive { path, jmod, index } => {
+                let archive = match index {
+                    Some(archive) => archive,
+                    None => index.insert(Archive::open(path, *jmod).map_err(|e| at(path, &e))?),
+                };
+                Ok(archive.is_package(name))
+            }
         }
     }
 
@@ -109,6 +148,7 @@ impl ClassPath {
         Ok(Self {
             locations,
             classes: HashMap::new(),
+            packages: HashMap::new(),
         })
     }
 
@@ -128,6 +168,33 @@ impl ClassPath {
             .into_iter()
             .map(|path| Location::archive(path, true))
             .collect())
+    }
+
+    /// Whether an on-demand import of this slash-separated package can
+    /// see any directly declared class. Subpackages do not count.
+    ///
+    /// # Errors
+    ///
+    /// Reports invalid package names or unreadable class path entries.
+    pub fn is_package(&mut self, name: &str) -> Result<bool> {
+        if let Some(found) = self.packages.get(name) {
+            return Ok(*found);
+        }
+        if !valid_name(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid package name",
+            ));
+        }
+        let mut found = false;
+        for location in &mut self.locations {
+            if location.is_package(name)? {
+                found = true;
+                break;
+            }
+        }
+        self.packages.insert(name.to_owned(), found);
+        Ok(found)
     }
 
     /// Resolve a JVM internal name such as `java/lang/String`. Returns

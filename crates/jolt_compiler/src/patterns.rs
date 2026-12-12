@@ -151,7 +151,7 @@ impl<'s> Body<'s, '_, '_> {
                 // Unlike a top-level instanceof, an unconditional component
                 // pattern also binds a null reference.
                 if self.symbols.assignable(value, &ty, at)? {
-                    let is_final = crate::declarations::final_modifier(p.modifiers())?;
+                    let is_final = self.local_modifiers(p.modifiers())?;
                     let name = self.class.unit.text(p.name().at(at)?);
                     if name == "_" {
                         self.code
