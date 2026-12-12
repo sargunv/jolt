@@ -93,9 +93,118 @@ JACKSON_DATABIND = Jar(
 )
 JACKSON_DEPS = (JACKSON_CORE, JACKSON_ANNOTATIONS, JACKSON_DATABIND)
 
+# Spring compiles its Kotlin integration from Java sources.
+# The Spring Framework v7.0.8 build pins Kotlin in gradle.properties.
+SPRING_CORE = Jar(
+    "org.springframework:spring-core:7.0.8",
+    "726ba2a5130833644bdf267a55ff26e1f52e8dcc9aa1ffa06904ca9c14619f25",
+)
+COMMONS_LOGGING = Jar(
+    "commons-logging:commons-logging:1.3.5",
+    "6d7a744e4027649fbb50895df9497d109f98c766a637062fe8d2eabbb3140ba4",
+)
+JSPECIFY = Jar(
+    "org.jspecify:jspecify:1.0.0",
+    "1fad6e6be7557781e4d33729d49ae1cdc8fdda6fe477bb0cc68ce351eafdfbab",
+)
+KOTLIN_REFLECT = Jar(
+    "org.jetbrains.kotlin:kotlin-reflect:2.2.21",
+    "44380abf37d245ce5c0f294f43512d1c39a59642bfa463922c74e96877cf49f8",
+)
+KOTLIN_STDLIB = Jar(
+    "org.jetbrains.kotlin:kotlin-stdlib:2.2.21",
+    "6558a3d233da56a20934b32159f9db5f86ed5816ef098f78a2c223dc6abb79dd",
+)
+SPRING_DEPS = (
+    SPRING_CORE,
+    COMMONS_LOGGING,
+    JSPECIFY,
+    KOTLIN_REFLECT,
+    KOTLIN_STDLIB,
+)
+SPRING_BEANS = Jar(
+    "org.springframework:spring-beans:7.0.8",
+    "6ec2e361a8872a71d8b1ff66f1bcb8cfa29fcc437931998919da7cecfb59b45b",
+)
+REACTIVE_STREAMS = Jar(
+    "org.reactivestreams:reactive-streams:1.0.4",
+    "f75ca597789b3dac58f61857b9ac2e1034a68fa672db35055a8fb4509e325f28",
+)
+SPRING_BEANS_DEPS = (
+    *SPRING_DEPS,
+    Jar(
+        "jakarta.inject:jakarta.inject-api:2.0.1",
+        "f7dc98062fccf14126abb751b64fab12c312566e8cbdc8483598bffcea93af7c",
+    ),
+    Jar(
+        "org.apache.groovy:groovy:5.0.6",
+        "32338cdd9f6d842a534ea086242bf874385ee5be6973dc3de72f7605bf600394",
+    ),
+    Jar(
+        "org.apache.groovy:groovy-xml:5.0.6",
+        "dbac2f3fa91b6671dda3e01ae8612168ef6c5c65e5670c9f8b95e953f393e5c2",
+    ),
+    REACTIVE_STREAMS,
+    Jar(
+        "org.yaml:snakeyaml:2.6",
+        "c8f7a98e7394adda02f6317249710e4d1b4c7a25aa8c7eace0c2eea52eb8bf85",
+    ),
+)
+
 # Library hashes cover the sources JAR. Jar hashes cover the binary JARs
 # in classpath order, including any required transitive dependencies.
 LIBRARIES = {
+    "spring-expression": Library(
+        "org.springframework:spring-expression:7.0.8",
+        "35517249c504d1d4550186808665587c8bb5be953cb6cbbb3856804194e790e9",
+        SPRING_DEPS,
+    ),
+    "spring-beans": Library(
+        SPRING_BEANS.coordinate,
+        "d75bdcfe142b1576f72356748292cad5c21872a52be2c7f2920a9795bb3c52a5",
+        SPRING_BEANS_DEPS,
+    ),
+    "spring-aop": Library(
+        "org.springframework:spring-aop:7.0.8",
+        "580610d9e5e2418ea48f64850673ed1d1fdc2d9c8e5cf6e9cfaece1e61b70522",
+        (
+            SPRING_BEANS,
+            *SPRING_DEPS,
+            REACTIVE_STREAMS,
+            Jar(
+                "org.apache.commons:commons-pool2:2.12.1",
+                "5273c8bc8c0dca2211175c0d27efbd7228efae99689aac001a8e1ef8e872e9ef",
+            ),
+            Jar(
+                "org.aspectj:aspectjweaver:1.9.25",
+                "a7ec6d1f7dd819d743e3a20f95609ec91e41f0b7b4e542b2ff62cfa0eb69b67e",
+            ),
+            Jar(
+                "org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.10.2",
+                "5ca175b38df331fd64155b35cd8cae1251fa9ee369709b36d42e0a288ccce3fd",
+            ),
+            Jar(
+                "org.jetbrains.kotlinx:kotlinx-coroutines-reactive:1.10.2",
+                "12a7bd4fb4e6a1a5a55f9a32ce4beffda543036cf14fd10a077285381a9dfafe",
+            ),
+            Jar(
+                "org.jetbrains.kotlinx:kotlinx-coroutines-reactor:1.10.2",
+                "3a873628e7744f3fb8a3145bb086530e43d1a35c568265d12650c7219b80a0da",
+            ),
+            Jar(
+                "io.projectreactor:reactor-core:3.8.6",
+                "ffc646b225465efce55d3ea350f1bcd1d27d4a56e912323e316dd8e6d04bff11",
+            ),
+        ),
+    ),
+    "spring-instrument": Library(
+        "org.springframework:spring-instrument:7.0.8",
+        "4e01db370cf77f9abaff27e914bcd44ac6bbb1b983e392d7bb5877c49cd7547d",
+    ),
+    "spring-context-indexer": Library(
+        "org.springframework:spring-context-indexer:7.0.8",
+        "58a0b777a75bc655d130e8c2942f8a28b2c6798b58a12f53b86c18ae09fc514d",
+    ),
     "antlr": Library(
         "org.antlr:antlr4-runtime:4.13.2",
         "4100b1df2f38152d8502e89195b94654d9aa22f5b6c47aca7b6a7f3194b5fbb0",
