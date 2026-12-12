@@ -163,17 +163,41 @@ impl Receiver {
         }
     }
 
-    fn invocation<'a>(&'a self, method: &'a Resolved, owner: &'a str) -> (Invoke, &'a str) {
-        // A super call names the direct supertype (§13.1), even when
-        // the method is a default inherited from an indirect interface.
-        match self {
-            Self::InterfaceSuper(interface) => (Invoke::SpecialInterface, interface),
-            Self::Super if method.member.access & access::STATIC == 0 => (Invoke::Special, owner),
-            _ => (
-                invocation(method.member.access, method.interface),
-                &method.owner,
-            ),
-        }
+    /// `Gen.binaryQualifier` (JLS §13.1). The selected type determines both
+    /// the symbolic reference and its invocation opcode. Preserve the
+    /// declaration for type substitution and special calls such as getClass.
+    fn invocation<'a>(
+        &self,
+        method: &'a Resolved,
+        owner: &'a str,
+        symbols: &mut crate::symbols::Symbols<'_>,
+        at: Node<'_>,
+    ) -> Result<(Invoke, &'a str)> {
+        let flags = method.member.access;
+        let (link, interface) = if method.owner == owner
+            || matches!(self, Self::Imported(_))
+            || flags & access::STATIC != 0
+                && (flags & access::SYNTHETIC != 0 || matches!(self, Self::Enclosing(_)))
+        {
+            (method.owner.as_str(), method.interface)
+        } else {
+            // Resolve.findMethod treats Object's public methods as members
+            // of an interface. On a class they retain Object as the owner.
+            let object = method.owner == "java/lang/Object";
+            let interface = (object || method.interface)
+                && symbols.get(owner, at)?.access & access::INTERFACE != 0;
+            if object && !interface {
+                (method.owner.as_str(), false)
+            } else {
+                (owner, interface)
+            }
+        };
+        let kind = match self {
+            Self::InterfaceSuper(_) => Invoke::SpecialInterface,
+            Self::Super if flags & access::STATIC == 0 => Invoke::Special,
+            _ => invocation(flags, interface),
+        };
+        Ok((kind, link))
     }
 }
 
@@ -778,6 +802,22 @@ impl<'s> Body<'s, '_, '_> {
                         self.symbols
                             .expression_qualifier(self.class.unit, &name, at)?
                     {
+                        if let Receiver::Type(owner) = &receiver {
+                            let site = if fields > 0
+                                && let Selector::Field(f) = &chain[chain.len() - fields]
+                            {
+                                f.syntax()
+                            } else {
+                                at
+                            };
+                            crate::diagnostic::lint::type_use(
+                                self.class,
+                                self.symbols,
+                                owner,
+                                site,
+                                &self.locals,
+                            );
+                        }
                         chain.truncate(chain.len() - fields);
                         return Ok(receiver);
                     }
@@ -1081,6 +1121,7 @@ impl<'s> Body<'s, '_, '_> {
             };
             (field.ok_or_else(missing)?, receiver)
         };
+        self.deprecated_member(&member, at);
         // Enum constants precede static field initialization. Constructors
         // and instance initializers may only access constant variables here.
         if self.class.header.flags & access::ENUM != 0
@@ -1574,7 +1615,6 @@ impl<'s> Body<'s, '_, '_> {
                 self.symbols
                     .secondary_method_bound(self.class.unit, name, erasure, method, at)?
         {
-            self.code.checkcast(bound.class_name().at(at)?);
             return Ok(Some(Receiver::Value(bound)));
         }
         Ok(None)
@@ -1587,28 +1627,29 @@ impl<'s> Body<'s, '_, '_> {
         method: &mut Resolved,
         at: Node<'_>,
     ) -> Result<()> {
+        self.deprecated_member(method, at);
         let owner = lookup.owner(at)?;
         let special = matches!(receiver, Receiver::OuterSuper { .. });
         let protected = method.member.access & access::PROTECTED != 0
             && crate::symbols::package(&method.owner) != self.class.unit.package;
-        if !matches!(lookup, MethodLookup::Imported(_)) {
-            method.qualify(self.symbols, lookup.caller(&self.class.name), owner, at)?;
-        }
         if let MethodLookup::Enclosing { caller: outer, .. } = lookup
             && (special || protected)
         {
-            let op = if special {
-                // The direct superclass is the symbolic reference even
-                // when it inherits an interface default method.
+            // A protected accessor selects through the enclosing subtype,
+            // a qualified super accessor through its direct superclass.
+            if method.owner != "java/lang/Object" {
                 owner.clone_into(&mut method.owner);
-                Access::Super
-            } else {
-                Access::Call
-            };
+            }
+            let op = if special { Access::Super } else { Access::Call };
             self.symbols
                 .access_outer(outer, method, op, &mut self.code, at)?;
         } else {
-            let (kind, link) = receiver.invocation(method, owner);
+            if matches!(receiver, Receiver::Enclosing(_))
+                && method.member.access & access::STATIC != 0
+            {
+                method.qualify(self.symbols, lookup.caller(&self.class.name), owner, at)?;
+            }
+            let (kind, link) = receiver.invocation(method, owner, self.symbols, at)?;
             self.code
                 .invoke(kind, link, &method.member.name, &method.member.descriptor);
         }
@@ -1710,6 +1751,18 @@ impl<'s> Body<'s, '_, '_> {
             _ => MethodLookup::Type(&owner),
         };
         let resolved = self.arguments(lookup, name, args, site, at)?;
+        // TransTypes.visitSelect coerces a compound receiver to the
+        // declaring type when its first bound lacks the selected member.
+        let declaring;
+        let lookup = if secondary.is_some() {
+            self.symbols
+                .check_type_access(self.class.unit, &resolved.0.owner, at)?;
+            declaring = resolved.0.owner.clone();
+            self.code.checkcast(&declaring);
+            MethodLookup::Type(&declaring)
+        } else {
+            lookup
+        };
         self.emit_call(receiver, lookup, resolved, target, at)
     }
 
@@ -1809,6 +1862,7 @@ impl<'s> Body<'s, '_, '_> {
     ) -> Result<Ty> {
         let (method, arguments, result) =
             self.arguments(MethodLookup::Type(owner), "<init>", args, site, at)?;
+        self.deprecated_member(&method, at);
         if j::ConstructorInvocation::cast(at).is_some() && owner == self.class.name {
             self.method
                 .delegates_to

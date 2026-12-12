@@ -1,3 +1,30 @@
+/*
+ * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! Compilation-unit and lexical lookup (JLS §§6.4–6.5, 7.5). Resolve
 //! imports against packages and canonical names, never other imports.
 //! Members can be inherited, so check static imports after member entry.
@@ -452,7 +479,6 @@ impl Symbols<'_> {
         for wildcard in [false, true] {
             for import in statics.iter().filter(|i| i.accepts(name, wildcard)) {
                 let owner = &import.owner;
-                let start = candidates.len();
                 let mut hidden = HashSet::new();
                 self.hierarchy(owner, at, |c| {
                     let interface = c.access & access::INTERFACE != 0;
@@ -464,8 +490,10 @@ impl Symbols<'_> {
                                 && hidden.insert(crate::validate::key(m).1.to_owned())
                                 && seen.insert((c.name.clone(), m.descriptor.clone()))
                             {
+                                // Resolve.findFun links inherited statics
+                                // through the type named by the import.
                                 candidates.push(Resolved {
-                                    owner: c.name.clone(),
+                                    owner: owner.clone(),
                                     member: m.clone(),
                                     interface,
                                 });
@@ -474,9 +502,6 @@ impl Symbols<'_> {
                     }
                     false
                 })?;
-                for method in &mut candidates[start..] {
-                    method.qualify(self, caller, owner, at)?;
-                }
             }
             if !candidates.is_empty() {
                 return Ok(Receiver::Imported(candidates));

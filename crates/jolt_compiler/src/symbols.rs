@@ -98,7 +98,8 @@ pub(super) struct Symbols<'a> {
     /// Shared by methods compiled recursively for lambdas and anonymous classes.
     pub body_depth: usize,
     pub log: crate::Diagnostics,
-    pub completions: Vec<String>,
+    pub type_uses: Vec<(String, jolt_syntax::NodeId)>,
+    pub body_type_uses: Option<Vec<(String, jolt_syntax::NodeId)>>,
     // Check.validate reports an invalid type selection in Attr even when
     // MemberEnter could resolve the declaration's type successfully.
     pub pending_type_error: Option<crate::Error>,
@@ -164,7 +165,8 @@ impl<'a> Symbols<'a> {
             readable,
             body_depth: 0,
             log: crate::Diagnostics::default(),
-            completions: Vec::new(),
+            type_uses: Vec::new(),
+            body_type_uses: None,
             pending_type_error: None,
             pending_bounds: None,
             headers: Headers::default(),
@@ -689,8 +691,16 @@ impl Symbols<'_> {
                     owner,
                 })
             })?;
-        if self.pending_bounds.is_some() && self.source.contains_key(&binary) {
-            self.completions.push(binary.clone());
+        if self.pending_bounds.is_some()
+            && (self.source.contains_key(&binary) || self.get(&binary, at)?.deprecation.is_some())
+        {
+            self.type_uses.push((binary.clone(), at.id()));
+        } else if self.pending_bounds.is_none()
+            && self.body_type_uses.is_some()
+            && self.get(&binary, at)?.deprecation.is_some()
+            && let Some(uses) = &mut self.body_type_uses
+        {
+            uses.push((binary.clone(), at.id()));
         }
         let mut ty = if let Some(list) = args {
             self.applied_type(unit, binary, list, at)?

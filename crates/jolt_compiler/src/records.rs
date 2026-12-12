@@ -94,7 +94,12 @@ pub(super) fn declare(
             return Err(error(
                 node,
                 "use @Deprecated instead of a record component @deprecated tag",
-            ));
+            )
+            .with_detail(crate::diagnostic::Detail::RecordModifiers {
+                positioned: component
+                    .modifiers()
+                    .is_some_and(|mods| mods.items().next().is_some()),
+            }));
         }
         if crate::declarations::final_modifier(component.modifiers())? {
             return Err(error(node, "record component cannot be final"));
@@ -121,6 +126,7 @@ pub(super) fn declare(
             descriptor: erased,
         };
         class.fields.push(Member {
+            deprecation: None,
             name: component.name.clone(),
             descriptor: component.descriptor.clone(),
             signature: component.signature.clone(),

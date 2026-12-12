@@ -32,6 +32,7 @@ mod annotations;
 mod assemble;
 mod frame;
 pub(super) mod types;
+mod unwind;
 
 use super::Constant;
 pub(crate) use assemble::Prepared;
@@ -235,7 +236,7 @@ pub enum Op {
 pub struct Label(usize);
 
 /// A static bootstrap method and its constant arguments (JVMS §4.7.23).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Bootstrap {
     pub owner: String,
     pub name: String,
@@ -260,14 +261,14 @@ pub enum BootstrapArg {
     Method(MethodHandle),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Dynamic {
     name: String,
     descriptor: String,
     bootstrap: Bootstrap,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Member {
     owner: String,
     name: String,
@@ -284,9 +285,15 @@ impl Member {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Insn {
     Deferred,
+    Unwind {
+        scope: Label,
+        resume: Label,
+        first: u16,
+    },
+    Conversion(usize),
     Plain(Op),
     Constant(Constant),
     Folded(Box<(Constant, Vec<String>)>),
@@ -308,7 +315,7 @@ enum Insn {
     Return(Kind),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Switch {
     default: Label,
     cases: Vec<(i32, Label)>,
@@ -331,26 +338,40 @@ impl Switch {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Catch {
+    registered: Option<usize>,
     start: Label,
     end: Label,
     target: Label,
     exception: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum FrameHint {
     Entry(usize),
-    Local(u16, String),
+    Local(usize, u16, String),
     Operand(usize, String),
     LocalEnd(usize, u16),
 }
 
-/// A method body or a relocatable fragment. Labels must be local to it.
-#[derive(Debug, Default)]
+impl FrameHint {
+    fn pc(&mut self) -> &mut usize {
+        match self {
+            Self::Local(pc, ..)
+            | Self::Entry(pc)
+            | Self::Operand(pc, _)
+            | Self::LocalEnd(pc, _) => pc,
+        }
+    }
+}
+
+/// A method body or relocatable fragment. A nested region may also
+/// refer to labels allocated by its parent before entry.
+#[derive(Clone, Debug, Default)]
 pub struct Code {
     insns: Vec<Insn>,
+    label_base: usize,
     labels: Vec<Option<usize>>,
     lines: Vec<(usize, u16)>,
     sites: Option<Box<annotations::Sites>>,
@@ -370,13 +391,13 @@ impl Code {
     pub fn label(&mut self) -> Label {
         let id = self.labels.len();
         self.labels.push(None);
-        Label(id)
+        Label(self.label_base + id)
     }
 
     /// Bind a label to the next instruction. A referenced label must be
     /// bound exactly once.
     pub fn bind(&mut self, label: Label) {
-        match self.labels.get_mut(label.0) {
+        match self.labels.get_mut(label.0.wrapping_sub(self.label_base)) {
             Some(slot @ None) => *slot = Some(self.insns.len()),
             _ => self.invalid = true,
         }
@@ -396,7 +417,8 @@ impl Code {
     /// Give this slot its declared reference type until the next scope end.
     /// The caller must check all assignments against that type.
     pub fn reference_local(&mut self, slot: u16, name: String) {
-        self.hints.push(FrameHint::Local(slot, name));
+        self.hints
+            .push(FrameHint::Local(self.insns.len(), slot, name));
     }
 
     /// Bind a value-producing branch target with the common type of the
@@ -413,7 +435,7 @@ impl Code {
                 *old = line;
                 return;
             }
-            if *old == line {
+            if *old == line && !matches!(self.insns.last(), Some(Insn::Unwind { .. })) {
                 return;
             }
         }
@@ -424,6 +446,7 @@ impl Code {
     pub fn append(&mut self, mut other: Self) {
         let base = self.insns.len();
         if base == 0
+            && self.label_base == other.label_base
             && self.labels.is_empty()
             && self.lines.is_empty()
             && self.sites.is_none()
@@ -438,36 +461,48 @@ impl Code {
         self.reserve_locals(other.max_locals);
         self.invalid |= other.invalid;
         self.switch_bytes += other.switch_bytes;
-        if !self.labels.is_empty() {
+        let destination = self.label_base + self.labels.len();
+        if destination != other.label_base {
+            let rebase = |label: &mut Label| {
+                if label.0 >= other.label_base {
+                    label.0 = destination + (label.0 - other.label_base);
+                }
+            };
             for catch in &mut other.catches {
-                catch.start.0 += self.labels.len();
-                catch.end.0 += self.labels.len();
-                catch.target.0 += self.labels.len();
+                rebase(&mut catch.start);
+                rebase(&mut catch.end);
+                rebase(&mut catch.target);
             }
             for insn in &mut other.insns {
                 match insn {
-                    Insn::Jump(_, label) | Insn::Restore(label, _) => label.0 += self.labels.len(),
+                    Insn::Jump(_, label) | Insn::Restore(label, _) => rebase(label),
+                    Insn::Unwind { scope, resume, .. } => {
+                        rebase(scope);
+                        rebase(resume);
+                    }
                     Insn::Switch(table) => {
-                        table.default.0 += self.labels.len();
+                        rebase(&mut table.default);
                         for (_, label) in &mut table.cases {
-                            label.0 += self.labels.len();
+                            rebase(label);
                         }
                     }
                     _ => (),
                 }
             }
         }
-        self.hints
-            .extend(other.hints.into_iter().map(|hint| match hint {
-                FrameHint::Entry(pc) => FrameHint::Entry(pc + base),
-                FrameHint::Operand(pc, ty) => FrameHint::Operand(pc + base, ty),
-                FrameHint::LocalEnd(pc, slot) => FrameHint::LocalEnd(pc + base, slot),
-                local @ FrameHint::Local(..) => local,
-            }));
+        for hint in &mut other.hints {
+            *hint.pc() += base;
+        }
+        self.hints.extend(other.hints);
         if let Some(sites) = other.sites {
             self.append_sites(*sites);
         }
         self.insns.extend(other.insns);
+        for catch in &mut other.catches {
+            if let Some(pc) = &mut catch.registered {
+                *pc += base;
+            }
+        }
         self.catches.extend(other.catches);
         self.labels
             .extend(other.labels.into_iter().map(|pos| pos.map(|i| i + base)));
@@ -517,34 +552,29 @@ impl Code {
             })
     }
 
-    /// Insert straight-line value conversions at their original expression
-    /// sites after the common result type becomes known. Sites must be in
-    /// instruction order. A branch to a site enters its conversion, and a
-    /// surrounding exception region covers it. Relocate all offsets once.
-    pub fn insert_conversions(&mut self, conversions: impl IntoIterator<Item = (Label, Self)>) {
-        if self.invalid {
-            return;
-        }
+    /// A yield in a finalizer can have multiple sites after unwinding.
+    /// Keep the source index through copying and convert at every site.
+    pub fn defer_conversion(&mut self, index: usize) {
+        self.insns.push(Insn::Conversion(index));
+    }
+
+    pub fn insert_conversions(&mut self, conversions: impl IntoIterator<Item = Self>) {
+        let conversions: Vec<_> = conversions.into_iter().collect();
         let mut offsets = Vec::with_capacity(self.insns.len() + 1);
-        let mut original = std::mem::take(&mut self.insns).into_iter();
-        let mut rewritten = Vec::with_capacity(original.len());
-        for (site, code) in conversions {
-            let Some(&Some(pc)) = self.labels.get(site.0) else {
-                self.invalid = true;
-                return;
-            };
-            if pc < offsets.len() || pc - offsets.len() >= original.len() || !code.straight_line() {
-                self.invalid = true;
-                return;
+        let mut rewritten = Vec::with_capacity(self.insns.len());
+        for op in self.insns.drain(..) {
+            offsets.push(rewritten.len());
+            if let Insn::Conversion(index) = op {
+                let Some(code) = conversions.get(index).filter(|c| c.straight_line()) else {
+                    self.invalid = true;
+                    return;
+                };
+                rewritten.extend_from_slice(&code.insns);
+            } else {
+                rewritten.push(op);
             }
-            let preceding = pc - offsets.len();
-            offsets.extend(rewritten.len()..=rewritten.len() + preceding);
-            rewritten.extend(original.by_ref().take(preceding));
-            rewritten.extend(code.insns);
-            rewritten.extend(original.by_ref().take(1));
         }
-        offsets.extend(rewritten.len()..=rewritten.len() + original.len());
-        rewritten.extend(original);
+        offsets.push(rewritten.len());
         self.insns = rewritten;
         self.relocate(|i| offsets[i]);
     }
@@ -557,6 +587,26 @@ impl Code {
     fn compact_jumps(&mut self) {
         if self.labels.is_empty() {
             return;
+        }
+        // Gen.genTry calls curCP at each protected boundary. Pending
+        // jumps resolve there before a subsequent goto can absorb them.
+        let mut fixed = Vec::new();
+        if !self.catches.is_empty() || !self.hints.is_empty() {
+            // Code.endScope also resolves the pending chain before
+            // closing the variable's live range.
+            fixed.resize(self.insns.len() + 1, false);
+            for hint in &self.hints {
+                if let FrameHint::LocalEnd(pc, _) = *hint {
+                    fixed[pc] = true;
+                }
+            }
+            for catch in &self.catches {
+                for label in [catch.start, catch.end] {
+                    if let Some(&Some(pc)) = self.labels.get(label.0) {
+                        fixed[pc] = true;
+                    }
+                }
+            }
         }
         let mut compact = false;
         for i in (0..self.insns.len()).rev() {
@@ -571,7 +621,8 @@ impl Code {
             }
             if condition.is_none() && target == i + 1 {
                 compact = true;
-            } else if let Some(&Insn::Jump(None, next)) = self.insns.get(target)
+            } else if !fixed.get(target).copied().unwrap_or(false)
+                && let Some(&Insn::Jump(None, next)) = self.insns.get(target)
                 && self
                     .labels
                     .get(next.0)
@@ -596,6 +647,13 @@ impl Code {
     }
 
     fn relocate(&mut self, offset: impl Fn(usize) -> usize) {
+        for pc in self
+            .catches
+            .iter_mut()
+            .filter_map(|c| c.registered.as_mut())
+        {
+            *pc = offset(*pc);
+        }
         for pc in self.labels.iter_mut().flatten() {
             *pc = offset(*pc);
         }
@@ -603,11 +661,8 @@ impl Code {
             *pc = offset(*pc);
         }
         for hint in &mut self.hints {
-            if let FrameHint::Entry(pc) | FrameHint::Operand(pc, _) | FrameHint::LocalEnd(pc, _) =
-                hint
-            {
-                *pc = offset(*pc);
-            }
+            let pc = hint.pc();
+            *pc = offset(*pc);
         }
         if let Some(sites) = &mut self.sites {
             sites.relocate(offset);
@@ -629,7 +684,8 @@ impl Code {
         start
     }
 
-    /// Restore saved operands underneath the single expression result.
+    /// Restore saved operands below a value, or directly on a boolean
+    /// branch where the result has already been consumed (`Kind::Void`).
     pub fn restore_stack(&mut self, start: Label, result: Kind) {
         self.insns.push(Insn::Restore(start, result));
     }
@@ -705,11 +761,14 @@ impl Code {
 
     fn local_slots(&mut self) -> impl Iterator<Item = &mut u16> {
         let insns = self.insns.iter_mut().filter_map(|i| match i {
-            Insn::Load(_, slot) | Insn::Store(_, slot) | Insn::Increment(slot, _) => Some(slot),
+            Insn::Load(_, slot)
+            | Insn::Store(_, slot)
+            | Insn::Increment(slot, _)
+            | Insn::Unwind { first: slot, .. } => Some(slot),
             _ => None,
         });
         let frames = self.hints.iter_mut().filter_map(|r| match r {
-            FrameHint::Local(slot, _) | FrameHint::LocalEnd(_, slot) => Some(slot),
+            FrameHint::Local(_, slot, _) | FrameHint::LocalEnd(_, slot) => Some(slot),
             FrameHint::Entry(_) | FrameHint::Operand(_, _) => None,
         });
         let annotations = self.sites.iter_mut().flat_map(|s| s.local_slots());
@@ -805,6 +864,7 @@ impl Code {
     /// handlers in insertion order. Use `None` to catch every throwable.
     pub fn catch(&mut self, start: Label, end: Label, handler: Label, exception: Option<&str>) {
         self.catches.push(Catch {
+            registered: None,
             start,
             end,
             target: handler,

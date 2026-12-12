@@ -756,6 +756,7 @@ impl<'s> Body<'s, '_, '_> {
     ) -> Result<MethodHandle> {
         let name = self.synthetic_name(at, sam.serializable)?;
         let method = Member {
+            deprecation: None,
             access: access::PRIVATE | access::STATIC | access::SYNTHETIC,
             name: name.clone(),
             descriptor: descriptor.clone(),

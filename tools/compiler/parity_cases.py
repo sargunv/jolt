@@ -15,6 +15,105 @@ def slots(name, body):
 
 
 def parity():
+    yield from deprecations()
+    yield Case(
+        "deprecated-use",
+        {
+            "Old.java": "@Deprecated class Old {}\n",
+            "Client.java": "class Client { Old value; }\n",
+        },
+        None,
+    )
+    yield Case(
+        "removal-use",
+        {
+            "Old.java": "@Deprecated(forRemoval = true) class Old {}\n",
+            "Client.java": "class Client { Old value; }\n",
+        },
+        None,
+    )
+    yield from finalizers()
+    yield from resources()
+    yield slots(
+        "finally",
+        """        try {
+            int x = 42 / n;
+            n += x;
+        } finally {
+            int y = n;
+            n += y;
+        }
+        int z = n;
+        n += z;""",
+    )
+    yield Case(
+        "disconnected-handlers",
+        {
+            "T.java": """import java.io.*;
+class T {
+    static void f(Closeable c) throws IOException { try (c) { return; } }
+    static void g(int i) { try { return; } finally {i++;} }
+    static void h(int i) { try { return; } catch (RuntimeException e) {i++;} }
+    static void k(int i) { try { } catch (RuntimeException e) {i++;} }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "method-binary-qualifier",
+        {
+            "Calls.java": """interface Root { default int f() { return 1; } }
+interface Child extends Root {}
+class Mid implements Child {}
+class Calls extends Mid {
+    String message(java.util.ServiceConfigurationError e) { return e.getMessage(); }
+    int sum(Mid m, Child c) { return f() + m.f() + c.f() + super.f(); }
+    String parent() { return super.toString(); }
+    String object(Child c) { return c.toString(); }
+    <T extends Number & Child> int bound(T t) { return t.f(); }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "method-inherited-static-import",
+        {
+            "p/Base.java": "package p; public class Base { public static int f() { return 1; } }\n",
+            "p/Sub.java": "package p; public class Sub extends Base {}\n",
+            "q/Calls.java": """package q;
+import static p.Sub.f;
+class Calls {
+    int sum() { return f() + p.Sub.f(); }
+}
+""",
+        },
+        None,
+    )
+    yield Case(
+        "enhanced-for-iterator",
+        {
+            "Loops.java": """import java.util.*;
+class Loops {
+    <T extends Number & List<Integer>> int sum(Set<Integer> s, LinkedList<Integer> l,
+            T t, int[] values) {
+        int n = 0;
+        for (int i : s) {
+            n += i;
+        }
+        for (int i : l) n += i;
+        for (int i : t) n += i;
+        for (int i : values) {
+            n += i;
+        }
+        return n;
+    }
+}
+"""
+        },
+        None,
+    )
     yield Case("empty", {"Empty.java": "class Empty {}\n"}, None)
     yield Case(
         "point",
@@ -1105,37 +1204,393 @@ def raw_bound(name, suppression):
     )
 
 
+def deprecations():
+    yield Case(
+        "deprecation-javadoc-tags",
+        {
+            "Tags.java": """/** @deprecated */ class Tags {
+    /** @deprecated */ int first, second;
+    /** @deprecated */ @Deprecated int annotated;
+    /** @deprecated */ @SuppressWarnings("dep-ann") void quiet() {}
+    /** @deprecated */ Tags() {}
+    /** @deprecated */ strictfp void method() {}
+    /** @deprecated */ static class Nested {
+        /** @deprecated */ int field;
+    }
+    /** @deprecated */ enum Kind { /** @deprecated */ VALUE }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "deprecation-source-and-binary",
+        {
+            "Dep.java": """@Deprecated(forRemoval=true) class X {
+    @Deprecated(forRemoval=true) static long field;
+    @Deprecated(forRemoval=true) static void f(String a){}
+    @Deprecated(forRemoval=true) X(){}
+}
+@Deprecated class Y {}
+class Use {
+   X a;
+   Y b;
+   void m() {
+     java.lang.SecurityManager mgr = System.getSecurityManager();
+     long v = X.field;
+     X.f("");
+     new X();
+     java.lang.System.getSecurityManager();
+   }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "deprecation-mixed-notes",
+        {
+            "Legacy.java": """class Legacy {
+ static void f(java.util.List list) {
+    list.add(1);
+    new java.util.Date().getYear();
+ }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "deprecation-suppression",
+        {
+            "Lints.java": """class OldApi {
+    @Deprecated static void old() {}
+    @Deprecated(forRemoval=true) static int removing() {return 1;}
+    @Deprecated(forRemoval=true) static int removing(int i) {return i;}
+}
+@Deprecated class OldClient {
+  @Deprecated void use() { OldApi.old(); OldApi.removing(); }
+}
+class QuietClient {
+  @SuppressWarnings({"dep-ann","deprecation","removal"})
+  /** @deprecated */ void use() { OldApi.old(); OldApi.removing(); }
+}
+class NoisyClient {
+  int f = OldApi.removing();
+  NoisyClient(){}
+  NoisyClient(int x){}
+  void noisy() { OldApi.removing(OldApi.removing()); }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "deprecation-anonymous",
+        {
+            "Anon.java": """class Anon {
+  Object o = /** @deprecated */ new Object() {
+      /** @deprecated */ void test(){}
+  };
+  /** @deprecated */ void f(){
+     Object a = /** @deprecated */ new Object(){};
+  }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "deprecation-compact",
+        {
+            "Compact.java": """/** @deprecated */
+void main() {}
+"""
+        },
+        None,
+    )
+
+
+def finalizers():
+    yield Case(
+        "gen-finally-replaces-fallthrough",
+        {
+            "Cleanup.java": """class Cleanup {
+    static void check() throws java.io.IOException {}
+    void run() {
+        try {
+            check();
+        } catch (java.io.IOException ex) {
+            check();
+        } finally {
+            return;
+        }
+    }
+}
+"""
+        },
+        None,
+    )
+    # Keep each transfer separate so exception ranges, return temporaries
+    # and line numbers can be compared independently.
+    for name, method in (
+        (
+            "normal",
+            """int f(int n) {
+        try {
+            n = 42 / n;
+        } finally {
+            n++;
+        }
+        return n;
+    }""",
+        ),
+        (
+            "empty",
+            """int f(int n) {
+        try {
+        } finally {
+            n++;
+        }
+        return n;
+    }""",
+        ),
+        (
+            "return",
+            """int f(int n) {
+        try {
+            return 42 / n;
+        } finally {
+            n++;
+        }
+    }""",
+        ),
+        (
+            "wide-return",
+            """long f(long n) {
+        try {
+            return n + 1;
+        } finally {
+            n++;
+        }
+    }""",
+        ),
+        (
+            "void-return",
+            """void f(int n) {
+        try {
+            if (n == 0) return;
+            n++;
+        } finally {
+            n--;
+        }
+    }""",
+        ),
+        (
+            "throw",
+            """void f(RuntimeException ex, int n) {
+        try {
+            throw ex;
+        } finally {
+            n++;
+        }
+    }""",
+        ),
+        (
+            "override",
+            """int f(int n) {
+        try {
+            return 42 / n;
+        } finally {
+            return n;
+        }
+    }""",
+        ),
+        (
+            "catch",
+            """int f(int n) {
+        try {
+            n = 42 / n;
+        } catch (ArithmeticException ex) {
+            n = -1;
+        } finally {
+            n++;
+        }
+        return n;
+    }""",
+        ),
+        (
+            "catch-return",
+            """int f(int n) {
+        try {
+            if (n < 0) return -n;
+            return 42 / n;
+        } catch (ArithmeticException ex) {
+            return 0;
+        } finally {
+            n++;
+        }
+    }""",
+        ),
+        (
+            "nested",
+            """int f(int n) {
+        try {
+            try {
+                return 42 / n;
+            } finally {
+                n++;
+            }
+        } finally {
+            n--;
+        }
+    }""",
+        ),
+        (
+            "loop",
+            """int f(int n) {
+        while (n > 0) {
+            try {
+                if (n == 1) break;
+                if (n == 2) continue;
+                n--;
+            } finally {
+                n--;
+            }
+        }
+        return n;
+    }""",
+        ),
+        (
+            "monitor",
+            """int f(Object lock, int n) {
+        synchronized (lock) {
+            n = 42 / n;
+        }
+        return n;
+    }""",
+        ),
+        (
+            "monitor-return",
+            """int f(Object lock, int n) {
+        synchronized (lock) {
+            return 42 / n;
+        }
+    }""",
+        ),
+        (
+            "monitor-nested",
+            """int f(Object lock, int n) {
+        try {
+            synchronized (lock) {
+                return 42 / n;
+            }
+        } finally {
+            n++;
+        }
+    }""",
+        ),
+    ):
+        yield Case(
+            f"gen-finally-{name}",
+            {"Cleanup.java": f"class Cleanup {{\n    static {method}\n}}\n"},
+            None,
+        )
+
+
+def resources():
+    for name, body in (
+        (
+            "new",
+            """        try (var r = (new StringReader("a"))) {
+            n = r.read();
+        }
+        return n;""",
+        ),
+        (
+            "nullable",
+            """        try (Closeable r = input) {
+            n++;
+        }
+        return n;""",
+        ),
+        (
+            "access",
+            """        try (input) {
+            return 42 / n;
+        }""",
+        ),
+        (
+            "empty",
+            """        try (input) {
+        }
+        return n;""",
+        ),
+        (
+            "throw",
+            """        try (input) {
+            throw new IOException();
+        }""",
+        ),
+        (
+            "multiple",
+            """        try (Closeable a = input;
+             StringReader b = new StringReader("b")) {
+            if (n == 0) return b.read();
+            n++;
+        }
+        return n;""",
+        ),
+        (
+            "catch",
+            """        try (input) {
+            n++;
+        } catch (IOException ex) {
+            n = -1;
+        }
+        return n;""",
+        ),
+        (
+            "finally",
+            """        try (input) {
+            return 42 / n;
+        } finally {
+            n++;
+        }""",
+        ),
+    ):
+        yield Case(
+            f"lower-resources-{name}",
+            {
+                "Resources.java": f"""import java.io.*;
+class Resources {{
+    static int f(Closeable input, int n) throws IOException {{
+{body}
+    }}
+}}
+"""
+            },
+            None,
+        )
+    yield Case(
+        "resources-secondary-bound",
+        {
+            "Resources.java": """import java.io.*;
+class Resources {
+    static <T extends CharSequence & Closeable> void f(T input) throws IOException {
+        try (input) { input.length(); }
+        try (T r = input) { r.length(); }
+    }
+}
+"""
+        },
+        None,
+    )
+
+
 def extended():
     yield from parity()
     yield raw_bound("functional-raw-bound", "")
-    yield slots(
-        "finally",
-        """        try {
-            int x = 42 / n;
-            n += x;
-        } finally {
-            int y = n;
-            n += y;
-        }
-        int z = n;
-        n += z;""",
-    )
-    yield Case(
-        "deprecated-use",
-        {
-            "Old.java": "@Deprecated class Old {}\n",
-            "Client.java": "class Client { Old value; }\n",
-        },
-        None,
-    )
-    yield Case(
-        "removal-use",
-        {
-            "Old.java": "@Deprecated(forRemoval = true) class Old {}\n",
-            "Client.java": "class Client { Old value; }\n",
-        },
-        None,
-    )
     yield Case(
         "multiple-operands",
         {"Bad.java": "class Bad { int f() { return first + second; } }\n"},

@@ -177,10 +177,9 @@ impl Queue {
                     );
                 }
                 signatures[i].extend(
-                    class
-                        .completions
+                    class.type_uses[class.header_uses..]
                         .iter()
-                        .filter_map(|s| indices.get(s.as_str())),
+                        .filter_map(|(s, _)| indices.get(s.as_str())),
                 );
             }
         }

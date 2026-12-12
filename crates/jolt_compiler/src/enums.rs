@@ -83,6 +83,7 @@ pub(super) fn declare(
             return Err(error(value.syntax(), "duplicate enum constant"));
         }
         class.fields.push(Member {
+            deprecation: None,
             access: a::PUBLIC | a::STATIC | a::FINAL | a::ENUM,
             name: name.to_owned(),
             descriptor: descriptor.clone(),

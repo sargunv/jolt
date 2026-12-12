@@ -363,7 +363,13 @@ fn encode(insn: &Insn, pool: &mut Pool, out: &mut Vec<u8>) -> Result<()> {
             );
         }
         Insn::Return(kind) => out.push(0xac + *kind as u8),
-        Insn::Deferred | Insn::Jump(..) | Insn::Switch(_) | Insn::Spill | Insn::Restore(..) => {
+        Insn::Unwind { .. }
+        | Insn::Conversion(_)
+        | Insn::Deferred
+        | Insn::Jump(..)
+        | Insn::Switch(_)
+        | Insn::Spill
+        | Insn::Restore(..) => {
             return Err("unexpanded instruction".into());
         }
     }

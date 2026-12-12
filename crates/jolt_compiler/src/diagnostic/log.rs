@@ -38,19 +38,45 @@ use std::{
 const LIMIT: usize = 100;
 
 #[derive(Debug)]
-enum Unchecked {
+enum Files {
     File(PathBuf),
     Multiple,
+}
+
+impl Files {
+    fn add(to: &mut Option<Self>, source: &Source) {
+        match to {
+            None => *to = Some(Self::File(source.path.clone())),
+            Some(Self::File(first)) if first != &source.path => *to = Some(Self::Multiple),
+            _ => (),
+        }
+    }
+
+    fn merge(to: &mut Option<Self>, from: Option<Self>) {
+        if let Some(next) = from {
+            *to = Some(match (&to, next) {
+                (None, next) => next,
+                (Some(Self::File(a)), Self::File(b)) if *a == b => Self::File(b),
+                _ => Self::Multiple,
+            });
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Notes {
+    unchecked: Option<Files>,
+    deprecated: Option<Files>,
 }
 
 /// Source diagnostics, deferred mandatory notes and javac's summary counts.
 #[derive(Default, Debug)]
 pub struct Diagnostics {
     pub messages: Vec<Diagnostic>,
-    unchecked: Option<Unchecked>,
+    notes: Option<Box<Notes>>,
     errors: usize,
     warnings: usize,
-    reported: HashSet<(PathBuf, TextSize)>,
+    reported: HashSet<(PathBuf, TextSize, bool)>,
 }
 
 impl Diagnostics {
@@ -64,7 +90,7 @@ impl Diagnostics {
             &mut self.warnings
         } else {
             // Log.shouldReport allows one error per file and position.
-            if !self.reported.insert((path.to_owned(), offset)) {
+            if !self.reported.insert((path.to_owned(), offset, false)) {
                 return false;
             }
             &mut self.errors
@@ -76,6 +102,17 @@ impl Diagnostics {
     // Count suppressed diagnostics without scanning and copying the source
     // line for each one. The limit applies independently to each kind.
     pub(crate) fn at(&mut self, source: &Source, error: Error) {
+        // Instance initializers can be lowered in several constructors.
+        // A deprecated selection denotes one source use in all of them.
+        if matches!(
+            error.detail.as_deref(),
+            Some(Detail::DeprecatedForRemoval { .. })
+        ) && !self
+            .reported
+            .insert((source.path.clone(), error.offset, true))
+        {
+            return;
+        }
         if self.accept(&source.path, error.offset, error.kind) {
             self.messages.push(source.diagnostic(error));
         }
@@ -97,22 +134,18 @@ impl Diagnostics {
     }
 
     pub(crate) fn unchecked(&mut self, source: &Source) {
-        match &self.unchecked {
-            None => self.unchecked = Some(Unchecked::File(source.path.clone())),
-            Some(Unchecked::File(first)) if first != &source.path => {
-                self.unchecked = Some(Unchecked::Multiple);
-            }
-            _ => (),
-        }
+        Files::add(&mut self.notes.get_or_insert_default().unchecked, source);
+    }
+
+    pub(crate) fn deprecated(&mut self, source: &Source) {
+        Files::add(&mut self.notes.get_or_insert_default().deprecated, source);
     }
 
     pub(crate) fn append(&mut self, other: Self) {
-        if let Some(note) = other.unchecked {
-            self.unchecked = Some(match (&self.unchecked, note) {
-                (None, next) => next,
-                (Some(Unchecked::File(a)), Unchecked::File(b)) if *a == b => Unchecked::File(b),
-                _ => Unchecked::Multiple,
-            });
+        if let Some(from) = other.notes {
+            let notes = self.notes.get_or_insert_default();
+            Files::merge(&mut notes.deprecated, from.deprecated);
+            Files::merge(&mut notes.unchecked, from.unchecked);
         }
         for d in other.messages {
             self.report(d);
@@ -127,7 +160,14 @@ impl Diagnostics {
         // Attr walks a nest in declaration order. The workers collect
         // member-class diagnostics separately from their enclosing bodies.
         // Merge those streams before publication (at most two LIMITs).
-        self.messages.sort_by_key(|d| d.offset);
+        self.messages.sort_by_key(|d| match d.detail.as_deref() {
+            // Attr checks the type's own deprecation after its members.
+            Some(
+                Detail::MissingDeprecatedAnnotation { order }
+                | Detail::DeprecatedForRemoval { order, .. },
+            ) => *order,
+            _ => d.offset,
+        });
         if self.has_errors() {
             let flow = |d: &Diagnostic| matches!(d.detail.as_deref(), Some(Detail::MissingReturn));
             if stopped
@@ -146,12 +186,19 @@ impl Diagnostics {
     /// Default mandatory warnings aggregate uses in one or several files.
     #[must_use]
     pub fn note(&self) -> Option<String> {
-        Some(match self.unchecked.as_ref()? {
-            Unchecked::File(file) => {
-                format!("{} uses unchecked or unsafe operations", file.display())
+        let deferred = self.notes.as_ref()?;
+        let mut notes = Vec::new();
+        for (sources, problem) in [
+            (&deferred.deprecated, "a deprecated API"),
+            (&deferred.unchecked, "unchecked or unsafe operations"),
+        ] {
+            match sources {
+                Some(Files::File(path)) => notes.push(format!("{} uses {problem}", path.display())),
+                Some(Files::Multiple) => notes.push(format!("Some input files use {problem}")),
+                None => (),
             }
-            Unchecked::Multiple => "Some input files use unchecked or unsafe operations".into(),
-        })
+        }
+        (!notes.is_empty()).then(|| notes.join("\nnote: "))
     }
 
     /// `RawDiagnosticFormatter` emits located messages, deferred notes, then
@@ -162,15 +209,21 @@ impl Diagnostics {
         for d in &self.messages {
             writeln!(out, "{}", d.draw()).unwrap();
         }
-        if let Some(unchecked) = &self.unchecked {
-            match unchecked {
-                Unchecked::File(path) => {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    writeln!(out, "- compiler.note.unchecked.filename: {name}").unwrap();
+        if let Some(notes) = &self.notes {
+            for (sources, key) in [
+                (&notes.deprecated, "deprecated"),
+                (&notes.unchecked, "unchecked"),
+            ] {
+                match sources {
+                    Some(Files::File(path)) => {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        writeln!(out, "- compiler.note.{key}.filename: {name}").unwrap();
+                    }
+                    Some(Files::Multiple) => writeln!(out, "- compiler.note.{key}.plural").unwrap(),
+                    None => continue,
                 }
-                Unchecked::Multiple => out.push_str("- compiler.note.unchecked.plural\n"),
+                writeln!(out, "- compiler.note.{key}.recompile").unwrap();
             }
-            out.push_str("- compiler.note.unchecked.recompile\n");
         }
         let counts = [
             (self.errors, "error", "errs"),

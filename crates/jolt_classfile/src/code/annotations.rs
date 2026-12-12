@@ -34,7 +34,7 @@ use std::collections::HashMap;
 use super::{Code, FrameHint, Insn, frame::Flow, types::Ty};
 use crate::{Pool, Result, TypeAnnotation, TypeTarget as Target, annotations::Position, count};
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Sites {
     entries: Vec<(Location, TypeAnnotation)>,
     open: Vec<(usize, TypeAnnotation)>,

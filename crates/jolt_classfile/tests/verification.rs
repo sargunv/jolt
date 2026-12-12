@@ -403,6 +403,12 @@ fn guarded_division() -> Code {
     fragment.emit(Op::IDiv);
     fragment.bind(end);
     fragment.return_value(Kind::Int);
+    // The catch-all starts earlier in the code. The exception table's
+    // insertion order must still give the typed handler first refusal.
+    fragment.bind(any);
+    fragment.emit(Op::Pop);
+    fragment.int(-1);
+    fragment.return_value(Kind::Int);
     fragment.bind(arithmetic);
     // The typed catch still owns the following frame and pool entry
     // when the first instruction in its handler is a redundant goto.
@@ -412,10 +418,6 @@ fn guarded_division() -> Code {
     fragment.bind(caught);
     fragment.store(Kind::Ref, 2);
     fragment.load(Kind::Int, 0);
-    fragment.return_value(Kind::Int);
-    fragment.bind(any);
-    fragment.emit(Op::Pop);
-    fragment.int(-1);
     fragment.return_value(Kind::Int);
     fragment.catch(
         start,

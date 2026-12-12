@@ -104,6 +104,17 @@ pub(super) enum Detail {
         variadic: bool,
     },
     Strictfp,
+    RecordModifiers {
+        positioned: bool,
+    },
+    DeprecatedForRemoval {
+        order: jolt_syntax::TextSize,
+        symbol: String,
+        location: String,
+    },
+    MissingDeprecatedAnnotation {
+        order: jolt_syntax::TextSize,
+    },
     MissingReturn,
     StringLimit,
     Expected(&'static str),
@@ -181,6 +192,18 @@ impl fmt::Display for Detail {
                     "compiler.err.varargs.invalid.trustme.anno: java.lang.SafeVarargs, (compiler.misc.varargs.trustme.on.{reason}: {method})"
                 )
             }
+            Self::MissingDeprecatedAnnotation { .. } => {
+                f.write_str("compiler.warn.missing.deprecated.annotation")
+            }
+            Self::DeprecatedForRemoval {
+                symbol, location, ..
+            } => write!(
+                f,
+                "compiler.warn.has.been.deprecated.for.removal: {symbol}, {location}"
+            ),
+            Self::RecordModifiers { .. } => {
+                f.write_str("compiler.err.record.cant.declare.field.modifiers")
+            }
             Self::Strictfp => f.write_str("compiler.warn.strictfp"),
             Self::MissingReturn => f.write_str("compiler.err.missing.ret.stmt"),
             Self::StringLimit => f.write_str("compiler.err.limit.string"),
@@ -226,6 +249,9 @@ impl Diagnostic {
         let Some(detail) = &self.detail else {
             return self.to_string();
         };
+        if matches!(**detail, Detail::RecordModifiers { positioned: false }) {
+            return format!("- {detail}");
+        }
         let name = self.path.file_name().unwrap_or_default().to_string_lossy();
         let column = self.line_text[..self.byte_column]
             .encode_utf16()

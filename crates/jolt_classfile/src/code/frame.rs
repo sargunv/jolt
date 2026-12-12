@@ -153,7 +153,9 @@ impl<'a> Frame<'a> {
 
     fn step(&mut self, insn: &'a Insn, pc: usize, owner: &'a str, result: Kind) -> Result<()> {
         match insn {
-            Insn::Deferred => return Err("unfilled deferred instruction".into()),
+            Insn::Unwind { .. } | Insn::Conversion(_) | Insn::Deferred => {
+                return Err("unfilled deferred instruction".into());
+            }
             Insn::Spill | Insn::Restore(..) => return Err("unexpanded stack spill".into()),
             Insn::Plain(op) => self.plain(*op)?,
             Insn::ClassLiteral(_) => self.push(Ty::Object("java/lang/Class")),
@@ -501,7 +503,7 @@ impl<'a> Flow<'a> {
                     }
                     self.results[pc] = Some(name);
                 }
-                FrameHint::Local(slot, ref name) => self.local(slot).current = Some(name),
+                FrameHint::Local(_, slot, ref name) => self.local(slot).current = Some(name),
                 FrameHint::LocalEnd(pc, slot) => {
                     let slot = self.local(slot);
                     slot.closed.push((pc, slot.current.take()));
@@ -574,10 +576,10 @@ impl Code {
         for (source, catch) in self.catches.iter().enumerate() {
             let start = offset(catch.start)?;
             let end = offset(catch.end)?;
-            if start == end {
+            if start == end && catch.registered.is_none() {
                 continue;
             }
-            if start > end {
+            if start > end || start >= starts.len() {
                 return Err("backwards exception range".into());
             }
             let target = self.target(catch.target)?;
@@ -591,6 +593,24 @@ impl Code {
                 index: 0,
             });
         }
+        // Finalizers can introduce nested handlers at an earlier pc.
+        // Keep source indices for type annotations. Code.compressCatchTable
+        // drops a one-byte exception store at a handler entry.
+        // Explicit Code.catch entries retain their insertion order.
+        for group in handlers.chunk_by_mut(|a, b| {
+            self.catches[a.source].registered.is_some()
+                && self.catches[b.source].registered.is_some()
+        }) {
+            if group.len() > 1 {
+                group.sort_by_key(|h| self.catches[h.source].registered);
+            }
+        }
+        handlers.retain(|h| {
+            !(self.catches[h.source].registered.is_some()
+                && starts[h.start]
+                && h.end == h.start + 1
+                && matches!(self.insns[h.start], Insn::Store(Kind::Ref, 0..=3)))
+        });
         Ok(handlers)
     }
 
@@ -685,8 +705,8 @@ impl Code {
             return Err("invalid label, empty code or too many instructions".into());
         }
         let mut starts = vec![false; len];
-        self.mark_starts(&mut starts, |_| true)?;
         let handlers = self.handlers(&mut starts)?;
+        self.mark_starts(&mut starts, |_| true)?;
         let exception_edges = exception_edges(&handlers, &starts, &self.insns)?;
         let mut exception = Frame::default();
         let mut flow = Flow {
@@ -802,6 +822,12 @@ fn exception_edges(
         budget = budget
             .checked_sub(handler.end - handler.start)
             .ok_or("exception analysis limit exceeded")?;
+        // Gen.genTry calls entryPoint(stateTry, catchType) even for a
+        // return at the start of a try. Such an edge seeds the frame but
+        // has no exception table bytes (Code.compressCatchTable).
+        if handler.start == handler.end {
+            edges[handler.start].push(index);
+        }
         for pc in handler.start..handler.end {
             if pc == handler.start
                 || starts[pc]

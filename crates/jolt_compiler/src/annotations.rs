@@ -42,7 +42,7 @@ use crate::{
 };
 use jolt_classfile::{Annotation, Annotations, ElementValue as Value, MethodMetadata, access as a};
 use jolt_classfile::{TypeAnnotation, TypeTarget as Target};
-use jolt_classpath::{AnnotationType, Retention};
+use jolt_classpath::{AnnotationType, Deprecation, Retention};
 use jolt_java_syntax as j;
 use jolt_syntax::{AstNode, NodeId};
 use std::borrow::Cow;
@@ -271,7 +271,9 @@ pub(super) fn annotation_type(
 /// and for the writer. Executable uses belong to their enclosing class.
 pub(super) fn enter(d: &mut Declaration<'_>, symbols: &mut Symbols<'_>) -> Result<()> {
     let annotated = &d.unit.lexical.annotated;
-    if d.cyclic || (annotated.is_empty() && d.header.flags & (a::ANNOTATION | a::ENUM) == 0) {
+    let doc = d.unit.lexical.doc_deprecation;
+    if d.cyclic || (annotated.is_empty() && !doc && d.header.flags & (a::ANNOTATION | a::ENUM) == 0)
+    {
         return Ok(());
     }
     let mut metadata = declaration_metadata(d, symbols)?;
@@ -280,7 +282,8 @@ pub(super) fn enter(d: &mut Declaration<'_>, symbols: &mut Symbols<'_>) -> Resul
     }
     for m in &d.methods {
         if (j::AnnotationElementDeclaration::cast(m.node).is_some() && d.attr_error.is_none())
-            || (annotated.contains(&m.node.id())
+            || ((annotated.contains(&m.node.id())
+                || doc && m.node.first_token().is_some_and(j::has_deprecated_tag))
                 && (j::MethodDeclaration::cast(m.node).is_some()
                     || j::ConstructorDeclaration::cast(m.node).is_some()
                     || j::CompactConstructorDeclaration::cast(m.node).is_some()))
@@ -288,11 +291,57 @@ pub(super) fn enter(d: &mut Declaration<'_>, symbols: &mut Symbols<'_>) -> Resul
             metadata.methods.insert(m.node.id(), method(d, m, symbols)?);
         }
     }
+    if metadata.class.deprecated
+        || metadata.fields.values().any(|a| a.deprecated)
+        || metadata.methods.values().any(|a| a.annotations.deprecated)
+    {
+        let class = symbols.source.get_mut(&d.name).at(d.header.node)?;
+        class.deprecation = deprecation(&metadata.class);
+        for field in &mut class.fields {
+            field.deprecation = metadata
+                .fields
+                .get(field.name.as_str())
+                .and_then(deprecation);
+        }
+        for (method, decl) in class.methods.iter_mut().zip(&d.methods) {
+            method.deprecation = metadata
+                .methods
+                .get(&decl.node.id())
+                .and_then(|a| deprecation(&a.annotations));
+        }
+    }
     d.annotations = Some(Box::new(metadata));
     if d.attr_error.is_none() {
         d.attr_error = early::initializers(d, symbols).err().map(Box::new);
     }
     Ok(())
+}
+
+/// `TypeEnter.markDeprecated` records the resolved annotation on the
+/// symbol so that uses in other compilation units see the same flags
+/// as clients of the emitted class.
+fn deprecation(annotations: &Annotations) -> Option<Deprecation> {
+    if !annotations.deprecated {
+        return None;
+    }
+    let removal = annotations
+        .visible
+        .iter()
+        .find(|a| a.descriptor == "Ljava/lang/Deprecated;")
+        .is_some_and(|a| {
+            a.elements.iter().any(|(name, value)| {
+                name == "forRemoval"
+                    && matches!(
+                        value,
+                        Value::Constant(b'Z', jolt_classfile::Constant::Int(1))
+                    )
+            })
+        });
+    Some(if removal {
+        Deprecation::Removal
+    } else {
+        Deprecation::Standard
+    })
 }
 
 pub(super) fn prepare<'d, 's>(
@@ -375,7 +424,14 @@ fn declaration_metadata<'s>(
     } else {
         "TYPE"
     };
-    let mut class = uses.declaration(at, mods(at), target, None)?;
+    // Neither an anonymous class nor the implicit class in a compact
+    // source has its own modifiers. A leading doc tag belongs to the
+    // enum constant or first member, never to the generated class.
+    let mut class = if d.header.name.is_empty() || j::CompilationUnit::cast(at).is_some() {
+        Annotations::default()
+    } else {
+        uses.declaration(at, mods(at), target, None)?
+    };
     if uses.annotated(at) {
         uses.class_signature(&mut class)?;
     }

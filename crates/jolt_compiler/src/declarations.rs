@@ -49,6 +49,7 @@ pub(super) struct Lexical {
     /// Only walk a signature for type paths if the parse contains annotations there.
     pub annotated: HashSet<NodeId>,
     pub checks: crate::annotations::Checks,
+    pub doc_deprecation: bool,
 }
 
 pub(super) struct Unit<'s> {
@@ -116,6 +117,7 @@ impl Lexical {
             names: HashMap::new(),
             annotated: HashSet::new(),
             checks: crate::annotations::Checks::default(),
+            doc_deprecation: source.text.contains("@deprecated") || source.text.contains(r"\u"),
         };
         for token in parse.syntax().tokens() {
             if token.kind() == j::JavaSyntaxKind::Identifier.to_raw()
@@ -792,7 +794,10 @@ pub(super) struct Declaration<'s> {
     pub(super) assertions: std::sync::OnceLock<String>,
     pub(super) anonymous: Option<crate::anonymous::Enclosing>,
     pub(super) captures: Vec<crate::anonymous::Capture>,
-    pub completions: Vec<String>,
+    /// Header and member type references. Only the latter are queued
+    /// during member entry. Both participate in deferred lint checks.
+    pub type_uses: Vec<(String, NodeId)>,
+    pub header_uses: usize,
     pub cyclic: bool,
     pub(super) annotations: Option<Box<crate::annotations::Metadata<'s>>>,
     pub attr_error: Option<Box<crate::Error>>,
@@ -889,6 +894,7 @@ impl<'s> Declaration<'s> {
             .map(str::to_owned);
         let is_inner = enclosing_class.is_some();
         let class = Class {
+            deprecation: None,
             member_of: member_of.map(|owner| (owner.to_owned(), header.name.to_owned())),
             enclosing_class,
             member_types: Vec::new(),
@@ -934,7 +940,8 @@ impl<'s> Declaration<'s> {
             assertions: std::sync::OnceLock::new(),
             anonymous: None,
             captures: vec![],
-            completions: Vec::new(),
+            type_uses: Vec::new(),
+            header_uses: 0,
             cyclic: false,
             annotations: None,
             attr_error: None,
@@ -1304,6 +1311,7 @@ impl<'s> Declaration<'s> {
             }
             let signature = ty.signature();
             let member = Member {
+                deprecation: None,
                 signature: (signature != ty.descriptor()).then_some(signature),
                 name: name.into(),
                 descriptor: ty.descriptor(),
@@ -1638,16 +1646,25 @@ impl<'s> Declaration<'s> {
     }
 
     pub(super) fn lower(&self, symbols: &mut Symbols<'_>) -> Result<Lowered<'_, 's>> {
+        let outer = symbols.body_type_uses.replace(Vec::new());
+        let result = self.lower_class(symbols);
+        if let Some(uses) = std::mem::replace(&mut symbols.body_type_uses, outer) {
+            crate::diagnostic::lint::type_uses(self, symbols, &uses);
+        }
+        result
+    }
+
+    fn lower_class(&self, symbols: &mut Symbols<'_>) -> Result<Lowered<'_, 's>> {
         let at = self.header.node;
-        crate::diagnostic::lint::strictfp(self, symbols);
         let metadata = crate::annotations::prepare(self, symbols)?;
+        crate::diagnostic::lint::class(self, &metadata, symbols);
         let mut out = self.class_writer(symbols, &metadata)?;
         let first_generated = symbols.generated.len();
         let mut lambdas = crate::lambda::Lambdas::default();
         let mut initializer = None;
         for m in &self.methods {
             let mut attributes = crate::annotations::method(self, m, symbols)?;
-            crate::diagnostic::lint::varargs(self, m, &attributes.annotations, symbols);
+            crate::diagnostic::lint::method(self, m, &attributes.annotations, symbols);
             let code = match Body::compile(self, m, symbols, &mut lambdas, None, None) {
                 Ok((code, _)) => code,
                 Err(e) if symbols.body_depth == 0 => {
@@ -1776,6 +1793,7 @@ impl<'s> Method<'s> {
         body: Implementation<'s>,
     ) -> Self {
         let member = Member {
+            deprecation: None,
             signature: None,
             name: name.into(),
             access,

@@ -9,6 +9,7 @@ clear ambient JVM and classpath options, and disable annotation processing.
 mise run compiler:parity --count 512
 mise exec -- python tools/compiler/parity.py --self-test --suite extended
 mise run compiler:parity --suite core --count 512
+mise run compiler:parity --suite local --case 'flow-cleanup-*'
 mise run compiler:parity --suite langtools-multi
 mise run compiler:parity --suite library --case guava
 mise run compiler:parity --suite library --case spring-combined
@@ -18,15 +19,18 @@ The default CI suite includes the `parity()` cases in `parity_cases.py` and the
 full `core` suite. It checks multiple errors, warning suppression, unchecked
 notes, diagnostic limits and partial output. The `slots-*` cases check slot
 reuse across nested blocks, loops and handlers, including stack maps and
-annotated locals. CI generates 512 methods per family. `extended` combines
-`parity()` with probes for `finally` lowering, unchecked calls, deprecation,
-removal and expression recovery. `core` combines handwritten cases with seeded
-integer arithmetic, mixed numeric and lexical binding generators. `local` and
-`all` use the semantic suite selections below. `all` also includes the extended
-parity cases. `langtools-compile`, `langtools-main` and `langtools-multi` use
-the [OpenJDK source selectors](langtools.md) separately and record every
-excluded path and reason. All parity suites are compile-only. Use the semantic
-suite for client compilation, JVM verification and execution.
+annotated locals. The `gen-finally-*` and `lower-resources-*` cases check
+cleanup instructions, handler ranges, line numbers and stack maps. Other cases
+cover inherited method qualifiers, enhanced loops, deprecation and removal
+warnings. CI generates 512 methods per family. `extended` combines `parity()`
+with probes for unchecked calls and expression recovery. `core` combines
+handwritten cases with seeded integer arithmetic, mixed numeric and lexical
+binding generators. `local` and `all` use the semantic suite selections below.
+`all` also includes the extended parity cases. `langtools-compile`,
+`langtools-main` and `langtools-multi` use the
+[OpenJDK source selectors](langtools.md) separately and record every excluded
+path and reason. All parity suites are compile-only. Use the semantic suite for
+client compilation, JVM verification and execution.
 
 The [source and license inventory](../../licenses/openjdk/README.md) identifies
 the compiler source. The runner checks the JDK release fields and a digest over
@@ -114,15 +118,19 @@ available class files and failure report under `target/compiler-oracle/`.
 - `frontier` probes features including lambdas, records, exceptions, generics
   and compact source files.
 - `integration` combines JDK calls with generics, access checks, dispatch,
-  boxing, varargs, exception handling, lambdas, records and annotations. It
-  exercises serialized lambdas and method references, including capture
-  restoration and dispatch through multiple interfaces. The oracle compiles each
-  separate client with both compilers against each library build, checks the
-  client API, and runs all four combinations. The calculator under `demo/`
-  exercises this in the `frontier` suite with a sealed hierarchy, a guarded
-  switch and record patterns. The `compiler-tools` case compiles the Java
-  helpers in this directory and runs the resulting `Inspect` on their class
-  files. The oracle uses its own copy built by javac for every comparison.
+  boxing, varargs, exception handling, lambdas, records and annotations. It runs
+  `flow-cleanup-matrix` over all ordered triples of six block forms, including
+  resource close, monitor exit, nested catches and overriding returns. The
+  program records the order of effects, returned values, escaping exceptions and
+  the number of suppressed failures. It also exercises serialized lambdas and
+  method references, including capture restoration and dispatch through multiple
+  interfaces. The oracle compiles each separate client with both compilers
+  against each library build, checks the client API, and runs all four
+  combinations. The calculator under `demo/` exercises this in the `frontier`
+  suite with a sealed hierarchy, a guarded switch and record patterns. The
+  `compiler-tools` case compiles the Java helpers in this directory and runs the
+  resulting `Inspect` on their class files. The oracle uses its own copy built
+  by javac for every comparison.
 - `spring` uses ten files in eight independently compilable groups from the
   pinned Spring Framework import under `tools/import/.imports`.
 - `library` compiles and verifies complete Java source sets without running

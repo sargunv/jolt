@@ -32,6 +32,7 @@
 mod enums;
 mod exceptions;
 mod patterns;
+mod resources;
 
 use exceptions::{Catch, Effects};
 
@@ -53,9 +54,7 @@ use crate::{
 pub(super) struct Control<'s> {
     targets: Vec<Target<'s>>,
     expressions: Vec<SwitchValue>,
-    cleanups: Vec<Vec<Pending>>,
-    /// Locals already initialized on every entry to the enclosing finally.
-    prepared_locals: usize,
+    cleanups: Vec<Cleanup>,
     exceptions: Option<Effects<'s>>,
     pub(super) lambda: crate::body::LambdaInference,
     pub(super) catches: Vec<Catch<'s>>,
@@ -112,7 +111,26 @@ pub(super) enum SwitchResult {
     Argument(Ty),
 }
 
-type Outcomes = [Option<Vec<Assignment>>; 2];
+/// Gen.hasTry determines whether a switch must save the caller's stack.
+fn has_handlers(block: Node<'_>) -> bool {
+    use j::JavaSyntaxKind as K;
+    block
+        .descendants()
+        .filter_map(jolt_syntax::SyntaxElement::as_node)
+        .any(|n| {
+            matches!(
+                K::from_raw(n.kind()),
+                K::TryStatement | K::TryWithResourcesStatement | K::SynchronizedStatement
+            )
+        })
+}
+
+struct Outcomes {
+    sense: bool,
+    target: Label,
+    saved: Option<Label>,
+    edges: [Option<Vec<Assignment>>; 2],
+}
 
 struct SwitchValue {
     cleanup_depth: usize,
@@ -126,10 +144,17 @@ struct SwitchValue {
     assigned: Option<Vec<Assignment>>,
 }
 
-#[derive(Clone, Copy)]
-enum Cleanup<'s> {
-    Block(j::Block<'s>),
-    Resource(u16),
+struct Cleanup {
+    start: Label,
+    kind: Finalizer,
+    pending: Vec<Pending>,
+}
+
+#[derive(Clone)]
+enum Finalizer {
+    None,
+    Block,
+    Resource(resources::Resource),
     Monitor(u16),
 }
 
@@ -149,7 +174,6 @@ enum Transfer {
 
 struct Pending {
     transfer: Transfer,
-    label: Label,
     assigned: Vec<Assignment>,
 }
 
@@ -292,70 +316,139 @@ impl<'s> Body<'s, '_, '_> {
         Ok(false)
     }
 
-    /// A jump reaches its target only if every intervening finally can
-    /// complete normally (JLS §14.22). Keep the assignment facts on the
-    /// pending edge until then, just as we defer the bytecode branch.
+    fn cleanup_depth(&self, transfer: Transfer, at: Node<'_>) -> Result<usize> {
+        Ok(match transfer {
+            Transfer::Return => 0,
+            Transfer::Yield(_) | Transfer::BooleanYield(_) => {
+                self.control.expressions.last().at(at)?.cleanup_depth
+            }
+            Transfer::Jump { target, .. } => self.control.targets.get(target).at(at)?.cleanup_depth,
+        })
+    }
+
+    /// Flow keeps pending exits until it knows whether each enclosing
+    /// finally can complete normally (JLS §14.22).
+    fn record_transfer(
+        &mut self,
+        transfer: Transfer,
+        assigned: Vec<Assignment>,
+        at: Node<'_>,
+    ) -> Result<()> {
+        let depth = self.cleanup_depth(transfer, at)?;
+        if let Some(cleanup) = self.control.cleanups[depth..]
+            .iter_mut()
+            .rev()
+            .find(|c| matches!(c.kind, Finalizer::Block))
+        {
+            if let Some(edge) = cleanup.pending.iter_mut().find(|p| p.transfer == transfer) {
+                merge_edge(&mut edge.assigned, assigned);
+            } else {
+                cleanup.pending.push(Pending { transfer, assigned });
+            }
+            return Ok(());
+        }
+        match transfer {
+            Transfer::Return => self.finals.complete_edge(&assigned, at)?,
+            Transfer::BooleanYield(truth) => {
+                let target = self.control.expressions.last_mut().at(at)?;
+                let outcomes = target.outcomes.as_mut().at(at)?;
+                intersect(&mut outcomes.edges[usize::from(truth)], assigned);
+            }
+            Transfer::Yield(_) => {
+                let target = self.control.expressions.last_mut().at(at)?;
+                intersect(&mut target.assigned, assigned);
+            }
+            Transfer::Jump {
+                target,
+                is_continue,
+            } => {
+                let target = self.control.targets.get_mut(target).at(at)?;
+                intersect(
+                    if is_continue {
+                        &mut target.continues
+                    } else {
+                        &mut target.breaks
+                    },
+                    assigned,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Gen.unwind emits every crossed finalizer in lexical order. The
+    /// transfer itself stays outside all the corresponding catch ranges.
     fn transfer(
         &mut self,
         transfer: Transfer,
         assigned: Vec<Assignment>,
         at: Node<'_>,
     ) -> Result<()> {
-        let depth = match transfer {
-            Transfer::Return => 0,
-            Transfer::Yield(_) | Transfer::BooleanYield(_) => {
-                self.control.expressions.last().at(at)?.cleanup_depth
+        self.record_transfer(transfer, assigned, at)?;
+        let depth = self.cleanup_depth(transfer, at)?;
+        let limit = self.next_slot;
+        let mut resume = None;
+        if depth < self.control.cleanups.len() {
+            let end = self.code.label();
+            resume = Some(end);
+            if transfer == Transfer::Return
+                && self.method.ret != Ty::Void
+                && self.control.cleanups[depth..]
+                    .iter()
+                    .any(|c| matches!(c.kind, Finalizer::Block | Finalizer::Resource(_)))
+            {
+                let slot = self.temp(&self.method.ret, at)?;
+                self.code.store(self.method.ret.kind(), slot);
             }
-            Transfer::Jump { target, .. } => self.control.targets.get(target).at(at)?.cleanup_depth,
-        };
-        if depth < self.control.cleanups.len()
-            && let Some(cleanup) = self.control.cleanups.last_mut()
-        {
-            let label = if let Some(edge) = cleanup.iter_mut().find(|p| p.transfer == transfer) {
-                merge_edge(&mut edge.assigned, assigned);
-                edge.label
-            } else {
-                let label = self.code.label();
-                cleanup.push(Pending {
-                    transfer,
-                    label,
-                    assigned,
+            for i in (depth..self.control.cleanups.len()).rev() {
+                let scope = &self.control.cleanups[i];
+                if let Finalizer::Monitor(slot) = scope.kind {
+                    self.code.load(Kind::Ref, slot);
+                    self.code.emit(Op::MonitorExit);
+                }
+                self.code.unwind(scope.start, end, self.next_slot);
+                if let Finalizer::Resource(resource) = scope.kind.clone() {
+                    self.release(&resource);
+                }
+            }
+            self.line(at);
+        }
+        match transfer {
+            Transfer::Return => {
+                let kind = self.method.ret.kind();
+                if self.next_slot > limit {
+                    self.code.load(kind, limit);
+                }
+                self.code.return_value(kind);
+            }
+            Transfer::BooleanYield(truth) => {
+                let target = self.control.expressions.last().at(at)?;
+                let outcomes = target.outcomes.as_ref().at(at)?;
+                if let Some(saved) = outcomes.saved {
+                    self.code.restore_stack(saved, Kind::Void);
+                }
+                self.code.goto(if truth == outcomes.sense {
+                    outcomes.target
+                } else {
+                    target.exit
                 });
-                label
-            };
-            self.code.goto(label);
-        } else {
-            match transfer {
-                Transfer::Return => {
-                    self.finals.complete_edge(&assigned, at)?;
-                    self.code.return_value(self.method.ret.kind());
-                }
-                Transfer::BooleanYield(truth) => {
-                    let target = self.control.expressions.last_mut().at(at)?;
-                    let outcomes = target.outcomes.as_mut().at(at)?;
-                    intersect(&mut outcomes[usize::from(truth)], assigned);
-                    self.code.int(i32::from(truth));
-                    self.code.goto(target.exit);
-                }
-                Transfer::Yield(destination) => {
-                    let target = self.control.expressions.last_mut().at(at)?;
-                    intersect(&mut target.assigned, assigned);
-                    self.code.goto(destination);
-                }
-                Transfer::Jump {
-                    target,
-                    is_continue,
-                } => {
-                    let target = self.control.targets.get_mut(target).at(at)?;
-                    if is_continue {
-                        intersect(&mut target.continues, assigned);
-                        self.code.goto(target.next.at(at)?);
-                    } else {
-                        intersect(&mut target.breaks, assigned);
-                        self.code.goto(target.exit);
-                    }
-                }
             }
+            Transfer::Yield(destination) => self.code.goto(destination),
+            Transfer::Jump {
+                target,
+                is_continue,
+            } => {
+                let target = self.control.targets.get(target).at(at)?;
+                self.code.goto(if is_continue {
+                    target.next.at(at)?
+                } else {
+                    target.exit
+                });
+            }
+        }
+        if let Some(end) = resume {
+            self.code.bind(end);
+            self.end_scopes(limit);
         }
         Ok(())
     }
@@ -417,16 +510,22 @@ impl<'s> Body<'s, '_, '_> {
             .0)
     }
 
-    /// A boolean switch has a distinct definite assignment join for each
-    /// truth value. The JVM joins the values themselves before branching.
+    /// Gen.visitYield keeps the true and false jump chains separate.
+    /// Each reaches its destination with its own definite assignment
+    /// facts and verifier locals, even across a finally block.
     pub(super) fn switch_condition(
         &mut self,
         expr: j::SwitchExpression<'s>,
         sense: bool,
+        target: Label,
     ) -> Result<Vec<Assignment>> {
         let at = expr.syntax();
-        self.prepare_locals();
-        let mut outcomes = [None, None];
+        let mut outcomes = Outcomes {
+            sense,
+            target,
+            saved: None,
+            edges: [None, None],
+        };
         self.switch(
             expr.selector().at(at)?,
             expr.body().at(at)?,
@@ -434,12 +533,12 @@ impl<'s> Body<'s, '_, '_> {
             Some(&mut outcomes),
         )?;
         let count = self.finals.assigned.len() + self.locals.len();
-        if let Some(flags) = &outcomes[usize::from(!sense)] {
+        if let Some(flags) = &outcomes.edges[usize::from(!sense)] {
             self.restore(flags);
         } else {
             self.impossible();
         }
-        let mut taken = outcomes[usize::from(sense)]
+        let mut taken = outcomes.edges[usize::from(sense)]
             .take()
             .unwrap_or_else(|| vec![Assignment::Vacuous; count]);
         taken.truncate(count);
@@ -455,13 +554,13 @@ impl<'s> Body<'s, '_, '_> {
             .ok_or_else(|| error(at, "yield outside switch expression"))?;
         target.has_value = true;
         if target.outcomes.is_some() {
-            let yes = self.code.label();
+            let no = self.code.label();
             let base = self.locals.len();
-            let positive = self.condition(expr, true, yes)?;
+            let negative = self.condition(expr, false, no)?;
             self.locals.truncate(base);
-            self.transfer(Transfer::BooleanYield(false), self.assigned(), at)?;
-            self.code.bind(yes);
-            self.transfer(Transfer::BooleanYield(true), positive.assigned, at)?;
+            self.transfer(Transfer::BooleanYield(true), self.assigned(), at)?;
+            self.code.bind(no);
+            self.transfer(Transfer::BooleanYield(false), negative.assigned, at)?;
             return Ok(false);
         }
         let standalone = matches!(target.result, SwitchResult::Standalone);
@@ -492,9 +591,8 @@ impl<'s> Body<'s, '_, '_> {
         let destination = if target.prefix.is_some() {
             // Convert and save the result here, before leaving the try.
             // In particular, unboxing may throw into a surrounding catch.
-            let site = self.code.label();
-            self.code.bind(site);
-            target.values.push((ty, site));
+            self.code.defer_conversion(target.values.len());
+            target.values.push((ty, target.exit));
             target.exit
         } else if standalone {
             // Without protected regions we can do the conversion at exit.
@@ -515,23 +613,20 @@ impl<'s> Body<'s, '_, '_> {
         result: Option<SwitchResult>,
         outcomes: Option<&mut Outcomes>,
     ) -> Result<(bool, Option<Ty>)> {
-        use j::JavaSyntaxKind as K;
         let at = block.syntax();
         let expression = result.is_some();
-        // Most switches emit directly into their caller. Only the ones
-        // with handlers need a prologue and a saved operand stack.
-        let protected = expression
-            && at
-                .descendants()
-                .filter_map(jolt_syntax::SyntaxElement::as_node)
-                .any(|n| {
-                    matches!(
-                        K::from_raw(n.kind()),
-                        K::TryStatement | K::TryWithResourcesStatement | K::SynchronizedStatement
-                    )
-                });
+        let protected = expression && has_handlers(at);
         let switch_slot = self.next_slot;
-        let prefix = protected.then(|| Box::new(std::mem::take(&mut self.code)));
+        let prefix =
+            (protected && outcomes.is_none()).then(|| Box::new(std::mem::take(&mut self.code)));
+        let conditional = outcomes.as_ref().map(|edges| {
+            Box::new(Outcomes {
+                sense: edges.sense,
+                target: edges.target,
+                saved: protected.then(|| self.code.spill_stack()),
+                edges: [None, None],
+            })
+        });
         let (selector_ty, selector_code) = self.fragment(selector)?;
         let exit = self.code.label();
         let (mut entries, cases) = self.switch_labels(block, &selector_ty)?;
@@ -574,7 +669,7 @@ impl<'s> Body<'s, '_, '_> {
                 cleanup_depth: self.control.cleanups.len(),
                 prefix,
                 has_value: false,
-                outcomes: outcomes.is_some().then(|| Box::new([None, None])),
+                outcomes: conditional,
                 result,
                 exit,
                 scope: self.control.targets.len(),
@@ -953,7 +1048,7 @@ impl<'s> Body<'s, '_, '_> {
         outcomes: Option<&mut Outcomes>,
         slot: u16,
     ) -> Result<Ty> {
-        let mut value = self.control.expressions.pop().at(at)?;
+        let value = self.control.expressions.pop().at(at)?;
         let missing = || error(at, "switch has no result expression");
         if !value.has_value {
             return Err(missing());
@@ -968,9 +1063,7 @@ impl<'s> Body<'s, '_, '_> {
                 ty
             }
         };
-        if let Some(prefix) = &mut value.prefix
-            && outcomes.is_none()
-        {
+        if value.prefix.is_some() && outcomes.is_none() {
             // Gen.doHandleSwitchExpression reserves the result before
             // generating the selector and cases. Standalone switches only
             // reveal its width after all yields have been attributed.
@@ -982,16 +1075,15 @@ impl<'s> Body<'s, '_, '_> {
                 .next_slot
                 .checked_add(width)
                 .ok_or_else(|| error(at, "too many local variables"))?;
-            Self::default_value(prefix, ty.kind(), slot);
             if let Some(name) = crate::body::verification_type(&ty) {
                 self.code.reference_local(slot, name);
             }
             self.code
-                .insert_conversions(value.values.into_iter().map(|(from, site)| {
+                .insert_conversions(value.values.into_iter().map(|(from, _)| {
                     let mut code = Code::new();
                     from.adapt(&ty, &mut code);
                     code.store(ty.kind(), slot);
-                    (site, code)
+                    code
                 }));
             self.code.bind(exit);
             self.code.load(ty.kind(), slot);
@@ -1084,8 +1176,7 @@ impl<'s> Body<'s, '_, '_> {
         clause: j::CatchClause<'s>,
         alternatives: &[Handler],
         ty: Ty,
-        start: Label,
-        end: Label,
+        ranges: &[(Label, Label)],
     ) -> Result<bool> {
         let node = clause.syntax();
         let target = self.code.label();
@@ -1094,8 +1185,12 @@ impl<'s> Body<'s, '_, '_> {
             if !handler.used {
                 return Err(error(node, "exception never thrown by try body"));
             }
-            self.code
-                .catch(start, end, target, Some(handler.ty.class_name().at(node)?));
+        }
+        for &(start, end) in ranges {
+            for handler in alternatives {
+                self.code
+                    .gen_catch(start, end, target, Some(handler.ty.class_name().at(node)?));
+            }
         }
         self.bind_result(target, &ty);
         let param = clause.parameter().at(node)?;
@@ -1150,25 +1245,32 @@ impl<'s> Body<'s, '_, '_> {
             .text_range()
             .start();
         let outer = self.control.exceptions.replace(Effects::default());
-        if finally.is_some() {
-            self.prepare_cleanup();
-        }
+        let parent = self.begin_region();
         self.control.protected.push(self.assigned());
         let start = self.code.label();
         let end = self.code.label();
         let done = self.code.label();
         let mut success = None;
         self.code.bind(start);
+        self.control.cleanups.push(Cleanup {
+            start,
+            kind: if finally.is_some() {
+                Finalizer::Block
+            } else {
+                Finalizer::None
+            },
+            pending: Vec::new(),
+        });
         let falls = if let Some(spec) = resources {
             self.resources(spec, body)?
         } else {
             self.block(body)?
         };
         self.code.bind(end);
+        let ranges = self.code.protected_ranges(start, end);
         if falls {
             intersect(&mut success, self.assigned());
-            self.line_at(exit);
-            self.code.goto(done);
+            self.normal_exit(start, done, exit);
         }
         let before = self.control.protected.pop().at(at)?;
         if finally.is_some() {
@@ -1178,40 +1280,40 @@ impl<'s> Body<'s, '_, '_> {
         // Both escaping sets are subject to the same finally clause.
         let thrown = self.control.exceptions.replace(Effects::default()).at(at)?;
         self.distribute(thrown, &mut declared)?;
+        // Empty try bodies still require attribution of every catch.
+        // Gen omits the handlers, including their locals and annotations.
+        let discarded = (ranges.is_empty() && !groups.is_empty()).then(|| self.begin_region());
         let mut handlers = declared.as_slice();
         for (catch, count, ty) in groups {
             self.restore(&before);
             let (group, rest) = handlers.split_at(count);
-            if self.catch_body(catch, group, ty, start, end)? {
+            if self.catch_body(catch, group, ty, &ranges)? {
                 intersect(&mut success, self.assigned());
                 if !rest.is_empty() || finally.is_some() {
-                    self.line_at(exit);
+                    self.normal_exit(start, done, exit);
                 }
-                self.code.goto(done);
             }
             handlers = rest;
         }
-        let escaping = std::mem::replace(&mut self.control.exceptions, outer).at(at)?;
-        if let Some(clause) = finally {
-            let cleanup = self.control.protected.pop().at(at)?;
-            self.restore(&cleanup);
-            if !self.finally(
-                Cleanup::Block(clause.body().at(at)?),
-                start,
-                done,
-                success.is_some(),
-                at,
-            )? {
-                self.end_scopes(limit);
-                return Ok(false);
-            }
-            if let Some(flags) = &mut success {
-                after_finally(flags, &self.assigned());
-            }
-        } else {
-            self.code.bind(done);
+        if let Some(parent) = discarded {
+            self.code = *parent;
         }
+        let escaping = std::mem::replace(&mut self.control.exceptions, outer).at(at)?;
+        let scope = self.control.cleanups.pop().at(at)?;
+        let completes = if let Some(clause) = finally {
+            self.finish_finally(scope, clause.body().at(at)?, end, &mut success)?
+        } else {
+            self.code
+                .expand_finalizer(start, limit, &Code::new(), true)
+                .map_err(|_| error(at, "method too large"))?;
+            true
+        };
+        self.code.bind(done);
         self.end_scopes(limit);
+        self.end_region(*parent);
+        if !completes {
+            return Ok(false);
+        }
         self.propagate(escaping)?;
         if let Some(flags) = success {
             self.restore(&flags);
@@ -1220,294 +1322,169 @@ impl<'s> Body<'s, '_, '_> {
         Ok(false)
     }
 
-    /// Evaluate the monitor once. A failed monitorenter (e.g. a null
-    /// reference) must not attempt monitorexit, so start protection only
-    /// after acquisition. The same cleanup serves all structured exits.
+    /// Attribute the finalizer once. A local class or a lambda declared
+    /// here has one identity across all its invocations.
+    fn finish_finally(
+        &mut self,
+        scope: Cleanup,
+        block: j::Block<'s>,
+        end: Label,
+        success: &mut Option<Vec<Assignment>>,
+    ) -> Result<bool> {
+        let at = block.syntax();
+        let limit = self.next_slot;
+        let cleanup = self.control.protected.pop().at(at)?;
+        self.restore(&cleanup);
+        let template = self.code.finalizer_region(limit);
+        let caller = Box::new(std::mem::replace(&mut self.code, template));
+        let completes = self.block(block)?;
+        let template = std::mem::replace(&mut self.code, *caller);
+        if completes {
+            let flags = self.assigned();
+            if let Some(normal) = success {
+                after_finally(normal, &flags);
+            }
+            for Pending {
+                transfer,
+                mut assigned,
+            } in scope.pending
+            {
+                after_finally(&mut assigned, &flags);
+                self.record_transfer(transfer, assigned, at)?;
+            }
+        }
+        if self.code.has_code(scope.start, end) {
+            self.catch_all(scope.start, block, None, template, completes)?;
+        } else {
+            self.code
+                .expand_finalizer(scope.start, limit, &template, completes)
+                .map_err(|_| error(at, "method too large"))?;
+        }
+        Ok(completes)
+    }
+
+    fn begin_region(&mut self) -> Box<Code> {
+        let region = self.code.region();
+        Box::new(std::mem::replace(&mut self.code, region))
+    }
+
+    fn end_region(&mut self, parent: Code) {
+        let region = std::mem::replace(&mut self.code, parent);
+        self.code.append(region);
+    }
+
+    fn normal_exit(&mut self, start: Label, done: Label, exit: jolt_syntax::TextSize) {
+        let resume = self.code.label();
+        self.code.unwind(start, resume, self.next_slot);
+        self.line_at(exit);
+        self.code.goto(done);
+        self.code.bind(resume);
+    }
+
+    /// Gen.genTry starts a new register segment for the exceptional
+    /// copy. The last protected range includes its exception store.
+    fn catch_all(
+        &mut self,
+        start: Label,
+        block: j::Block<'s>,
+        monitor: Option<u16>,
+        mut template: Code,
+        completes: bool,
+    ) -> Result<()> {
+        let at = block.syntax();
+        let limit = self.next_slot;
+        let exit = block.close_brace().at(at)?.text_range().start();
+        let first = block
+            .statements()
+            .into_iter()
+            .flat_map(j::BlockStatementList::elements)
+            .find_map(item);
+        if let Some(stmt) = first
+            && monitor.is_none()
+        {
+            self.line(stmt.syntax());
+        } else {
+            self.line_at(exit);
+        }
+        let handler = self.code.label();
+        self.code.bind(handler);
+        self.next_slot = self
+            .code
+            .finalizer_segment(start, limit, &template)
+            .map_err(|_| error(at, "too many local variables"))?;
+        let exception = self.temp(&Ty::Null, at)?;
+        self.code.store(Kind::Ref, exception);
+        if let Some(slot) = monitor {
+            self.code.load(Kind::Ref, slot);
+            self.code.emit(Op::MonitorExit);
+        }
+        let end = self.code.label();
+        self.code.bind(end);
+        // Gen registers the last catch-all segment after generating the
+        // exceptional copy, including any handlers inside that copy.
+        let mut ranges = self.code.protected_ranges(start, end);
+        let last = ranges.pop().at(at)?;
+        for (from, to) in ranges {
+            self.code.gen_catch(from, to, handler, None);
+        }
+        self.code
+            .expand_finalizer(start, limit, &template, completes)
+            .map_err(|_| error(at, "method too large"))?;
+        if monitor.is_none() {
+            template
+                .insert_local(limit, self.next_slot - limit)
+                .map_err(|_| error(at, "too many local variables"))?;
+            self.code.append(template);
+        }
+        self.code.gen_catch(last.0, last.1, handler, None);
+        if completes {
+            self.line_at(exit);
+            self.code.load(Kind::Ref, exception);
+            self.code.emit(Op::AThrow);
+        }
+        self.end_scopes(exception);
+        self.next_slot = limit;
+        Ok(())
+    }
+
+    /// Gen.visitSynchronized protects the monitor release itself, but
+    /// only after monitorenter has succeeded.
     pub(super) fn synchronized(&mut self, stmt: j::SynchronizedStatement<'s>) -> Result<bool> {
         let at = stmt.syntax();
+        // Gen.visitSynchronized reserves an Object before evaluating
+        // the expression, even when the lock has a more specific type.
+        let slot = self.temp(&Ty::Null, at)?;
+        self.code.reference_local(slot, "java/lang/Object".into());
         let monitor = self.expr(stmt.expression().at(at)?)?;
         if monitor.kind() != Kind::Ref || monitor == Ty::Null {
             return Err(error(at, "synchronized requires a reference type"));
         }
-        let slot = self.temp(&monitor, at)?;
+        self.code.emit(Op::Dup);
         self.code.store(Kind::Ref, slot);
-        self.prepare_cleanup();
+        self.code.emit(Op::MonitorEnter);
+        let parent = self.begin_region();
         let start = self.code.label();
         let done = self.code.label();
-        self.code.load(Kind::Ref, slot);
-        self.code.emit(Op::MonitorEnter);
         self.code.bind(start);
-        let normal = self.block(stmt.body().at(at)?)?;
+        self.control.cleanups.push(Cleanup {
+            start,
+            kind: Finalizer::Monitor(slot),
+            pending: Vec::new(),
+        });
+        let block = stmt.body().at(at)?;
+        let normal = self.block(block)?;
+        self.control.cleanups.pop();
         if normal {
-            self.code.goto(done);
+            let exit = block.close_brace().at(at)?.text_range().start();
+            self.line_at(exit);
+            self.code.load(Kind::Ref, slot);
+            self.code.emit(Op::MonitorExit);
+            self.normal_exit(start, done, exit);
         }
-        self.finally(Cleanup::Monitor(slot), start, done, normal, at)?;
+        self.catch_all(start, block, Some(slot), Code::new(), true)?;
+        self.code.bind(done);
+        self.end_region(*parent);
         self.end_scopes(slot);
         Ok(normal)
-    }
-
-    fn prepare_cleanup(&mut self) {
-        self.prepare_locals();
-        self.control.cleanups.push(Vec::new());
-    }
-
-    fn prepare_locals(&mut self) {
-        // A shared finally joins abrupt paths where a local was still
-        // unassigned and normal ones where a subsequent read is legal.
-        // Give those slots a verifier type without changing source flow.
-        for local in &self.locals[self.control.prepared_locals..] {
-            if !local.assigned.is_assigned() {
-                Self::default_value(&mut self.code, local.ty.kind(), local.slot);
-            }
-        }
-    }
-
-    fn resources(
-        &mut self,
-        spec: j::ResourceSpecification<'s>,
-        body: j::Block<'s>,
-    ) -> Result<bool> {
-        let at = spec.syntax();
-        let keep = self.locals.len();
-        let mut active = Vec::new();
-        for resource in spec.resources().at(at)?.elements().filter_map(item) {
-            let slot = self.open_resource(resource)?;
-            self.prepare_cleanup();
-            let start = self.code.label();
-            self.code.bind(start);
-            active.push((slot, start));
-        }
-        let falls = self.block(body)?;
-        for (slot, start) in active.into_iter().rev() {
-            let done = self.code.label();
-            if falls {
-                self.code.goto(done);
-            }
-            self.finally(Cleanup::Resource(slot), start, done, falls, at)?;
-            self.end_scopes(slot);
-        }
-        self.locals.truncate(keep);
-        Ok(falls)
-    }
-
-    fn open_resource(&mut self, resource: j::Resource<'s>) -> Result<u16> {
-        let at = resource.syntax();
-        let (ty, slot) = match resource.value().at(at)? {
-            j::ResourceValueSyntax::ResourceVariableDeclaration(v) => {
-                crate::declarations::final_modifier(v.modifiers())?;
-                let source = match v.r#type().at(at)? {
-                    j::ResourceVariableType::Type(t) => Some(t),
-                    j::ResourceVariableType::Token(_) => None,
-                };
-                let annotations = self.variable_annotations(
-                    v.syntax(),
-                    v.modifiers(),
-                    source,
-                    v.dimensions(),
-                    jolt_classfile::TypeTarget::Resource(self.next_slot),
-                )?;
-                self.code.annotate(annotations);
-                let name = self.class.unit.text(v.name().at(at)?);
-                let init = v.initializer().at(at)?;
-                match v.r#type().at(at)? {
-                    j::ResourceVariableType::Type(source) => {
-                        let ty = self.symbols.ty(self.class.unit, source)?;
-                        let slot = self.declare(name, ty.clone(), true, false, at)?;
-                        self.locals.last_mut().at(at)?.blank = false;
-                        self.initializer(init, &ty)?;
-                        self.locals.last_mut().at(at)?.assigned = Assignment::Always;
-                        (ty, slot)
-                    }
-                    j::ResourceVariableType::Token(_) => {
-                        let expr = j::Expression::cast(init.value().at(at)?.syntax()).at(at)?;
-                        self.inferred_local(name, expr, true, at)?
-                    }
-                }
-            }
-            j::ResourceValueSyntax::VariableAccess(v) => {
-                let expr = j::Expression::cast(v.expression().at(at)?.syntax()).at(at)?;
-                let ty = self.resource_access(expr)?;
-                let slot = self.temp(&ty, at)?;
-                (ty, slot)
-            }
-            j::ResourceValueSyntax::Bogus(_) => return Err(feature(at)),
-        };
-        self.check_close(ty, at)?;
-        self.code.store(Kind::Ref, slot);
-        Ok(slot)
-    }
-
-    /// Close each resource in reverse order. A close failure is suppressed
-    /// only when a prior exception is already propagating (JLS §14.20.3).
-    fn close_resource(&mut self, slot: u16, primary: u16, at: Node<'_>) -> Result<()> {
-        let start = self.code.label();
-        let end = self.code.label();
-        let catch = self.code.label();
-        let rethrow = self.code.label();
-        let done = self.code.label();
-        self.code.load(Kind::Ref, slot);
-        self.code.jump(Condition::Null, done);
-        self.code.bind(start);
-        self.code.load(Kind::Ref, slot);
-        self.code
-            .invoke(Invoke::Interface, "java/lang/AutoCloseable", "close", "()V");
-        self.code.bind(end);
-        self.code.goto(done);
-        self.code.catch(start, end, catch, None);
-        self.code.bind(catch);
-        let failure = self.temp(&Ty::Null, at)?;
-        self.code.store(Kind::Ref, failure);
-        self.code.load(Kind::Ref, primary);
-        self.code.jump(Condition::Null, rethrow);
-        self.code.load(Kind::Ref, primary);
-        self.code.load(Kind::Ref, failure);
-        self.code.invoke(
-            Invoke::Virtual,
-            "java/lang/Throwable",
-            "addSuppressed",
-            "(Ljava/lang/Throwable;)V",
-        );
-        self.code.goto(done);
-        self.code.bind(rethrow);
-        self.code.load(Kind::Ref, failure);
-        self.code.emit(Op::AThrow);
-        self.code.bind(done);
-        Ok(())
-    }
-
-    /// Source flow into a finally block includes exceptional edges. A local
-    /// carrying a value on a normal or pending exit can look unassigned.
-    /// Nested cleanups may initialize only slots declared inside this block.
-    fn finally_block(&mut self, block: j::Block<'s>) -> Result<bool> {
-        let outer = std::mem::replace(&mut self.control.prepared_locals, self.locals.len());
-        let falls = self.block(block);
-        self.control.prepared_locals = outer;
-        falls
-    }
-
-    /// Route normal completion, exceptional exit, and nonlocal jumps through
-    /// one copy of the finally block. Return whether the cleanup itself
-    /// can complete normally, even if all protected paths throw or return.
-    /// The discriminator is zero for normal
-    /// completion, positive for a transfer and negative for rethrow.
-    fn finally(
-        &mut self,
-        cleanup: Cleanup<'s>,
-        start: Label,
-        done: Label,
-        normal: bool,
-        at: Node<'_>,
-    ) -> Result<bool> {
-        let transfers = self.control.cleanups.pop().at(at)?;
-        let exception = self.temp(&Ty::Null, at)?;
-        let action = self.temp(&Ty::Int, at)?;
-        let kind = self.method.ret.kind();
-        let result =
-            if kind != Kind::Void && transfers.iter().any(|p| p.transfer == Transfer::Return) {
-                Some(self.temp(&self.method.ret, at)?)
-            } else {
-                None
-            };
-        let handler = self.code.label();
-        let enter = self.code.label();
-        self.code.catch(start, handler, handler, None);
-        self.code.bind(handler);
-        self.code.store(Kind::Ref, exception);
-        if let Some(slot) = result {
-            Self::default_value(&mut self.code, kind, slot);
-        }
-        self.code.int(-1);
-        self.code.goto(enter);
-        for (
-            i,
-            Pending {
-                transfer, label, ..
-            },
-        ) in transfers.iter().enumerate()
-        {
-            if *transfer == Transfer::Return {
-                self.bind_result(*label, &self.method.ret);
-            } else {
-                self.code.bind(*label);
-            }
-            if let Some(slot) = result {
-                if *transfer == Transfer::Return {
-                    self.code.store(kind, slot);
-                } else {
-                    Self::default_value(&mut self.code, kind, slot);
-                }
-            }
-            Self::default_value(&mut self.code, Kind::Ref, exception);
-            self.code
-                .int(i32::try_from(i + 1).map_err(|_| error(at, "too many finally exits"))?);
-            self.code.goto(enter);
-        }
-        if normal {
-            self.code.bind(done);
-            if let Some(slot) = result {
-                Self::default_value(&mut self.code, kind, slot);
-            }
-            Self::default_value(&mut self.code, Kind::Ref, exception);
-            self.code.int(0);
-        }
-        self.code.bind(enter);
-        self.code.store(Kind::Int, action);
-        match cleanup {
-            Cleanup::Block(block) if !self.finally_block(block)? => return Ok(false),
-            Cleanup::Block(_) => (),
-            Cleanup::Resource(slot) => self.close_resource(slot, exception, at)?,
-            Cleanup::Monitor(slot) => {
-                self.code.load(Kind::Ref, slot);
-                self.code.emit(Op::MonitorExit);
-            }
-        }
-        let exit = self.code.label();
-        if normal {
-            self.code.load(Kind::Int, action);
-            self.code.jump(Condition::Eq, exit);
-        }
-        let after = (matches!(cleanup, Cleanup::Block(_)) && !transfers.is_empty())
-            .then(|| self.assigned());
-        for (
-            i,
-            Pending {
-                transfer,
-                mut assigned,
-                ..
-            },
-        ) in transfers.into_iter().enumerate()
-        {
-            let next = self.code.label();
-            self.code.load(Kind::Int, action);
-            self.code
-                .int(i32::try_from(i + 1).map_err(|_| error(at, "too many finally exits"))?);
-            self.code.jump(Condition::IntNe, next);
-            if transfer == Transfer::Return
-                && let Some(slot) = result
-            {
-                self.code.load(kind, slot);
-            }
-            if let Some(flags) = &after {
-                after_finally(&mut assigned, flags);
-            }
-            self.transfer(transfer, assigned, at)?;
-            self.code.bind(next);
-        }
-        self.code.load(Kind::Ref, exception);
-        self.code.emit(Op::AThrow);
-        self.code.bind(exit);
-        Ok(true)
-    }
-
-    fn default_value(code: &mut Code, kind: Kind, slot: u16) {
-        match kind {
-            Kind::Ref => code.emit(Op::AConstNull),
-            Kind::Int => code.int(0),
-            Kind::Float => code.constant(Constant::Float(0.0)),
-            Kind::Double => code.constant(Constant::Double(0.0)),
-            Kind::Long => code.constant(Constant::Long(0)),
-            Kind::Void => return,
-        }
-        code.store(kind, slot);
     }
 }

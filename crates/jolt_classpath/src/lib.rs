@@ -18,8 +18,8 @@ use std::{
 use archive::Archive;
 use class::Descriptor;
 pub use class::{
-    AnnotationType, BinaryModule, Class, Constant, Member, ModuleRequirement, RecordComponent,
-    Retention,
+    AnnotationType, BinaryModule, Class, Constant, Deprecation, Member, ModuleRequirement,
+    RecordComponent, Retention,
 };
 use hashbrown::hash_map::EntryRef;
 use modules::ModulePath;

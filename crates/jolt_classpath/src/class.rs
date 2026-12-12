@@ -8,9 +8,20 @@ use std::{
 
 use crate::{invalid, valid_name};
 
+/// Deprecation status of a declaration (JLS §9.6.4.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Deprecation {
+    /// A Deprecated attribute or an ordinary @Deprecated annotation.
+    Standard,
+    /// An explicit @Deprecated(forRemoval = true).
+    Removal,
+}
+
 /// Binary declaration with JVM internal names, e.g. `java/util/Map$Entry`.
 #[derive(Debug, Clone)]
 pub struct Class {
+    /// Deprecation metadata, independent of the JVM access flags.
+    pub deprecation: Option<Deprecation>,
     /// Annotation interface semantics used to check and emit annotation uses.
     pub annotation: Option<Box<AnnotationType>>,
     /// Internal name from `this_class`.
@@ -95,6 +106,8 @@ impl Retention {
 /// A binary field or method. The descriptor uses erased JVM types (JVMS §4.3).
 #[derive(Debug, Clone)]
 pub struct Member {
+    /// Deprecation metadata, independent of the JVM access flags.
+    pub deprecation: Option<Deprecation>,
     /// Unqualified name, including special names such as `<init>`.
     pub name: String,
     /// Generic signature from the optional JVMS §4.7.9 attribute.
@@ -154,6 +167,7 @@ impl Class {
         let fields = pool.members(&mut input, true, None)?;
         let methods = pool.members(&mut input, false, annotation.as_deref_mut())?;
 
+        let mut deprecation = None;
         let mut member_of = None;
         let mut member_types = Vec::new();
         let mut signature = None;
@@ -193,16 +207,18 @@ impl Class {
                     .map(|_| pool.class(data.u16()?))
                     .collect::<Result<_>>()?;
                 data.end()?;
-            } else if attribute == b"RuntimeVisibleAnnotations"
-                && let Some(ty) = &mut annotation
-            {
-                pool.meta_annotations(data, ty)?;
+            } else if attribute == b"Deprecated" {
+                data.end()?;
+                deprecation.get_or_insert(Deprecation::Standard);
+            } else if attribute == b"RuntimeVisibleAnnotations" {
+                pool.annotations(data, annotation.as_deref_mut(), &mut deprecation)?;
             } else if attribute == b"InnerClasses" {
                 pool.inner_classes(data, this, &mut access, &mut member_of, &mut member_types)?;
             }
         }
         input.end()?;
         Ok(Self {
+            deprecation,
             annotation,
             name,
             enclosing_class: member_of
@@ -461,13 +477,37 @@ impl<'a> Pool<'a> {
 
     /// Decode language-defined meta-annotations. Skip the remaining
     /// values structurally without allocating a tree for third-party metadata.
-    fn meta_annotations(&mut self, mut data: Input<'a>, ty: &mut AnnotationType) -> Result<()> {
+    fn annotations(
+        &mut self,
+        mut data: Input<'a>,
+        mut annotation: Option<&mut AnnotationType>,
+        deprecation: &mut Option<Deprecation>,
+    ) -> Result<()> {
         for _ in 0..data.u16()? {
             let descriptor = self.utf8(data.u16()?)?;
-            ty.documented |= descriptor == b"Ljava/lang/annotation/Documented;";
-            ty.inherited |= descriptor == b"Ljava/lang/annotation/Inherited;";
+            let deprecated = descriptor == b"Ljava/lang/Deprecated;";
+            if deprecated {
+                deprecation.get_or_insert(Deprecation::Standard);
+            }
+            if let Some(ty) = annotation.as_deref_mut() {
+                ty.documented |= descriptor == b"Ljava/lang/annotation/Documented;";
+                ty.inherited |= descriptor == b"Ljava/lang/annotation/Inherited;";
+            }
             for _ in 0..data.u16()? {
                 let name = self.utf8(data.u16()?)?;
+                if deprecated && name == b"forRemoval" {
+                    if data.array()? != *b"Z" {
+                        return Err(invalid("expected boolean forRemoval"));
+                    }
+                    if let Constant::Integer(1) = self.constant(data.u16()?, "Z")? {
+                        *deprecation = Some(Deprecation::Removal);
+                    }
+                    continue;
+                }
+                let Some(ty) = annotation.as_deref_mut() else {
+                    Self::skip_value(&mut data, 0)?;
+                    continue;
+                };
                 match (descriptor, name) {
                     (b"Ljava/lang/annotation/Repeatable;", b"value") => {
                         if data.array()? != *b"c" {
@@ -556,12 +596,18 @@ impl<'a> Pool<'a> {
             let name = self.text(input.u16()?)?;
             let descriptor = self.text(input.u16()?)?;
             let mut signature = None;
+            let mut deprecation = None;
             let mut constant = None;
             let mut exceptions = None;
             for _ in 0..input.u16()? {
                 let (attribute, mut data) = self.attribute(input)?;
                 if attribute == b"Signature" {
                     self.signature(&mut signature, data)?;
+                } else if attribute == b"Deprecated" {
+                    data.end()?;
+                    deprecation.get_or_insert(Deprecation::Standard);
+                } else if attribute == b"RuntimeVisibleAnnotations" {
+                    self.annotations(data, None, &mut deprecation)?;
                 } else if fields && attribute == b"ConstantValue" {
                     if constant.is_some() {
                         return Err(invalid("duplicate ConstantValue attribute"));
@@ -589,6 +635,7 @@ impl<'a> Pool<'a> {
                 }
             }
             members.push(Member {
+                deprecation,
                 name,
                 signature,
                 descriptor,

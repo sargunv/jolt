@@ -1,5 +1,7 @@
 """Reference joins must survive JVM verification and preserve virtual dispatch."""
 
+from itertools import product
+
 from cases import Case, invalid, program
 
 SHAPES = """
@@ -9,7 +11,64 @@ SHAPES = """
 """
 
 
+def cleanup_matrix():
+    # Every ordered triple exercises normal exit, return, continue, throw
+    # and break. Compare the effects of closing a resource while another
+    # exception or a return value is pending.
+    wrappers = (
+        'try { %s } finally { log.append("f"); }',
+        'try { %s } finally { log.append("g"); if (n == 1) return 42L; }',
+        "try { %s } catch (IllegalStateException e) { log.append(e.getMessage()); }",
+        "synchronized (log) { %s }",
+        "try (Resource r$ = new Resource(n)) { %s }",
+        "try { %s } finally { try { if (n == 1) throw new IllegalArgumentException(); } "
+        'catch (IllegalArgumentException e) { log.append("i"); } }',
+    )
+    methods = [
+        """
+        static StringBuilder log = new StringBuilder();
+        static class Resource implements AutoCloseable {
+            final int n;
+            Resource(int n) { this.n = n; log.append("open"); }
+            public void close() {
+                log.append("close");
+                if (n == 2) throw new IllegalStateException("close");
+            }
+        }
+    """
+    ]
+    calls = []
+    for i, layers in enumerate(product(wrappers, repeat=3)):
+        body = """
+            log.append(n);
+            if (n == 0) return n;
+            if (n == 1) continue;
+            if (n == 2) throw new IllegalStateException("x");
+            if (n == 3) break;
+        """
+        for depth, layer in enumerate(layers):
+            body = layer.replace("$", str(depth)) % body
+        methods.append(f"""
+            static long f{i}(int initial) {{
+                for (int n = initial; n < 5; n++) {{ {body} }}
+                return 11L;
+            }}
+        """)
+        calls.append(f"""
+            for (int n = 0; n < 5; n++) {{
+                log.setLength(0);
+                try {{ System.out.println(f{i}(n)); }}
+                catch (RuntimeException ex) {{
+                    System.out.println(ex.getMessage() + ex.getSuppressed().length);
+                }}
+                System.out.println(log);
+            }}
+        """)
+    return program("flow-cleanup-matrix", "".join(calls), "".join(methods))
+
+
 def flow():
+    yield cleanup_matrix()
     yield from protected_switches()
     yield from unnamed_variables()
     yield from definite_assignment()
@@ -382,6 +441,65 @@ def flow():
         }
         System.out.println(outer);
         System.out.println(Thread.holdsLock(args));
+        """,
+    )
+    yield program(
+        "flow-cleanup-local-identity",
+        """
+        for (int i = 0; i < 3; i++) {
+            try {
+                System.out.println(result(i));
+            } catch (IllegalStateException ex) {
+                System.out.println(ex.getMessage());
+            }
+            System.out.println(current == first);
+        }
+        """,
+        """
+        static Class<?> first, current;
+        static int result(int n) {
+            try {
+                if (n == 0) return 17;
+                if (n == 1) throw new IllegalStateException("body");
+            } finally {
+                class Local {}
+                Runnable save = () -> current = Local.class;
+                save.run();
+                if (first == null) first = current;
+            }
+            return 42;
+        }
+        """,
+    )
+    yield program(
+        "flow-cleanup-handler-priority",
+        """
+        for (int i = 0; i < 3; i++) {
+            try {
+                System.out.println(result(i));
+            } catch (IllegalArgumentException outer) {
+                System.out.println("outer " + outer.getMessage());
+            }
+        }
+        """,
+        """
+        static long result(int n) {
+            try {
+                if (n == 0) return 11L;
+                if (n == 1) throw new IllegalArgumentException("body");
+                return 22L;
+            } catch (IllegalArgumentException caught) {
+                System.out.println("body " + caught.getMessage());
+                return 33L;
+            } finally {
+                try {
+                    throw new IllegalArgumentException("nested");
+                } catch (IllegalArgumentException inner) {
+                    System.out.println("inner " + inner.getMessage());
+                }
+                if (n == 2) throw new IllegalArgumentException("cleanup");
+            }
+        }
         """,
     )
     yield program(

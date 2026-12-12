@@ -271,13 +271,17 @@ fn enter_members(
     // interfaces. Check it once every source declaration is complete.
     symbols.pending_bounds = Some(Vec::new());
     let mut pending = enter_headers(classes, symbols)?;
-    symbols.completions.clear();
+    symbols.type_uses.clear();
     pending.extend(visit_classes(classes, symbols, |class, symbols| {
         class.declare(symbols)?;
         if let Some(error) = symbols.pending_type_error.take() {
             class.attr_error.get_or_insert_with(|| Box::new(error));
         }
-        class.completions = std::mem::take(&mut symbols.completions);
+        if class.type_uses.is_empty() {
+            class.type_uses = std::mem::take(&mut symbols.type_uses);
+        } else {
+            class.type_uses.append(&mut symbols.type_uses);
+        }
         Ok(())
     })?);
     symbols.pending_bounds = None;
@@ -343,6 +347,7 @@ fn enter_headers(
             let result = class.supertypes(symbols);
             let dependency = symbols.headers.dependency.take();
             if dependency.is_some() {
+                symbols.type_uses.clear();
                 symbols.pending_bounds = Some(Vec::new());
                 symbols.pending_type_error = None;
             }
@@ -395,6 +400,8 @@ fn enter_headers(
             }
             result.map_err(|e| class.unit.source.diagnostic(e))?;
             class.attr_error = symbols.pending_type_error.take().map(Box::new);
+            class.type_uses = std::mem::take(&mut symbols.type_uses);
+            class.header_uses = class.type_uses.len();
             completed.push(index);
             symbols.headers.pending.remove(&class.name);
             save_bounds(index, symbols, &mut pending);

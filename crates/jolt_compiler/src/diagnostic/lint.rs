@@ -25,36 +25,98 @@
 // Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
 // See licenses/openjdk for source files and additional notices.
 
-//! Check.warnOnExplicitStrictfp and declaration-scoped lint suppression.
+//! Declaration diagnostics and declaration-scoped lint suppression.
 use crate::{
     Node,
-    body::Local,
+    body::{Body, Local},
     declarations::Declaration,
     item,
-    symbols::{Symbols, qualified},
+    symbols::{Resolved, Symbols, qualified},
     types::Ty,
 };
-use jolt_classpath::Constant;
+use jolt_classfile::Annotations;
+use jolt_classpath::{Constant, Deprecation};
 use jolt_java_syntax::{self as j, JavaSyntaxKind as K};
 use jolt_syntax::{AstNode, SyntaxToken};
 
-/// An enclosing strict class implicitly made its members strict in older
-/// Java releases. Only explicit modifiers get the Java 17+ warning.
-pub(crate) fn strictfp(class: &Declaration<'_>, symbols: &mut Symbols<'_>) {
+pub(crate) fn class(
+    class: &Declaration<'_>,
+    metadata: &crate::annotations::Metadata<'_>,
+    symbols: &mut Symbols<'_>,
+) {
+    type_uses(class, symbols, &class.type_uses);
     let at = class.header.node;
-    if let Some(keyword) = strict_type(at) {
-        warn(class, symbols, at, keyword);
+    if let Some((modifiers, keyword)) = type_declaration(at) {
+        if explicit(modifiers) {
+            strictfp(class, symbols, at, keyword);
+        }
+        if missing_deprecated(&metadata.class) {
+            dep_ann(class, symbols, at, keyword, at.text_range().end());
+        }
     }
-    for method in &class.methods {
-        if let Some(m) = j::MethodDeclaration::cast(method.node)
-            && explicit(m.modifiers())
-            && let Some(name) = m.name()
-        {
-            warn(class, symbols, method.node, name);
+    if metadata.fields.values().any(missing_deprecated) {
+        // Preserve declaration order even when the warning limit is reached.
+        let fields: Vec<_> = symbols.source[&class.name]
+            .fields
+            .iter()
+            .filter(|f| {
+                metadata
+                    .fields
+                    .get(f.name.as_str())
+                    .is_some_and(missing_deprecated)
+            })
+            .filter_map(|f| {
+                class
+                    .field_sites
+                    .get(f.name.as_str())
+                    .map(|&(node, _)| node)
+            })
+            .collect();
+        for node in fields {
+            let name = j::VariableDeclarator::cast(node)
+                .and_then(j::VariableDeclarator::name)
+                .or_else(|| j::EnumConstant::cast(node)?.syntax().first_token());
+            if let Some(name) = name {
+                dep_ann(class, symbols, node, name, name.text_range().start());
+            }
         }
     }
 }
 
+/// `Check.checkDeprecatedAnnotation` tests the independent Deprecated flag
+/// against the resolved annotation. A user-defined Deprecated does not count.
+fn missing_deprecated(annotations: &Annotations) -> bool {
+    annotations.deprecated
+        && !annotations
+            .visible
+            .iter()
+            .any(|a| a.descriptor == "Ljava/lang/Deprecated;")
+}
+
+fn dep_ann(
+    class: &Declaration<'_>,
+    symbols: &mut Symbols<'_>,
+    at: Node<'_>,
+    token: SyntaxToken<'_>,
+    order: jolt_syntax::TextSize,
+) {
+    if !suppressed(class, symbols, at, &[], "dep-ann") {
+        symbols.log.at(
+            class.unit.source,
+            crate::Error {
+                offset: token.text_range().start(),
+                kind: crate::DiagnosticKind::Warning,
+                message: "deprecated item is not annotated with @Deprecated".into(),
+                detail: Some(Box::new(super::Detail::MissingDeprecatedAnnotation {
+                    order,
+                })),
+            },
+        );
+    }
+}
+
+/// An enclosing strict class implicitly made its members strict in older
+/// Java releases. Only explicit modifiers get the Java 17+ warning.
 fn explicit(modifiers: Option<j::ModifierList<'_>>) -> bool {
     modifiers.is_some_and(|list| {
         list.items().any(
@@ -63,7 +125,7 @@ fn explicit(modifiers: Option<j::ModifierList<'_>>) -> bool {
     })
 }
 
-fn strict_type(at: Node<'_>) -> Option<SyntaxToken<'_>> {
+fn type_declaration(at: Node<'_>) -> Option<(Option<j::ModifierList<'_>>, SyntaxToken<'_>)> {
     use j::ClassBodyMember as M;
     let (mods, keyword) = match M::cast(at)? {
         M::ClassDeclaration(c) => (c.modifiers(), c.class_keyword()),
@@ -73,10 +135,15 @@ fn strict_type(at: Node<'_>) -> Option<SyntaxToken<'_>> {
         M::AnnotationInterfaceDeclaration(i) => (i.modifiers(), i.interface_keyword()),
         _ => return None,
     };
-    keyword.filter(|_| explicit(mods))
+    Some((mods, keyword?))
 }
 
-fn warn(class: &Declaration<'_>, symbols: &mut Symbols<'_>, at: Node<'_>, token: SyntaxToken<'_>) {
+fn strictfp(
+    class: &Declaration<'_>,
+    symbols: &mut Symbols<'_>,
+    at: Node<'_>,
+    token: SyntaxToken<'_>,
+) {
     if !suppressed(class, symbols, at, &[], "strictfp") {
         symbols
             .log
@@ -84,10 +151,44 @@ fn warn(class: &Declaration<'_>, symbols: &mut Symbols<'_>, at: Node<'_>, token:
     }
 }
 
+fn method_name(at: Node<'_>) -> Option<SyntaxToken<'_>> {
+    use j::ClassBodyMember as M;
+    if let Some(a) = j::AnnotationElementDeclaration::cast(at) {
+        return a.name();
+    }
+    match M::cast(at)? {
+        M::MethodDeclaration(m) => m.name(),
+        M::ConstructorDeclaration(c) => c.name(),
+        M::CompactConstructorDeclaration(c) => c.name(),
+        _ => None,
+    }
+}
+
+pub(crate) fn method(
+    class: &Declaration<'_>,
+    method: &crate::declarations::Method<'_>,
+    annotations: &Annotations,
+    symbols: &mut Symbols<'_>,
+) {
+    let at = method.node;
+    if let Some(m) = j::MethodDeclaration::cast(at)
+        && explicit(m.modifiers())
+        && let Some(name) = m.name()
+    {
+        strictfp(class, symbols, at, name);
+    }
+    if missing_deprecated(annotations)
+        && let Some(name) = method_name(at)
+    {
+        dep_ann(class, symbols, at, name, name.text_range().start());
+    }
+    varargs(class, method, annotations, symbols);
+}
+
 /// `Check.checkVarargsMethodDecl` checks the declared element type before
 /// body attribution. An unchecked declaration can itself trigger the note
 /// even if no caller ever invokes the method.
-pub(crate) fn varargs(
+fn varargs(
     class: &Declaration<'_>,
     method: &crate::declarations::Method<'_>,
     annotations: &jolt_classfile::Annotations,
@@ -111,16 +212,7 @@ pub(crate) fn varargs(
                 variadic,
             },
         );
-        if let Some(name) = j::MethodDeclaration::cast(at)
-            .and_then(j::MethodDeclaration::name)
-            .or_else(|| {
-                j::ConstructorDeclaration::cast(at).and_then(j::ConstructorDeclaration::name)
-            })
-            .or_else(|| {
-                j::CompactConstructorDeclaration::cast(at)
-                    .and_then(j::CompactConstructorDeclaration::name)
-            })
-        {
+        if let Some(name) = method_name(at) {
             failure.offset = name.text_range().start();
         }
         symbols.log.at(class.unit.source, failure);
@@ -170,6 +262,7 @@ fn suppressed(
             | K::InterfaceDeclaration
             | K::AnnotationInterfaceDeclaration
             | K::MethodDeclaration
+            | K::AnnotationElementDeclaration
             | K::ConstructorDeclaration
             | K::CompactConstructorDeclaration
             | K::FieldDeclaration
@@ -177,8 +270,20 @@ fn suppressed(
             | K::FormalParameter => &[],
             _ => continue,
         };
+        if category == "deprecation" && scope.first_token().is_some_and(j::has_deprecated_tag) {
+            return true;
+        }
         for ann in annotations(scope) {
             let Some(name) = ann.name() else { continue };
+            if category == "deprecation"
+                && name
+                    .syntax()
+                    .last_token()
+                    .is_some_and(|t| class.unit.text(t) == "Deprecated")
+                && matches!(symbols.resolve(class.unit, &qualified(name), ann.syntax()), Ok(Some(owner)) if owner == "java/lang/Deprecated")
+            {
+                return true;
+            }
             if name
                 .syntax()
                 .last_token()
@@ -257,4 +362,136 @@ fn contains(
     } else {
         matches(value)
     }
+}
+
+/// Resolve deprecation after annotation attribution. Signatures can mention
+/// source classes that have not been completed when the type is first read.
+pub(crate) fn type_uses(
+    class: &Declaration<'_>,
+    symbols: &mut Symbols<'_>,
+    uses: &[(String, jolt_syntax::NodeId)],
+) {
+    for (owner, id) in uses {
+        type_use(class, symbols, owner, class.header.node.node(*id), &[]);
+    }
+}
+
+pub(crate) fn type_use(
+    class: &Declaration<'_>,
+    symbols: &mut Symbols<'_>,
+    owner: &str,
+    at: Node<'_>,
+    locals: &[Local<'_>],
+) {
+    if let Ok(ty) = symbols.get(owner, at)
+        && let Some(status) = ty.deprecation
+    {
+        check_deprecated(class, symbols, at, locals, owner, status, None);
+    }
+}
+
+impl Body<'_, '_, '_> {
+    pub(crate) fn deprecated_member(&mut self, resolved: &Resolved, at: Node<'_>) {
+        if let Some(status) = resolved.member.deprecation {
+            check_deprecated(
+                self.class,
+                self.symbols,
+                at,
+                &self.locals,
+                &resolved.owner,
+                status,
+                Some(&resolved.member),
+            );
+        }
+    }
+}
+
+/// `Check.checkDeprecated` and `Check.warnDeprecated`. A use inside the
+/// same top-level type is exempt. Removal warnings have their own lint key
+/// and apply even in declarations that are themselves deprecated.
+fn check_deprecated(
+    class: &Declaration<'_>,
+    symbols: &mut Symbols<'_>,
+    at: Node<'_>,
+    locals: &[Local<'_>],
+    owner: &str,
+    status: Deprecation,
+    member: Option<&jolt_classpath::Member>,
+) {
+    if symbols.nest_host(owner) == symbols.nest_host(&class.name) {
+        return;
+    }
+    if status == Deprecation::Standard {
+        if !suppressed(class, symbols, at, locals, "deprecation") {
+            symbols.log.deprecated(class.unit.source);
+        }
+        return;
+    }
+    if suppressed(class, symbols, at, locals, "removal") {
+        return;
+    }
+    let (symbol, location) = if let Some(m) = member {
+        let name = if m.name == "<init>" {
+            owner.rsplit(['/', '$']).next().unwrap_or(owner)
+        } else {
+            &m.name
+        };
+        let symbol = if let Ok((parameters, _)) = Ty::method(&m.descriptor, at) {
+            super::append_parameters(name.to_owned(), m, parameters.iter())
+        } else {
+            name.to_owned()
+        };
+        (symbol, owner.replace(['/', '$'], "."))
+    } else {
+        let location = if let Ok(c) = symbols.get(owner, at)
+            && let Some((outer, _)) = &c.member_of
+        {
+            outer.replace(['/', '$'], ".")
+        } else if let Some((pkg, _)) = owner.rsplit_once('/') {
+            pkg.replace('/', ".")
+        } else {
+            "compiler.misc.unnamed.package".to_owned()
+        };
+        (owner.replace(['/', '$'], "."), location)
+    };
+    symbols.log.at(
+        class.unit.source,
+        crate::Error {
+            offset: use_position(at),
+            kind: crate::DiagnosticKind::Warning,
+            message: format!("{symbol} in {location} has been deprecated and marked for removal"),
+            detail: Some(Box::new(super::Detail::DeprecatedForRemoval {
+                order: if member.is_some() {
+                    at.text_range().end()
+                } else {
+                    use_position(at)
+                },
+                symbol,
+                location,
+            })),
+        },
+    );
+}
+
+// javac positions a qualified selection on the dot preceding its last name.
+fn use_position(at: Node<'_>) -> jolt_syntax::TextSize {
+    let call =
+        j::QualifiedMethodInvocation::cast(at).or_else(
+            || match j::MethodInvocationExpression::cast(at)?.form()? {
+                j::MethodInvocationFormSyntax::QualifiedMethodInvocation(q) => Some(q),
+                _ => None,
+            },
+        );
+    let dot = call
+        .and_then(j::QualifiedMethodInvocation::dot)
+        .or_else(|| j::FieldAccessExpression::cast(at)?.dot())
+        .or_else(|| {
+            let first = j::ClassType::cast(at)?
+                .segments()?
+                .elements()
+                .find_map(item)?;
+            let last = first.name()?.syntax().last_token()?;
+            last.prev().filter(|t| t.kind() == K::Dot.to_raw())
+        });
+    dot.map_or_else(|| at.text_range().start(), |t| t.text_range().start())
 }

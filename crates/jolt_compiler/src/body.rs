@@ -1179,7 +1179,10 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         } else {
             None
         };
-        self.control.enter(exit, Some(next));
+        // With no update expressions Gen.genLoop merges pending
+        // continues directly into the branch back to the condition.
+        self.control
+            .enter(exit, Some(if update.is_some() { next } else { top }));
         let falls = self.scoped_statement(body)?;
         let state = self.leave(body.syntax(), falls)?;
         self.code.bind(next);
@@ -1244,7 +1247,9 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         let j::EnhancedForVariableSyntax::EnhancedForVariable(var) = stmt.variable().at(at)? else {
             return Err(feature(at));
         };
-        let source = self.expr(stmt.iterable().at(at)?)?;
+        let iterable = stmt.iterable().at(at)?;
+        self.line(iterable.syntax());
+        let source = self.expr(iterable)?;
         // Evaluate the sequence exactly once, before introducing the variable.
         let top = self.code.label();
         let next = self.code.label();
@@ -1306,14 +1311,21 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             at,
         )?;
         self.code.store(kind, slot);
-        self.control.enter(exit, Some(next));
-        let falls = self.scoped_statement(stmt.body().at(at)?)?;
+        self.control
+            .enter(exit, Some(if index.is_some() { next } else { top }));
+        let body = stmt.body().at(at)?;
+        let falls = self.scoped_statement(body)?;
         let state = self.leave(at, falls)?;
         self.code.bind(next);
         if falls || state.continues.is_some() {
             self.end_loop(Some(&self.assigned()), at)?;
             if let Some(index) = index {
+                self.line(iterable.syntax());
                 self.code.iinc(index, 1);
+            } else if let j::Statement::Block(block) = body
+                && let Some(close) = block.close_brace()
+            {
+                self.line_at(close.text_range().start());
             }
             self.code.goto(top);
         } else {
@@ -1339,26 +1351,50 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         let sequence = self.temp(&source, at)?;
         if let Ty::Array(component) = source {
             self.code.store(Kind::Ref, sequence);
+            // Lower.visitArrayForeachLoop caches both the array and its
+            // length before the first condition, even for an empty loop.
+            let length = self.temp(&Ty::Int, at)?;
+            self.code.load(Kind::Ref, sequence);
+            self.code.emit(Op::ArrayLength);
+            self.code.store(Kind::Int, length);
             let index = self.temp(&Ty::Int, at)?;
             self.code.int(0);
             self.code.store(Kind::Int, index);
             self.code.bind(top);
             self.code.load(Kind::Int, index);
-            self.code.load(Kind::Ref, sequence);
-            self.code.emit(Op::ArrayLength);
+            self.code.load(Kind::Int, length);
             self.code.jump(Condition::IntGe, exit);
             self.code.load(Kind::Ref, sequence);
             self.code.load(Kind::Int, index);
             self.code.emit(component.array_ops().0);
             Ok((component.read_type(), Some(index)))
         } else {
-            let source = self.iterable_bound(source, at)?;
+            let (source, secondary) = self.iterable_bound(source, at)?;
+            // Lower.visitIterableForeachLoop selects iterator() on the
+            // erased expression, which may override its return type. Only
+            // a secondary bound requires a cast to Iterable itself.
+            let owner = if secondary {
+                self.code.checkcast("java/lang/Iterable");
+                "java/lang/Iterable"
+            } else {
+                source.class_name().at(at)?
+            };
+            let member = self
+                .symbols
+                .method(&self.class.name, owner, "iterator", &[], at)?
+                .method
+                .member;
+            let interface = self.symbols.get(owner, at)?.access & access::INTERFACE != 0;
             self.code.invoke(
-                Invoke::Interface,
-                "java/lang/Iterable",
+                crate::expression::invocation(member.access, interface),
+                owner,
                 "iterator",
-                "()Ljava/util/Iterator;",
+                &member.descriptor,
             );
+            if member.descriptor != "()Ljava/util/Iterator;" {
+                self.code
+                    .reference_local(sequence, "java/util/Iterator".into());
+            }
             self.code.store(Kind::Ref, sequence);
             self.code.bind(top);
             self.code.load(Kind::Ref, sequence);
@@ -1387,21 +1423,27 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
 
     /// The loop variable reads Iterable's argument as inherited through
     /// the declared bounds of the sequence, including secondary bounds.
-    fn iterable_bound(&mut self, source: Ty, at: Node<'_>) -> Result<Ty> {
+    fn iterable_bound(&mut self, source: Ty, at: Node<'_>) -> Result<(Ty, bool)> {
         let iterable = Ty::Class("java/lang/Iterable".into());
-        if let Ty::Variable(name, _) = &source
-            && let Some(list) =
-                crate::generics::variable(name, at).and_then(j::TypeParameter::bounds)
+        if let Some(bounds) = self.symbols.read_bounds(&source) {
+            for (index, bound) in bounds.iter().enumerate() {
+                if self.symbols.assignable(bound, &iterable, at)? {
+                    return Ok((bound.clone(), index != 0));
+                }
+            }
+        } else if let Ty::Variable(name, _) = &source
+            && let Some(parameter) = crate::generics::variable(name, at)
+            && let Some((list, _)) = crate::generics::declared_bounds(parameter)?
         {
-            for bound in crate::generics::bounds(list)? {
+            for (index, bound) in crate::generics::bounds(list)?.into_iter().enumerate() {
                 let ty = self.symbols.ty(self.class.unit, bound)?;
                 if self.symbols.assignable(&ty, &iterable, at)? {
-                    return Ok(ty);
+                    return Ok((ty, index != 0));
                 }
             }
         }
         if source != Ty::Null && self.symbols.assignable(&source, &iterable, at)? {
-            Ok(source)
+            Ok((source, false))
         } else {
             Err(error(at, "enhanced for requires an array or Iterable"))
         }
@@ -1689,9 +1731,7 @@ impl<'s> Body<'s, '_, '_> {
         let at = expr.syntax();
         match expr {
             E::SwitchExpression(s) => {
-                let assigned = self.switch_condition(s, sense)?;
-                self.code
-                    .jump(if sense { Condition::Ne } else { Condition::Eq }, target);
+                let assigned = self.switch_condition(s, sense, target)?;
                 return Ok(Guard {
                     constant: None,
                     owners: vec![],

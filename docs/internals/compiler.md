@@ -49,10 +49,13 @@ output.
 `--draw-diagnostics` renders supported errors and warnings with javac keys,
 arguments and source positions. Unmapped errors retain their Jolt messages. The
 report includes up to 100 errors and 100 warnings, deferred notes about
-unchecked operations and counts of suppressed messages. Jolt reports redundant
-`strictfp` modifiers and recognizes declaration-scoped `@SuppressWarnings`.
-Warning coverage and recovery after errors are incomplete. For example, a single
-expression with two unresolved names can report only the first.
+unchecked operations and deprecated APIs, and counts of suppressed messages.
+Jolt reads deprecation metadata from source and binary declarations. It warns
+about uses of APIs marked for removal, Javadoc `@deprecated` tags without a
+matching annotation and redundant `strictfp` modifiers. It recognizes
+declaration-scoped `@SuppressWarnings`. Warning coverage and recovery after
+errors are incomplete. For example, a single expression with two unresolved
+names can report only the first.
 
 ## Compile a library and its client
 
@@ -308,17 +311,24 @@ expressions when assertions are disabled. For interface methods a synthetic
 class in the top-level nest holds the flag so it stays out of the public
 interface. This class can also hold enum switch tables.
 
-A call to `super.method()` uses the direct superclass as the owner of the
-`invokespecial` instruction. A superclass implementation takes precedence over
-an interface default, even when an ancestor declares the implementation. Calls
-to a default method through `Interface.super` name the direct superinterface in
-the JVM instruction. A method inherited from an ancestor can therefore run
-without dispatching back to the override. The compiler rejects a qualifier that
-would bypass a more specific override. A nested class calls
-`Outer.super.method()` through a private static helper on `Outer`. This lets the
-JVM dispatch directly to the superclass implementation. The same mechanism gives
-nested code access to protected members inherited by `Outer` from a different
-package.
+Method resolution keeps the declaration for substitution and access checks.
+Generation selects the binary qualifier and invocation opcode separately. For
+example, a call through a subinterface can name that interface even if its
+parent declares the method. An enhanced `for` loop calls `iterator()` on the
+erased sequence type and uses its return descriptor. An array loop saves the
+array and its length before the first iteration.
+
+A call to `super.method()` generally names the direct superclass in its
+`invokespecial` instruction. Methods declared by `Object` keep that owner on
+class receivers. A superclass implementation takes precedence over an interface
+default, even when an ancestor declares the implementation. Calls to a default
+method through `Interface.super` name the direct superinterface in the JVM
+instruction. A method inherited from an ancestor can therefore run without
+dispatching back to the override. The compiler rejects a qualifier that would
+bypass a more specific override. A nested class calls `Outer.super.method()`
+through a private static helper on `Outer`. This lets the JVM dispatch directly
+to the superclass implementation. The same mechanism gives nested code access to
+protected members inherited by `Outer` from a different package.
 
 Overload resolution considers functional arguments together. It uses lambda
 arity, explicit parameter types, return expressions and the signatures of exact
@@ -387,15 +397,36 @@ Checked exceptions flow through each try body and its resource cleanup. Catch
 clauses consume matching exceptions in order. Rethrowing an effectively final
 catch parameter preserves the set of exceptions that can reach that handler. An
 abrupt exit from a finally block can supersede an earlier throw, return, yield
-or jump. A switch expression inside a larger expression may need to preserve
-operands while entering an exception handler. For example, in a constructor call
-those operands can include an uninitialized object and the arguments already
-evaluated. Jolt saves them in temporary locals before the protected expression
-and restores them below the result. The result occupies a slot before the
-selector and case locals. For a standalone switch, the yields determine its
-width, so the compiler relocates the fragment's slots after checking all arms. A
-multi-catch variable retains the interfaces shared by all alternatives along
-with their common superclass.
+or jump.
+
+Flow holds an exit's assignment facts until it knows which finalizers complete.
+Generation records the scopes each exit crosses. A `finally` block is checked
+once, so each lambda or local class in it has a single identity. Generation
+copies the block at each exit, relocating its labels, local slots and source
+positions. An abrupt finalizer discards the rest of that exit. A catch range
+excludes its own finalizer. A synchronized block protects the monitor release
+itself. The exceptional path starts with the locals from entry to the try, even
+when the exception table drops a zero-length range.
+
+Each resource protects the declarations to its right and closes in reverse
+order. If the body throws, a failure during close becomes a suppressed exception
+on the original throwable. A failure on normal exit propagates to the enclosing
+scope. A resource declaration can bring the number of active cleanup scopes to
+256. This bounds the number of enclosing regions that scan its instructions.
+Each region limits the copied code to 65,535 instructions and the copied labels,
+line entries, frame hints and catch entries to 4,194,304 in total. The writer
+enforces the JVM's 65,535-byte method limit.
+
+A switch used as a condition keeps separate branches for true and false yields,
+each with its own assignment facts. A switch expression inside a larger
+expression may need to preserve operands while entering an exception handler.
+For example, in a constructor call those operands can include an uninitialized
+object and the arguments already evaluated. Jolt saves them in temporary locals
+before the protected expression and restores them below the result. The result
+occupies a slot before the selector and case locals. For a standalone switch,
+the yields determine its width, so the compiler relocates the fragment's slots
+after checking all arms. A multi-catch variable retains the interfaces shared by
+all alternatives along with their common superclass.
 
 Inference for generic throws clauses is incomplete when several functional
 arguments constrain the same type variables.
