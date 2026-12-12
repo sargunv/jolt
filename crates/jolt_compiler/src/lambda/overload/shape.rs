@@ -5,7 +5,7 @@ use crate::{
     Node, Required, Result,
     body::Body,
     error,
-    expression::{functional_operand, switch_results},
+    expression::{CallResult, functional_operand, switch_results},
     generics::Inference,
     item,
     lambda::statement_expression,
@@ -20,9 +20,40 @@ use jolt_syntax::AstNode;
 
 #[derive(Clone, Copy)]
 enum CallMode {
-    Erasure,
+    Argument,
     Standalone,
     LambdaResult,
+}
+
+/// Implicitly typed lambdas are not pertinent to applicability
+/// (JLS §15.12.2.2). An explicit type witness fixes the result.
+fn implicit_operands(
+    call: j::MethodInvocationExpression<'_>,
+    args: Option<j::ArgumentList<'_>>,
+) -> bool {
+    let inferred = match call.form() {
+        Some(j::MethodInvocationFormSyntax::QualifiedMethodInvocation(q)) => {
+            q.type_arguments().is_none()
+        }
+        Some(j::MethodInvocationFormSyntax::UnqualifiedMethodInvocation(u)) => {
+            u.type_arguments().is_none()
+        }
+        _ => false,
+    };
+    inferred
+        && args
+            .and_then(j::ArgumentList::arguments)
+            .is_some_and(|list| {
+                list.elements().filter_map(item).all(|e| {
+                    let E::LambdaExpression(l) = e else {
+                        return false;
+                    };
+                    l.parameters().is_some_and(|params| {
+                        let mut params = params.elements().filter_map(item).peekable();
+                        params.peek().is_some() && params.all(|p| p.r#type().is_none())
+                    })
+                })
+            })
 }
 
 pub(super) enum Shape {
@@ -445,9 +476,9 @@ impl<'s> Body<'s, '_, '_> {
             expr = p.expression().at(p.syntax())?;
         }
         Ok(Shape::Argument(match expr {
-            E::MethodInvocationExpression(call) => {
-                self.call_result(call, bindings, CallMode::LambdaResult)?
-            }
+            E::MethodInvocationExpression(call) => self
+                .call_result(call, bindings, CallMode::LambdaResult)?
+                .known(),
             _ => self.standalone(expr, bindings)?,
         }))
     }
@@ -775,7 +806,9 @@ impl<'s> Body<'s, '_, '_> {
                 let ty = j::Type::cast(o.r#type().at(at)?.syntax()).at(at)?;
                 Some(self.symbols.ty(self.class.unit, ty)?)
             }
-            E::MethodInvocationExpression(m) => self.standalone_call(m, bindings, false)?,
+            E::MethodInvocationExpression(m) => {
+                self.call_result(m, bindings, CallMode::Standalone)?.known()
+            }
             E::FieldAccessExpression(f) => {
                 let Some((owner, _)) =
                     self.probe_receiver(f.receiver().at(at)?.syntax(), bindings)?
@@ -795,21 +828,13 @@ impl<'s> Body<'s, '_, '_> {
         })
     }
 
-    pub(crate) fn standalone_call(
+    /// A nested invocation may have a fixed result class, or it may
+    /// need the enclosing overload's target before its result is known.
+    pub(crate) fn argument_result(
         &mut self,
-        m: j::MethodInvocationExpression<'s>,
-        bindings: &[(&'s str, Option<Ty>)],
-        allow_erased: bool,
-    ) -> Result<Option<Ty>> {
-        self.call_result(
-            m,
-            bindings,
-            if allow_erased {
-                CallMode::Erasure
-            } else {
-                CallMode::Standalone
-            },
-        )
+        call: j::MethodInvocationExpression<'s>,
+    ) -> Result<CallResult> {
+        self.call_result(call, &[], CallMode::Argument)
     }
 
     fn call_result(
@@ -817,13 +842,13 @@ impl<'s> Body<'s, '_, '_> {
         m: j::MethodInvocationExpression<'s>,
         bindings: &[(&'s str, Option<Ty>)],
         mode: CallMode,
-    ) -> Result<Option<Ty>> {
+    ) -> Result<CallResult> {
         let at = m.syntax();
         let (owner, name, args) = match m.form().at(at)? {
             j::MethodInvocationFormSyntax::QualifiedMethodInvocation(q) => {
                 let receiver = q.receiver().at(at)?;
                 let Some((owner, _)) = self.probe_receiver(receiver.syntax(), bindings)? else {
-                    return Ok(None);
+                    return Ok(CallResult::Unknown);
                 };
                 (owner, q.name().at(at)?.element(), q.arguments())
             }
@@ -832,11 +857,15 @@ impl<'s> Body<'s, '_, '_> {
                 u.name().at(at)?.element(),
                 u.arguments(),
             ),
-            j::MethodInvocationFormSyntax::Bogus(_) => return Ok(None),
+            j::MethodInvocationFormSyntax::Bogus(_) => return Ok(CallResult::Unknown),
         };
         let name = self.class.unit.text(name.first_token().at(at)?);
         if matches!(owner, Ty::Array(_)) {
-            return Ok((name == "clone").then_some(owner));
+            return Ok(if name == "clone" {
+                CallResult::Known(owner)
+            } else {
+                CallResult::Unknown
+            });
         }
         let arity = args
             .and_then(j::ArgumentList::arguments)
@@ -844,7 +873,9 @@ impl<'s> Body<'s, '_, '_> {
         let lookup = MethodLookup::Type(owner.class_name().at(at)?);
         let mut result = None;
         let mut conflict = false;
-        for method in self.symbols.candidates(lookup, name, at)? {
+        let candidates = self.symbols.candidates(lookup, name, at)?;
+        let unique = candidates.len() == 1;
+        for method in candidates {
             let (params, ret) = Ty::method(&method.member.descriptor, at)?;
             if params.len() != arity
                 && !(method.member.access & access::VARARGS != 0 && arity + 1 >= params.len())
@@ -861,24 +892,46 @@ impl<'s> Body<'s, '_, '_> {
                     && output.starts_with('T')
                     && matches!(mode, CallMode::LambdaResult)
                 {
-                    return self.supplier_result(m);
+                    return Ok(self.supplier_result(m)?.into());
                 }
-                if !(matches!(mode, CallMode::Erasure) && output.starts_with('L'))
+                if unique
+                    && output.starts_with('T')
+                    && matches!(mode, CallMode::Argument)
+                    && implicit_operands(m, args)
+                    && Symbols::free_result(sig)
+                {
+                    return Ok(CallResult::Deferred);
+                }
+                if !(matches!(mode, CallMode::Argument) && output.starts_with('L'))
                     && output.split('^').next()
                         != method.member.descriptor.split_once(')').map(|(_, r)| r)
                 {
-                    return Ok(None);
+                    return Ok(CallResult::Unknown);
                 }
             }
             conflict |= result.as_ref().is_some_and(|t| *t != ret);
             result = Some(ret);
         }
         if !conflict {
-            return Ok(result);
+            return Ok(result.into());
         }
         if !matches!(mode, CallMode::LambdaResult) {
-            return Ok(None);
+            return Ok(CallResult::Unknown);
         }
+        Ok(self
+            .overloaded_result(&owner, name, args, bindings, at)?
+            .into())
+    }
+
+    fn overloaded_result(
+        &mut self,
+        owner: &Ty,
+        name: &str,
+        args: Option<j::ArgumentList<'s>>,
+        bindings: &[(&'s str, Option<Ty>)],
+        at: Node<'s>,
+    ) -> Result<Option<Ty>> {
+        let lookup = MethodLookup::Type(owner.class_name().at(at)?);
         let expressions: Vec<_> = args
             .and_then(j::ArgumentList::arguments)
             .into_iter()

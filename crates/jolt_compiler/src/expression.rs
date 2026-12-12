@@ -17,6 +17,29 @@ use jolt_classfile::{Code, Field, Invoke, Kind, Op, TypeTarget, access};
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
 
+/// A nested invocation can supply a type, require a target before its
+/// lambda arguments are checked, or offer no information to the caller.
+pub(crate) enum CallResult {
+    Known(Ty),
+    Deferred,
+    Unknown,
+}
+
+impl CallResult {
+    pub(crate) fn known(self) -> Option<Ty> {
+        match self {
+            Self::Known(ty) => Some(ty),
+            Self::Deferred | Self::Unknown => None,
+        }
+    }
+}
+
+impl From<Option<Ty>> for CallResult {
+    fn from(ty: Option<Ty>) -> Self {
+        ty.map_or(Self::Unknown, Self::Known)
+    }
+}
+
 enum Place {
     Local(usize),
     Capture(usize),
@@ -989,10 +1012,8 @@ impl<'s> Body<'s, '_, '_> {
         match p {
             Place::Capture(i) => self.load_capture(*i, at)?,
             Place::Local(i) => {
-                let l = &self.locals[*i];
-                if !l.assigned.is_assigned() {
-                    return Err(error(at, format!("{} might not be initialized", l.name)));
-                }
+                let l = &mut self.locals[*i];
+                l.read(at, self.guard_start)?;
                 self.code.load(ty.kind(), l.slot);
             }
             Place::Field(r, _, accessor) => {
@@ -1107,6 +1128,12 @@ impl<'s> Body<'s, '_, '_> {
         match p {
             Place::Local(i) => {
                 let l = &mut self.locals[*i];
+                if self.guard_start.is_some_and(|start| l.slot < start) {
+                    return Err(error(
+                        at,
+                        "cannot assign to a variable declared outside the guard",
+                    ));
+                }
                 if l.is_final && (!l.blank || !l.assigned.is_unassigned()) {
                     return Err(error(
                         at,
@@ -1116,10 +1143,15 @@ impl<'s> Body<'s, '_, '_> {
                 self.code.store(ty.kind(), l.slot);
                 self.control
                     .wrote(self.finals.assigned.len() + i, l.assigned, at);
-                l.reassigned |= !l.assigned.is_unassigned();
+                if !l.assigned.is_unassigned() {
+                    l.reassign(at)?;
+                }
                 l.assigned = Assignment::Always;
             }
             Place::Field(r, _, accessor) => {
+                if self.guard_start.is_some() {
+                    return Err(error(at, "cannot assign to a field in a guard"));
+                }
                 let is_static = r.member.access & access::STATIC != 0;
                 if r.member.access & access::FINAL != 0 {
                     if r.owner != self.class.name || !self_reference(at) {
@@ -1568,7 +1600,17 @@ impl<'s> Body<'s, '_, '_> {
             // The return type of a nested invocation can rule out a
             // parameter even while its type arguments are unresolved.
             j::Expression::MethodInvocationExpression(call) if candidates.len() > 1 => {
-                self.standalone_call(call, &[], true)?
+                let result = self.argument_result(call)?;
+                if matches!(result, CallResult::Deferred)
+                    && arity == 1
+                    && name != "<init>"
+                    && candidates.iter().all(|c| {
+                        c.member.signature.is_none() && c.member.access & access::VARARGS == 0
+                    })
+                {
+                    return self.deferred_target(lookup, name, site.receiver, &candidates, at);
+                }
+                result.known()
             }
             // A diamond's arguments depend on the target. Its class is
             // already known and can exclude unrelated overloads.

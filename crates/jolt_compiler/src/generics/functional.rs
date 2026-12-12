@@ -131,6 +131,20 @@ impl FunctionalTargets {
 }
 
 impl Symbols<'_> {
+    /// A method type variable with only Object as an upper bound
+    /// can take any reference target during applicability checking.
+    pub(crate) fn free_result(sig: &str) -> bool {
+        let Some((_, result)) = sig.split_once(')') else {
+            return false;
+        };
+        let Some((var, _)) = result.strip_prefix('T').and_then(|s| s.split_once(';')) else {
+            return false;
+        };
+        Signature::new(sig).declarations().is_some_and(|vars| {
+            matches!(vars.as_slice(), [(name, bounds)] if *name == var && matches!(bounds.as_slice(), [Ty::Class(n)] if n == "java/lang/Object"))
+        })
+    }
+
     /// A single method variable occurs as the sole invariant type argument
     /// of the last parameter and as the method result. Read earlier inputs
     /// in closed mode so that none can impose a competing constraint.

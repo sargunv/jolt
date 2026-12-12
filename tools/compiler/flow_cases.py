@@ -771,6 +771,95 @@ def flow():
         """,
     )
     yield program(
+        "flow-type-switch-guard-anonymous",
+        """
+        System.out.println(check(2, 5));
+        System.out.println(check(-3, 7));
+        System.out.println(check("other", 8));
+        """,
+        """
+        interface Test { boolean test(); }
+        static int check(Object o, int n) {
+            n++;
+            switch (o) {
+                case Integer i when new Test() {
+                    int n = 1;
+                    public boolean test() {
+                        final int bound;
+                        bound = n;
+                        return i > bound;
+                    }
+                }.test() -> { return n; }
+                default -> { return 0; }
+            }
+        }
+        """,
+    )
+    yield program(
+        "flow-type-switch-guard-scopes",
+        """
+        System.out.println(check(1, true));
+        System.out.println(check(2, true));
+        System.out.println(check("x", true));
+        System.out.println(check(1, false));
+        """,
+        """
+        static int check(Object o, boolean enabled) {
+            int limit;
+            if (enabled) {
+                limit = 1;
+                int[] counts = {0};
+                switch (o) {
+                    case Number n when n instanceof Integer i && switch (i) {
+                        case 1 -> true;
+                        default -> false;
+                    } && (i = limit) == ++counts[0]: return i;
+                    default: return counts[0];
+                }
+            } else {
+                limit = 4;
+            }
+            return limit;
+        }
+        """,
+    )
+    yield invalid(
+        "flow-type-switch-guard-later-write",
+        "cant.ref.non.effectively.final.var",
+        """void check(Object o, int limit) {
+            switch (o) {
+                case Integer i when i == limit -> {}
+                default -> {}
+            }
+            limit = 0;
+        }""",
+    )
+    yield invalid(
+        "flow-type-switch-guard-loop",
+        "cant.ref.non.effectively.final.var",
+        """void check(Object o) {
+            int n;
+            while (o != null) {
+                n = 1;
+                switch (o) {
+                    case Integer i when i == n -> {}
+                    default -> {}
+                }
+            }
+        }""",
+    )
+    yield invalid(
+        "flow-type-switch-guard-field",
+        "cannot.assign.not.declared.guard",
+        """int n;
+        void check(Object o, Bad other) {
+            switch (o) {
+                case Integer i when other.n++ > i -> {}
+                default -> {}
+            }
+        }""",
+    )
+    yield program(
         "flow-type-switch-guard-binding",
         """
         System.out.println(test("a", "abc"));

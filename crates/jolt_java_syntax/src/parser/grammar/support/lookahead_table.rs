@@ -18,7 +18,7 @@ pub(in crate::parser) struct LookaheadTable {
 /// Where the scans that start at one token end, as token indices.
 #[derive(Clone, Copy, Default)]
 struct Ends {
-    /// For a `(` or `[`: the index after its matching `)` or `]`, or EOF.
+    /// For `(`, `[`, or `{`: the index after the matching closer, or EOF.
     bracket: u32,
     /// The first `{`, `;`, or EOF at bracket depth zero.
     header: u32,
@@ -51,30 +51,10 @@ impl LookaheadTable {
         );
         #[expect(clippy::cast_possible_truncation, reason = "checked above")]
         let at = |index: usize| index as u32;
-        let mut ends = vec![
-            Ends {
-                bracket: at(eof),
-                ..Ends::default()
-            };
-            eof + 1
-        ];
-
-        let (mut parens, mut brackets) = (Vec::new(), Vec::new());
-        for index in 0..eof {
-            let (opens, closes) = match kind(index) {
-                JavaSyntaxKind::LParen => (&mut parens, false),
-                JavaSyntaxKind::LBracket => (&mut brackets, false),
-                JavaSyntaxKind::RParen => (&mut parens, true),
-                JavaSyntaxKind::RBracket => (&mut brackets, true),
-                _ => continue,
-            };
-            if !closes {
-                opens.push(index);
-            } else if let Some(open) = opens.pop() {
-                ends[open].bracket = at(index + 1);
-            }
-        }
-
+        let mut ends = vec![Ends::default(); eof + 1];
+        // The closing tokens themselves link the three stacks of unmatched
+        // closers, so matching groups needs no allocation or separate pass.
+        let (mut parens, mut brackets, mut braces) = (at(eof), at(eof), at(eof));
         // Right to left: every entry depends only on later ones.
         ends[eof] = Ends {
             bracket: at(eof),
@@ -85,8 +65,25 @@ impl LookaheadTable {
         };
         for index in (0..eof).rev() {
             let current = kind(index);
+            let pop = |head: &mut u32| {
+                let close = *head;
+                if close == at(eof) {
+                    return close;
+                }
+                *head = ends[close as usize].bracket;
+                close + 1
+            };
+            let bracket = match current {
+                JavaSyntaxKind::LParen => pop(&mut parens),
+                JavaSyntaxKind::LBracket => pop(&mut brackets),
+                JavaSyntaxKind::LBrace => pop(&mut braces),
+                JavaSyntaxKind::RParen => std::mem::replace(&mut parens, at(index)),
+                JavaSyntaxKind::RBracket => std::mem::replace(&mut brackets, at(index)),
+                JavaSyntaxKind::RBrace => std::mem::replace(&mut braces, at(index)),
+                _ => at(eof),
+            };
             let next = match current {
-                JavaSyntaxKind::LParen | JavaSyntaxKind::LBracket => ends[index].bracket as usize,
+                JavaSyntaxKind::LParen | JavaSyntaxKind::LBracket => bracket as usize,
                 _ => index + 1,
             };
             let header = match current {
@@ -120,7 +117,7 @@ impl LookaheadTable {
                 at(index)
             };
             ends[index] = Ends {
-                bracket: ends[index].bracket,
+                bracket,
                 header,
                 statement,
                 annotations,
@@ -130,8 +127,8 @@ impl LookaheadTable {
         Self { ends }
     }
 
-    /// The index after the `)` or `]` that matches the `(` or `[` at
-    /// `index`, or EOF when it is unmatched.
+    /// The index after the closer matching `(`, `[`, or `{` at `index`,
+    /// or EOF when it is unmatched.
     pub(in crate::parser) fn bracket_end(&self, index: usize) -> usize {
         self.ends[index].bracket as usize
     }

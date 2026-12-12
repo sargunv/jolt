@@ -344,7 +344,6 @@ impl<'s> Body<'s, '_, '_> {
         coverage.comparisons = comparisons;
         self.code.bind(matched);
         if let Some(expr) = guard {
-            self.guard_captures(expr)?;
             self.guard_condition(expr, miss)?;
         }
         if grouped && self.locals.len() != base {
@@ -357,36 +356,6 @@ impl<'s> Body<'s, '_, '_> {
         }
         self.code.goto(arm.label);
         self.code.bind(miss);
-        Ok(())
-    }
-
-    /// Variables outside the guard, including the case's own pattern,
-    /// must be effectively final when referenced in a guard (§6.5.6.1).
-    fn guard_captures(&mut self, expr: j::Expression<'s>) -> Result<()> {
-        let mut locals: HashMap<_, _> = self
-            .locals
-            .iter_mut()
-            .map(|local| (local.name, local))
-            .collect();
-        for token in expr.syntax().tokens() {
-            let at = token.parent();
-            if j::NameExpression::cast(at).is_none()
-                || at
-                    .parent()
-                    .is_some_and(|p| j::UnqualifiedMethodInvocation::cast(p).is_some())
-            {
-                continue;
-            }
-            if let Some(local) = locals.remove(self.class.unit.text(token)) {
-                if local.reassigned || !local.assigned.is_assigned() {
-                    return Err(error(
-                        at,
-                        format!("{} is not effectively final in guard", local.name),
-                    ));
-                }
-                local.is_final = true;
-            }
-        }
         Ok(())
     }
 }

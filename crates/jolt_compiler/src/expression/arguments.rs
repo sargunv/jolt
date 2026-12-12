@@ -71,6 +71,42 @@ fn check_chain_type(ty: &Ty, at: Node<'_>) -> Result<()> {
 }
 
 impl<'s> Body<'s, '_, '_> {
+    /// For a nested call whose only constraints come from implicit
+    /// lambdas, the outer overload is selected before the lambda bodies
+    /// are checked. The null type is the lower bound of every reference
+    /// type. The real result still has to check against the selected target.
+    pub(super) fn deferred_target(
+        &mut self,
+        lookup: MethodLookup<'_>,
+        name: &str,
+        receiver: &[Ty],
+        candidates: &[Resolved],
+        at: Node<'_>,
+    ) -> Result<Option<Ty>> {
+        // Primitive arguments depend on the inferred wrapper and can
+        // require unboxing. Defer that choice until attribution.
+        for c in candidates {
+            let (params, _) = Ty::method(&c.member.descriptor, at)?;
+            if let [ty] = params.as_slice()
+                && ty.kind() != jolt_classfile::Kind::Ref
+            {
+                return Ok(None);
+            }
+        }
+        let mut call = self.symbols.overload(
+            &self.class.name,
+            lookup,
+            name,
+            Invocation {
+                args: &[Ty::Null],
+                receiver,
+                first: Phase::Strict,
+            },
+            at,
+        )?;
+        Ok(call.params.pop())
+    }
+
     fn implicit_invocation(&mut self, arg: j::Expression<'s>) -> Result<Option<Implicit<'s>>> {
         let j::Expression::MethodInvocationExpression(call) = arg else {
             return Ok(None);

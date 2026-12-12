@@ -58,7 +58,41 @@ pub(super) struct Local<'s> {
     pub is_final: bool,
     pub(super) blank: bool,
     pub(super) reassigned: bool,
+    /// A later reassignment invalidates this use, even outside the switch.
+    guard_use: Option<jolt_syntax::TextSize>,
     pub constant: Option<jolt_classpath::Constant>,
+}
+
+impl Local<'_> {
+    pub(super) fn read(&mut self, at: Node<'_>, guard_start: Option<u16>) -> Result<()> {
+        if !self.assigned.is_assigned() {
+            return Err(error(at, format!("{} might not be initialized", self.name)));
+        }
+        if guard_start.is_some_and(|start| self.slot < start) && !self.is_final {
+            if self.reassigned {
+                return Err(error(
+                    at,
+                    format!("{} is not effectively final in guard", self.name),
+                ));
+            }
+            self.guard_use.get_or_insert(at.text_range().start());
+        }
+        Ok(())
+    }
+
+    pub(super) fn reassign(&mut self, at: Node<'_>) -> Result<()> {
+        if let Some(offset) = self.guard_use {
+            return Err(crate::Error {
+                offset,
+                ..error(
+                    at,
+                    format!("{} is not effectively final in guard", self.name),
+                )
+            });
+        }
+        self.reassigned = true;
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -88,6 +122,7 @@ pub(super) struct Body<'s, 'b, 'p> {
     pub(super) finals: Finals,
     pub(super) lambda_context: Option<LambdaContext<'b, 's>>,
     pub(super) next_slot: u16,
+    pub(super) guard_start: Option<u16>,
     pub(super) capture_start: u16,
     pub(super) before_super: bool,
     /// Whether the enclosing field or block initializer is static. Lambda
@@ -116,6 +151,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             lambda_context,
             code: Code::new(),
             next_slot: u16::from(method.member.access & access::STATIC == 0),
+            guard_start: None,
             before_super: false,
             capture_start: 0,
             initializing,
@@ -248,6 +284,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             is_final,
             blank: !assigned,
             reassigned: false,
+            guard_use: None,
             assigned: if assigned {
                 Assignment::Always
             } else {
@@ -769,7 +806,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             if let Some(local) = index.checked_sub(self.finals.assigned.len())
                 && !self.locals[local].is_final
             {
-                self.locals[local].reassigned = true;
+                self.locals[local].reassign(at)?;
                 continue;
             }
             return Err(crate::Error {
@@ -1492,7 +1529,12 @@ impl<'s> Body<'s, '_, '_> {
     }
 
     pub(super) fn guard_condition(&mut self, expr: j::Expression<'s>, miss: Label) -> Result<()> {
-        self.condition(expr, false, miss).map(drop)
+        // Slots allocated before the guard include the case pattern, but
+        // exclude bindings introduced inside the guard itself (§6.5.6.1).
+        let outer = self.guard_start.replace(self.next_slot);
+        let result = self.condition(expr, false, miss);
+        self.guard_start = outer;
+        result.map(drop)
     }
 }
 

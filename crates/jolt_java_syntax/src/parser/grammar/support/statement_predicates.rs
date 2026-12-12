@@ -103,7 +103,9 @@ impl Parser<'_> {
             let kind = self.kind_at(index);
             match kind {
                 JavaSyntaxKind::Eof => return kind,
-                JavaSyntaxKind::LParen | JavaSyntaxKind::LBracket => {
+                // A switch guard may contain an anonymous class or a
+                // nested switch with label delimiters of its own.
+                JavaSyntaxKind::LParen | JavaSyntaxKind::LBracket | JavaSyntaxKind::LBrace => {
                     index = self.table.bracket_end(index);
                     continue;
                 }

@@ -4,6 +4,39 @@ from cases import Case, invalid, program
 
 
 def conformance():
+    methods = """
+        static <T> T transform(java.util.function.Function<String, T> fn) {
+            return fn.apply("abc");
+        }
+        static void log(Object x) { System.out.println("object " + x); }
+        static void log(String x) { System.out.println("string " + x); }
+        static void logNumber(int x) { System.out.println("int " + x); }
+        static void logNumber(long x) { System.out.println("long " + x); }
+    """
+    yield program(
+        "conformance-deferred-target",
+        """
+        log(transform(s -> s));
+        log(transform((String s) -> s.length()));
+        log(transform(String::length));
+        log(Main.<Integer>transform(s -> s.length()));
+        logNumber(transform(s -> s.length()));
+        """,
+        methods,
+    )
+    yield invalid(
+        "conformance-deferred-implicit",
+        "cant.apply.symbol",
+        methods + "void test() { log(transform(s -> s.length())); }",
+    )
+    yield invalid(
+        "conformance-deferred-ambiguous",
+        "ref.ambiguous",
+        methods + """
+            static void log(Integer i) {}
+            void test() { log(transform(s -> s)); }
+        """,
+    )
     projected = """
         interface Item<X> {}
         static <X> void consume(Item<X> x) { System.out.println(x == null); }
