@@ -67,6 +67,10 @@ impl Image {
         Ok(false)
     }
 
+    pub(super) fn has_module(&self, name: &str) -> Result<bool> {
+        Ok(self.find(&format!("/{name}/module-info.class"))?.is_some())
+    }
+
     pub(super) fn descriptor(&mut self, name: &str) -> Result<Option<Vec<u8>>> {
         self.find(&format!("/{name}/module-info.class"))?
             .map(|row| self.read(&row))

@@ -412,10 +412,10 @@ fn jmod_fallback() -> io::Result<()> {
         jmods.join("java.base.jmod"),
     )?;
     let mut path = ClassPath::new(temp.path(), &[])?;
-    let base = path.platform_module("java.base", "example")?.unwrap();
+    let base = path.module("java.base", "example")?.unwrap();
     assert!(base.exports.iter().any(|p| p == "java/util"));
     assert!(!base.exports.iter().any(|p| p == "jdk/internal/misc"));
-    assert!(path.platform_module("java.sql", "example")?.is_none());
+    assert!(path.module("java.sql", "example")?.is_none());
     let class = path.lookup("java/lang/String")?.unwrap();
     assert!(
         class
@@ -424,5 +424,249 @@ fn jmod_fallback() -> io::Result<()> {
             .any(|m| m.name == "stripIndent" && m.descriptor == "()Ljava/lang/String;")
     );
     assert!(path.lookup("java/sql/Connection")?.is_none());
+    let modules = ClassPath::with_modules(temp.path(), &[], &[home().join("jmods/java.sql.jmod")])?;
+    assert!(modules.is_application_module("java.sql"));
+    let mut named = modules.named(
+        &["java.base".into(), "java.sql".into()],
+        &[("java/sql".into(), "java.sql".into())].into(),
+    )?;
+    assert!(named.lookup("java/sql/Connection")?.is_some());
+    assert!(named.lookup("java/lang/Object")?.is_some());
+    Ok(())
+}
+
+fn write_modules(root: &Path) -> io::Result<()> {
+    for (file, source) in [
+        (
+            "visible/module-info.java",
+            "module visible { requires transitive java.logging; requires static java.sql; exports shared; exports friends to client.app; }",
+        ),
+        (
+            "visible/shared/Marker.java",
+            "package shared; public class Marker { public static final int ID = 1; }",
+        ),
+        (
+            "visible/friends/Only.java",
+            "package friends; public class Only {}",
+        ),
+        ("hidden/module-info.java", "module hidden {}"),
+        (
+            "hidden/shared/Marker.java",
+            "package shared; public class Marker { public static final int ID = 2; }",
+        ),
+        (
+            "hidden/shared/Private.java",
+            "package shared; public class Private {}",
+        ),
+        (
+            "hidden/internal/Helper.java",
+            "package internal; public class Helper {}",
+        ),
+    ] {
+        let path = root.join("src").join(file);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, source)?;
+    }
+    jdk(
+        "javac",
+        root,
+        &[
+            "-proc:none",
+            "--module-source-path",
+            "src",
+            "-d",
+            "build",
+            "-m",
+            "visible,hidden",
+        ],
+    );
+    fs::create_dir(root.join("modules"))?;
+    jdk(
+        "jar",
+        root,
+        &[
+            "--create",
+            "--file",
+            "modules/binary.jar",
+            "--module-version",
+            "4.2",
+            "-C",
+            "build/visible",
+            "shared",
+            "-C",
+            "build/visible",
+            "friends",
+            "--release",
+            "25",
+            "-C",
+            "build/visible",
+            "module-info.class",
+        ],
+    );
+    fs::rename(root.join("build/hidden"), root.join("modules/exploded"))?;
+    compile(root, "ordinary", 8)
+}
+
+#[test]
+fn named_views_resolve_exports_and_isolate_the_class_path() -> io::Result<()> {
+    let temp = tempdir()?;
+    let root = temp.path();
+    write_modules(root)?;
+
+    let container = root.join("modules");
+    let visible = root.join("build/visible");
+    let mut path = ClassPath::with_modules(
+        &home(),
+        &[root.join("ordinary")],
+        &[container.clone(), visible.clone()],
+    )?;
+    assert!(path.lookup("sample/Library")?.is_some());
+    assert!(path.lookup("shared/Marker")?.is_none());
+    assert!(!path.is_package("shared")?);
+    let descriptor = path.module("visible", "client.app")?.unwrap();
+    assert_eq!(descriptor.version.as_deref(), Some("4.2"));
+    assert!(!descriptor.automatic);
+    assert!(
+        descriptor
+            .requires
+            .iter()
+            .any(|r| r.name == "java.logging" && r.transitive && !r.optional)
+    );
+    assert!(
+        descriptor
+            .requires
+            .iter()
+            .any(|r| r.name == "java.sql" && !r.transitive && r.optional)
+    );
+    assert!(descriptor.exports.iter().any(|p| p == "friends"));
+    assert_eq!(
+        path.module("visible", "outsider")?.unwrap().exports,
+        ["shared"]
+    );
+
+    let resolved = ["java.base".into(), "hidden".into(), "visible".into()];
+    let owners = [
+        ("shared".into(), "visible".into()),
+        ("java/lang".into(), "java.base".into()),
+    ]
+    .into();
+    let mut named = path.named(&resolved, &owners)?;
+    assert!(named.lookup("java/lang/Object")?.is_some());
+    assert!(named.lookup("sample/Library")?.is_none());
+    assert!(named.is_package("shared")?);
+    let marker = named.worker().lookup("shared/Marker")?.unwrap().fields[0]
+        .constant
+        .clone();
+    assert_eq!(marker, Some(Constant::Integer(1)));
+    // Hidden dependency packages remain available for binary linkage, but
+    // a different module's package cannot be extended by a hidden namesake.
+    assert!(named.lookup("internal/Helper")?.is_some());
+    assert!(named.lookup("shared/Private")?.is_none());
+    let mut hidden = path.named(&resolved[1..2], &std::collections::HashMap::new())?;
+    assert_eq!(
+        hidden.lookup("shared/Marker")?.unwrap().fields[0].constant,
+        Some(Constant::Integer(2))
+    );
+    assert!(hidden.lookup("shared/Private")?.is_some());
+    assert!(hidden.lookup("friends/Only")?.is_none());
+    assert!(path.lookup("shared/Marker")?.is_none());
+
+    let reverse = ClassPath::with_modules(&home(), &[], &[visible, container.clone()])?;
+    assert!(
+        reverse
+            .module("visible", "outsider")?
+            .unwrap()
+            .version
+            .is_none()
+    );
+    fs::copy(
+        container.join("binary.jar"),
+        container.join("duplicate.jar"),
+    )?;
+    let error = ClassPath::with_modules(&home(), &[], &[container])
+        .err()
+        .expect("ambiguous module directory");
+    assert!(
+        error.to_string().contains("duplicate module visible"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn automatic_module_names_and_platform_precedence() -> io::Result<()> {
+    let temp = tempdir()?;
+    let root = temp.path();
+    compile(root, "classes", 8)?;
+    // jar folds long manifest attributes at 72 bytes. Currency signs and
+    // combining marks are legal in Java names, as are contextual keywords.
+    let name = "explicit.name.with.a.lengthy.automatic.module.name.€uro.Cafe\u{301}.record";
+    fs::write(
+        root.join("manifest"),
+        format!(
+            "Manifest-Version: 1.0\nAutomatic-Module-Name: {name}\nImplementation-Version: 4.0\n\n"
+        ),
+    )?;
+    jdk(
+        "jar",
+        root,
+        &[
+            "--create",
+            "--file",
+            "app.jar",
+            "--manifest",
+            "manifest",
+            "-C",
+            "classes",
+            ".",
+        ],
+    );
+    jdk(
+        "jar",
+        root,
+        &[
+            "--create",
+            "--file",
+            "tiny--util-2.3-beta.jar",
+            "-C",
+            "classes",
+            ".",
+        ],
+    );
+    fs::copy(
+        root.join("tiny--util-2.3-beta.jar"),
+        root.join("java.base.jar"),
+    )?;
+    let mut path = ClassPath::with_modules(
+        &home(),
+        &[],
+        &[
+            root.join("tiny--util-2.3-beta.jar"),
+            root.join("app.jar"),
+            root.join("java.base.jar"),
+        ],
+    )?;
+    assert_eq!(path.automatic_modules(), ["tiny.util", name]);
+    assert!(path.is_application_module(name));
+    assert!(!path.is_application_module("java.base"));
+    assert!(!path.module("java.base", "client")?.unwrap().automatic);
+    for name in path.automatic_modules() {
+        let descriptor = path.module(name, "client")?.unwrap();
+        assert!(descriptor.automatic);
+        assert!(descriptor.version.is_none());
+        assert_eq!(descriptor.exports, ["sample"]);
+    }
+    let mut named = path.named(
+        &["tiny.util".into()],
+        &[("sample".into(), "tiny.util".into())].into(),
+    )?;
+    assert!(named.lookup("sample/Library")?.is_some());
+    assert!(path.lookup("sample/Library")?.is_none());
+    let invalid = root.join("bad-class.jar");
+    fs::copy(root.join("tiny--util-2.3-beta.jar"), &invalid)?;
+    let error = ClassPath::with_modules(&home(), &[], &[invalid])
+        .err()
+        .expect("reserved keyword in automatic module name");
+    assert!(error.to_string().contains("bad.class"), "{error}");
     Ok(())
 }

@@ -6,6 +6,7 @@ use std::{
     fs::File,
     io::Result,
     path::Path,
+    sync::OnceLock,
 };
 
 use flate2::read::DeflateDecoder;
@@ -18,7 +19,8 @@ type Zip = ZipArchive<FileReader>;
 pub(super) struct Archive {
     zip: Zip,
     index: HashMap<String, Entry>,
-    packages: Option<HashSet<String>>,
+    packages: OnceLock<HashSet<String>>,
+    manifest: Option<Entry>,
 }
 
 struct Entry {
@@ -88,8 +90,9 @@ impl Archive {
         // The manifest need not precede the class entries. Apply overlays
         // from older to newer versions (JAR specification, Multi-Release).
         if !versioned.is_empty()
-            && let Some(manifest) = manifest
-            && multi_release(&manifest.read(&zip)?)
+            && let Some(manifest) = &manifest
+            && attribute(&manifest.read(&zip)?, b"Multi-Release")
+                .is_some_and(|value| value.eq_ignore_ascii_case(b"true"))
         {
             versioned.sort_by_key(|(number, _, _)| *number);
             index.extend(versioned.into_iter().map(|(_, name, entry)| (name, entry)));
@@ -97,24 +100,33 @@ impl Archive {
         Ok(Self {
             zip,
             index,
-            packages: None,
+            packages: OnceLock::new(),
+            manifest,
         })
     }
 
-    pub(super) fn is_package(&mut self, name: &str) -> bool {
-        self.packages
-            .get_or_insert_with(|| {
-                let mut packages = HashSet::new();
-                for key in self.index.keys() {
-                    if let Some((package, _)) = key.rsplit_once('/')
-                        && !packages.contains(package)
-                    {
-                        packages.insert(package.to_owned());
-                    }
+    pub(super) fn automatic_name(&self) -> Result<Option<String>> {
+        let Some(manifest) = &self.manifest else {
+            return Ok(None);
+        };
+        attribute(&manifest.read(&self.zip)?, b"Automatic-Module-Name")
+            .map(|name| String::from_utf8(name).map_err(invalid))
+            .transpose()
+    }
+
+    pub(super) fn packages(&self) -> &HashSet<String> {
+        self.packages.get_or_init(|| {
+            let mut packages = HashSet::new();
+            for key in self.index.keys() {
+                if let Some((package, _)) = key.rsplit_once('/')
+                    && !key.starts_with("META-INF/")
+                    && !packages.contains(package)
+                {
+                    packages.insert(package.to_owned());
                 }
-                packages
-            })
-            .contains(name)
+            }
+            packages
+        })
     }
 
     pub(super) fn read(&self, name: &str) -> Result<Option<Vec<u8>>> {
@@ -125,24 +137,28 @@ impl Archive {
     }
 }
 
-// Only the main section of a manifest controls multi-release behavior.
-// Join continuation lines before comparing the header and its value.
-fn multi_release(manifest: &[u8]) -> bool {
+// Only the main section of a manifest controls the archive. Join
+// continuation lines before comparing either the key or the value.
+fn attribute(manifest: &[u8], key: &[u8]) -> Option<Vec<u8>> {
     let mut header = Vec::new();
-    for line in manifest.split(|&b| b == b'\n') {
+    let mut value = None;
+    for line in manifest.split(|&b| b == b'\n').chain([&[][..]]) {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if let Some(rest) = line.strip_prefix(b" ") {
             header.extend_from_slice(rest);
-        } else {
-            if header.eq_ignore_ascii_case(b"Multi-Release: true") {
-                return true;
-            }
-            if line.is_empty() {
-                return false;
-            }
-            header.clear();
-            header.extend_from_slice(line);
+            continue;
         }
+        if let Some((name, text)) = header.split_at_checked(key.len())
+            && name.eq_ignore_ascii_case(key)
+            && let Some(text) = text.strip_prefix(b": ")
+        {
+            value = Some(text.to_vec());
+        }
+        if line.is_empty() {
+            break;
+        }
+        header.clear();
+        header.extend_from_slice(line);
     }
-    header.eq_ignore_ascii_case(b"Multi-Release: true")
+    value
 }

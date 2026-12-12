@@ -630,19 +630,55 @@ fn truncated() -> io::Error {
     invalid("truncated class file")
 }
 
-/// Readability information from a platform module (JVMS §4.7.25).
-#[derive(Debug)]
-pub struct PlatformModule {
-    /// Version recorded in a downstream module's requires table.
-    pub version: Option<String>,
-    /// Dotted module names made readable through requires transitive.
-    pub transitive: Vec<String>,
-    /// Slash-separated packages exported to the requesting module.
-    pub exports: Vec<String>,
+/// A dependency from the requires table of a module descriptor (JVMS §4.7.25).
+#[derive(Debug, Clone)]
+pub struct ModuleRequirement {
+    /// Dotted module name.
+    pub name: String,
+    /// Consumers of this module also read the dependency.
+    pub transitive: bool,
+    /// A static dependency may be absent when reading a compiled module.
+    pub optional: bool,
 }
 
-impl PlatformModule {
-    pub(super) fn parse(bytes: &[u8], expected: &str, target: &str) -> Result<Self> {
+/// Readability of a binary module as seen by one requesting module.
+#[derive(Debug)]
+pub struct BinaryModule {
+    /// Version recorded in a downstream module's requires table.
+    pub version: Option<String>,
+    /// Dotted dependencies in class-file order, including java.base.
+    pub requires: Vec<ModuleRequirement>,
+    /// Slash-separated packages exported to the requesting module.
+    pub exports: Vec<String>,
+    /// A JAR on the module path without an explicit descriptor.
+    pub automatic: bool,
+}
+
+/// Keep qualified exports until the requesting module is known.
+pub(super) struct Descriptor {
+    pub name: String,
+    pub version: Option<String>,
+    pub requires: Vec<ModuleRequirement>,
+    pub exports: Vec<(String, Vec<String>)>,
+    pub automatic: bool,
+}
+
+impl Descriptor {
+    pub(super) fn visible_to(&self, target: &str) -> BinaryModule {
+        BinaryModule {
+            version: self.version.clone(),
+            requires: self.requires.clone(),
+            exports: self
+                .exports
+                .iter()
+                .filter(|(_, names)| names.is_empty() || names.iter().any(|n| n == target))
+                .map(|(package, _)| package.clone())
+                .collect(),
+            automatic: self.automatic,
+        }
+    }
+
+    pub(super) fn parse(bytes: &[u8]) -> Result<Self> {
         let mut input = Input(bytes);
         let (major, mut pool) = Pool::header(&mut input)?;
         if major < 53
@@ -652,45 +688,68 @@ impl PlatformModule {
         {
             return Err(invalid("invalid module descriptor"));
         }
+        let mut descriptor = None;
         for _ in 0..input.u16()? {
             let (attribute, mut data) = pool.attribute(&mut input)?;
             if attribute != b"Module" {
                 continue;
             }
-            if pool.module_symbol(data.u16()?, 19)? != expected {
-                return Err(invalid("unexpected platform module name"));
+            if descriptor.is_some() {
+                return Err(invalid("duplicate Module attribute"));
+            }
+            let name = pool.module_symbol(data.u16()?, 19)?;
+            if name.is_empty() || name.contains('/') {
+                return Err(invalid("invalid module name"));
             }
             data.u16()?; // module_flags
             let index = data.u16()?;
             let version = (index != 0).then(|| pool.text(index)).transpose()?;
-            let mut transitive = Vec::new();
+            let mut requires = Vec::new();
             for _ in 0..data.u16()? {
-                let index = data.u16()?;
-                if data.u16()? & 0x0020 != 0 {
-                    transitive.push(pool.module_symbol(index, 19)?);
-                }
+                let dependency = pool.module_symbol(data.u16()?, 19)?;
+                let flags = data.u16()?;
                 data.u16()?; // requires_version_index
+                requires.push(ModuleRequirement {
+                    name: dependency,
+                    transitive: flags & 0x0020 != 0,
+                    optional: flags & 0x0040 != 0,
+                });
             }
             let mut exports = Vec::new();
             for _ in 0..data.u16()? {
-                let index = data.u16()?;
+                let package = pool.module_symbol(data.u16()?, 20)?;
+                if !valid_name(&package) {
+                    return Err(invalid("invalid exported package"));
+                }
                 data.u16()?; // exports_flags
-                let count = data.u16()?;
-                let mut visible = count == 0;
-                for _ in 0..count {
-                    visible |= pool.module_symbol(data.u16()?, 19)? == target;
-                }
-                if visible {
-                    exports.push(pool.module_symbol(index, 20)?);
-                }
+                let targets = (0..data.u16()?)
+                    .map(|_| pool.module_symbol(data.u16()?, 19))
+                    .collect::<Result<_>>()?;
+                exports.push((package, targets));
             }
-            // Opens, uses and provides do not affect compilation of clients.
-            return Ok(Self {
+            // Opens, uses and provides do not grant source-level access.
+            for _ in 0..data.u16()? {
+                data.take(4)?;
+                let count = data.u16()?;
+                data.take(2 * usize::from(count))?;
+            }
+            let uses = data.u16()?;
+            data.take(2 * usize::from(uses))?;
+            for _ in 0..data.u16()? {
+                data.u16()?;
+                let count = data.u16()?;
+                data.take(2 * usize::from(count))?;
+            }
+            data.end()?;
+            descriptor = Some(Self {
+                name,
                 version,
-                transitive,
+                requires,
                 exports,
+                automatic: false,
             });
         }
-        Err(invalid("missing Module attribute"))
+        input.end()?;
+        descriptor.ok_or_else(|| invalid("missing Module attribute"))
     }
 }

@@ -4,41 +4,60 @@
 mod archive;
 mod class;
 mod image;
+mod modules;
 
 use std::{
     collections::HashMap,
     fs::{self, File},
     io::{self, Read, Result},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use archive::Archive;
+use class::Descriptor;
 pub use class::{
-    AnnotationType, Class, Constant, Member, PlatformModule, RecordComponent, Retention,
+    AnnotationType, BinaryModule, Class, Constant, Member, ModuleRequirement, RecordComponent,
+    Retention,
 };
+use modules::ModulePath;
 
 /// Platform classes followed by class directories and JARs in command-line order.
 pub struct ClassPath {
     loader: Arc<Mutex<Loader>>,
+    modules: Arc<ModulePath>,
     // Keep hot lookups local. Only the first probe per worker takes the lock.
     classes: HashMap<String, Option<Arc<Class>>>,
 }
 
 struct Loader {
     locations: Vec<Location>,
+    platform_count: usize,
+    // Package ownership is fixed before the first class lookup in each view.
+    owners: HashMap<String, usize>,
     classes: HashMap<String, Option<Arc<Class>>>,
     packages: HashMap<String, bool>,
 }
 
+#[derive(Clone)]
 enum Location {
-    Image(image::Image),
+    Image(Arc<Mutex<image::Image>>),
     Directory(PathBuf),
     Archive {
         path: PathBuf,
         jmod: bool,
-        index: Option<Archive>,
+        index: Arc<OnceLock<Archive>>,
     },
+}
+
+// Share lazily indexed JMODs across compilation views. An I/O error leaves
+// the cell empty so a subsequent lookup can retry opening the file.
+fn indexed<'a>(index: &'a OnceLock<Archive>, path: &Path, jmod: bool) -> Result<&'a Archive> {
+    if let Some(archive) = index.get() {
+        return Ok(archive);
+    }
+    let archive = Archive::open(path, jmod).map_err(|e| at(path, &e))?;
+    Ok(index.get_or_init(|| archive))
 }
 
 impl Location {
@@ -46,13 +65,13 @@ impl Location {
         Self::Archive {
             path,
             jmod,
-            index: None,
+            index: Arc::default(),
         }
     }
 
-    fn is_package(&mut self, name: &str) -> Result<bool> {
+    fn is_package(&self, name: &str) -> Result<bool> {
         match self {
-            Self::Image(image) => image.is_package(name),
+            Self::Image(image) => lock(image)?.is_package(name),
             Self::Directory(root) => {
                 let path = root.join(name);
                 match fs::read_dir(&path) {
@@ -79,18 +98,15 @@ impl Location {
                 }
             }
             Self::Archive { path, jmod, index } => {
-                let archive = match index {
-                    Some(archive) => archive,
-                    None => index.insert(Archive::open(path, *jmod).map_err(|e| at(path, &e))?),
-                };
-                Ok(archive.is_package(name))
+                let archive = indexed(index, path, *jmod)?;
+                Ok(archive.packages().contains(name))
             }
         }
     }
 
-    fn find(&mut self, name: &str) -> Result<Option<Class>> {
+    fn find(&self, name: &str) -> Result<Option<Class>> {
         let (path, bytes) = match self {
-            Self::Image(image) => return image.lookup(name),
+            Self::Image(image) => return lock(image)?.lookup(name),
             Self::Directory(root) => {
                 let path = root.join(format!("{name}.class"));
                 match File::open(&path) {
@@ -110,10 +126,7 @@ impl Location {
                 }
             }
             Self::Archive { path, jmod, index } => {
-                let archive = match index {
-                    Some(archive) => archive,
-                    None => index.insert(Archive::open(path, *jmod).map_err(|e| at(path, &e))?),
-                };
+                let archive = indexed(index, path, *jmod)?;
                 let Some(bytes) = archive.read(name).map_err(|e| at(path, &e))? else {
                     return Ok(None);
                 };
@@ -126,6 +139,36 @@ impl Location {
     }
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>> {
+    mutex
+        .lock()
+        .map_err(|_| io::Error::other("class path lock poisoned"))
+}
+
+fn platform(locations: &[Location], name: &str) -> Result<Option<Descriptor>> {
+    for location in locations {
+        let bytes = match location {
+            Location::Image(image) => lock(image)?.descriptor(name)?,
+            Location::Archive {
+                path,
+                jmod: true,
+                index,
+            } if path.file_stem().is_some_and(|stem| stem == name) => {
+                let archive = indexed(index, path, true)?;
+                archive.read("module-info").map_err(|e| at(path, &e))?
+            }
+            _ => continue,
+        };
+        let Some(bytes) = bytes else { return Ok(None) };
+        let descriptor = Descriptor::parse(&bytes)?;
+        if descriptor.name != name {
+            return Err(invalid("unexpected platform module name"));
+        }
+        return Ok(Some(descriptor));
+    }
+    Ok(None)
+}
+
 impl ClassPath {
     /// Use the JDK image or `jmods` and explicit class path entries. Empty
     /// entries denote the working directory. Archives open on first use.
@@ -134,13 +177,30 @@ impl ClassPath {
     ///
     /// Fails if the JDK is missing its base module or directories are unreadable.
     pub fn new(java_home: &Path, entries: &[PathBuf]) -> Result<Self> {
+        Self::with_modules(java_home, entries, &[])
+    }
+
+    /// Discover application modules separately from the ordinary class path.
+    /// Only a [named view](Self::named) searches them for classes.
+    ///
+    /// # Errors
+    ///
+    /// Also reports unreadable or malformed modules and duplicate modules
+    /// in a single directory on the module path.
+    pub fn with_modules(
+        java_home: &Path,
+        entries: &[PathBuf],
+        module_path: &[PathBuf],
+    ) -> Result<Self> {
         let image = java_home.join("lib/modules");
         let mut locations =
             if let Some(image) = image::Image::open(&image).map_err(|e| at(&image, &e))? {
-                vec![Location::Image(image)]
+                vec![Location::Image(Arc::new(Mutex::new(image)))]
             } else {
                 Self::jmods(java_home)?
             };
+        let platform_count = locations.len();
+        let modules = Arc::new(ModulePath::discover(module_path, &locations)?);
         for entry in entries {
             let path = if entry.as_os_str().is_empty() {
                 Path::new(".")
@@ -154,14 +214,31 @@ impl ClassPath {
                 Err(e) => return Err(at(path, &e)),
             }
         }
-        Ok(Self {
+        Ok(Self::view(
+            modules,
+            locations,
+            platform_count,
+            HashMap::new(),
+        ))
+    }
+
+    fn view(
+        modules: Arc<ModulePath>,
+        locations: Vec<Location>,
+        platform_count: usize,
+        owners: HashMap<String, usize>,
+    ) -> Self {
+        Self {
+            modules,
             loader: Arc::new(Mutex::new(Loader {
                 locations,
+                owners,
+                platform_count,
                 classes: HashMap::new(),
                 packages: HashMap::new(),
             })),
             classes: HashMap::new(),
-        })
+        }
     }
 
     fn jmods(java_home: &Path) -> Result<Vec<Location>> {
@@ -188,42 +265,90 @@ impl ClassPath {
     pub fn worker(&self) -> Self {
         Self {
             loader: Arc::clone(&self.loader),
+            modules: Arc::clone(&self.modules),
             classes: HashMap::new(),
         }
     }
 
-    /// Read the platform module's version, transitive dependencies and
-    /// packages exported to `target`. Only the JDK supplies named modules.
+    /// Observable automatic modules in search order.
+    #[must_use]
+    pub fn automatic_modules(&self) -> &[String] {
+        &self.modules.automatic
+    }
+
+    /// Whether an observable module comes from the application module path.
+    #[must_use]
+    pub fn is_application_module(&self, name: &str) -> bool {
+        self.modules.entries.contains_key(name)
+    }
+
+    /// Read a named module's version, dependencies and exports to `target`.
     ///
     /// # Errors
     ///
-    /// Reports malformed module descriptors or unreadable JDK data.
-    pub fn platform_module(&self, name: &str, target: &str) -> Result<Option<PlatformModule>> {
-        let mut loader = self
-            .loader
-            .lock()
-            .map_err(|_| io::Error::other("class path lock poisoned"))?;
-        for location in &mut loader.locations {
-            let bytes = match location {
-                Location::Image(image) => image.descriptor(name)?,
-                Location::Archive {
-                    path,
-                    jmod: true,
-                    index,
-                } if path.file_stem().is_some_and(|stem| stem == name) => {
-                    let archive = match index {
-                        Some(archive) => archive,
-                        None => index.insert(Archive::open(path, true).map_err(|e| at(path, &e))?),
-                    };
-                    archive.read("module-info").map_err(|e| at(path, &e))?
-                }
-                _ => continue,
-            };
-            return bytes
-                .map(|b| PlatformModule::parse(&b, name, target))
-                .transpose();
+    /// Reports malformed platform module descriptors or unreadable JDK data.
+    pub fn module(&self, name: &str, target: &str) -> Result<Option<BinaryModule>> {
+        if let Some((descriptor, _)) = self.modules.entries.get(name) {
+            return Ok(Some(descriptor.visible_to(target)));
         }
-        Ok(None)
+        let loader = lock(&self.loader)?;
+        let count = loader.platform_count;
+        Ok(platform(&loader.locations[..count], name)?.map(|module| module.visible_to(target)))
+    }
+
+    /// Create a fresh lookup cache for a named compilation. Include the JDK
+    /// and only the resolved application modules, in the supplied order.
+    /// Each exported package maps to its sole readable owner. Unexported
+    /// packages stay available for linking dependencies of public classes.
+    ///
+    /// # Errors
+    ///
+    /// Reports unknown modules and exports whose owners are not resolved.
+    pub fn named(&self, resolved: &[String], owners: &HashMap<String, String>) -> Result<Self> {
+        let loader = lock(&self.loader)?;
+        let count = loader.platform_count;
+        let mut locations = loader.locations[..count].to_vec();
+        drop(loader);
+        let mut indices = HashMap::new();
+        for name in resolved {
+            if indices.contains_key(name) {
+                continue;
+            }
+            let index = if let Some((_, location)) = self.modules.entries.get(name) {
+                locations.push(location.clone());
+                locations.len() - 1
+            } else {
+                let mut found = None;
+                for (i, location) in locations[..count].iter().enumerate() {
+                    let matches = match location {
+                        Location::Image(image) => lock(image)?.has_module(name)?,
+                        Location::Archive { path, .. } => {
+                            path.file_stem().is_some_and(|stem| stem == name.as_str())
+                        }
+                        Location::Directory(_) => false,
+                    };
+                    if matches {
+                        found = Some(i);
+                        break;
+                    }
+                }
+                found.ok_or_else(|| invalid(format!("module not found: {name}")))?
+            };
+            indices.insert(name, index);
+        }
+        let mut routes = HashMap::with_capacity(owners.len());
+        for (package, name) in owners {
+            let index = indices
+                .get(name)
+                .ok_or_else(|| invalid(format!("unresolved owner {name} of package {package}")))?;
+            routes.insert(package.clone(), *index);
+        }
+        Ok(Self::view(
+            Arc::clone(&self.modules),
+            locations,
+            count,
+            routes,
+        ))
     }
 
     /// Whether an on-demand import of this slash-separated package can
@@ -233,10 +358,7 @@ impl ClassPath {
     ///
     /// Reports invalid package names or unreadable class path entries.
     pub fn is_package(&mut self, name: &str) -> Result<bool> {
-        self.loader
-            .lock()
-            .map_err(|_| io::Error::other("class path lock poisoned"))?
-            .is_package(name)
+        lock(&self.loader)?.is_package(name)
     }
 
     /// Borrow a class already resolved by this worker. Does no I/O,
@@ -255,11 +377,7 @@ impl ClassPath {
     /// Reports invalid names, malformed declarations and unreadable class path data.
     pub fn lookup(&mut self, name: &str) -> Result<Option<&Class>> {
         if !self.classes.contains_key(name) {
-            let class = self
-                .loader
-                .lock()
-                .map_err(|_| io::Error::other("class path lock poisoned"))?
-                .lookup(name)?;
+            let class = lock(&self.loader)?.lookup(name)?;
             self.classes.insert(name.to_owned(), class);
         }
         Ok(self.classes[name].as_deref())
@@ -267,6 +385,13 @@ impl ClassPath {
 }
 
 impl Loader {
+    fn locations(&self, package: &str) -> &[Location] {
+        match self.owners.get(package) {
+            Some(&index) => std::slice::from_ref(&self.locations[index]),
+            None => &self.locations,
+        }
+    }
+
     fn is_package(&mut self, name: &str) -> Result<bool> {
         if let Some(found) = self.packages.get(name) {
             return Ok(*found);
@@ -278,7 +403,7 @@ impl Loader {
             ));
         }
         let mut found = false;
-        for location in &mut self.locations {
+        for location in self.locations(name) {
             if location.is_package(name)? {
                 found = true;
                 break;
@@ -299,7 +424,8 @@ impl Loader {
             ));
         }
         let mut result = None;
-        for location in &mut self.locations {
+        let package = name.rsplit_once('/').map_or("", |(p, _)| p);
+        for location in self.locations(package) {
             if let Some(class) = location.find(name)? {
                 result = Some(Arc::new(class));
                 break;
