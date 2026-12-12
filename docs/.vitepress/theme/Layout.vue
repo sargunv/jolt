@@ -15,6 +15,7 @@ const links = [
   ["Integrations", "guides/integrations"],
   ["CLI reference", "reference/cli"],
   ["Formatter internals", "internals/formatter"],
+  ["Experimental compiler", "internals/compiler"],
 ];
 const index = computed(() =>
   links.findIndex(([, path]) => page.value.relativePath === path + ".md"),

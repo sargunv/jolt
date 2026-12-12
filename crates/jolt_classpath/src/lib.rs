@@ -1,0 +1,182 @@
+//! Native Java 25 binary symbol lookup. A class path belongs to one compilation
+//! session. It caches hits and misses, so its inputs must remain unchanged.
+
+mod archive;
+mod class;
+mod image;
+
+use std::{
+    collections::HashMap,
+    fs::{self, File},
+    io::{self, Read, Result},
+    path::{Path, PathBuf},
+};
+
+use archive::Archive;
+pub use class::{AnnotationType, Class, Constant, Member, Retention};
+
+/// Platform classes followed by class directories and JARs in command-line order.
+pub struct ClassPath {
+    locations: Vec<Location>,
+    classes: HashMap<String, Option<Class>>,
+}
+
+enum Location {
+    Image(image::Image),
+    Directory(PathBuf),
+    Archive {
+        path: PathBuf,
+        jmod: bool,
+        index: Option<Archive>,
+    },
+}
+
+impl Location {
+    fn archive(path: PathBuf, jmod: bool) -> Self {
+        Self::Archive {
+            path,
+            jmod,
+            index: None,
+        }
+    }
+
+    fn find(&mut self, name: &str) -> Result<Option<Class>> {
+        let (path, bytes) = match self {
+            Self::Image(image) => return image.lookup(name),
+            Self::Directory(root) => {
+                let path = root.join(format!("{name}.class"));
+                match File::open(&path) {
+                    Ok(file) => {
+                        let bytes = read_bounded(file).map_err(|e| at(&path, &e))?;
+                        (path, bytes)
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(at(&path, &e)),
+                }
+            }
+            Self::Archive { path, jmod, index } => {
+                let archive = match index {
+                    Some(archive) => archive,
+                    None => index.insert(Archive::open(path, *jmod).map_err(|e| at(path, &e))?),
+                };
+                let Some(bytes) = archive.read(name).map_err(|e| at(path, &e))? else {
+                    return Ok(None);
+                };
+                (path.clone(), bytes)
+            }
+        };
+        Class::parse(&bytes, name)
+            .map(Some)
+            .map_err(|e| at(&path, &e))
+    }
+}
+
+impl ClassPath {
+    /// Use the JDK image or `jmods` and explicit class path entries. Empty
+    /// entries denote the working directory. Archives open on first use.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the JDK is missing its base module or directories are unreadable.
+    pub fn new(java_home: &Path, entries: &[PathBuf]) -> Result<Self> {
+        let image = java_home.join("lib/modules");
+        let mut locations =
+            if let Some(image) = image::Image::open(&image).map_err(|e| at(&image, &e))? {
+                vec![Location::Image(image)]
+            } else {
+                Self::jmods(java_home)?
+            };
+        for entry in entries {
+            let path = if entry.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                entry
+            };
+            match fs::metadata(path) {
+                Ok(meta) if meta.is_dir() => locations.push(Location::Directory(path.to_owned())),
+                Ok(_) => locations.push(Location::archive(path.to_owned(), false)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(at(path, &e)),
+            }
+        }
+        Ok(Self {
+            locations,
+            classes: HashMap::new(),
+        })
+    }
+
+    fn jmods(java_home: &Path) -> Result<Vec<Location>> {
+        let dir = java_home.join("jmods");
+        let base = dir.join("java.base.jmod");
+        let mut modules = fs::read_dir(&dir)
+            .map_err(|e| at(&dir, &e))?
+            .map(|entry| entry.map(|e| e.path()))
+            .collect::<Result<Vec<_>>>()?;
+        modules.retain(|path| path.extension().is_some_and(|s| s == "jmod"));
+        modules.sort_unstable_by(|a, b| (a != &base, a).cmp(&(b != &base, b)));
+        if modules.first() != Some(&base) {
+            return Err(at(&base, &io::ErrorKind::NotFound.into()));
+        }
+        Ok(modules
+            .into_iter()
+            .map(|path| Location::archive(path, true))
+            .collect())
+    }
+
+    /// Resolve a JVM internal name such as `java/lang/String`. Returns
+    /// `Ok(None)` when no class declares that binary name.
+    ///
+    /// # Errors
+    ///
+    /// Reports invalid names, malformed declarations and unreadable class path data.
+    pub fn lookup(&mut self, name: &str) -> Result<Option<&Class>> {
+        if !self.classes.contains_key(name) {
+            if !valid_name(name) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid JVM class name",
+                ));
+            }
+            let mut result = None;
+            for location in &mut self.locations {
+                if let Some(class) = location.find(name)? {
+                    result = Some(class);
+                    break;
+                }
+            }
+            self.classes.insert(name.to_owned(), result);
+        }
+        Ok(self.classes[name].as_ref())
+    }
+}
+
+// Binary names must be safe to use as relative paths on every supported OS.
+fn valid_name(name: &str) -> bool {
+    !name.contains(['.', '\\', ';', '[', ':', '\0']) && !name.split('/').any(str::is_empty)
+}
+
+fn at(path: &Path, error: &io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+}
+
+fn invalid(message: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// Bound extraction independently of the archive's claimed uncompressed size.
+fn read_bounded(reader: impl Read) -> Result<Vec<u8>> {
+    const LIMIT: u64 = 64 << 20;
+    let mut bytes = Vec::new();
+    reader.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(invalid("unsupported: class or manifest exceeds 64 MiB"));
+    }
+    Ok(bytes)
+}

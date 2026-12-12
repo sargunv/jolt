@@ -1,0 +1,1064 @@
+//! Expression attribution and lowering. Resolve assignable locations once,
+//! preserving Java's left-to-right receiver, index and argument evaluation.
+use crate::{
+    Node, Required, Result,
+    body::{Assignment, Body},
+    error, feature,
+    generics::Inference,
+    item, literals,
+    symbols::{Resolved, dimensions},
+    types::Ty,
+    unsupported,
+};
+use jolt_classfile::{Code, Field, Invoke, Kind, Op, access};
+use jolt_java_syntax as j;
+use jolt_syntax::AstNode;
+
+enum Place {
+    Local(usize),
+    Field(Resolved, Ty),
+    Element(Ty),
+    Length,
+}
+
+pub(super) enum Receiver {
+    Type(String),
+    Value(Ty),
+    Super,
+    Implicit,
+}
+
+enum Selector<'s> {
+    Field(j::FieldAccessExpression<'s>),
+    Call(j::QualifiedMethodInvocation<'s>),
+    Index(j::ArrayAccessExpression<'s>),
+}
+
+impl<'s> Body<'s, '_, '_> {
+    pub(super) fn expr(&mut self, expr: j::Expression<'s>) -> Result<Ty> {
+        self.nested_expression(expr.syntax(), |body| body.lower(expr))
+    }
+
+    fn lower(&mut self, expr: j::Expression<'s>) -> Result<Ty> {
+        use j::Expression as E;
+        let at = expr.syntax();
+        if let Some((ty, v)) = crate::constants::expression(self, expr)? {
+            self.code.constant(literals::constant(&v));
+            return Ok(ty);
+        }
+        match expr {
+            E::SwitchExpression(s) => self.switch_expr(s),
+            E::LiteralExpression(lit) => self.literal(lit, false),
+            E::ClassLiteralExpression(literal) => self.class_object(literal),
+            E::ParenthesizedExpression(p) => self.expr(p.expression().at(at)?),
+            E::ThisExpression(t) if t.qualifier().is_none() => {
+                self.load_this(at)?;
+                Ok(self.this_type())
+            }
+            E::NameExpression(_) | E::FieldAccessExpression(_) | E::ArrayAccessExpression(_) => {
+                let place = self.place(expr)?;
+                self.read(&place, at, false)
+            }
+            E::MethodInvocationExpression(m) => self.invoke(m),
+            E::ObjectCreationExpression(o) => self.create_object(o, None),
+            E::ThisExpression(t) => self.qualified_this(t),
+            E::ArrayCreationExpression(a) => self.create_array(a),
+            E::AssignmentExpression(a) => {
+                let lhs = j::Expression::cast(a.left().at(at)?.syntax()).at(at)?;
+                let place = self.place(lhs)?;
+                let ty = self.place_type(&place);
+                let op = &*j::lexical_text(a.operator().at(at)?);
+                let rhs = a.right().at(at)?;
+                if op == "=" {
+                    self.expect(rhs, &ty)?;
+                } else {
+                    self.read(&place, lhs.syntax(), true)?;
+                    let (right, fragment) = self.fragment(rhs)?;
+                    let result =
+                        self.combine(&ty, op.trim_end_matches('='), &right, fragment, at)?;
+                    self.cast(&result, &ty, at)?;
+                }
+                self.write(&place, &ty, lhs.syntax(), true)?;
+                Ok(ty)
+            }
+            E::BinaryExpression(b) => self.binary(b),
+            E::ConditionalExpression(c) => self.conditional(c, None),
+            E::UnaryExpression(u) => {
+                let op = &*j::lexical_text(u.operator().at(at)?);
+                let operand = u.operand().at(at)?;
+                if matches!(op, "++" | "--") {
+                    self.increment(operand, op, true)
+                } else {
+                    self.unary(operand, op)
+                }
+            }
+            E::PostfixExpression(p) => self.increment(
+                p.operand().at(at)?,
+                &j::lexical_text(p.operator().at(at)?),
+                false,
+            ),
+            E::CastExpression(c) => {
+                let target = self.symbols.ty(self.class.unit, c.r#type().at(at)?)?;
+                let operand = c.expression().at(at)?;
+                if functional_operand(operand) {
+                    self.expect(operand, &target)?;
+                } else {
+                    let from = self.expr(operand)?;
+                    self.cast(&from, &target, at)?;
+                }
+                Ok(target)
+            }
+            E::InstanceofExpression(i)
+                if matches!(i.target(), Some(j::InstanceofTargetSyntax::TypePattern(_))) =>
+            {
+                self.boolean_value(expr)
+            }
+            E::InstanceofExpression(i) => {
+                let ty = self.expr(i.expression().at(at)?)?;
+                if ty.kind() != Kind::Ref {
+                    return Err(error(at, "instanceof requires a reference"));
+                }
+                let t = j::Type::cast(i.target().at(at)?.syntax()).ok_or_else(|| feature(at))?;
+                let target = self.symbols.ty(self.class.unit, t)?;
+                self.symbols.check_cast(&ty, &target, at)?;
+                let name = if let Ty::Class(c) = target {
+                    c
+                } else {
+                    target.descriptor()
+                };
+                self.code.instance_of(&name);
+                Ok(Ty::Boolean)
+            }
+            _ => Err(feature(at)),
+        }
+    }
+
+    fn create_object(
+        &mut self,
+        o: j::ObjectCreationExpression<'s>,
+        target: Option<&Ty>,
+    ) -> Result<Ty> {
+        let at = o.syntax();
+        if o.qualifier().is_some() || o.constructor_type_arguments().is_some() {
+            return Err(feature(at));
+        }
+        let ty = j::Type::cast(o.r#type().at(at)?.syntax()).at(at)?;
+        let allocated = self.symbols.ty(self.class.unit, ty)?;
+        if let Some(body) = o.body() {
+            return self.anonymous(o, body, allocated, target);
+        }
+        let name = allocated.class_name().at(at)?;
+        if allocated
+            .arguments()
+            .iter()
+            .any(|t| matches!(t, Ty::Wildcard | Ty::Extends(_) | Ty::Super(_)))
+        {
+            return Err(error(at, "wildcard in constructor type"));
+        }
+        let diamond = matches!(allocated, Ty::Class(_))
+            && j::ClassType::cast(ty.syntax())
+                .and_then(j::ClassType::segments)
+                .is_some_and(|list| {
+                    list.elements()
+                        .filter_map(item)
+                        .any(|s| s.type_arguments().is_some())
+                });
+        let inferred;
+        let receiver = if diamond {
+            inferred = self.symbols.diamond_arguments(name, target, at)?;
+            &inferred[..]
+        } else {
+            allocated.arguments()
+        };
+        if self.symbols.get(name, at)?.access & (access::ABSTRACT | access::ENUM) != 0 {
+            return Err(error(at, "cannot instantiate abstract type"));
+        }
+        self.code.new_object(name);
+        self.code.emit(Op::Dup);
+        let result = self.construct_as(
+            name,
+            o.arguments(),
+            Inference {
+                receiver,
+                diamond,
+                ..Inference::default()
+            },
+            at,
+        )?;
+        Ok(if diamond { result } else { allocated })
+    }
+
+    fn class_object(&mut self, literal: j::ClassLiteralExpression<'s>) -> Result<Ty> {
+        let ty = self.symbols.class_literal(self.class.unit, literal)?;
+        let class = if ty.kind() == Kind::Ref {
+            self.code
+                .class_literal(ty.class_name().unwrap_or(&ty.descriptor()));
+            ty
+        } else {
+            let wrapper = ty.wrapper().unwrap_or("java/lang/Void");
+            self.code
+                .field(Field::GetStatic, wrapper, "TYPE", "Ljava/lang/Class;");
+            Ty::Class(wrapper.to_owned())
+        };
+        Ok(Ty::Applied("java/lang/Class".into(), vec![class]))
+    }
+
+    pub(super) fn literal(&mut self, lit: j::LiteralExpression<'s>, negative: bool) -> Result<Ty> {
+        let (ty, value) = literals::literal(lit, negative)?;
+        if let Some(v) = value {
+            self.code.constant(literals::constant(&v));
+        } else {
+            self.code.emit(Op::AConstNull);
+        }
+        Ok(ty)
+    }
+
+    pub(super) fn fragment(&mut self, expr: j::Expression<'s>) -> Result<(Ty, Code)> {
+        let outer = std::mem::take(&mut self.code);
+        let ty = self.expr(expr)?;
+        Ok((ty, std::mem::replace(&mut self.code, outer)))
+    }
+
+    pub(super) fn expect(&mut self, mut expr: j::Expression<'s>, target: &Ty) -> Result<()> {
+        use j::Expression as E;
+        while let E::ParenthesizedExpression(p) = expr {
+            expr = p.expression().at(p.syntax())?;
+        }
+        match expr {
+            E::MethodReferenceExpression(reference) => {
+                return self.method_reference(reference, target);
+            }
+            E::LambdaExpression(lambda) => {
+                return self.nested_expression(lambda.syntax(), |body| body.lambda(lambda, target));
+            }
+            E::ConditionalExpression(c)
+                if target.kind() == Kind::Ref
+                    && (functional_operand(expr)
+                        || matches!(
+                            (c.then_expression(), c.else_expression()),
+                            (
+                                Some(E::ObjectCreationExpression(_)),
+                                Some(E::ObjectCreationExpression(_))
+                            )
+                        )) =>
+            {
+                self.nested_expression(c.syntax(), |body| body.conditional(c, Some(target)))?;
+                return Ok(());
+            }
+            _ => {}
+        }
+        let ty = match expr {
+            E::MethodInvocationExpression(m) => self.targeted_call(m, Some(target))?,
+            E::ObjectCreationExpression(o) => {
+                self.nested_expression(o.syntax(), |body| body.create_object(o, Some(target)))?
+            }
+            _ => self.expr(expr)?,
+        };
+        let at = expr.syntax();
+        if !self.symbols.convertible(&ty, target, at)? {
+            let fits = crate::constants::expression(self, expr)?
+                .and_then(|value| crate::constants::assigned(value, target))
+                .is_some();
+            if !fits {
+                return Err(error(at, format!("cannot convert {ty} to {target}")));
+            }
+        }
+        ty.adapt(target, &mut self.code);
+        Ok(())
+    }
+
+    pub(super) fn initializer(&mut self, value: j::VariableInitializer<'s>, ty: &Ty) -> Result<()> {
+        self.initialize_value(value.value().at(value.syntax())?, ty)
+    }
+
+    fn initialize_value(&mut self, value: j::VariableInitializerValue<'s>, ty: &Ty) -> Result<()> {
+        let node = value.syntax();
+        if let Some(array) = j::ArrayInitializer::cast(node) {
+            let Ty::Array(element) = ty else {
+                return Err(error(node, "array initializer requires an array"));
+            };
+            self.array_literal(array, element)
+        } else {
+            self.expect(j::Expression::cast(node).at(node)?, ty)
+        }
+    }
+
+    fn array_literal(&mut self, array: j::ArrayInitializer<'s>, element: &Ty) -> Result<()> {
+        check_array_element(element, array.syntax())?;
+        let values = array
+            .values()
+            .into_iter()
+            .flat_map(j::VariableInitializerList::elements)
+            .filter_map(item);
+        let values = values.collect::<Vec<_>>();
+        self.code.int(
+            i32::try_from(values.len()).map_err(|_| error(array.syntax(), "array too large"))?,
+        );
+        self.code.new_array(&element.descriptor());
+        for (index, value) in (0_i32..).zip(values) {
+            self.code.emit(Op::Dup);
+            self.code.int(index);
+            self.initialize_value(value, element)?;
+            self.code.emit(element.array_ops().1);
+        }
+        Ok(())
+    }
+
+    fn create_array(&mut self, a: j::ArrayCreationExpression<'s>) -> Result<Ty> {
+        let at = a.syntax();
+        let base = j::Type::cast(a.r#type().at(at)?.syntax()).at(at)?;
+        let ty = self.symbols.ty(self.class.unit, base)?;
+        let mut dims = a
+            .dimension_expressions()
+            .into_iter()
+            .flat_map(j::DimExpressionList::elements)
+            .filter_map(item);
+        if let Some(lit) = a.initializer() {
+            if dims.next().is_some() {
+                return Err(error(at, "cannot specify size with initializer"));
+            }
+            let ty = ty.array(dimensions(a.dimensions()), at)?;
+            let Ty::Array(inner) = &ty else {
+                return Err(error(at, "expected array"));
+            };
+            self.array_literal(lit, inner)?;
+            Ok(ty)
+        } else {
+            check_array_element(&ty, at)?;
+            // JLS §15.10.2: evaluate all sizes left to right before
+            // checking for a negative dimension or allocating anything.
+            let mut sizes = 0_u8;
+            for dim in dims {
+                sizes = sizes
+                    .checked_add(1)
+                    .ok_or_else(|| error(at, "array has more than 255 dimensions"))?;
+                self.expect(dim.expression().at(at)?, &Ty::Int)?;
+            }
+            if sizes == 0 {
+                return Err(error(at, "missing array dimension"));
+            }
+            let rank = usize::from(sizes) + dimensions(a.dimensions());
+            let array = ty.array(rank, at)?;
+            self.code.allocate_array(array.descriptor(), sizes);
+            Ok(array)
+        }
+    }
+
+    fn load_this(&mut self, at: Node<'_>) -> Result<()> {
+        if self.before_super {
+            return Err(error(
+                at,
+                "cannot reference this before superclass constructor",
+            ));
+        }
+        if self.is_static() {
+            return Err(error(at, "instance member in static context"));
+        }
+        self.code.load(Kind::Ref, 0);
+        Ok(())
+    }
+
+    /// Postfix chains have no parser depth limit. Collect their selectors
+    /// once, then evaluate the receiver and arguments in source order.
+    pub(super) fn receiver(&mut self, mut expr: j::Expression<'s>) -> Result<Receiver> {
+        use j::Expression as E;
+        let mut chain = Vec::new();
+        loop {
+            let at = expr.syntax();
+            expr = match expr {
+                E::FieldAccessExpression(f) => {
+                    chain.push(Selector::Field(f));
+                    f.receiver().at(at)?
+                }
+                E::MethodInvocationExpression(m) => {
+                    let j::MethodInvocationFormSyntax::QualifiedMethodInvocation(q) =
+                        m.form().at(at)?
+                    else {
+                        break;
+                    };
+                    chain.push(Selector::Call(q));
+                    q.receiver().at(at)?
+                }
+                E::ArrayAccessExpression(a) => {
+                    chain.push(Selector::Index(a));
+                    a.array().at(at)?
+                }
+                _ => break,
+            };
+        }
+        let mut receiver = self.receiver_head(expr, &mut chain)?;
+        for step in chain.into_iter().rev() {
+            receiver = Receiver::Value(match step {
+                Selector::Field(f) => {
+                    let at = f.syntax();
+                    let name = self.class.unit.text(f.name().at(at)?);
+                    let place = self.field_place(&receiver, name, at)?;
+                    self.read(&place, at, false)?
+                }
+                Selector::Call(q) => {
+                    let at = q.syntax();
+                    let name = self
+                        .class
+                        .unit
+                        .text(q.name().at(at)?.element().first_token().at(at)?);
+                    self.method_call(&receiver, name, q.arguments(), q.type_arguments(), None, at)?
+                }
+                Selector::Index(a) => {
+                    let Receiver::Value(array) = receiver else {
+                        return Err(error(a.syntax(), "expected array"));
+                    };
+                    let place = self.index_place(array, a)?;
+                    self.read(&place, a.syntax(), false)?
+                }
+            });
+        }
+        Ok(receiver)
+    }
+
+    fn receiver_head(
+        &mut self,
+        expr: j::Expression<'s>,
+        chain: &mut Vec<Selector<'s>>,
+    ) -> Result<Receiver> {
+        let at = expr.syntax();
+        if let j::Expression::SuperExpression(_) = expr {
+            self.load_this(at)?;
+            return Ok(Receiver::Super);
+        }
+        if let j::Expression::NameExpression(n) = expr {
+            let first = self.class.unit.text(n.identifier().at(at)?);
+            if !self.locals.iter().any(|l| l.name == first)
+                && self
+                    .symbols
+                    .simple_field(self.class.unit, &self.class.name, first, at)?
+                    .is_none()
+            {
+                // A dotted prefix may name a package and member type. Bound
+                // speculative classpath lookups independently of chain length.
+                let mut name = first.to_owned();
+                let mut fields = 0;
+                for step in chain.iter().rev().take(32) {
+                    let Selector::Field(f) = step else { break };
+                    name.push('/');
+                    name.push_str(self.class.unit.text(f.name().at(at)?));
+                    fields += 1;
+                }
+                loop {
+                    if let Some(owner) = self.symbols.resolve(self.class.unit, &name, at)? {
+                        chain.truncate(chain.len() - fields);
+                        return Ok(Receiver::Type(owner));
+                    }
+                    let Some(end) = name.rfind('/') else { break };
+                    name.truncate(end);
+                    fields -= 1;
+                }
+            }
+        }
+        Ok(Receiver::Value(self.expr(expr)?))
+    }
+
+    fn owner<'a>(&'a self, receiver: &'a Receiver, at: Node<'_>) -> Result<&'a str> {
+        match receiver {
+            Receiver::Type(name)
+            | Receiver::Value(Ty::Class(name) | Ty::Applied(name, _) | Ty::Variable(_, name)) => {
+                Ok(name)
+            }
+            Receiver::Implicit => Ok(&self.class.name),
+            Receiver::Super => Ok(&self.class.parent),
+            Receiver::Value(Ty::Array(_) | Ty::Wildcard) => Ok("java/lang/Object"),
+            Receiver::Value(_) => Err(error(at, "cannot dereference this expression")),
+        }
+    }
+
+    fn prepare_receiver(
+        &mut self,
+        receiver: &Receiver,
+        member: &Resolved,
+        at: Node<'_>,
+    ) -> Result<()> {
+        if matches!(receiver, Receiver::Super) && member.member.access & access::ABSTRACT != 0 {
+            return Err(error(at, "cannot invoke an abstract superclass method"));
+        }
+        if member.interface
+            && member.member.access & access::STATIC != 0
+            && member.member.descriptor.starts_with('(')
+            && matches!(receiver, Receiver::Value(_) | Receiver::Super)
+        {
+            return Err(error(
+                at,
+                "static interface method requires a type qualifier",
+            ));
+        }
+        if let Receiver::Value(ty) = receiver
+            && member.member.access & access::PROTECTED != 0
+            && member.member.access & access::STATIC == 0
+            && crate::symbols::package(&member.owner) != self.class.unit.package
+            && !self
+                .symbols
+                .assignable(ty, &Ty::Class(self.class.name.clone()), at)?
+        {
+            return Err(error(
+                at,
+                "protected member requires a receiver of the accessing subclass",
+            ));
+        }
+        match (receiver, member.member.access & access::STATIC != 0) {
+            (Receiver::Implicit, false) => self.load_this(at)?,
+            (Receiver::Type(_), false) => {
+                return Err(error(at, "instance member requires an object"));
+            }
+            (Receiver::Value(_) | Receiver::Super, true) => self.code.emit(Op::Pop),
+            _ => (),
+        }
+        Ok(())
+    }
+
+    fn place(&mut self, expr: j::Expression<'s>) -> Result<Place> {
+        let at = expr.syntax();
+        let (receiver, name) = match expr {
+            j::Expression::NameExpression(n) => {
+                let name = self.class.unit.text(n.identifier().at(at)?);
+                if let Some(i) = self.locals.iter().rposition(|l| l.name == name) {
+                    return Ok(Place::Local(i));
+                }
+                if let Some(info) = &self.class.anonymous
+                    && let Some(capture) = info.captures.iter().find(|c| c.name == name)
+                {
+                    self.load_this(at)?;
+                    let field = capture.resolved(&self.class.name);
+                    let ty = self.symbols.field_type(&field, None, at)?;
+                    return Ok(Place::Field(field, ty));
+                }
+                (Receiver::Implicit, name)
+            }
+            j::Expression::FieldAccessExpression(f) => {
+                let receiver = self.receiver(f.receiver().at(at)?)?;
+                let name = self.class.unit.text(f.name().at(at)?);
+                (receiver, name)
+            }
+            j::Expression::ArrayAccessExpression(a) => {
+                let array = self.expr(a.array().at(at)?)?;
+                return self.index_place(array, a);
+            }
+            _ => return Err(error(at, "expected an assignable variable")),
+        };
+        self.field_place(&receiver, name, at)
+    }
+
+    fn index_place(&mut self, array: Ty, a: j::ArrayAccessExpression<'s>) -> Result<Place> {
+        let at = a.syntax();
+        if let Some(j::Expression::ArrayCreationExpression(new)) = a.array()
+            && new.initializer().is_none()
+        {
+            return Err(error(
+                at,
+                "sized array dimension cannot follow unsized dimensions",
+            ));
+        }
+        let Ty::Array(element) = array else {
+            return Err(error(at, "expected array"));
+        };
+        self.expect(a.index().at(at)?, &Ty::Int)?;
+        Ok(Place::Element(*element))
+    }
+
+    fn this_type(&self) -> Ty {
+        let args = self.symbols.implicit_arguments(&self.class.name);
+        if args.is_empty() {
+            Ty::Class(self.class.name.clone())
+        } else {
+            Ty::Applied(self.class.name.clone(), args)
+        }
+    }
+
+    fn field_place(&mut self, receiver: &Receiver, name: &str, at: Node<'_>) -> Result<Place> {
+        if matches!(receiver, Receiver::Value(Ty::Array(_))) && name == "length" {
+            return Ok(Place::Length);
+        }
+        let owner = self.owner(receiver, at)?.to_owned();
+        let mut member = if matches!(receiver, Receiver::Implicit) {
+            self.symbols
+                .simple_field(self.class.unit, &self.class.name, name, at)?
+        } else {
+            self.symbols.field(&self.class.name, &owner, name, at)?
+        }
+        .ok_or_else(|| error(at, format!("cannot resolve variable {name}")))?;
+        self.prepare_receiver(receiver, &member, at)?;
+        let implicit;
+        let source =
+            if member.member.signature.is_none() || member.member.access & access::STATIC != 0 {
+                None
+            } else {
+                match receiver {
+                    Receiver::Implicit | Receiver::Super => {
+                        implicit = self.this_type();
+                        Some(&implicit)
+                    }
+                    Receiver::Value(ty) => Some(ty),
+                    Receiver::Type(_) => None,
+                }
+            };
+        let ty = self.symbols.field_type(&member, source, at)?;
+        if !matches!(receiver, Receiver::Implicit) || member.member.access & access::STATIC == 0 {
+            member.qualify(self.symbols, &self.class.name, &owner, at)?;
+        }
+        Ok(Place::Field(member, ty))
+    }
+
+    fn place_type(&self, p: &Place) -> Ty {
+        match p {
+            Place::Local(i) => self.locals[*i].ty.clone(),
+            Place::Field(_, ty) | Place::Element(ty) => ty.clone(),
+            Place::Length => Ty::Int,
+        }
+    }
+
+    fn read(&mut self, p: &Place, at: Node<'_>, retain: bool) -> Result<Ty> {
+        let ty = self.place_type(p).read_type();
+        match p {
+            Place::Local(i) => {
+                let l = &self.locals[*i];
+                if l.assigned != Assignment::Always {
+                    return Err(error(at, format!("{} might not be initialized", l.name)));
+                }
+                self.code.load(ty.kind(), l.slot);
+            }
+            Place::Field(r, _) => {
+                let is_static = r.member.access & access::STATIC != 0;
+                if let Some(static_init) = self.initializing
+                    && j::NameExpression::cast(at).is_some()
+                    && self.class.forward_read(&r.member.name, at, static_init)
+                {
+                    return Err(error(at, "illegal forward reference"));
+                }
+                if r.owner == self.class.name
+                    && r.member.access & access::FINAL != 0
+                    && self_reference(at)
+                {
+                    // Component fields are assigned after the compact constructor body.
+                    if !is_static
+                        && j::CompactConstructorDeclaration::cast(self.method.node).is_some()
+                    {
+                        return Err(error(at, "record component is not initialized"));
+                    }
+                    self.finals.read(&r.member.name, at)?;
+                }
+                if retain && !is_static {
+                    self.code.emit(Op::Dup);
+                }
+                if let Some(v) = &r.member.constant
+                    && is_static
+                {
+                    self.code.constant(literals::constant(v));
+                } else {
+                    self.code.field(
+                        if is_static {
+                            Field::GetStatic
+                        } else {
+                            Field::GetField
+                        },
+                        &r.owner,
+                        &r.member.name,
+                        &r.member.descriptor,
+                    );
+                    if r.member.signature.is_some()
+                        && ty.kind() == Kind::Ref
+                        && ty.descriptor() != r.member.descriptor
+                    {
+                        self.code
+                            .checkcast(ty.class_name().unwrap_or(&ty.descriptor()));
+                    }
+                }
+            }
+            Place::Element(t) => {
+                if retain {
+                    self.code.emit(Op::Dup2);
+                }
+                self.code.emit(t.array_ops().0);
+            }
+            Place::Length => self.code.emit(Op::ArrayLength),
+        }
+        Ok(ty)
+    }
+
+    fn duplicate(&mut self, p: &Place, ty: &Ty) {
+        let depth = match p {
+            Place::Element(_) => 2,
+            Place::Field(r, _) if r.member.access & access::STATIC == 0 => 1,
+            _ => 0,
+        };
+        self.code.emit(match (depth, ty.wide()) {
+            (2, true) => Op::Dup2X2,
+            (2, false) => Op::DupX2,
+            (1, true) => Op::Dup2X1,
+            (1, false) => Op::DupX1,
+            (_, true) => Op::Dup2,
+            (_, false) => Op::Dup,
+        });
+    }
+
+    fn write(&mut self, p: &Place, ty: &Ty, at: Node<'_>, keep: bool) -> Result<()> {
+        if keep {
+            self.duplicate(p, ty);
+        }
+        match p {
+            Place::Local(i) => {
+                let l = &mut self.locals[*i];
+                if l.is_final && l.assigned != Assignment::Never {
+                    return Err(error(
+                        at,
+                        format!("cannot assign to final variable {}", l.name),
+                    ));
+                }
+                self.code.store(ty.kind(), l.slot);
+                l.reassigned |= l.assigned != Assignment::Never;
+                l.assigned = Assignment::Always;
+                self.control.wrote(self.finals.assigned.len() + i);
+            }
+            Place::Field(r, _) => {
+                let is_static = r.member.access & access::STATIC != 0;
+                if r.member.access & access::FINAL != 0 {
+                    if r.owner != self.class.name || !self_reference(at) {
+                        return Err(error(at, "cannot assign to final field"));
+                    }
+                    let index = self.finals.write(&r.member.name, at)?;
+                    self.control.wrote(index);
+                }
+                self.code.field(
+                    if is_static {
+                        Field::PutStatic
+                    } else {
+                        Field::PutField
+                    },
+                    &r.owner,
+                    &r.member.name,
+                    &r.member.descriptor,
+                );
+            }
+            Place::Element(t) => self.code.emit(t.array_ops().1),
+            Place::Length => return Err(error(at, "array length is final")),
+        }
+        Ok(())
+    }
+
+    fn increment(&mut self, operand: j::Expression<'s>, op: &str, prefix: bool) -> Result<Ty> {
+        let at = operand.syntax();
+        let place = self.place(operand)?;
+        let ty = self.read(&place, at, true)?;
+        let unboxed = ty.primitive();
+        let numeric = unboxed.as_ref().unwrap_or(&ty);
+        if !numeric.numeric() {
+            return Err(error(at, "increment requires a numeric variable"));
+        }
+        if !prefix {
+            self.duplicate(&place, &ty);
+        }
+        let mut one = Code::new();
+        one.int(1);
+        let result = self.combine(&ty, if op == "++" { "+" } else { "-" }, &Ty::Int, one, at)?;
+        // JLS §15.14.2 narrows before boxing, even for Byte and Character.
+        self.cast(&result, numeric, at)?;
+        numeric.adapt(&ty, &mut self.code);
+        self.write(&place, &ty, at, prefix)?;
+        Ok(ty)
+    }
+
+    fn invoke(&mut self, m: j::MethodInvocationExpression<'s>) -> Result<Ty> {
+        self.call(m, None)
+    }
+
+    fn targeted_call(
+        &mut self,
+        m: j::MethodInvocationExpression<'s>,
+        target: Option<&Ty>,
+    ) -> Result<Ty> {
+        self.nested_expression(m.syntax(), |body| body.call(m, target))
+    }
+
+    fn call(&mut self, m: j::MethodInvocationExpression<'s>, target: Option<&Ty>) -> Result<Ty> {
+        let at = m.syntax();
+        let (receiver, name, args, explicit) = match m.form().at(at)? {
+            j::MethodInvocationFormSyntax::QualifiedMethodInvocation(q) => (
+                self.receiver(q.receiver().at(at)?)?,
+                q.name().at(at)?.element(),
+                q.arguments(),
+                q.type_arguments(),
+            ),
+            j::MethodInvocationFormSyntax::UnqualifiedMethodInvocation(u) => (
+                Receiver::Implicit,
+                u.name().at(at)?.element(),
+                u.arguments(),
+                u.type_arguments(),
+            ),
+            j::MethodInvocationFormSyntax::Bogus(_) => return Err(feature(at)),
+        };
+        let name = self.class.unit.text(name.first_token().at(at)?);
+        if matches!(receiver, Receiver::Implicit)
+            && let Some(owner) =
+                self.symbols
+                    .imported_method(self.class.unit, &self.class.name, name, at)?
+        {
+            return self.method_call(&Receiver::Type(owner), name, args, explicit, target, at);
+        }
+        self.method_call(&receiver, name, args, explicit, target, at)
+    }
+
+    fn method_call(
+        &mut self,
+        receiver: &Receiver,
+        name: &str,
+        args: Option<j::ArgumentList<'s>>,
+        explicit: Option<j::TypeArgumentList<'s>>,
+        target: Option<&Ty>,
+        at: Node<'s>,
+    ) -> Result<Ty> {
+        let owner = self.owner(receiver, at)?.to_owned();
+        let implicit;
+        let type_args = match receiver {
+            Receiver::Implicit => {
+                implicit = self.symbols.implicit_arguments(&owner);
+                &implicit[..]
+            }
+            Receiver::Value(Ty::Variable(name, _)) => {
+                implicit = self.symbols.bound_arguments(self.class.unit, name, at)?;
+                &implicit[..]
+            }
+            Receiver::Value(t) => t.arguments(),
+            _ => &[],
+        };
+        let explicit = self
+            .symbols
+            .invocation_types(self.class.unit, explicit, at)?;
+        let site = Inference {
+            receiver: type_args,
+            target,
+            explicit: &explicit,
+            diamond: false,
+        };
+        let (mut method, arguments, ret) = self.arguments(&owner, name, args, site, at)?;
+        self.prepare_receiver(receiver, &method, at)?;
+        method.qualify(self.symbols, &self.class.name, &owner, at)?;
+        self.code.append(arguments);
+        let kind = match (method.member.access & access::STATIC != 0, method.interface) {
+            (true, true) => Invoke::StaticInterface,
+            (true, false) => Invoke::Static,
+            (false, true) => Invoke::Interface,
+            (false, false) if matches!(receiver, Receiver::Super) => Invoke::Special,
+            _ => Invoke::Virtual,
+        };
+        self.code
+            .invoke(kind, &method.owner, name, &method.member.descriptor);
+        if ret.kind() == Kind::Ref
+            && !method
+                .member
+                .descriptor
+                .ends_with(&format!("){}", ret.descriptor()))
+        {
+            self.code
+                .checkcast(ret.class_name().unwrap_or(&ret.descriptor()));
+        }
+        Ok(ret)
+    }
+
+    pub(super) fn construct(
+        &mut self,
+        owner: &str,
+        args: Option<j::ArgumentList<'s>>,
+        at: Node<'_>,
+    ) -> Result<()> {
+        let receiver = if owner == "java/lang/Object" {
+            Vec::new()
+        } else {
+            let implicit = self.symbols.implicit_arguments(&self.class.name);
+            if owner == self.class.name {
+                implicit
+            } else {
+                self.symbols.supertype_arguments(
+                    &Ty::Applied(self.class.name.clone(), implicit),
+                    owner,
+                    at,
+                )?
+            }
+        };
+        self.construct_as(
+            owner,
+            args,
+            Inference {
+                receiver: &receiver,
+                ..Inference::default()
+            },
+            at,
+        )?;
+        Ok(())
+    }
+
+    fn construct_as(
+        &mut self,
+        owner: &str,
+        args: Option<j::ArgumentList<'s>>,
+        site: Inference<'_>,
+        at: Node<'_>,
+    ) -> Result<Ty> {
+        let (method, arguments, result) = self.arguments(owner, "<init>", args, site, at)?;
+        if method.member.access & access::PROTECTED != 0
+            && crate::symbols::package(owner) != self.class.unit.package
+            && at != self.method.node
+        {
+            return Err(error(at, "protected constructor cannot be called here"));
+        }
+        if at == self.method.node && owner == self.class.name && self.method.member.name == "<init>"
+        {
+            self.method
+                .delegates_to
+                .set(method.member.descriptor.clone())
+                .map_err(|_| error(at, "multiple constructor invocations"))?;
+        }
+        self.code.append(arguments);
+        let descriptor = if owner == self.class.name && self.class.header.flags & access::ENUM != 0
+        {
+            crate::enums::descriptor(&method.member.descriptor)
+        } else {
+            method.member.descriptor
+        };
+        self.code
+            .invoke(Invoke::Special, owner, "<init>", &descriptor);
+        Ok(result)
+    }
+
+    fn arguments(
+        &mut self,
+        owner: &str,
+        name: &str,
+        args: Option<j::ArgumentList<'s>>,
+        site: Inference<'_>,
+        at: Node<'_>,
+    ) -> Result<(Resolved, Code, Ty)> {
+        let expressions: Vec<_> = args
+            .and_then(j::ArgumentList::arguments)
+            .into_iter()
+            .flat_map(j::ExpressionList::elements)
+            .filter_map(item)
+            .collect();
+        let mut types = Vec::with_capacity(expressions.len());
+        let mut fragments = Vec::with_capacity(expressions.len());
+        for (i, &arg) in expressions.iter().enumerate() {
+            let (ty, code) = if functional_operand(arg) {
+                let target = self
+                    .symbols
+                    .argument_target(owner, name, expressions.len(), i, site, at)?
+                    .ok_or_else(|| unsupported(at, "ambiguous functional argument target"))?;
+                let outer = std::mem::take(&mut self.code);
+                self.expect(arg, &target)?;
+                (target, std::mem::replace(&mut self.code, outer))
+            } else if matches!(
+                arg,
+                j::Expression::MethodInvocationExpression(_)
+                    | j::Expression::ObjectCreationExpression(_)
+            ) && let Some(target) =
+                self.symbols
+                    .argument_target(owner, name, expressions.len(), i, site, at)?
+                && !matches!(&target,Ty::Class(c) if c=="java/lang/Object")
+            {
+                let outer = std::mem::take(&mut self.code);
+                let ty = match arg {
+                    j::Expression::MethodInvocationExpression(nested) => {
+                        self.targeted_call(nested, Some(&target))?
+                    }
+                    j::Expression::ObjectCreationExpression(o) => self
+                        .nested_expression(o.syntax(), |body| {
+                            body.create_object(o, Some(&target))
+                        })?,
+                    _ => return Err(feature(at)),
+                };
+                (ty, std::mem::replace(&mut self.code, outer))
+            } else {
+                self.fragment(arg)?
+            };
+            types.push(ty);
+            fragments.push(code);
+        }
+        let mut call = self
+            .symbols
+            .method(&self.class.name, owner, name, &types, at)?;
+        let thrown = self
+            .symbols
+            .specialize_call(owner, &mut call, site, &types, at)?;
+        let crate::symbols::Call {
+            method,
+            params,
+            ret,
+            spread,
+        } = call;
+        if thrown.is_empty() {
+            for exception in &method.member.exceptions {
+                self.check_throw(&Ty::Class(exception.clone()), at)?;
+            }
+        } else {
+            for exception in thrown {
+                self.check_throw(&exception, at)?;
+            }
+        }
+        let mut code = Code::new();
+        let fixed = spread.as_ref().map_or(types.len(), |(start, _)| *start);
+        let mut values = fragments.into_iter().zip(types).zip(params);
+        for ((fragment, from), to) in values.by_ref().take(fixed) {
+            code.append(fragment);
+            from.adapt(&to, &mut code);
+        }
+        if let Some((_, component)) = spread {
+            let length =
+                i32::try_from(values.len()).map_err(|_| error(at, "too many arguments"))?;
+            code.int(length);
+            code.new_array(&component.descriptor());
+            for (i, ((fragment, from), to)) in (0..length).zip(values) {
+                code.emit(Op::Dup);
+                code.int(i);
+                code.append(fragment);
+                from.adapt(&to, &mut code);
+                code.emit(component.array_ops().1);
+            }
+        }
+        Ok((method, code, ret))
+    }
+}
+
+/// Array creation requires a reifiable component type (JLS §§4.7, 15.10).
+fn check_array_element(mut element: &Ty, at: Node<'_>) -> Result<()> {
+    while let Ty::Array(inner) = element {
+        element = inner;
+    }
+    if matches!(element, Ty::Variable(..))
+        || element
+            .arguments()
+            .iter()
+            .any(|arg| !matches!(arg, Ty::Wildcard))
+    {
+        return Err(error(at, "generic array creation"));
+    }
+    Ok(())
+}
+
+fn self_reference(at: Node<'_>) -> bool {
+    let mut receiver =
+        j::FieldAccessExpression::cast(at).and_then(j::FieldAccessExpression::receiver);
+    while let Some(j::Expression::ParenthesizedExpression(p)) = receiver {
+        receiver = p.expression();
+    }
+    j::NameExpression::cast(at).is_some()
+        || matches!(receiver, Some(j::Expression::ThisExpression(_)))
+}
+
+// Functional expressions require a target type before they can be lowered.
+// Parentheses and either arm of a reference conditional propagate that type.
+fn functional_operand(expr: j::Expression<'_>) -> bool {
+    use j::Expression as E;
+    match expr {
+        E::LambdaExpression(_) | E::MethodReferenceExpression(_) => true,
+        E::ParenthesizedExpression(p) => p.expression().is_some_and(functional_operand),
+        E::ConditionalExpression(c) => {
+            c.then_expression().is_some_and(functional_operand)
+                || c.else_expression().is_some_and(functional_operand)
+        }
+        _ => false,
+    }
+}

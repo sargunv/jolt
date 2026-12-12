@@ -32,6 +32,7 @@ jobs:
         run: MISE_NO_HOOKS=1 mise install --force rust
       - run: mise run check
       - run: mise run test
+      - run: mise run compiler:oracle --suite local
       - name: Test documentation and live Java examples
         env:
           VITEPRESS_BASE: /${{ github.event.repository.name }}/

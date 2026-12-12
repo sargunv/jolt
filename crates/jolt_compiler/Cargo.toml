@@ -1,0 +1,16 @@
+[package]
+name = "jolt_compiler"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+jolt_classfile = { path = "../jolt_classfile" }
+jolt_classpath = { path = "../jolt_classpath" }
+jolt_java_syntax = { path = "../jolt_java_syntax" }
+jolt_syntax = { path = "../jolt_syntax" }
+
+[lints]
+workspace = true

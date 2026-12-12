@@ -15,6 +15,7 @@ use unicode_general_category::{GeneralCategory, get_general_category};
 
 pub(crate) use diagnostics::JavaLexDiagnosticCode;
 pub(crate) use unicode::{NormalizedJavaSource, normalize_unicode_escapes};
+pub use unicode::{lexical_text, literal_utf16};
 
 pub(crate) fn lexical_text_is(text: &str, expected: &str) -> bool {
     normalize_unicode_escapes(text).source() == expected

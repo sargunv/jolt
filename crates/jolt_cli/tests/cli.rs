@@ -463,3 +463,47 @@ fn config_schemas() {
     insta::assert_snapshot!(project.run(&["config", "schema"], ""));
     insta::assert_snapshot!(project.run(&["config", "schema", "--dprint"], ""));
 }
+
+#[test]
+fn compile_diagnostics_do_not_write_partial_batches() {
+    let project = Project::new(&[
+        ("First.java", "class First { int x = 1; }"),
+        (
+            "Second.java",
+            "class Second {\r  int x = /*🚀*/ missing;\r}",
+        ),
+    ]);
+    let args = ["compile", "-d", "out", "First.java", "Second.java"];
+    insta::assert_snapshot!(project.run(&args, ""));
+    assert!(!project.dir.path().join("out").exists());
+}
+
+#[test]
+fn compile_package_without_java_on_path() {
+    let project = Project::new(&[
+        (
+            "Main.java",
+            "package p; class Main { int value() { return Answer.get(); } }",
+        ),
+        (
+            "Answer.java",
+            "package p; class Answer { static int get() { return 42; } }",
+        ),
+    ]);
+    let output = Command::new(env!("CARGO_BIN_EXE_jolt"))
+        .env("PATH", "")
+        .current_dir(project.dir.path())
+        .args(["compile", "-d", "out", "Main.java", "Answer.java"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for name in ["Main", "Answer"] {
+        let bytes = fs::read(project.dir.path().join(format!("out/p/{name}.class"))).unwrap();
+        // JVMS §4.1, Java SE 25.
+        assert_eq!(&bytes[..8], b"\xca\xfe\xba\xbe\0\0\0\x45");
+    }
+}

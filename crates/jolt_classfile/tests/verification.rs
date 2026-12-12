@@ -1,0 +1,344 @@
+//! The JDK verifies *and* runs these synthetic instruction streams. The Rust
+//! checks catch malformed producer input before any class file escapes.
+
+use std::{fs, process::Command};
+
+use jolt_classfile::{Class, Code, Condition, Constant, Field, Invoke, Kind, Op, access};
+
+const PUBLIC_STATIC: u16 = access::PUBLIC | access::STATIC;
+
+fn class() -> Class {
+    Class::new(access::PUBLIC | access::SUPER, "Probe", "java/lang/Object")
+}
+
+fn output(code: &mut Code) {
+    code.field(
+        Field::GetStatic,
+        "java/lang/System",
+        "out",
+        "Ljava/io/PrintStream;",
+    );
+}
+
+fn println(code: &mut Code, descriptor: &str) {
+    code.invoke(
+        Invoke::Virtual,
+        "java/io/PrintStream",
+        "println",
+        descriptor,
+    );
+}
+
+fn wide_locals() -> Code {
+    let mut code = Code::new();
+    let head = code.label();
+    let done = code.label();
+    code.line(3);
+    code.constant(Constant::Long(0));
+    code.store(Kind::Long, 1);
+    code.int(-500);
+    code.store(Kind::Int, 300);
+    code.iinc(300, 500);
+    code.line(4);
+    code.bind(head);
+    code.load(Kind::Int, 300);
+    code.load(Kind::Int, 0);
+    code.jump(Condition::IntGe, done);
+    code.load(Kind::Long, 1);
+    code.load(Kind::Int, 300);
+    code.emit(Op::I2L);
+    code.emit(Op::LAdd);
+    code.store(Kind::Long, 1);
+    code.iinc(300, 1);
+    code.goto(head);
+    code.bind(done);
+    code.line(5);
+    code.load(Kind::Long, 1);
+    code.return_value(Kind::Long);
+    code
+}
+
+fn wide_jumps() -> Code {
+    let mut code = Code::new();
+    let head = code.label();
+    let done = code.label();
+    code.bind(head);
+    code.load(Kind::Int, 0);
+    code.jump(Condition::Le, done);
+    for _ in 0..33_000 {
+        code.emit(Op::Nop);
+    }
+    code.iinc(0, -1);
+    code.goto(head);
+    code.bind(done);
+    code.load(Kind::Int, 0);
+    code.return_value(Kind::Int);
+    code
+}
+
+fn construct_string() -> Code {
+    let mut code = Code::new();
+    let zero = code.label();
+    let init = code.label();
+    code.new_object("java/lang/String");
+    code.emit(Op::Dup);
+    code.load(Kind::Ref, 0);
+    code.emit(Op::ArrayLength);
+    code.jump(Condition::Eq, zero);
+    code.load(Kind::Ref, 0);
+    code.int(0);
+    code.emit(Op::AALoad);
+    code.goto(init);
+    code.bind(zero);
+    code.string("a\0β中🚀");
+    code.bind(init);
+    code.invoke(
+        Invoke::Special,
+        "java/lang/String",
+        "<init>",
+        "(Ljava/lang/String;)V",
+    );
+    code
+}
+
+fn main_method() -> Code {
+    let mut code = Code::new();
+    let entry = code.label();
+    code.goto(entry);
+    // Dead instructions must not generate verifier-visible blocks.
+    code.emit(Op::Pop);
+    code.bind(entry);
+    output(&mut code);
+    code.append(construct_string());
+    println(&mut code, "(Ljava/lang/String;)V");
+
+    output(&mut code);
+    code.constant(Constant::Utf16(vec![0xd800]));
+    code.int(0);
+    code.invoke(Invoke::Virtual, "java/lang/String", "charAt", "(I)C");
+    println(&mut code, "(I)V");
+
+    output(&mut code);
+    code.int(10);
+    code.invoke(Invoke::Static, "Probe", "sum", "(I)J");
+    println(&mut code, "(J)V");
+
+    output(&mut code);
+    code.int(2);
+    code.invoke(Invoke::Static, "Probe", "far", "(I)I");
+    println(&mut code, "(I)V");
+
+    output(&mut code);
+    code.int(1);
+    code.new_array("J");
+    code.int(0);
+    code.field(Field::GetStatic, "Probe", "MODULUS", "J");
+    code.emit(Op::Dup2X2);
+    code.emit(Op::LAStore);
+    println(&mut code, "(J)V");
+
+    output(&mut code);
+    code.constant(Constant::Double(-0.0));
+    println(&mut code, "(D)V");
+
+    output(&mut code);
+    code.invoke(
+        Invoke::StaticInterface,
+        "java/util/List",
+        "of",
+        "()Ljava/util/List;",
+    );
+    code.invoke(Invoke::Interface, "java/util/List", "size", "()I");
+    println(&mut code, "(I)V");
+    code.return_value(Kind::Void);
+    code
+}
+
+#[test]
+fn java_25_verifier_and_runtime() {
+    let mut class = class();
+    class.source_file("Probe.java");
+    class.field(
+        PUBLIC_STATIC | access::FINAL,
+        "MODULUS",
+        "J",
+        Some(Constant::Long(1_000_000_007)),
+    );
+    class.method(PUBLIC_STATIC, "sum", "(I)J", Some(wide_locals()));
+    class.method(PUBLIC_STATIC, "far", "(I)I", Some(wide_jumps()));
+    class.method(
+        PUBLIC_STATIC,
+        "main",
+        "([Ljava/lang/String;)V",
+        Some(main_method()),
+    );
+    assert_eq!(
+        verify_and_run(class),
+        "a\0β中🚀\n55296\n45\n0\n1000000007\n-0.0\n0\n"
+    );
+}
+
+fn verify_and_run(class: Class) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("Probe.class"), class.finish().unwrap()).unwrap();
+    let run = Command::new("java")
+        .args(["-Xverify:all", "-cp"])
+        .arg(dir.path())
+        .arg("Probe")
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    String::from_utf8(run.stdout).unwrap().replace("\r\n", "\n")
+}
+
+fn reject(build: impl FnOnce(&mut Code), message: &str) {
+    let mut code = Code::new();
+    build(&mut code);
+    let mut class = class();
+    class.method(PUBLIC_STATIC, "m", "()V", Some(code));
+    let error = class.finish().unwrap_err();
+    assert!(error.contains(message), "{error}");
+}
+
+#[test]
+fn reject_invalid_control_flow() {
+    reject(
+        |c| {
+            let missing = c.label();
+            c.goto(missing);
+        },
+        "missing instruction",
+    );
+    reject(|c| c.int(1), "falls off");
+    reject(|c| c.emit(Op::Pop), "underflow");
+    reject(
+        |c| {
+            c.constant(Constant::Long(0));
+            c.emit(Op::Dup);
+        },
+        "category-two",
+    );
+    reject(
+        |c| {
+            let end = c.label();
+            c.int(1);
+            c.jump(Condition::Eq, end);
+            c.int(2);
+            c.bind(end);
+            c.return_value(Kind::Void);
+        },
+        "inconsistent stack",
+    );
+    reject(
+        |c| {
+            let end = c.label();
+            c.int(1);
+            c.jump(Condition::Eq, end);
+            c.int(2);
+            c.store(Kind::Int, 0);
+            c.bind(end);
+            c.load(Kind::Int, 0);
+            c.return_value(Kind::Void);
+        },
+        "not initialized",
+    );
+}
+
+#[test]
+fn check_limits_in_encoded_units() {
+    reject(
+        |c| {
+            c.string(&"🦀".repeat(11_000));
+            c.emit(Op::Pop);
+            c.return_value(Kind::Void);
+        },
+        "UTF-8 constant",
+    );
+    reject(
+        |c| {
+            c.int(0);
+            c.store(Kind::Int, u16::MAX);
+            c.return_value(Kind::Void);
+        },
+        "too many local variables",
+    );
+    reject(
+        |c| {
+            for _ in 0..17_000 {
+                c.int(2048);
+                c.emit(Op::Pop);
+            }
+            c.return_value(Kind::Void);
+        },
+        "method code exceeds",
+    );
+}
+
+fn guarded_division() -> Code {
+    // Exercise a non-empty incoming local, a changed local, a typed
+    // handler and a catch-all, then relocate all their labels together.
+    let mut fragment = Code::new();
+    let start = fragment.label();
+    let end = fragment.label();
+    let arithmetic = fragment.label();
+    let any = fragment.label();
+    let divide = fragment.label();
+    fragment.bind(start);
+    fragment.load(Kind::Int, 0);
+    fragment.jump(Condition::Ge, divide);
+    fragment.emit(Op::AConstNull);
+    fragment.emit(Op::AThrow);
+    fragment.bind(divide);
+    fragment.int(3);
+    fragment.store(Kind::Int, 1);
+    fragment.int(120);
+    fragment.load(Kind::Int, 0);
+    fragment.emit(Op::IDiv);
+    fragment.bind(end);
+    fragment.return_value(Kind::Int);
+    fragment.bind(arithmetic);
+    fragment.store(Kind::Ref, 2);
+    fragment.load(Kind::Int, 0);
+    fragment.return_value(Kind::Int);
+    fragment.bind(any);
+    fragment.emit(Op::Pop);
+    fragment.int(-1);
+    fragment.return_value(Kind::Int);
+    fragment.catch(
+        start,
+        end,
+        arithmetic,
+        Some("java/lang/ArithmeticException"),
+    );
+    fragment.catch(start, end, any, None);
+    let mut code = Code::new();
+    let entry = code.label();
+    code.bind(entry);
+    code.string("overwritten");
+    code.store(Kind::Ref, 1);
+    code.append(fragment);
+    code
+}
+
+#[test]
+fn verified_exception_handlers_are_ordered() {
+    let mut class = class();
+    class.method(PUBLIC_STATIC, "divide", "(I)I", Some(guarded_division()));
+    let mut code = Code::new();
+    let empty = code.label();
+    code.bind(empty);
+    code.catch(empty, empty, empty, None);
+    for arg in [10, 0, -1] {
+        output(&mut code);
+        code.int(arg);
+        code.invoke(Invoke::Static, "Probe", "divide", "(I)I");
+        println(&mut code, "(I)V");
+    }
+    code.return_value(Kind::Void);
+    class.method(PUBLIC_STATIC, "main", "([Ljava/lang/String;)V", Some(code));
+    assert_eq!(verify_and_run(class), "12\n0\n-1\n");
+}

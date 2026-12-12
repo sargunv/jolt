@@ -1,0 +1,102 @@
+# Experimental Java compiler
+
+`jolt compile` reads UTF-8 Java sources and produces Java 25 class files. It
+uses the same parser as the formatter. Compilation runs in Rust and reads
+platform classes directly from a local JDK 25 installation. Only running the
+program requires starting a JVM.
+
+This compiler implements a subset of Java. Use javac as the authority for
+production builds. Jolt can still reject valid programs, accept invalid ones, or
+emit code that behaves differently.
+
+## Compile a program
+
+Save this as `Main.java`.
+
+```java
+package demo;
+
+public class Main {
+  public static void main(String[] args) {
+    System.out.println("Hello, " + String.join(" ", args));
+  }
+}
+```
+
+From a checkout with the pinned toolchain installed, run these commands.
+
+```sh
+mise run jolt compile -d out Main.java
+mise exec -- java -Xverify:all -cp out demo.Main Java
+```
+
+The compiler writes `out/demo/Main.class`. The second command prints
+`Hello, Java`. The CLI uses `JAVA_HOME` unless you pass `--java-home DIR`. Pass
+every source file in the batch as an argument. Use `--classpath` for directories
+and JARs, separated by `:` on Unix or `;` on Windows.
+
+The first source diagnostic gives the file, one-based line, and one-based UTF-16
+column. The CLI exits with status 1 for a source error or an explicit
+`unsupported` diagnostic, 2 for an invocation or I/O failure, and 0 on success.
+A source diagnostic leaves the output directory untouched. Existing class files
+remain there, so use a clean directory when checking a build. An I/O failure
+during writing can leave partial output.
+
+## How a batch compiles
+
+1. **Parse.** `jolt_compiler::compile` keeps the source and parse buffers alive
+   for the batch. Large batches use up to eight workers for file reads and
+   parsing. Diagnostics stay in input order within each phase. The compiler
+   rejects parser diagnostics and recovered syntax. Names borrow their source
+   spelling unless Unicode translation or Java's identifier comparison rules
+   change it.
+2. **Enter declarations.** Register every source type before resolving member
+   types. This lets the first file refer to the last. Source and binary symbols
+   share the same member representation. `jolt_classpath` looks up platform
+   types in the JDK runtime image or JMODs, then searches class directories and
+   JARs in order. Each classpath instance caches hits and misses. Create a fresh
+   instance after changing a dependency.
+3. **Check declarations.** Resolve bounds, inheritance, overrides and
+   declaration annotations. Evaluate constant fields across the batch so a
+   client can inline a constant from a later file. Generate bridge methods where
+   callers use a different erased descriptor from the implementation.
+4. **Check bodies and generate instructions.** Expression attribution determines
+   types and emits symbolic JVM instructions. Local flow tracks definite
+   assignment, reachability and pattern bindings. Argument fragments preserve
+   evaluation order while overload resolution chooses conversions. Generic
+   signatures describe source types. Descriptors describe the types used at JVM
+   linkage.
+5. **Assemble.** `jolt_classfile` owns each constant pool and encodes modified
+   UTF-8, including isolated surrogate code units. It resolves branch targets,
+   propagates stack and local types through the control flow graph, and writes
+   stack maps, exception tables and class metadata. The CLI starts writing only
+   after every class has assembled successfully.
+
+## Coverage and limits
+
+The oracle exercises packages, inheritance, overloaded calls, generics, arrays,
+boxing, varargs, annotations, records, enums, lambdas, method references,
+anonymous classes, loops, switches, synchronized blocks and exception handling.
+Generic records support implicit and compact constructors. Explicit canonical
+constructors and annotated components are unsupported. Other gaps include module
+declarations, annotation processing, sealed hierarchies, non-static member
+classes, pattern switches, type-use annotations, and parts of generic inference,
+overload resolution and flow analysis. Very deep expressions can reach an
+explicit nesting limit. There is no fallback compiler.
+
+## Verification and measurement
+
+`mise run compiler:oracle --suite local` runs the local differential suite. The
+harness compiles the same sources with the pinned javac and with Jolt in
+separate directories, verifies generated classes on the JVM, and compares class
+metadata. It compares output bytes for local test programs, including clients
+compiled against each compiler's output. Invalid inputs must fail at the
+expected source location without writing classes.
+
+`mise run compiler:oracle --suite all --count 512` includes pinned third-party
+sources. The harness verifies imported classes without executing their
+application code. `mise run compiler:bench --library slf4j` times clean builds
+of the SLF4J API. It reports fresh CLI processes and warmed API calls for both
+compilers. The
+[compiler harness guide](https://github.com/sargunv/jolt/tree/main/tools/compiler)
+describes the measurements, the Spring sweep and how to reproduce failures.

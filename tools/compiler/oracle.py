@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Differentially compile, verify, inspect and run Java 25 programs."""
+
+import argparse
+import difflib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from fnmatch import fnmatchcase
+from pathlib import Path
+
+from adversarial_cases import adversarial
+from integration_cases import integration
+from literal_cases import literal_cases
+from cases import (
+    LIBRARY,
+    ROOT,
+    Case,
+    core,
+    frontier,
+    library,
+    semantics,
+    spring,
+)
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_JOLT = ROOT / "target/release/jolt"
+JAVAC = ["javac", "-proc:none", "-encoding", "UTF-8", "-XDrawDiagnostics"]
+DIAGNOSTIC = re.compile(
+    r"([^/\\\n]+\.java):(\d+):(\d+): (error|unsupported): \S"
+)
+REFERENCE = re.compile(
+    r"([^/\\\n]+\.java):(\d+):(\d+): compiler\.err\.([\w.-]+)"
+)
+TIMEOUT = 30
+
+
+def run(command, *, check=True, timeout=TIMEOUT):
+    result = subprocess.run(
+        command, capture_output=True, stdin=subprocess.DEVNULL, timeout=timeout
+    )
+    if check and result.returncode:
+        raise RuntimeError(
+            f"{command[0]} exited {result.returncode}\n"
+            + result.stderr.decode(errors="replace")
+        )
+    return result
+
+
+def prepare(work, jolt, *helpers):
+    # The compiler and oracle must read the same JDK and no ambient classpath.
+    for var in (
+        "CLASSPATH",
+        "JDK_JAVA_OPTIONS",
+        "JDK_JAVAC_OPTIONS",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+    ):
+        os.environ.pop(var, None)
+    home = Path(run(["mise", "where", "java"]).stdout.decode().strip())
+    os.environ["JAVA_HOME"] = str(home)
+    os.environ["PATH"] = os.pathsep.join(
+        [str(home / "bin"), os.environ["PATH"]]
+    )
+    for name in ("javac", "java", "jar"):
+        path = shutil.which(name)
+        if not path or Path(path).resolve().parent != (home / "bin").resolve():
+            raise SystemExit(f"missing {name} under {home}, run mise install")
+    version = run(["javac", "-version"]).stdout.decode().strip()
+    if not version.startswith("javac 25."):
+        raise SystemExit(f"expected JDK 25, found {version}")
+    if jolt:
+        run([jolt, "compile", "--help"])
+    print(f"{version} vs {jolt or 'javac (oracle self-test)'}", flush=True)
+    run([*JAVAC, "-d", work, HERE / "Inspect.java", *helpers])
+
+
+def write_sources(root, sources):
+    paths = []
+    for name, text in sources.items():
+        path = root / name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_text(text, encoding="utf-8", newline="\n")
+        paths.append(path)
+    return paths
+
+
+def compile_command(jolt, output, classpath, files):
+    compiler = [jolt, "compile"] if jolt else JAVAC
+    return [
+        *compiler,
+        "-d",
+        output,
+        "--class-path" if not jolt else "--classpath",
+        classpath,
+        *files,
+    ]
+
+
+def observe(work, output, classpath, main, client=None):
+    """Verify every class, then compare API and exact observable output."""
+    cp = os.pathsep.join(map(str, [output, classpath]))
+    java = ["java", "-Xverify:all", "-cp"]
+    api = run([*java, str(work) + os.pathsep + cp, "Inspect", output])
+    if main is None:
+        return {"api": api.stdout}
+    if client:
+        root = output.with_name(output.name + "-client")
+        paths = write_sources(root / "src", {"Client.java": client})
+        run(compile_command(None, root, cp, paths))
+        cp = os.pathsep.join([str(root), cp])
+    executed = run([*java, cp, main], timeout=5)
+    return {
+        "api": api.stdout,
+        "stdout": executed.stdout,
+        "stderr": executed.stderr,
+    }
+
+
+def difference(expected, actual):
+    for key, value in expected.items():
+        if value == actual[key]:
+            continue
+        lines = difflib.unified_diff(
+            value.decode(errors="replace").splitlines(keepends=True),
+            actual[key].decode(errors="replace").splitlines(keepends=True),
+            f"javac/{key}",
+            f"jolt/{key}",
+            n=1,
+        )
+        return f"different {key}\n" + "".join(lines)[:1600]
+    return None
+
+
+def compare(case: Case, root, work, jolt):
+    files = write_sources(root / "src", case.sources)
+    classpath = root / "empty"
+    classpath.mkdir()
+    if case.dependency:
+        library = write_sources(root / "dependency", LIBRARY)
+        classpath = root / "library"
+        run(compile_command(None, classpath, root / "empty", library))
+        if case.dependency == "jar":
+            jar = root / "library.jar"
+            run(["jar", "--create", "--file", jar, "-C", classpath, "."])
+            classpath = jar
+
+    reference = root / "javac"
+    candidate = root / "candidate"
+    ref = run(compile_command(None, reference, classpath, files), check=False)
+    reason = REFERENCE.search(ref.stderr.decode(errors="replace"))
+    if case.error:
+        if ref.returncode != 1 or not reason or reason[4] != case.error:
+            raise RuntimeError(
+                f"expected javac rejection {case.error}: {ref.stderr!r}"
+            )
+    elif ref.returncode:
+        raise RuntimeError(f"invalid positive fixture: {ref.stderr!r}")
+
+    result = run(
+        compile_command(jolt, candidate, classpath, files), check=False
+    )
+    stderr = result.stderr.decode(errors="replace")
+    diagnostic = (DIAGNOSTIC if jolt else REFERENCE).search(stderr)
+    if result.returncode:
+        if result.returncode != 1 or not diagnostic:
+            return "compiler failure", f"exit {result.returncode}\n{stderr}"
+        if jolt and any(candidate.rglob("*.class")):
+            return "output after error", stderr
+        if jolt and diagnostic[4] == "unsupported":
+            return "unsupported", stderr
+        if not case.error:
+            return "false rejection", stderr
+        if (
+            diagnostic.groups()[:2] != reason.groups()[:2]
+            or int(diagnostic[3]) < 1
+        ):
+            return "wrong location", f"expected {reason[0]}\n{stderr}"
+        return "rejected", ""
+    if case.error:
+        return "false acceptance", f"expected {reason[0]}"
+    expected = observe(work, reference, classpath, case.main, case.client)
+    actual = observe(work, candidate, classpath, case.main, case.client)
+    mismatch = difference(expected, actual)
+    return ("mismatch", mismatch) if mismatch else ("accepted", "")
+
+
+def selected(args):
+    if args.suite in ("core", "local", "all"):
+        yield from core(args.seed, args.count)
+    if args.suite in ("frontier", "local", "all"):
+        yield from frontier()
+    if args.suite in ("semantics", "local", "all"):
+        yield from semantics()
+        yield from literal_cases()
+        yield from adversarial()
+    if args.suite in ("integration", "local", "all"):
+        yield from integration()
+    if args.suite in ("spring", "all"):
+        yield from spring()
+    if args.suite in ("library", "all"):
+        yield from library(args.case)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    candidate = parser.add_mutually_exclusive_group()
+    candidate.add_argument(
+        "--self-test", action="store_true", help="use javac on both sides"
+    )
+    candidate.add_argument("--jolt", type=Path, default=DEFAULT_JOLT)
+    parser.add_argument(
+        "--suite",
+        choices=[
+            "core",
+            "local",
+            "frontier",
+            "semantics",
+            "integration",
+            "spring",
+            "library",
+            "all",
+        ],
+        default="core",
+    )
+    parser.add_argument(
+        "--case",
+        default="*",
+        help="case name or glob, within the selected suite",
+    )
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=min(os.cpu_count() or 1, 4),
+        help="parallel cases (default up to 4)",
+    )
+    parser.add_argument("--seed", type=int, default=2501)
+    parser.add_argument(
+        "--count", type=int, default=64, help="generated methods, 1..512"
+    )
+    args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
+    if not 1 <= args.count <= 512:
+        parser.error("--count must be in 1..512")
+    cases = [
+        case for case in selected(args) if fnmatchcase(case.name, args.case)
+    ]
+    if not cases:
+        parser.error("no matching cases")
+    if len({c.name for c in cases}) != len(cases):
+        parser.error("duplicate case names")
+    jolt = None if args.self_test else args.jolt.resolve()
+    reports = ROOT / "target/compiler-oracle"
+    reports.mkdir(parents=True, exist_ok=True)
+    counts = Counter()
+    with tempfile.TemporaryDirectory(dir=reports) as temp:
+        work = Path(temp)
+        prepare(work, jolt)
+        print(f"seed={args.seed} count={args.count} cases={len(cases)}")
+
+        def check(case):
+            try:
+                return compare(case, work / case.name, work, jolt)
+            except (RuntimeError, subprocess.TimeoutExpired) as error:
+                return "failure", str(error)
+
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            for case, (status, detail) in zip(
+                cases, pool.map(check, cases), strict=True
+            ):
+                root = work / case.name
+                counts[status] += 1
+                print(f"{case.name}: {status}", flush=True)
+                if status not in ("accepted", "rejected"):
+                    (root / "failure.txt").write_text(detail, encoding="utf-8")
+                    failure = reports / f"{case.name}-{work.name}"
+                    root.rename(failure)
+                    print(detail[:2000].strip())
+                    print(f"repro: {failure.relative_to(ROOT)}", flush=True)
+    print(", ".join(f"{n} {status}" for status, n in counts.items()))
+    return int(counts["accepted"] + counts["rejected"] != len(cases))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

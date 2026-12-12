@@ -1,0 +1,682 @@
+"""Reference joins must survive JVM verification and preserve virtual dispatch."""
+
+from cases import invalid, program
+
+
+SHAPES = """
+    static class Base { int value() { return 0; } }
+    static class Left extends Base { int value() { return 1; } }
+    static class Right extends Base { int value() { return 2; } }
+"""
+
+
+def flow():
+    yield program(
+        "flow-expression-chains",
+        """
+        Box box = new Box();
+        box.next = box;
+        System.out.println(box.step(1).next.items()[0].step(2).total);
+        int n = 1;
+        System.out.println(n++ * 3 + n++ - n++ + n++);
+        System.out.println(n++ == 5 && n++ == 6 && n++ == 7 && n++ == 8);
+        System.out.println(n++ != 9 || n++ != 10 || n++ == 11 || n++ > 0);
+        System.out.println(n);
+        String text = "prefix";
+        System.out.println("pre" + "fix" == text);
+        """,
+        """
+        static class Box {
+            int total;
+            Box next;
+            Box step(int n) { total = 10 * total + n; return this; }
+            Box[] items() { return new Box[]{this}; }
+        }
+        """,
+    )
+    yield program(
+        "flow-blank-final",
+        """
+        final int once, stopped, branch;
+        do { once = 1; } while (false);
+        while (true) { stopped = 2; break; }
+        if (args.length == 0) branch = 3; else branch = 4;
+        System.out.println(once + stopped + branch);
+        """,
+    )
+    for name, body in [
+        ("switch", "switch (n) { case 0: x = 1; break; } x = 2;"),
+        ("short", "if (n == 0 && (x = 1) > 0) {} x = 2;"),
+        ("catch", "try { x = 1; } catch (Exception e) { x = 2; }"),
+        ("finally", "try { x = 1; } finally { x = 2; }"),
+        ("break", "while (n > 0) { x = 1; break; } x = 2;"),
+    ]:
+        yield invalid(
+            "flow-blank-final-" + name,
+            "var.might.already.be.assigned",
+            "void f(int n) { final int x; " + body + " }",
+        )
+    yield invalid(
+        "flow-blank-field",
+        "var.might.already.be.assigned",
+        "final int x; Bad(boolean test) { if (test) x = 1; x = 2; }",
+    )
+    yield invalid(
+        "flow-blank-final-continue",
+        "var.might.be.assigned.in.loop",
+        "void f(int n) { final int x; for (;;) { if (n-- > 0) { x = 1; continue; } break; } }",
+    )
+    yield program(
+        "flow-if-ladder",
+        """
+        System.out.println(pick("apple", 1));
+        System.out.println(pick("pear", 2));
+        System.out.println(pick(null, 3));
+        System.out.println(guard("peach"));
+        System.out.println(guard(4));
+        """,
+        """
+        static int pick(Object v, int n) {
+            int count;
+            if (!(v instanceof String text)) return -1;
+            else if (n == 1) count = 2;
+            else if (n == 2) count = 3;
+            else count = text.length();
+            return count + text.length();
+        }
+        static String guard(Object v) {
+            if (v instanceof String s) System.out.println(s);
+            else if (v instanceof Integer i) return i.toString();
+            else return "empty";
+            return s;
+        }
+        """,
+    )
+    yield invalid(
+        "flow-if-ladder-unassigned",
+        "var.might.not.have.been.initialized",
+        """
+        int f(int n) {
+            int value;
+            if (n == 1) value = 2;
+            else if (n == 2) {}
+            else value = 3;
+            return value;
+        }
+        """,
+    )
+    yield invalid(
+        "flow-if-ladder-scope",
+        "cant.resolve.location",
+        """
+        int f(Object v) {
+            if (v == null) return 0;
+            else if (!(v instanceof String s)) return 1;
+            return s.length();
+        }
+        """,
+    )
+    yield program(
+        "flow-branches",
+        "System.out.println(pick(true)); System.out.println(pick(false));",
+        SHAPES
+        + """
+        static int pick(boolean flag) {
+            Base b;
+            if (flag) b = new Left(); else b = new Right();
+            return b.value();
+        }
+        """,
+    )
+    yield program(
+        "flow-loop",
+        """
+        Base b = new Left();
+        for (int i = 0; i < 3; i++) {
+            System.out.println(b.value());
+            b = new Right();
+        }
+        System.out.println(b.value());
+        """,
+        SHAPES,
+    )
+    yield program(
+        "flow-conditional",
+        """
+        System.out.println(pick(true).value());
+        System.out.println(pick(false).value());
+        System.out.println((args.length == 0 ? new Left() : new Right()).value());
+        """,
+        SHAPES
+        + """
+        static Base pick(boolean flag) { return flag ? new Left() : new Right(); }
+        """,
+    )
+    yield program(
+        "flow-switch",
+        """
+        var b = switch (args.length) {
+            case 0 -> new Left();
+            case 1 -> new Right();
+            default -> null;
+        };
+        System.out.println(b.value());
+        """,
+        SHAPES,
+    )
+    yield program(
+        "flow-try",
+        "System.out.println(pick(0)); System.out.println(pick(1));",
+        SHAPES
+        + """
+        static int pick(int n) {
+            Base b = new Left();
+            try {
+                b = new Right();
+                System.out.println(4 / n);
+            } catch (ArithmeticException e) {
+                System.out.println(b.value());
+                b = new Left();
+            } finally { System.out.println(b.value()); }
+            return b.value();
+        }
+        """,
+    )
+    yield program(
+        "flow-parameters",
+        "System.out.println(choose(new Left(), true)); System.out.println(choose(new Left(), false));",
+        SHAPES
+        + """
+        static int choose(Base b, boolean flag) {
+            if (flag) b = new Right();
+            return b.value();
+        }
+        """,
+    )
+    yield program(
+        "flow-array",
+        """
+        Base[] a;
+        if (args.length == 0) a = new Left[]{new Left()};
+        else a = new Right[]{new Right()};
+        System.out.println(a[0].value());
+        System.out.println((args.length == 0 ? a : new Right[0]).length);
+        """,
+        SHAPES,
+    )
+    yield program(
+        "flow-library",
+        """
+        java.io.Reader r;
+        if (args.length == 0) r = new java.io.StringReader("x");
+        else r = new java.io.CharArrayReader(new char[]{'z'});
+        try { System.out.println(r.read()); }
+        catch (java.io.IOException e) { throw new IllegalStateException(e); }
+        """,
+    )
+    yield invalid(
+        "flow-unassigned",
+        "var.might.not.have.been.initialized",
+        'int f(boolean c) { String s; if (c) s = "a"; return s.length(); }',
+    )
+    yield program(
+        "flow-fragment",
+        """
+        System.out.println(apply(100, args.length == 0 ? new Left() : new Right()));
+        System.out.println(apply(200, args.length == 0 ? new Right() : new Left()));
+        """,
+        SHAPES
+        + """
+        static int apply(int base, Base b) { return base + b.value(); }
+        """,
+    )
+    yield program(
+        "flow-finally-return",
+        "System.out.println(pick(true).value()); System.out.println(pick(false).value());",
+        SHAPES
+        + """
+        static Base pick(boolean flag) {
+            try {
+                if (flag) return new Left();
+                return new Right();
+            } finally { System.out.println("cleanup"); }
+        }
+        """,
+    )
+    yield program(
+        "flow-shared-interface",
+        """
+        var item = args.length == 0 ? new Left() : new Right();
+        System.out.println(item.value());
+        """,
+        """
+        interface Root { int value(); }
+        interface Value extends Root {}
+        static class Left implements Value { public int value() { return 12; } }
+        static class Right implements Value { public int value() { return 34; } }
+        """,
+    )
+    yield program(
+        "flow-generic",
+        """
+        var list = args.length == 0
+            ? new java.util.ArrayList<String>()
+            : new java.util.LinkedList<String>();
+        list.add("left");
+        System.out.println(list.get(0).length());
+        """,
+    )
+    yield program(
+        "flow-null",
+        """
+        Base b = args.length == 0 ? null : new Left();
+        if (b == null) b = new Right();
+        System.out.println(b.value());
+        """,
+        SHAPES,
+    )
+    yield invalid(
+        "flow-not-assignable",
+        "prob.found.req",
+        SHAPES
+        + """
+        int f(boolean c) {
+            Left a;
+            if (c) a = new Left(); else a = new Right();
+            return a.value();
+        }
+        """,
+    )
+    yield program(
+        "flow-short-circuit",
+        """
+        int[] values = {1, 2, 3, -1};
+        int i = 0;
+        int data;
+        while (i < values.length && (data = values[i++]) != -1) {
+            System.out.println(data);
+        }
+        int other;
+        if (i < 0 || (other = i * 10) < 0) return;
+        System.out.println(other);
+        """,
+    )
+    yield program(
+        "flow-pattern",
+        """
+        System.out.println(size("abc"));
+        System.out.println(size(null));
+        System.out.println(size(42));
+        System.out.println(count);
+        """,
+        """
+        static int count;
+        static Object source(Object x) { count++; return x; }
+        static int size(Object x) {
+            if (source(x) instanceof String s && !s.isEmpty()) return s.length();
+            return -1;
+        }
+        """,
+    )
+    yield program(
+        "flow-negated-pattern",
+        """
+        System.out.println(clean(" hello "));
+        System.out.println(clean(null));
+        System.out.println(clean(""));
+        """,
+        """
+        static String clean(Object value) {
+            if (!(value instanceof String text) || text.isEmpty()) return "empty";
+            return text.trim();
+        }
+        """,
+    )
+    yield program(
+        "flow-pattern-combinations",
+        """
+        System.out.println(join("abc", "def"));
+        System.out.println(join("abc", null));
+        """,
+        """
+        static String join(Object x, Object y) {
+            if (!(x instanceof String first && y instanceof String second)) return "no";
+            return first + second;
+        }
+        """,
+    )
+    yield program(
+        "flow-expression-pattern",
+        """
+        System.out.println(accept("abc"));
+        System.out.println(accept(""));
+        System.out.println(accept(null));
+        """,
+        """
+        static boolean accept(Object x) {
+            return x instanceof String s && !s.isEmpty();
+        }
+        """,
+    )
+    yield invalid(
+        "flow-skipped-assignment",
+        "var.might.not.have.been.initialized",
+        "int f(boolean c) { int n; if (c || (n = 3) > 0) return n; return 0; }",
+    )
+    yield invalid(
+        "flow-pattern-scope",
+        "cant.resolve.location",
+        "int f(Object o) { if (o instanceof String s) return 1; return s.length(); }",
+    )
+    yield invalid(
+        "flow-duplicate-bindings",
+        "match.binding.exists",
+        "void f(Object x, Object y) { if (x instanceof String s || y instanceof String s) {} }",
+    )
+    yield program(
+        "flow-array-pattern",
+        """
+        Object data = new int[]{3, 7};
+        if (data instanceof int[] numbers) System.out.println(numbers[1]);
+        if (!(data instanceof String text)) System.out.println("array");
+        else System.out.println(text);
+        """,
+    )
+    yield program(
+        "flow-pattern-loop",
+        """
+        Object next = "first";
+        while (next instanceof String value) {
+            System.out.println(value);
+            next = null;
+        }
+        while (!(next instanceof String last)) next = "second";
+        System.out.println(last);
+        """,
+    )
+    yield program(
+        "flow-monitor",
+        """
+        Object lock = new Object();
+        System.out.println(inside(lock));
+        System.out.println(Thread.holdsLock(lock));
+        synchronized (once(lock)) {
+            System.out.println(Thread.holdsLock(lock));
+            System.out.println(inside(lock));
+            System.out.println(Thread.holdsLock(lock));
+        }
+        System.out.println(Thread.holdsLock(lock));
+        System.out.println(calls);
+        """,
+        """
+        static int calls;
+        static Object once(Object lock) { calls++; return lock; }
+        static boolean inside(Object lock) {
+            synchronized (once(lock)) { return Thread.holdsLock(lock); }
+        }
+        """,
+    )
+    yield program(
+        "flow-monitor-exception",
+        """
+        Object lock = new Object();
+        try {
+            synchronized (lock) { throw new IllegalStateException("bad"); }
+        } catch (IllegalStateException ex) {
+            System.out.println(ex.getMessage());
+            System.out.println(Thread.holdsLock(lock));
+        }
+        Object missing = null;
+        try { synchronized (missing) { System.out.println("unreachable"); } }
+        catch (NullPointerException expected) { System.out.println("null lock"); }
+        """,
+    )
+    yield program(
+        "flow-monitor-jumps",
+        """
+        Object lock = new Object();
+        for (int i = 0; i < 3; ++i) {
+            System.out.println(Thread.holdsLock(lock));
+            synchronized (lock) {
+                try { if (i == 0) continue; break; }
+                finally { System.out.println(Thread.holdsLock(lock)); }
+            }
+        }
+        System.out.println(Thread.holdsLock(lock));
+        """,
+    )
+    yield invalid(
+        "flow-monitor-type",
+        "type.found.req",
+        "void fail() { synchronized (1) {} }",
+    )
+    yield program(
+        "flow-pattern-conditional",
+        """
+        System.out.println(clean(" hello "));
+        System.out.println(clean(null));
+        System.out.println(clean(1));
+        """,
+        """
+        static String clean(Object value) {
+            String first = value instanceof String s ? s.trim() : "empty";
+            return !(value instanceof String s) ? first : first + s.length();
+        }
+        """,
+    )
+    yield program(
+        "flow-pattern-wildcard",
+        """
+        Object item = java.util.List.of("abc");
+        if (!(item instanceof java.util.List<?> values)) return;
+        System.out.println(values.size());
+        System.out.println(values.get(0));
+        """,
+    )
+    yield program(
+        "flow-switch-string",
+        r"""
+        String[] keys = {"FB", "Ea", new String("Bb"), "Aa", "C#", "🚀", "\ud800", "miss"};
+        for (String key : keys) System.out.println(pick(key));
+        try { pick(null); } catch (NullPointerException e) { System.out.println("null"); }
+        System.out.println(calls);
+        """,
+        r"""
+        static int calls;
+        static String once(String key) { calls++; return key; }
+        static int pick(String key) {
+            return switch (once(key)) {
+                case "FB" -> 1;
+                case "Ea" -> 2;
+                case "B" + "b", "🚀" -> 3;
+                case "Aa" -> 4;
+                case "\ud800" -> 5;
+                default -> -1;
+            };
+        }
+        """,
+    )
+    yield program(
+        "flow-switch-enum",
+        """
+        for (Level level : Level.values()) {
+            System.out.println(pick(level));
+            System.out.println(count(level));
+        }
+        try { pick(null); } catch (NullPointerException e) { System.out.println("null"); }
+        """,
+        """
+        enum Level {
+            OFF, INFO, WARN, ERROR;
+            public String toString() { return "level"; }
+        }
+        static int pick(Level level) {
+            return switch (level) {
+                case OFF -> 0;
+                case Level.INFO, WARN -> 1;
+                case ERROR -> 2;
+            };
+        }
+        static int count(Level level) {
+            int result = 0;
+            switch (level) {
+                case ERROR:
+                    result++;
+                case WARN:
+                    result++;
+                    break;
+                default:
+                    result = -1;
+            }
+            return result;
+        }
+        """,
+    )
+    yield program(
+        "flow-switch-binary-enum",
+        """
+        for (java.time.DayOfWeek day : java.time.DayOfWeek.values()) {
+            System.out.println(switch (day) {
+                case SATURDAY, SUNDAY -> 0;
+                default -> 1;
+            });
+        }
+        """,
+    )
+    yield program(
+        "flow-switch-null",
+        """
+        String[] keys = {"left", "right", null};
+        for (String key : keys) {
+            String label = switch (key) {
+                case "left" -> key;
+                case null, default -> "other";
+            };
+            System.out.println(label);
+        }
+        Integer[] keys2 = {1, 2, null};
+        for (Integer key : keys2) {
+            System.out.println(switch (key) {
+                case null -> 0;
+                case 1 -> 1;
+                default -> 9;
+            });
+        }
+        """,
+    )
+    yield invalid(
+        "flow-switch-enum-duplicate",
+        "duplicate.case.label",
+        "enum E { A, B } int f(E e) { return switch(e) { case A, E.A -> 1; default -> 0; }; }",
+    )
+    yield invalid(
+        "flow-switch-string-duplicate",
+        "duplicate.case.label",
+        'int f(String s) { return switch(s) { case "a" + "b", "ab" -> 1; default -> 0; }; }',
+    )
+    yield invalid(
+        "flow-switch-enum-missing",
+        "not.exhaustive",
+        "enum E { A, B } int f(E e) { return switch(e) { case A -> 1; }; }",
+    )
+    yield program(
+        "flow-array-matrix",
+        """
+        int n = 1;
+        int[][] matrix = new int[n++][n++];
+        matrix[0][1] = 7;
+        System.out.println(n + ":" + matrix.length + ":" + matrix[0].length);
+        System.out.println(matrix[0][0] + matrix[0][1]);
+        long[][][] cube = new long[2][args.length == 0 ? 3 : 5][4];
+        cube[1][2][3] = 12345678900L;
+        System.out.println(cube[0][2][3] + cube[1][2][3]);
+        String[][] words = new String[2][1];
+        words[1][0] = "hello";
+        System.out.println(words[0][0] == null);
+        System.out.println(words[1][0].length());
+        """,
+    )
+    yield program(
+        "flow-array-partial",
+        """
+        int[][][] rows = new int[2][3][];
+        System.out.println(rows.length + ":" + rows[0].length);
+        System.out.println(rows[1][1] == null);
+        rows[1][1] = new int[]{4, 5};
+        System.out.println(rows[1][1][0]);
+        String[][][] names = new String[1][][];
+        System.out.println((new String[1][][])[0] == null);
+        names[0] = new String[][]{{"A"}, {}, {"B", "C"}};
+        System.out.println(names[0][1].length + names[0][2][1]);
+        System.out.println(new int[][]{{6}}[0][0]);
+        java.util.List<?>[][] items = new java.util.List<?>[2][1];
+        System.out.println(items.length);
+        """,
+    )
+    yield program(
+        "flow-array-order",
+        """
+        try { int[][] a = new int[size(-1)][size(2)]; }
+        catch (NegativeArraySizeException e) { System.out.println("negative"); }
+        try { int[][] b = new int[size(0)][size(-1)]; }
+        catch (NegativeArraySizeException e) { System.out.println("negative"); }
+        try { int[][][] c = new int[size(-1)][fail()][size(5)]; }
+        catch (IllegalArgumentException e) { System.out.println("failed"); }
+        Integer empty = null;
+        try { int[][] d = new int[empty][size(6)]; }
+        catch (NullPointerException e) { System.out.println("unboxing"); }
+        """,
+        """
+        static int size(int n) { System.out.println(n); return n; }
+        static int fail() { throw new IllegalArgumentException(); }
+        """,
+    )
+    yield program(
+        "flow-array-sizes",
+        """
+        byte b = 2;
+        char c = 3;
+        short s = 1;
+        Integer n = 5;
+        double[][][][] values = new double[b][c][s][n];
+        System.out.println(values[1][2][0].length);
+        byte[][] empty = new byte[2][0];
+        System.out.println(empty[1].length);
+        """,
+    )
+    yield program(
+        "flow-array-maximum-rank",
+        "Object all = new int" + "[0]" * 255 + ";\n"
+        "Object partial = new int[0][1]" + "[]" * 253 + ";\n"
+        "System.out.println(all.getClass() == partial.getClass());",
+    )
+    for name, code, expr in [
+        ("long", "prob.found.req", "new int[1][2L]"),
+        ("boolean", "prob.found.req", "new int[false][1]"),
+        ("null", "prob.found.req", "new String[1][null]"),
+        ("unsized", "expected", "new int[1][][2]"),
+        ("missing", "array.dimension.missing", "new int[][]"),
+        (
+            "generic",
+            "generic.array.creation",
+            "new java.util.List<String>[1][2]",
+        ),
+        (
+            "generic-literal",
+            "generic.array.creation",
+            "new java.util.List<String>[][]{}",
+        ),
+        ("variable", "generic.array.creation", "new T[1][2]"),
+        ("rank", "limit.dimensions", "new int" + "[0]" * 256),
+        ("partial-rank", "limit.dimensions", "new int[0]" + "[]" * 255),
+        (
+            "initializer",
+            "illegal.array.creation.both.dimension.and.initialization",
+            "new int[1][2]{{1, 2}}",
+        ),
+    ]:
+        yield invalid(
+            "flow-array-invalid-" + name,
+            code,
+            "<T> Object make() { return " + expr + "; }",
+        )

@@ -3,6 +3,7 @@ use std::process::ExitCode;
 use clap::Parser as _;
 
 mod cli;
+mod compile;
 mod config;
 mod format;
 mod schema;
@@ -16,8 +17,8 @@ type Result<T> = std::result::Result<T, String>;
 enum Exit {
     /// Status 0.
     Success,
-    /// Status 1: `--check` found files that need formatting.
-    Unformatted,
+    /// Status 1: `--check` found files that need formatting or compilation failed.
+    Failure,
 }
 
 fn main() -> ExitCode {
@@ -30,7 +31,7 @@ fn main() -> ExitCode {
 
     match cli::run(cli::Cli::parse()) {
         Ok(Exit::Success) => ExitCode::SUCCESS,
-        Ok(Exit::Unformatted) => ExitCode::from(1),
+        Ok(Exit::Failure) => ExitCode::from(1),
         Err(error) => {
             eprintln!("{error}");
             ExitCode::from(2)

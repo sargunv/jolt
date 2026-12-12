@@ -1,0 +1,489 @@
+//! The part of a JVMS §4 class file needed for symbol resolution. Pool entries
+//! borrow the input, so method bodies and their private constants cost no strings.
+
+use std::{
+    collections::HashSet,
+    io::{self, Result},
+};
+
+use crate::{invalid, valid_name};
+
+/// Binary declaration with JVM internal names, e.g. `java/util/Map$Entry`.
+#[derive(Debug, Clone)]
+pub struct Class {
+    /// Annotation interface semantics used to check and emit annotation uses.
+    pub annotation: Option<Box<AnnotationType>>,
+    /// Internal name from `this_class`.
+    pub name: String,
+    /// Generic signature from the optional JVMS §4.7.9 attribute.
+    pub signature: Option<String>,
+    /// JVMS §4.1 access flags, including member visibility from `InnerClasses`.
+    pub access: u16,
+    /// Internal name of the direct superclass. Object has no superclass.
+    pub super_name: Option<String>,
+    /// Direct superinterfaces, in declaration order.
+    pub interfaces: Vec<String>,
+    /// Declared fields, including synthetic fields.
+    pub fields: Vec<Member>,
+    /// Declared methods, constructors and the class initializer.
+    pub methods: Vec<Member>,
+}
+
+/// Declaration metadata needed by an annotation's users (JLS §§9.6–9.7).
+#[derive(Debug, Default, Clone)]
+pub struct AnnotationType {
+    /// Visibility of uses in the emitted class file.
+    pub retention: Retention,
+    /// `ElementType` names. Absence of `Target` differs from an empty target set.
+    pub targets: Option<HashSet<String>>,
+    /// Internal name of the containing annotation for repeated uses.
+    pub container: Option<String>,
+    /// `@Documented` on the annotation declaration.
+    pub documented: bool,
+    /// `@Inherited` on the annotation declaration.
+    pub inherited: bool,
+    /// Elements for which the declaration supplies an `AnnotationDefault`.
+    pub defaults: HashSet<String>,
+}
+
+/// java.lang.annotation.RetentionPolicy. CLASS is the language default.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Retention {
+    Source,
+    #[default]
+    Class,
+    Runtime,
+}
+
+impl Retention {
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "SOURCE" => Some(Self::Source),
+            "CLASS" => Some(Self::Class),
+            "RUNTIME" => Some(Self::Runtime),
+            _ => None,
+        }
+    }
+}
+
+/// A binary field or method. The descriptor uses erased JVM types (JVMS §4.3).
+#[derive(Debug, Clone)]
+pub struct Member {
+    /// Unqualified name, including special names such as `<init>`.
+    pub name: String,
+    /// Generic signature from the optional JVMS §4.7.9 attribute.
+    pub signature: Option<String>,
+    /// Field or method descriptor.
+    pub descriptor: String,
+    /// JVMS §4.5 or §4.6 access flags.
+    pub access: u16,
+    /// Field value recorded by the `ConstantValue` attribute, if present.
+    pub constant: Option<Constant>,
+    /// Erased throws types from a method's `Exceptions` attribute (JVMS §4.7.5).
+    pub exceptions: Vec<String>,
+}
+
+/// A class-file constant value (JVMS §4.7.2).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Constant {
+    /// Also used for boolean, byte, char and short fields.
+    Integer(i32),
+    /// A Java long.
+    Long(i64),
+    /// A Java float.
+    Float(f32),
+    /// A Java double.
+    Double(f64),
+    /// A decoded Java string.
+    String(String),
+    /// A string containing unpaired surrogate code units, impossible in Rust strings.
+    Utf16(Vec<u16>),
+}
+
+impl Class {
+    pub(crate) fn parse(bytes: &[u8], expected: &str) -> Result<Self> {
+        let mut input = Input(bytes);
+        if input.array()? != *b"\xca\xfe\xba\xbe" {
+            return Err(invalid("bad class file magic"));
+        }
+        let minor = input.u16()?;
+        let major = input.u16()?;
+        if !(45..=69).contains(&major) || major >= 56 && minor != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("unsupported: class file version {major}.{minor}, target is Java 25"),
+            ));
+        }
+
+        let mut pool = Pool::read(&mut input)?;
+        let mut access = input.u16()?;
+        let this = input.u16()?;
+        let name = pool.class(this)?;
+        if name != expected {
+            return Err(invalid(format!(
+                "class file declares {name}, expected {expected}"
+            )));
+        }
+        let parent = input.u16()?;
+        let super_name = (parent != 0).then(|| pool.class(parent)).transpose()?;
+        let interfaces: Vec<_> = (0..input.u16()?)
+            .map(|_| pool.class(input.u16()?))
+            .collect::<Result<_>>()?;
+        if super_name
+            .iter()
+            .chain(&interfaces)
+            .any(|parent| parent == &name)
+        {
+            return Err(invalid("class extends or implements itself"));
+        }
+        let mut annotation = (access & 0x2000 != 0).then(Box::<AnnotationType>::default);
+        let fields = pool.members(&mut input, true, None)?;
+        let methods = pool.members(&mut input, false, annotation.as_deref_mut())?;
+
+        let mut signature = None;
+        // The class header alone omits private, protected and static. In
+        // particular, protected member classes may have a public header.
+        for _ in 0..input.u16()? {
+            let (attribute, mut data) = pool.attribute(&mut input)?;
+            if attribute == b"Signature" {
+                pool.signature(&mut signature, data)?;
+            } else if attribute == b"RuntimeVisibleAnnotations"
+                && let Some(ty) = &mut annotation
+            {
+                pool.meta_annotations(data, ty)?;
+            } else if attribute == b"InnerClasses" {
+                for _ in 0..data.u16()? {
+                    let inner = data.u16()?;
+                    data.take(4)?;
+                    let flags = data.u16()?;
+                    if inner == this {
+                        const MEMBER_FLAGS: u16 = 0x000f;
+                        access = (access & !MEMBER_FLAGS) | (flags & MEMBER_FLAGS);
+                    }
+                }
+                data.end()?;
+            }
+        }
+        input.end()?;
+        Ok(Self {
+            annotation,
+            name,
+            signature,
+            access,
+            super_name,
+            interfaces,
+            fields,
+            methods,
+        })
+    }
+}
+
+/// Each nonempty slice begins at the tag byte of one constant. Skip constants
+/// irrelevant to the binary API in one pass without decoding their contents.
+struct Pool<'a> {
+    entries: Vec<&'a [u8]>,
+    // A small input may refer to the same 64 KiB string tens of thousands
+    // of times. Bound total materialized text as well as archive extraction.
+    remaining: usize,
+}
+
+impl<'a> Pool<'a> {
+    fn read(input: &mut Input<'a>) -> Result<Self> {
+        let count = usize::from(input.u16()?);
+        let mut entries: Vec<&[u8]> = Vec::with_capacity(count);
+        entries.push(&[]);
+        while entries.len() < count {
+            let start = input.0;
+            let [tag] = input.array()?;
+            let len = match tag {
+                1 => usize::from(input.u16()?),
+                3 | 4 | 9..=12 | 17 | 18 => 4,
+                5 | 6 => 8,
+                7 | 8 | 16 | 19 | 20 => 2,
+                15 => 3,
+                _ => return Err(invalid(format!("invalid constant pool tag {tag}"))),
+            };
+            input.take(len)?;
+            entries.push(&start[..start.len() - input.0.len()]);
+            if matches!(tag, 5 | 6) {
+                // Long and double occupy two slots (JVMS §4.4.5).
+                entries.push(&[]);
+            }
+        }
+        if entries.len() != count {
+            return Err(invalid("invalid constant pool count"));
+        }
+        Ok(Self {
+            entries,
+            remaining: 64 << 20,
+        })
+    }
+
+    fn entry(&self, index: u16) -> Result<&'a [u8]> {
+        self.entries
+            .get(usize::from(index))
+            .copied()
+            .ok_or_else(|| invalid("invalid constant pool index"))
+    }
+
+    fn utf8(&self, index: u16) -> Result<&'a [u8]> {
+        match self.entry(index)? {
+            [1, _, _, text @ ..] => Ok(text),
+            _ => Err(invalid("expected CONSTANT_Utf8")),
+        }
+    }
+
+    fn symbol(&mut self, index: u16) -> Result<&'a [u8]> {
+        let bytes = self.utf8(index)?;
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes.len())
+            .ok_or_else(|| invalid("unsupported: expanded class symbols exceed 64 MiB"))?;
+        Ok(bytes)
+    }
+
+    fn text(&mut self, index: u16) -> Result<String> {
+        simd_cesu8::mutf8::decode_strict(self.symbol(index)?)
+            .map(std::borrow::Cow::into_owned)
+            .map_err(|_| invalid("invalid or unrepresentable modified UTF-8"))
+    }
+
+    fn class(&mut self, index: u16) -> Result<String> {
+        match *self.entry(index)? {
+            [7, hi, lo] => {
+                let name = self.text(u16::from_be_bytes([hi, lo]))?;
+                if !valid_name(&name) {
+                    return Err(invalid("invalid class or supertype name"));
+                }
+                Ok(name)
+            }
+            _ => Err(invalid("expected CONSTANT_Class")),
+        }
+    }
+
+    // Java strings can contain isolated surrogate halves. Decode only these
+    // constants as code units. Never replace them with the replacement character.
+    fn string_constant(&mut self, index: u16) -> Result<Constant> {
+        let mut bytes = self.symbol(index)?;
+        if let Ok(text) = simd_cesu8::mutf8::decode_strict(bytes) {
+            return Ok(Constant::String(text.into_owned()));
+        }
+
+        let mut units = Vec::new();
+        while !bytes.is_empty() {
+            if let [0xed, hi @ 0xa0..=0xbf, lo @ 0x80..=0xbf, rest @ ..] = bytes {
+                units.push(0xd000 | (u16::from(*hi & 63) << 6) | u16::from(*lo & 63));
+                bytes = rest;
+            } else {
+                let end = bytes[1..]
+                    .iter()
+                    .position(|&b| b == 0xed)
+                    .map_or(bytes.len(), |i| i + 1);
+                let text = simd_cesu8::mutf8::decode_strict(&bytes[..end]).map_err(invalid)?;
+                units.extend(text.encode_utf16());
+                bytes = &bytes[end..];
+            }
+        }
+        Ok(Constant::Utf16(units))
+    }
+
+    fn constant(&mut self, index: u16, descriptor: &str) -> Result<Constant> {
+        let mut value = Input(self.entry(index)?);
+        Ok(match (value.array()?, descriptor) {
+            ([3], "Z" | "B" | "S" | "C" | "I") => {
+                Constant::Integer(i32::from_be_bytes(value.array()?))
+            }
+            ([4], "F") => Constant::Float(f32::from_be_bytes(value.array()?)),
+            ([5], "J") => Constant::Long(i64::from_be_bytes(value.array()?)),
+            ([6], "D") => Constant::Double(f64::from_be_bytes(value.array()?)),
+            ([8], "Ljava/lang/String;") => self.string_constant(value.u16()?)?,
+            _ => return Err(invalid("invalid ConstantValue type")),
+        })
+    }
+
+    fn attribute(&self, input: &mut Input<'a>) -> Result<(&'a [u8], Input<'a>)> {
+        let name = self.utf8(input.u16()?)?;
+        let length = u32::from_be_bytes(input.array()?) as usize;
+        Ok((name, Input(input.take(length)?)))
+    }
+
+    fn signature(&mut self, target: &mut Option<String>, mut data: Input<'a>) -> Result<()> {
+        if target.is_some() {
+            return Err(invalid("duplicate Signature attribute"));
+        }
+        *target = Some(self.text(data.u16()?)?);
+        data.end()
+    }
+
+    /// Decode language-defined meta-annotations. Skip the remaining
+    /// values structurally without allocating a tree for third-party metadata.
+    fn meta_annotations(&mut self, mut data: Input<'a>, ty: &mut AnnotationType) -> Result<()> {
+        for _ in 0..data.u16()? {
+            let descriptor = self.utf8(data.u16()?)?;
+            ty.documented |= descriptor == b"Ljava/lang/annotation/Documented;";
+            ty.inherited |= descriptor == b"Ljava/lang/annotation/Inherited;";
+            for _ in 0..data.u16()? {
+                let name = self.utf8(data.u16()?)?;
+                match (descriptor, name) {
+                    (b"Ljava/lang/annotation/Repeatable;", b"value") => {
+                        if data.array()? != *b"c" {
+                            return Err(invalid("expected repeatable container type"));
+                        }
+                        let desc = self.text(data.u16()?)?;
+                        let name = desc
+                            .strip_prefix('L')
+                            .and_then(|s| s.strip_suffix(';'))
+                            .filter(|s| valid_name(s))
+                            .ok_or_else(|| invalid("invalid repeatable container type"))?;
+                        ty.container = Some(name.to_owned());
+                    }
+                    (b"Ljava/lang/annotation/Retention;", b"value") => {
+                        let policy =
+                            self.enum_value(&mut data, b"Ljava/lang/annotation/RetentionPolicy;")?;
+                        ty.retention = Retention::from_name(&policy)
+                            .ok_or_else(|| invalid("unknown RetentionPolicy"))?;
+                    }
+                    (b"Ljava/lang/annotation/Target;", b"value") => {
+                        if data.array()? != *b"[" {
+                            return Err(invalid("expected ElementType array"));
+                        }
+                        let mut targets = HashSet::new();
+                        for _ in 0..data.u16()? {
+                            targets.insert(
+                                self.enum_value(&mut data, b"Ljava/lang/annotation/ElementType;")?,
+                            );
+                        }
+                        ty.targets = Some(targets);
+                    }
+                    _ => Self::skip_value(&mut data, 0)?,
+                }
+            }
+        }
+        data.end()
+    }
+
+    fn enum_value(&mut self, data: &mut Input<'a>, descriptor: &[u8]) -> Result<String> {
+        if data.array()? != *b"e" || self.utf8(data.u16()?)? != descriptor {
+            return Err(invalid("invalid meta-annotation enum"));
+        }
+        self.text(data.u16()?)
+    }
+
+    // Class paths can contain untrusted bytecode. Bound recursion independently
+    // of the source parser and skip each element_value exactly once (JVMS §4.7.16.1).
+    fn skip_value(data: &mut Input<'_>, depth: usize) -> Result<()> {
+        if depth > 64 {
+            return Err(invalid("unsupported: deeply nested annotation value"));
+        }
+        let [tag] = data.array()?;
+        match tag {
+            b'B' | b'C' | b'D' | b'F' | b'I' | b'J' | b'S' | b'Z' | b's' | b'c' => {
+                data.take(2)?;
+            }
+            b'e' => {
+                data.take(4)?;
+            }
+            b'@' | b'[' => {
+                if tag == b'@' {
+                    data.take(2)?;
+                }
+                for _ in 0..data.u16()? {
+                    if tag == b'@' {
+                        data.take(2)?;
+                    }
+                    Self::skip_value(data, depth + 1)?;
+                }
+            }
+            _ => return Err(invalid("invalid annotation value")),
+        }
+        Ok(())
+    }
+
+    fn members(
+        &mut self,
+        input: &mut Input<'a>,
+        fields: bool,
+        mut annotation: Option<&mut AnnotationType>,
+    ) -> Result<Vec<Member>> {
+        let count = input.u16()?;
+        let mut members = Vec::with_capacity(usize::from(count));
+        for _ in 0..count {
+            let access = input.u16()?;
+            let name = self.text(input.u16()?)?;
+            let descriptor = self.text(input.u16()?)?;
+            let mut signature = None;
+            let mut constant = None;
+            let mut exceptions = None;
+            for _ in 0..input.u16()? {
+                let (attribute, mut data) = self.attribute(input)?;
+                if attribute == b"Signature" {
+                    self.signature(&mut signature, data)?;
+                } else if fields && attribute == b"ConstantValue" {
+                    if constant.is_some() {
+                        return Err(invalid("duplicate ConstantValue attribute"));
+                    }
+                    constant = Some(self.constant(data.u16()?, &descriptor)?);
+                    data.end()?;
+                } else if attribute == b"AnnotationDefault"
+                    && let Some(ty) = &mut annotation
+                {
+                    if !ty.defaults.insert(name.clone()) {
+                        return Err(invalid("duplicate AnnotationDefault"));
+                    }
+                    Self::skip_value(&mut data, 0)?;
+                    data.end()?;
+                } else if !fields && attribute == b"Exceptions" {
+                    if exceptions.is_some() {
+                        return Err(invalid("duplicate Exceptions attribute"));
+                    }
+                    exceptions = Some(
+                        (0..data.u16()?)
+                            .map(|_| self.class(data.u16()?))
+                            .collect::<Result<Vec<_>>>()?,
+                    );
+                    data.end()?;
+                }
+            }
+            members.push(Member {
+                name,
+                signature,
+                descriptor,
+                access,
+                constant,
+                exceptions: exceptions.unwrap_or_default(),
+            });
+        }
+        Ok(members)
+    }
+}
+
+struct Input<'a>(&'a [u8]);
+
+impl<'a> Input<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        self.0.split_off(..n).ok_or_else(truncated)
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let (bytes, rest) = self.0.split_first_chunk().ok_or_else(truncated)?;
+        self.0 = rest;
+        Ok(*bytes)
+    }
+
+    fn u16(&mut self) -> Result<u16> {
+        self.array().map(u16::from_be_bytes)
+    }
+
+    fn end(&self) -> Result<()> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(invalid("trailing class file data"))
+        }
+    }
+}
+
+fn truncated() -> io::Error {
+    invalid("truncated class file")
+}

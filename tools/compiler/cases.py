@@ -1,0 +1,703 @@
+"""Java compiler probes. Only hand-written and generated programs run main."""
+
+import hashlib
+import io
+import random
+import urllib.request
+import zipfile
+from dataclasses import dataclass
+from fnmatch import fnmatchcase
+from pathlib import Path
+from textwrap import dedent, indent
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+@dataclass(frozen=True)
+class Case:
+    name: str
+    sources: dict[str, str]
+    main: str | None = "Main"
+    error: str | None = None  # javac -XDrawDiagnostics code
+    dependency: str | None = None  # directory or jar
+    client: str | None = None  # separate javac-compiled Client.java
+
+
+def program(name, body, members="", *, dependency=None):
+    return Case(
+        name,
+        {
+            "Main.java": f"""public class Main {{
+{indent(dedent(members).strip(), "    ")}
+    public static void main(String[] args) {{
+{indent(dedent(body).strip(), "        ")}
+    }}
+}}
+"""
+        },
+        dependency=dependency,
+    )
+
+
+def invalid(name, code, members):
+    return Case(
+        name,
+        {"Bad.java": f"public class Bad {{\n    {members}\n}}\n"},
+        None,
+        code,
+    )
+
+
+def generated(seed, count):
+    # Use arguments, not just constants, so javac cannot fold away the tree.
+    # Bitwise OR keeps divisors nonzero, even in overflowing subexpressions.
+    rng = random.Random(seed)
+
+    def expr(depth):
+        if depth == 0:
+            return rng.choice(["x", "y", "x", "y", str(rng.randrange(1 << 31))])
+        left = expr(depth - 1)
+        op = rng.choice("~ - + - * / % << >> >>> & ^ |".split())
+        if op == "~":
+            return f"(~{left})"
+        right = expr(depth - 1)
+        if op in ("/", "%"):
+            right = f"({right} | 1)"
+        return f"({left} {op} {right})"
+
+    members, calls = [], []
+    for i in range(count):
+        expression = expr(rng.randint(1, 5))
+        members.append(
+            f"static int f{i}(int x, int y) {{ return {expression}; }}"
+        )
+        for x, y in [(-2147483648, -1), (2147483647, 32), (17, -73), (0, 0)]:
+            calls.append(f"System.out.println(f{i}({x}, {y}));")
+    return program("generated", "\n".join(calls), "\n".join(members))
+
+
+def generated_numeric(seed, count):
+    # Branches stress stack-map joins. Conversions exercise mixed-width
+    # operations, including Java's saturating float-to-integer conversions.
+    rng = random.Random(seed)
+    casts = ["byte", "char", "short", "int", "long", "float", "double"]
+
+    def expr(depth):
+        if depth == 0:
+            return rng.choice(
+                ["x", "y", "(float) x", "(long) y", "0.0", "-0.0"]
+            )
+        left = expr(depth - 1)
+        op = rng.choice(["+", "-", "*", "/", "%", "cast", "if", "shift"])
+        if op == "cast":
+            return f"(({rng.choice(casts)}) {left})"
+        right = expr(depth - 1)
+        if op == "if":
+            compare = rng.choice(["<", ">", "<=", ">=", "==", "!="])
+            return f"(x {compare} y ? {left} : {right})"
+        if op == "shift":
+            return f"((long) {left} >>> (long) {right})"
+        if op in ("/", "%"):
+            right = f"((double) {right})"
+        return f"({left} {op} {right})"
+
+    methods, calls = [], []
+    for i in range(count):
+        tree = expr(rng.randint(1, 4))
+        methods.append(f"""
+            static long f{i}(long x, double y) {{
+                return Double.doubleToLongBits({tree});
+            }}""")
+        for args in [
+            "Long.MIN_VALUE, -0.0",
+            "Long.MAX_VALUE, Double.NaN",
+            "-997L, 0.125",
+            "17L, Double.POSITIVE_INFINITY",
+        ]:
+            calls.append(f"System.out.println(f{i}({args}));")
+    return program("generated-numeric", "\n".join(calls), "\n".join(methods))
+
+
+LIBRARY = {
+    "library/Label.java": """
+        package library;
+        import java.lang.annotation.*;
+        @Retention(RetentionPolicy.RUNTIME)
+        @Repeatable(Label.Container.class)
+        @Target(ElementType.TYPE)
+        public @interface Label {
+            String value() default "binary";
+            @Retention(RetentionPolicy.RUNTIME)
+            @Target(ElementType.TYPE)
+            @interface Container { Label[] value(); }
+        }
+    """,
+    "library/Offset.java": """
+        package library;
+        public class Offset {
+            public static int add(int x) { return x + 41; }
+        }
+    """,
+}
+
+
+def core(seed, count):
+    yield program("hello", 'System.out.println("Hello, Java!");')
+    yield program("unicode", r'System.out.println("漢字\0🚀\t\n");')
+    yield program(
+        "recursion",
+        "System.out.println(fib(12));",
+        """
+        static int fib(int n) {
+            if (n < 2) return n;
+            return fib(n - 2) + fib(n - 1);
+        }""",
+    )
+    yield program(
+        "loops",
+        """
+        int acc = 0;
+        for (int i = 0; i < 9; i++) {
+            if (i % 2 == 0) acc += i;
+            else acc -= i;
+        }
+        System.out.println(acc);
+        while (acc > 1) acc--;
+        System.out.println(acc);
+        """,
+    )
+    yield program(
+        "short-circuit",
+        """
+        int x = 0;
+        System.out.println(x == 0 || 1 / x > 0);
+        System.out.println(x != 0 && 1 / x < 0);
+        """,
+    )
+    yield program(
+        "overload",
+        """
+        System.out.println(f(7));
+        System.out.println(f("seven"));
+        """,
+        """
+        static int f(String s) { return s.length(); }
+        static int f(int i) { return i * 2; }
+        """,
+    )
+    yield program(
+        "objects",
+        """
+        Main first = new Main(40);
+        Main second = new Main(20);
+        first.add(2);
+        System.out.println(first.value);
+        System.out.println(second.value);
+        """,
+        """
+        private int value;
+        Main(int value) { this.value = value; }
+        void add(int n) { value = value + n; }
+        """,
+    )
+    yield program(
+        "arrays",
+        """
+        int[] a = new int[10];
+        for (int i = 1; i < a.length; i++) a[i] = a[i-1] + i;
+        System.out.println(a[a.length - 1]);
+        """,
+    )
+    yield program(
+        "concat",
+        """
+        int x = 3;
+        System.out.println(x + x + " or " + x + x);
+        """,
+    )
+    yield Case(
+        "packages",
+        {
+            "app/Entry.java": """
+            package app;
+            import math.Scale;
+            public class Entry {
+                public static void main(String[] args) {
+                    System.out.println(Scale.twice(21));
+                }
+            }
+            """,
+            "math/Scale.java": """
+            package math;
+            public class Scale {
+                public static int twice(int n) { return n * 2; }
+            }
+            """,
+        },
+        "app.Entry",
+    )
+    for kind in ("directory", "jar"):
+        yield program(
+            "classpath-" + kind,
+            "System.out.println(library.Offset.add(1));",
+            dependency=kind,
+        )
+    yield invalid(
+        "unresolved", "cant.resolve.location", "int f() { return x; }"
+    )
+    yield invalid("wrong-type", "prob.found.req", "int f() { return false; }")
+    yield invalid(
+        "duplicate", "already.defined", "void f(int x) { int x = 1; }"
+    )
+    yield invalid("missing-return", "missing.ret.stmt", "int f() {}")
+    yield invalid("syntax", "illegal.start.of.expr", "int f() { return 1 + ; }")
+    yield generated(seed, count)
+    yield generated_numeric(seed, count)
+
+
+def frontier():
+    yield program(
+        "long",
+        """
+        long x = 0xffff_ffff_ffff_ffffL;
+        System.out.println((x >>> 27) * 91);
+        """,
+    )
+    yield program(
+        "double",
+        """
+        double d = -0.0;
+        System.out.println(1 / d);
+        System.out.println(d / d != d / d);
+        """,
+    )
+    yield program(
+        "inheritance",
+        """
+        Base a = new Sub();
+        System.out.println(a.value());
+        """,
+        """
+        static class Base { int value() { return 3; } }
+        static class Sub extends Base { int value() { return super.value() + 2; } }
+        """,
+    )
+    yield program(
+        "generics",
+        """
+        java.util.List<String> xs = java.util.List.of("one", "two");
+        for (String x : xs) System.out.println(x.toUpperCase());
+        """,
+    )
+    yield program(
+        "lambda",
+        """
+        int x = 2;
+        java.util.function.IntUnaryOperator fn = n -> n + x;
+        System.out.println(fn.applyAsInt(40));
+        """,
+    )
+    yield program(
+        "record",
+        """
+        Point p = new Point(5, 8);
+        System.out.println(p);
+        System.out.println(p.equals(new Point(5, 8)));
+        """,
+        "record Point(int x, int y) {}",
+    )
+    yield program(
+        "switch",
+        """
+        System.out.println(s(2));
+        System.out.println(s(10));
+        """,
+        """
+        static int s(int n) {
+            return switch (n) { case 1, 2 -> 5; default -> -1; };
+        }
+        """,
+    )
+    yield program(
+        "exceptions",
+        """
+        try { System.out.println(Integer.parseInt("bad")); }
+        catch (NumberFormatException e) { System.out.println("caught"); }
+        finally { System.out.println("done"); }
+        """,
+    )
+    yield Case(
+        "compact", {"Main.java": 'void main() { IO.println("Java 25"); }'}
+    )
+    yield invalid(
+        "unassigned",
+        "var.might.not.have.been.initialized",
+        "int f() { int x; return x; }",
+    )
+    yield invalid(
+        "static",
+        "non-static.cant.be.ref",
+        "int x; static int f() { return x; }",
+    )
+    yield invalid(
+        "unreachable", "unreachable.stmt", "void f() { return; int x = 1; }"
+    )
+    yield invalid(
+        "final",
+        "cant.assign.val.to.var",
+        "void f() { final int x = 1; x = 2; }",
+    )
+    yield invalid(
+        "ambiguous",
+        "ref.ambiguous",
+        "void g(String x) {} void g(Integer x) {} void f() { g(null); }",
+    )
+
+
+def spring():
+    # Each group builds with the JDK alone. Never execute downloaded programs.
+    root = ROOT / "tools/import/.imports/spring-framework"
+    for module, group in [
+        ("jdbc", ["jdbc/core/metadata/TableParameterMetaData"]),
+        ("tx", ["transaction/config/TransactionManagementConfigUtils"]),
+        ("web", ["web/util/JavaScriptUtils"]),
+        ("core", ["core/Ordered"]),
+        (
+            "core",
+            [
+                "util/IdGenerator",
+                "util/JdkIdGenerator",
+                "util/SimpleIdGenerator",
+            ],
+        ),
+        ("core", ["cglib/core/TinyBitSet"]),
+        ("core", ["cglib/util/SorterTemplate"]),
+        ("r2dbc", ["r2dbc/core/ParsedSql"]),
+    ]:
+        source = root / f"spring-{module}/src/main/java/org/springframework"
+        files = [source / (name + ".java") for name in group]
+        yield Case(
+            files[0].stem,
+            {p.name: p.read_text(encoding="utf-8") for p in files},
+            None,
+        )
+
+
+def semantics():
+    yield program(
+        "boxed-casts",
+        """
+        Integer i = (Integer) 42;
+        System.out.println((long) i);
+        Object x = (Number) 23;
+        System.out.println((int) x);
+        Object flag = (Object) true;
+        System.out.println((boolean) flag);
+        Number n = 100L;
+        try { System.out.println((int) n); }
+        catch (ClassCastException e) { System.out.println("wrong wrapper"); }
+        Object absent = null;
+        try { System.out.println((double) absent); }
+        catch (NullPointerException e) { System.out.println("null"); }
+        """,
+    )
+    yield program(
+        "boxed-increment",
+        """
+        Byte b = (byte) 127;
+        System.out.println(b++);
+        System.out.println(b);
+        Long[] words = {4L};
+        int index = 0;
+        System.out.println(--words[index++]);
+        System.out.println(index);
+        Main m = new Main();
+        System.out.println(m.field++);
+        System.out.println(m.field += 2);
+        Character c = (char) 65535;
+        System.out.println((int) ++c);
+        """,
+        "Integer field = 41;",
+    )
+    for name, declaration in [
+        ("null", "int x = (int) null;"),
+        ("narrow", "byte x = (byte) Integer.valueOf(1);"),
+        ("narrow-box", "Byte x = (Byte) 1;"),
+        ("unrelated", 'int x = (int) (CharSequence) "abc";'),
+        ("compound", "void f(Byte b) { b += 1; }"),
+    ]:
+        yield invalid(f"boxed-bad-{name}", "prob.found.req", declaration)
+    # Distinct side effects expose evaluation order, duplicated operands and
+    # false short-circuiting even when the expression's final value agrees.
+    yield program(
+        "order",
+        """
+        int x = 2;
+        System.out.println(x++ + ++x * x--);
+        System.out.println(x);
+        int[] a = new int[3];
+        int i = 0;
+        a[i++] += i;
+        System.out.println(a[0]);
+        System.out.println(i);
+        """,
+    )
+    yield program(
+        "joins",
+        """
+        System.out.println(test(1, -1));
+        System.out.println(test(-2, 3));
+        System.out.println(test(0, 0));
+        """,
+        """
+        static int test(int x, int y) {
+            int result;
+            if (x > 0 && y != 0) result = x / y;
+            else if (x == 0) result = 8;
+            else result = y;
+            return result;
+        }
+        """,
+    )
+    yield program(
+        "initializers",
+        """
+        Main a = new Main();
+        Main b = new Main();
+        System.out.println(a.value);
+        System.out.println(b.value);
+        """,
+        """
+        static int count = 4;
+        static { count *= 2; }
+        int value = count;
+        { count++; }
+        Main() { value += count; }
+        """,
+    )
+    yield program(
+        "constants",
+        """
+        System.out.println(LIMIT);
+        System.out.println(TAG);
+        """,
+        """
+        public static final int LIMIT = 3 * (1 << 7);
+        public static final String TAG = "limit=" + LIMIT;
+        """,
+    )
+    yield program(
+        "constant-numeric",
+        """
+        final int n = LIMIT + 3;
+        byte b = n - LIMIT;
+        System.out.println(b);
+        System.out.println((PREFIX + n) == "Atrue-2147483645");
+        """,
+        """
+        static final int LIMIT = Integer.MAX_VALUE + 1;
+        static final long HIGH = -1L >>> -1;
+        static final int QUOTIENT = -2147483648 / -1;
+        static final int REMAINDER = -2147483648 % -1;
+        static final double WIDE = (1.5F * 3) - 1.25D;
+        static final String DECIMAL = "" + WIDE + 1e-4 + 1e6 + 1e7 + -0.0F;
+        static final String TINY = "" + Double.MIN_VALUE + Float.MIN_VALUE;
+        static final char LETTER = true ? 65 : 'B';
+        static final long PROMOTED = false ? 3L : 42;
+        final int first = 7;
+        final int second = first * 2;
+        static final boolean OK = LIMIT < 0 && (0.0 / 0.0 != 0.0 / 0.0);
+        static final String PREFIX = "" + (char)65 + OK;
+        """,
+    )
+    yield Case(
+        "constant-dependency",
+        {
+            "Main.java": """
+            public class Main {
+                public static final int ANSWER = Other.VALUE + 1;
+                public static void main(String[] args) {
+                    System.out.println(ANSWER);
+                }
+            }
+            """,
+            "Other.java": """
+            class Other {
+                static { System.out.println("initialized"); }
+                static final int VALUE = Other.BASE + 1;
+                static final int BASE = 40;
+            }
+            """,
+        },
+    )
+    yield invalid(
+        "constant-forward",
+        "illegal.forward.ref",
+        "static final int A = B; static final int B = 42;",
+    )
+    yield program(
+        "intern",
+        """
+        String a = "Hello";
+        String b = "Hel" + "lo";
+        String c = "Hel";
+        System.out.println(a == b);
+        System.out.println(a == c + "lo");
+        """,
+    )
+    yield program(
+        "narrow",
+        """
+        byte b = 127;
+        b++;
+        char c = 65535;
+        c++;
+        System.out.println(b);
+        System.out.println(c + 0);
+        """,
+    )
+    yield program(
+        "specific",
+        "System.out.println(choose(null));",
+        """
+        static int choose(Object o) { return 1; }
+        static int choose(String s) { return 2; }
+        """,
+    )
+    yield Case(
+        "dispatch",
+        {
+            "Main.java": """
+            interface I { int value(); }
+            class Parent { public int value() { return 4; } }
+            public class Main extends Parent implements I {
+                public int value() { return super.value() + 3; }
+                public static void main(String[] args) {
+                    I i = new Main();
+                    Parent p = new Main();
+                    System.out.println(i.value());
+                    System.out.println(p.value());
+                }
+            }
+            """
+        },
+    )
+    yield invalid(
+        "overflow", "int.number.too.large", "int f() { return 2147483648; }"
+    )
+    yield invalid(
+        "underflow", "fp.number.too.small", "double f() { return 1.0e-999; }"
+    )
+    yield invalid(
+        "bad-binary",
+        "operator.cant.be.applied.1",
+        "int f() { return 1 + true; }",
+    )
+    yield invalid("lossy", "prob.found.req", "byte f() { return 128; }")
+    yield invalid(
+        "branch-type", "prob.found.req", "void f() { if (1) return; }"
+    )
+    yield invalid(
+        "indexed", "prob.found.req", "int f(int[] a) { return a[false]; }"
+    )
+    yield invalid(
+        "outside-loop", "break.outside.switch.loop", "void f() { break; }"
+    )
+    yield invalid(
+        "return-only", "already.defined", "int f() { return 1; } void f() {}"
+    )
+    yield invalid("wrong-arity", "cant.apply.symbol", "void f() { f(1); }")
+    yield invalid(
+        "bad-override",
+        "method.does.not.override.superclass",
+        "@Override void f() {}",
+    )
+    yield invalid(
+        "missing-final",
+        "var.might.not.have.been.initialized",
+        "final int n; Bad() {}",
+    )
+    yield invalid(
+        "conditional",
+        "var.might.not.have.been.initialized",
+        "int f(boolean b) { int n; if (b) n = 1; return n; }",
+    )
+    yield invalid(
+        "final-param",
+        "final.parameter.may.not.be.assigned",
+        "void f(final int x) { x++; }",
+    )
+    yield invalid(
+        "recursive-ctor", "recursive.ctor.invocation", "Bad() { this(); }"
+    )
+    yield Case(
+        "private",
+        {
+            "Bad.java": "class A { private int n; }\nclass Bad { int f(A a) { return a.n; } }"
+        },
+        None,
+        "report.access",
+    )
+    yield Case(
+        "cyclic",
+        {"Bad.java": "class Bad extends Other {}\nclass Other extends Bad {}"},
+        None,
+        "cyclic.inheritance",
+    )
+    yield Case(
+        "missing-abstract",
+        {"Bad.java": "interface I { int f(); }\nclass Bad implements I {}"},
+        None,
+        "does.not.override.abstract",
+    )
+
+
+def pinned(url, sha256):
+    cache = ROOT / "target/compiler-oracle/library" / url.rsplit("/", 1)[1]
+    if cache.exists():
+        data = cache.read_bytes()
+    else:
+        with urllib.request.urlopen(url, timeout=20) as response:
+            data = response.read(1 << 20)
+    if hashlib.sha256(data).hexdigest() != sha256:
+        raise ValueError(f"wrong SHA-256 for {url}, check {cache}")
+    if not cache.exists():
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_bytes(data)
+    return data
+
+
+def library(pattern):
+    # Entire production source sets. Verify and compare their APIs without
+    # initializing any library classes or running upstream tests or builds.
+    if fnmatchcase("fnv", pattern):
+        source = pinned(
+            "https://raw.githubusercontent.com/jakedouglas/fnv-java/"
+            "0b2cb5506d94e6dc3a7dc6ca311785dd3bc78143/src/main/java/com/bitlove/FNV.java",
+            "4b0c411b1873abf7975ae4299704fb674da71141b00218fa99c53a30ece59bcc",
+        )
+        yield Case("fnv", {"FNV.java": source.decode()}, None)
+    for name, url, digest in [
+        (
+            "murmur",
+            "https://repo.maven.apache.org/maven2/com/sangupta/murmur/"
+            "1.0.0/murmur-1.0.0-sources.jar",
+            "09dac3f5b2bdea65f8e515ddaa7047768e1a6b499bed4e12b50d9adc1b14c86d",
+        ),
+        (
+            "slf4j",
+            "https://repo.maven.apache.org/maven2/org/slf4j/slf4j-api/"
+            "2.0.17/slf4j-api-2.0.17-sources.jar",
+            "db0d08d8efa05ad19d174d747bd9d8e68dbb02b596812fe7b3a681656e346694",
+        ),
+    ]:
+        if not fnmatchcase(name, pattern):
+            continue
+        archive = pinned(url, digest)
+        with zipfile.ZipFile(io.BytesIO(archive)) as jar:
+            sources = {
+                file: jar.read(file).decode()
+                for file in jar.namelist()
+                if file.endswith(".java")
+            }
+        yield Case(name, sources, None)

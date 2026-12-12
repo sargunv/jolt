@@ -1,0 +1,115 @@
+import java.lang.classfile.Annotation;
+import java.lang.classfile.AnnotationValue;
+import java.lang.classfile.AttributedElement;
+import java.lang.classfile.Attributes;
+import java.lang.classfile.ClassFile;
+import java.lang.classfile.constantpool.ClassEntry;
+import java.lang.reflect.AccessFlag;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+
+// Run with -Xverify:all. Resolve every emitted class, including classes that main
+// doesn't touch. Reading members forces verification without running <clinit>.
+public class Inspect {
+    public static void main(String[] args) throws Exception {
+        Path root = Path.of(args[0]);
+        var api = new ArrayList<String>();
+        try (var files = Files.walk(root)) {
+            for (Path file : files.filter(p -> p.toString().endsWith(".class")).toList()) {
+                var model = ClassFile.of().parse(file);
+                String owner = model.thisClass().asInternalName();
+                if (!root.resolve(owner + ".class").equals(file)) {
+                    throw new IllegalArgumentException("wrong class path for " + owner + ": " + file);
+                }
+                var type = Class.forName(owner.replace('/', '.'), false, Inspect.class.getClassLoader());
+                type.getDeclaredMethods();
+                type.getDeclaredConstructors();
+                type.getDeclaredFields();
+                // An enum switch may use a compiler-generated mapping class.
+                // Verify it above. Its existence is an implementation choice.
+                if (model.flags().has(AccessFlag.SYNTHETIC)) continue;
+
+                api.add(owner + " class " + model.majorVersion() + "." + model.minorVersion()
+                        + " " + model.flags().flagsMask() + " "
+                        + model.superclass().map(ClassEntry::asInternalName).orElse("-")
+                        + " " + model.interfaces().stream().map(ClassEntry::asInternalName).toList()
+                        + metadata(model));
+                // Component order determines the canonical constructor's arguments.
+                // An empty Record attribute still distinguishes a zero-component record.
+                model.findAttribute(Attributes.record()).ifPresent(record ->
+                        api.add(owner + " record " + record.components().stream()
+                                .map(c -> c.name() + " " + c.descriptor() + metadata(c)).toList()));
+                for (var field : model.fields()) {
+                    if (field.flags().has(AccessFlag.PRIVATE)) continue;
+                    api.add(owner + " field " + field.flags().flagsMask() + " "
+                            + field.fieldName() + " " + field.fieldType() + metadata(field)
+                            + field.findAttribute(Attributes.constantValue())
+                                    .map(a -> " = " + a.constant().constantValue().toString()
+                                            .replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r"))
+                                    .orElse(""));
+                }
+                for (var method : model.methods()) {
+                    if (method.flags().has(AccessFlag.PRIVATE)
+                            || method.methodName().equalsString("<clinit>")) continue;
+                    api.add(owner + " method " + method.flags().flagsMask() + " "
+                            + method.methodName() + " " + method.methodType() + metadata(method)
+                            + method.findAttribute(Attributes.exceptions())
+                                    .map(a -> " throws " + a.exceptions().stream()
+                                            .map(ClassEntry::asInternalName).toList())
+                                    .orElse(""));
+                }
+            }
+        }
+        if (api.isEmpty()) throw new IllegalStateException("no classes under " + root);
+        api.sort(null);
+        api.forEach(System.out::println);
+    }
+
+    private static String metadata(AttributedElement element) {
+        return element.findAttribute(Attributes.signature())
+                .map(a -> " " + a.signature().stringValue()).orElse("")
+                + element.findAttribute(Attributes.deprecated()).map(a -> " deprecated").orElse("")
+                + element.findAttribute(Attributes.runtimeVisibleAnnotations())
+                        .map(a -> " visible " + annotations(a.annotations())).orElse("")
+                + element.findAttribute(Attributes.runtimeInvisibleAnnotations())
+                        .map(a -> " invisible " + annotations(a.annotations())).orElse("")
+                + element.findAttribute(Attributes.runtimeVisibleParameterAnnotations())
+                        .map(a -> " visibleParams " + a.parameterAnnotations().stream()
+                                .map(Inspect::annotations).toList()).orElse("")
+                + element.findAttribute(Attributes.runtimeInvisibleParameterAnnotations())
+                        .map(a -> " invisibleParams " + a.parameterAnnotations().stream()
+                                .map(Inspect::annotations).toList()).orElse("")
+                + element.findAttribute(Attributes.annotationDefault())
+                        .map(a -> " default " + value(a.defaultValue())).orElse("");
+    }
+
+    private static List<String> annotations(List<Annotation> list) {
+        return list.stream().map(Inspect::annotation).sorted().toList();
+    }
+
+    private static String annotation(Annotation annotation) {
+        return annotation.className().stringValue()
+                + annotation.elements().stream()
+                        .map(e -> e.name() + "=" + value(e.value())).sorted().toList();
+    }
+
+    // Use descriptors, tags, and code units. Class loading or toString on
+    // an annotation proxy loses invisible uses and can initialize enum types.
+    private static String value(AnnotationValue value) {
+        return (char) value.tag() + switch (value) {
+            case AnnotationValue.OfArray array ->
+                    array.values().stream().map(Inspect::value).toList().toString();
+            case AnnotationValue.OfAnnotation nested -> annotation(nested.annotation());
+            case AnnotationValue.OfClass type -> type.className().stringValue();
+            case AnnotationValue.OfEnum field ->
+                    field.className().stringValue() + "." + field.constantName();
+            case AnnotationValue.OfConstant constant -> {
+                var literal = constant.resolvedValue();
+                yield literal instanceof String || literal instanceof Character
+                        ? literal.toString().chars().boxed().toList().toString() : literal.toString();
+            }
+        };
+    }
+}

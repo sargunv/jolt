@@ -1,0 +1,1093 @@
+//! Control transfers involving more than one statement. Keep a stack of
+//! lexical destinations so a switch nested in a loop intercepts break but
+//! leaves continue targeting the loop.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use jolt_classfile::{Condition, Constant, Invoke, Kind, Label, Op};
+use jolt_java_syntax as j;
+use jolt_syntax::AstNode;
+
+use crate::{
+    Node, Required, Result,
+    body::{Assignment, Body},
+    constants, error, feature, item,
+    types::Ty,
+    unsupported,
+};
+
+#[derive(Default)]
+pub(super) struct Control {
+    targets: Vec<Target>,
+    expressions: Vec<SwitchValue>,
+    cleanups: Vec<Vec<(Transfer, Label)>>,
+    handlers: Vec<Handler>,
+    protected: Vec<Vec<Assignment>>,
+}
+
+pub(super) struct Target {
+    exit: Label,
+    next: Option<Label>,
+    cleanup_depth: usize,
+    pub(super) breaks: Option<Vec<Assignment>>,
+    pub(super) continues: Option<Vec<Assignment>>,
+}
+
+type Arm<'s> = (j::SwitchEntrySyntax<'s>, Label);
+
+#[derive(Default)]
+struct Cases {
+    default: Option<Label>,
+    null: Option<Label>,
+    integers: HashMap<i32, Label>,
+    names: BTreeMap<Vec<u16>, Label>,
+    variants: Option<HashSet<String>>,
+}
+
+struct SwitchValue {
+    scope: usize,
+    values: Vec<(Ty, Label)>,
+    assigned: Option<Vec<Assignment>>,
+}
+
+#[derive(Clone, Copy)]
+enum Cleanup<'s> {
+    Block(j::Block<'s>),
+    Resource(u16),
+    Monitor(u16),
+}
+
+struct Handler {
+    ty: Ty,
+    used: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Transfer {
+    Return,
+    Jump(Label, usize),
+}
+
+impl Control {
+    /// An assignment in a protected region can precede an abrupt exit.
+    /// A catch or finally cannot assume this variable is still blank.
+    pub(super) fn wrote(&mut self, index: usize) {
+        for state in &mut self.protected {
+            if let Some(assignment) = state.get_mut(index) {
+                assignment.merge(Assignment::Always);
+            }
+        }
+    }
+
+    pub(super) fn enter(&mut self, exit: Label, next: Option<Label>) {
+        self.targets.push(Target {
+            exit,
+            next,
+            cleanup_depth: self.cleanups.len(),
+            breaks: None,
+            continues: None,
+        });
+    }
+}
+
+pub(super) fn intersect(previous: &mut Option<Vec<Assignment>>, incoming: Vec<Assignment>) {
+    match previous {
+        Some(assigned) => {
+            assigned.truncate(incoming.len());
+            for (old, flag) in assigned.iter_mut().zip(incoming) {
+                old.merge(flag);
+            }
+        }
+        None => *previous = Some(incoming),
+    }
+}
+
+impl<'s> Body<'s, '_, '_> {
+    pub(super) fn leave(&mut self, at: Node<'_>, falls: bool) -> Result<Target> {
+        let target = self.control.targets.pop().at(at)?;
+        if let Some(continues) = &target.continues {
+            if falls {
+                self.merge(continues);
+            } else {
+                self.restore(continues);
+            }
+        }
+        Ok(target)
+    }
+
+    pub(super) fn branch(&mut self, is_continue: bool, at: Node<'_>) -> Result<bool> {
+        let scope = self.control.expressions.last().map_or(0, |s| s.scope);
+        let assigned = self.assigned();
+        let target = self.control.targets[scope..]
+            .iter_mut()
+            .rev()
+            .find(|t| !is_continue || t.next.is_some())
+            .ok_or_else(|| {
+                error(
+                    at,
+                    if is_continue {
+                        "continue outside loop"
+                    } else {
+                        "break outside loop or switch"
+                    },
+                )
+            })?;
+        let label = if is_continue {
+            intersect(&mut target.continues, assigned);
+            target.next.at(at)?
+        } else {
+            intersect(&mut target.breaks, assigned);
+            target.exit
+        };
+        let depth = target.cleanup_depth;
+        self.transfer(Transfer::Jump(label, depth));
+        Ok(false)
+    }
+
+    /// Route a nonlocal jump through each intervening finally exactly once.
+    fn transfer(&mut self, transfer: Transfer) {
+        let depth = match transfer {
+            Transfer::Return => 0,
+            Transfer::Jump(_, depth) => depth,
+        };
+        if depth < self.control.cleanups.len()
+            && let Some(cleanup) = self.control.cleanups.last_mut()
+        {
+            let label = if let Some((_, label)) = cleanup.iter().find(|(kind, _)| *kind == transfer)
+            {
+                *label
+            } else {
+                let label = self.code.label();
+                cleanup.push((transfer, label));
+                label
+            };
+            self.code.goto(label);
+        } else {
+            match transfer {
+                Transfer::Return => self.code.return_value(self.method.ret.kind()),
+                Transfer::Jump(label, _) => self.code.goto(label),
+            }
+        }
+    }
+
+    pub(super) fn return_stmt(&mut self, r: j::ReturnStatement<'s>) -> Result<bool> {
+        let at = r.syntax();
+        if j::CompactConstructorDeclaration::cast(self.method.node).is_some() {
+            return Err(error(at, "return in compact constructor"));
+        }
+        if !self.control.expressions.is_empty() {
+            return Err(error(at, "return inside switch expression"));
+        }
+        match (r.expression(), &self.method.ret) {
+            (None, Ty::Void) => (),
+            (None, _) | (_, Ty::Void) => return Err(error(at, "incompatible return value")),
+            (Some(expr), ret) => self.expect(expr, ret)?,
+        }
+        self.finals.complete(at)?;
+        self.transfer(Transfer::Return);
+        Ok(false)
+    }
+
+    pub(super) fn throw_stmt(&mut self, t: j::ThrowStatement<'s>) -> Result<bool> {
+        let at = t.syntax();
+        let ty = self.expr(t.expression().at(at)?)?;
+        if !self
+            .symbols
+            .assignable(&ty, &Ty::Class("java/lang/Throwable".into()), at)?
+        {
+            return Err(error(at, "throw requires a Throwable"));
+        }
+        self.check_throw(&ty, at)?;
+        self.code.emit(Op::AThrow);
+        Ok(false)
+    }
+
+    fn unchecked(&mut self, ty: &Ty, at: Node<'_>) -> Result<bool> {
+        Ok(*ty == Ty::Null
+            || self
+                .symbols
+                .assignable(ty, &Ty::Class("java/lang/RuntimeException".into()), at)?
+            || self
+                .symbols
+                .assignable(ty, &Ty::Class("java/lang/Error".into()), at)?)
+    }
+
+    pub(super) fn check_throw(&mut self, ty: &Ty, at: Node<'_>) -> Result<()> {
+        if self.unchecked(ty, at)? {
+            return Ok(());
+        }
+        for handler in self.control.handlers.iter_mut().rev() {
+            if self.symbols.assignable(ty, &handler.ty, at)? {
+                handler.used = true;
+                return Ok(());
+            }
+            if self.symbols.assignable(&handler.ty, ty, at)? {
+                handler.used = true;
+            }
+        }
+        for declared in &self.method.member.exceptions {
+            if self
+                .symbols
+                .assignable(ty, &Ty::Class(declared.clone()), at)?
+            {
+                return Ok(());
+            }
+        }
+        Err(error(at, format!("unreported exception {ty}")))
+    }
+
+    pub(super) fn switch_expr(&mut self, expr: j::SwitchExpression<'s>) -> Result<Ty> {
+        let at = expr.syntax();
+        self.switch(expr.selector().at(at)?, expr.body().at(at)?, true)?
+            .1
+            .at(at)
+    }
+
+    pub(super) fn switch_stmt(&mut self, stmt: j::SwitchStatement<'s>) -> Result<bool> {
+        let at = stmt.syntax();
+        Ok(self
+            .switch(stmt.selector().at(at)?, stmt.body().at(at)?, false)?
+            .0)
+    }
+
+    pub(super) fn yield_value(&mut self, expr: j::Expression<'s>) -> Result<bool> {
+        let at = expr.syntax();
+        let ty = self.expr(expr)?;
+        if ty == Ty::Void {
+            return Err(error(at, "yield requires a value"));
+        }
+        let assigned = self.assigned();
+        let target = self
+            .control
+            .expressions
+            .last_mut()
+            .ok_or_else(|| error(at, "yield outside switch expression"))?;
+        let label = self.code.label();
+        target.values.push((ty, label));
+        intersect(&mut target.assigned, assigned);
+        self.code.goto(label);
+        Ok(false)
+    }
+
+    fn switch(
+        &mut self,
+        selector: j::Expression<'s>,
+        block: j::SwitchBlock<'s>,
+        expression: bool,
+    ) -> Result<(bool, Option<Ty>)> {
+        let at = block.syntax();
+        let selector_ty = self.expr(selector)?;
+        let exit = self.code.label();
+        let (entries, cases) = self.switch_labels(block, &selector_ty)?;
+        let exhaustive = expression || cases.null.is_some();
+        let unmatched = if exhaustive && cases.default.is_none() {
+            if cases
+                .variants
+                .as_ref()
+                .is_none_or(|v| v.len() != cases.names.len())
+            {
+                return Err(error(at, "non-exhaustive switch"));
+            }
+            Some(self.code.label())
+        } else {
+            None
+        };
+        let default = cases.default.or(unmatched);
+        self.dispatch(&selector_ty, cases, default.unwrap_or(exit), at)?;
+        if let Some(label) = unmatched {
+            // An enum may acquire another constant after this code was compiled.
+            self.code.bind(label);
+            self.code.new_object("java/lang/MatchException");
+            self.code.emit(Op::Dup);
+            self.code.emit(Op::AConstNull);
+            self.code.emit(Op::AConstNull);
+            self.code.invoke(
+                Invoke::Special,
+                "java/lang/MatchException",
+                "<init>",
+                "(Ljava/lang/String;Ljava/lang/Throwable;)V",
+            );
+            self.code.emit(Op::AThrow);
+        }
+        if expression {
+            self.control.expressions.push(SwitchValue {
+                scope: self.control.targets.len(),
+                values: vec![],
+                assigned: None,
+            });
+        } else {
+            self.control.enter(exit, None);
+        }
+        let before = self.assigned();
+        let locals = self.locals.len();
+        let falls = self.switch_entries(entries, expression, &before, exit)?;
+        self.locals.truncate(locals);
+        if expression {
+            if falls {
+                return Err(error(at, "switch expression may complete without a value"));
+            }
+            let ty = self.finish_switch_value(at, exit)?;
+            return Ok((true, Some(ty)));
+        }
+        let mut state = self.leave(at, falls)?;
+        if default.is_none() {
+            intersect(&mut state.breaks, before);
+        }
+        if falls {
+            intersect(&mut state.breaks, self.assigned());
+        }
+        self.code.bind(exit);
+        if let Some(assigned) = state.breaks {
+            self.restore(&assigned);
+            Ok((true, None))
+        } else {
+            Ok((false, None))
+        }
+    }
+
+    fn switch_labels(
+        &mut self,
+        block: j::SwitchBlock<'s>,
+        selector: &Ty,
+    ) -> Result<(Vec<Arm<'s>>, Cases)> {
+        let mut cases = Cases::default();
+        let mut entries = Vec::new();
+        let at = block.syntax();
+        let unboxed = selector.primitive();
+        let ty = unboxed.as_ref().unwrap_or(selector);
+        if let Some(name) = ty.class_name() {
+            if name != "java/lang/String" {
+                let class = self.symbols.get(name, at)?;
+                if class.access & jolt_classfile::access::ENUM == 0 {
+                    return Err(unsupported(at, "pattern switch selector"));
+                }
+                cases.variants = Some(
+                    class
+                        .fields
+                        .iter()
+                        .filter(|f| f.access & jolt_classfile::access::ENUM != 0)
+                        .map(|f| f.name.clone())
+                        .collect(),
+                );
+            }
+        } else if !ty.integral() || *ty == Ty::Long {
+            return Err(unsupported(at, "switch selector type"));
+        }
+        let mut arrow = None;
+        for entry in block.entries().at(at)?.items() {
+            let label = self.code.label();
+            let rule = matches!(entry, j::SwitchEntrySyntax::SwitchRule(_));
+            if arrow.replace(rule).is_some_and(|prior| prior != rule) {
+                return Err(error(at, "mixed switch label styles"));
+            }
+            let mut add = |case| self.switch_label(case, label, selector, ty, &mut cases);
+            match entry {
+                j::SwitchEntrySyntax::SwitchRule(r) => add(r.label().at(at)?)?,
+                j::SwitchEntrySyntax::SwitchBlockStatementGroup(g) => {
+                    for case in g.labels().at(at)?.elements().filter_map(item) {
+                        add(case)?;
+                    }
+                }
+                j::SwitchEntrySyntax::Bogus(_) => return Err(feature(at)),
+            }
+            entries.push((entry, label));
+        }
+        Ok((entries, cases))
+    }
+
+    fn switch_label(
+        &mut self,
+        case: j::SwitchLabel<'s>,
+        label: Label,
+        selector: &Ty,
+        ty: &Ty,
+        cases: &mut Cases,
+    ) -> Result<()> {
+        use jolt_classpath::Constant as C;
+        let at = case.syntax();
+        if j::lexical_text(case.keyword().at(at)?) == "default" {
+            if cases.default.replace(label).is_some() {
+                return Err(error(at, "duplicate default label"));
+            }
+            return Ok(());
+        }
+        if case.guard().is_some() {
+            return Err(feature(at));
+        }
+        let mut null = false;
+        for (i, part) in case.items().at(at)?.elements().filter_map(item).enumerate() {
+            let expr = match part {
+                j::SwitchLabelItem::CaseConstant(c) => c.expression().at(at)?,
+                j::SwitchLabelItem::Token(token)
+                    if i == 1 && null && j::lexical_text(token) == "default" =>
+                {
+                    if cases.default.replace(label).is_some() {
+                        return Err(error(at, "duplicate default label"));
+                    }
+                    continue;
+                }
+                j::SwitchLabelItem::Token(_) => return Err(error(at, "unexpected default label")),
+                _ => return Err(feature(at)),
+            };
+            if null {
+                return Err(error(at, "only default can follow case null"));
+            }
+            if matches!(expr,j::Expression::LiteralExpression(l) if l.literal().is_some_and(|t|j::lexical_text(t)=="null"))
+            {
+                if selector.kind() != Kind::Ref || i != 0 || cases.null.replace(label).is_some() {
+                    return Err(error(at, "invalid or duplicate case null"));
+                }
+                null = true;
+                continue;
+            }
+            let key = if let Some(variants) = &cases.variants {
+                let name = match expr {
+                    j::Expression::NameExpression(n) => n.identifier().at(at)?,
+                    j::Expression::FieldAccessExpression(f) => {
+                        let qualifier = self.receiver(f.receiver().at(at)?)?;
+                        if !matches!(qualifier,crate::expression::Receiver::Type(owner) if Some(owner.as_str()) == selector.class_name())
+                        {
+                            return Err(error(
+                                at,
+                                "case constant must belong to the selector enum",
+                            ));
+                        }
+                        f.name().at(at)?
+                    }
+                    _ => return Err(error(at, "expected enum case constant")),
+                };
+                let name = self.class.unit.text(name);
+                if !variants.contains(name) {
+                    return Err(error(at, format!("unknown enum constant {name}")));
+                }
+                name.encode_utf16().collect()
+            } else {
+                let value = constants::expression(self, expr)?;
+                match value {
+                    Some((_, C::String(s))) if ty.class_name() == Some("java/lang/String") => {
+                        s.encode_utf16().collect()
+                    }
+                    Some((_, C::Utf16(s))) if ty.class_name() == Some("java/lang/String") => s,
+                    Some((kind, C::Integer(n))) if ty.integral() && kind != Ty::Boolean => {
+                        let valid = match ty {
+                            Ty::Byte => i8::try_from(n).is_ok(),
+                            Ty::Short => i16::try_from(n).is_ok(),
+                            Ty::Char => u16::try_from(n).is_ok(),
+                            _ => true,
+                        };
+                        if !valid {
+                            return Err(error(at, "case value outside selector range"));
+                        }
+                        if cases.integers.insert(n, label).is_some() {
+                            return Err(error(at, "duplicate case label"));
+                        }
+                        continue;
+                    }
+                    _ => return Err(error(at, "expected compatible case constant")),
+                }
+            };
+            if cases.names.insert(key, label).is_some() {
+                return Err(error(at, "duplicate case label"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Enum names survive binary reordering and ignore overridden toString.
+    /// String.hashCode operates on UTF-16 code units. Dispatch by hash, then
+    /// test each colliding constant for equality before entering its arm.
+    fn dispatch(&mut self, ty: &Ty, cases: Cases, default: Label, at: Node<'_>) -> Result<()> {
+        if let Some(null) = cases.null {
+            let slot = self.temp(ty, at)?;
+            self.code.store(Kind::Ref, slot);
+            self.code.load(Kind::Ref, slot);
+            self.code.jump(Condition::Null, null);
+            self.code.load(Kind::Ref, slot);
+        }
+        if ty.unbox(&mut self.code).integral() {
+            self.code
+                .switch(cases.integers.into_iter().collect(), default);
+            return Ok(());
+        }
+        if cases.variants.is_some() {
+            self.code.invoke(
+                Invoke::Virtual,
+                "java/lang/Enum",
+                "name",
+                "()Ljava/lang/String;",
+            );
+        }
+        let slot = self.temp(&Ty::string(), at)?;
+        self.code.emit(Op::Dup);
+        self.code.store(Kind::Ref, slot);
+        self.code
+            .invoke(Invoke::Virtual, "java/lang/String", "hashCode", "()I");
+        let mut groups = BTreeMap::new();
+        for (name, target) in cases.names {
+            let hash = name.iter().fold(0_i32, |hash, &c| {
+                hash.wrapping_mul(31).wrapping_add(i32::from(c))
+            });
+            let (_, group) = groups
+                .entry(hash)
+                .or_insert_with(|| (self.code.label(), Vec::new()));
+            group.push((name, target));
+        }
+        self.code.switch(
+            groups
+                .iter()
+                .map(|(&hash, (label, _))| (hash, *label))
+                .collect(),
+            default,
+        );
+        for (label, group) in groups.into_values() {
+            self.code.bind(label);
+            for (name, target) in group {
+                self.code.load(Kind::Ref, slot);
+                self.code.constant(Constant::Utf16(name));
+                self.code.invoke(
+                    Invoke::Virtual,
+                    "java/lang/String",
+                    "equals",
+                    "(Ljava/lang/Object;)Z",
+                );
+                self.code.jump(Condition::Ne, target);
+            }
+            self.code.goto(default);
+        }
+        Ok(())
+    }
+
+    fn switch_entries(
+        &mut self,
+        entries: Vec<Arm<'s>>,
+        expression: bool,
+        before: &[Assignment],
+        exit: Label,
+    ) -> Result<bool> {
+        let mut falls = false;
+        for (entry, label) in entries {
+            let at = entry.syntax();
+            self.code.bind(label);
+            if falls {
+                self.merge(before);
+            } else {
+                self.restore(before);
+            }
+            let local_count = before.len() - self.finals.assigned.len();
+            for local in &mut self.locals[local_count..] {
+                if falls {
+                    local.assigned.merge(Assignment::Never);
+                } else {
+                    local.assigned = Assignment::Never;
+                }
+            }
+            match entry {
+                j::SwitchEntrySyntax::SwitchBlockStatementGroup(g) => {
+                    falls = true;
+                    for stmt in g
+                        .statements()
+                        .into_iter()
+                        .flat_map(j::BlockStatementList::elements)
+                        .filter_map(item)
+                    {
+                        falls = self.block_statement(stmt, falls)?;
+                    }
+                }
+                j::SwitchEntrySyntax::SwitchRule(rule) => {
+                    let completes = match rule.body().at(at)? {
+                        j::SwitchRuleBody::Expression(e) if expression => self.yield_value(e)?,
+                        j::SwitchRuleBody::Expression(e) => {
+                            self.discard(e)?;
+                            true
+                        }
+                        j::SwitchRuleBody::ThrowStatement(t) => self.throw_stmt(t)?,
+                        j::SwitchRuleBody::Block(b) => self.block(b)?,
+                    };
+                    if completes {
+                        if expression {
+                            return Err(error(at, "switch rule must yield or throw"));
+                        }
+                        let assigned = self.assigned();
+                        intersect(
+                            &mut self.control.targets.last_mut().at(at)?.breaks,
+                            assigned,
+                        );
+                        self.code.goto(exit);
+                    }
+                }
+                j::SwitchEntrySyntax::Bogus(_) => return Err(feature(at)),
+            }
+        }
+        Ok(falls)
+    }
+
+    fn finish_switch_value(&mut self, at: Node<'_>, exit: Label) -> Result<Ty> {
+        let value = self.control.expressions.pop().at(at)?;
+        let mut ty = value
+            .values
+            .first()
+            .ok_or_else(|| error(at, "switch has no result expression"))?
+            .0
+            .clone();
+        for (next, _) in &value.values {
+            ty = self.join_type(&ty, next, at)?;
+        }
+        for (from, label) in value.values {
+            self.code.bind(label);
+            from.adapt(&ty, &mut self.code);
+            self.code.goto(exit);
+        }
+        self.bind_result(exit, &ty);
+        self.restore(&value.assigned.at(at)?);
+        Ok(ty)
+    }
+}
+
+impl<'s> Body<'s, '_, '_> {
+    fn catch_types(
+        &mut self,
+        clause: j::CatchClause<'s>,
+        declared: &mut Vec<Handler>,
+    ) -> Result<(usize, Ty)> {
+        let at = clause.syntax();
+        let param = clause.parameter().at(at)?;
+        if param.dimensions().is_some() {
+            return Err(error(at, "catch type cannot be an array"));
+        }
+        let alternatives = match param.types().and_then(j::CatchTypeList::types).at(at)? {
+            j::CatchParameterTypes::ClassType(t) => vec![j::Type::ClassType(t)],
+            j::CatchParameterTypes::UnionType(union) => {
+                let mut all = vec![union.first_type().at(at)?];
+                all.extend(union.remaining_types().at(at)?.elements().filter_map(item));
+                all
+            }
+            j::CatchParameterTypes::Bogus(_) => return Err(feature(at)),
+        };
+        let first = declared.len();
+        for t in alternatives {
+            let ty = self.symbols.ty(self.class.unit, t)?;
+            if !self
+                .symbols
+                .assignable(&ty, &Ty::Class("java/lang/Throwable".into()), at)?
+            {
+                return Err(error(at, "catch type must be a Throwable"));
+            }
+            for (i, earlier) in declared.iter().enumerate() {
+                if self.symbols.assignable(&ty, &earlier.ty, at)? {
+                    return Err(error(at, "exception already caught"));
+                }
+                if i >= first && self.symbols.assignable(&earlier.ty, &ty, at)? {
+                    return Err(error(at, "related alternatives in multi-catch"));
+                }
+            }
+            let used = self.unchecked(&ty, at)?
+                || matches!(&ty,Ty::Class(c) if c=="java/lang/Exception" || c=="java/lang/Throwable");
+            declared.push(Handler { ty, used });
+        }
+        // The verifier merges unrelated references as Object. Recover the
+        // most specific superclass common to all the alternatives.
+        let mut common = declared[first].ty.clone();
+        let mut seen = HashSet::new();
+        for other in &declared[first + 1..] {
+            while !self.symbols.assignable(&other.ty, &common, at)? {
+                let name = common.class_name().at(at)?;
+                if !seen.insert(name.to_owned()) {
+                    return Err(error(at, "cyclic exception hierarchy"));
+                }
+                let parent = self.symbols.get(name, at)?.super_name.clone().at(at)?;
+                common = Ty::Class(parent);
+            }
+        }
+        Ok((declared.len() - first, common))
+    }
+
+    fn catch_body(
+        &mut self,
+        clause: j::CatchClause<'s>,
+        alternatives: &[Handler],
+        ty: Ty,
+        start: Label,
+        end: Label,
+    ) -> Result<bool> {
+        let node = clause.syntax();
+        let target = self.code.label();
+        for handler in alternatives {
+            if !handler.used {
+                return Err(error(node, "exception never thrown by try body"));
+            }
+            self.code
+                .catch(start, end, target, Some(handler.ty.class_name().at(node)?));
+        }
+        self.bind_result(target, &ty);
+        let param = clause.parameter().at(node)?;
+        let is_final =
+            crate::declarations::final_modifier(param.modifiers())? || alternatives.len() > 1;
+        let slot = self.declare(
+            self.class.unit.text(param.name().at(node)?),
+            ty,
+            is_final,
+            true,
+            node,
+        )?;
+        self.code.store(Kind::Ref, slot);
+        let completes = self.block(clause.body().at(node)?)?;
+        self.locals.pop();
+        Ok(completes)
+    }
+
+    pub(super) fn try_stmt(
+        &mut self,
+        body: j::Block<'s>,
+        catches: Option<j::CatchClauseList<'s>>,
+        finally: Option<j::FinallyClause<'s>>,
+        resources: Option<j::ResourceSpecification<'s>>,
+    ) -> Result<bool> {
+        let at = body.syntax();
+        if !self.control.expressions.is_empty() {
+            return Err(unsupported(at, "try inside switch expression"));
+        }
+        let mut groups = Vec::new();
+        let mut declared = Vec::new();
+        for clause in catches
+            .into_iter()
+            .flat_map(j::CatchClauseList::elements)
+            .filter_map(item)
+        {
+            let (count, ty) = self.catch_types(clause, &mut declared)?;
+            groups.push((clause, count, ty));
+        }
+        let keep = self.control.handlers.len();
+        self.control.handlers.extend(declared.into_iter().rev());
+        if finally.is_some() {
+            self.prepare_cleanup();
+        }
+        self.control.protected.push(self.assigned());
+        let start = self.code.label();
+        let end = self.code.label();
+        let done = self.code.label();
+        let mut success = None;
+        self.code.bind(start);
+        let falls = if let Some(spec) = resources {
+            self.resources(spec, body)?
+        } else {
+            self.block(body)?
+        };
+        self.code.bind(end);
+        if falls {
+            intersect(&mut success, self.assigned());
+            self.code.goto(done);
+        }
+        let before = self.control.protected.pop().at(at)?;
+        if finally.is_some() {
+            self.control.protected.push(before.clone());
+        }
+        let mut handlers = self.control.handlers.split_off(keep);
+        for (catch, count, ty) in groups {
+            self.restore(&before);
+            let split = handlers.len() - count;
+            if self.catch_body(catch, &handlers[split..], ty, start, end)? {
+                intersect(&mut success, self.assigned());
+                self.code.goto(done);
+            }
+            handlers.truncate(split);
+        }
+        if let Some(clause) = finally {
+            let cleanup = self.control.protected.pop().at(at)?;
+            self.restore(&cleanup);
+            if !self.finally(
+                Cleanup::Block(clause.body().at(at)?),
+                start,
+                done,
+                success.is_some(),
+                at,
+            )? {
+                return Ok(false);
+            }
+            if let Some(flags) = &mut success {
+                for (normal, after) in flags.iter_mut().zip(self.assigned()) {
+                    if after == Assignment::Always || *normal == Assignment::Never {
+                        *normal = after;
+                    }
+                }
+            }
+        } else {
+            self.code.bind(done);
+        }
+        if let Some(flags) = success {
+            self.restore(&flags);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Evaluate the monitor once. A failed monitorenter (e.g. a null
+    /// reference) must not attempt monitorexit, so start protection only
+    /// after acquisition. The same cleanup serves all structured exits.
+    pub(super) fn synchronized(&mut self, stmt: j::SynchronizedStatement<'s>) -> Result<bool> {
+        let at = stmt.syntax();
+        if !self.control.expressions.is_empty() {
+            return Err(unsupported(at, "synchronized inside switch expression"));
+        }
+        let monitor = self.expr(stmt.expression().at(at)?)?;
+        if monitor.kind() != Kind::Ref || monitor == Ty::Null {
+            return Err(error(at, "synchronized requires a reference type"));
+        }
+        let slot = self.temp(&monitor, at)?;
+        self.code.store(Kind::Ref, slot);
+        self.prepare_cleanup();
+        let start = self.code.label();
+        let done = self.code.label();
+        self.code.load(Kind::Ref, slot);
+        self.code.emit(Op::MonitorEnter);
+        self.code.bind(start);
+        let normal = self.block(stmt.body().at(at)?)?;
+        if normal {
+            self.code.goto(done);
+        }
+        self.finally(Cleanup::Monitor(slot), start, done, normal, at)
+    }
+
+    fn prepare_cleanup(&mut self) {
+        // A shared finally joins abrupt paths where a local was still
+        // unassigned and normal ones where a subsequent read is legal.
+        // Give those slots a verifier type without changing source flow.
+        for i in 0..self.locals.len() {
+            let local = &self.locals[i];
+            if local.assigned != Assignment::Always {
+                self.default_value(local.ty.kind(), local.slot);
+            }
+        }
+        self.control.cleanups.push(Vec::new());
+    }
+
+    fn resources(
+        &mut self,
+        spec: j::ResourceSpecification<'s>,
+        body: j::Block<'s>,
+    ) -> Result<bool> {
+        let at = spec.syntax();
+        let keep = self.locals.len();
+        let mut active = Vec::new();
+        for resource in spec.resources().at(at)?.elements().filter_map(item) {
+            let slot = self.open_resource(resource)?;
+            self.prepare_cleanup();
+            let start = self.code.label();
+            self.code.bind(start);
+            active.push((slot, start));
+        }
+        let mut falls = self.block(body)?;
+        for (slot, start) in active.into_iter().rev() {
+            let done = self.code.label();
+            if falls {
+                self.code.goto(done);
+            }
+            falls = self.finally(Cleanup::Resource(slot), start, done, falls, at)?;
+        }
+        self.locals.truncate(keep);
+        Ok(falls)
+    }
+
+    fn open_resource(&mut self, resource: j::Resource<'s>) -> Result<u16> {
+        let at = resource.syntax();
+        let (ty, slot) = match resource.value().at(at)? {
+            j::ResourceValueSyntax::ResourceVariableDeclaration(v) => {
+                let name = self.class.unit.text(v.name().at(at)?);
+                let init = v.initializer().at(at)?;
+                match v.r#type().at(at)? {
+                    j::ResourceVariableType::Type(source) => {
+                        let ty = self.symbols.ty(self.class.unit, source)?;
+                        let slot = self.declare(name, ty.clone(), true, false, at)?;
+                        self.initializer(init, &ty)?;
+                        self.locals.last_mut().at(at)?.assigned = Assignment::Always;
+                        (ty, slot)
+                    }
+                    j::ResourceVariableType::Token(_) => {
+                        let expr = j::Expression::cast(init.value().at(at)?.syntax()).at(at)?;
+                        let ty = self.expr(expr)?;
+                        let slot = self.declare(name, ty.clone(), true, true, at)?;
+                        (ty, slot)
+                    }
+                }
+            }
+            j::ResourceValueSyntax::VariableAccess(v) => {
+                let j::VariableAccessExpression::NameExpression(name) = v.expression().at(at)?
+                else {
+                    return Err(feature(at));
+                };
+                let id = self.class.unit.text(name.identifier().at(at)?);
+                let local = self
+                    .locals
+                    .iter_mut()
+                    .find(|l| l.name == id)
+                    .ok_or_else(|| unsupported(at, "resource field"))?;
+                if local.reassigned {
+                    return Err(error(at, "resource must be effectively final"));
+                }
+                local.is_final = true;
+                let ty = self.expr(j::Expression::NameExpression(name))?;
+                let slot = self.temp(&ty, at)?;
+                (ty, slot)
+            }
+            j::ResourceValueSyntax::Bogus(_) => return Err(feature(at)),
+        };
+        if ty == Ty::Null
+            || !self
+                .symbols
+                .assignable(&ty, &Ty::Class("java/lang/AutoCloseable".into()), at)?
+        {
+            return Err(error(at, "resource must be AutoCloseable"));
+        }
+        let method = self
+            .symbols
+            .method(&self.class.name, ty.class_name().at(at)?, "close", &[], at)?
+            .method;
+        for exception in method.member.exceptions {
+            self.check_throw(&Ty::Class(exception), at)?;
+        }
+        self.code.store(Kind::Ref, slot);
+        Ok(slot)
+    }
+
+    /// Close each resource in reverse order. A close failure is suppressed
+    /// only when a prior exception is already propagating (JLS §14.20.3).
+    fn close_resource(&mut self, slot: u16, primary: u16, at: Node<'_>) -> Result<()> {
+        let start = self.code.label();
+        let end = self.code.label();
+        let catch = self.code.label();
+        let rethrow = self.code.label();
+        let done = self.code.label();
+        self.code.load(Kind::Ref, slot);
+        self.code.jump(Condition::Null, done);
+        self.code.bind(start);
+        self.code.load(Kind::Ref, slot);
+        self.code
+            .invoke(Invoke::Interface, "java/lang/AutoCloseable", "close", "()V");
+        self.code.bind(end);
+        self.code.goto(done);
+        self.code.catch(start, end, catch, None);
+        self.code.bind(catch);
+        let failure = self.temp(&Ty::Null, at)?;
+        self.code.store(Kind::Ref, failure);
+        self.code.load(Kind::Ref, primary);
+        self.code.jump(Condition::Null, rethrow);
+        self.code.load(Kind::Ref, primary);
+        self.code.load(Kind::Ref, failure);
+        self.code.invoke(
+            Invoke::Virtual,
+            "java/lang/Throwable",
+            "addSuppressed",
+            "(Ljava/lang/Throwable;)V",
+        );
+        self.code.goto(done);
+        self.code.bind(rethrow);
+        self.code.load(Kind::Ref, failure);
+        self.code.emit(Op::AThrow);
+        self.code.bind(done);
+        Ok(())
+    }
+
+    /// Route normal completion, exceptional exit, and nonlocal jumps through
+    /// one copy of the finally block. The discriminator is zero for normal
+    /// completion, positive for a transfer and negative for rethrow.
+    fn finally(
+        &mut self,
+        cleanup: Cleanup<'s>,
+        start: Label,
+        done: Label,
+        normal: bool,
+        at: Node<'_>,
+    ) -> Result<bool> {
+        let transfers = self.control.cleanups.pop().at(at)?;
+        let exception = self.temp(&Ty::Null, at)?;
+        let action = self.temp(&Ty::Int, at)?;
+        let kind = self.method.ret.kind();
+        let result = if kind != Kind::Void && transfers.iter().any(|(t, _)| *t == Transfer::Return)
+        {
+            Some(self.temp(&self.method.ret, at)?)
+        } else {
+            None
+        };
+        let handler = self.code.label();
+        let enter = self.code.label();
+        self.code.catch(start, handler, handler, None);
+        self.code.bind(handler);
+        self.code.store(Kind::Ref, exception);
+        if let Some(slot) = result {
+            self.default_value(kind, slot);
+        }
+        self.code.int(-1);
+        self.code.goto(enter);
+        for (i, (transfer, label)) in transfers.iter().enumerate() {
+            if *transfer == Transfer::Return {
+                self.bind_result(*label, &self.method.ret);
+            } else {
+                self.code.bind(*label);
+            }
+            if let Some(slot) = result {
+                if *transfer == Transfer::Return {
+                    self.code.store(kind, slot);
+                } else {
+                    self.default_value(kind, slot);
+                }
+            }
+            self.default_value(Kind::Ref, exception);
+            self.code
+                .int(i32::try_from(i + 1).map_err(|_| error(at, "too many finally exits"))?);
+            self.code.goto(enter);
+        }
+        if normal {
+            self.code.bind(done);
+            if let Some(slot) = result {
+                self.default_value(kind, slot);
+            }
+            self.default_value(Kind::Ref, exception);
+            self.code.int(0);
+        }
+        self.code.bind(enter);
+        self.code.store(Kind::Int, action);
+        match cleanup {
+            Cleanup::Block(block) if !self.block(block)? => return Ok(false),
+            Cleanup::Block(_) => (),
+            Cleanup::Resource(slot) => self.close_resource(slot, exception, at)?,
+            Cleanup::Monitor(slot) => {
+                self.code.load(Kind::Ref, slot);
+                self.code.emit(Op::MonitorExit);
+            }
+        }
+        let exit = self.code.label();
+        if normal {
+            self.code.load(Kind::Int, action);
+            self.code.jump(Condition::Eq, exit);
+        }
+        for (i, (transfer, _)) in transfers.into_iter().enumerate() {
+            let next = self.code.label();
+            self.code.load(Kind::Int, action);
+            self.code
+                .int(i32::try_from(i + 1).map_err(|_| error(at, "too many finally exits"))?);
+            self.code.jump(Condition::IntNe, next);
+            if transfer == Transfer::Return
+                && let Some(slot) = result
+            {
+                self.code.load(kind, slot);
+            }
+            self.transfer(transfer);
+            self.code.bind(next);
+        }
+        self.code.load(Kind::Ref, exception);
+        self.code.emit(Op::AThrow);
+        self.code.bind(exit);
+        Ok(normal)
+    }
+
+    fn default_value(&mut self, kind: Kind, slot: u16) {
+        match kind {
+            Kind::Ref => self.code.emit(Op::AConstNull),
+            Kind::Int => self.code.int(0),
+            Kind::Float => self.code.constant(Constant::Float(0.0)),
+            Kind::Double => self.code.constant(Constant::Double(0.0)),
+            Kind::Long => self.code.constant(Constant::Long(0)),
+            Kind::Void => return,
+        }
+        self.code.store(kind, slot);
+    }
+}

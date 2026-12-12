@@ -10,8 +10,11 @@ use jolt_syntax::{Language, RawSyntaxKind};
 
 pub(crate) use generated::JavaSyntaxFactory;
 pub use generated::*;
+pub use lexer::{lexical_text, literal_utf16};
 pub use parser::{JavaParse, parse};
-pub use semantics::{ModifierPartition, binary_precedence, is_assignment_operator, is_contextual};
+pub use semantics::{
+    ModifierPartition, binary_precedence, has_deprecated_tag, is_assignment_operator, is_contextual,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct JavaLanguage;

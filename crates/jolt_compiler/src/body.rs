@@ -1,0 +1,1174 @@
+//! Statement lowering and local-variable flow. A statement's result says
+//! whether control can fall through to the following instruction.
+use crate::{
+    Node, Required, Result,
+    control::{Control, intersect},
+    declarations::{Declaration, Finals, Implementation, Initializer, Method},
+    error, feature, item,
+    symbols::{Symbols, dimensions},
+    types::Ty,
+    unsupported,
+};
+use jolt_classfile::{Code, Condition, Field, Invoke, Kind, Label, Op, access};
+use jolt_java_syntax as j;
+use jolt_syntax::AstNode;
+
+/// JLS §16. Reads require assignment on every incoming path. A final
+/// variable can be written only when no incoming path has assigned it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Assignment {
+    Never,
+    Maybe,
+    Always,
+}
+
+impl Assignment {
+    pub(super) fn merge(&mut self, other: Self) {
+        if *self != other {
+            *self = Self::Maybe;
+        }
+    }
+}
+
+pub(super) struct Local<'s> {
+    pub name: &'s str,
+    pub slot: u16,
+    pub ty: Ty,
+    pub assigned: Assignment,
+    pub is_final: bool,
+    pub(super) reassigned: bool,
+    pub constant: Option<jolt_classpath::Constant>,
+}
+
+pub(super) struct Body<'s, 'b, 'p> {
+    pub class: &'b Declaration<'s>,
+    pub method: &'b Method<'s>,
+    pub symbols: &'b mut Symbols<'p>,
+    pub code: Code,
+    pub locals: Vec<Local<'s>>,
+    pub(super) control: Control,
+    pub(super) finals: Finals,
+    pub(super) next_slot: u16,
+    pub(super) before_super: bool,
+    /// Whether the enclosing field or block initializer is static. Lambda
+    /// bodies inherit this context even when lowered to a synthetic method.
+    pub(super) initializing: Option<bool>,
+    pub(super) lambdas: &'b mut crate::lambda::Lambdas,
+}
+
+impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
+    pub(super) fn compile(
+        class: &'b Declaration<'s>,
+        method: &'b Method<'s>,
+        symbols: &'b mut Symbols<'p>,
+        lambdas: &'b mut crate::lambda::Lambdas,
+        initializing: Option<bool>,
+    ) -> Result<Option<Code>> {
+        let mut b = Self {
+            class,
+            method,
+            symbols,
+            lambdas,
+            locals: vec![],
+            control: Control::default(),
+            finals: Finals::new(class, method),
+            code: Code::new(),
+            next_slot: u16::from(method.member.access & access::STATIC == 0),
+            before_super: false,
+            initializing,
+        };
+        if class.header.flags & access::ENUM != 0 && method.member.name == "<init>" {
+            b.next_slot += 2; // Enum name and ordinal precede source parameters.
+        }
+        for (token, ty, is_final) in &method.params {
+            b.declare(
+                class.unit.text(*token),
+                ty.clone(),
+                *is_final,
+                true,
+                method.node,
+            )?;
+        }
+        let falls = match method.body {
+            Implementation::Constructor(block) => b.constructor(block)?,
+            Implementation::StaticInit => {
+                if class.header.flags & access::ENUM != 0 {
+                    crate::enums::initialize(&mut b)?;
+                }
+                b.initialize(true)?;
+                true
+            }
+            Implementation::Block(block) => b.block(block)?,
+            Implementation::Lambda(expr) => b.lambda_body(expr)?,
+            Implementation::Abstract => return Ok(None),
+            Implementation::Anonymous => return Ok(Some(crate::anonymous::constructor(&mut b)?)),
+            Implementation::Enum => return Ok(Some(crate::enums::compile(&mut b)?)),
+            Implementation::Record => {
+                crate::records::compile(&mut b)?;
+                return Ok(Some(b.code));
+            }
+        };
+        if falls {
+            if method.ret != Ty::Void {
+                return Err(error(method.node, "missing return statement"));
+            }
+            b.finals.complete(method.node)?;
+            b.code.return_value(Kind::Void);
+        }
+        Ok(Some(b.code))
+    }
+
+    pub(super) fn is_static(&self) -> bool {
+        self.method.member.access & access::STATIC != 0
+    }
+
+    // Budget recursive lowering separately from the parser. Debug builds
+    // on a 2 MiB worker stack need room for both the current body and a
+    // constant-expression probe. A nested invocation (including argument
+    // inference) uses about three times the stack of a nested statement.
+    fn nested<T>(
+        &mut self,
+        cost: usize,
+        at: Node<'_>,
+        lower: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        if self.symbols.body_depth + cost > 96 {
+            return Err(unsupported(at, "statement or expression nesting too deep"));
+        }
+        self.symbols.body_depth += cost;
+        let result = lower(self);
+        self.symbols.body_depth -= cost;
+        result
+    }
+
+    pub(super) fn nested_expression<T>(
+        &mut self,
+        at: Node<'_>,
+        lower: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        self.nested(3, at, lower)
+    }
+
+    pub(super) fn temp(&mut self, ty: &Ty, at: Node<'_>) -> Result<u16> {
+        let slot = self.next_slot;
+        self.next_slot = slot
+            .checked_add(1 + u16::from(ty.wide()))
+            .ok_or_else(|| error(at, "too many local variables"))?;
+        Ok(slot)
+    }
+
+    pub(super) fn declare(
+        &mut self,
+        name: &'s str,
+        ty: Ty,
+        is_final: bool,
+        assigned: bool,
+        at: Node<'_>,
+    ) -> Result<u16> {
+        if self.locals.iter().any(|l| l.name == name) {
+            return Err(error(at, format!("duplicate local variable {name}")));
+        }
+        let slot = self.temp(&ty, at)?;
+        if let Some(name) = verification_type(&ty) {
+            self.code.reference_local(slot, name);
+        }
+        self.locals.push(Local {
+            name,
+            slot,
+            ty,
+            is_final,
+            reassigned: false,
+            assigned: if assigned {
+                Assignment::Always
+            } else {
+                Assignment::Never
+            },
+            constant: None,
+        });
+        Ok(slot)
+    }
+
+    fn constructor(&mut self, block: Option<j::ConstructorBody<'s>>) -> Result<bool> {
+        let mut entries = block
+            .and_then(j::ConstructorBody::entries)
+            .into_iter()
+            .flat_map(j::ConstructorBodyEntryList::items)
+            .peekable();
+        let mut args = None;
+        let mut delegates = false;
+        if let Some(j::ConstructorBodyEntry::ConstructorInvocation(invocation)) =
+            entries.peek().copied()
+        {
+            if invocation.qualifier().is_some() {
+                return Err(feature(invocation.syntax()));
+            }
+            delegates = j::lexical_text(invocation.target().at(invocation.syntax())?) == "this";
+            args = invocation.arguments();
+            entries.next();
+        }
+        let owner = if delegates {
+            &self.class.name
+        } else {
+            &self.class.parent
+        };
+        self.code.load(Kind::Ref, 0);
+        self.before_super = true;
+        if self.class.header.flags & access::ENUM != 0 {
+            if !delegates && args.is_some() {
+                return Err(error(
+                    self.method.node,
+                    "explicit super invocation in enum constructor",
+                ));
+            }
+            self.code.load(Kind::Ref, 1);
+            self.code.load(Kind::Int, 2);
+            if delegates {
+                self.construct(owner, args, self.method.node)?;
+            } else {
+                self.code
+                    .invoke(Invoke::Special, owner, "<init>", "(Ljava/lang/String;I)V");
+            }
+        } else {
+            self.construct(owner, args, self.method.node)?;
+        }
+        self.before_super = false;
+        if delegates {
+            self.finals.delegate();
+        } else {
+            self.initialize(false)?;
+        }
+        let mut falls = true;
+        for e in entries {
+            let j::ConstructorBodyEntry::BlockStatement(stmt) = e else {
+                return Err(feature(e.syntax()));
+            };
+            falls = self.block_statement(stmt, falls)?;
+        }
+        Ok(falls)
+    }
+
+    fn initialize(&mut self, static_init: bool) -> Result<()> {
+        self.initializing = Some(static_init);
+        // Initializers are in class scope, outside the constructor parameters.
+        let params = std::mem::take(&mut self.locals);
+        for init in &self.class.initializers {
+            match init {
+                Initializer::Field {
+                    name,
+                    value,
+                    ty,
+                    is_static,
+                } if *is_static == static_init => {
+                    if !static_init {
+                        self.code.load(Kind::Ref, 0);
+                    }
+                    self.initializer(*value, ty)?;
+                    let op = if static_init {
+                        Field::PutStatic
+                    } else {
+                        Field::PutField
+                    };
+                    self.code
+                        .field(op, &self.class.name, name, &ty.descriptor());
+                }
+                Initializer::Block(block, is_static)
+                    if *is_static == static_init && !self.block(*block)? =>
+                {
+                    return Err(error(
+                        block.syntax(),
+                        "initializer cannot complete normally",
+                    ));
+                }
+                _ => (),
+            }
+        }
+        self.locals = params;
+        self.initializing = None;
+        Ok(())
+    }
+
+    pub(super) fn block(&mut self, block: j::Block<'s>) -> Result<bool> {
+        let start = self.locals.len();
+        let mut falls = true;
+        for s in block
+            .statements()
+            .into_iter()
+            .flat_map(j::BlockStatementList::elements)
+            .filter_map(item)
+        {
+            falls = self.block_statement(s, falls)?;
+        }
+        self.locals.truncate(start);
+        Ok(falls)
+    }
+
+    pub(super) fn block_statement(
+        &mut self,
+        stmt: j::BlockStatement<'s>,
+        reachable: bool,
+    ) -> Result<bool> {
+        let at = stmt.syntax();
+        if !reachable {
+            return Err(error(at, "unreachable statement"));
+        }
+        let entry = stmt.item().at(at)?;
+        if let j::BlockItem::LocalVariableDeclaration(decl) = entry {
+            self.line(at);
+            self.local(decl)?;
+            return Ok(true);
+        }
+        self.statement(j::Statement::cast(entry.syntax()).ok_or_else(|| feature(at))?)
+    }
+
+    pub(super) fn line(&mut self, at: Node<'_>) {
+        if let Ok(n) =
+            u16::try_from(self.class.unit.lines.line_col(at.text_range().start()).line + 1)
+        {
+            self.code.line(n);
+        }
+    }
+
+    fn local(&mut self, decl: j::LocalVariableDeclaration<'s>) -> Result<()> {
+        let at = decl.syntax();
+        let is_final = crate::declarations::final_modifier(decl.modifiers())?;
+        let declared = match decl.r#type().at(at)? {
+            j::LocalVariableType::Type(ty) => Some(self.symbols.ty(self.class.unit, ty)?),
+            j::LocalVariableType::Token(_) => None,
+        };
+        for v in decl.declarators().at(at)?.elements().filter_map(item) {
+            let name = self.class.unit.text(v.name().at(at)?);
+            if let Some(base) = &declared {
+                let ty = base.clone().array(dimensions(v.dimensions()), at)?;
+                let slot = self.declare(name, ty.clone(), is_final, false, at)?;
+                if let Some(value) = v.initializer() {
+                    if is_final
+                        && let Some(expr) =
+                            value.value().and_then(|i| j::Expression::cast(i.syntax()))
+                    {
+                        let constant = crate::constants::expression(self, expr)?
+                            .and_then(|v| crate::constants::assigned(v, &ty));
+                        self.locals.last_mut().at(at)?.constant = constant;
+                    }
+                    self.initializer(value, &ty)?;
+                    self.code.store(ty.kind(), slot);
+                    self.locals.last_mut().at(at)?.assigned = Assignment::Always;
+                }
+            } else {
+                let expr = v
+                    .initializer()
+                    .and_then(j::VariableInitializer::value)
+                    .and_then(|i| j::Expression::cast(i.syntax()))
+                    .ok_or_else(|| error(at, "var needs an initializer"))?;
+                let ty = self.expr(expr)?;
+                if matches!(ty, Ty::Void | Ty::Null) {
+                    return Err(error(at, "cannot infer local type"));
+                }
+                let kind = ty.kind();
+                let slot = self.declare(name, ty, is_final, true, at)?;
+                self.code.store(kind, slot);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn statement(&mut self, s: j::Statement<'s>) -> Result<bool> {
+        self.nested(1, s.syntax(), |body| body.lower_statement(s))
+    }
+
+    fn lower_statement(&mut self, s: j::Statement<'s>) -> Result<bool> {
+        use j::Statement as S;
+        let at = s.syntax();
+        self.line(at);
+        match s {
+            S::Block(b) => self.block(b),
+            S::EmptyStatement(_) => Ok(true),
+            S::ExpressionStatement(stmt) => {
+                self.discard(stmt.expression().at(at)?)?;
+                Ok(true)
+            }
+            S::ReturnStatement(r) => self.return_stmt(r),
+            S::ThrowStatement(t) => self.throw_stmt(t),
+            S::SynchronizedStatement(stmt) => self.synchronized(stmt),
+            S::TryStatement(t) => self.try_stmt(t.body().at(at)?, t.catches(), t.finally(), None),
+            S::TryWithResourcesStatement(t) => {
+                self.try_stmt(t.body().at(at)?, t.catches(), t.finally(), t.resources())
+            }
+            S::SwitchStatement(t) => self.switch_stmt(t),
+            S::YieldStatement(y) => self.yield_value(y.expression().at(at)?),
+            S::DoStatement(d) => self.do_loop(d),
+            S::IfStatement(i) => self.if_statement(i),
+            S::WhileStatement(w) => self.repeat(w.condition(), w.body().at(at)?, None),
+            S::ForStatement(f) => {
+                let form = match f.form().at(at)? {
+                    j::ForStatementForm::BasicForStatement(form) => form,
+                    j::ForStatementForm::EnhancedForStatement(form) => {
+                        return self.enhanced_for(form);
+                    }
+                };
+                let start = self.locals.len();
+                if let Some(init) = form.initializer().and_then(j::ForInitializer::value) {
+                    match init {
+                        j::ForInitializerValue::LocalVariableDeclaration(d) => self.local(d)?,
+                        j::ForInitializerValue::StatementExpressionList(l) => {
+                            self.expressions(l)?;
+                        }
+                    }
+                }
+                let init_end = self.locals.len();
+                let falls = self.repeat(
+                    form.condition(),
+                    form.body().at(at)?,
+                    form.update().and_then(j::ForUpdate::expressions),
+                )?;
+                self.locals.drain(start..init_end);
+                Ok(falls)
+            }
+            S::BreakStatement(b) if b.label().is_none() => self.branch(false, at),
+            S::ContinueStatement(c) if c.label().is_none() => self.branch(true, at),
+            _ => Err(feature(at)),
+        }
+    }
+
+    fn expressions(&mut self, list: j::StatementExpressionList<'s>) -> Result<()> {
+        for expr in list.elements().filter_map(item) {
+            self.discard(expr)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn discard(&mut self, expr: j::Expression<'s>) -> Result<()> {
+        let ty = self.expr(expr)?;
+        if ty != Ty::Void {
+            self.code.emit(if ty.wide() { Op::Pop2 } else { Op::Pop });
+        }
+        Ok(())
+    }
+
+    pub(super) fn assigned(&self) -> Vec<Assignment> {
+        self.finals
+            .assigned
+            .iter()
+            .copied()
+            .chain(self.locals.iter().map(|l| l.assigned))
+            .collect()
+    }
+    pub(super) fn restore(&mut self, before: &[Assignment]) {
+        self.merge_assignments(before, false);
+    }
+
+    pub(super) fn merge(&mut self, after: &[Assignment]) {
+        self.merge_assignments(after, true);
+    }
+
+    fn merge_assignments(&mut self, other: &[Assignment], intersect: bool) {
+        let flags = self
+            .finals
+            .assigned
+            .iter_mut()
+            .chain(self.locals.iter_mut().map(|l| &mut l.assigned));
+        for (flag, &value) in flags.zip(other) {
+            if intersect {
+                flag.merge(value);
+            } else {
+                *flag = value;
+            }
+        }
+    }
+
+    fn if_statement(&mut self, mut i: j::IfStatement<'s>) -> Result<bool> {
+        // Like the parser, walk an arbitrarily long else-if ladder without
+        // recursion. Every arm that completes flows to the same join.
+        let base = self.locals.len();
+        let end = self.code.label();
+        let mut joined = None;
+        let mut bindings = Vec::new();
+        let mut scope = base;
+        let mut first = true;
+        let falls = loop {
+            let at = i.syntax();
+            let start = self.locals.len();
+            let otherwise = self.code.label();
+            let negative = self.condition(i.condition().at(at)?, false, otherwise)?;
+            let yes = self.scoped_statement(i.then_branch().at(at)?)?;
+            let branch = i.else_branch();
+            if yes {
+                // Only the outer if's patterns can escape, and only when
+                // exactly one of its branches can complete normally.
+                if first {
+                    bindings = self.locals.split_off(base);
+                } else {
+                    bindings.clear();
+                }
+                intersect(&mut joined, self.assigned());
+                if branch.is_some() {
+                    self.code.goto(end);
+                }
+            }
+            self.code.bind(otherwise);
+            self.locals.truncate(start);
+            self.follow(negative);
+            if first && !yes {
+                scope = self.locals.len();
+            }
+            match branch {
+                Some(j::Statement::IfStatement(next)) => {
+                    first = false;
+                    i = next;
+                    self.line(i.syntax());
+                }
+                Some(other) => break self.statement(other)?,
+                None => break true,
+            }
+        };
+        self.code.bind(end);
+        self.locals.truncate(scope);
+        if let Some(assigned) = joined {
+            self.merge_assignments(&assigned, falls);
+            if !falls {
+                self.locals.extend(bindings);
+            }
+            return Ok(true);
+        }
+        Ok(falls)
+    }
+
+    fn scoped_statement(&mut self, statement: j::Statement<'s>) -> Result<bool> {
+        let start = self.locals.len();
+        let falls = self.statement(statement)?;
+        self.locals.truncate(start);
+        Ok(falls)
+    }
+
+    /// A blank final outside the loop must still be definitely unassigned
+    /// on each back edge. Writes that only reach break or return are fine.
+    fn back_edge(
+        &mut self,
+        before: &[Assignment],
+        after: &[Assignment],
+        at: Node<'_>,
+    ) -> Result<()> {
+        for (index, (&was, &now)) in before.iter().zip(after).enumerate() {
+            if was != Assignment::Never || now == Assignment::Never {
+                continue;
+            }
+            if let Some(local) = index.checked_sub(self.finals.assigned.len())
+                && !self.locals[local].is_final
+            {
+                self.locals[local].reassigned = true;
+                continue;
+            }
+            return Err(error(at, "final variable might be assigned in a loop"));
+        }
+        Ok(())
+    }
+
+    fn repeat(
+        &mut self,
+        condition: Option<j::Expression<'s>>,
+        body: j::Statement<'s>,
+        update: Option<j::StatementExpressionList<'s>>,
+    ) -> Result<bool> {
+        let base = self.locals.len();
+        let before = self.assigned();
+        let top = self.code.label();
+        let exit = self.code.label();
+        let next = self.code.label();
+        self.code.bind(top);
+        let negative = if let Some(cond) = condition {
+            let literal = if let j::Expression::LiteralExpression(lit) = cond {
+                lit.literal().map(j::lexical_text)
+            } else {
+                None
+            };
+            match literal.as_deref() {
+                Some("false") => return Err(error(body.syntax(), "unreachable loop body")),
+                Some("true") => None,
+                _ => Some(self.condition(cond, false, exit)?),
+            }
+        } else {
+            None
+        };
+        self.control.enter(exit, Some(next));
+        let falls = self.scoped_statement(body)?;
+        let state = self.leave(body.syntax(), falls)?;
+        self.code.bind(next);
+        if falls || state.continues.is_some() {
+            if let Some(list) = update {
+                self.expressions(list)?;
+            }
+            self.back_edge(&before, &self.assigned(), body.syntax())?;
+            self.code.goto(top);
+        }
+        self.code.bind(exit);
+        self.locals.truncate(base);
+        if let Some(breaks) = state.breaks {
+            self.restore(&breaks);
+            if let Some(edge) = negative {
+                self.merge(&edge.assigned);
+            }
+            return Ok(true);
+        }
+        if let Some(edge) = negative {
+            self.follow(edge);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn do_loop(&mut self, stmt: j::DoStatement<'s>) -> Result<bool> {
+        let at = stmt.syntax();
+        let base = self.locals.len();
+        let before = self.assigned();
+        let top = self.code.label();
+        let exit = self.code.label();
+        let next = self.code.label();
+        self.code.bind(top);
+        self.control.enter(exit, Some(next));
+        let falls = self.scoped_statement(stmt.body().at(at)?)?;
+        let state = self.leave(at, falls)?;
+        self.code.bind(next);
+        let cond = stmt.condition().at(at)?;
+        let literal = if let j::Expression::LiteralExpression(lit) = cond {
+            lit.literal().map(j::lexical_text)
+        } else {
+            None
+        };
+        let repeats = falls || state.continues.is_some();
+        if literal.as_deref() == Some("true") {
+            if repeats {
+                self.back_edge(&before, &self.assigned(), at)?;
+                self.code.goto(top);
+            }
+        } else {
+            let edge = self.condition(cond, true, top)?;
+            if repeats && literal.as_deref() != Some("false") {
+                self.back_edge(&before, &edge.assigned, at)?;
+            }
+        }
+        self.code.bind(exit);
+        let normal = literal.as_deref() != Some("true") && repeats;
+        if let Some(breaks) = state.breaks {
+            self.locals.truncate(base);
+            self.merge_assignments(&breaks, normal);
+            return Ok(true);
+        }
+        Ok(normal)
+    }
+
+    fn enhanced_for(&mut self, stmt: j::EnhancedForStatement<'s>) -> Result<bool> {
+        let at = stmt.syntax();
+        let j::EnhancedForVariableSyntax::EnhancedForVariable(var) = stmt.variable().at(at)? else {
+            return Err(feature(at));
+        };
+        let source = self.expr(stmt.iterable().at(at)?)?;
+        // Evaluate the sequence exactly once, before introducing the variable.
+        let top = self.code.label();
+        let next = self.code.label();
+        let exit = self.code.label();
+        let (element, index) = self.next_element(source, top, exit, at)?;
+        let ty = match var.r#type().at(at)? {
+            j::EnhancedForVariableType::Type(t) => self
+                .symbols
+                .ty(self.class.unit, t)?
+                .array(dimensions(var.dimensions()), at)?,
+            j::EnhancedForVariableType::Token(_) if var.dimensions().is_none() => element.clone(),
+            j::EnhancedForVariableType::Token(_) => {
+                return Err(error(at, "var cannot have array dimensions"));
+            }
+        };
+        if !self.symbols.assignable(&element, &ty, at)? {
+            if index.is_none() {
+                return Err(unsupported(at, "generic Iterable element inference"));
+            }
+            return Err(error(at, "incompatible enhanced-for element type"));
+        }
+        element.convert(&ty, &mut self.code);
+        let before = self.assigned();
+        let is_final = crate::declarations::final_modifier(var.modifiers())?;
+        let kind = ty.kind();
+        let slot = self.declare(
+            self.class.unit.text(var.name().at(at)?),
+            ty,
+            is_final,
+            true,
+            at,
+        )?;
+        self.code.store(kind, slot);
+        self.control.enter(exit, Some(next));
+        let falls = self.scoped_statement(stmt.body().at(at)?)?;
+        let state = self.leave(at, falls)?;
+        self.code.bind(next);
+        if falls || state.continues.is_some() {
+            self.back_edge(&before, &self.assigned(), at)?;
+            if let Some(index) = index {
+                self.code.iinc(index, 1);
+            }
+            self.code.goto(top);
+        }
+        self.code.bind(exit);
+        self.locals.pop();
+        self.restore(&before);
+        if let Some(breaks) = state.breaks {
+            self.merge(&breaks);
+        }
+        Ok(true)
+    }
+
+    fn next_element(
+        &mut self,
+        source: Ty,
+        top: jolt_classfile::Label,
+        exit: jolt_classfile::Label,
+        at: Node<'_>,
+    ) -> Result<(Ty, Option<u16>)> {
+        let sequence = self.temp(&source, at)?;
+        if let Ty::Array(component) = source {
+            self.code.store(Kind::Ref, sequence);
+            let index = self.temp(&Ty::Int, at)?;
+            self.code.int(0);
+            self.code.store(Kind::Int, index);
+            self.code.bind(top);
+            self.code.load(Kind::Int, index);
+            self.code.load(Kind::Ref, sequence);
+            self.code.emit(Op::ArrayLength);
+            self.code.jump(Condition::IntGe, exit);
+            self.code.load(Kind::Ref, sequence);
+            self.code.load(Kind::Int, index);
+            self.code.emit(component.array_ops().0);
+            Ok((*component, Some(index)))
+        } else if source != Ty::Null
+            && self
+                .symbols
+                .assignable(&source, &Ty::Class("java/lang/Iterable".into()), at)?
+        {
+            self.code.invoke(
+                Invoke::Interface,
+                "java/lang/Iterable",
+                "iterator",
+                "()Ljava/util/Iterator;",
+            );
+            self.code.store(Kind::Ref, sequence);
+            self.code.bind(top);
+            self.code.load(Kind::Ref, sequence);
+            self.code
+                .invoke(Invoke::Interface, "java/util/Iterator", "hasNext", "()Z");
+            self.code.jump(Condition::Eq, exit);
+            self.code.load(Kind::Ref, sequence);
+            self.code.invoke(
+                Invoke::Interface,
+                "java/util/Iterator",
+                "next",
+                "()Ljava/lang/Object;",
+            );
+            let args = self
+                .symbols
+                .supertype_arguments(&source, "java/lang/Iterable", at)?;
+            let element = if let [arg] = args.as_slice() {
+                self.code
+                    .checkcast(arg.class_name().unwrap_or(&arg.descriptor()));
+                arg.clone()
+            } else {
+                Ty::Class("java/lang/Object".into())
+            };
+            Ok((element, None))
+        } else {
+            Err(error(at, "enhanced for requires an array or Iterable"))
+        }
+    }
+}
+
+/// Class names in stack-map entries are erased. Array types retain their
+/// entire descriptor, including the dimensions.
+fn verification_type(ty: &Ty) -> Option<String> {
+    match ty {
+        Ty::Class(name) | Ty::Applied(name, _) => Some(name.clone()),
+        Ty::Array(_) => Some(ty.descriptor()),
+        _ => None,
+    }
+}
+
+impl Body<'_, '_, '_> {
+    pub(super) fn bind_result(&mut self, label: Label, ty: &Ty) {
+        if let Some(name) = verification_type(ty) {
+            self.code.bind_reference(label, name);
+        } else {
+            self.code.bind(label);
+        }
+    }
+
+    /// Common type of two standalone expression arms. A target-typed
+    /// conditional can use its declared target directly. For standalone
+    /// joins we retain one representable supertype; intersection types and
+    /// generic least-containing type arguments are not modeled here.
+    pub(super) fn join_type(&mut self, left: &Ty, right: &Ty, at: Node<'_>) -> Result<Ty> {
+        if left == right {
+            return Ok(left.clone());
+        }
+        if left == &Ty::Void || right == &Ty::Void {
+            return Err(error(at, "void branch result"));
+        }
+        if left.widens_to(right) {
+            return Ok(right.clone());
+        }
+        if right.widens_to(left) {
+            return Ok(left.clone());
+        }
+        let a = left.primitive();
+        let b = right.primitive();
+        let x = a.as_ref().unwrap_or(left);
+        let y = b.as_ref().unwrap_or(right);
+        if x == y {
+            return Ok(x.clone());
+        }
+        if x.numeric() && y.numeric() {
+            return x.promote(y, at);
+        }
+        // Box primitives in a reference context such as (flag ? 1 : null).
+        let a = left.wrapper().map(|name| Ty::Class(name.into()));
+        let b = right.wrapper().map(|name| Ty::Class(name.into()));
+        let x = a.as_ref().unwrap_or(left);
+        let y = b.as_ref().unwrap_or(right);
+        self.join_reference(x, y, at)
+    }
+
+    fn join_reference(&mut self, left: &Ty, right: &Ty, at: Node<'_>) -> Result<Ty> {
+        if self.symbols.assignable(left, right, at)? {
+            return Ok(right.clone());
+        }
+        if self.symbols.assignable(right, left, at)? {
+            return Ok(left.clone());
+        }
+        if let (Ty::Array(x), Ty::Array(y)) = (left, right)
+            && x.kind() == Kind::Ref
+            && y.kind() == Kind::Ref
+        {
+            // Component types never undergo numeric unboxing.
+            return Ok(Ty::Array(Box::new(self.join_reference(x, y, at)?)));
+        }
+        let (Some(l), Some(r)) = (left.class_name(), right.class_name()) else {
+            return Ok(Ty::Class("java/lang/Object".into()));
+        };
+        let owner = self.common_reference(l, r, at)?;
+        if owner == "java/lang/Object"
+            || (left.arguments().is_empty() && right.arguments().is_empty())
+        {
+            return Ok(Ty::Class(owner));
+        }
+        let a = self.symbols.supertype_arguments(left, &owner, at)?;
+        let b = self.symbols.supertype_arguments(right, &owner, at)?;
+        if a.is_empty() || b.is_empty() {
+            return Ok(Ty::Class(owner));
+        }
+        let args = a
+            .into_iter()
+            .zip(b)
+            .map(|(x, y)| if x == y { x } else { Ty::Wildcard })
+            .collect();
+        Ok(Ty::Applied(owner, args))
+    }
+
+    /// Visit each ancestor once per operand, including inherited
+    /// interfaces. A shared class other than Object wins. Otherwise keep
+    /// the most specific shared interface if it is unique.
+    fn common_reference(&mut self, left: &str, right: &str, at: Node<'_>) -> Result<String> {
+        use std::collections::{HashSet, VecDeque};
+        let mut left_types = HashSet::new();
+        let mut queue = VecDeque::from([left.to_owned()]);
+        while let Some(name) = queue.pop_front() {
+            if !left_types.insert(name.clone()) {
+                continue;
+            }
+            let class = self.symbols.get(&name, at)?;
+            queue.extend(class.super_name.iter().chain(&class.interfaces).cloned());
+        }
+        queue.push_back(right.to_owned());
+        let mut visited = HashSet::new();
+        let mut interfaces = HashSet::new();
+        let mut parents = HashSet::new();
+        while let Some(name) = queue.pop_front() {
+            if !visited.insert(name.clone()) {
+                continue;
+            }
+            let class = self.symbols.get(&name, at)?;
+            queue.extend(class.super_name.iter().chain(&class.interfaces).cloned());
+            if left_types.contains(&name) && name != "java/lang/Object" {
+                if class.access & access::INTERFACE == 0 {
+                    return Ok(name);
+                }
+                interfaces.insert(name);
+                parents.extend(class.interfaces.iter().cloned());
+            }
+        }
+        let mut remaining = interfaces.difference(&parents);
+        if let Some(name) = remaining.next()
+            && remaining.next().is_none()
+        {
+            return Ok(name.clone());
+        }
+        Ok("java/lang/Object".into())
+    }
+}
+
+/// Definite assignment and pattern variables carried along one edge of a
+/// boolean condition (JLS §§6.3, 16). The complementary, fall-through
+/// edge remains in the Body so the next operand can use its bindings.
+struct Guard<'s> {
+    assigned: Vec<Assignment>,
+    bindings: Vec<Local<'s>>,
+}
+
+impl Guard<'_> {
+    fn check_bindings(&self, other: &[Local<'_>], at: Node<'_>) -> Result<()> {
+        if !self.bindings.is_empty() && !other.is_empty() {
+            let names = self
+                .bindings
+                .iter()
+                .map(|local| local.name)
+                .collect::<std::collections::HashSet<_>>();
+            if other.iter().any(|local| names.contains(local.name)) {
+                return Err(error(at, "duplicate match binding"));
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_short(&mut self, other: Self, at: Node<'_>) -> Result<()> {
+        self.check_bindings(&other.bindings, at)?;
+        for (flag, incoming) in self.assigned.iter_mut().zip(other.assigned) {
+            flag.merge(incoming);
+        }
+        self.bindings.clear();
+        Ok(())
+    }
+}
+
+impl<'s> Body<'s, '_, '_> {
+    fn follow(&mut self, guard: Guard<'s>) {
+        self.restore(&guard.assigned);
+        self.locals.extend(guard.bindings);
+    }
+
+    /// Like an if statement, each arm of ?: sees only the patterns and
+    /// definite assignments on its incoming path. Buffer the second arm
+    /// until both result types are available for conversion.
+    pub(super) fn conditional(
+        &mut self,
+        c: j::ConditionalExpression<'s>,
+        target: Option<&Ty>,
+    ) -> Result<Ty> {
+        let at = c.syntax();
+        let base = self.locals.len();
+        let otherwise = self.code.label();
+        let done = self.code.label();
+        let negative = self.condition(c.condition().at(at)?, false, otherwise)?;
+        let yes = self.arm(c.then_expression().at(at)?, target)?;
+        self.locals.truncate(base);
+        let after = self.assigned();
+        self.follow(negative);
+        let outer = std::mem::take(&mut self.code);
+        let no = self.arm(c.else_expression().at(at)?, target)?;
+        let fragment = std::mem::replace(&mut self.code, outer);
+        self.locals.truncate(base);
+        self.merge(&after);
+        let ty = self.join_type(&yes, &no, at)?;
+        if ty == Ty::Void {
+            return Err(error(at, "void conditional expression"));
+        }
+        yes.adapt(&ty, &mut self.code);
+        self.code.goto(done);
+        self.code.bind(otherwise);
+        self.code.append(fragment);
+        no.adapt(&ty, &mut self.code);
+        self.bind_result(done, &ty);
+        Ok(ty)
+    }
+
+    fn arm(&mut self, expr: j::Expression<'s>, target: Option<&Ty>) -> Result<Ty> {
+        if let Some(ty) = target {
+            self.expect(expr, ty)?;
+            Ok(ty.clone())
+        } else {
+            self.expr(expr)
+        }
+    }
+
+    pub(super) fn boolean_value(&mut self, expr: j::Expression<'s>) -> Result<Ty> {
+        let base = self.locals.len();
+        let no = self.code.label();
+        let done = self.code.label();
+        let negative = self.condition(expr, false, no)?;
+        self.locals.truncate(base);
+        self.merge(&negative.assigned);
+        self.code.int(1);
+        self.code.goto(done);
+        self.code.bind(no);
+        self.code.int(0);
+        self.code.bind(done);
+        Ok(Ty::Boolean)
+    }
+
+    fn condition(
+        &mut self,
+        expr: j::Expression<'s>,
+        sense: bool,
+        target: Label,
+    ) -> Result<Guard<'s>> {
+        self.nested(1, expr.syntax(), |body| body.test(expr, sense, target))
+    }
+
+    fn test(&mut self, expr: j::Expression<'s>, sense: bool, target: Label) -> Result<Guard<'s>> {
+        use j::Expression as E;
+        let at = expr.syntax();
+        match expr {
+            E::ParenthesizedExpression(p) => {
+                return self.condition(p.expression().at(at)?, sense, target);
+            }
+            E::UnaryExpression(u) if u.operator().is_some_and(|op| j::lexical_text(op) == "!") => {
+                return self.condition(u.operand().at(at)?, !sense, target);
+            }
+            E::BinaryExpression(b) => {
+                let op = j::lexical_text(b.operator().at(at)?);
+                if matches!(op.as_ref(), "&&" | "||") {
+                    return self.logical(b, op == "||", sense, target);
+                }
+            }
+            E::InstanceofExpression(i) => {
+                if let Some(j::InstanceofTargetSyntax::TypePattern(pattern)) = i.target() {
+                    return self.pattern(i.expression().at(at)?, pattern, sense, target);
+                }
+            }
+            _ => (),
+        }
+        self.expect(expr, &Ty::Boolean)?;
+        self.code
+            .jump(if sense { Condition::Ne } else { Condition::Eq }, target);
+        Ok(Guard {
+            assigned: self.assigned(),
+            bindings: Vec::new(),
+        })
+    }
+
+    fn logical(
+        &mut self,
+        b: j::BinaryExpression<'s>,
+        short: bool,
+        sense: bool,
+        target: Label,
+    ) -> Result<Guard<'s>> {
+        let at = b.syntax();
+        let base = self.locals.len();
+        let skip = if short == sense {
+            target
+        } else {
+            self.code.label()
+        };
+        // All but the last operand short-circuit to the same edge. Fold
+        // their flow states in evaluation order, keeping matching bindings
+        // on the fall-through path for the next operand.
+        let mut expr = b.left().at(at)?;
+        let mut operands = Vec::new();
+        while let j::Expression::BinaryExpression(inner) = expr {
+            let op = j::lexical_text(inner.operator().at(at)?);
+            if op != if short { "||" } else { "&&" } {
+                break;
+            }
+            operands.push(inner.right().at(at)?);
+            expr = inner.left().at(at)?;
+        }
+        let mut left = self.condition(expr, short, skip)?;
+        for operand in operands.into_iter().rev() {
+            let next = self.condition(operand, short, skip)?;
+            left.merge_short(next, operand.syntax())?;
+        }
+        let in_scope = self.locals.len();
+        let mut right = self.condition(b.right().at(at)?, sense, target)?;
+        if short == sense {
+            left.merge_short(right, at)?;
+            return Ok(left);
+        }
+        left.check_bindings(&self.locals[in_scope..], at)?;
+        // A taken jump here requires evaluating both sides. It inherits
+        // the left operand's bindings plus those established by the right.
+        self.locals.truncate(in_scope);
+        let mut bindings = self.locals.split_off(base);
+        bindings.append(&mut right.bindings);
+        right.bindings = bindings;
+        right.assigned.truncate(self.finals.assigned.len() + base);
+        self.code.bind(skip);
+        self.merge(&left.assigned);
+        Ok(right)
+    }
+
+    fn pattern(
+        &mut self,
+        expr: j::Expression<'s>,
+        pattern: j::TypePattern<'s>,
+        sense: bool,
+        target: Label,
+    ) -> Result<Guard<'s>> {
+        let at = pattern.syntax();
+        let source = self.expr(expr)?;
+        if source.kind() != Kind::Ref {
+            return Err(error(at, "instanceof requires a reference"));
+        }
+        let syntax = j::Type::cast(pattern.r#type().at(at)?.syntax()).at(at)?;
+        let ty = self
+            .symbols
+            .ty(self.class.unit, syntax)?
+            .array(dimensions(pattern.dimensions()), at)?;
+        let name =
+            verification_type(&ty).ok_or_else(|| unsupported(at, "primitive type pattern"))?;
+        if ty
+            .arguments()
+            .iter()
+            .any(|arg| !matches!(arg, Ty::Wildcard))
+        {
+            return Err(unsupported(at, "non-reifiable type pattern"));
+        }
+        if !self.symbols.assignable(&source, &ty, at)?
+            && !self.symbols.assignable(&ty, &source, at)?
+        {
+            let source_flags = if let Some(n) = source.class_name() {
+                self.symbols.get(n, at)?.access
+            } else {
+                access::FINAL
+            };
+            let target_flags = if let Some(n) = ty.class_name() {
+                self.symbols.get(n, at)?.access
+            } else {
+                access::FINAL
+            };
+            if (source_flags | target_flags) & access::INTERFACE == 0
+                || (source_flags | target_flags) & access::FINAL != 0
+            {
+                return Err(error(at, "incompatible instanceof types"));
+            }
+        }
+        // Evaluate once. A separate slot avoids claiming the narrowed
+        // type for the source on paths where instanceof was false.
+        let temp = self.temp(&source, at)?;
+        self.code.store(Kind::Ref, temp);
+        self.code.load(Kind::Ref, temp);
+        self.code.instance_of(&name);
+        let miss = if sense { self.code.label() } else { target };
+        self.code.jump(Condition::Eq, miss);
+        let base = self.locals.len();
+        let assigned = self.assigned();
+        let id = self.class.unit.text(pattern.name().at(at)?);
+        if id != "_" {
+            let is_final = crate::declarations::final_modifier(pattern.modifiers())?;
+            let slot = self.declare(id, ty, is_final, true, at)?;
+            self.code.load(Kind::Ref, temp);
+            self.code.checkcast(&name);
+            self.code.store(Kind::Ref, slot);
+        }
+        let bindings = if sense {
+            self.code.goto(target);
+            self.code.bind(miss);
+            self.locals.split_off(base)
+        } else {
+            Vec::new()
+        };
+        Ok(Guard { assigned, bindings })
+    }
+}

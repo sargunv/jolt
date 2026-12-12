@@ -1,0 +1,1204 @@
+//! Compilation units, type headers, and member entry (before body attribution).
+use crate::{
+    ClassFile, Node, Required, Result, Source,
+    body::{Assignment, Body},
+    error, feature, item, literals,
+    symbols::{Symbols, dimensions, qualified},
+    types::Ty,
+    unsupported,
+};
+use jolt_classfile::{Class as Writer, access as a};
+use jolt_classpath::{Class, Member};
+use jolt_java_syntax as j;
+use jolt_syntax::{AstNode, LineIndex, SyntaxToken, TokenId};
+use std::collections::HashMap;
+
+// Retain only changed spellings. Ordinary names continue to borrow source
+// text, while all references and declarations can borrow for the parse lifetime.
+pub(super) fn translated_names(parse: &j::JavaParse<'_>) -> Result<HashMap<TokenId, String>> {
+    let mut names = HashMap::new();
+    for token in parse.syntax().tokens() {
+        if token.kind() == j::JavaSyntaxKind::Identifier.to_raw()
+            && let std::borrow::Cow::Owned(name) = j::lexical_text(token)
+        {
+            names.insert(token.id(), name);
+        } else if token.kind() == j::JavaSyntaxKind::At.to_raw()
+            && let Some(ann) = j::Annotation::cast(token.parent())
+        {
+            crate::annotations::check_site(ann)?;
+        }
+    }
+    Ok(names)
+}
+
+pub(super) struct Unit<'s> {
+    names: &'s HashMap<TokenId, String>,
+    pub source: &'s Source,
+    pub lines: LineIndex,
+    pub package: String,
+    pub statics: Vec<crate::imports::StaticImport<'s>>,
+    pub imports: HashMap<String, String>,
+    pub wildcards: Vec<String>,
+    pub classes: Vec<Header<'s>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Header<'s> {
+    pub(super) node: Node<'s>,
+    pub(super) name: &'s str,
+    pub(super) flags: u16,
+    pub(super) parent: Option<j::ExtendsClause<'s>>,
+    pub(super) interfaces: Option<j::TypeList<'s>>,
+    pub(super) members: Node<'s>,
+    pub(super) outer: Option<&'s str>,
+    pub(super) source_flags: u16,
+}
+
+impl<'s> Unit<'s> {
+    pub(super) fn text(&self, token: SyntaxToken<'s>) -> &'s str {
+        self.names
+            .get(&token.id())
+            .map_or_else(|| token.text(), String::as_str)
+    }
+
+    pub(super) fn new(
+        source: &'s Source,
+        root: j::CompilationUnit<'s>,
+        names: &'s HashMap<TokenId, String>,
+    ) -> Result<Self> {
+        use j::CompilationUnitItem as I;
+        let mut unit = Self {
+            source,
+            names,
+            lines: LineIndex::new(&source.text),
+            package: String::new(),
+            imports: HashMap::new(),
+            statics: vec![],
+            wildcards: vec!["java/lang".into()],
+            classes: vec![],
+        };
+        let mut compact = false;
+        for entry in root.items().at(root.syntax())?.items() {
+            let at = entry.syntax();
+            match entry {
+                I::PackageDeclaration(p) => {
+                    if !unit.package.is_empty()
+                        || !unit.imports.is_empty()
+                        || !unit.statics.is_empty()
+                        || !unit.classes.is_empty()
+                    {
+                        return Err(error(at, "misplaced package declaration"));
+                    }
+                    unit.package = qualified(p.name().at(at)?);
+                }
+                I::ImportDeclaration(i) => {
+                    if i.module_keyword().is_some() {
+                        return Err(feature(at));
+                    }
+                    if !unit.classes.is_empty() {
+                        return Err(error(at, "import after type declaration"));
+                    }
+                    let name = qualified(i.name().at(at)?);
+                    if i.static_keyword().is_some() {
+                        unit.statics.push(crate::imports::StaticImport::new(
+                            name,
+                            i.star().is_some(),
+                            at,
+                        )?);
+                    } else if i.star().is_some() {
+                        unit.wildcards.push(name);
+                    } else {
+                        let simple = name.rsplit('/').next().at(at)?.to_owned();
+                        if unit
+                            .imports
+                            .insert(simple, name.clone())
+                            .is_some_and(|n| n != name)
+                        {
+                            return Err(error(at, "conflicting imports"));
+                        }
+                    }
+                }
+                I::AnnotationInterfaceDeclaration(a) => unit.add_annotation(a, None)?,
+                I::EnumDeclaration(e) => unit.add_enum(e, None)?,
+                I::RecordDeclaration(r) => unit.add_record(r, None)?,
+                I::ClassDeclaration(c) => unit.add_class(c, None)?,
+                I::FieldDeclaration(_) | I::MethodDeclaration(_) => compact = true,
+                I::InterfaceDeclaration(i) => unit.add_interface(i, None)?,
+                I::EmptyDeclaration(_) => (),
+                _ => return Err(feature(at)),
+            }
+        }
+        if compact {
+            let at = root.syntax();
+            if !unit.package.is_empty() || !unit.classes.is_empty() {
+                return Err(unsupported(
+                    at,
+                    "compact source with package or nested types",
+                ));
+            }
+            let name = source.path.file_stem().and_then(|s| s.to_str()).at(at)?;
+            if name.is_empty()
+                || name.starts_with(|c: char| c.is_numeric())
+                || !name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+            {
+                return Err(error(at, "invalid compact source name"));
+            }
+            unit.classes.push(Header {
+                node: at,
+                name,
+                flags: a::FINAL | a::SUPER,
+                source_flags: a::FINAL,
+                outer: None,
+                parent: None,
+                interfaces: None,
+                members: root.items().at(at)?.syntax(),
+            });
+        }
+        Ok(unit)
+    }
+
+    /// Enter member types before resolving any declarations. Members of an
+    /// interface (including an annotation interface) are implicitly public
+    /// and static, regardless of the member's own declaration kind.
+    fn add_header(&mut self, mut header: Header<'s>, outer: Option<Header<'s>>) -> Result<()> {
+        use j::ClassBodyMember as M;
+        if let Some(parent) = outer {
+            if parent.outer.is_some() {
+                return Err(unsupported(
+                    header.node,
+                    "multiple levels of member classes",
+                ));
+            }
+            if parent.name == header.name {
+                return Err(error(
+                    header.node,
+                    "member type has the enclosing type's name",
+                ));
+            }
+            if parent.flags & a::INTERFACE != 0 {
+                if header.source_flags & (a::PRIVATE | a::PROTECTED) != 0 {
+                    return Err(error(header.node, "interface members are public"));
+                }
+                header.flags |= a::PUBLIC;
+                header.source_flags |= a::PUBLIC | a::STATIC;
+            } else if header.source_flags & a::STATIC == 0 {
+                return Err(unsupported(header.node, "non-static inner class"));
+            }
+        }
+        self.classes.push(header);
+        for member in header
+            .members
+            .children()
+            .filter_map(|e| M::cast(e.as_node()?))
+        {
+            let at = member.syntax();
+            if header.flags & a::ANNOTATION != 0 && matches!(member, M::MethodDeclaration(_)) {
+                return Err(error(
+                    at,
+                    "annotation elements cannot declare parameters, throws or a body",
+                ));
+            }
+            let nested = Some(header);
+            match member {
+                M::ClassDeclaration(c) => self.add_class(c, nested)?,
+                M::RecordDeclaration(r) => self.add_record(r, nested)?,
+                M::EnumDeclaration(e) => self.add_enum(e, nested)?,
+                M::InterfaceDeclaration(i) => self.add_interface(i, nested)?,
+                M::AnnotationInterfaceDeclaration(a) => self.add_annotation(a, nested)?,
+                _ => (),
+            }
+        }
+        Ok(())
+    }
+
+    fn add_interface(
+        &mut self,
+        i: j::InterfaceDeclaration<'s>,
+        outer: Option<Header<'s>>,
+    ) -> Result<()> {
+        let at = i.syntax();
+        if i.permits().is_some() {
+            return Err(unsupported(at, "sealed interface"));
+        }
+        let allowed = if outer.is_some() {
+            VIS | a::STATIC
+        } else {
+            a::PUBLIC
+        };
+        let flags = type_modifiers(i.modifiers(), allowed | a::ABSTRACT)?;
+        let body = i.body().and_then(j::InterfaceBody::members).at(at)?;
+        let name = self.text(i.name().at(at)?);
+        self.add_header(
+            Header {
+                node: at,
+                name,
+                flags: (flags & a::PUBLIC) | a::INTERFACE | a::ABSTRACT,
+                source_flags: flags
+                    | a::INTERFACE
+                    | a::ABSTRACT
+                    | if outer.is_some() { a::STATIC } else { 0 },
+                outer: outer.map(|p| p.name),
+                parent: None,
+                interfaces: i.extends().and_then(j::ExtendsClause::types),
+                members: body.syntax(),
+            },
+            outer,
+        )
+    }
+
+    fn add_class(&mut self, c: j::ClassDeclaration<'s>, outer: Option<Header<'s>>) -> Result<()> {
+        let at = c.syntax();
+        if c.permits().is_some() {
+            return Err(unsupported(at, "sealed class"));
+        }
+        let allowed = if outer.is_some() {
+            VIS | a::STATIC
+        } else {
+            a::PUBLIC
+        };
+        let flags = type_modifiers(c.modifiers(), allowed | a::ABSTRACT | a::FINAL)?;
+        let name = self.text(c.name().at(at)?);
+        let members = c.body().and_then(j::ClassBody::members).at(at)?;
+        let visibility = if flags & a::PROTECTED != 0 {
+            a::PUBLIC
+        } else {
+            flags & a::PUBLIC
+        };
+        self.add_header(
+            Header {
+                node: at,
+                name,
+                source_flags: flags,
+                flags: visibility | (flags & (a::FINAL | a::ABSTRACT)) | a::SUPER,
+                outer: outer.map(|p| p.name),
+                parent: c.extends(),
+                interfaces: c.implements().and_then(j::ImplementsClause::types),
+                members: members.syntax(),
+            },
+            outer,
+        )
+    }
+
+    fn add_annotation(
+        &mut self,
+        decl: j::AnnotationInterfaceDeclaration<'s>,
+        outer: Option<Header<'s>>,
+    ) -> Result<()> {
+        let at = decl.syntax();
+        let allowed = if outer.is_some() {
+            VIS | a::STATIC
+        } else {
+            a::PUBLIC
+        };
+        let source_flags = type_modifiers(decl.modifiers(), allowed | a::ABSTRACT)?
+            | a::ANNOTATION
+            | a::INTERFACE
+            | a::ABSTRACT
+            | if outer.is_some() { a::STATIC } else { 0 };
+        let body = decl
+            .body()
+            .and_then(j::AnnotationInterfaceBody::members)
+            .at(at)?;
+        let name = self.text(decl.name().at(at)?);
+        self.add_header(
+            Header {
+                node: at,
+                name,
+                flags: source_flags & !(a::PRIVATE | a::PROTECTED | a::STATIC),
+                source_flags,
+                outer: outer.map(|p| p.name),
+                parent: None,
+                interfaces: None,
+                members: body.syntax(),
+            },
+            outer,
+        )
+    }
+
+    fn add_enum(&mut self, e: j::EnumDeclaration<'s>, outer: Option<Header<'s>>) -> Result<()> {
+        let at = e.syntax();
+        let allowed = if outer.is_some() {
+            VIS | a::STATIC
+        } else {
+            a::PUBLIC
+        };
+        let source_flags = type_modifiers(e.modifiers(), allowed)?
+            | a::ENUM
+            | a::FINAL
+            | if outer.is_some() { a::STATIC } else { 0 };
+        let flags = a::ENUM
+            | a::FINAL
+            | a::SUPER
+            | if source_flags & (a::PUBLIC | a::PROTECTED) != 0 {
+                a::PUBLIC
+            } else {
+                0
+            };
+        let body = e.body().at(at)?;
+        self.add_header(
+            Header {
+                node: at,
+                name: self.text(e.name().at(at)?),
+                flags,
+                source_flags,
+                outer: outer.map(|p| p.name),
+                parent: None,
+                interfaces: e.implements().and_then(j::ImplementsClause::types),
+                members: body
+                    .members()
+                    .map_or_else(|| body.syntax(), jolt_syntax::AstNode::syntax),
+            },
+            outer,
+        )
+    }
+
+    fn add_record(&mut self, r: j::RecordDeclaration<'s>, outer: Option<Header<'s>>) -> Result<()> {
+        let at = r.syntax();
+        let visibility = if outer.is_some() {
+            VIS | a::STATIC
+        } else {
+            a::PUBLIC
+        };
+        let source_flags = type_modifiers(r.modifiers(), visibility | a::FINAL)?
+            | a::FINAL
+            | if outer.is_some() { a::STATIC } else { 0 };
+        let flags = a::FINAL
+            | a::SUPER
+            | if source_flags & (a::PUBLIC | a::PROTECTED) != 0 {
+                a::PUBLIC
+            } else {
+                0
+            };
+        let members = r.body().and_then(j::RecordBody::members).at(at)?;
+        if members
+            .items()
+            .any(|m| matches!(m, j::ClassBodyMember::ConstructorDeclaration(_)))
+        {
+            return Err(unsupported(at, "explicit record constructor"));
+        }
+        self.add_header(
+            Header {
+                node: at,
+                name: self.text(r.name().at(at)?),
+                flags,
+                source_flags,
+                outer: outer.map(|p| p.name),
+                parent: None,
+                interfaces: r.implements().and_then(j::ImplementsClause::types),
+                members: members.syntax(),
+            },
+            outer,
+        )
+    }
+
+    fn binary_name(&self, h: Header<'_>) -> String {
+        if let Some(outer) = h.outer {
+            format!("{}${}", self.qualify(outer), h.name)
+        } else {
+            self.qualify(h.name)
+        }
+    }
+
+    pub(super) fn nested(&self, name: &str, site: Node<'_>) -> Option<String> {
+        let mut node = Some(site);
+        while let Some(current) = node {
+            if let Some(token) = j::ClassDeclaration::cast(current)
+                .and_then(j::ClassDeclaration::name)
+                .or_else(|| {
+                    j::InterfaceDeclaration::cast(current).and_then(j::InterfaceDeclaration::name)
+                })
+                .or_else(|| j::EnumDeclaration::cast(current).and_then(j::EnumDeclaration::name))
+                .or_else(|| {
+                    j::RecordDeclaration::cast(current).and_then(j::RecordDeclaration::name)
+                })
+                .or_else(|| {
+                    j::AnnotationInterfaceDeclaration::cast(current)
+                        .and_then(j::AnnotationInterfaceDeclaration::name)
+                })
+            {
+                let outer = j::lexical_text(token);
+                if let Some(h) = self
+                    .classes
+                    .iter()
+                    .find(|h| h.outer == Some(outer.as_ref()) && h.name == name)
+                {
+                    return Some(self.binary_name(*h));
+                }
+            }
+            node = current.parent();
+        }
+        None
+    }
+
+    pub(super) fn qualify(&self, name: &str) -> String {
+        if self.package.is_empty() {
+            name.into()
+        } else {
+            format!("{}/{name}", self.package)
+        }
+    }
+}
+
+// Source-only flag. As with strictfp on Java 25, never emit this bit.
+const DEFAULT: u16 = 0x8000;
+const VIS: u16 = a::PUBLIC | a::PRIVATE | a::PROTECTED;
+pub(super) fn modifiers(mods: Option<j::ModifierList<'_>>, allowed: u16) -> Result<u16> {
+    let mut flags = 0;
+    let Some(list) = mods else { return Ok(0) };
+    let at = list.syntax();
+    for m in list.items() {
+        let flag = match m {
+            j::ModifierElement::Token(t) => match j::lexical_text(t).as_ref() {
+                "public" => a::PUBLIC,
+                "private" => a::PRIVATE,
+                "protected" => a::PROTECTED,
+                "static" => a::STATIC,
+                "abstract" => a::ABSTRACT,
+                "final" => a::FINAL,
+                "native" => a::NATIVE,
+                "synchronized" => a::SYNCHRONIZED,
+                "volatile" => a::VOLATILE,
+                "transient" => a::TRANSIENT,
+                "default" => DEFAULT,
+                "strictfp" => a::STRICT,
+                _ => return Err(unsupported(at, format!("modifier {}", t.text()))),
+            },
+            j::ModifierElement::Annotation(_) => continue,
+            _ => return Err(feature(at)),
+        };
+        if flag & allowed == 0 || flags & flag != 0 || (flag & VIS != 0 && flags & VIS != 0) {
+            return Err(error(at, "invalid or duplicate modifier"));
+        }
+        flags |= flag;
+        if flags & a::ABSTRACT != 0 && flags & a::FINAL != 0 {
+            return Err(error(at, "invalid abstract declaration"));
+        }
+    }
+    Ok(flags)
+}
+
+fn type_modifiers(mods: Option<j::ModifierList<'_>>, allowed: u16) -> Result<u16> {
+    Ok(modifiers(mods, allowed | a::STRICT)? & !a::STRICT)
+}
+
+pub(super) fn final_modifier(mods: Option<j::ParameterModifierList<'_>>) -> Result<bool> {
+    let Some(list) = mods else { return Ok(false) };
+    let mut found = false;
+    for modifier in list.items() {
+        match modifier {
+            j::ParameterModifier::Token(t)
+                if !found && t.kind() == j::JavaSyntaxKind::FinalKw.to_raw() =>
+            {
+                found = true;
+            }
+            j::ParameterModifier::Annotation(_) => (),
+            _ => {
+                return Err(error(
+                    list.syntax(),
+                    "invalid or duplicate variable modifier",
+                ));
+            }
+        }
+    }
+    Ok(found)
+}
+
+pub(super) struct Declaration<'s> {
+    pub unit: &'s Unit<'s>,
+    pub name: String,
+    pub parent: String,
+    pub(super) header: Header<'s>,
+    pub(super) bridges: Vec<crate::validate::Bridge>,
+    pub(super) methods: Vec<Method<'s>>,
+    pub(super) finals: Vec<(String, bool)>,
+    pub(super) anonymous_count: std::cell::Cell<usize>,
+    pub(super) anonymous: Option<crate::anonymous::Enclosing>,
+    pub initializers: Vec<Initializer<'s>>,
+    field_ends: HashMap<&'s str, (jolt_syntax::TextSize, bool)>,
+}
+
+pub(super) enum Initializer<'s> {
+    Field {
+        name: &'s str,
+        ty: Ty,
+        value: j::VariableInitializer<'s>,
+        is_static: bool,
+    },
+    Block(j::Block<'s>, bool),
+}
+
+pub(super) struct Method<'s> {
+    pub node: Node<'s>,
+    pub member: Member,
+    pub params: Vec<(SyntaxToken<'s>, Ty, bool)>,
+    pub ret: Ty,
+    pub delegates_to: std::cell::OnceCell<String>,
+    pub body: Implementation<'s>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Implementation<'s> {
+    Constructor(Option<j::ConstructorBody<'s>>),
+    Block(j::Block<'s>),
+    Lambda(j::LambdaExpression<'s>),
+    Abstract,
+    StaticInit,
+    Record,
+    Enum,
+    Anonymous,
+}
+
+impl<'s> Declaration<'s> {
+    pub(super) fn enter(
+        unit: &'s Unit<'s>,
+        header: Header<'s>,
+        symbols: &mut Symbols<'_>,
+    ) -> Result<Self> {
+        Self::enter_as(unit, header, unit.binary_name(header), symbols)
+    }
+
+    pub(super) fn enter_as(
+        unit: &'s Unit<'s>,
+        header: Header<'s>,
+        name: String,
+        symbols: &mut Symbols<'_>,
+    ) -> Result<Self> {
+        if let Some(outer) = header.outer {
+            symbols.nests.insert(name.clone(), unit.qualify(outer));
+        }
+        if header.outer.is_none()
+            && header.flags & a::PUBLIC != 0
+            && unit
+                .source
+                .path
+                .file_stem()
+                .is_none_or(|s| s != header.name)
+        {
+            return Err(error(
+                header.node,
+                format!("public class must be in {}.java", header.name),
+            ));
+        }
+        // Component types and implemented interfaces share the record's type
+        // parameters. Enter the real superclass before building its signature.
+        let parent = if j::RecordDeclaration::cast(header.node).is_some() {
+            crate::records::RECORD
+        } else {
+            "java/lang/Object"
+        };
+        let class = Class {
+            annotation: None,
+            signature: {
+                let prefix = crate::generics::prefix(header.node, None, None)?;
+                (!prefix.is_empty()).then(|| format!("{prefix}L{parent};"))
+            },
+            name: name.clone(),
+            access: header.flags,
+            super_name: Some(parent.into()),
+            interfaces: if header.flags & a::ANNOTATION != 0 {
+                vec!["java/lang/annotation/Annotation".into()]
+            } else {
+                vec![]
+            },
+            fields: vec![],
+            methods: vec![],
+        };
+        if symbols.source.insert(name.clone(), class).is_some() {
+            return Err(error(header.node, format!("duplicate class {name}")));
+        }
+        Ok(Self {
+            unit,
+            name,
+            header,
+            parent: parent.into(),
+            methods: vec![],
+            bridges: vec![],
+            anonymous_count: std::cell::Cell::new(0),
+            anonymous: None,
+            initializers: vec![],
+            field_ends: HashMap::new(),
+            finals: vec![],
+        })
+    }
+
+    pub(super) fn declare(&mut self, symbols: &mut Symbols<'_>) -> Result<()> {
+        let h = self.header;
+        let interface = h.flags & a::INTERFACE != 0;
+        let mut class = symbols.source[&self.name].clone();
+        for name in self.unit.imports.values() {
+            if symbols.resolve(self.unit, name, h.node)?.is_none() {
+                return Err(error(h.node, format!("cannot resolve import {name}")));
+            }
+        }
+        if h.flags & a::ANNOTATION != 0 {
+            class.annotation = Some(crate::annotations::annotation_type(self, symbols)?);
+        }
+        self.supertypes(symbols, &mut class)?;
+        if j::EnumBody::cast(h.members).is_none() {
+            self.members(&mut class, symbols)?;
+        }
+        if h.flags & a::ENUM != 0 {
+            crate::enums::declare(self, &mut class)?;
+        }
+        if j::RecordDeclaration::cast(h.node).is_some() {
+            crate::records::declare(self, &mut class, symbols)?;
+        }
+        if j::CompilationUnit::cast(h.node).is_some()
+            && !self.methods.iter().any(|m| {
+                m.member.name == "main"
+                    && m.member.access & a::PRIVATE == 0
+                    && matches!(
+                        m.member.descriptor.as_str(),
+                        "()V" | "([Ljava/lang/String;)V"
+                    )
+            })
+        {
+            return Err(error(h.node, "compact source must declare a main method"));
+        }
+        if !interface && !self.methods.iter().any(|m| m.member.name == "<init>") {
+            self.methods.push(Method::new(
+                h.node,
+                "<init>",
+                if h.flags & a::ENUM != 0 {
+                    a::PRIVATE
+                } else {
+                    h.source_flags & VIS
+                },
+                Ty::Void,
+                Implementation::Constructor(None),
+            ));
+        }
+        if h.flags & a::ENUM != 0
+            || self.initializers.iter().any(|i| {
+                matches!(
+                    i,
+                    Initializer::Block(_, true)
+                        | Initializer::Field {
+                            is_static: true,
+                            ..
+                        }
+                )
+            })
+        {
+            self.methods.push(Method::new(
+                h.node,
+                "<clinit>",
+                a::STATIC,
+                Ty::Void,
+                Implementation::StaticInit,
+            ));
+        }
+        class.methods = self.methods.iter().map(|m| m.member.clone()).collect();
+        symbols.source.insert(self.name.clone(), class);
+        Ok(())
+    }
+
+    fn supertypes(&mut self, symbols: &mut Symbols<'_>, class: &mut Class) -> Result<()> {
+        let h = self.header;
+        if h.parent.is_none() && h.interfaces.is_none() && class.signature.is_none() {
+            return Ok(());
+        }
+        let parent = if let Some(ext) = h.parent {
+            let mut types = ext.types().at(h.node)?.elements().filter_map(item);
+            let ty = symbols.ty(self.unit, types.next().at(h.node)?)?;
+            let owner = ty
+                .class_name()
+                .ok_or_else(|| error(h.node, "expected superclass"))?;
+            if types.next().is_some()
+                || symbols.get(owner, h.node)?.access & (a::FINAL | a::INTERFACE) != 0
+            {
+                return Err(error(h.node, "invalid superclass"));
+            }
+            self.parent = owner.to_owned();
+            class.super_name = Some(owner.to_owned());
+            ty
+        } else {
+            Ty::Class(self.parent.clone())
+        };
+        let mut generic = class.signature.is_some() || !parent.arguments().is_empty();
+        let mut variables = Vec::new();
+        let mut signature =
+            crate::generics::prefix(h.node, Some((symbols, self.unit)), Some(&mut variables))?;
+        if !variables.is_empty() {
+            symbols.type_parameters.insert(self.name.clone(), variables);
+        }
+        signature.push_str(&parent.signature());
+        for ty in h
+            .interfaces
+            .into_iter()
+            .flat_map(j::TypeList::elements)
+            .filter_map(item)
+        {
+            let ty = symbols.ty(self.unit, ty)?;
+            let name = ty
+                .class_name()
+                .ok_or_else(|| error(h.node, "expected interface"))?;
+            if symbols.get(name, h.node)?.access & a::INTERFACE == 0
+                || class.interfaces.iter().any(|i| i == name)
+            {
+                return Err(error(h.node, "invalid superinterface"));
+            }
+            generic |= !ty.arguments().is_empty();
+            signature.push_str(&ty.signature());
+            class.interfaces.push(name.into());
+        }
+        class.signature = generic.then_some(signature);
+        Ok(())
+    }
+
+    fn declare_method(
+        &mut self,
+        m: j::MethodDeclaration<'s>,
+        interface: bool,
+        symbols: &mut Symbols<'_>,
+    ) -> Result<()> {
+        let node = m.syntax();
+        let common = a::PUBLIC | a::PRIVATE | a::STATIC | a::ABSTRACT | a::STRICT;
+        let allowed = if interface {
+            common | DEFAULT
+        } else {
+            common | a::PROTECTED | a::FINAL | a::SYNCHRONIZED | a::NATIVE
+        };
+        let mut flags = modifiers(m.modifiers(), allowed)?;
+        let default = flags & DEFAULT != 0;
+        if interface {
+            if flags & a::PRIVATE == 0 {
+                flags |= a::PUBLIC;
+            }
+            if flags & (a::PRIVATE | a::STATIC | DEFAULT) == 0 {
+                flags |= a::ABSTRACT;
+            }
+        }
+        if default && flags & (a::ABSTRACT | a::STATIC | a::PRIVATE) != 0
+            || flags & a::ABSTRACT != 0
+                && (self.header.flags & a::ABSTRACT == 0
+                    || flags & (a::PRIVATE | a::STATIC | a::NATIVE | a::STRICT | a::SYNCHRONIZED)
+                        != 0)
+            || flags & a::NATIVE != 0 && flags & a::STRICT != 0
+        {
+            return Err(error(node, "incompatible method modifiers"));
+        }
+        let body = match m.body().at(node)? {
+            j::MethodBody::Block(b) => Implementation::Block(b),
+            j::MethodBody::Token(_) => Implementation::Abstract,
+        };
+        if matches!(body, Implementation::Abstract) != (flags & (a::ABSTRACT | a::NATIVE) != 0) {
+            return Err(error(node, "invalid method body or modifiers"));
+        }
+        let mut ret = symbols.ty(self.unit, m.return_type().at(node)?)?;
+        if m.dimensions().is_some() {
+            ret = ret.array(dimensions(m.dimensions()), node)?;
+        }
+        let name = self.unit.text(m.name().at(node)?);
+        let method = Method::new(node, name, flags & !(DEFAULT | a::STRICT), ret, body);
+        self.add_method(method, m.parameters(), m.throws(), symbols)?;
+        if default {
+            let method = &self.methods.last().at(node)?.member;
+            if symbols
+                .get("java/lang/Object", node)?
+                .methods
+                .iter()
+                .any(|m| {
+                    m.access & (a::PUBLIC | a::PROTECTED) != 0
+                        && crate::validate::key(m) == crate::validate::key(method)
+                })
+            {
+                return Err(error(node, "default method overrides an Object method"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn members(&mut self, class: &mut Class, symbols: &mut Symbols<'_>) -> Result<()> {
+        let h = self.header;
+        let interface = h.flags & a::INTERFACE != 0;
+        for node in h
+            .members
+            .children()
+            .filter_map(jolt_syntax::SyntaxElement::as_node)
+        {
+            if let Some(elem) = j::AnnotationElementDeclaration::cast(node) {
+                let method = crate::annotations::element(self, elem, symbols)?;
+                if self
+                    .methods
+                    .iter()
+                    .any(|m| m.member.name == method.member.name)
+                {
+                    return Err(error(node, "duplicate annotation element"));
+                }
+                self.methods.push(method);
+            } else if let Some(field) = j::FieldDeclaration::cast(node) {
+                self.fields(field, class, symbols)?;
+            } else if let Some(m) = j::MethodDeclaration::cast(node) {
+                self.declare_method(m, interface, symbols)?;
+            } else if let Some(c) = j::ConstructorDeclaration::cast(node) {
+                if self.unit.text(c.name().at(node)?) != h.name {
+                    return Err(error(node, "constructor name differs from class"));
+                }
+                if c.type_parameters().is_some() {
+                    return Err(feature(node));
+                }
+                let method = Method::new(
+                    node,
+                    "<init>",
+                    if h.flags & a::ENUM != 0 {
+                        modifiers(c.modifiers(), a::PRIVATE)? | a::PRIVATE
+                    } else {
+                        modifiers(c.modifiers(), VIS)?
+                    },
+                    Ty::Void,
+                    Implementation::Constructor(Some(c.body().at(node)?)),
+                );
+                self.add_method(method, c.parameters(), c.throws(), symbols)?;
+            } else if let Some(s) = j::StaticInitializer::cast(node) {
+                self.initializers
+                    .push(Initializer::Block(s.body().at(node)?, true));
+            } else if let Some(s) = j::InstanceInitializer::cast(node) {
+                self.initializers
+                    .push(Initializer::Block(s.body().at(node)?, false));
+            } else if j::EmptyDeclaration::cast(node).is_none()
+                && j::ClassDeclaration::cast(node).is_none()
+                && j::InterfaceDeclaration::cast(node).is_none()
+                && j::AnnotationInterfaceDeclaration::cast(node).is_none()
+                && j::EnumDeclaration::cast(node).is_none()
+                && j::RecordDeclaration::cast(node).is_none()
+                && !(j::CompactConstructorDeclaration::cast(node).is_some()
+                    && j::RecordDeclaration::cast(h.node).is_some())
+                && j::ImportDeclaration::cast(node).is_none()
+            {
+                return Err(feature(node));
+            }
+        }
+        Ok(())
+    }
+
+    /// JLS §8.3.3. Compare against each declarator, including comma-separated
+    /// ones, so both self references and reads of later fields are rejected.
+    pub(super) fn forward_read(&self, name: &str, site: Node<'_>, static_init: bool) -> bool {
+        self.field_ends.get(name).is_some_and(|&(end, is_static)| {
+            static_init == is_static && site.text_range().start() < end
+        })
+    }
+
+    fn fields(
+        &mut self,
+        field: j::FieldDeclaration<'s>,
+        class: &mut Class,
+        symbols: &mut Symbols<'_>,
+    ) -> Result<()> {
+        let at = field.syntax();
+        let mut flags = modifiers(
+            field.modifiers(),
+            VIS | a::STATIC | a::FINAL | a::TRANSIENT | a::VOLATILE,
+        )?;
+        if class.access & a::INTERFACE != 0 {
+            if flags & !(a::PUBLIC | a::STATIC | a::FINAL) != 0 {
+                return Err(error(at, "invalid interface field modifiers"));
+            }
+            flags |= a::PUBLIC | a::STATIC | a::FINAL;
+        }
+        if flags & a::FINAL != 0 && flags & a::VOLATILE != 0 {
+            return Err(error(at, "final volatile field"));
+        }
+        let base = symbols.ty(self.unit, field.r#type().at(at)?)?;
+        for var in field.declarators().at(at)?.elements().filter_map(item) {
+            let ty = base.clone().array(dimensions(var.dimensions()), at)?;
+            let name = self.unit.text(var.name().at(at)?);
+            let end = var.syntax().text_range().end();
+            if self
+                .field_ends
+                .insert(name, (end, flags & a::STATIC != 0))
+                .is_some()
+            {
+                return Err(error(var.syntax(), format!("duplicate field {name}")));
+            }
+            let signature = ty.signature();
+            let member = Member {
+                signature: (signature != ty.descriptor()).then_some(signature),
+                name: name.into(),
+                descriptor: ty.descriptor(),
+                access: flags,
+                constant: None,
+                exceptions: vec![],
+            };
+            if let Some(value) = var.initializer() {
+                self.initializers.push(Initializer::Field {
+                    name,
+                    ty,
+                    value,
+                    is_static: flags & a::STATIC != 0,
+                });
+            } else if class.access & a::INTERFACE != 0 {
+                return Err(error(at, "missing initializer for interface field"));
+            } else if flags & a::FINAL != 0 {
+                self.finals.push((name.into(), flags & a::STATIC != 0));
+            }
+            class.fields.push(member);
+        }
+        Ok(())
+    }
+
+    fn add_method(
+        &mut self,
+        mut method: Method<'s>,
+        params: Option<j::FormalParameterList<'s>>,
+        throws: Option<j::ThrowsClause<'s>>,
+        symbols: &mut Symbols<'_>,
+    ) -> Result<()> {
+        let node = method.node;
+        let mut exceptions = vec![];
+        for ty in throws
+            .and_then(j::ThrowsClause::exceptions)
+            .into_iter()
+            .flat_map(j::TypeList::elements)
+            .filter_map(item)
+        {
+            let ty = symbols.ty(self.unit, ty)?;
+            let (Ty::Class(name) | Ty::Variable(_, name)) = &ty else {
+                return Err(error(node, "expected exception type"));
+            };
+            method.member.exceptions.push(name.clone());
+            exceptions.push(ty);
+        }
+        let mut desc = String::from("(");
+        for param in params
+            .into_iter()
+            .flat_map(j::FormalParameterList::elements)
+            .filter_map(item)
+        {
+            let j::FormalParameterSyntax::FormalParameter(p) = param else {
+                return Err(feature(param.syntax()));
+            };
+            let ty = symbols.ty(self.unit, p.r#type().at(node)?)?.array(
+                dimensions(p.dimensions()) + usize::from(p.ellipsis().is_some()),
+                node,
+            )?;
+            if method.member.access & a::VARARGS != 0 {
+                return Err(error(node, "varargs parameter must be last"));
+            }
+            if p.ellipsis().is_some() {
+                method.member.access |= a::VARARGS;
+            }
+            desc.push_str(&ty.descriptor());
+            let name = p.name().at(node)?;
+            if method
+                .params
+                .iter()
+                .any(|(t, _, _)| self.unit.text(*t) == self.unit.text(name))
+            {
+                return Err(error(p.syntax(), "duplicate parameter name"));
+            }
+            method
+                .params
+                .push((name, ty, final_modifier(p.modifiers())?));
+        }
+        desc.push(')');
+        if self
+            .methods
+            .iter()
+            .any(|m| m.member.name == method.member.name && m.member.descriptor.starts_with(&desc))
+        {
+            return Err(error(
+                node,
+                format!("duplicate method {}", method.member.name),
+            ));
+        }
+        desc.push_str(&method.ret.descriptor());
+        let mut signature = crate::generics::prefix(node, Some((symbols, self.unit)), None)?;
+        signature.push('(');
+        for (_, ty, _) in &method.params {
+            signature.push_str(&ty.signature());
+        }
+        signature.push(')');
+        signature.push_str(&method.ret.signature());
+        if exceptions.iter().any(|t| matches!(t, Ty::Variable(..))) {
+            for ty in exceptions {
+                signature.push('^');
+                signature.push_str(&ty.signature());
+            }
+        }
+        method.member.signature = (signature != desc).then_some(signature);
+        method.member.descriptor = desc;
+        self.methods.push(method);
+        Ok(())
+    }
+
+    fn emit_nest(&self, generated: &[ClassFile], out: &mut Writer) {
+        if let Some(info) = &self.anonymous {
+            out.enclosing_method(
+                &info.owner,
+                info.method.as_ref().map(|(n, d)| (n.as_str(), d.as_str())),
+            );
+            out.nest(&info.owner, &[(&self.name, "", 0)]);
+            return;
+        }
+        let host = self.header.outer.unwrap_or(self.header.name);
+        let nested: Vec<_> = self
+            .unit
+            .classes
+            .iter()
+            .filter(|h| h.outer == Some(host))
+            .map(|h| (self.unit.binary_name(*h), h.name, h.source_flags))
+            .collect();
+        let entries: Vec<_> = nested
+            .iter()
+            .map(|(n, s, f)| (n.as_str(), *s, *f))
+            .chain(generated.iter().map(|c| (c.name.as_str(), "", 0)))
+            .collect();
+        if !entries.is_empty() {
+            out.nest(&self.unit.qualify(host), &entries);
+        }
+    }
+
+    pub(super) fn emit(&self, symbols: &mut Symbols<'_>) -> Result<ClassFile> {
+        let at = self.header.node;
+        let metadata = crate::annotations::prepare(self, symbols)?;
+        let c = &symbols.source[&self.name];
+        let mut out = Writer::new(c.access, &self.name, &self.parent);
+        if let Some(signature) = &c.signature {
+            out.signature(signature);
+        }
+        if let Some(file) = self.unit.source.path.file_name().and_then(|s| s.to_str()) {
+            out.source_file(file);
+        }
+        out.annotations(&metadata.class);
+        let first_generated = symbols.generated.len();
+        for i in &c.interfaces {
+            out.interface(i);
+        }
+        if j::RecordDeclaration::cast(at).is_some() {
+            crate::records::metadata(c, &mut out);
+        }
+        for f in &c.fields {
+            out.field_with_metadata(
+                f.access,
+                &f.name,
+                &f.descriptor,
+                f.constant.as_ref().map(literals::constant),
+                f.signature.as_deref(),
+                metadata.fields.get(f.name.as_str()),
+            );
+        }
+        let mut lambdas = crate::lambda::Lambdas::default();
+        for m in &self.methods {
+            let code = Body::compile(self, m, symbols, &mut lambdas, None)?;
+            let descriptor;
+            let desc = if self.header.flags & a::ENUM != 0 && m.member.name == "<init>" {
+                descriptor = crate::enums::descriptor(&m.member.descriptor);
+                &descriptor
+            } else {
+                &m.member.descriptor
+            };
+            out.method_with_metadata(
+                m.member.access,
+                &m.member.name,
+                desc,
+                code,
+                &m.member.exceptions,
+                &crate::annotations::method(self, m, symbols)?,
+            );
+        }
+        for bridge in &self.bridges {
+            bridge.emit(&self.name, self.header.flags, &mut out);
+        }
+        lambdas.write(&mut out);
+        self.validate_constructors()?;
+        self.emit_nest(&symbols.generated[first_generated..], &mut out);
+        let bytes = out
+            .finish()
+            .map_err(|e| unsupported(at, format!("class file generation: {e}")))?;
+        Ok(ClassFile {
+            name: self.name.clone(),
+            bytes,
+        })
+    }
+}
+
+impl<'s> Method<'s> {
+    pub(super) fn new(
+        node: Node<'s>,
+        name: &str,
+        access: u16,
+        ret: Ty,
+        body: Implementation<'s>,
+    ) -> Self {
+        let member = Member {
+            signature: None,
+            name: name.into(),
+            access,
+            descriptor: format!("(){}", ret.descriptor()),
+            constant: None,
+            exceptions: vec![],
+        };
+        Self {
+            node,
+            member,
+            params: vec![],
+            ret,
+            body,
+            delegates_to: std::cell::OnceCell::new(),
+        }
+    }
+}
+
+/// Definite assignment of blank final fields during initialization. Fields
+/// with a declaration initializer are never assignable by the constructor.
+pub(super) struct Finals {
+    names: Vec<String>,
+    pub(super) assigned: Vec<Assignment>,
+}
+
+impl Finals {
+    pub(super) fn new(class: &Declaration<'_>, method: &Method<'_>) -> Self {
+        let mode = match method.body {
+            Implementation::Constructor(_) => Some(false),
+            Implementation::StaticInit => Some(true),
+            _ => None,
+        };
+        let names: Vec<_> = class
+            .finals
+            .iter()
+            .filter(|(_, s)| Some(*s) == mode)
+            .map(|(n, _)| n.clone())
+            .collect();
+        Self {
+            assigned: vec![Assignment::Never; names.len()],
+            names,
+        }
+    }
+
+    pub(super) fn delegate(&mut self) {
+        self.assigned.fill(Assignment::Always);
+    }
+
+    pub(super) fn complete(&self, at: Node<'_>) -> Result<()> {
+        if let Some(i) = self.assigned.iter().position(|a| *a != Assignment::Always) {
+            return Err(error(
+                at,
+                format!("{} might not have been initialized", self.names[i]),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn read(&self, name: &str, at: Node<'_>) -> Result<()> {
+        if let Some(i) = self.names.iter().position(|n| n == name)
+            && self.assigned[i] != Assignment::Always
+        {
+            return Err(error(at, format!("{name} might not have been initialized")));
+        }
+        Ok(())
+    }
+
+    pub(super) fn write(&mut self, name: &str, at: Node<'_>) -> Result<usize> {
+        if let Some(i) = self.names.iter().position(|n| n == name)
+            && self.assigned[i] == Assignment::Never
+        {
+            self.assigned[i] = Assignment::Always;
+            return Ok(i);
+        }
+        Err(error(at, format!("cannot assign to final field {name}")))
+    }
+}

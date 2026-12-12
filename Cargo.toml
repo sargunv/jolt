@@ -1,6 +1,9 @@
 [workspace]
 members = [
+  "crates/jolt_classfile",
+  "crates/jolt_classpath",
   "crates/jolt_cli",
+  "crates/jolt_compiler",
   "crates/jolt_config",
   "crates/jolt_fmt_dprint",
   "crates/jolt_formatter",

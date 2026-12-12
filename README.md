@@ -37,6 +37,14 @@ jolt format --check    # list the files that need formatting
 jolt config init       # write a jolt.toml with the defaults
 ```
 
+## Experimental Java compiler
+
+A source checkout includes a native compiler for a subset of Java 25. With JDK
+25 available through `JAVA_HOME`, run `mise run jolt compile -d out Main.java`.
+See the [compiler guide](./docs/internals/compiler.md) for a runnable example
+and known limitations, and the [correctness harness](./tools/compiler/README.md)
+for differential testing against javac.
+
 ## Docs
 
 - [Documentation site](https://sargunv.github.io/jolt/)

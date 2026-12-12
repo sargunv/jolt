@@ -1,0 +1,129 @@
+# Checking the Java compiler
+
+Run from the repository root. The scripts use the JDK pinned in `mise.toml`,
+clear ambient JVM and classpath options, and disable annotation processing.
+
+```sh
+mise run compiler:oracle
+mise exec -- cargo build --release -p jolt_cli -p jolt_compiler --bin jolt --example warm
+mise exec -- python tools/compiler/oracle.py --suite all
+mise exec -- python tools/compiler/oracle.py --case 'generated*' --seed 15 --count 512
+mise exec -- python tools/compiler/oracle.py --suite library --case fnv --jolt target/debug/jolt
+```
+
+CI runs `--suite local`, combining `core`, `semantics`, `frontier` and
+`integration` without downloads after tool installation. The default `core`
+suite exercises ordinary classes, control flow, calls, arrays, packages, class
+directories and JARs, and checks invalid programs. The two seeded generators
+build expression trees over runtime parameters. One checks integer overflow,
+masked shift distances and signed division. The other mixes casts, shifts,
+conditionals, and floating-point arithmetic. It compares the bits of the
+resulting doubles, including signed zeros and canonicalized NaNs. Each method
+runs on four pairs of inputs. A failing run preserves the Java source, available
+class files and failure report under `target/compiler-oracle/`.
+
+- `semantics` checks evaluation order, definite assignment, constant
+  expressions, Java literals, overload resolution, inheritance and invalid
+  programs.
+- `frontier` probes features including lambdas, records, exceptions, generics
+  and compact source files.
+- `integration` combines JDK calls with generics, access checks, dispatch,
+  boxing, varargs, exception handling, lambdas, records and annotations.
+  Separate javac clients also compile against and run with both compilers' class
+  files.
+- `spring` uses ten files in eight independently compilable groups from the
+  pinned Spring Framework import under `tools/import/.imports`.
+- `library` checks all Java sources from three libraries. It downloads
+  [fnv-java](https://github.com/jakedouglas/fnv-java/tree/0b2cb5506d94e6dc3a7dc6ca311785dd3bc78143)
+  (MIT), the
+  [Murmur 1.0.0 source JAR](https://repo.maven.apache.org/maven2/com/sangupta/murmur/1.0.0/)
+  (Apache-2.0) and the
+  [SLF4J API 2.0.17 source JAR](https://repo.maven.apache.org/maven2/org/slf4j/slf4j-api/2.0.17/)
+  (MIT) on demand. SHA-256 pins in `cases.py` cover downloads and cached copies
+  in `target/compiler-oracle/library`.
+- `all` runs all suites, including `library`. Add `--self-test` to use javac on
+  both sides to check the fixtures and environment. The oracle runs up to four
+  cases concurrently by default. Use `--jobs 1` to serialize them.
+
+## What passes
+
+Each positive case must compile with both compilers in separate clean output
+directories. `Inspect.java` loads every emitted class without initializing it,
+resolves declared members with `java -Xverify:all`, and compares sorted Java 25
+class signatures. These include version, hierarchy, flags, ordered record
+components, generic signatures, non-private method and field descriptors,
+constant values, declared exceptions, deprecation, and visible and invisible
+declaration and parameter annotations with their values and defaults. Synthetic
+helper classes such as javac’s enum switch maps are verified but excluded from
+API comparison. Bridge methods remain in the comparison. Type annotations, debug
+tables, private implementation details and bytecode identity are outside the
+comparison. Only local and generated test programs run a main method. Both runs
+must exit successfully and produce identical stdout and stderr bytes.
+
+Negative cases pin javac's first diagnostic code. Jolt must exit with status 1,
+identify the same source file and line, provide a positive column and an error
+message, and leave no class files. Wording and exact columns can differ.
+Unsupported features, crashes, timeouts, and mismatches all fail the run.
+Passing a suite establishes agreement on these observations for these programs.
+It does not establish Java conformance.
+
+## Sweeping Spring sources
+
+```sh
+mise exec -- python tools/compiler/sweep.py
+```
+
+The sweep selects every `*/src/main/java/**/*.java` file in the pinned Spring
+import except `package-info.java`. That includes the documentation examples and
+build tools that use the same source layout. It gives each file its own javac
+task and output directory. One JVM and file manager serve the batch. The source
+path and classpath are empty, so a file requiring another Spring class or an
+external dependency normally fails here.
+
+The denominator for the Jolt comparison is the set **javac accepts in
+isolation**. Jolt compiles each of those files independently. The inspector
+checks emitted classes against javac without running application code. This
+measures coverage of standalone sources only. It cannot tell you whether a
+Spring module will build.
+
+Each report under `target/compiler-sweep/` contains a summary with the Spring
+commit and Jolt binary hash. `reference.tsv` lists every input, including the
+first javac diagnostic for each exclusion. `jolt.tsv` lists the input index,
+relative path, result and a short diagnostic for each javac success. Use the
+index to find the class files and any `failure.txt`. Rerun with
+`--reference <report-directory>` to reuse the javac outputs after checking the
+source, compiler helper and JDK fingerprints. Use `--jolt <binary>` to test a
+different compiler build.
+
+The sweep exits 1 for a compiler failure, timeout, verification error or API
+difference. It exits 2 if Jolt rejects valid programs and there are no more
+severe failures. The report distinguishes explicit unsupported diagnostics from
+other rejections.
+
+## Measuring clean builds
+
+```sh
+mise run compiler:bench --files 1
+mise exec -- python tools/compiler/bench.py --library slf4j
+mise exec -- python tools/compiler/bench.py --spring-reference target/compiler-sweep/REPORT
+mise exec -- python tools/compiler/bench.py --files 1000 --warmups 5 --runs 10
+```
+
+Each build reads identical sources and writes every class to an empty directory.
+`--files` generates short classes in one package with an entry point that
+exercises every method. `--library` selects `fnv`, `murmur`, `slf4j` or the ten
+`spring` sources from the oracle. To measure a larger batch, replace `REPORT`
+with the directory printed by `sweep.py`. This builds all the sources accepted
+by javac in isolation together in one invocation. Selection uses the javac
+reference only, even if Jolt failed on some inputs. The first round compares
+APIs and verifies all classes. Generated programs also run and must produce
+identical output. Subsequent class files must match that compiler's validated
+output byte for byte. Generation and validation are outside the timed interval.
+
+The two CLI rows include process startup and shutdown. Their order alternates.
+The API rows exclude startup. Each process runs full compilations, sharing a
+standard file manager for javac and a binary classpath for Jolt across rounds.
+Each API must emit the same bytes as its CLI. Results are medians after warmup
+on the current machine with a warm file cache. These small workloads measure
+clean builds only. They cannot predict incremental build speed or performance on
+a full application.

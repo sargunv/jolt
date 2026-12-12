@@ -1,0 +1,650 @@
+//! Forward type propagation over basic blocks (JVMS §4.10). The worklist
+//! revisits a block only when its entry loses precision at a join.
+
+use super::{
+    Code, Condition, Constant, Field, Insn, Invoke, Kind, Op,
+    types::{self, Signature, Ty},
+};
+use crate::{Result, access};
+
+#[derive(Clone, Default)]
+pub(super) struct Frame<'a> {
+    // Locals are indexed by slot, including the second half of long/double.
+    pub(super) locals: Vec<Ty<'a>>,
+    // Stack entries are indexed by value. Depth counts slots.
+    pub(super) stack: Vec<Ty<'a>>,
+    depth: usize,
+}
+
+impl<'a> Frame<'a> {
+    fn initial(owner: &'a str, name: &str, flags: u16, signature: &Signature<'a>) -> Self {
+        let mut frame = Self::default();
+        if flags & access::STATIC == 0 {
+            let receiver = if name == "<init>" && owner != "java/lang/Object" {
+                Ty::This
+            } else {
+                Ty::Object(owner)
+            };
+            frame.locals.push(receiver);
+        }
+        for &arg in &signature.args {
+            frame.store(frame.locals.len(), arg);
+        }
+        frame
+    }
+
+    fn store(&mut self, index: usize, value: Ty<'a>) {
+        let end = index + value.slots();
+        if self.locals.len() < end {
+            self.locals.resize(end, Ty::Top);
+        }
+        if index > 0 && self.locals[index - 1].slots() == 2 {
+            self.locals[index - 1] = Ty::Top;
+        }
+        self.locals[index] = value;
+        if value.slots() == 2 {
+            self.locals[index + 1] = Ty::Top;
+        }
+    }
+
+    fn load(&self, slot: u16, kind: Kind) -> Result<Ty<'a>> {
+        if let Some(&ty) = self.locals.get(usize::from(slot))
+            && ty != Ty::Top
+            && ty.kind() == kind
+        {
+            return Ok(ty);
+        }
+        Err(format!("local {slot} is not initialized as {kind:?}"))
+    }
+
+    fn push(&mut self, ty: Ty<'a>) {
+        self.stack.push(ty);
+        self.depth += ty.slots();
+    }
+
+    fn pop(&mut self, kind: Kind) -> Result<Ty<'a>> {
+        let ty = self.stack.pop().ok_or("operand stack underflow")?;
+        if ty.kind() != kind {
+            return Err(format!("expected {kind:?} operand, got {ty:?}"));
+        }
+        self.depth -= ty.slots();
+        Ok(ty)
+    }
+
+    fn merge(
+        &mut self,
+        other: &Self,
+        locals: &[Option<&'a str>],
+        top: Option<&'a str>,
+    ) -> Result<bool> {
+        if self.stack.len() != other.stack.len() {
+            return Err("inconsistent stack heights at branch target".into());
+        }
+        let mut changed = self.locals.len() > other.locals.len();
+        self.locals.truncate(other.locals.len());
+        for (i, (old, &next)) in self.locals.iter_mut().zip(&other.locals).enumerate() {
+            let merged = old.merge(next.declared(locals.get(i).copied().flatten()));
+            changed |= merged != *old;
+            *old = merged;
+        }
+        for (depth, (old, &next)) in self.stack.iter_mut().zip(&other.stack).rev().enumerate() {
+            let merged = old.merge(if depth == 0 { next.declared(top) } else { next });
+            if merged == Ty::Top {
+                return Err("inconsistent stack types at branch target".into());
+            }
+            changed |= merged != *old;
+            *old = merged;
+        }
+        Ok(changed)
+    }
+
+    fn step(&mut self, insn: &'a Insn, pc: usize, owner: &'a str, result: Kind) -> Result<()> {
+        match insn {
+            Insn::Plain(op) => self.plain(*op)?,
+            Insn::ClassLiteral(_) => self.push(Ty::Object("java/lang/Class")),
+            Insn::Constant(value) => self.push(match value {
+                Constant::Int(_) => Ty::Int,
+                Constant::Long(_) => Ty::Long,
+                Constant::Float(_) => Ty::Float,
+                Constant::Double(_) => Ty::Double,
+                Constant::String(_) | Constant::Utf16(_) => Ty::Object("java/lang/String"),
+            }),
+            Insn::Load(kind, slot) => self.push(self.load(*slot, *kind)?),
+            Insn::Store(kind, slot) => {
+                let value = self.pop(*kind)?;
+                self.store(usize::from(*slot), value);
+            }
+            Insn::Increment(slot, _) => {
+                self.load(*slot, Kind::Int)?;
+            }
+            Insn::New(_) => self.push(Ty::Uninit(pc)),
+            Insn::CheckCast(name) => {
+                self.pop(Kind::Ref)?;
+                self.push(Ty::Object(name));
+            }
+            Insn::InstanceOf(_) => {
+                self.pop(Kind::Ref)?;
+                self.push(Ty::Int);
+            }
+            Insn::NewArray(array, dimensions) => self.allocate_array(array, *dimensions)?,
+            Insn::Dynamic(site) => {
+                let signature = types::signature(&site.descriptor, false)?;
+                for arg in signature.args.iter().rev() {
+                    self.pop(arg.kind())?;
+                }
+                if let Some(ty) = signature.result {
+                    self.push(ty);
+                }
+            }
+            Insn::Invoke(kind, member) => {
+                let receiver = !matches!(kind, Invoke::Static | Invoke::StaticInterface);
+                let signature = types::signature(&member.descriptor, receiver)?;
+                for arg in signature.args.iter().rev() {
+                    self.pop(arg.kind())?;
+                }
+                if receiver {
+                    let object = self.pop(Kind::Ref)?;
+                    if member.name == "<init>" {
+                        // All aliases of this allocation become initialized.
+                        let initialized = match object {
+                            Ty::This => Ty::Object(owner),
+                            Ty::Uninit(_) => Ty::Object(&member.owner),
+                            _ => return Err("constructor called on initialized object".into()),
+                        };
+                        for ty in self.locals.iter_mut().chain(&mut self.stack) {
+                            if *ty == object {
+                                *ty = initialized;
+                            }
+                        }
+                    }
+                }
+                if let Some(ty) = signature.result {
+                    self.push(ty);
+                }
+            }
+            Insn::Field(kind, member) => {
+                let ty = types::descriptor(&member.descriptor)?;
+                if matches!(kind, Field::PutField | Field::PutStatic) {
+                    self.pop(ty.kind())?;
+                }
+                if matches!(kind, Field::PutField | Field::GetField) {
+                    self.pop(Kind::Ref)?;
+                }
+                if matches!(kind, Field::GetField | Field::GetStatic) {
+                    self.push(ty);
+                }
+            }
+            Insn::Switch(_) => {
+                self.pop(Kind::Int)?;
+            }
+            Insn::Jump(condition, _) => {
+                if let Some(condition) = condition {
+                    self.branch(*condition)?;
+                }
+            }
+            Insn::Return(kind) => {
+                if *kind != result {
+                    return Err("return opcode does not match method descriptor".into());
+                }
+                if result != Kind::Void {
+                    self.pop(result)?;
+                }
+                if self.locals.contains(&Ty::This) {
+                    return Err("return before a constructor initialized this".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn branch(&mut self, condition: Condition) -> Result<()> {
+        use Condition::{Eq, Ge, Gt, Le, Lt, Ne, NonNull, Null, RefEq, RefNe};
+        let kind = if matches!(condition, Null | NonNull | RefEq | RefNe) {
+            Kind::Ref
+        } else {
+            Kind::Int
+        };
+        self.pop(kind)?;
+        if !matches!(condition, Null | NonNull | Eq | Ne | Lt | Ge | Gt | Le) {
+            self.pop(kind)?;
+        }
+        Ok(())
+    }
+
+    fn plain(&mut self, op: Op) -> Result<()> {
+        match op {
+            Op::Nop => (),
+            Op::AConstNull => self.push(Ty::Null),
+            Op::IALoad
+            | Op::LALoad
+            | Op::FALoad
+            | Op::DALoad
+            | Op::AALoad
+            | Op::BALoad
+            | Op::CALoad
+            | Op::SALoad
+            | Op::IAStore
+            | Op::LAStore
+            | Op::FAStore
+            | Op::DAStore
+            | Op::AAStore
+            | Op::BAStore
+            | Op::CAStore
+            | Op::SAStore => {
+                self.array(op)?;
+            }
+            Op::Pop
+            | Op::Pop2
+            | Op::Dup
+            | Op::DupX1
+            | Op::DupX2
+            | Op::Dup2
+            | Op::Dup2X1
+            | Op::Dup2X2
+            | Op::Swap => self.permute(op)?,
+            Op::IAdd
+            | Op::ISub
+            | Op::IMul
+            | Op::IDiv
+            | Op::IRem
+            | Op::IAnd
+            | Op::IOr
+            | Op::IXor
+            | Op::IShl
+            | Op::IShr
+            | Op::IUShr => {
+                self.binary(Ty::Int, Ty::Int)?;
+            }
+            Op::LAdd
+            | Op::LSub
+            | Op::LMul
+            | Op::LDiv
+            | Op::LRem
+            | Op::LAnd
+            | Op::LOr
+            | Op::LXor => {
+                self.binary(Ty::Long, Ty::Long)?;
+            }
+            Op::FAdd | Op::FSub | Op::FMul | Op::FDiv | Op::FRem => {
+                self.binary(Ty::Float, Ty::Float)?;
+            }
+            Op::DAdd | Op::DSub | Op::DMul | Op::DDiv | Op::DRem => {
+                self.binary(Ty::Double, Ty::Double)?;
+            }
+            Op::LShl | Op::LShr | Op::LUShr => {
+                self.pop(Kind::Int)?;
+                self.unary(Kind::Long, Ty::Long)?;
+            }
+            Op::INeg | Op::I2B | Op::I2C | Op::I2S => self.unary(Kind::Int, Ty::Int)?,
+            Op::I2L => self.unary(Kind::Int, Ty::Long)?,
+            Op::I2F => self.unary(Kind::Int, Ty::Float)?,
+            Op::I2D => self.unary(Kind::Int, Ty::Double)?,
+            Op::LNeg => self.unary(Kind::Long, Ty::Long)?,
+            Op::L2I => self.unary(Kind::Long, Ty::Int)?,
+            Op::L2F => self.unary(Kind::Long, Ty::Float)?,
+            Op::L2D => self.unary(Kind::Long, Ty::Double)?,
+            Op::FNeg => self.unary(Kind::Float, Ty::Float)?,
+            Op::F2I => self.unary(Kind::Float, Ty::Int)?,
+            Op::F2L => self.unary(Kind::Float, Ty::Long)?,
+            Op::F2D => self.unary(Kind::Float, Ty::Double)?,
+            Op::DNeg => self.unary(Kind::Double, Ty::Double)?,
+            Op::D2I => self.unary(Kind::Double, Ty::Int)?,
+            Op::D2L => self.unary(Kind::Double, Ty::Long)?,
+            Op::D2F => self.unary(Kind::Double, Ty::Float)?,
+            Op::LCmp => self.binary(Ty::Long, Ty::Int)?,
+            Op::FCmpL | Op::FCmpG => self.binary(Ty::Float, Ty::Int)?,
+            Op::DCmpL | Op::DCmpG => self.binary(Ty::Double, Ty::Int)?,
+            Op::ArrayLength => self.unary(Kind::Ref, Ty::Int)?,
+            Op::AThrow | Op::MonitorEnter | Op::MonitorExit => {
+                self.pop(Kind::Ref)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn unary(&mut self, kind: Kind, output: Ty<'a>) -> Result<()> {
+        self.pop(kind)?;
+        self.push(output);
+        Ok(())
+    }
+
+    fn binary(&mut self, input: Ty<'a>, output: Ty<'a>) -> Result<()> {
+        self.pop(input.kind())?;
+        self.unary(input.kind(), output)
+    }
+
+    fn allocate_array(&mut self, array: &'a str, dimensions: u8) -> Result<()> {
+        let rank = array.len() - array.trim_start_matches('[').len();
+        if dimensions == 0 || usize::from(dimensions) > rank {
+            return Err("invalid number of array dimensions".into());
+        }
+        for _ in 0..dimensions {
+            self.pop(Kind::Int)?;
+        }
+        self.push(types::descriptor(array)?);
+        Ok(())
+    }
+
+    fn array(&mut self, op: Op) -> Result<()> {
+        let kind = match op {
+            Op::LAStore | Op::LALoad => Kind::Long,
+            Op::FAStore | Op::FALoad => Kind::Float,
+            Op::DAStore | Op::DALoad => Kind::Double,
+            Op::AAStore | Op::AALoad => Kind::Ref,
+            _ => Kind::Int,
+        };
+        let store = op as u8 >= Op::IAStore as u8;
+        if store {
+            self.pop(kind)?;
+        }
+        self.pop(Kind::Int)?;
+        let component = match self.pop(Kind::Ref)? {
+            Ty::Object(name) if name.starts_with('[') => types::descriptor(&name[1..])?,
+            Ty::Null => match kind {
+                Kind::Long => Ty::Long,
+                Kind::Float => Ty::Float,
+                Kind::Double => Ty::Double,
+                Kind::Ref => Ty::Null,
+                _ => Ty::Int,
+            },
+            _ => return Err("array instruction requires an array".into()),
+        };
+        if component.kind() != kind {
+            return Err("array instruction does not match component type".into());
+        }
+        if !store {
+            self.push(component);
+        }
+        Ok(())
+    }
+
+    /// Locate a boundary relative to the stack top, rejecting attempts to
+    /// split a category-two value in the middle.
+    fn boundary(&self, mut slots: usize) -> Result<usize> {
+        let mut end = self.stack.len();
+        while slots != 0 {
+            end = end.checked_sub(1).ok_or("operand stack underflow")?;
+            slots = slots
+                .checked_sub(self.stack[end].slots())
+                .ok_or("invalid category-two stack operation")?;
+        }
+        Ok(end)
+    }
+
+    fn permute(&mut self, op: Op) -> Result<()> {
+        let slots = usize::from(matches!(op, Op::Pop2 | Op::Dup2 | Op::Dup2X1 | Op::Dup2X2)) + 1;
+        let start = self.boundary(slots)?;
+        if matches!(op, Op::Pop | Op::Pop2) {
+            self.stack.truncate(start);
+            self.depth -= slots;
+            return Ok(());
+        }
+        let under = match op {
+            Op::DupX1 | Op::Dup2X1 | Op::Swap => 1,
+            Op::DupX2 | Op::Dup2X2 => 2,
+            _ => 0,
+        };
+        let at = self.boundary(under + slots)?;
+        if op == Op::Swap {
+            self.stack.swap(at, start);
+        } else {
+            let values = self.stack.len() - start;
+            self.stack.extend_from_within(start..);
+            self.stack[at..].rotate_right(values);
+            self.depth += slots;
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Handler<'a> {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) target: usize,
+    pub(super) exception: Option<&'a str>,
+}
+
+pub(super) struct Flow<'a> {
+    local_types: Vec<Option<&'a str>>,
+    results: Vec<Option<&'a str>>,
+    pub(super) handlers: Vec<Handler<'a>>,
+    pub(super) entries: Vec<Option<Box<Frame<'a>>>>,
+    pub(super) live: Vec<bool>,
+    pub(super) max_stack: usize,
+    pub(super) max_locals: usize,
+}
+
+impl<'a> Flow<'a> {
+    fn register_types(&mut self, code: &'a Code) {
+        for reference in &code.references {
+            let (types, index, name) = match reference {
+                super::Reference::Operand(pc, name) => (&mut self.results, *pc, name),
+                super::Reference::Local(slot, name) => {
+                    (&mut self.local_types, usize::from(*slot), name)
+                }
+            };
+            if types.len() <= index {
+                types.resize(index + 1, None);
+            }
+            types[index] = Some(name);
+        }
+    }
+
+    fn incoming(
+        &mut self,
+        index: usize,
+        state: &Frame<'a>,
+        work: &mut Vec<usize>,
+        budget: &mut usize,
+    ) -> Result<()> {
+        let result = self.results.get(index).copied().flatten();
+        match &mut self.entries[index] {
+            Some(previous) => {
+                if previous.merge(state, &self.local_types, result)? {
+                    work.push(index);
+                }
+            }
+            entry @ None => {
+                *budget = budget
+                    .checked_sub(state.locals.len() + state.stack.len())
+                    .ok_or("stack map analysis limit exceeded")?;
+                // Project even the first edge. Otherwise a transient
+                // subtype can propagate to a later temporary slot before
+                // this block sees its second incoming edge.
+                let mut first = Box::new(state.clone());
+                for (ty, &name) in first.locals.iter_mut().zip(&self.local_types) {
+                    *ty = ty.declared(name);
+                }
+                if let Some(ty) = first.stack.last_mut() {
+                    *ty = ty.declared(result);
+                }
+                *entry = Some(first);
+                work.push(index);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Code {
+    fn handlers(&self, starts: &mut [bool]) -> Result<Vec<Handler<'_>>> {
+        let mut handlers = Vec::with_capacity(self.catches.len());
+        let offset = |label: super::Label| {
+            self.labels
+                .get(label.0)
+                .copied()
+                .flatten()
+                .ok_or("unbound exception range")
+        };
+        for catch in &self.catches {
+            let start = offset(catch.start)?;
+            let end = offset(catch.end)?;
+            if start == end {
+                continue;
+            }
+            if start > end {
+                return Err("backwards exception range".into());
+            }
+            let target = self.target(catch.target)?;
+            starts[target] = true;
+            handlers.push(Handler {
+                start,
+                end,
+                target,
+                exception: catch.exception.as_deref(),
+            });
+        }
+        Ok(handlers)
+    }
+
+    pub(super) fn target(&self, label: super::Label) -> Result<usize> {
+        self.labels
+            .get(label.0)
+            .copied()
+            .flatten()
+            .filter(|&pos| pos < self.insns.len())
+            .ok_or_else(|| "jump to missing instruction".into())
+    }
+
+    pub(super) fn analyze<'a>(
+        &'a self,
+        owner: &'a str,
+        name: &str,
+        flags: u16,
+        signature: &Signature<'a>,
+    ) -> Result<Flow<'a>> {
+        let len = self.insns.len();
+        if self.invalid || len == 0 || len > usize::from(u16::MAX) {
+            return Err("invalid label, empty code or too many instructions".into());
+        }
+        let mut starts = vec![false; len];
+        for (i, op) in self.insns.iter().enumerate() {
+            if let Insn::Switch(table) = op {
+                for label in table.targets() {
+                    starts[self.target(label)?] = true;
+                }
+            }
+            if let Insn::Jump(condition, label) = op {
+                let target = self.target(*label)?;
+                starts[target] = true;
+                if condition.is_some() && self.wide(i, target) && i + 1 < len {
+                    starts[i + 1] = true;
+                }
+            }
+        }
+        let handlers = self.handlers(&mut starts)?;
+        let exception_edges = exception_edges(&handlers, &starts, &self.insns)?;
+        let mut exception = Frame::default();
+        let mut flow = Flow {
+            local_types: Vec::new(),
+            results: Vec::new(),
+            handlers,
+            entries: vec![None; len],
+            live: vec![false; len],
+            max_stack: 0,
+            max_locals: usize::from(signature.slots),
+        };
+        if starts.contains(&true) {
+            flow.register_types(self);
+        }
+        let mut work = Vec::new();
+        // A method may have 65K locals and almost as many branch targets.
+        // Bound total retained state even for pathological code.
+        let mut budget = 4 * 1024 * 1024;
+        let initial = Frame::initial(owner, name, flags, signature);
+        flow.incoming(0, &initial, &mut work, &mut budget)?;
+        let result = signature.result.map_or(Kind::Void, Ty::kind);
+        while let Some(start) = work.pop() {
+            let mut state = flow.entries[start]
+                .as_deref()
+                .ok_or("missing block frame")?
+                .clone();
+            let mut pc = start;
+            loop {
+                let insn = self
+                    .insns
+                    .get(pc)
+                    .ok_or("control falls off the end of the method")?;
+                if let Some(edges) = exception_edges.get(pc)
+                    && !edges.is_empty()
+                {
+                    // An exception discards all operands, preserving only
+                    // locals and the caught throwable (JVMS §4.10.1.6).
+                    std::mem::swap(&mut exception.locals, &mut state.locals);
+                    flow.max_stack = flow.max_stack.max(1);
+                    for &index in edges {
+                        let handler = &flow.handlers[index];
+                        let ty = Ty::Object(handler.exception.unwrap_or("java/lang/Throwable"));
+                        exception.stack.clear();
+                        exception.depth = 0;
+                        exception.push(ty);
+                        flow.incoming(handler.target, &exception, &mut work, &mut budget)?;
+                    }
+                    std::mem::swap(&mut exception.locals, &mut state.locals);
+                }
+                flow.live[pc] = true;
+                state
+                    .step(insn, pc, owner, result)
+                    .map_err(|e| format!("instruction {pc}: {e}"))?;
+                flow.max_stack = flow.max_stack.max(state.depth);
+                flow.max_locals = flow.max_locals.max(state.locals.len());
+                match insn {
+                    Insn::Jump(condition, label) => {
+                        flow.incoming(self.target(*label)?, &state, &mut work, &mut budget)?;
+                        if condition.is_none() {
+                            break;
+                        }
+                    }
+                    Insn::Switch(table) => {
+                        for label in table.targets() {
+                            flow.incoming(self.target(label)?, &state, &mut work, &mut budget)?;
+                        }
+                        break;
+                    }
+                    Insn::Return(_) | Insn::Plain(Op::AThrow) => break,
+                    _ => (),
+                }
+                pc += 1;
+                if pc < len && starts[pc] {
+                    flow.incoming(pc, &state, &mut work, &mut budget)?;
+                    break;
+                }
+            }
+        }
+        if !starts[0] {
+            flow.entries[0] = None;
+        }
+        Ok(flow)
+    }
+}
+
+/// Consecutive instructions with unchanged locals have identical handler
+/// frames. Only propagate at joins, range starts, and after local changes.
+fn exception_edges(
+    handlers: &[Handler<'_>],
+    starts: &[bool],
+    insns: &[Insn],
+) -> Result<Vec<Vec<usize>>> {
+    if handlers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut edges = vec![vec![]; starts.len()];
+    let mut budget = 4_usize * 1024 * 1024;
+    for (index, handler) in handlers.iter().enumerate() {
+        budget = budget
+            .checked_sub(handler.end - handler.start)
+            .ok_or("exception analysis limit exceeded")?;
+        for pc in handler.start..handler.end {
+            if pc == handler.start
+                || starts[pc]
+                || matches!(
+                    insns[pc - 1],
+                    Insn::Store(..) | Insn::Invoke(Invoke::Special, _)
+                )
+            {
+                edges[pc].push(index);
+            }
+        }
+    }
+    Ok(edges)
+}

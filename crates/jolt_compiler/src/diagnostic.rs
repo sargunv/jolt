@@ -1,0 +1,101 @@
+//! Source positions and the boundary between invalid and unsupported input.
+use super::{Error, Source, types::Ty};
+use std::{fmt, path::PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagnosticKind {
+    /// A source error, including unresolved symbols.
+    Error,
+    /// An unimplemented feature or a compiler resource limit.
+    Unsupported,
+}
+
+#[derive(Debug)]
+pub struct Diagnostic {
+    pub path: PathBuf,
+    /// One-based line number in the original source.
+    pub line: usize,
+    /// One-based UTF-16 code unit position within the line.
+    pub column: usize,
+    pub kind: DiagnosticKind,
+    pub message: String,
+}
+
+impl fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let label = match self.kind {
+            DiagnosticKind::Error => "error",
+            DiagnosticKind::Unsupported => "unsupported",
+        };
+        write!(
+            f,
+            "{}:{}:{}: {label}: {}",
+            self.path.display(),
+            self.line,
+            self.column,
+            self.message
+        )
+    }
+}
+
+impl std::error::Error for Diagnostic {}
+
+impl Source {
+    pub(super) fn diagnostic(&self, e: Error) -> Diagnostic {
+        let before = &self.text[..e.offset.get()];
+        let bytes = before.as_bytes();
+        let line = 1 + bytes
+            .iter()
+            .enumerate()
+            .filter(|&(i, &b)| b == b'\n' || (b == b'\r' && bytes.get(i + 1) != Some(&b'\n')))
+            .count();
+        let column = before
+            .rsplit(['\r', '\n'])
+            .next()
+            .unwrap_or_default()
+            .encode_utf16()
+            .count()
+            + 1;
+        Diagnostic {
+            path: self.path.clone(),
+            line,
+            column,
+            kind: e.kind,
+            message: e.message,
+        }
+    }
+}
+
+pub(super) fn arguments(types: &[Ty]) -> String {
+    types
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+impl fmt::Display for Ty {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Void => "void",
+            Self::Boolean => "boolean",
+            Self::Byte => "byte",
+            Self::Char => "char",
+            Self::Short => "short",
+            Self::Int => "int",
+            Self::Long => "long",
+            Self::Float => "float",
+            Self::Double => "double",
+            Self::Null => "null",
+            Self::Wildcard => "?",
+            Self::Variable(s, _) => s,
+            Self::Class(name) => return f.write_str(&name.replace('/', ".")),
+            Self::Applied(name, args) => {
+                return write!(f, "{}<{}>", name.replace('/', "."), arguments(args));
+            }
+            Self::Extends(bound) => return write!(f, "? extends {bound}"),
+            Self::Super(bound) => return write!(f, "? super {bound}"),
+            Self::Array(t) => return write!(f, "{t}[]"),
+        })
+    }
+}

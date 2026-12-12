@@ -1,0 +1,166 @@
+//! `OpenJDK`'s `lib/modules` (JIMAGE v1). Keep only the index resident and
+//! query its perfect hash, including the /packages table for module ownership.
+//! This avoids enumerating every JMOD when probing application class names.
+
+use std::{
+    fs::File,
+    io::{self, Read, Result, Seek, SeekFrom},
+    path::Path,
+};
+
+use crate::{Class, invalid};
+
+pub(super) struct Image {
+    file: File,
+    index: Vec<u8>,
+    slots: usize,
+    strings: usize,
+}
+
+impl Image {
+    pub(super) fn open(path: &Path) -> Result<Option<Self>> {
+        let mut file = match File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        // Seven native-endian u32s. Use JMODs for non-native and newer formats.
+        let mut header = [0; 28];
+        file.read_exact(&mut header)?;
+        if word(&header, 0)? != 0xcafe_dada || word(&header, 4)? != 0x0001_0000 {
+            return Ok(None);
+        }
+        let slots = word(&header, 16)? as usize;
+        let strings = slots * 8 + word(&header, 20)? as usize;
+        let size = strings + word(&header, 24)? as usize;
+        if slots == 0 || size > 64 << 20 {
+            return Err(malformed());
+        }
+        let mut index = vec![0; size];
+        file.read_exact(&mut index)?;
+        let image = Self {
+            file,
+            index,
+            slots,
+            strings,
+        };
+        // A jlink image may compress its resources. Let JMODs handle that case.
+        if let Some(row) = image.find("/java.base/java/lang/Object.class")?
+            && row[6] == 0
+        {
+            Ok(Some(image))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(super) fn lookup(&mut self, name: &str) -> Result<Option<Class>> {
+        let Some((package, _)) = name.rsplit_once('/') else {
+            return Ok(None);
+        };
+        let Some(row) = self.find(&format!("/packages/{}", package.replace('/', ".")))? else {
+            return Ok(None);
+        };
+        let owners = self.read(&row)?;
+        for owner in owners.chunks_exact(8) {
+            if word(owner, 0)? != 0 {
+                // This module contains only subpackages.
+                continue;
+            }
+            let module = self.string(word(owner, 4)? as usize)?;
+            let key = format!("/{module}/{name}.class");
+            if let Some(row) = self.find(&key)? {
+                return Class::parse(&self.read(&row)?, name).map(Some);
+            }
+        }
+        Ok(None)
+    }
+
+    fn read(&mut self, row: &[usize; 8]) -> Result<Vec<u8>> {
+        if row[6] != 0 || row[7] > 64 << 20 {
+            return Err(invalid(
+                "unsupported: compressed or oversized JDK image entry",
+            ));
+        }
+        let offset = row[5]
+            .checked_add(28 + self.index.len())
+            .ok_or_else(malformed)?;
+        self.file.seek(SeekFrom::Start(offset as u64))?;
+        let mut data = vec![0; row[7]];
+        self.file.read_exact(&mut data)?;
+        Ok(data)
+    }
+
+    fn string(&self, offset: usize) -> Result<&str> {
+        let from = self.strings.checked_add(offset).ok_or_else(malformed)?;
+        let bytes = self.index.get(from..).ok_or_else(malformed)?;
+        let len = bytes.iter().position(|&b| b == 0).ok_or_else(malformed)?;
+        str::from_utf8(&bytes[..len]).map_err(invalid)
+    }
+
+    fn hash(&self, key: &str, seed: u32) -> usize {
+        let value = key
+            .bytes()
+            .fold(seed, |v, b| v.wrapping_mul(0x0100_0193) ^ u32::from(b));
+        (value & 0x7fff_ffff) as usize % self.slots
+    }
+
+    fn find(&self, key: &str) -> Result<Option<[usize; 8]>> {
+        let redirect = word(&self.index, 4 * self.hash(key, 0x0100_0193))?;
+        let slot = match redirect {
+            0 => return Ok(None),
+            // A negative redirect encodes the slot as -(slot + 1).
+            0x8000_0000.. => (!redirect) as usize,
+            seed => self.hash(key, seed),
+        };
+        if slot >= self.slots {
+            return Err(malformed());
+        }
+        let offset = word(&self.index, 4 * (self.slots + slot))? as usize;
+        let mut attrs = self
+            .index
+            .get(self.slots * 8 + offset..self.strings)
+            .ok_or_else(malformed)?;
+        let mut row = [0; 8];
+        // The upper five bits select an attribute. The low three encode the
+        // length minus one. Values are big-endian regardless of host order.
+        while let Some(&tag) = attrs.split_off_first() {
+            let kind = usize::from(tag >> 3);
+            if kind == 0 {
+                break;
+            }
+            let bytes = attrs
+                .split_off(..=usize::from(tag & 7))
+                .ok_or_else(malformed)?;
+            *row.get_mut(kind).ok_or_else(malformed)? =
+                bytes.iter().fold(0, |n, &b| n << 8 | usize::from(b));
+        }
+
+        // Keys absent from the image may hash to an occupied slot.
+        let mut rest = key;
+        for (field, prefix) in row[1..=4].iter().zip(["/", "/", "/", "."]) {
+            if *field != 0 {
+                let Some(part) = rest.strip_prefix(prefix) else {
+                    return Ok(None);
+                };
+                let Some(tail) = part.strip_prefix(self.string(*field)?) else {
+                    return Ok(None);
+                };
+                rest = tail;
+            }
+        }
+        Ok(rest.is_empty().then_some(row))
+    }
+}
+
+fn word(bytes: &[u8], offset: usize) -> Result<u32> {
+    let bytes = bytes
+        .get(offset..)
+        .and_then(<[u8]>::first_chunk)
+        .ok_or_else(malformed)?;
+    Ok(u32::from_ne_bytes(*bytes))
+}
+
+fn malformed() -> io::Error {
+    invalid("invalid JDK image index")
+}

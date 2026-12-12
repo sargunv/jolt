@@ -1,0 +1,298 @@
+//! JVM descriptors at linkage boundaries, Java types during attribution.
+use crate::{Node, Result, error};
+use jolt_classfile::{Kind, Op};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Ty {
+    Void,
+    Boolean,
+    Byte,
+    Char,
+    Short,
+    Int,
+    Long,
+    Float,
+    Double,
+    Class(String),
+    Applied(String, Vec<Self>),
+    /// Source type parameter name and the JVM internal name of its erasure.
+    Variable(String, String),
+    Wildcard,
+    Extends(Box<Self>),
+    Super(Box<Self>),
+    Array(Box<Self>),
+    Null,
+}
+
+impl Ty {
+    pub(super) fn string() -> Self {
+        Self::Class("java/lang/String".into())
+    }
+
+    pub(super) fn kind(&self) -> Kind {
+        match self {
+            Self::Void => Kind::Void,
+            Self::Float => Kind::Float,
+            Self::Double => Kind::Double,
+            Self::Long => Kind::Long,
+            Self::Array(_)
+            | Self::Class(_)
+            | Self::Applied(_, _)
+            | Self::Variable(..)
+            | Self::Wildcard
+            | Self::Extends(_)
+            | Self::Super(_)
+            | Self::Null => Kind::Ref,
+            _ => Kind::Int,
+        }
+    }
+
+    pub(super) fn wide(&self) -> bool {
+        matches!(self, Self::Long | Self::Double)
+    }
+
+    pub(super) fn array(mut self, count: usize, at: Node<'_>) -> Result<Self> {
+        if count > 255 || self == Self::Void {
+            return Err(error(at, "invalid array type"));
+        }
+        for _ in 0..count {
+            self = Self::Array(Box::new(self));
+        }
+        Ok(self)
+    }
+
+    pub(super) fn descriptor(&self) -> String {
+        match self {
+            Self::Void => "V",
+            Self::Boolean => "Z",
+            Self::Char => "C",
+            Self::Byte => "B",
+            Self::Short => "S",
+            Self::Int => "I",
+            Self::Long => "J",
+            Self::Float => "F",
+            Self::Double => "D",
+            Self::Class(name) | Self::Applied(name, _) | Self::Variable(_, name) => {
+                return format!("L{name};");
+            }
+            Self::Array(element) => return format!("[{}", element.descriptor()),
+            Self::Null | Self::Wildcard | Self::Extends(_) | Self::Super(_) => "Ljava/lang/Object;",
+        }
+        .into()
+    }
+
+    pub(super) fn parse(desc: &str, at: Node<'_>) -> Result<Self> {
+        let mut rest = desc;
+        let ty = Self::read(&mut rest, at)?;
+        if rest.is_empty() {
+            Ok(ty)
+        } else {
+            Err(error(at, "invalid field descriptor"))
+        }
+    }
+
+    fn read(desc: &mut &str, at: Node<'_>) -> Result<Self> {
+        let base = desc.trim_start_matches('[');
+        let dims = desc.len() - base.len();
+        let bad = || error(at, "invalid JVM descriptor");
+        let (tag, mut rest) = base.split_at_checked(1).ok_or_else(bad)?;
+        let ty = match tag {
+            "V" if dims == 0 => Self::Void,
+            "Z" => Self::Boolean,
+            "B" => Self::Byte,
+            "C" => Self::Char,
+            "S" => Self::Short,
+            "I" => Self::Int,
+            "J" => Self::Long,
+            "F" => Self::Float,
+            "D" => Self::Double,
+            "L" => {
+                let (name, tail) = rest.split_once(';').ok_or_else(bad)?;
+                rest = tail;
+                Self::Class(name.into())
+            }
+            _ => return Err(bad()),
+        };
+        *desc = rest;
+        if dims == 0 {
+            Ok(ty)
+        } else {
+            ty.array(dims, at)
+        }
+    }
+
+    pub(super) fn method(desc: &str, at: Node<'_>) -> Result<(Vec<Self>, Self)> {
+        let mut rest = desc
+            .strip_prefix('(')
+            .ok_or_else(|| error(at, "invalid method descriptor"))?;
+        let mut params = vec![];
+        while !rest.starts_with(')') {
+            let ty = Self::read(&mut rest, at)?;
+            if ty == Self::Void {
+                return Err(error(at, "void parameter"));
+            }
+            params.push(ty);
+        }
+        Ok((params, Self::parse(&rest[1..], at)?))
+    }
+
+    pub(super) fn numeric(&self) -> bool {
+        matches!(
+            self,
+            Self::Byte
+                | Self::Short
+                | Self::Char
+                | Self::Int
+                | Self::Long
+                | Self::Float
+                | Self::Double
+        )
+    }
+
+    pub(super) fn integral(&self) -> bool {
+        self.numeric() && !matches!(self, Self::Float | Self::Double)
+    }
+
+    pub(super) fn promote(&self, other: &Self, at: Node<'_>) -> Result<Self> {
+        if !self.numeric() || !other.numeric() {
+            return Err(error(at, "numeric operands required"));
+        }
+        Ok([Self::Double, Self::Float, Self::Long]
+            .into_iter()
+            .find(|t| t == self || t == other)
+            .unwrap_or(Self::Int))
+    }
+
+    pub(super) fn widens_to(&self, to: &Self) -> bool {
+        self == to
+            || matches!(
+                (self, to),
+                (Self::Byte, Self::Short)
+                    | (Self::Byte | Self::Char | Self::Short, Self::Int)
+                    | (
+                        Self::Byte | Self::Char | Self::Short | Self::Int,
+                        Self::Long
+                    )
+                    | (
+                        Self::Byte | Self::Char | Self::Short | Self::Int | Self::Long,
+                        Self::Float
+                    )
+                    | (
+                        Self::Byte
+                            | Self::Char
+                            | Self::Short
+                            | Self::Int
+                            | Self::Long
+                            | Self::Float,
+                        Self::Double
+                    )
+            )
+    }
+
+    pub(super) fn convert(&self, to: &Self, code: &mut jolt_classfile::Code) {
+        let op = match (self.kind(), to.kind()) {
+            (Kind::Int, Kind::Long) => Op::I2L,
+            (Kind::Int, Kind::Float) => Op::I2F,
+            (Kind::Int, Kind::Double) => Op::I2D,
+            (Kind::Long, Kind::Int) => Op::L2I,
+            (Kind::Long, Kind::Float) => Op::L2F,
+            (Kind::Long, Kind::Double) => Op::L2D,
+            (Kind::Float, Kind::Int) => Op::F2I,
+            (Kind::Float, Kind::Long) => Op::F2L,
+            (Kind::Float, Kind::Double) => Op::F2D,
+            (Kind::Double, Kind::Int) => Op::D2I,
+            (Kind::Double, Kind::Long) => Op::D2L,
+            (Kind::Double, Kind::Float) => Op::D2F,
+            _ => return,
+        };
+        code.emit(op);
+    }
+
+    pub(super) fn array_ops(&self) -> (Op, Op) {
+        match self {
+            Self::Byte | Self::Boolean => (Op::BALoad, Op::BAStore),
+            Self::Char => (Op::CALoad, Op::CAStore),
+            Self::Short => (Op::SALoad, Op::SAStore),
+            Self::Int => (Op::IALoad, Op::IAStore),
+            Self::Long => (Op::LALoad, Op::LAStore),
+            Self::Float => (Op::FALoad, Op::FAStore),
+            Self::Double => (Op::DALoad, Op::DAStore),
+            _ => (Op::AALoad, Op::AAStore),
+        }
+    }
+}
+
+/// Boxing and unboxing conversions for assignment and loose invocation
+/// contexts. Strict invocation resolution never calls these conversions.
+impl Ty {
+    pub(super) fn wrapper(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::Boolean => "java/lang/Boolean",
+            Self::Byte => "java/lang/Byte",
+            Self::Char => "java/lang/Character",
+            Self::Short => "java/lang/Short",
+            Self::Int => "java/lang/Integer",
+            Self::Long => "java/lang/Long",
+            Self::Float => "java/lang/Float",
+            Self::Double => "java/lang/Double",
+            _ => return None,
+        })
+    }
+
+    pub(super) fn primitive(&self) -> Option<Self> {
+        Some(match self.class_name()? {
+            "java/lang/Boolean" => Self::Boolean,
+            "java/lang/Byte" => Self::Byte,
+            "java/lang/Character" => Self::Char,
+            "java/lang/Short" => Self::Short,
+            "java/lang/Integer" => Self::Int,
+            "java/lang/Long" => Self::Long,
+            "java/lang/Float" => Self::Float,
+            "java/lang/Double" => Self::Double,
+            _ => return None,
+        })
+    }
+
+    pub(super) fn unbox(&self, code: &mut jolt_classfile::Code) -> Self {
+        let Some(primitive) = self.primitive() else {
+            return self.clone();
+        };
+        let method = match primitive {
+            Self::Boolean => "booleanValue",
+            Self::Byte => "byteValue",
+            Self::Char => "charValue",
+            Self::Short => "shortValue",
+            Self::Int => "intValue",
+            Self::Long => "longValue",
+            Self::Float => "floatValue",
+            Self::Double => "doubleValue",
+            _ => return self.clone(),
+        };
+        if let Some(name) = self.class_name() {
+            code.invoke(
+                jolt_classfile::Invoke::Virtual,
+                name,
+                method,
+                &format!("(){}", primitive.descriptor()),
+            );
+        }
+        primitive
+    }
+
+    pub(super) fn adapt(&self, to: &Self, code: &mut jolt_classfile::Code) {
+        if to.kind() == Kind::Ref {
+            if let Some(wrapper) = self.wrapper() {
+                code.invoke(
+                    jolt_classfile::Invoke::Static,
+                    wrapper,
+                    "valueOf",
+                    &format!("({})L{wrapper};", self.descriptor()),
+                );
+            }
+        } else if self.kind() == Kind::Ref {
+            self.unbox(code).convert(to, code);
+        } else {
+            self.convert(to, code);
+        }
+    }
+}
