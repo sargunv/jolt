@@ -34,7 +34,9 @@ class files and failure report under `target/compiler-oracle/`.
   separate client with both compilers against each library build, checks the
   client API, and runs all four combinations. The calculator under `demo/`
   exercises this in the `frontier` suite with a sealed hierarchy, a guarded
-  switch and record patterns.
+  switch and record patterns. The `compiler-tools` case compiles the Java
+  helpers in this directory and runs the resulting `Inspect` on their class
+  files. The oracle uses its own copy built by javac for every comparison.
 - `spring` uses ten files in eight independently compilable groups from the
   pinned Spring Framework import under `tools/import/.imports`.
 - `library` compiles and verifies complete Java source sets without running
@@ -83,11 +85,10 @@ class files and failure report under `target/compiler-oracle/`.
 
   The Jackson cases build each module independently. Core compiles against
   FastDoubleParser 1.0.90, which Jackson bundles after compilation. Databind
-  uses the published Annotations and Core JARs. The six data formats, three
-  data types and Parameter Names module use all three published JARs. YAML
-  also needs SnakeYAML 2.3, XML needs Stax2 API 4.2.2 and Woodstox 7.0.0,
-  and JSR 353 uses GlassFish JSON-P 1.1.4. Each module's own binary stays
-  off its classpath.
+  uses the published Annotations and Core JARs. The six data formats, three data
+  types and Parameter Names module use all three published JARs. YAML also needs
+  SnakeYAML 2.3, XML needs Stax2 API 4.2.2 and Woodstox 7.0.0, and JSR 353 uses
+  GlassFish JSON-P 1.1.4. Each module's own binary stays off its classpath.
 - `all` runs all suites, including `library`. Add `--self-test` to use javac on
   both sides to check the fixtures and environment. The oracle runs up to four
   cases concurrently by default. Use `--jobs 1` to serialize them.
@@ -103,9 +104,10 @@ for both compilers and the JVM verifier.
 ## Independent compiler tests
 
 The [OpenJDK sweep](langtools.md) checks isolated positive and negative tests
-from the JDK 25 compiler suite. Run `langtools.py --suite main` to also check
-compilation of self-contained main tests without running the programs. Both
-sweeps include known disagreements and unsupported language features.
+from the JDK 25 compiler suite. Use `langtools.py --suite multi` for compile
+actions listing several sources, or `langtools.py --suite main` to compile
+self-contained main tests. The sweeps never run the upstream programs. See the
+[measured results](RESULTS.md) for outstanding differences.
 
 ## What passes
 
@@ -137,7 +139,9 @@ The inspector reads `module-info.class` with `ModuleDescriptor.read`. It
 compares the module name and flags, versions, dependencies, exports, opens, uses
 and ordered service providers. A local main specified as `module/class` runs on
 the module path with full JVM verification. The `module-service` case exercises
-discovery through both a constructor and a provider factory.
+discovery through both a constructor and a provider factory. The
+`module-annotations` case uses reflection on the running module to check
+repeated annotations, element values and runtime retention.
 
 Only local and generated test programs run a main method. Both runs must exit
 successfully and produce identical stdout and stderr bytes. Assertion probes run
@@ -158,13 +162,13 @@ mise exec -- python tools/compiler/clients.py --case 'commons-*' --jolt target/r
 mise exec -- python tools/compiler/clients.py --case 'jackson-*' --jolt target/release/jolt
 ```
 
-This separate suite **runs code from pinned third-party libraries**.
-Each [local client](clients/) exercises a library built from its sources JAR.
-The harness builds and runs the client with all four pairings of javac and Jolt
-as the library and client compilers. The same pinned dependencies are on the
-classpath for each pairing. It checks class APIs, JVM verification,
-exit status, stdout and stderr against the javac-only pairing. Failures retain
-their sources, classes and report under `target/compiler-clients/`.
+This separate suite **runs code from pinned third-party libraries**. Each
+[local client](clients/) exercises a library built from its sources JAR. The
+harness builds and runs the client with all four pairings of javac and Jolt as
+the library and client compilers. The same pinned dependencies are on the
+classpath for each pairing. It checks class APIs, JVM verification, exit status,
+stdout and stderr against the javac-only pairing. Failures retain their sources,
+classes and report under `target/compiler-clients/`.
 
 The clients cover JavaPoet source generation, Gson record serialization,
 SnakeYAML aliases and round trips, ANTLR token streams, parse trees and
@@ -173,13 +177,13 @@ Commons Codec, CSV and CLI, Commons Lang string normalization, object diffs,
 stream collectors and reflective varargs, jopt-simple and SLF4J message
 formatting.
 
-Jackson clients exercise annotation reflection, streaming JSON, record
-binding, generic types and parameter names. The format clients read and
-write CBOR, CSV, Java properties, Smile, XML and YAML. The data type clients
-cover Java optionals and streams, dates and times, and JSON-P values.
+Jackson clients exercise annotation reflection, streaming JSON, record binding,
+generic types and parameter names. The format clients read and write CBOR, CSV,
+Java properties, Smile, XML and YAML. The data type clients cover Java optionals
+and streams, dates and times, and JSON-P values.
 
-No upstream test suites or build scripts run. The `library` and
-`all` oracle suites keep third-party classes uninitialized.
+No upstream test suites or build scripts run. The `library` and `all` oracle
+suites keep third-party classes uninitialized.
 
 ## Sweeping Spring sources
 

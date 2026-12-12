@@ -85,8 +85,10 @@ members of the implicit class, including declarations before the first method.
 
 Jolt emits `requires`, `exports`, `opens`, `uses` and `provides` directives. The
 JVM uses the order of providers in a `provides` directive during service
-discovery. Dependencies on application modules, module annotations and compiling
-several named modules together are outside the supported subset.
+discovery. An annotation on a module uses the imports in `module-info.java`. The
+generated descriptor retains annotations with class or runtime retention.
+Dependencies on application modules and compiling several named modules together
+are outside the supported subset.
 
 ## How a batch compiles
 
@@ -109,7 +111,10 @@ several named modules together are outside the supported subset.
    platform types in the JDK runtime image or JMODs, then searches class
    directories and JARs in order. Workers share a loader that caches hits and
    misses. Each worker keeps local references to the binary classes it uses so
-   repeated lookups need no lock. Create a fresh classpath after changing a
+   repeated lookups need no lock. A breadth-first search for inherited members
+   can borrow up to 16 names from these declarations on the stack. A cache miss
+   or a larger hierarchy moves the pending names to a growable queue and
+   preserves the set of visited types. Create a fresh classpath after changing a
    dependency.
 3. **Check declarations.** Resolve declaration annotations. Workers use the
    completed signatures to check inherited methods and overrides in parallel.
@@ -137,10 +142,13 @@ several named modules together are outside the supported subset.
    and bytecode generation. Both branches of an `if` still undergo type
    checking. A loop records writes that depend on a variable being unassigned
    when the loop starts. The compiler checks these writes against the paths that
-   can start another iteration. Argument fragments preserve evaluation order
-   while overload resolution chooses conversions. Named transfers to an
-   enclosing statement run intervening cleanup code. Generic signatures describe
-   source types. Descriptors describe the types used at JVM linkage.
+   can start another iteration. A capture, resource or guard records the first
+   read that requires a variable to be effectively final. Even if a later write
+   breaks that requirement, the diagnostic points to the read. Argument
+   fragments preserve evaluation order while overload resolution chooses
+   conversions. Named transfers to an enclosing statement run intervening
+   cleanup code. Generic signatures describe source types. Descriptors describe
+   the types used at JVM linkage.
 5. **Assemble.** `jolt_classfile` owns each constant pool and encodes modified
    UTF-8, including isolated surrogate code units. It resolves branch targets,
    propagates stack and local types through the control flow graph, and writes
@@ -167,6 +175,12 @@ or constructor for reflection. An anonymous class can declare member types. When
 multiple constructors run the same field initializer, they allocate the same
 anonymous class and evaluate its arguments and captures independently.
 
+A constructor reference such as `Local::new` captures the values the local class
+needs when the reference is created. The JVM passes bound values to a method
+handle first. The local constructor expects its captured variables after its
+explicit arguments. A generated method puts those arguments in constructor order
+and packs any variable arguments into an array.
+
 A Java 25 constructor can check arguments, declare locals and assign fields of
 its own class before calling the superclass constructor. The early assignment
 rules forbid reading the uninitialized instance. An enum with constant-specific
@@ -192,10 +206,12 @@ arity, explicit parameter types, return expressions and the signatures of exact
 method references to select a target before emitting code. A candidate check
 cannot capture a local or evaluate a receiver. When one lambda returns another,
 the overload check compares the inner function types as well. A bound on nested
-checks limits the work spent trying overloads. Array constructor references
-allocate the requested length when called. A bound method reference evaluates
-its receiver once, including the null check. Some combinations of inexact
-references and generic methods still lack a unique inferred target.
+checks limits the work spent trying overloads. The interface declaration must be
+functional even if two different abstract method signatures would coincide for
+the chosen type arguments. Array constructor references allocate the requested
+length when called. A bound method reference evaluates its receiver once,
+including the null check. Some combinations of inexact references and generic
+methods still lack a unique inferred target.
 
 An intersection such as `(Runnable & Serializable)` combines the abstract
 methods and defaults of all its bounds. The compiler checks the combined
@@ -231,6 +247,13 @@ calls live in a vector. Each substitution can duplicate a type argument, so the
 compiler bounds the expanded type at each step to 4,096 nodes and 64 levels of
 generic nesting.
 
+A chain of calls such as `f(() -> f(() -> g()))` can also nest method bodies.
+From the ninth lambda onward, the compiler can queue the final zero-argument
+lambda of an unqualified call and emit its body after its parent. This requires
+a known or inferred result, no captured locals, and enough information to
+determine the receiver and checked exceptions. Other bodies use recursive
+lowering. Both paths limit lambda nesting to 32.
+
 Checked exceptions flow through each try body and its resource cleanup. Catch
 clauses consume matching exceptions in order. Rethrowing an effectively final
 catch parameter preserves the set of exceptions that can reach that handler. An
@@ -246,17 +269,20 @@ Inference for generic throws clauses is incomplete when several functional
 arguments constrain the same type variables.
 
 Records support implicit, compact and explicit canonical constructors. Other
-constructors must delegate. A component's declaration annotations propagate to
-generated fields, accessors and constructor parameters according to their
-targets. Explicit members carry their own annotations.
+constructors must delegate. A component type can refer to a nested type declared
+in the record body or inherited from an interface. This scope excludes the
+record's type parameter bounds and `implements` clause. A component's
+declaration annotations propagate to generated fields, accessors and constructor
+parameters according to their targets. Explicit members carry their own
+annotations.
 
 Type annotations in method bodies can describe casts, `instanceof` tests, object
 and array creation, explicit method type arguments, catch parameters, local
 variables, resources and method references. Assembly resolves instruction
 offsets, handler indices and local variable ranges after laying out the code.
-Constructor references to capturing local classes, some combinations of nested
-declarations and annotation processing remain unsupported. Generic inference,
-overload resolution and flow analysis are incomplete.
+Some combinations of nested declarations and annotation processing remain
+unsupported. Generic inference, overload resolution and flow analysis are
+incomplete.
 
 Sealed types, type and record patterns, guards and switch exhaustiveness work
 for common cases. In an assignment, each arm of a switch expression receives the
@@ -287,14 +313,14 @@ expected source location without writing classes.
 `mise run compiler:oracle --suite all --count 512` includes pinned third-party
 sources. The harness verifies imported classes without executing their
 application code. A separate `mise run compiler:clients` suite runs local
-clients against fourteen pinned third-party libraries built from source. Each
-compiler builds the client against both versions of the library. All four
-combinations must produce the same output as the javac-only build. The
+clients against pinned third-party libraries built from source. Each compiler
+builds the client against both versions of the library. All four combinations
+must produce the same output as the javac-only build. The
 [OpenJDK compiler test sweep](https://github.com/sargunv/jolt/blob/main/tools/compiler/langtools.md)
-checks isolated compile actions and the compilation of main programs from the
-JDK 25 sources without invoking their entry points. It reports false
-acceptances, false rejections, unsupported inputs, diagnostic locations,
-verification failures and differences in the generated APIs separately.
+checks single-file and multi-file compile actions and main programs from the JDK
+25 sources without invoking their entry points. It reports false acceptances,
+false rejections, unsupported inputs, diagnostic locations, verification
+failures and differences in the generated APIs separately.
 
 `mise run compiler:bench --library slf4j` times clean builds of the SLF4J API.
 It reports fresh CLI processes and warmed API calls for both compilers. The
