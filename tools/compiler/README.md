@@ -100,23 +100,28 @@ sweeps include known disagreements and unsupported language features.
 ## What passes
 
 Each positive case must compile with both compilers in separate clean output
-directories. `Inspect.java` loads every emitted class without initializing it,
-resolves declared members with `java -Xverify:all`, and compares sorted Java 25
-class signatures. These include version, hierarchy, flags, ordered record
-components and permitted subclasses, generic signatures, non-private method and
-field descriptors, constant values, declared exceptions, deprecation, and
-visible and invisible declaration and parameter annotations with their values
-and defaults. Synthetic helper classes such as javac’s enum switch maps are
-verified but excluded from API comparison. The inspector also omits
-package-private synthetic static accessors named `access$` followed by digits.
-For example, javac can generate one for a qualified superclass field update.
-Bridge methods and source-declared methods with similar names remain in the
-comparison. The inspector compares type annotation targets and paths in class,
-field and method signatures. Debug tables, private implementation details, type
-annotations inside code and bytecode identity are outside the general
-comparison. The `annotation-code` case uses a separate Java Class-File API
-client to check code annotations, including retention, type paths, opcodes,
-catch targets and local ranges.
+directories. For the primary candidate build, the harness points `PATH` at a
+nonexistent directory and supplies the JDK via `JAVA_HOME`. It rebuilds each
+successful multi-file case with reversed and shuffled source paths (seed 2501).
+Every class file name and byte must be identical across these three Jolt builds.
+
+`Inspect.java` loads every emitted class without initializing it, resolves
+declared members with `java -Xverify:all`, and compares sorted Java 25 class
+signatures. These include version, hierarchy, flags, ordered record components
+and permitted subclasses, generic signatures, non-private method and field
+descriptors, constant values, declared exceptions, deprecation, and visible and
+invisible declaration and parameter annotations with their values and defaults.
+Synthetic helper classes such as javac’s enum switch maps are verified but
+excluded from API comparison. The inspector also omits package-private synthetic
+static accessors named `access$` followed by digits. For example, javac can
+generate one for a qualified superclass field update. Bridge methods and
+source-declared methods with similar names remain in the comparison. The
+inspector compares type annotation targets and paths in class, field and method
+signatures. Debug tables, private implementation details, type annotations
+inside code and bytecode identity are outside the general comparison. The
+`annotation-code` case uses a separate Java Class-File API client to check code
+annotations, including retention, type paths, opcodes, catch targets and local
+ranges.
 
 The inspector reads `module-info.class` with `ModuleDescriptor.read`. It
 compares the module name and flags, versions, dependencies, exports, opens, uses
@@ -212,9 +217,9 @@ measure a larger batch, replace `REPORT` with the directory printed by
 in one invocation. Selection uses the javac reference only, even if Jolt failed
 on some inputs. The first round compares APIs and verifies all classes.
 Generated programs also run and must produce identical output. Subsequent class
-files must match that compiler's validated output byte for byte. A final Jolt
-build reverses the source order and checks every class name and byte again.
-Generation and validation are outside the timed interval.
+files must match that compiler's validated output byte for byte. Final Jolt
+builds reverse and shuffle the source order and check every class name and byte
+again. Generation and validation are outside the timed interval.
 
 The two CLI rows include process startup and shutdown. Their order alternates.
 The API rows exclude startup. Each process runs full compilations, sharing a

@@ -2,7 +2,6 @@
 """Time clean builds of generated Java or a pinned library, checking every output."""
 
 import argparse
-import hashlib
 import os
 import platform
 import statistics
@@ -16,9 +15,11 @@ from libraries import LIBRARIES
 from oracle import (
     DEFAULT_JOLT,
     HERE,
+    check_order,
     classpath_for,
     compile_command,
     difference,
+    fingerprint,
     observe,
     prepare,
     run,
@@ -60,20 +61,6 @@ public class C{i} {{
         for i in range(count)
     }
     return Case("generated", generated, "bench.C0")
-
-
-def fingerprint(output):
-    files = sorted(output.rglob("*.class"))
-    if not files:
-        raise RuntimeError(f"no class files in {output}")
-    digest = hashlib.sha256()
-    size = 0
-    for file in files:
-        data = file.read_bytes()
-        digest.update(file.relative_to(output).as_posix().encode())
-        digest.update(hashlib.sha256(data).digest())
-        size += len(data)
-    return digest.digest(), size, len(files)
 
 
 def benchmark(work, jolt, warm_jolt, case, warmups, runs):
@@ -140,14 +127,7 @@ def benchmark(work, jolt, warm_jolt, case, warmups, runs):
         name = f"{compiler} API (warm)"
         times[name] = elapsed[warmups:]
         fingerprints[name] = reference
-    # Perturb worker boundaries outside the timed rounds. Reordering the
-    # inputs must preserve every output name and byte, even for nested types.
-    if len(files) > 1:
-        reordered = work / "reversed"
-        reordered.mkdir()
-        run(compile_command(jolt, reordered, cp, reversed(files)))
-        if fingerprint(reordered) != fingerprints["jolt CLI"]:
-            raise RuntimeError("Jolt output changed with source order")
+    check_order(work, jolt, cp, files, fingerprints["jolt CLI"])
     print(
         f"Verified classes: javac {fingerprints['javac CLI'][2]}, Jolt {fingerprints['jolt CLI'][2]}"
     )

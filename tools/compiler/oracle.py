@@ -3,7 +3,9 @@
 
 import argparse
 import difflib
+import hashlib
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -40,9 +42,13 @@ REFERENCE = re.compile(
 TIMEOUT = 30
 
 
-def run(command, *, check=True, timeout=TIMEOUT):
+def run(command, *, check=True, timeout=TIMEOUT, env=None):
     result = subprocess.run(
-        command, capture_output=True, stdin=subprocess.DEVNULL, timeout=timeout
+        command,
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        timeout=timeout,
+        env=env,
     )
     if check and result.returncode:
         raise RuntimeError(
@@ -100,6 +106,36 @@ def compile_command(jolt, output, classpath, files):
         classpath,
         *files,
     ]
+
+
+def fingerprint(output):
+    files = sorted(output.rglob("*.class"))
+    if not files:
+        raise RuntimeError(f"no class files in {output}")
+    digest = hashlib.sha256()
+    size = 0
+    for file in files:
+        data = file.read_bytes()
+        digest.update(file.relative_to(output).as_posix().encode())
+        digest.update(hashlib.sha256(data).digest())
+        size += len(data)
+    return digest.digest(), size, len(files)
+
+
+def check_order(root, jolt, classpath, files, expected):
+    """Perturb parallel worker boundaries outside any timed runs."""
+    if len(files) < 2:
+        return
+    shuffled = files.copy()
+    random.Random(2501).shuffle(shuffled)
+    for name, order in (("reversed", reversed(files)), ("shuffled", shuffled)):
+        output = root / name
+        run(
+            compile_command(jolt, output, classpath, order),
+            env={**os.environ, "PATH": str(root / "no-tools")},
+        )
+        if fingerprint(output) != expected:
+            raise RuntimeError(f"Jolt output changed with {name} source order")
 
 
 def observe(
@@ -204,7 +240,9 @@ def compare(case: Case, root, work, jolt):
         raise RuntimeError(f"invalid positive fixture: {ref.stderr!r}")
 
     result = run(
-        compile_command(jolt, candidate, classpath, files), check=False
+        compile_command(jolt, candidate, classpath, files),
+        check=False,
+        env={**os.environ, "PATH": str(root / "no-tools")} if jolt else None,
     )
     stderr = result.stderr.decode(errors="replace")
     diagnostic = (DIAGNOSTIC if jolt else REFERENCE).search(stderr)
@@ -243,6 +281,8 @@ def compare(case: Case, root, work, jolt):
     )
     if mismatch := difference(expected, actual):
         return "mismatch", mismatch
+    if jolt and len(files) > 1:
+        check_order(root, jolt, classpath, files, fingerprint(candidate))
     if case.client and jolt:
         for output in (reference, candidate):
             linked = observe(
