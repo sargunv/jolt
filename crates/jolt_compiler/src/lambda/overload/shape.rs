@@ -250,7 +250,7 @@ impl Shape {
 }
 
 impl<'s> Body<'s, '_, '_> {
-    pub(super) fn ordinary_bound(&mut self, expr: E<'s>) -> Result<Option<Ty>> {
+    pub(in crate::lambda) fn ordinary_bound(&mut self, expr: E<'s>) -> Result<Option<Ty>> {
         Ok(match self.standalone(expr, &[])? {
             None | Some(Ty::Null | Ty::Void) => None,
             Some(ty) => Some(match ty.wrapper() {
@@ -698,19 +698,38 @@ impl<'s> Body<'s, '_, '_> {
         if let Some(ty) = j::Type::cast(at) {
             return Ok(Some((self.symbols.ty(self.class.unit, ty)?, true)));
         }
-        if let Some(name) = j::NameExpression::cast(at) {
-            let name = self.class.unit.text(name.identifier().at(at)?);
-            if !bindings.iter().any(|(s, _)| *s == name)
-                && !self.locals.iter().any(|l| l.name == name)
+        // Probe a package-qualified type as a whole. A value binding
+        // for its first identifier takes precedence over a package.
+        let mut head = at;
+        let mut parts = Vec::new();
+        while let Some(field) = j::FieldAccessExpression::cast(head) {
+            if parts.len() == 32 {
+                return Ok(None);
+            }
+            parts.push(self.class.unit.text(field.name().at(head)?));
+            head = field.receiver().at(head)?.syntax();
+        }
+        if let Some(name) = j::NameExpression::cast(head) {
+            let first = self.class.unit.text(name.identifier().at(head)?);
+            if !bindings.iter().any(|(s, _)| *s == first)
+                && !self.locals.iter().any(|l| l.name == first)
+                && self.class.lexical_capture(first).is_none()
                 && self
                     .symbols
-                    .simple_field(self.class.unit, &self.class.name, name, at)?
+                    .simple_field(self.class.unit, &self.class.name, first, head)?
                     .is_none()
             {
-                return Ok(self
-                    .symbols
-                    .resolve(self.class.unit, name, at)?
-                    .map(|name| (Ty::Class(name), true)));
+                let mut name = std::borrow::Cow::Borrowed(first);
+                for part in parts.into_iter().rev() {
+                    name.to_mut().push('/');
+                    name.to_mut().push_str(part);
+                }
+                if let Some(owner) = self.symbols.resolve(self.class.unit, &name, at)? {
+                    return Ok(Some((Ty::Class(owner), true)));
+                }
+                if head.id() == at.id() {
+                    return Ok(None);
+                }
             }
         }
         let Some(expr) = E::cast(at) else {
@@ -806,14 +825,6 @@ impl<'s> Body<'s, '_, '_> {
                 let Some((owner, _)) = self.probe_receiver(receiver.syntax(), bindings)? else {
                     return Ok(None);
                 };
-                if matches!(owner, Ty::Array(_)) {
-                    return Ok((self
-                        .class
-                        .unit
-                        .text(q.name().at(at)?.element().first_token().at(at)?)
-                        == "clone")
-                        .then_some(owner));
-                }
                 (owner, q.name().at(at)?.element(), q.arguments())
             }
             j::MethodInvocationFormSyntax::UnqualifiedMethodInvocation(u) => (
@@ -824,6 +835,9 @@ impl<'s> Body<'s, '_, '_> {
             j::MethodInvocationFormSyntax::Bogus(_) => return Ok(None),
         };
         let name = self.class.unit.text(name.first_token().at(at)?);
+        if matches!(owner, Ty::Array(_)) {
+            return Ok((name == "clone").then_some(owner));
+        }
         let arity = args
             .and_then(j::ArgumentList::arguments)
             .map_or(0, |a| a.elements().filter_map(item).count());
@@ -841,6 +855,14 @@ impl<'s> Body<'s, '_, '_> {
                 && let Some(sig) = method.member.signature.as_deref()
             {
                 let (_, output) = sig.split_once(')').at(at)?;
+                // A supplier chain must have the same lexical bindings at
+                // its leaf as at the call. Leave other lambda inputs open.
+                if bindings.is_empty()
+                    && output.starts_with('T')
+                    && matches!(mode, CallMode::LambdaResult)
+                {
+                    return self.supplier_result(m);
+                }
                 if !(matches!(mode, CallMode::Erasure) && output.starts_with('L'))
                     && output.split('^').next()
                         != method.member.descriptor.split_once(')').map(|(_, r)| r)

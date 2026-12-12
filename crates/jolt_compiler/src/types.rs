@@ -271,6 +271,16 @@ impl Ty {
         })
     }
 
+    /// The type argument in `Class<T>` for a class literal (JLS §15.8.2).
+    /// A primitive denotes its wrapper, including `void.class` as `Class<Void>`.
+    pub(super) fn class_literal_argument(self) -> Self {
+        if self.kind() == Kind::Ref {
+            self
+        } else {
+            Self::Class(self.wrapper().unwrap_or("java/lang/Void").into())
+        }
+    }
+
     pub(super) fn primitive(&self) -> Option<Self> {
         Some(match self.class_name()? {
             "java/lang/Boolean" => Self::Boolean,

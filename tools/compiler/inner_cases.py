@@ -1103,6 +1103,120 @@ def inner_cases():
 
 def member_qualifiers():
     yield program(
+        "inner-qualifier-inherited-diamond",
+        "System.out.println(new Child().read());",
+        """
+        static class Container<T> {
+            class Entry<U> { U value; Entry(U value) { this.value = value; } }
+        }
+        static class Child extends Container<Integer> {
+            String read() { return new Child.Entry<>("inherited").value; }
+        }
+        """,
+    )
+    yield invalid(
+        "inner-qualifier-raw-diamond",
+        "improperly.formed.type.inner.raw.param",
+        """
+        class Container<T> {
+            class Entry<U> { Entry(U u) {} }
+            Object create() { return new Container.Entry<>("text"); }
+        }
+        """,
+    )
+    yield program(
+        "inner-qualifier-bound-field",
+        """
+        System.out.println(new Scope<Both>().read(new Both()));
+        System.out.println(new Scope<Both>().explicit());
+        """,
+        """
+        static class Parent {
+            static int count = 30;
+            int value = 5;
+            private int hidden = 3;
+        }
+        interface Tag { int EXTRA = 4; }
+        interface Other extends Tag {}
+        static class Both extends Parent implements Other {}
+        static class Scope<E extends Parent & Tag & Other> {
+            int read(E e) { return E.count + e.value + E.EXTRA + ((Parent) e).hidden; }
+            int explicit() { Parent E = new Parent(); return E.hidden; }
+        }
+        """,
+    )
+    yield program(
+        "inner-qualifier-bound-chain",
+        """
+        System.out.println(new Scope<Value, Value>().read(new Value()));
+        """,
+        """
+        static class Holder<T> {
+            T value;
+            private int code;
+            static class Kind { static final int CODE = 19; }
+        }
+        interface Tag { int code = 23; }
+        static class Value extends Holder<String> implements Tag {}
+        static class Scope<X extends Holder<String> & Tag, Y extends X> {
+            int read(Y item) {
+                item.value = "ok";
+                String text = item.value;
+                return switch (Y.Kind.CODE) {
+                    case X.Kind.CODE -> text.length() + Y.code;
+                    default -> -1;
+                };
+            }
+        }
+        """,
+    )
+    yield invalid(
+        "inner-qualifier-bound-write",
+        "prob.found.req",
+        """
+        class Holder<T> { T value; }
+        class Scope<X extends Holder<String>> { void set(X x) { x.value = 1; } }
+        """,
+    )
+    yield Case(
+        "inner-qualifier-bound-shadow",
+        {
+            "Bad.java": """
+                class E { static final int n = 3; }
+                class Bad<E extends Bad<E>> {
+                    private static int n = 1;
+                    int read() { return E.n; }
+                }
+            """
+        },
+        main=None,
+        error="report.access",
+    )
+    for suffix, field, target in [
+        ("private", "private int n;", "e.n"),
+        ("static-private", "private static int n;", "E.n"),
+        ("private-call", "private int n() {return 1;}", "e.n()"),
+    ]:
+        yield invalid(
+            "inner-qualifier-bound-" + suffix,
+            "report.access",
+            f"""
+            class Scope<E extends Scope<E>> {{
+                {field}
+                int read(E e) {{ return {target}; }}
+            }}
+            """,
+        )
+    yield invalid(
+        "inner-qualifier-bound-ambiguous",
+        "ref.ambiguous",
+        """
+        interface First { int N = 1; }
+        interface Second { int N = 2; }
+        class Scope<E extends First & Second> { int f() { return E.N; } }
+        """,
+    )
+    yield program(
         "inner-qualifier-diamond",
         'new Outer<String>("key").check();',
         """

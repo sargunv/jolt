@@ -2,6 +2,7 @@
 //! method takes captures followed by the functional interface parameters.
 //! The JVM links captures with `LambdaMetafactory` at the `invokedynamic` site.
 
+mod chain;
 mod intersection;
 mod overload;
 mod reference;
@@ -26,8 +27,12 @@ use crate::{
     unsupported,
 };
 
+const MAX_LAMBDA_DEPTH: usize = 32;
+
 #[derive(Default)]
-pub(super) struct Lambdas {
+pub(super) struct Lambdas<'s> {
+    pending: Option<Box<chain::Child<'s>>>,
+    projections: HashMap<jolt_syntax::NodeId, Ty>,
     methods: Vec<(Member, Code, Vec<TypeAnnotation>)>,
     next: usize,
     reserved: HashSet<usize>,
@@ -35,7 +40,7 @@ pub(super) struct Lambdas {
     serialization: Option<Box<serialization::Serialization>>,
 }
 
-impl Lambdas {
+impl Lambdas<'_> {
     pub(super) fn write(self, out: &mut Class) {
         if let Some(serialization) = self.serialization {
             serialization.write(out);
@@ -105,6 +110,7 @@ impl Symbols<'_> {
         let mut candidates = Vec::new();
         let mut inherited = false;
         let mut serializable = false;
+        let mut protected_default = None;
         self.hierarchy(interface, at, |class| {
             serializable |= class.name == "java/io/Serializable";
             for method in &class.methods {
@@ -117,10 +123,28 @@ impl Symbols<'_> {
                     if first {
                         candidates.push((class.name.clone(), method.clone()));
                     }
+                } else if first
+                    && class.access & access::INTERFACE != 0
+                    && matches!(method.name.as_str(), "clone" | "finalize")
+                    && method.descriptor.starts_with("()")
+                {
+                    protected_default = Some(method.name.clone());
                 }
             }
             false
         })?;
+        // An interface may declare a default for a protected Object
+        // method. A lambda's implementation class inherits the protected
+        // method, which cannot implement the public interface contract.
+        if let Some(name) = protected_default
+            && (j::LambdaExpression::cast(at).is_some()
+                || j::MethodReferenceExpression::cast(at).is_some())
+        {
+            return Err(error(
+                at,
+                format!("protected Object.{name} cannot implement a public default method"),
+            ));
+        }
         if inherited || candidates.len() > 1 {
             // Specialization can merge abstract overloads with different
             // descriptors, or leave a more specific inherited result.
@@ -164,13 +188,28 @@ impl<'s> Body<'s, '_, '_> {
         let at = expr.syntax();
         // Each nested body needs its own capture walk over the references
         // below it. Bound both the number of visits and Rust stack usage.
-        if self.lambdas.depth >= 32 {
+        if self.lambdas.depth >= MAX_LAMBDA_DEPTH {
             return Err(unsupported(at, "lambda nesting exceeds 32"));
         }
+        self.symbols
+            .check_reference_access(self.class.unit, target, at)?;
         let explicit = self.explicit_lambda_target(expr, target)?;
         let sam = self
             .symbols
             .functional(explicit.as_ref().unwrap_or(target), at)?;
+        let locals = self.captures(expr)?;
+        // A nested lambda plus its result invocation consumes six of the
+        // 96 body-depth units. Switch to iteration before half are spent.
+        let deferred = if self.lambdas.depth >= 8 && locals.is_empty() {
+            self.independent_child(expr, &sam, target)?
+        } else {
+            None
+        };
+        let sam = if let Some(ty) = deferred.as_ref().filter(|ty| *ty != target) {
+            self.symbols.functional(ty, at)?
+        } else {
+            sam
+        };
         let name = self.synthetic_name(at, sam.serializable)?;
         let mut method = Method::new(
             at,
@@ -189,7 +228,6 @@ impl<'s> Body<'s, '_, '_> {
         if self.is_static() {
             method.member.access |= access::STATIC;
         }
-        let locals = self.captures(expr)?;
         let annotations = self.lambda_parameters(expr, &sam.parameters, &mut method)?;
         let args: String = locals
             .iter()
@@ -199,6 +237,10 @@ impl<'s> Body<'s, '_, '_> {
             .collect();
         method.member.descriptor = format!("({args}){}", method.ret.descriptor());
 
+        if let Some(ty) = deferred {
+            self.queue_child(sam, method, name)?;
+            return Ok(Some(ty));
+        }
         self.lambdas.depth += 1;
         let body = Body::compile(
             self.class,
@@ -215,6 +257,7 @@ impl<'s> Body<'s, '_, '_> {
         );
         self.lambdas.depth -= 1;
         let (code, inferred) = body?;
+        self.finish_children()?;
         let mut code = code.at(at)?;
         let mut captures = self.capture_receiver(&mut code, &mut method, at)?;
         for capture in locals {
@@ -236,23 +279,33 @@ impl<'s> Body<'s, '_, '_> {
             None
         };
         self.refine_throws(target, &sam, &inferred.thrown, &mut refinement, at)?;
+        self.bind_lambda(sam, &method, name, &captures)?;
+        self.lambdas
+            .methods
+            .push((method.member, code, annotations));
+        Ok(refinement)
+    }
+
+    fn bind_lambda(
+        &mut self,
+        sam: Functional,
+        method: &Method<'s>,
+        name: String,
+        captures: &str,
+    ) -> Result<()> {
         let is_interface = self.symbols.source[&self.class.name].access & access::INTERFACE != 0;
         let kind = invocation(method.member.access, is_interface);
         sam.bind(
             self,
-            at,
-            &captures,
+            method.node,
+            captures,
             MethodHandle {
                 kind,
                 owner: self.class.name.clone(),
                 name,
                 descriptor: method.member.descriptor.clone(),
             },
-        )?;
-        self.lambdas
-            .methods
-            .push((method.member, code, annotations));
-        Ok(refinement)
+        )
     }
 
     /// Only resolution can tell whether an unqualified access uses an

@@ -581,11 +581,8 @@ impl Uses<'_, '_, '_> {
                 return Err(error(at, "class literal required"));
             };
             let target = self.symbols.class_literal(self.d.unit, literal)?;
-            let actual = if target.kind() == jolt_classfile::Kind::Ref {
-                target.clone()
-            } else {
-                Ty::Class(target.wrapper().unwrap_or("java/lang/Void").to_owned())
-            };
+            let descriptor = target.descriptor();
+            let actual = target.class_literal_argument();
             if !self.symbols.assignable(
                 &Ty::Applied("java/lang/Class".into(), vec![actual]),
                 ty,
@@ -593,7 +590,7 @@ impl Uses<'_, '_, '_> {
             )? {
                 return Err(error(at, "incompatible class literal"));
             }
-            return Ok(Value::Class(target.descriptor()));
+            return Ok(Value::Class(descriptor));
         }
         if ty.numeric() || *ty == Ty::Boolean || ty.class_name() == Some("java/lang/String") {
             let constant = constants::annotation(self.d, self.symbols, self.locals, expr, ty)?;

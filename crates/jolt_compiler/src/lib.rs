@@ -36,7 +36,7 @@ use jolt_java_syntax as java;
 use jolt_syntax::{ListElement, SyntaxNode, TextSize};
 
 use declarations::{Declaration, Unit};
-use symbols::{Symbols, Table};
+use symbols::Symbols;
 
 pub struct Source {
     pub path: PathBuf,
@@ -134,21 +134,7 @@ pub fn compile(
         units.push(Unit::new(source, parse.root(), lexical).map_err(|e| source.diagnostic(e))?);
     }
     let (module, exports) = modules::enter(&units, path)?.unzip();
-    let mut symbols = Symbols {
-        readable: exports.as_ref(),
-        body_depth: 0,
-        pending_bounds: Some(Vec::new()),
-        headers: symbols::Headers::default(),
-        path,
-        nests: Table::new(),
-        accessors: HashMap::new(),
-        local_scopes: HashMap::new(),
-        local_types: local::LocalTypes::default(),
-        captures: generics::Captures::default(),
-        generated: Vec::new(),
-        source: Table::new(),
-        type_parameters: Table::new(),
-    };
+    let mut symbols = Symbols::new(path, exports.as_ref());
     let mut classes = Vec::new();
     for unit in &units {
         for index in 0..unit.classes.len() {
@@ -175,11 +161,7 @@ pub fn compile(
     }
     annotations::check(&units, &classes, &mut symbols)?;
     annotations::validate(&classes)?;
-    for class in &mut classes {
-        class
-            .validate(&mut symbols)
-            .map_err(|e| class.unit.source.diagnostic(e))?;
-    }
+    visit_classes(&mut classes, &mut symbols, Declaration::validate)?;
     constants::fields(&mut classes, &mut symbols)?;
     validate::bridge_metadata(&mut classes, None, &mut symbols)?;
     let descriptor = module.map(|m| m.finish(&mut symbols)).transpose()?;
@@ -194,14 +176,8 @@ fn enter_members(
 ) -> std::result::Result<(), Diagnostic> {
     // A bound may depend on any other source class's superclass or
     // interfaces. Check it once every source declaration is complete.
+    symbols.pending_bounds = Some(Vec::new());
     let mut pending = vec![];
-    let mut save_bounds = |index, symbols: &mut Symbols<'_>| {
-        if let Some(checks) = &mut symbols.pending_bounds
-            && !checks.is_empty()
-        {
-            pending.push((index, std::mem::take(checks)));
-        }
-    };
     // A header such as "extends Derived.Member" may require an inherited
     // member of a later class. Complete that dependency first and discard
     // the interrupted header's provisional bound checks. Each suspension
@@ -241,17 +217,21 @@ fn enter_members(
             }
             result.map_err(|e| class.unit.source.diagnostic(e))?;
             symbols.headers.pending.remove(&class.name);
-            save_bounds(index, symbols);
+            save_bounds(index, symbols, &mut pending);
         }
     }
     symbols.headers = symbols::Headers::default();
-    for (index, class) in classes.iter_mut().enumerate() {
-        class
-            .declare(symbols)
-            .map_err(|e| class.unit.source.diagnostic(e))?;
-        save_bounds(index, symbols);
-    }
+    pending.extend(visit_classes(classes, symbols, Declaration::declare)?);
     symbols.pending_bounds = None;
+    // A meta-annotation may use a statically imported enum constant.
+    // Resolve it against every declared field, independent of partitioning.
+    for class in classes.iter() {
+        if class.header.flags & jolt_classfile::access::ANNOTATION != 0 {
+            let annotation = annotations::annotation_type(class, symbols)
+                .map_err(|e| class.unit.source.diagnostic(e))?;
+            symbols.source.get_mut(&class.name).unwrap().annotation = Some(annotation);
+        }
+    }
     sealed::validate(classes, symbols)?;
     for (index, checks) in pending {
         let class = &classes[index];
@@ -266,6 +246,73 @@ fn enter_members(
     Ok(())
 }
 
+type BoundChecks = Vec<(usize, Vec<(jolt_syntax::NodeId, types::Ty)>)>;
+
+fn save_bounds(index: usize, symbols: &mut Symbols<'_>, pending: &mut BoundChecks) {
+    if let Some(checks) = &mut symbols.pending_bounds
+        && !checks.is_empty()
+    {
+        pending.push((index, std::mem::take(checks)));
+    }
+}
+
+// Checking scales with tokens, so large comments count only during parsing.
+// Include a fixed minimum per top-level class.
+fn nest_cost(nest: &[Declaration<'_>]) -> usize {
+    nest[0].header.node.tokens().size_hint().0.max(80)
+}
+
+/// Member signatures read the complete hierarchy. Overrides read the complete
+/// signatures. Both passes write only their own declarations. Keep a nest
+/// together so each inner constructor sees its enclosing instance depth.
+fn visit_classes<'s>(
+    classes: &mut [Declaration<'s>],
+    symbols: &mut Symbols<'_>,
+    visit: fn(&mut Declaration<'s>, &mut Symbols<'_>) -> Result<()>,
+) -> std::result::Result<BoundChecks, Diagnostic> {
+    let apply = |start: usize, group: &mut [Declaration<'s>], symbols: &mut Symbols<'_>| {
+        let mut pending = Vec::new();
+        for (index, class) in group.iter_mut().enumerate() {
+            visit(class, symbols).map_err(|e| class.unit.source.diagnostic(e))?;
+            save_bounds(start + index, symbols, &mut pending);
+        }
+        Ok::<_, Diagnostic>(pending)
+    };
+    // Local class entry runs in the lexical scope of the active body.
+    if classes.len() < 2 || symbols.body_depth != 0 {
+        return apply(0, classes, symbols);
+    }
+    let nests: Vec<_> = classes
+        .chunk_by(|_, next| next.header.outer.is_some())
+        .map(|nest| (nest.len(), nest_cost(nest)))
+        .collect();
+    let Some(chunks) = batch::partition(&nests, 8192, |&(_, cost)| cost) else {
+        return apply(0, classes, symbols);
+    };
+    let mut rest = classes;
+    let mut start = 0;
+    let groups = chunks.map(|chunk| {
+        let len = chunk.iter().map(|&(len, _)| len).sum();
+        let (group, tail) = std::mem::take(&mut rest).split_at_mut(len);
+        rest = tail;
+        let base = start;
+        start += len;
+        (base, group)
+    });
+    let changes = batch::run(groups, |(base, group)| {
+        let mut path = symbols.path.worker();
+        let mut worker = symbols.worker(&mut path);
+        let pending = apply(*base, group, &mut worker)?;
+        Ok::<_, Diagnostic>(vec![(worker.changes(), pending)])
+    })?;
+    let mut pending = Vec::new();
+    for (changes, checks) in changes {
+        symbols.apply(changes);
+        pending.extend(checks);
+    }
+    Ok(pending)
+}
+
 fn emit_classes(
     classes: &[Declaration<'_>],
     symbols: &mut Symbols<'_>,
@@ -273,31 +320,14 @@ fn emit_classes(
     let nests: Vec<_> = classes
         .chunk_by(|_, next| next.header.outer.is_some())
         .collect();
-    // Body checks scale with tokens. Large comments cost little once
-    // parsing has finished. Include a fixed minimum per class nest.
-    let cost = |nest: &&[Declaration<'_>]| nest[0].header.node.tokens().size_hint().0.max(80);
-    let Some(chunks) = batch::partition(&nests, 1024, cost) else {
+    let Some(chunks) = batch::partition(&nests, 1024, |nest| nest_cost(nest)) else {
         return emit_nests(&nests, symbols);
     };
     // Every named type and constant is complete. A worker only mutates
     // its own anonymous classes, enclosing-instance captures and output.
     batch::run(chunks, |chunk| {
         let mut path = symbols.path.worker();
-        let mut worker = Symbols {
-            readable: symbols.readable,
-            body_depth: 0,
-            pending_bounds: None,
-            headers: symbols::Headers::default(),
-            path: &mut path,
-            nests: symbols.nests.worker(),
-            accessors: HashMap::new(),
-            local_scopes: HashMap::new(),
-            local_types: local::LocalTypes::default(),
-            captures: generics::Captures::default(),
-            generated: Vec::new(),
-            source: symbols.source.worker(),
-            type_parameters: symbols.type_parameters.worker(),
-        };
+        let mut worker = symbols.worker(&mut path);
         emit_nests(chunk, &mut worker)
     })
 }

@@ -9,7 +9,7 @@ pub(super) fn map<'a, T: Sync, U: Send, E: Send>(
 ) -> Result<Vec<U>, E> {
     let apply = |chunk: &'a [T]| chunk.iter().map(&map).collect();
     match partition(items, min_work, cost) {
-        Some(batches) => run(batches, apply),
+        Some(batches) => run(batches, |batch| apply(batch)),
         None => apply(items),
     }
 }
@@ -55,34 +55,30 @@ pub(super) fn partition<T>(
     }))
 }
 
-/// Run the first batch locally. If a worker cannot be started, process
-/// its batch in the calling thread at its normal position in the join.
-pub(super) fn run<'a, T: Sync + 'a, U: Send, E: Send>(
-    mut batches: impl Iterator<Item = &'a [T]>,
-    run: impl Fn(&'a [T]) -> Result<Vec<U>, E> + Sync,
+/// Batches can own disjoint mutable slices. An empty result slot after
+/// joining means spawning that worker failed. Retry locally in source order.
+pub(super) fn run<T: Send, U: Send, E: Send>(
+    batches: impl IntoIterator<Item = T>,
+    run: impl Fn(&mut T) -> Result<Vec<U>, E> + Sync,
 ) -> Result<Vec<U>, E> {
+    let mut jobs: Vec<_> = batches.into_iter().map(|batch| (batch, None)).collect();
     thread::scope(|scope| {
-        let first = batches.next().expect("parallel partition is nonempty");
-        let mut total = first.len();
-        let jobs: Vec<_> = batches
-            .map(|chunk| {
-                total += chunk.len();
-                let run = &run;
-                thread::Builder::new()
-                    .spawn_scoped(scope, move || run(chunk))
-                    .map_err(|_| chunk)
-            })
-            .collect();
-        let mut results = Vec::with_capacity(total);
-        results.extend(run(first)?);
-        for job in jobs {
-            results.extend(match job {
-                Ok(handle) => handle
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-                Err(chunk) => run(chunk),
-            }?);
+        let (first, rest) = jobs
+            .split_first_mut()
+            .expect("parallel partition is nonempty");
+        for (batch, result) in rest {
+            let _ = thread::Builder::new().spawn_scoped(scope, || *result = Some(run(batch)));
         }
-        Ok(results)
-    })
+        first.1 = Some(run(&mut first.0));
+    });
+    let len = jobs
+        .iter()
+        .filter_map(|(_, result)| result.as_ref()?.as_ref().ok())
+        .map(Vec::len)
+        .sum();
+    let mut results = Vec::with_capacity(len);
+    for (mut batch, result) in jobs {
+        results.extend(result.unwrap_or_else(|| run(&mut batch))?);
+    }
+    Ok(results)
 }

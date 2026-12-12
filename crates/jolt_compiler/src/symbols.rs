@@ -2,7 +2,8 @@
 mod casts;
 
 use crate::{
-    Node, Required, Result, declarations::Unit, error, feature, item, types::Ty, unsupported,
+    Node, Required, Result, declarations::Unit, error, expression::Receiver, feature, item,
+    types::Ty, unsupported,
 };
 use jolt_classfile::{Kind, access};
 use jolt_classpath::{Class, ClassPath, Member};
@@ -10,22 +11,23 @@ use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-/// Declaration entry owns the whole table. A lowering worker borrows
-/// these definitions and enters its anonymous classes in a private map.
+/// Workers borrow completed declarations. Only writes need local storage.
+/// Member entry and validation publish changes at the end of each phase.
+/// Generated names during lowering stay private to the worker.
 pub(super) struct Table<'a, T> {
     shared: Option<&'a HashMap<String, T>>,
     local: HashMap<String, T>,
 }
 
 impl<T> Table<'_, T> {
-    pub(super) fn new() -> Self {
+    fn new() -> Self {
         Self {
             shared: None,
             local: HashMap::new(),
         }
     }
 
-    pub(super) fn worker(&self) -> Table<'_, T> {
+    fn worker(&self) -> Table<'_, T> {
         debug_assert!(self.shared.is_none());
         Table {
             shared: Some(&self.local),
@@ -114,7 +116,63 @@ impl Headers {
     }
 }
 
+pub(super) struct Changes {
+    classes: HashMap<String, Class>,
+    nests: HashMap<String, crate::inner::Nest>,
+}
+
+impl<'a> Symbols<'a> {
+    pub(super) fn new(
+        path: &'a mut ClassPath,
+        readable: Option<&'a crate::modules::Readable>,
+    ) -> Self {
+        Self {
+            readable,
+            body_depth: 0,
+            pending_bounds: None,
+            headers: Headers::default(),
+            path,
+            nests: Table::new(),
+            accessors: HashMap::new(),
+            local_scopes: HashMap::new(),
+            local_types: crate::local::LocalTypes::default(),
+            captures: crate::generics::Captures::default(),
+            generated: Vec::new(),
+            source: Table::new(),
+            type_parameters: Table::new(),
+        }
+    }
+}
+
 impl Symbols<'_> {
+    pub(super) fn worker<'a>(&'a self, path: &'a mut ClassPath) -> Symbols<'a> {
+        Symbols {
+            pending_bounds: self.pending_bounds.as_ref().map(|_| Vec::new()),
+            nests: self.nests.worker(),
+            source: self.source.worker(),
+            type_parameters: self.type_parameters.worker(),
+            ..Symbols::new(path, self.readable)
+        }
+    }
+
+    pub(super) fn changes(self) -> Changes {
+        debug_assert!(self.type_parameters.local.is_empty());
+        Changes {
+            classes: self.source.local,
+            nests: self.nests.local,
+        }
+    }
+
+    pub(super) fn apply(&mut self, changes: Changes) {
+        // Replace existing headers without reserving space for new entries.
+        for (name, class) in changes.classes {
+            self.source.insert(name, class);
+        }
+        for (name, nest) in changes.nests {
+            self.nests.insert(name, nest);
+        }
+    }
+
     /// Generated binary names do not enter the source scope of later
     /// top-level classes, even when those classes share the same worker.
     pub(super) fn finish_nest(&mut self, files: &mut Vec<crate::ClassFile>) {
@@ -572,6 +630,26 @@ impl Symbols<'_> {
         Ok(ty)
     }
 
+    /// Once expression names have been ruled out (§6.5.2), a type
+    /// variable shadows an ordinary type even for a constant expression.
+    pub(super) fn expression_qualifier(
+        &mut self,
+        unit: &Unit<'_>,
+        name: &str,
+        at: Node<'_>,
+    ) -> Result<Option<Receiver>> {
+        let owner = if let Some((first, rest)) = name.split_once('/') {
+            self.variable_qualifier(unit, first, rest.split('/').next().at(at)?, at)?
+        } else if let Some(Ty::Variable(name, erasure)) = self.variable_type(unit, name, at)? {
+            return Ok(Some(Receiver::TypeVariable(name, erasure)));
+        } else {
+            None
+        };
+        Ok(self
+            .resolve_from(unit, name, owner, at)?
+            .map(Receiver::Type))
+    }
+
     fn variable_qualifier(
         &mut self,
         unit: &Unit<'_>,
@@ -605,7 +683,7 @@ impl Symbols<'_> {
             }
         }
         let Some(j::TypeBound::IntersectionType(bounds)) =
-            parameter.bounds().and_then(j::TypeBoundList::bounds)
+            crate::generics::declared_bounds(parameter)?.and_then(|(list, _)| list.bounds())
         else {
             return Ok(Some(primary));
         };
@@ -677,6 +755,14 @@ impl Symbols<'_> {
         // A simple name may be inherited. Project the lexical receiver onto
         // the actual declaring type, preserving any reordering of arguments.
         if qualifier.is_none()
+            && let Some((prefix, _)) = name.rsplit_once('/')
+            && args.is_some()
+        {
+            // A non-generic subclass can supply a fixed instantiation
+            // of the outer class, e.g. Child extends Parent<String>.
+            qualifier = self.resolve(unit, prefix, at)?.map(Ty::Class);
+        }
+        if qualifier.is_none()
             && !name.contains('/')
             && let Some(nested) = unit.nested(self, name, at)?
         {
@@ -708,7 +794,9 @@ impl Symbols<'_> {
             return Ok(ty);
         }
         if projected.is_empty() {
-            if !ty.arguments().is_empty() {
+            // The diamond still supplies type arguments even though
+            // inference has not populated them yet (JLS §4.8).
+            if args.is_some() {
                 return Err(error(at, "type arguments on a member of a raw type"));
             }
             return Ok(ty);
@@ -1013,6 +1101,38 @@ impl Symbols<'_> {
             return self.hierarchy(caller, at, |c| c.name == r.owner);
         }
         Ok(false)
+    }
+
+    /// A type variable inherits the non-private fields of all bounds
+    /// (§4.4). The same declaration on two paths still counts once.
+    pub(super) fn variable_field(
+        &mut self,
+        unit: &Unit<'_>,
+        caller: &str,
+        variable: &str,
+        erasure: &str,
+        name: &str,
+        at: Node<'_>,
+    ) -> Result<Option<Resolved>> {
+        let mut field = self.find_field(erasure, name, at)?;
+        for ty in self.secondary_bounds(unit, variable, at)? {
+            if let Some(next) = self.find_field(ty.class_name().at(at)?, name, at)?
+                && next.member.access & access::PRIVATE == 0
+            {
+                if field.as_ref().is_some_and(|previous| {
+                    previous.member.access & access::PRIVATE == 0 && previous.owner != next.owner
+                }) {
+                    return Err(error(at, format!("ambiguous field {name}")));
+                }
+                field = Some(next);
+            }
+        }
+        if let Some(r) = &field
+            && (r.member.access & access::PRIVATE != 0 || !self.accessible(caller, r, at)?)
+        {
+            return Err(error(at, format!("inaccessible field {name}")));
+        }
+        Ok(field)
     }
 
     pub(super) fn field(
@@ -1374,6 +1494,7 @@ impl Symbols<'_> {
                 self.closed_parameters(owner, receiver, &candidate, &mut params, at)?;
             }
             let choice = Call {
+                mixed_dispatch: false,
                 method: candidate,
                 params,
                 ret,
@@ -1423,7 +1544,12 @@ impl Symbols<'_> {
                     best = index;
                 }
             }
+            let mut mixed_dispatch = false;
             for index in competing {
+                mixed_dispatch |= (choices[index].method.member.access
+                    ^ choices[best].method.member.access)
+                    & access::STATIC
+                    != 0;
                 if index != best
                     && (!self.more_specific(&choices[best], &choices[index], at)?
                         || imported && self.more_specific(&choices[index], &choices[best], at)?)
@@ -1431,7 +1557,9 @@ impl Symbols<'_> {
                     return Err(error(at, format!("ambiguous call to {owner}.{name}")));
                 }
             }
-            return Ok(choices.swap_remove(best));
+            let mut selected = choices.swap_remove(best);
+            selected.mixed_dispatch = mixed_dispatch;
+            return Ok(selected);
         }
         Err(error(
             at,
@@ -1462,6 +1590,9 @@ pub(super) struct Invocation<'a> {
 
 #[derive(Clone)]
 pub(super) struct Call {
+    /// Both static and instance methods were applicable in the winning
+    /// phase. A type-qualified method reference needs both searches.
+    pub mixed_dispatch: bool,
     pub method: Resolved,
     pub params: Vec<Ty>,
     pub ret: Ty,

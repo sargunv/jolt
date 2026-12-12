@@ -793,10 +793,12 @@ impl<'s> Declaration<'s> {
                 format!("public class must be in {}.java", header.name),
             ));
         }
-        // Component types and implemented interfaces share the record's type
-        // parameters. Enter the real superclass before building its signature.
+        // Inherited member types (including Enum.EnumDesc) must be
+        // visible before any other source file resolves its signatures.
         let parent = if j::RecordDeclaration::cast(header.node).is_some() {
             crate::records::RECORD
+        } else if j::EnumDeclaration::cast(header.node).is_some() {
+            crate::enums::ENUM
         } else {
             "java/lang/Object"
         };
@@ -859,9 +861,6 @@ impl<'s> Declaration<'s> {
         let h = self.header;
         let interface = h.flags & a::INTERFACE != 0;
         let mut class = symbols.source[&self.name].clone();
-        if h.flags & a::ANNOTATION != 0 {
-            class.annotation = Some(crate::annotations::annotation_type(self, symbols)?);
-        }
         if j::EnumBody::cast(h.members).is_none() {
             self.members(&mut class, symbols)?;
         }
@@ -936,7 +935,9 @@ impl<'s> Declaration<'s> {
 
     pub(super) fn supertypes(&mut self, symbols: &mut Symbols<'_>) -> Result<()> {
         let h = self.header;
-        if h.parent.is_none()
+        let is_enum = j::EnumDeclaration::cast(h.node).is_some();
+        if !is_enum
+            && h.parent.is_none()
             && h.interfaces.is_none()
             && symbols.source[&self.name].signature.is_none()
         {
@@ -982,6 +983,8 @@ impl<'s> Declaration<'s> {
                 .super_name
                 .clone_from(&class.super_name);
             ty
+        } else if is_enum {
+            Ty::Applied(self.parent.clone(), vec![Ty::Class(self.name.clone())])
         } else {
             Ty::Class(self.parent.clone())
         };
@@ -1091,7 +1094,7 @@ impl<'s> Declaration<'s> {
                 .methods
                 .iter()
                 .any(|m| {
-                    m.access & (a::PUBLIC | a::PROTECTED) != 0
+                    m.access & a::PUBLIC != 0
                         && crate::validate::key(m) == crate::validate::key(method)
                 })
             {

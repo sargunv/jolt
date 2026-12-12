@@ -6,13 +6,17 @@ use crate::unsupported;
 const LIMIT: usize = 65_536;
 
 impl Coverage {
-    pub(super) fn dominates_record(
-        &mut self,
+    pub(super) fn dominates(
+        &self,
         symbols: &mut Symbols<'_>,
         ty: &Ty,
         fields: Option<&[Component]>,
         at: Node<'_>,
+        comparisons: &mut usize,
     ) -> Result<bool> {
+        if self.covers(symbols, ty, at)? {
+            return Ok(true);
+        }
         let Some(fields) = fields else {
             return Ok(false);
         };
@@ -21,7 +25,7 @@ impl Coverage {
         }
         if let Some(earlier) = self.partial.get(ty) {
             for previous in earlier {
-                if dominates(symbols, previous, fields, at, &mut self.comparisons)? {
+                if dominates(symbols, previous, fields, at, comparisons)? {
                     return Ok(true);
                 }
             }

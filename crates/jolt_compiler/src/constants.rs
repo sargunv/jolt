@@ -11,8 +11,10 @@ use crate::{
     Required, Result,
     body::{Body, Local},
     declarations::{Declaration, Implementation, Initializer},
-    error, literals,
-    symbols::Symbols,
+    error,
+    expression::Receiver,
+    literals,
+    symbols::{Resolved, Symbols},
     types::Ty,
     unsupported,
 };
@@ -290,7 +292,7 @@ impl Eval<'_, '_> {
                     // The ordinary read path diagnoses this simple name.
                     return None;
                 }
-                self.reference(scope, &scope.class.name, name, true, expr, depth)
+                self.simple_constant(scope, name, at, depth)
             }
             E::FieldAccessExpression(f) => self.qualified_field(scope, f, depth),
             E::UnaryExpression(u) => {
@@ -379,6 +381,7 @@ impl Eval<'_, '_> {
         };
         let name = scope.class.unit.text(n.identifier()?);
         if self.locals.iter().any(|l| l.name == name)
+            || scope.class.lexical_capture(name).is_some()
             || self
                 .symbols
                 .simple_field(scope.class.unit, &scope.class.name, name, at)
@@ -389,32 +392,36 @@ impl Eval<'_, '_> {
         }
         parts.push(name);
         parts.reverse();
-        let owner = self
+        let qualifier = self
             .symbols
-            .resolve(scope.class.unit, &parts.join("/"), at)
+            .expression_qualifier(scope.class.unit, &parts.join("/"), at)
             .ok()??;
-        self.reference(
-            scope,
-            &owner,
-            scope.class.unit.text(f.name()?),
-            false,
-            E::FieldAccessExpression(f),
-            depth,
-        )
+        let name = scope.class.unit.text(f.name()?);
+        let field = match qualifier {
+            Receiver::Type(owner) => self.symbols.field(&scope.class.name, &owner, name, at),
+            Receiver::TypeVariable(variable, owner) => self.symbols.variable_field(
+                scope.class.unit,
+                &scope.class.name,
+                &variable,
+                &owner,
+                name,
+                at,
+            ),
+            _ => return None,
+        }
+        .ok()??;
+        self.constant_field(field, true, at, depth)
     }
 
-    fn reference(
+    fn simple_constant(
         &mut self,
         scope: Scope<'_>,
-        owner: &str,
         name: &str,
-        simple: bool,
-        expr: E<'_>,
+        at: crate::Node<'_>,
         depth: usize,
     ) -> Option<Value> {
-        let at = expr.syntax();
-        if simple
-            && let Some(index) = scope.index
+        let owner = scope.class.name.as_str();
+        if let Some(index) = scope.index
             && let Some(field) = self.pending.get(owner).and_then(|map| map.get(name))
         {
             let fields = &self.symbols.source[&scope.class.name].fields;
@@ -438,24 +445,29 @@ impl Eval<'_, '_> {
             }
             return self.field((owner, name), depth);
         }
-        let r = if simple {
-            self.symbols
-                .simple_field(scope.class.unit, &scope.class.name, name, at)
-                .ok()??
-        } else {
-            self.symbols
-                .field(&scope.class.name, owner, name, at)
-                .ok()??
-        };
+        let field = self
+            .symbols
+            .simple_field(scope.class.unit, owner, name, at)
+            .ok()??;
+        self.constant_field(field, scope.is_static, at, depth)
+    }
+
+    fn constant_field(
+        &mut self,
+        r: Resolved,
+        require_static: bool,
+        at: crate::Node<'_>,
+        depth: usize,
+    ) -> Option<Value> {
         if r.member.access & access::FINAL == 0
-            || (r.member.access & access::STATIC == 0 && (!simple || scope.is_static))
+            || (r.member.access & access::STATIC == 0 && require_static)
         {
             return None;
         }
         if let Some(c) = r.member.constant {
             return Some((Ty::parse(&r.member.descriptor, at).ok()?, c));
         }
-        self.field((&r.owner, name), depth)
+        self.field((&r.owner, &r.member.name), depth)
     }
 }
 

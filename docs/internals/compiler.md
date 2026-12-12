@@ -100,23 +100,29 @@ several named modules together are outside the supported subset.
 2. **Enter declarations.** Register every source type before resolving member
    types. Resolve imports and establish the superclass and interface graph for
    the batch before resolving fields and methods. This lets the first file refer
-   to a member type inherited from the last. Source and binary symbols share the
-   same member representation. `jolt_classpath` looks up platform types in the
-   JDK runtime image or JMODs, then searches class directories and JARs in
-   order. Workers share a loader that caches hits and misses. Each worker keeps
-   local references to the binary classes it uses so repeated lookups need no
-   lock. Create a fresh classpath after changing a dependency.
-3. **Check declarations.** Resolve bounds, inheritance, overrides and
-   declaration annotations. Type annotations on signatures carry a target and a
-   path to the annotated part of the type, such as an array component or a
-   wildcard bound. Evaluate constant fields across the batch so a client can
-   inline a constant from a later file. Generate bridge methods where callers
-   use a different erased descriptor from the implementation. A bridge can cast
-   arguments and results. For example, a superclass method can return `Object`
-   after erasure while its interface requires `String`. Bridges copy method,
-   parameter and type annotations from source implementations in the batch.
-   Annotations on a bridge target in a binary dependency or a separate group of
-   local classes may be missing.
+   to a member type inherited from the last. In a large batch, workers resolve
+   field and method signatures in parallel. Each worker handles whole top-level
+   types with their nested declarations so inner constructors can use the
+   enclosing instance depth. The compiler merges the results in source order
+   before checking bounds or resolving meta-annotations. Source and binary
+   symbols share the same member representation. `jolt_classpath` looks up
+   platform types in the JDK runtime image or JMODs, then searches class
+   directories and JARs in order. Workers share a loader that caches hits and
+   misses. Each worker keeps local references to the binary classes it uses so
+   repeated lookups need no lock. Create a fresh classpath after changing a
+   dependency.
+3. **Check declarations.** Resolve declaration annotations. Workers use the
+   completed signatures to check inherited methods and overrides in parallel.
+   Type annotations on signatures carry a target and a path to the annotated
+   part of the type, such as an array component or a wildcard bound. Evaluate
+   constant fields across the batch so a client can inline a constant from a
+   later file. Generate bridge methods where callers use a different erased
+   descriptor from the implementation. A bridge can cast arguments and results.
+   For example, a superclass method can return `Object` after erasure while its
+   interface requires `String`. Bridges copy method, parameter and type
+   annotations from source implementations in the batch. Annotations on a bridge
+   target in a binary dependency or a separate group of local classes may be
+   missing.
 4. **Check bodies and generate instructions.** After declaration checks and
    constant evaluation, workers can read the complete set of source symbols. A
    top-level type and all its nested classes stay on one worker. The compiler

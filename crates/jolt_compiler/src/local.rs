@@ -162,7 +162,6 @@ impl<'s> Body<'s, '_, '_> {
         // ordinary declaration entry, just like a named local class.
         let start = usize::from(classes[0].anonymous.is_some());
         if start < classes.len() {
-            self.symbols.pending_bounds = Some(vec![]);
             crate::enter_members(&mut classes[start..], self.symbols)?;
             crate::annotations::validate(classes)?;
         }

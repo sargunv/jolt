@@ -247,6 +247,34 @@ def intersection_cases():
 
 
 def nested_invocations():
+    typed = """
+    static <T> T first(java.util.List<T> list, Class<T> type, T fallback) {
+        return list.isEmpty() ? fallback : list.get(0);
+    }
+    """
+    yield program(
+        "intersection-nested-class-literal",
+        """
+        boolean flag = args.length == 0;
+        System.out.println(first(flag ? new java.util.ArrayList<>() : new java.util.LinkedList<>(),
+            CharSequence.class, "hello").charAt(2));
+        System.out.println(first(switch (args.length) {
+            case 0 -> new java.util.ArrayList<>();
+            default -> new java.util.LinkedList<>();
+        }, int.class, 42).intValue());
+        System.out.println(first(new java.util.ArrayList<>(), String[].class, args).length);
+        System.out.println(first(new java.util.ArrayList<>(), void.class, null) == null);
+        """,
+        typed,
+    )
+    yield invalid(
+        "intersection-nested-class-conflict",
+        "cant.apply.symbol",
+        typed
+        + """
+        void bad() { first(new java.util.ArrayList<String>(), CharSequence.class, "hello"); }
+        """,
+    )
     declarations = """
     static class Box<T> {
         T value;

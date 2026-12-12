@@ -4,6 +4,210 @@ from cases import Case, invalid, program
 
 
 def conformance():
+    projected = """
+        interface Item<X> {}
+        static <X> void consume(Item<X> x) { System.out.println(x == null); }
+        static <X> X first(java.util.List<? extends X> xs) { return xs.get(0); }
+        static <X> X only(java.util.List<X> xs) { return xs.get(0); }
+    """
+    yield program(
+        "conformance-constraints-nested-capture",
+        """
+        java.util.List<Item<?>> items = java.util.Collections.singletonList(null);
+        consume(first(items));
+        consume(only(items));
+        """,
+        projected,
+    )
+    for method in ("first", "only"):
+        yield invalid(
+            f"conformance-constraints-fixed-{method}",
+            "prob.found.req",
+            projected + f"""
+                void run(java.util.List<Item<?>> items) {{
+                    Item<String> item = {method}(items);
+                }}
+            """,
+        )
+    constructor = """
+        static class Failure<E extends Throwable> {}
+        static class Fast extends Failure<RuntimeException> {}
+        static class Checked extends Failure<Exception> {}
+        interface Factory<R> { R get(); }
+        static class Build<E extends Throwable> implements Factory<Failure<E>> {
+            final Failure<E> failure;
+            Build(Failure<E> value) throws E { failure = value; }
+            public Failure<E> get() { return failure; }
+        }
+        static <T> T invoke(Factory<T> factory) { return factory.get(); }
+    """
+    yield program(
+        "conformance-constraints-diamond",
+        """
+        Fast f = new Fast();
+        System.out.println(invoke(new Build<>(f)) == f);
+        System.out.println(invoke(new Build<>(f) {}) == f);
+        """,
+        constructor,
+    )
+    yield invalid(
+        "conformance-constraints-diamond-throws",
+        "unreported.exception.need.to.catch.or.throw",
+        constructor + "void run(Checked f) { invoke(new Build<>(f)); }",
+    )
+    yield program(
+        "conformance-throws-upper",
+        """
+        Throwable first = get();
+        Exception second = get();
+        java.io.Serializable third = get();
+        narrow(Exception.class);
+        narrow(Throwable.class);
+        narrow(Object.class);
+        narrow(java.io.Serializable.class);
+        System.out.println(first == second && second == third);
+        """,
+        """
+        static <E extends Throwable> E get() throws E { return null; }
+        static <E extends Exception> void narrow(Class<? super E> t) throws E {}
+        """,
+    )
+    for name, call in [
+        ("checked", "java.io.IOException e = get();"),
+        ("explicit", "Throwable e = Bad.<Exception>get();"),
+        ("equal", "equal(Exception.class);"),
+        ("lower", "lower(new Exception());"),
+        ("narrow", "narrow(java.io.IOException.class);"),
+        ("bounded", "java.util.List<Exception> xs = list();"),
+    ]:
+        yield invalid(
+            f"conformance-throws-{name}",
+            "unreported.exception.need.to.catch.or.throw",
+            f"""
+            static <E extends Throwable> E get() throws E {{ return null; }}
+            static <E extends Throwable> void equal(Class<E> t) throws E {{}}
+            static <E extends Throwable> void lower(E e) throws E {{}}
+            static <E extends Throwable> void narrow(Class<? super E> t) throws E {{}}
+            static <E extends Throwable> java.util.List<E> list() throws E {{ return null; }}
+            void caller() {{ {call} }}
+            """,
+        )
+    for base, code, ctor in [
+        ("Enum", "enum.no.subclassing", 'super("value", 0);'),
+        ("Record", "invalid.supertype.record", ""),
+    ]:
+        yield Case(
+            f"conformance-rules-extends-{base}",
+            {"Test.java": f"abstract class Test extends {base} {{ Test() {{ {ctor} }} }}"},
+            None,
+            code,
+        )
+    yield invalid(
+        "conformance-rules-guard-shadow",
+        "pattern.dominated",
+        """
+        int read(Object value, boolean test) {
+            return switch (value) {
+                case Number _, Integer _ when test -> 1;
+                default -> 0;
+            };
+        }
+        """,
+    )
+    yield program(
+        "conformance-rules-guard-fallthrough",
+        """
+        System.out.println(read(42, false));
+        System.out.println(read("abc", true));
+        """,
+        """
+        static int read(Object value, boolean test) {
+            return switch (value) {
+                case Number _, CharSequence _ when test -> 1;
+                case Integer _, String _ -> 2;
+                default -> 0;
+            };
+        }
+        """,
+    )
+    yield program(
+        "conformance-rules-protected-object",
+        """
+        Factory make = () -> "ok";
+        System.out.println(make.clone());
+        """,
+        """
+        interface HasDefault {
+            default Object clone() { return null; }
+            void run();
+        }
+        interface Factory { Object clone(); }
+        """,
+    )
+    yield invalid(
+        "conformance-rules-protected-implementation",
+        "override.weaker.access",
+        """
+        interface Task {
+            default Object clone() { return null; }
+            void run();
+        }
+        Task task = () -> {};
+        """,
+    )
+    for name, members in [
+        ("direct", """
+            static void put(Bad receiver, Object x) {}
+            void put(Bad receiver, String x) {}
+            void put(String x) {}
+        """),
+        ("unbound", """
+            static void put(Bad receiver, String x) {}
+            void put(Object x) {}
+            static void put(String x) {}
+        """),
+    ]:
+        yield invalid(
+            f"conformance-rules-mixed-{name}",
+            "prob.found.req",
+            members + "java.util.function.BiConsumer<Bad, String> fn = Bad::put;",
+        )
+    library = """
+        class Service {
+            private interface Job { void run(); }
+            static void submit(Job j) { j.run(); }
+            static void submit(java.util.List<Job> jobs) {
+                System.out.println(jobs.size());
+            }
+        }
+    """
+    for name, arg in [
+        ("lambda", "() -> {}"),
+        ("reference", "Main::work"),
+        ("anonymous", "new java.util.ArrayList<>() {}"),
+    ]:
+        yield Case(
+            f"conformance-rules-access-{name}",
+            {"Main.java": library + f"""
+                class Main {{
+                    static void work() {{}}
+                    void send() {{ Service.submit({arg}); }}
+                }}
+            """},
+            None,
+            "report.access",
+        )
+    yield Case(
+        "conformance-rules-access-diamond",
+        {"Main.java": library + """
+            class Main {
+                public static void main(String[] args) {
+                    Service.submit(new java.util.ArrayList<>());
+                    Service.submit(java.util.Collections.emptyList());
+                }
+            }
+        """},
+    )
     yield program(
         "conformance-lookup-enclosing",
         """

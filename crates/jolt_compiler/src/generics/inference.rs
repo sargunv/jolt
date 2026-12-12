@@ -6,6 +6,34 @@ use jolt_classpath::Member;
 use std::collections::HashMap;
 
 impl Symbols<'_> {
+    /// With no equality or lower bound, a throws variable defaults to
+    /// `RuntimeException` if its proper upper bounds allow it (JLS §18.4).
+    /// An argument of type `Class<? super E>` and a target for a result E
+    /// both contribute upper bounds. An invariant `Class<E>` fixes E instead.
+    pub(super) fn defaults_to_runtime(
+        &mut self,
+        sig: &str,
+        name: &str,
+        bounds: &[Ty],
+        upper: Option<&Ty>,
+        at: Node<'_>,
+    ) -> Result<bool> {
+        if !sig.contains('^')
+            || !bounds
+                .iter()
+                .all(|b| b.exception_bound() || b.class_name() == Some("java/lang/Object"))
+            || !sig.contains(&format!("^T{name};"))
+        {
+            return Ok(false);
+        }
+        match upper {
+            Some(upper) => {
+                self.assignable(&Ty::Class("java/lang/RuntimeException".into()), upper, at)
+            }
+            None => Ok(true),
+        }
+    }
+
     // Class<T> fixes T by equality and Class<? super T> can narrow
     // its upper bound. Class<? extends T> contributes only a lower bound,
     // which must not replace an already compatible result target.
@@ -62,11 +90,21 @@ impl Symbols<'_> {
             };
             input.read(hint, 0).at(at)?;
         }
-        // A provisional target for a nested invocation can contain
-        // erasures of unsolved outer variables, e.g. Box<Number> for
-        // Box<T> with T extends Number. Direct operands can force a
-        // more precise result. The enclosing call checks it in turn.
-        for &(name, arg) in &direct {
+        let ReadMode::Constraints { upper, lower } = input.mode else {
+            unreachable!("argument constraints");
+        };
+        // A target such as Box<Object> can be a provisional erasure of
+        // Box<T> in the enclosing call. A nested result T may instead
+        // be fixed to Box<?> by an invariant argument or lower bound.
+        // The enclosing invocation checks the resulting type.
+        let lowers = direct
+            .iter()
+            .copied()
+            .chain(lower.iter().map(|(n, t)| (n.as_str(), t)));
+        for (name, arg) in lowers
+            .clone()
+            .chain(input.bindings.iter().map(|(n, t)| (n.as_str(), t)))
+        {
             if let Some(target) = reader.bindings.get(name)
                 && !target.arguments().is_empty()
                 && variables.iter().any(|(key, _)| *key == name)
@@ -77,27 +115,20 @@ impl Symbols<'_> {
         }
         // Equality fixes T first. Otherwise all lower bounds must
         // fit T simultaneously, before applying '? super T' constraints.
-        if let ReadMode::Constraints { upper, lower } = input.mode {
-            let mut inferred = HashMap::new();
-            for (name, arg) in direct
-                .into_iter()
-                .chain(lower.iter().map(|(n, t)| (n.as_str(), t)))
-            {
-                if reader.bindings.contains_key(name) || input.bindings.contains_key(name) {
-                    continue;
-                }
-                let ty = if let Some(previous) = inferred.remove(name) {
-                    self.join_reference(&previous, arg, at)?
-                } else {
-                    arg.clone()
-                };
-                inferred.insert(name, ty);
+        let mut inferred: HashMap<String, Ty> = HashMap::new();
+        for (name, arg) in lowers {
+            if reader.bindings.contains_key(name) || input.bindings.contains_key(name) {
+                continue;
             }
-            input
-                .bindings
-                .extend(inferred.into_iter().map(|(n, t)| (n.to_owned(), t)));
-            self.constrain_upper(reader, variables, upper, &mut input.bindings, at)?;
+            let ty = if let Some(previous) = inferred.remove(name) {
+                self.join_reference(&previous, arg, at)?
+            } else {
+                arg.clone()
+            };
+            inferred.insert(name.to_owned(), ty);
         }
+        input.bindings.extend(inferred);
+        self.constrain_upper(reader, variables, upper, &mut input.bindings, at)?;
         for (name, _) in variables {
             if let Some(actual) = input.bindings.remove(*name) {
                 if let Some(target) = reader.bindings.get(*name)
@@ -143,6 +174,11 @@ impl Symbols<'_> {
             let Some(mut candidate) = candidates.remove(*name) else {
                 continue;
             };
+            if !reader.bindings.contains_key(*name)
+                && self.defaults_to_runtime(reader.rest, name, bounds, Some(&candidate), at)?
+            {
+                candidate = Ty::Class("java/lang/RuntimeException".into());
+            }
             for bound in bounds {
                 if matches!(candidate, Ty::Variable(..)) && matches!(bound, Ty::Class(_)) {
                     candidate = self.common_upper(candidate, bound.clone(), at)?;
@@ -392,27 +428,18 @@ impl Symbols<'_> {
             if reader.bindings.contains_key(name) {
                 continue;
             }
-            if result_name == Some(name)
-                && !parameterized
-                && let Some(target @ Ty::Class(_)) = target
-                && let [declared @ Ty::Class(_)] = &bounds[..]
-            {
-                let result = self.result_intersection(target, declared, at)?;
-                reader.bindings.insert(name.to_owned(), result);
-            } else if reader.rest.contains(&format!("^T{name};"))
-                && bounds.iter().all(|t| {
-                    matches!(
-                        t.class_name(),
-                        Some("java/lang/Object" | "java/lang/Throwable" | "java/lang/Exception")
-                    )
-                })
-            {
-                // JLS §18.4 selects RuntimeException for an otherwise
-                // unconstrained throws variable with these upper bounds.
+            let result_target = target.filter(|_| result_name == Some(name));
+            if self.defaults_to_runtime(reader.rest, name, &bounds, result_target, at)? {
                 reader.bindings.insert(
                     name.to_owned(),
                     Ty::Class("java/lang/RuntimeException".into()),
                 );
+            } else if !parameterized
+                && let Some(target @ Ty::Class(_)) = result_target
+                && let [declared @ Ty::Class(_)] = &bounds[..]
+            {
+                let result = self.result_intersection(target, declared, at)?;
+                reader.bindings.insert(name.to_owned(), result);
             } else if bounds.len() > 1 && bounds.iter().all(|b| b.class_name().is_some()) {
                 if parameterized {
                     free.push(name.to_owned());
@@ -492,9 +519,14 @@ impl Symbols<'_> {
         // A target Box<? super X> contributes a lower bound alongside
         // constructor arguments. An invariant nested argument can instead
         // fix the type by equality. The enclosing assignment checks X.
-        if site.diamond && site.receiver.iter().any(|t| matches!(t, Ty::Super(_))) {
+        if site.diamond
+            && site
+                .receiver
+                .iter()
+                .any(|t| matches!(t, Ty::Wildcard | Ty::Super(_)))
+        {
             let class_sig = self.get(owner, at)?.signature.as_ref().at(at)?.clone();
-            let class_vars = Signature::new(&class_sig).declarations().at(at)?;
+            let mut class_vars = Signature::new(&class_sig).declarations().at(at)?;
             let lower = class_vars
                 .iter()
                 .zip(site.receiver)
@@ -508,6 +540,12 @@ impl Symbols<'_> {
                     }
                 })
                 .collect();
+            // A concrete subclass can fix an argument of its generic
+            // superclass. Project the operand before reading constructor
+            // formals, preserving any variables fixed by the target.
+            class_vars.retain(|(name, _)| {
+                !reader.bindings.contains_key(*name) && !variables.iter().any(|(n, _)| n == name)
+            });
             self.constrain_arguments(&mut reader, &class_vars, fixed_args, lower, at)?;
         }
         for arg in fixed_args {

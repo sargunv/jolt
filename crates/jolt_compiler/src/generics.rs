@@ -776,15 +776,28 @@ impl Symbols<'_> {
     /// non-generic subclass. The member descriptor remains erased for linkage.
     pub(super) fn field_type(
         &mut self,
+        unit: &Unit<'_>,
         field: &crate::symbols::Resolved,
         receiver: Option<&Ty>,
         at: Node<'_>,
     ) -> Result<Ty> {
         let member = &field.member;
-        // A field selected on a capture is a member of its upper bound.
-        // Capture the arguments of that bound at this new access site.
+        // Read a field through its parameterized bound before substituting
+        // the member's signature. Erasure alone loses e.g. Holder<String>.
         let bounds = receiver.and_then(|ty| self.read_bounds(ty));
-        let receiver = bounds.as_deref().and_then(|b| b.first()).or(receiver);
+        let declared = if bounds.is_none()
+            && member.signature.is_some()
+            && let Some(Ty::Variable(name, _)) = receiver
+        {
+            self.source_bound(unit, name, at)?
+        } else {
+            None
+        };
+        let receiver = bounds
+            .as_deref()
+            .and_then(|b| b.first())
+            .or(declared.as_ref())
+            .or(receiver);
         let mut captured;
         let receiver = if let Some(ty) = receiver
             && member.signature.is_some()
@@ -1321,6 +1334,18 @@ impl Symbols<'_> {
             }
             for (name, bounds) in &variables {
                 if let Some(value) = output.bindings.remove(*name) {
+                    // A target for E is only an upper bound. Leave a throws
+                    // variable open for more precise argument constraints.
+                    if self.defaults_to_runtime(reader.rest, name, bounds, Some(&value), at)?
+                        && reader.rest.split_once(')').is_some_and(|(_, result)| {
+                            result
+                                .strip_prefix('T')
+                                .and_then(|ty| ty.split_once(';'))
+                                .is_some_and(|(var, _)| var == *name)
+                        })
+                    {
+                        continue;
+                    }
                     // A target List<?> supplies no element constraint on
                     // a result T extends List<T>. Its wildcard must not
                     // replace the recursive variable itself.
@@ -2494,16 +2519,33 @@ pub(super) fn variable_subtype(from: &str, to: &str, at: Node<'_>) -> Result<boo
     Err(unsupported(at, "type parameter bound chain exceeds 64"))
 }
 
+/// Follow dependent bounds (`U extends T`) without descending into the
+/// type arguments of a recursive bound such as `T extends Comparable<T>`.
+pub(super) fn declared_bounds(
+    mut parameter: j::TypeParameter<'_>,
+) -> Result<Option<(j::TypeBoundList<'_>, String)>> {
+    let mut seen = std::collections::HashSet::new();
+    while let Some(list) = parameter.bounds() {
+        let owner = first_bound_name(list)?;
+        let Some(next) = variable(&owner, parameter.syntax()) else {
+            return Ok(Some((list, owner)));
+        };
+        if !seen.insert(parameter) {
+            return Err(error(parameter.syntax(), "cyclic type parameter bound"));
+        }
+        parameter = next;
+    }
+    Ok(None)
+}
+
 impl Symbols<'_> {
-    /// Read the first bound without descending into any arguments. This
-    /// terminates on self-referential types such as `T extends Comparable<T>`.
     pub(super) fn variable_type(
         &mut self,
         unit: &Unit<'_>,
         name: &str,
         at: Node<'_>,
     ) -> Result<Option<Ty>> {
-        let Some(mut parameter) = variable(name, at) else {
+        let Some(parameter) = variable(name, at) else {
             return Ok(None);
         };
         // A class member shadows a type parameter introduced outside its
@@ -2520,24 +2562,23 @@ impl Symbols<'_> {
         {
             return Err(error(at, "cannot instantiate a type variable"));
         }
-        let mut seen = std::collections::HashSet::new();
-        let erasure = loop {
-            let Some(list) = parameter.bounds() else {
-                break "java/lang/Object".into();
-            };
-            if !seen.insert(parameter) {
-                return Err(error(at, "cyclic type parameter bound"));
-            }
-            let owner = first_bound_name(list)?;
-            if let Some(next) = variable(&owner, parameter.syntax()) {
-                parameter = next;
-            } else {
-                break self
-                    .resolve(unit, &owner, at)?
-                    .ok_or_else(|| error(at, format!("cannot resolve type {owner}")))?;
-            }
+        let erasure = if let Some((_, owner)) = declared_bounds(parameter)? {
+            self.resolve(unit, &owner, at)?
+                .ok_or_else(|| error(at, format!("cannot resolve type {owner}")))?
+        } else {
+            "java/lang/Object".into()
         };
         Ok(Some(Ty::Variable(name.to_owned(), erasure)))
+    }
+
+    fn source_bound(&mut self, unit: &Unit<'_>, name: &str, at: Node<'_>) -> Result<Option<Ty>> {
+        let Some(parameter) = variable(name, at) else {
+            return Ok(None);
+        };
+        let Some((list, _)) = declared_bounds(parameter)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.ty(unit, bounds(list)?[0])?))
     }
 
     pub(super) fn bound_arguments(
@@ -2549,13 +2590,37 @@ impl Symbols<'_> {
         if let Some(bounds) = self.captures.read_bounds(name) {
             return Ok(bounds[0].arguments().to_vec());
         }
-        let Some(list) = variable(name, at).and_then(j::TypeParameter::bounds) else {
-            return Ok(vec![]);
-        };
-        Ok(match self.ty(unit, bounds(list)?[0])? {
-            Ty::Applied(_, args) => args,
-            _ => vec![],
+        Ok(match self.source_bound(unit, name, at)? {
+            Some(Ty::Applied(_, args)) => args,
+            Some(Ty::Inner(_, inner)) => inner.arguments,
+            _ => Vec::new(),
         })
+    }
+
+    pub(super) fn secondary_bounds(
+        &mut self,
+        unit: &Unit<'_>,
+        variable_name: &str,
+        at: Node<'_>,
+    ) -> Result<Vec<Ty>> {
+        if let Some(bounds) = self.captures.read_bounds(variable_name) {
+            return Ok(bounds[1..].to_vec());
+        }
+        let Some(parameter) = variable(variable_name, at) else {
+            return Ok(Vec::new());
+        };
+        let Some(j::TypeBound::IntersectionType(intersection)) =
+            declared_bounds(parameter)?.and_then(|(list, _)| list.bounds())
+        else {
+            return Ok(Vec::new());
+        };
+        intersection
+            .remaining_types()
+            .at(at)?
+            .elements()
+            .filter_map(item)
+            .map(|bound| self.ty(unit, bound))
+            .collect()
     }
 
     /// Type variables erase to their first bound. A method available only
@@ -2568,23 +2633,10 @@ impl Symbols<'_> {
         method: &str,
         at: Node<'_>,
     ) -> Result<Option<Ty>> {
-        let secondary = if let Some(bounds) = self.captures.read_bounds(variable_name) {
-            bounds[1..].to_vec()
-        } else {
-            let Some(list) = variable(variable_name, at).and_then(j::TypeParameter::bounds) else {
-                return Ok(None);
-            };
-            let Some(j::TypeBound::IntersectionType(intersection)) = list.bounds() else {
-                return Ok(None);
-            };
-            intersection
-                .remaining_types()
-                .at(at)?
-                .elements()
-                .filter_map(item)
-                .map(|bound| self.ty(unit, bound))
-                .collect::<Result<Vec<_>>>()?
-        };
+        let secondary = self.secondary_bounds(unit, variable_name, at)?;
+        if secondary.is_empty() {
+            return Ok(None);
+        }
         let declares = |class: &jolt_classpath::Class| {
             class.methods.iter().any(|m| {
                 m.name == method

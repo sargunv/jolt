@@ -10,14 +10,25 @@ fn parallel_batches_preserve_input_order_and_discard_source_symbols() {
     let mut sources: Vec<_> = (0..256)
         .map(|i| Source {
             path: format!("Unit{i}.java").into(),
-            text: format!("class Unit{i} {{ Unit255 value; }}"),
+            text: format!("class Unit{i} {{ Unit255.EnumDesc<Unit255> value; }}"),
         })
         .collect();
+    // Every field refers to a member inherited from java.lang.Enum by
+    // the last source type. The enum's methods need not be entered yet.
+    sources[255].text = "enum Unit255 { READY }".into();
 
     let files = compile(&sources, &mut path).unwrap();
     assert_eq!(files.len(), sources.len());
     for (i, class) in files.iter().enumerate() {
         assert_eq!(class.name, format!("Unit{i}"));
+    }
+    sources.reverse();
+    let reversed = compile(&sources, &mut path).unwrap();
+    sources.reverse();
+    assert_eq!(reversed.len(), files.len());
+    for (before, after) in files.iter().zip(reversed.iter().rev()) {
+        assert_eq!(before.name, after.name);
+        assert_eq!(before.bytes, after.bytes, "{}", before.name);
     }
 
     // A source declaration from the previous call must not satisfy the
@@ -39,10 +50,44 @@ fn parallel_batches_preserve_input_order_and_discard_source_symbols() {
 }
 
 #[test]
+fn member_errors_keep_source_order_within_each_phase() {
+    let home = PathBuf::from(env::var_os("JAVA_HOME").expect("run with mise to set JAVA_HOME"));
+    let mut path = ClassPath::new(&home, &[]).unwrap();
+    let mut sources: Vec<_> = (0..256)
+        .map(|i| Source {
+            path: format!("Unit{i}.java").into(),
+            text: format!("class Unit{i} {{}}"),
+        })
+        .collect();
+    sources[255].text = "interface Required<T extends Number> { T get(); }".into();
+    // Put errors in distinct workers. Each phase must finish before the
+    // next starts, even if a later phase fails in an earlier source.
+    for (first, last, declaration) in [
+        (12, 160, "implements Required<Integer> {}"),
+        (44, 190, "{ Required<String> field; }"),
+        (72, 222, "{ Missing field; }"),
+    ] {
+        for i in [first, last] {
+            sources[i].text = format!("class Unit{i} {declaration}");
+        }
+        let error = compile(&sources, &mut path)
+            .err()
+            .expect("invalid declaration");
+        assert_eq!(error.path, sources[first].path, "{error}");
+        sources.reverse();
+        let error = compile(&sources, &mut path)
+            .err()
+            .expect("invalid declaration");
+        sources.reverse();
+        assert_eq!(error.path, sources[last].path, "{error}");
+    }
+}
+
+#[test]
 fn class_generation_is_independent_of_batch_partitioning() {
     let home = PathBuf::from(env::var_os("JAVA_HOME").expect("run with mise to set JAVA_HOME"));
     let mut path = ClassPath::new(&home, &[]).unwrap();
-    let mut sources: Vec<_> = (0..64)
+    let mut sources: Vec<_> = (0..72)
         .map(|i| Source {
             path: format!("C{i}.java").into(),
             text: format!(
@@ -57,7 +102,11 @@ fn class_generation_is_independent_of_batch_partitioning() {
                     }};
                 }}
                 interface Check {{ static void test(int n) {{ assert n >= 0; }} }}
-            }}"
+            }}
+            enum Op{i} implements Action{i} {{
+                ADD {{ public int run(int n) {{ return n + {i}; }} }}
+            }}
+            interface Action{i} {{ int run(int n); }}"
             ),
         })
         .collect();

@@ -147,6 +147,13 @@ impl<'s> Body<'s, '_, '_> {
             let at = expr.syntax();
             match expr {
                 E::ParenthesizedExpression(p) => expr = p.expression().at(at)?,
+                E::ClassLiteralExpression(literal) => {
+                    let arg = self
+                        .symbols
+                        .class_literal(self.class.unit, literal)?
+                        .class_literal_argument();
+                    break Ty::Applied("java/lang/Class".into(), vec![arg]);
+                }
                 E::LambdaExpression(l) if projections.is_empty() => {
                     return self.lambda_hint(l, formal);
                 }
@@ -400,6 +407,7 @@ impl<'s> Body<'s, '_, '_> {
             params,
             ret,
             spread,
+            ..
         } = call;
         if !method.member.exceptions.is_empty() || !thrown.is_empty() {
             let receiver = site.receiver_type(owner);

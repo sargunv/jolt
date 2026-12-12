@@ -131,6 +131,28 @@ impl FunctionalTargets {
 }
 
 impl Symbols<'_> {
+    /// A single method variable occurs as the sole invariant type argument
+    /// of the last parameter and as the method result. Read earlier inputs
+    /// in closed mode so that none can impose a competing constraint.
+    pub(crate) fn projected_parameter(sig: &str, arity: usize) -> Option<Ty> {
+        let mut reader = Signature::new(sig);
+        reader.mode = super::ReadMode::Closed;
+        let variables = reader.declarations()?;
+        if variables.len() != 1 || !reader.eat('(') {
+            return None;
+        }
+        for _ in 1..arity {
+            reader.read(None, 0)?;
+        }
+        reader.open_variables(&variables, |_| true);
+        let formal = reader.read(None, 0)?;
+        if !reader.eat(')') {
+            return None;
+        }
+        let result = reader.read(None, 0)?;
+        (matches!(result, Ty::Variable(..)) && formal.arguments() == [result]).then_some(formal)
+    }
+
     /// Open the SAM result alone. For Function<A, Supplier<R>>, the
     /// result has type Supplier<? extends Object> until a return
     /// expression supplies R. Its input A keeps its exact binding.

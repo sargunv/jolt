@@ -27,9 +27,14 @@ enum Place {
 
 pub(super) enum Receiver {
     Type(String),
+    /// Type-variable qualifier, e.g. `T.CONSTANT`. No operand on the stack.
+    TypeVariable(String, String),
     Value(Ty),
     Super,
-    OuterSuper { outer: String, parent: String },
+    OuterSuper {
+        outer: String,
+        parent: String,
+    },
     InterfaceSuper(String),
     Implicit,
     Enclosing(String),
@@ -46,6 +51,13 @@ pub(super) fn invocation(flags: u16, interface: bool) -> Invoke {
 }
 
 impl Receiver {
+    fn variable(&self) -> Option<&str> {
+        match self {
+            Self::TypeVariable(name, _) | Self::Value(Ty::Variable(name, _)) => Some(name),
+            _ => None,
+        }
+    }
+
     /// Member lookup and access need different types for Outer.super.
     /// An explicit receiver of an enclosing type also has that type's
     /// protected access, including when written as Outer.this.
@@ -367,16 +379,19 @@ impl<'s> Body<'s, '_, '_> {
 
     fn class_object(&mut self, literal: j::ClassLiteralExpression<'s>) -> Result<Ty> {
         let ty = self.symbols.class_literal(self.class.unit, literal)?;
-        let class = if ty.kind() == Kind::Ref {
-            self.code
-                .class_literal(ty.class_name().unwrap_or(&ty.descriptor()));
-            ty
+        let reference = ty.kind() == Kind::Ref;
+        let class = ty.class_literal_argument();
+        if reference {
+            if let Some(name) = class.class_name() {
+                self.code.class_literal(name);
+            } else {
+                self.code.class_literal(&class.descriptor());
+            }
         } else {
-            let wrapper = ty.wrapper().unwrap_or("java/lang/Void");
+            let wrapper = class.class_name().at(literal.syntax())?;
             self.code
                 .field(Field::GetStatic, wrapper, "TYPE", "Ljava/lang/Class;");
-            Ty::Class(wrapper.to_owned())
-        };
+        }
         Ok(Ty::Applied("java/lang/Class".into(), vec![class]))
     }
 
@@ -607,9 +622,12 @@ impl<'s> Body<'s, '_, '_> {
                     fields += 1;
                 }
                 loop {
-                    if let Some(owner) = self.symbols.resolve(self.class.unit, &name, at)? {
+                    if let Some(receiver) =
+                        self.symbols
+                            .expression_qualifier(self.class.unit, &name, at)?
+                    {
                         chain.truncate(chain.len() - fields);
-                        return Ok(Receiver::Type(owner));
+                        return Ok(receiver);
                     }
                     let Some(end) = name.rfind('/') else { break };
                     name.truncate(end);
@@ -623,6 +641,7 @@ impl<'s> Body<'s, '_, '_> {
     fn owner<'a>(&'a self, receiver: &'a Receiver, at: Node<'_>) -> Result<&'a str> {
         match receiver {
             Receiver::Type(name)
+            | Receiver::TypeVariable(_, name)
             | Receiver::InterfaceSuper(name)
             | Receiver::Enclosing(name)
             | Receiver::Value(
@@ -643,6 +662,14 @@ impl<'s> Body<'s, '_, '_> {
         member: &Resolved,
         at: Node<'_>,
     ) -> Result<()> {
+        // A type variable has the inherited members of its bounds
+        // (§4.4), even inside the declaring class's own nest.
+        if member.member.access & access::PRIVATE != 0 && receiver.variable().is_some() {
+            return Err(error(
+                at,
+                format!("inaccessible member {}", member.member.name),
+            ));
+        }
         if let Receiver::Value(Ty::Class(owner) | Ty::Applied(owner, _) | Ty::Inner(owner, _)) =
             receiver
         {
@@ -688,7 +715,7 @@ impl<'s> Body<'s, '_, '_> {
         match (receiver, member.member.access & access::STATIC != 0) {
             (Receiver::Implicit, false) => self.load_this(at)?,
             (Receiver::Enclosing(owner), false) => self.load_outer(owner, at)?,
-            (Receiver::Type(_), false) => {
+            (Receiver::Type(_) | Receiver::TypeVariable(..), false) => {
                 return Err(error(at, "instance member requires an object"));
             }
             (Receiver::Value(_) | Receiver::Super | Receiver::OuterSuper { .. }, true) => {
@@ -809,9 +836,9 @@ impl<'s> Body<'s, '_, '_> {
         if !is_static {
             self.code.load(Kind::Ref, 0);
         }
-        let ty = self
-            .symbols
-            .field_type(&member, Some(&self.this_type(owner)), at)?;
+        let ty =
+            self.symbols
+                .field_type(self.class.unit, &member, Some(&self.this_type(owner)), at)?;
         Ok(Place::Field(member, ty, None))
     }
 
@@ -884,12 +911,13 @@ impl<'s> Body<'s, '_, '_> {
             let caller = receiver
                 .enclosing(self.symbols, &self.class.name)
                 .unwrap_or(&self.class.name);
-            (
+            let field = if let Some(variable) = receiver.variable() {
                 self.symbols
-                    .field(caller, &owner, name, at)?
-                    .ok_or_else(missing)?,
-                receiver,
-            )
+                    .variable_field(self.class.unit, caller, variable, &owner, name, at)?
+            } else {
+                self.symbols.field(caller, &owner, name, at)?
+            };
+            (field.ok_or_else(missing)?, receiver)
         };
         let owner = self.owner(receiver, at)?.to_owned();
         // Enum constants precede static field initialization. Constructors
@@ -926,10 +954,12 @@ impl<'s> Body<'s, '_, '_> {
                         Some(&implicit)
                     }
                     Receiver::Value(ty) => Some(ty),
-                    Receiver::Type(_) | Receiver::Imported(_) => None,
+                    Receiver::Type(_) | Receiver::TypeVariable(..) | Receiver::Imported(_) => None,
                 }
             };
-        let ty = self.symbols.field_type(&member, source, at)?;
+        let ty = self
+            .symbols
+            .field_type(self.class.unit, &member, source, at)?;
         if !matches!(receiver, Receiver::Implicit) || member.member.access & access::STATIC == 0 {
             member.qualify(self.symbols, &self.class.name, &owner, at)?;
         }
@@ -1246,7 +1276,9 @@ impl<'s> Body<'s, '_, '_> {
                 Cow::Owned(self.symbols.bound_arguments(self.class.unit, name, at)?)
             }
             Receiver::Value(t) => Cow::Borrowed(t.arguments()),
-            Receiver::Type(_) | Receiver::Imported(_) => Cow::Borrowed(&[][..]),
+            Receiver::Type(_) | Receiver::TypeVariable(..) | Receiver::Imported(_) => {
+                Cow::Borrowed(&[][..])
+            }
         };
         // Target typing and final applicability must share one capture
         // for this receiver, including uses of it inside a SAM signature.
@@ -1537,6 +1569,14 @@ impl<'s> Body<'s, '_, '_> {
             // parameter even while its type arguments are unresolved.
             j::Expression::MethodInvocationExpression(call) if candidates.len() > 1 => {
                 self.standalone_call(call, &[], true)?
+            }
+            // A diamond's arguments depend on the target. Its class is
+            // already known and can exclude unrelated overloads.
+            j::Expression::ObjectCreationExpression(o)
+                if candidates.len() > 1 && o.qualifier().is_none() && uses_diamond(o) =>
+            {
+                let ty = j::Type::cast(o.r#type().at(at)?.syntax()).at(at)?;
+                Some(self.symbols.ty(self.class.unit, ty)?)
             }
             _ => None,
         };

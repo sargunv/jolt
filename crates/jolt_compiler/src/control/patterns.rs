@@ -19,6 +19,26 @@ use crate::{
 
 mod exhaustiveness;
 
+/// A binding is harmless in a group of trailing labels because
+/// they have no statements in which it could be used.
+fn label_group(arm: &Arm<'_>, at: Node<'_>) -> Result<(bool, bool)> {
+    let j::SwitchEntrySyntax::SwitchBlockStatementGroup(group) = arm.entry else {
+        return Ok((false, false));
+    };
+    let trailing = group
+        .statements()
+        .is_none_or(|s| s.elements().next().is_none());
+    let grouped = !trailing
+        && group
+            .labels()
+            .at(at)?
+            .elements()
+            .filter_map(item)
+            .nth(1)
+            .is_some();
+    Ok((trailing, grouped))
+}
+
 /// Unguarded patterns indexed by array rank and erased class. Testing a
 /// candidate walks its ancestors once, regardless of the number of labels.
 #[derive(Default)]
@@ -249,26 +269,7 @@ impl<'s> Body<'s, '_, '_> {
         coverage: &mut Coverage,
     ) -> Result<()> {
         let at = case.syntax();
-        let group = match arm.entry {
-            j::SwitchEntrySyntax::SwitchBlockStatementGroup(group) => Some(group),
-            _ => None,
-        };
-        // Trailing labels have no statements in which a binding could
-        // be used. They may share the exit even when they bind names.
-        let trailing =
-            group.is_some_and(|g| g.statements().is_none_or(|s| s.elements().next().is_none()));
-        let grouped = if let Some(group) = group {
-            !trailing
-                && group
-                    .labels()
-                    .at(at)?
-                    .elements()
-                    .filter_map(item)
-                    .nth(1)
-                    .is_some()
-        } else {
-            false
-        };
+        let (trailing, grouped) = label_group(arm, at)?;
         let guard = match case.guard() {
             Some(j::SwitchGuardSyntax::Guard(g)) => Some(g.condition().at(at)?),
             Some(_) => return Err(feature(at)),
@@ -279,6 +280,11 @@ impl<'s> Body<'s, '_, '_> {
         let matched = self.code.label();
         let mut items = case.items().at(at)?.elements().filter_map(item).peekable();
         let mut first = true;
+        // A guard applies to the entire label. Its alternatives dominate
+        // later alternatives within that label, even when the guard can
+        // fail and leave the selector available to another label.
+        let mut alternatives = Coverage::default();
+        let mut comparisons = coverage.comparisons;
         let mut unconditional = guard.is_none();
         while let Some(part) = items.next() {
             let j::SwitchLabelItem::CasePattern(p) = part else {
@@ -302,10 +308,17 @@ impl<'s> Body<'s, '_, '_> {
                     "cannot share a switch arm with a pattern binding",
                 ));
             }
-            if coverage.covers(self.symbols, &ty, at)?
-                || coverage.dominates_record(self.symbols, &ty, record.as_deref(), at)?
-            {
-                return Err(error(at, "pattern dominated by an earlier case"));
+            let mut dominated_by = |prior: &Coverage| {
+                prior.dominates(
+                    self.symbols,
+                    &ty,
+                    record.as_deref(),
+                    p.syntax(),
+                    &mut comparisons,
+                )
+            };
+            if dominated_by(coverage)? || !unconditional && !first && dominated_by(&alternatives)? {
+                return Err(error(p.syntax(), "pattern dominated by an earlier case"));
             }
             // Resolve a shared guard once, with the pattern in scope.
             if first && let Some(expr) = guard {
@@ -319,6 +332,8 @@ impl<'s> Body<'s, '_, '_> {
             }
             if unconditional {
                 coverage.include(self.symbols, selector, ty, record, at)?;
+            } else if more {
+                alternatives.include(self.symbols, selector, ty, record, at)?;
             }
             if more {
                 self.code.goto(matched);
@@ -326,6 +341,7 @@ impl<'s> Body<'s, '_, '_> {
             }
             first = false;
         }
+        coverage.comparisons = comparisons;
         self.code.bind(matched);
         if let Some(expr) = guard {
             self.guard_captures(expr)?;

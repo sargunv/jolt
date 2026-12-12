@@ -93,7 +93,7 @@ pub(super) struct Body<'s, 'b, 'p> {
     /// Whether the enclosing field or block initializer is static. Lambda
     /// bodies inherit this context even when lowered to a synthetic method.
     pub(super) initializing: Option<bool>,
-    pub(super) lambdas: &'b mut crate::lambda::Lambdas,
+    pub(super) lambdas: &'b mut crate::lambda::Lambdas<'s>,
 }
 
 impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
@@ -101,7 +101,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         class: &'b Declaration<'s>,
         method: &'b Method<'s>,
         symbols: &'b mut Symbols<'p>,
-        lambdas: &'b mut crate::lambda::Lambdas,
+        lambdas: &'b mut crate::lambda::Lambdas<'s>,
         initializing: Option<bool>,
         lambda_context: Option<LambdaContext<'b, 's>>,
     ) -> Result<(Option<Code>, LambdaInference)> {

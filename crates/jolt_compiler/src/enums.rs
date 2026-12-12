@@ -16,7 +16,7 @@ use jolt_classpath::{Class, Member};
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
 
-const ENUM: &str = "java/lang/Enum";
+pub(super) const ENUM: &str = "java/lang/Enum";
 /// Hide the two VM parameters from source-level overload resolution.
 pub(super) fn descriptor(source: &str) -> String {
     format!("(Ljava/lang/String;I{}", &source[1..])
@@ -27,25 +27,8 @@ pub(super) fn declare(decl: &mut Declaration<'_>, class: &mut Class) -> Result<(
     let body = j::EnumDeclaration::cast(at)
         .and_then(j::EnumDeclaration::body)
         .at(at)?;
-    decl.parent = ENUM.into();
-    class.super_name = Some(ENUM.into());
     let ty = Ty::Class(decl.name.clone());
     let descriptor = ty.descriptor();
-    let mut signature = format!("Ljava/lang/Enum<{descriptor}>;");
-    if let Some(interfaces) = class
-        .signature
-        .as_deref()
-        .and_then(|s| s.strip_prefix("Ljava/lang/Object;"))
-    {
-        signature.push_str(interfaces);
-    } else {
-        for interface in &class.interfaces {
-            signature.push('L');
-            signature.push_str(interface);
-            signature.push(';');
-        }
-    }
-    class.signature = Some(signature);
     for value in body
         .constants()
         .into_iter()

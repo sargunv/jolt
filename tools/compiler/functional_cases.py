@@ -254,6 +254,47 @@ def functional_cases():
 
 
 def nested_function_cases():
+    calls = "step(null, () -> " * 30
+    ends = ")" * 30
+    yield program(
+        "functional-nested-supplier-generic",
+        """
+        Main m = new Main();
+        m.walk();
+        System.out.println(m.visits);
+        """,
+        f"""
+        interface Task<T> {{ T run(); }}
+        int visits;
+        <T extends Number> T step(Number key, Task<T> t) {{ throw new AssertionError(); }}
+        <T extends Thread> T step(Thread key, Task<T> t) {{ throw new AssertionError(); }}
+        <T> T step(Object key, Task<T> t) {{
+            visits++;
+            return t == null ? null : t.run();
+        }}
+        void walk() {{ {calls}step(null, (Task<String>) null){ends}; }}
+        """,
+    )
+    closed = """
+        interface Task<T> { T run(); }
+        static String step(Number key, Task<Number> t) { throw new AssertionError(); }
+        static String step(Thread key, Task<Thread> t) { throw new AssertionError(); }
+        static String step(Object key, Task<String> t) { return "." + t.run(); }
+    """
+    yield program(
+        "functional-nested-supplier-closed",
+        f'String result = {calls}"leaf"{ends}; System.out.println(result);',
+        closed,
+    )
+    yield invalid(
+        "functional-nested-supplier-throws",
+        "unreported.exception.need.to.catch.or.throw",
+        closed
+        + f"""
+        static String read() throws java.io.IOException {{ return ""; }}
+        static void walk() {{ {calls}read(){ends}; }}
+        """,
+    )
     factories = """
         interface Make<T> { T get(); }
         interface Numeric { Number get(); }

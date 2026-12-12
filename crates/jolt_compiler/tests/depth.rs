@@ -52,6 +52,34 @@ fn nested_generic_invocations_fit_the_worker_stack() {
 }
 
 #[test]
+fn nested_suppliers_fit_the_worker_stack_and_keep_the_lexical_limit() {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            for depth in [32, 33] {
+                let calls = "step(null, () -> ".repeat(depth);
+                let ends = ")".repeat(depth);
+                let result = compile_members(&format!(
+                    "interface Task<T> {{ T run(); }}
+                     <T extends Number> T step(Number key, Task<T> task) {{ return null; }}
+                     <T> T step(Object key, Task<T> task) {{ return null; }}
+                     void run() {{ {calls}\"leaf\"{ends}; }}"
+                ));
+                if depth == 32 {
+                    result.unwrap();
+                } else {
+                    let error = result.err().expect("excessive lambda nesting");
+                    assert_eq!(error.kind, jolt_compiler::DiagnosticKind::Unsupported);
+                    assert!(error.message.contains("lambda nesting"), "{error}");
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn expanding_nested_type_arguments_fail_with_a_diagnostic() {
     let chain = format!("{}1{}", "duplicate(".repeat(18), ")".repeat(18));
     let diagnostic = compile_members(&format!(

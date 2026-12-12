@@ -140,15 +140,20 @@ impl Symbols<'_> {
             && let Some((first, rest)) = args.split_first()
             && (binding == Binding::Secondary || self.assignable(first, receiver, at)?)
             && let Ok(unbound) = lookup(self, rest)
-            && unbound.method.member.access & access::STATIC == 0
         {
-            if direct
-                .as_ref()
-                .is_ok_and(|c| c.method.member.access & access::STATIC != 0)
+            // A more specific method of the wrong kind cannot make a
+            // competing applicable method disappear (JLS §15.13.1).
+            let instance = unbound.method.member.access & access::STATIC == 0;
+            if (instance || unbound.mixed_dispatch)
+                && direct
+                    .as_ref()
+                    .is_ok_and(|c| c.method.member.access & access::STATIC != 0 || c.mixed_dispatch)
             {
                 return Err(error(at, "ambiguous method reference"));
             }
-            return Ok(unbound);
+            if instance {
+                return Ok(unbound);
+            }
         }
         let direct = direct?;
         let is_static = direct.method.member.access & access::STATIC != 0;
@@ -187,6 +192,8 @@ impl<'s> Body<'s, '_, '_> {
         target: &Ty,
     ) -> Result<Option<Ty>> {
         let at = expr.syntax();
+        self.symbols
+            .check_reference_access(self.class.unit, target, at)?;
         let sam = self.symbols.functional(target, at)?;
         let token = expr.target().at(at)?;
         let new = token.kind() == K::NewKw.to_raw();

@@ -788,6 +788,14 @@ impl Declaration<'_> {
         let at = self.header.node;
         let class = &symbols.source[&self.name];
         let concrete = class.access & a::ABSTRACT == 0;
+        // Only the implicit superclasses of enum and record declarations
+        // may name these two platform types (JLS §8.1.4).
+        if self.parent == crate::enums::ENUM && class.access & a::ENUM == 0 {
+            return Err(error(at, "only an enum can extend java.lang.Enum"));
+        }
+        if self.parent == crate::records::RECORD && class.record_components.is_none() {
+            return Err(error(at, "only a record can extend java.lang.Record"));
+        }
         if !class.methods.iter().any(|m| m.name == "<clinit>")
             && let Some((name, _)) = self.finals.iter().find(|(_, s)| *s)
         {

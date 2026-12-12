@@ -154,11 +154,10 @@ impl<'s> Body<'s, '_, '_> {
                     && open.class_name() == Some("java/lang/Class")
                     && let [Ty::Variable(name, _)] = open.arguments()
                 {
-                    let actual = self.symbols.class_literal(self.class.unit, literal)?;
-                    let actual = match actual.kind() {
-                        Kind::Ref => actual,
-                        _ => Ty::Class(actual.wrapper().unwrap_or("java/lang/Void").into()),
-                    };
+                    let actual = self
+                        .symbols
+                        .class_literal(self.class.unit, literal)?
+                        .class_literal_argument();
                     choice.inputs.insert(name.clone(), actual);
                 } else if let Ty::Variable(name, _) = open {
                     // g(Consumer<T>, T) may need the later T before an
