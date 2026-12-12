@@ -19,10 +19,7 @@ pub(super) struct Named<'a> {
     syntax: j::ModuleDeclaration<'a>,
 }
 
-pub(super) struct Readable {
-    modules: HashMap<String, BinaryModule>,
-    owners: HashMap<String, String>,
-}
+pub(super) type Readable = HashMap<String, BinaryModule>;
 
 pub(super) struct Environment {
     pub path: ClassPath,
@@ -52,18 +49,12 @@ pub(super) fn enter<'a>(
     let (descriptor, environment) =
         resolve(syntax, path, &packages).map_err(|e| unit.source.diagnostic(e))?;
     for source in units {
-        if let Some(h) = source.classes.first() {
-            if source.package.is_empty() {
-                return Err(source
-                    .source
-                    .diagnostic(error(h.node, "unnamed package in named module")));
-            }
-            if environment.readable.exports(&source.package) {
-                return Err(source.source.diagnostic(error(
-                    source.package_site.unwrap_or(h.node),
-                    "package belongs to another readable module",
-                )));
-            }
+        if source.package.is_empty()
+            && let Some(h) = source.classes.first()
+        {
+            return Err(source
+                .source
+                .diagnostic(error(h.node, "unnamed package in named module")));
         }
     }
     Ok(Some((
@@ -198,12 +189,6 @@ fn resolve(
     Ok((descriptor, environment))
 }
 
-impl Readable {
-    pub(super) fn exports(&self, package: &str) -> bool {
-        self.owners.contains_key(package)
-    }
-}
-
 // The source module can import itself (JLS §7.5.5). Only exports to
 // itself and transitive requirements participate in that import.
 fn source_scope(source: &Module) -> BinaryModule {
@@ -262,7 +247,10 @@ fn dependencies<'a>(
         if !seen.insert(name.clone()) {
             continue;
         }
-        let Some(module) = binary(path, &name, &source.name, site)? else {
+        let Some(module) = path
+            .module(&name, &source.name)
+            .map_err(|e| unsupported(site, format!("reading module {name}: {e}")))?
+        else {
             if readable {
                 return Err(error(site, format!("module not found: {name}")));
             }
@@ -314,7 +302,7 @@ fn dependencies<'a>(
         .map_err(|e| unsupported(at, format!("opening module path: {e}")))?;
     Ok(Environment {
         path,
-        readable: Readable { modules, owners },
+        readable: modules,
     })
 }
 
@@ -335,11 +323,11 @@ pub(super) fn imported(
         }
         let platform;
         let module = if let Some(r) = readable {
-            r.modules.get(&name)
-        } else if path.is_application_module(&name) {
-            None
+            r.get(&name)
         } else {
-            platform = binary(path, &name, "", at)?;
+            platform = path
+                .default_module(&name)
+                .map_err(|e| unsupported(at, format!("reading module {name}: {e}")))?;
             platform.as_ref()
         }
         .ok_or_else(|| error(at, format!("module {name} is not readable")))?;
@@ -359,16 +347,6 @@ pub(super) fn imported(
     packages.sort_unstable();
     packages.dedup();
     Ok(packages)
-}
-
-fn binary(
-    path: &ClassPath,
-    name: &str,
-    target: &str,
-    at: Node<'_>,
-) -> Result<Option<BinaryModule>> {
-    path.module(name, target)
-        .map_err(|e| unsupported(at, format!("reading module {name}: {e}")))
 }
 
 fn service(unit: &Unit<'_>, symbols: &mut Symbols<'_>, name: j::NameSyntax<'_>) -> Result<String> {

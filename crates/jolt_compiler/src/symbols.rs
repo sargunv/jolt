@@ -67,7 +67,7 @@ impl<T> std::ops::Index<&str> for Table<'_, T> {
 }
 
 pub(super) struct Symbols<'a> {
-    /// Readable modules and their package owners for a named compilation.
+    /// Readable descriptors for module imports in a named compilation.
     pub readable: Option<&'a crate::modules::Readable>,
     /// Shared by methods compiled recursively for lambdas and anonymous classes.
     pub body_depth: usize,
@@ -234,9 +234,9 @@ impl Resolved {
         at: Node<'_>,
     ) -> Result<bool> {
         if self.owner != qualifier
-            && (!symbols.in_scope(&self.owner)
-                || package(caller) != package(&self.owner)
-                    && symbols.get(&self.owner, at)?.access & access::PUBLIC == 0)
+            && symbols.visible_class(&self.owner, at)?.is_none_or(|class| {
+                package(caller) != package(&self.owner) && class.access & access::PUBLIC == 0
+            })
         {
             qualifier.clone_into(&mut self.owner);
             self.interface = symbols.get(qualifier, at)?.access & access::INTERFACE != 0;
@@ -369,19 +369,23 @@ impl Symbols<'_> {
 
     // Binary declarations used for linkage can live in an unreadable
     // module, even in a package that also exists in our sources.
-    pub(super) fn in_scope(&self, name: &str) -> bool {
-        self.readable
-            .is_none_or(|r| r.exports(package(name)) || self.source.contains_key(name))
+    pub(super) fn visible_class(&mut self, name: &str, at: Node<'_>) -> Result<Option<&Class>> {
+        if let Some(class) = self.source.get(name) {
+            return Ok(Some(class));
+        }
+        self.path
+            .visible_class(name)
+            .map_err(|e| unsupported(at, format!("reading {name}: {e}")))
     }
 
     /// A binary name containing `$` can denote a legal top-level class.
     /// Only the declaration, not the character, distinguishes member types.
     pub(super) fn top_level(&mut self, name: &str, at: Node<'_>) -> Result<Option<&Class>> {
-        if self.local_types.get(name).is_some() || !self.in_scope(name) {
+        if self.local_types.get(name).is_some() {
             return Ok(None);
         }
         Ok(self
-            .lookup(name, at)?
+            .visible_class(name, at)?
             .filter(|c| c.enclosing_class.is_none() && c.access & access::STATIC == 0))
     }
 
@@ -445,11 +449,14 @@ impl Symbols<'_> {
         candidate: &str,
         at: Node<'_>,
     ) -> Result<()> {
-        if !self.in_scope(candidate) {
+        let Some(class) = self.visible_class(candidate, at)? else {
             return Err(error(
                 at,
                 format!("package of {candidate} is not visible to this module"),
             ));
+        };
+        if class.access & access::PUBLIC != 0 {
+            return Ok(());
         }
         self.check_visibility(unit, candidate, at)
     }

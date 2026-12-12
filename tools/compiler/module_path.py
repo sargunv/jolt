@@ -423,7 +423,7 @@ def check(work, jolt):
             )
 
 
-def run_suite(description, suite, check):
+def run_suite(description, suite, check, *helpers):
     parser = argparse.ArgumentParser(description=description)
     candidate = parser.add_mutually_exclusive_group()
     candidate.add_argument(
@@ -436,7 +436,7 @@ def run_suite(description, suite, check):
     reports.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(dir=reports))
     try:
-        prepare(work, jolt)
+        prepare(work, jolt, *helpers)
         (work / "empty").mkdir()
         check(work, jolt)
     except (

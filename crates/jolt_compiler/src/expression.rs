@@ -344,7 +344,7 @@ impl<'s> Body<'s, '_, '_> {
             (self.symbols.ty(self.class.unit, ty)?, None)
         };
         let name = allocated.class_name().at(at)?;
-        if !self.symbols.in_scope(name) {
+        if self.symbols.visible_class(name, at)?.is_none() {
             return Err(error(at, format!("inaccessible constructor of {name}")));
         }
         if allocated

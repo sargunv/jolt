@@ -661,9 +661,15 @@ pub(super) struct Descriptor {
     pub requires: Vec<ModuleRequirement>,
     pub exports: Vec<(String, Vec<String>)>,
     pub automatic: bool,
+    pub do_not_resolve_by_default: bool,
 }
 
 impl Descriptor {
+    pub(super) fn default_root(&self) -> bool {
+        !self.do_not_resolve_by_default
+            && self.exports.iter().any(|(_, targets)| targets.is_empty())
+    }
+
     pub(super) fn visible_to(&self, target: &str) -> BinaryModule {
         BinaryModule {
             version: self.version.clone(),
@@ -689,8 +695,15 @@ impl Descriptor {
             return Err(invalid("invalid module descriptor"));
         }
         let mut descriptor = None;
+        let mut resolution = None;
         for _ in 0..input.u16()? {
             let (attribute, mut data) = pool.attribute(&mut input)?;
+            if attribute == b"ModuleResolution" {
+                if resolution.replace(data.u16()?).is_some() {
+                    return Err(invalid("duplicate ModuleResolution attribute"));
+                }
+                data.end()?;
+            }
             if attribute != b"Module" {
                 continue;
             }
@@ -747,9 +760,12 @@ impl Descriptor {
                 requires,
                 exports,
                 automatic: false,
+                do_not_resolve_by_default: false,
             });
         }
         input.end()?;
-        descriptor.ok_or_else(|| invalid("missing Module attribute"))
+        let mut descriptor = descriptor.ok_or_else(|| invalid("missing Module attribute"))?;
+        descriptor.do_not_resolve_by_default = resolution.unwrap_or(0) & 1 != 0;
+        Ok(descriptor)
     }
 }

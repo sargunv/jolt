@@ -2,8 +2,8 @@
 //! own descriptor is an exploded module, never a container of modules.
 
 use crate::{
-    Archive, Location, ModuleRequirement, at, class::Descriptor, invalid, platform, read_bounded,
-    valid_name,
+    Archive, Location, ModuleRequirement, at, class::Descriptor, invalid, read_bounded,
+    read_platform_module, valid_name,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -66,7 +66,7 @@ impl ModulePath {
         }
         // The system modules precede the application module path. Each
         // top-level path entry shadows all subsequent entries of that name.
-        if !self.entries.contains_key(name) && platform(jdk, name)?.is_none() {
+        if !self.entries.contains_key(name) && read_platform_module(jdk, name)?.is_none() {
             if descriptor.automatic {
                 self.automatic.push(name.clone());
             }
@@ -158,5 +158,6 @@ fn automatic(path: &Path, jar: &Archive) -> Result<Descriptor> {
         }],
         exports: packages.into_iter().map(|p| (p, vec![])).collect(),
         automatic: true,
+        do_not_resolve_by_default: false,
     })
 }

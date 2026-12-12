@@ -413,6 +413,8 @@ fn jmod_fallback() -> io::Result<()> {
     )?;
     let mut path = ClassPath::new(temp.path(), &[])?;
     let base = path.module("java.base", "example")?.unwrap();
+    assert!(path.exported_package("java/lang")?);
+    assert!(!path.exported_package("jdk/internal/misc")?);
     assert!(base.exports.iter().any(|p| p == "java/util"));
     assert!(!base.exports.iter().any(|p| p == "jdk/internal/misc"));
     assert!(path.module("java.sql", "example")?.is_none());
@@ -425,7 +427,6 @@ fn jmod_fallback() -> io::Result<()> {
     );
     assert!(path.lookup("java/sql/Connection")?.is_none());
     let modules = ClassPath::with_modules(temp.path(), &[], &[home().join("jmods/java.sql.jmod")])?;
-    assert!(modules.is_application_module("java.sql"));
     let mut named = modules.named(
         &["java.base".into(), "java.sql".into()],
         &[("java/sql".into(), "java.sql".into())].into(),
@@ -561,6 +562,9 @@ fn named_views_resolve_exports_and_isolate_the_class_path() -> io::Result<()> {
     // Hidden dependency packages remain available for binary linkage, but
     // a different module's package cannot be extended by a hidden namesake.
     assert!(named.lookup("internal/Helper")?.is_some());
+    assert!(named.visible_class("internal/Helper")?.is_none());
+    assert!(!named.visible_package("internal")?);
+    assert!(named.visible_class("shared/Marker")?.is_some());
     assert!(named.lookup("shared/Private")?.is_none());
     let mut hidden = path.named(&resolved[1..2], &std::collections::HashMap::new())?;
     assert_eq!(
@@ -647,8 +651,7 @@ fn automatic_module_names_and_platform_precedence() -> io::Result<()> {
         ],
     )?;
     assert_eq!(path.automatic_modules(), ["tiny.util", name]);
-    assert!(path.is_application_module(name));
-    assert!(!path.is_application_module("java.base"));
+    assert!(path.default_module(name)?.is_none());
     assert!(!path.module("java.base", "client")?.unwrap().automatic);
     for name in path.automatic_modules() {
         let descriptor = path.module(name, "client")?.unwrap();
@@ -668,5 +671,98 @@ fn automatic_module_names_and_platform_precedence() -> io::Result<()> {
         .err()
         .expect("reserved keyword in automatic module name");
     assert!(error.to_string().contains("bad.class"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn unnamed_module_reads_the_default_jdk_graph() -> io::Result<()> {
+    let mut path = ClassPath::new(&home(), &[])?;
+    assert!(!path.exported_package("")?);
+    assert!(!path.exported_package("java")?);
+    assert!(path.exported_package("java/util")?);
+    assert!(path.exported_package("java/sql")?);
+    assert!(path.exported_package("sun/misc")?);
+    assert!(!path.exported_package("jdk/internal/misc")?);
+    assert!(!path.exported_package("jdk/incubator/vector")?);
+    assert!(!path.exported_package("example/app")?);
+    assert!(path.exported_package("java.lang").is_err());
+    assert!(path.visible_class("java/lang/Object")?.is_some());
+    assert!(path.visible_class("jdk/internal/misc/Unsafe")?.is_none());
+    assert!(path.lookup("jdk/internal/misc/Unsafe")?.is_some());
+    assert!(!path.visible_package("jdk/internal/misc")?);
+    assert!(path.visible_package("java/util")?);
+    let mut worker = path.worker();
+    assert!(worker.visible_class("sun/misc/Unsafe")?.is_some());
+    assert!(
+        worker
+            .visible_class("jdk/incubator/vector/Vector")?
+            .is_none()
+    );
+    assert!(!worker.visible_package("jdk/incubator/vector")?);
+    assert!(worker.default_module("jdk.incubator.vector")?.is_none());
+    assert!(path.module("jdk.incubator.vector", "app")?.is_some());
+    // java.se is an aggregator with no exports. jdk.internal.jvmstat is
+    // pulled in by jdk.attach, but exports only to specific named modules.
+    assert!(path.default_module("java.se")?.is_none());
+    assert!(
+        path.default_module("jdk.internal.jvmstat")?
+            .unwrap()
+            .exports
+            .is_empty()
+    );
+    let base = path.default_module("java.base")?.unwrap();
+    assert!(base.exports.iter().any(|p| p == "java/util"));
+    assert!(!base.exports.iter().any(|p| p == "jdk/internal/misc"));
+    Ok(())
+}
+
+#[test]
+fn class_path_can_extend_only_hidden_platform_packages() -> io::Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+    for (file, source) in [
+        (
+            "java/util/Fake.java",
+            "package java.util; public class Fake {}",
+        ),
+        (
+            "jdk/internal/misc/Fake.java",
+            "package jdk.internal.misc; public class Fake {}",
+        ),
+        (
+            "jdk/internal/misc/Unsafe.java",
+            "package jdk.internal.misc; public class Unsafe { public static final int MARKER = 42; }",
+        ),
+    ] {
+        let file = root.join(file);
+        fs::create_dir_all(file.parent().unwrap())?;
+        fs::write(file, source)?;
+    }
+    jdk(
+        "javac",
+        root,
+        &[
+            "-proc:none",
+            "--release",
+            "8",
+            "-d",
+            "classes",
+            "java/util/Fake.java",
+            "jdk/internal/misc/Fake.java",
+            "jdk/internal/misc/Unsafe.java",
+        ],
+    );
+    let mut path = ClassPath::new(&home(), &[root.join("classes")])?;
+    assert!(path.lookup("java/util/Fake")?.is_none());
+    assert!(path.visible_class("java/util/Fake")?.is_none());
+    assert!(path.visible_package("jdk/internal/misc")?);
+    assert!(path.visible_class("jdk/internal/misc/Fake")?.is_some());
+    assert!(path.visible_class("jdk/internal/misc/Unsafe")?.is_some());
+    assert_eq!(
+        path.lookup("jdk/internal/misc/Unsafe")?.unwrap().fields[0].name,
+        "MARKER"
+    );
+    assert!(path.visible_class("jdk/internal/misc/VM")?.is_none());
+    assert!(path.lookup("jdk/internal/misc/VM")?.is_some());
     Ok(())
 }

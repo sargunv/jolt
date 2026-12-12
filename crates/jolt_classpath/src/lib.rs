@@ -5,6 +5,7 @@ mod archive;
 mod class;
 mod image;
 mod modules;
+mod platform;
 
 use std::{
     collections::HashMap,
@@ -27,15 +28,21 @@ pub struct ClassPath {
     loader: Arc<Mutex<Loader>>,
     modules: Arc<ModulePath>,
     // Keep hot lookups local. Only the first probe per worker takes the lock.
-    classes: HashMap<String, Option<Arc<Class>>>,
+    classes: HashMap<String, Option<Arc<Loaded>>>,
+}
+
+struct Loaded {
+    class: Class,
+    visible: bool,
 }
 
 struct Loader {
     locations: Vec<Location>,
     platform_count: usize,
     // Package ownership is fixed before the first class lookup in each view.
-    owners: HashMap<String, usize>,
-    classes: HashMap<String, Option<Arc<Class>>>,
+    owners: Option<HashMap<String, usize>>,
+    platform: platform::Platform,
+    classes: HashMap<String, Option<Arc<Loaded>>>,
     packages: HashMap<String, bool>,
 }
 
@@ -71,7 +78,7 @@ impl Location {
 
     fn is_package(&self, name: &str) -> Result<bool> {
         match self {
-            Self::Image(image) => lock(image)?.is_package(name),
+            Self::Image(image) => Ok(lock(image)?.package_owner(name)?.is_some()),
             Self::Directory(root) => {
                 let path = root.join(name);
                 match fs::read_dir(&path) {
@@ -145,7 +152,7 @@ fn lock<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>> {
         .map_err(|_| io::Error::other("class path lock poisoned"))
 }
 
-fn platform(locations: &[Location], name: &str) -> Result<Option<Descriptor>> {
+fn read_platform_module(locations: &[Location], name: &str) -> Result<Option<Descriptor>> {
     for location in locations {
         let bytes = match location {
             Location::Image(image) => lock(image)?.descriptor(name)?,
@@ -214,19 +221,14 @@ impl ClassPath {
                 Err(e) => return Err(at(path, &e)),
             }
         }
-        Ok(Self::view(
-            modules,
-            locations,
-            platform_count,
-            HashMap::new(),
-        ))
+        Ok(Self::view(modules, locations, platform_count, None))
     }
 
     fn view(
         modules: Arc<ModulePath>,
         locations: Vec<Location>,
         platform_count: usize,
-        owners: HashMap<String, usize>,
+        owners: Option<HashMap<String, usize>>,
     ) -> Self {
         Self {
             modules,
@@ -234,6 +236,7 @@ impl ClassPath {
                 locations,
                 owners,
                 platform_count,
+                platform: platform::Platform::default(),
                 classes: HashMap::new(),
                 packages: HashMap::new(),
             })),
@@ -276,12 +279,6 @@ impl ClassPath {
         &self.modules.automatic
     }
 
-    /// Whether an observable module comes from the application module path.
-    #[must_use]
-    pub fn is_application_module(&self, name: &str) -> bool {
-        self.modules.entries.contains_key(name)
-    }
-
     /// Read a named module's version, dependencies and exports to `target`.
     ///
     /// # Errors
@@ -291,9 +288,9 @@ impl ClassPath {
         if let Some((descriptor, _)) = self.modules.entries.get(name) {
             return Ok(Some(descriptor.visible_to(target)));
         }
-        let loader = lock(&self.loader)?;
-        let count = loader.platform_count;
-        Ok(platform(&loader.locations[..count], name)?.map(|module| module.visible_to(target)))
+        Ok(lock(&self.loader)?
+            .platform_module(name)?
+            .map(|module| module.visible_to(target)))
     }
 
     /// Create a fresh lookup cache for a named compilation. Include the JDK
@@ -347,7 +344,7 @@ impl ClassPath {
             Arc::clone(&self.modules),
             locations,
             count,
-            routes,
+            Some(routes),
         ))
     }
 
@@ -366,7 +363,7 @@ impl ClassPath {
     /// A miss here must be resolved with [`Self::lookup`].
     #[must_use]
     pub fn cached(&self, name: &str) -> Option<&Class> {
-        self.classes.get(name)?.as_deref()
+        Some(&self.classes.get(name)?.as_ref()?.class)
     }
 
     /// Resolve a JVM internal name such as `java/lang/String`. Returns
@@ -376,6 +373,23 @@ impl ClassPath {
     ///
     /// Reports invalid names, malformed declarations and unreadable class path data.
     pub fn lookup(&mut self, name: &str) -> Result<Option<&Class>> {
+        Ok(self.loaded(name)?.map(|loaded| &loaded.class))
+    }
+
+    /// A class available by name in Java source. Binary resolution through
+    /// [`Self::lookup`] also sees inaccessible supertypes of exported classes.
+    ///
+    /// # Errors
+    ///
+    /// Reports invalid names, malformed declarations and unreadable dependencies.
+    pub fn visible_class(&mut self, name: &str) -> Result<Option<&Class>> {
+        Ok(self
+            .loaded(name)?
+            .filter(|loaded| loaded.visible)
+            .map(|loaded| &loaded.class))
+    }
+
+    fn loaded(&mut self, name: &str) -> Result<Option<&Loaded>> {
         if !self.classes.contains_key(name) {
             let class = lock(&self.loader)?.lookup(name)?;
             self.classes.insert(name.to_owned(), class);
@@ -386,7 +400,7 @@ impl ClassPath {
 
 impl Loader {
     fn locations(&self, package: &str) -> &[Location] {
-        match self.owners.get(package) {
+        match self.owners.as_ref().and_then(|owners| owners.get(package)) {
             Some(&index) => std::slice::from_ref(&self.locations[index]),
             None => &self.locations,
         }
@@ -413,7 +427,7 @@ impl Loader {
         Ok(found)
     }
 
-    fn lookup(&mut self, name: &str) -> Result<Option<Arc<Class>>> {
+    fn lookup(&mut self, name: &str) -> Result<Option<Arc<Loaded>>> {
         if let Some(class) = self.classes.get(name) {
             return Ok(class.clone());
         }
@@ -423,17 +437,46 @@ impl Loader {
                 "invalid JVM class name",
             ));
         }
-        let mut result = None;
         let package = name.rsplit_once('/').map_or("", |(p, _)| p);
-        for location in self.locations(package) {
-            if let Some(class) = location.find(name)? {
-                result = Some(Arc::new(class));
-                break;
+        let (class, visible) = if let Some(owners) = &self.owners {
+            (
+                find(self.locations(package), name)?,
+                owners.contains_key(package),
+            )
+        } else if self.platform_count == self.locations.len() {
+            // No ordinary class path. Avoid package resolution on misses.
+            let class = find(&self.locations, name)?;
+            let visible = class.is_some() && self.platform_package(package)? == Some(true);
+            (class, visible)
+        } else {
+            // An unnamed compilation cannot extend an exported JDK package.
+            // A hidden package can contain class path declarations, even ones
+            // sharing binary names with JDK internals. Keep those internals
+            // available for linkage when there is no class path declaration.
+            let visibility = self.platform_package(package)?;
+            let (jdk, entries) = self.locations.split_at(self.platform_count);
+            match visibility {
+                Some(true) => (find(jdk, name)?, true),
+                None => (find(entries, name)?, true),
+                Some(false) => match find(entries, name)? {
+                    Some(class) => (Some(class), true),
+                    None => (find(jdk, name)?, false),
+                },
             }
-        }
+        };
+        let result = class.map(|class| Arc::new(Loaded { class, visible }));
         self.classes.insert(name.to_owned(), result.clone());
         Ok(result)
     }
+}
+
+fn find(locations: &[Location], name: &str) -> Result<Option<Class>> {
+    for location in locations {
+        if let Some(class) = location.find(name)? {
+            return Ok(Some(class));
+        }
+    }
+    Ok(None)
 }
 
 // Binary names must be safe to use as relative paths on every supported OS.

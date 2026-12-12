@@ -153,6 +153,7 @@ def integration():
         for name in (
             "Inspect.java",
             "Langtools.java",
+            "PlatformScope.java",
             "Sweep.java",
             "Warm.java",
         )

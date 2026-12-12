@@ -65,8 +65,7 @@ impl Symbols<'_> {
                     .map(|(_, member)| member.clone())
                     .ok_or_else(|| error(at, format!("cannot resolve member type {prefix}")))?
             } else if prefix.contains('/')
-                && self.in_scope(prefix)
-                && let Some(c) = self.lookup(prefix, at)?
+                && let Some(c) = self.visible_class(prefix, at)?
             {
                 if c.enclosing_class.is_some() || c.access & access::STATIC != 0 {
                     return Err(error(at, format!("expected canonical name for {prefix}")));
@@ -88,9 +87,22 @@ impl Symbols<'_> {
     ) -> Result<()> {
         if let Some(at) = unit.package_site {
             let pkg = &unit.package;
+            if self
+                .path
+                .exported_package(pkg)
+                .map_err(|e| unsupported(at, format!("reading package {pkg}: {e}")))?
+            {
+                return Err(error(
+                    at,
+                    format!(
+                        "package {} belongs to another readable module",
+                        pkg.replace('/', ".")
+                    ),
+                ));
+            }
             for end in pkg.match_indices('/').map(|(i, _)| i).chain([pkg.len()]) {
                 let prefix = &pkg[..end];
-                if self.in_scope(prefix) && self.lookup(prefix, at)?.is_some() {
+                if self.visible_class(prefix, at)?.is_some() {
                     return Err(error(at, format!("package clashes with class {prefix}")));
                 }
             }
@@ -145,11 +157,10 @@ impl Symbols<'_> {
                 }
             } else if wildcard
                 && (packages.contains(name.as_str())
-                    || self.readable.is_none_or(|r| r.exports(&name))
-                        && self
-                            .path
-                            .is_package(&name)
-                            .map_err(|e| unsupported(at, format!("reading package {name}: {e}")))?)
+                    || self
+                        .path
+                        .visible_package(&name)
+                        .map_err(|e| unsupported(at, format!("reading package {name}: {e}")))?)
             {
                 imports.packages.push(name);
             } else {
@@ -182,10 +193,13 @@ impl Symbols<'_> {
                 .find(|(n, _)| n == name)
                 .map(|(_, binary)| binary.clone())
         };
-        let Some(member) = member.filter(|n| self.in_scope(n)) else {
+        let Some(member) = member else {
             return Ok(None);
         };
-        let flags = self.get(&member, at)?.access;
+        let Some(class) = self.visible_class(&member, at)? else {
+            return Ok(None);
+        };
+        let flags = class.access;
         Ok(
             (visible(flags, &member, unit) && (!only_static || flags & access::STATIC != 0))
                 .then_some(member),

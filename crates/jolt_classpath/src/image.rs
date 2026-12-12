@@ -54,17 +54,38 @@ impl Image {
         }
     }
 
-    pub(super) fn is_package(&mut self, name: &str) -> Result<bool> {
+    pub(super) fn package_owner(&mut self, name: &str) -> Result<Option<&str>> {
         let Some(row) = self.find(&format!("/packages/{}", name.replace('/', ".")))? else {
-            return Ok(false);
+            return Ok(None);
         };
         for owner in self.read(&row)?.chunks_exact(8) {
             // A module with only subpackages cannot satisfy an on-demand import.
             if word(owner, 0)? == 0 {
-                return Ok(true);
+                return self.string(word(owner, 4)? as usize).map(Some);
             }
         }
-        Ok(false)
+        Ok(None)
+    }
+
+    // /modules is a list of offsets into the location table. Read this
+    // directory only when a module import needs the complete default graph.
+    pub(super) fn module_names(&mut self) -> Result<Vec<String>> {
+        let root = self.find("/modules")?.ok_or_else(malformed)?;
+        let directory = self.read(&root)?;
+        if !directory.len().is_multiple_of(4) || directory.len() / 4 > self.slots {
+            return Err(malformed());
+        }
+        directory
+            .chunks_exact(4)
+            .map(|offset| {
+                let row = self.row(word(offset, 0)? as usize)?;
+                let name = self.string(row[3])?;
+                if name.is_empty() || name.contains('/') {
+                    return Err(malformed());
+                }
+                Ok(name.to_owned())
+            })
+            .collect()
     }
 
     pub(super) fn has_module(&self, name: &str) -> Result<bool> {
@@ -140,6 +161,30 @@ impl Image {
             return Err(malformed());
         }
         let offset = word(&self.index, 4 * (self.slots + slot))? as usize;
+        let row = self.row(offset)?;
+
+        // The root directories store the entire path, including its slash,
+        // in the base-name field. Other resources store separate components.
+        if row[1] == 0 && row[2] == 0 && row[4] == 0 {
+            return Ok((key == self.string(row[3])?).then_some(row));
+        }
+        // Keys absent from the image may hash to an occupied slot.
+        let mut rest = key;
+        for (field, prefix) in row[1..=4].iter().zip(["/", "/", "/", "."]) {
+            if *field != 0 {
+                let Some(part) = rest.strip_prefix(prefix) else {
+                    return Ok(None);
+                };
+                let Some(tail) = part.strip_prefix(self.string(*field)?) else {
+                    return Ok(None);
+                };
+                rest = tail;
+            }
+        }
+        Ok(rest.is_empty().then_some(row))
+    }
+
+    fn row(&self, offset: usize) -> Result<[usize; 8]> {
         let mut attrs = self
             .index
             .get(self.slots * 8 + offset..self.strings)
@@ -158,21 +203,7 @@ impl Image {
             *row.get_mut(kind).ok_or_else(malformed)? =
                 bytes.iter().fold(0, |n, &b| n << 8 | usize::from(b));
         }
-
-        // Keys absent from the image may hash to an occupied slot.
-        let mut rest = key;
-        for (field, prefix) in row[1..=4].iter().zip(["/", "/", "/", "."]) {
-            if *field != 0 {
-                let Some(part) = rest.strip_prefix(prefix) else {
-                    return Ok(None);
-                };
-                let Some(tail) = part.strip_prefix(self.string(*field)?) else {
-                    return Ok(None);
-                };
-                rest = tail;
-            }
-        }
-        Ok(rest.is_empty().then_some(row))
+        Ok(row)
     }
 }
 

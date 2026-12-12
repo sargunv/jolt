@@ -289,3 +289,42 @@ def module_cases():
         None,
         "cant.resolve.location",
     )
+    for name, source, code in [
+        ("hidden", "import jdk.internal.misc.Unsafe;", "package.not.visible"),
+        ("star", "import jdk.internal.misc.*;", "package.not.visible"),
+        (
+            "hidden-type",
+            "class C { jdk.internal.misc.Unsafe u; }",
+            "package.not.visible",
+        ),
+        ("incubator", "import jdk.incubator.vector.*;", "package.not.visible"),
+        ("package", "package java.util;", "package.in.other.module"),
+        (
+            "unresolved",
+            "import module java.se;",
+            "import.module.does.not.read.unnamed",
+        ),
+        (
+            "vector",
+            "import module jdk.incubator.vector;",
+            "import.module.does.not.read.unnamed",
+        ),
+    ]:
+        yield Case(
+            f"module-default-{name}",
+            {"Bad.java": f"{source}\nclass Bad {{}}"},
+            None,
+            code,
+        )
+    yield Case(
+        "module-default-exports",
+        {
+            "Main.java": """import module jdk.unsupported;
+                import module jdk.internal.jvmstat;
+                class Main {
+                    public static void main(String[] args) {
+                        System.out.println(Unsafe.class.getModule().getName());
+                    }
+                }"""
+        },
+    )
