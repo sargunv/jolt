@@ -1965,3 +1965,185 @@ def conformance():
             None,
             "cyclic.inheritance",
         )
+
+    # Check independent errors separately. A rejection in a later method
+    # would otherwise hide a missed error in an earlier initializer.
+    for name, key, members in [
+        (
+            "interface-no-body",
+            "missing.meth.body.or.decl.abstract",
+            "interface I { private void f(); }",
+        ),
+        (
+            "interface-abstract",
+            "illegal.combination.of.modifiers",
+            "interface I { private abstract void f(); }",
+        ),
+        (
+            "interface-visibility",
+            "override.weaker.access",
+            "interface A { default int f() { return 1; } }\n"
+            "interface B extends A { private int f() { return 2; } }",
+        ),
+        (
+            "private-sam",
+            "bad.functional.intf.anno.1",
+            "@FunctionalInterface interface I { private void f() {} }",
+        ),
+        (
+            "private-sam-call",
+            "prob.found.req",
+            "interface I { private void f() {} }\nI i = () -> {};",
+        ),
+        (
+            "lambda-static-this",
+            "non-static.cant.be.ref",
+            "static Runnable r = () -> System.out.println(this);",
+        ),
+        (
+            "lambda-static-field",
+            "non-static.cant.be.ref",
+            "int x;\nstatic Runnable r = () -> System.out.println(x);",
+        ),
+        (
+            "lambda-init-shadow",
+            "already.defined.in.clinit",
+            "{ int x = 0; java.util.function.IntConsumer c = x -> {}; }",
+        ),
+        (
+            "lambda-init-recursive",
+            "already.defined",
+            "Runnable r = () -> { java.util.function.IntConsumer c = c -> {}; };",
+        ),
+        (
+            "lambda-init-inside-shadow",
+            "already.defined.in.clinit",
+            "{ int x = 0; Runnable r = () -> { int x = 0; }; }",
+        ),
+        ("lambda-object", "prob.found.req", "Object c = () -> {};"),
+        (
+            "init-static-ref",
+            "prob.found.req",
+            "static void f(String x) {}\n"
+            "java.util.function.Consumer<String> c = new Bad()::f;",
+        ),
+        (
+            "init-type-ref",
+            "invalid.mref",
+            "static class Box<T> { static void f(String x) {} }\n"
+            "java.util.function.Consumer<String> c = Box<Integer>::f;",
+        ),
+        (
+            "init-constructor",
+            "prob.found.req",
+            "class Task {}\njava.util.function.Function<Bad, Task> f = Task::new;",
+        ),
+        (
+            "init-parens",
+            "illegal.parenthesized.expression",
+            "String out = (Integer).toString(1);",
+        ),
+        (
+            "switch-break",
+            "break.outside.switch.expression",
+            "int f() { return switch (2) { case 2 -> 42; default -> { break; } }; }",
+        ),
+        (
+            "switch-break-label",
+            "break.outside.switch.expression",
+            """
+            int f() {
+                out: while (true) {
+                    return switch (2) {
+                        case 2 -> 42;
+                        default -> { break out; }
+                    };
+                }
+                return 0;
+            }
+            """,
+        ),
+        ("init-this", "call.must.only.appear.in.ctor", "{ this(); }"),
+        ("init-super", "call.must.only.appear.in.ctor", "{ super(); }"),
+        (
+            "init-receiver",
+            "cant.ref.before.ctor.called",
+            "Bad() { hashCode(); super(); }",
+        ),
+        (
+            "init-super-field-plus",
+            "cant.ref.before.ctor.called",
+            "int n;\nBad() { this.n++; super(); }",
+        ),
+        (
+            "init-super-field-ref",
+            "cant.ref.before.ctor.called",
+            "int n;\nBad() { int m = this.n; super(); }",
+        ),
+        (
+            "init-super-field-dup",
+            "var.might.already.be.assigned",
+            "final int n;\nBad() { this.n = 3; super(); n = 4; }",
+        ),
+    ]:
+        yield invalid("conformance-isolated-" + name, key, members)
+    for jump, error in [
+        ("break", "break.outside.switch.loop"),
+        ("continue", "cont.outside.loop"),
+    ]:
+        yield invalid(
+            f"conformance-isolated-lambda-{jump}",
+            error,
+            f"Runnable go = () -> {{ {jump}; }};",
+        )
+        yield invalid(
+            f"conformance-isolated-lambda-{jump}-loop",
+            "undef.label",
+            "void test() { out: for (;;) { "
+            f"Runnable go = () -> {{ {jump} out; }};"
+            " } }",
+        )
+    for name, expression in [
+        ("sized", "new Row<>[1]"),
+        ("empty", "new Row<>[] {}"),
+        ("inner", "new Row<?>.Entry<>[1]"),
+    ]:
+        yield invalid(
+            "conformance-isolated-array-diamond-" + name,
+            "cannot.create.array.with.diamond",
+            "class Row<K> { class Entry<T> {} }\n"
+            f"Object entries = {expression};",
+        )
+
+    yield program(
+        "conformance-isolated-interface-private-ref",
+        "run.accept(new Task() {});",
+        """
+        interface Task { private void log() { System.out.println(42); } }
+        static java.util.function.Consumer<Task> run = Task::log;
+        """,
+    )
+    yield program(
+        "conformance-isolated-init-wildcard",
+        "System.out.println(new Main().entries.getClass().getComponentType());",
+        """
+        static class Row<K> {}
+        Row<?>[] entries = new Row<?>[1];
+        """,
+    )
+    yield program(
+        "conformance-isolated-init-nested-generic",
+        "System.out.println(new Main().entries.getClass().getComponentType());",
+        """
+        class Row<K> { class Entry<T> {} }
+        Object entries = new Row<?>.Entry<?>[1];
+        """,
+    )
+    yield program(
+        "conformance-isolated-init-super-field",
+        "System.out.println(new Main().n);",
+        """
+        int n;
+        Main() { this.n = 1; super(); }
+        """,
+    )
