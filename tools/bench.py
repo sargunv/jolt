@@ -62,11 +62,16 @@ def main() -> None:
             )
         home = work / "home"
         home.mkdir()
+        isolated = {
+            **os.environ,
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home),
+        }
         clean = work / "formatted"
         shutil.copytree(CORPUS, clean)
         result = subprocess.run(
             [JOLT, "format", "--no-config", clean],
-            env={**os.environ, "HOME": str(home), "XDG_CONFIG_HOME": str(home)},
+            env=isolated,
             check=True,
             text=True,
             stderr=subprocess.PIPE,
@@ -82,17 +87,6 @@ def main() -> None:
             "jolt (dprint)": f"cd {sh(copy)} && dprint fmt --config {sh(work / 'dprint.json')} "
             f"--plugins {sh(PLUGIN)} --incremental=false --skip-stable-format '**/*.java'",
         }
-        if not args.compare:
-            commands["jolt --check (formatted)"] = f"{cli} --check {sh(clean)}"
-            # Include process startup, option parsing and file selection.
-            median_file = sorted(files, key=lambda path: path.stat().st_size)[
-                len(files) // 2
-            ]
-            relative = median_file.relative_to(CORPUS)
-            print(f"Single-file check: {relative}", flush=True)
-            commands["jolt --check (one file)"] = (
-                f"{cli} --check {sh(clean / relative)}"
-            )
         if args.compare:
             file_list = sh(f"@{work / 'files.txt'}")
             commands["google-java-format"] = (
@@ -103,31 +97,34 @@ def main() -> None:
                 f"--ignore-path {sh(work / 'empty')} --log-level silent "
                 f"{sh(f'{copy}/**/*.java')}"
             )
-        hyperfine = [
-            "hyperfine",
+        medians = measure(
+            commands,
+            work,
+            args.runs,
             "--shell=default",
-            "--warmup=1",
-            f"--runs={args.runs}",
-            f"--export-json={work / 'results.json'}",
-        ]
-        for name, command in commands.items():
-            prepare = (
-                ":"
-                if "--check" in command
-                else f"rm -rf {sh(copy)} && cp -R {sh(CORPUS)} {sh(copy)}"
-            )
-            hyperfine += [
-                f"--prepare={prepare}",
-                f"--command-name={name}",
-                command,
+            f"--prepare=rm -rf {sh(copy)} && cp -R {sh(CORPUS)} {sh(copy)}",
+        )
+        if not args.compare:
+            # Shell calibration noise is significant for a single-file run.
+            median_file = sorted(files, key=lambda path: path.stat().st_size)[
+                len(files) // 2
             ]
-        subprocess.run(hyperfine, check=True)
-        results = json.loads((work / "results.json").read_text())["results"]
+            relative = median_file.relative_to(CORPUS)
+            print(f"Single-file check: {relative}", flush=True)
+            check = f"{sh(JOLT)} format --no-config --check"
+            medians.update(
+                measure(
+                    {
+                        "jolt --check (formatted)": f"{check} {sh(clean)}",
+                        "jolt --check (one file)": f"{check} {sh(clean / relative)}",
+                    },
+                    work,
+                    args.runs,
+                    "--shell=none",
+                    env=isolated,
+                )
+            )
 
-    medians = {
-        name: round(result["summary"]["time_wall_clock"]["median"], 4)
-        for name, result in zip(commands, results, strict=True)
-    }
     if not args.compare:
         for name, median in medians.items():
             print(f"{name}: {median} s")
@@ -151,6 +148,31 @@ def main() -> None:
         + "\n"
     )
     print(f"Wrote {OUTPUT.relative_to(ROOT)}")
+
+
+def measure(
+    commands: dict[str, str],
+    work: Path,
+    runs: int,
+    *options: str,
+    env: dict[str, str] | None = None,
+) -> dict[str, float]:
+    output = work / "results.json"
+    args = [
+        "hyperfine",
+        "--warmup=1",
+        f"--runs={runs}",
+        f"--export-json={output}",
+        *options,
+    ]
+    for name, command in commands.items():
+        args += [f"--command-name={name}", command]
+    subprocess.run(args, check=True, env=env)
+    results = json.loads(output.read_text())["results"]
+    return {
+        name: round(result["summary"]["time_wall_clock"]["median"], 4)
+        for name, result in zip(commands, results, strict=True)
+    }
 
 
 def sh(path: object) -> str:
