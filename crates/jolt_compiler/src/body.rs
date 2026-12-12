@@ -1567,7 +1567,7 @@ impl Declaration<'_> {
                 name: holder.clone(),
                 bytes: helper
                     .finish()
-                    .map_err(|e| unsupported(self.header.node, format!("assertion holder: {e}")))?,
+                    .map_err(|e| crate::diagnostic::encoding(self.header.node, e))?,
             });
             let mut code = Code::new();
             code.field(Field::GetStatic, holder, ASSERTIONS_DISABLED, "Z");

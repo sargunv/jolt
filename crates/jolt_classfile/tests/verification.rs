@@ -223,7 +223,7 @@ fn reject(build: impl FnOnce(&mut Code), message: &str) {
     let mut class = class();
     class.method(PUBLIC_STATIC, "m", "()V", Some(code));
     let error = class.finish().unwrap_err();
-    assert!(error.contains(message), "{error}");
+    assert!(error.to_string().contains(message), "{error}");
 }
 
 #[test]

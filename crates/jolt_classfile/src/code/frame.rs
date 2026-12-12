@@ -56,7 +56,9 @@ impl<'a> Frame<'a> {
         {
             return Ok(ty);
         }
-        Err(format!("local {slot} is not initialized as {kind:?}"))
+        Err(crate::Error::Invalid(format!(
+            "local {slot} is not initialized as {kind:?}"
+        )))
     }
 
     fn push(&mut self, ty: Ty<'a>) {
@@ -67,7 +69,9 @@ impl<'a> Frame<'a> {
     fn pop(&mut self, kind: Kind) -> Result<Ty<'a>> {
         let ty = self.stack.pop().ok_or("operand stack underflow")?;
         if ty.kind() != kind {
-            return Err(format!("expected {kind:?} operand, got {ty:?}"));
+            return Err(crate::Error::Invalid(format!(
+                "expected {kind:?} operand, got {ty:?}"
+            )));
         }
         self.depth -= ty.slots();
         Ok(ty)
@@ -600,7 +604,7 @@ impl Code {
                     Insn::Spill | Insn::Restore(..) => flow.spill(self, pc, &mut state),
                     _ => state.step(insn, pc, owner, result),
                 }
-                .map_err(|e| format!("instruction {pc}: {e}"))?;
+                .map_err(|e| crate::Error::Invalid(format!("instruction {pc}: {e}")))?;
                 flow.max_stack = flow.max_stack.max(state.depth);
                 flow.max_locals = flow.max_locals.max(state.locals.len());
                 match insn {

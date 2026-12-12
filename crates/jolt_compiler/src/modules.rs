@@ -353,7 +353,7 @@ impl Named<'_> {
         writer.source_file("module-info.java");
         let bytes = writer
             .finish()
-            .map_err(|e| unsupported(at, format!("module descriptor: {e}")))?;
+            .map_err(|e| crate::diagnostic::encoding(at, e))?;
         Ok(ClassFile {
             name: "module-info".into(),
             bytes,

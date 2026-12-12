@@ -20,7 +20,59 @@ pub use code::{
 pub use module::{Exports, Module, Provides, Requires};
 use pool::Pool;
 
-type Result<T> = std::result::Result<T, String>;
+type Result<T> = std::result::Result<T, Error>;
+
+/// Encoding limits are part of the class file contract (JVMS §4.11).
+/// Keep them distinct from invalid instructions supplied to the writer.
+#[derive(Debug)]
+pub enum Error {
+    Limit {
+        reason: &'static str,
+        method: Option<Box<(String, String)>>,
+    },
+    Invalid(String),
+}
+
+impl Error {
+    fn limit(reason: &'static str) -> Self {
+        Self::Limit {
+            reason,
+            method: None,
+        }
+    }
+
+    fn in_method(self, name: &str, descriptor: &str) -> Self {
+        match self {
+            Self::Limit { reason, .. } => Self::Limit {
+                reason,
+                method: Some(Box::new((name.into(), descriptor.into()))),
+            },
+            Self::Invalid(message) => Self::Invalid(format!("{name}{descriptor}: {message}")),
+        }
+    }
+}
+
+impl From<&str> for Error {
+    fn from(value: &str) -> Self {
+        Self::Invalid(value.into())
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(message) => f.write_str(message),
+            Self::Limit { reason, method } => {
+                if let Some(key) = method {
+                    write!(f, "{}{}: ", key.0, key.1)?;
+                }
+                write!(f, "class file limit exceeded: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {}
 
 /// A value representable by one constant load or a field's `ConstantValue`.
 #[derive(Debug, Clone)]
@@ -46,7 +98,7 @@ pub struct Class {
     methods: Members,
     attributes: Members,
     sealed: bool,
-    error: Option<String>,
+    error: Option<Error>,
 }
 
 #[derive(Default)]
@@ -63,8 +115,8 @@ fn u4(out: &mut Vec<u8>, n: u32) {
     out.extend(n.to_be_bytes());
 }
 
-fn count(n: usize, what: &str) -> Result<u16> {
-    u16::try_from(n).map_err(|_| format!("class file limit exceeded: {what}"))
+fn count(n: usize, what: &'static str) -> Result<u16> {
+    u16::try_from(n).map_err(|_| Error::limit(what))
 }
 
 impl Members {
@@ -126,7 +178,7 @@ impl Class {
         self.attributes.count += 1;
         u2(&mut self.attributes.bytes, self.pool.utf8(name));
         let Ok(length) = u32::try_from(words.len() * 2) else {
-            self.error = Some("class attribute too large".into());
+            self.error = Some(Error::limit("class attribute too large"));
             return;
         };
         u4(&mut self.attributes.bytes, length);
@@ -160,7 +212,7 @@ impl Class {
             return;
         }
         let Ok(size) = u16::try_from(members.len()) else {
-            self.error = Some("too many nested types".into());
+            self.error = Some(Error::limit("too many nested types"));
             return;
         };
         let host_id = self.pool.class(host);
@@ -205,7 +257,7 @@ impl Class {
             return;
         }
         let Ok(size) = u16::try_from(names.len()) else {
-            self.error = Some("too many permitted subclasses".into());
+            self.error = Some(Error::limit("too many permitted subclasses"));
             return;
         };
         self.sealed = true;
@@ -268,7 +320,7 @@ impl Class {
             return;
         }
         if let Err(error) = code::types::field(descriptor, value.as_ref()) {
-            self.error = Some(format!("{name}: {error}"));
+            self.error = Some(Error::Invalid(format!("{name}: {error}")));
             return;
         }
         self.fields.header(
@@ -320,9 +372,9 @@ impl Class {
             return;
         }
         if body.is_some() != (flags & (access::NATIVE | access::ABSTRACT) == 0) {
-            self.error = Some(format!(
+            self.error = Some(Error::Invalid(format!(
                 "{name}{descriptor}: incorrect presence of Code attribute"
-            ));
+            )));
             return;
         }
         let parameters = &metadata.method_parameters;
@@ -346,7 +398,7 @@ impl Class {
         if !parameters.is_empty() {
             let out = &mut self.methods.bytes;
             let Ok(n) = u8::try_from(parameters.len()) else {
-                self.error = Some("too many method parameters".into());
+                self.error = Some(Error::limit("too many method parameters"));
                 return;
             };
             u2(out, self.pool.utf8("MethodParameters"));
@@ -359,7 +411,7 @@ impl Class {
         }
         if !exceptions.is_empty() {
             let Ok(n) = u16::try_from(exceptions.len()) else {
-                self.error = Some("too many declared exceptions".into());
+                self.error = Some(Error::limit("too many declared exceptions"));
                 return;
             };
             let out = &mut self.methods.bytes;
@@ -380,7 +432,7 @@ impl Class {
                 descriptor,
             )
         {
-            self.error = Some(format!("{name}{descriptor}: {error}"));
+            self.error = Some(error.in_method(name, descriptor));
         }
     }
 

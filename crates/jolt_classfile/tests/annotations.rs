@@ -1,7 +1,7 @@
 //! JVMS §4.7.16.1 `element_value` tag and length constraints.
 use jolt_classfile::{Annotation, Annotations, Class, Constant, ElementValue, access};
 
-fn encode(value: ElementValue) -> Result<Vec<u8>, String> {
+fn encode(value: ElementValue) -> Result<Vec<u8>, jolt_classfile::Error> {
     let mut class = Class::new(access::PUBLIC | access::SUPER, "Sample", "java/lang/Object");
     class.annotations(&Annotations {
         visible: vec![Annotation {

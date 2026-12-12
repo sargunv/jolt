@@ -4,7 +4,7 @@ use std::{fmt, path::PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagnosticKind {
-    /// A source error, including unresolved symbols.
+    /// A source error, including unresolved symbols or a JVM encoding limit.
     Error,
     /// An unimplemented feature or a compiler resource limit.
     Unsupported,
@@ -53,6 +53,15 @@ impl From<Diagnostic> for Error {
             offset: d.offset,
             kind: d.kind,
             message: d.message,
+        }
+    }
+}
+
+pub(super) fn encoding(at: super::Node<'_>, failure: jolt_classfile::Error) -> Error {
+    match failure {
+        jolt_classfile::Error::Limit { .. } => super::error(at, failure.to_string()),
+        jolt_classfile::Error::Invalid(reason) => {
+            super::unsupported(at, format!("class file generation: {reason}"))
         }
     }
 }

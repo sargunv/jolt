@@ -148,6 +148,6 @@ pub(super) fn signature(text: &str, receiver: bool) -> Result<Signature<'_>> {
     Ok(Signature {
         args: params,
         result,
-        slots: u8::try_from(slots).map_err(|_| "too many method arguments")?,
+        slots: u8::try_from(slots).map_err(|_| crate::Error::limit("too many method arguments"))?,
     })
 }

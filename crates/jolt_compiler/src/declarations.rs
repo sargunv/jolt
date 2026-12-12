@@ -1615,9 +1615,19 @@ impl Lowered<'_, '_> {
         };
         decl.emit_nest(symbols, members, &mut out);
         let at = decl.header.node;
-        let bytes = out
-            .finish()
-            .map_err(|e| unsupported(at, format!("class file generation: {e}")))?;
+        let bytes = out.finish().map_err(|e| {
+            let location = match &e {
+                jolt_classfile::Error::Limit {
+                    method: Some(key), ..
+                } => decl
+                    .methods
+                    .iter()
+                    .find(|m| m.member.name == key.0 && m.member.descriptor == key.1)
+                    .map_or(at, |m| m.node),
+                _ => at,
+            };
+            crate::diagnostic::encoding(location, e)
+        })?;
         Ok(ClassFile {
             name: decl.name.clone(),
             bytes,

@@ -190,7 +190,7 @@ impl Pool {
 
     pub(super) fn write(self, out: &mut Vec<u8>) -> Result<()> {
         if self.overflow {
-            return Err("class file limit exceeded: UTF-8 constant exceeds 65535 bytes".into());
+            return Err(crate::Error::limit("UTF-8 constant exceeds 65535 bytes"));
         }
         u2(
             out,

@@ -4,6 +4,26 @@ from cases import Case
 
 
 def adversarial():
+    # JVMS §4.11. A method limit belongs to the matching overload, while
+    # the constant pool is shared by the entire class.
+    yield Case(
+        "encoding-code",
+        {
+            "Bad.java": "class Bad {\n"
+            "    void run() {}\n"
+            "    void run(int x) { int[] values = {"
+            + "x," * 12000
+            + "}; }\n}\n"
+        },
+        None,
+        "limit.code",
+    )
+    yield Case(
+        "encoding-name",
+        {"Bad.java": "class Bad {\n    int " + "x" * 65536 + ";\n}\n"},
+        None,
+        "limit.string.overflow",
+    )
     # JLS §§8.1–8.4 and 9.3–9.4. Interface members acquire implicit flags,
     # so checking the written modifiers alone misses illegal combinations.
     for name, code, source in [
