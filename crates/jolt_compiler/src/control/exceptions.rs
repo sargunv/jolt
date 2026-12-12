@@ -284,7 +284,7 @@ impl Symbols<'_> {
         Ok(thrown)
     }
 
-    fn intersect_throws(
+    pub(crate) fn intersect_throws(
         &mut self,
         thrown: &[Ty],
         allowed: &[Ty],

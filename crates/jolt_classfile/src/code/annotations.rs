@@ -11,6 +11,23 @@ pub(super) struct Sites {
     open: Vec<(u16, TypeAnnotation)>,
 }
 
+impl Sites {
+    pub(super) fn local_slots(&mut self) -> impl Iterator<Item = &mut u16> {
+        fn local(t: &mut TypeAnnotation) -> Option<&mut u16> {
+            match &mut t.target {
+                Target::Local(slot) | Target::Resource(slot) => Some(slot),
+                _ => None,
+            }
+        }
+        let closed = self.entries.iter_mut().filter_map(|(_, t)| local(t));
+        let open = self
+            .open
+            .iter_mut()
+            .flat_map(|(slot, t)| std::iter::once(slot).chain(local(t)));
+        closed.chain(open)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Location {
     Instruction(usize),
@@ -39,7 +56,7 @@ impl Code {
                 | Target::MethodReference
                 | Target::ConstructorReferenceArgument(_)
                 | Target::MethodReferenceArgument(_)
-                | Target::Cast
+                | Target::Cast(_)
                 | Target::ConstructorArgument(_)
                 | Target::MethodArgument(_) => Location::Instruction(self.insns.len()),
                 _ => {

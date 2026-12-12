@@ -184,7 +184,7 @@ pub(super) fn initialize(b: &mut Body<'_, '_, '_>) -> Result<()> {
         b.code.string(name);
         b.code.int(i);
         if let Some(body) = value.body() {
-            constant_body(b, value, body, target)?;
+            constant_body(b, value, body, &target)?;
         } else {
             b.construct(owner, value.arguments(), value.syntax())?;
         }
@@ -200,7 +200,7 @@ fn constant_body<'s>(
     b: &mut Body<'s, '_, '_>,
     value: j::EnumConstant<'s>,
     body: j::ClassBody<'s>,
-    name: String,
+    name: &str,
 ) -> Result<()> {
     let at = value.syntax();
     let owner = &b.class.name;
@@ -215,8 +215,8 @@ fn constant_body<'s>(
     parent.descriptor = descriptor(&parent.descriptor);
     b.code.append(arguments);
     b.code
-        .invoke(Invoke::Special, &name, "<init>", &parent.descriptor);
-    let (mut decl, class) =
+        .invoke(Invoke::Special, name, "<init>", &parent.descriptor);
+    let (mut classes, class) =
         b.enter_anonymous(at, body, name, &Ty::Class(owner.clone()), a::ENUM)?;
     let mut ctor = Method::new(
         at,
@@ -226,12 +226,11 @@ fn constant_body<'s>(
         Implementation::Anonymous,
     );
     ctor.member.descriptor.clone_from(&parent.descriptor);
-    decl.anonymous = Some(Enclosing {
+    classes[0].anonymous = Some(Enclosing {
         owner: owner.clone(),
         parent,
         diamond: false,
-        method: None,
         finals: Finals::default(),
     });
-    b.finish_anonymous(decl, class, ctor)
+    b.finish_anonymous(classes, class, ctor)
 }

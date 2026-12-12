@@ -83,6 +83,9 @@ impl<'s> Body<'s, '_, '_> {
             return Ok(ty);
         }
         match expr {
+            E::LambdaExpression(_) | E::MethodReferenceExpression(_) => {
+                Err(error(at, "functional expression requires a target type"))
+            }
             E::SwitchExpression(s) => self.switch_expr(s, SwitchResult::Standalone),
             E::LiteralExpression(lit) => self.literal(lit, false),
             E::ClassLiteralExpression(literal) => self.class_object(literal),
@@ -160,8 +163,11 @@ impl<'s> Body<'s, '_, '_> {
         use j::Expression as E;
         let at = c.syntax();
         let ty = c.r#type().at(at)?;
-        let target = self.symbols.ty(self.class.unit, ty)?;
         let operand = c.expression().at(at)?;
+        if let j::Type::IntersectionType(bounds) = ty {
+            return self.intersection_cast(bounds, operand, at);
+        }
+        let target = self.symbols.ty(self.class.unit, ty)?;
         if functional_operand(operand) {
             // A cast supplies a target to a lambda or method reference
             // directly. A conditional in a casting context is standalone.
@@ -183,7 +189,7 @@ impl<'s> Body<'s, '_, '_> {
             // no checkcast for the annotated type, so mark the first use
             // of the converted value, as javac does for numeric casts.
             if from.kind() == Kind::Ref && target.kind() == Kind::Ref {
-                self.annotate_type(at, ty, TypeTarget::Cast)?;
+                self.annotate_type(at, ty, TypeTarget::Cast(0))?;
                 // null is assignment-compatible with every reference. Keep
                 // its annotated downcast from Object as an instruction.
                 if from == Ty::Null
@@ -199,7 +205,7 @@ impl<'s> Body<'s, '_, '_> {
             }
             self.cast(&from, &target, at)?;
         }
-        self.annotate_type(at, ty, TypeTarget::Cast)?;
+        self.annotate_type(at, ty, TypeTarget::Cast(0))?;
         Ok(target)
     }
 
@@ -219,7 +225,7 @@ impl<'s> Body<'s, '_, '_> {
         Ok(Ty::Boolean)
     }
 
-    fn check_catch_cast(
+    pub(super) fn check_catch_cast(
         &mut self,
         mut operand: j::Expression<'s>,
         target: &Ty,
@@ -940,6 +946,12 @@ impl<'s> Body<'s, '_, '_> {
                 {
                     // Only initializers run immediately at the allocation site.
                     enclosing.finals.read(&r.member.name, at)?;
+                    self.symbols
+                        .local_types
+                        .final_reads
+                        .entry(self.class.header.node.id())
+                        .or_default()
+                        .push((r.member.name.clone(), at.id()));
                 }
                 if retain && !is_static {
                     self.code.emit(Op::Dup);

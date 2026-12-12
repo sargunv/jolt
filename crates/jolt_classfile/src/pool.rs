@@ -129,32 +129,14 @@ impl Pool {
         self.intern(Item::Two(12, name, descriptor))
     }
 
-    fn handle(&mut self, kind: Invoke, owner: &str, name: &str, descriptor: &str) -> u16 {
-        let (reference, tag) = match kind {
-            Invoke::Virtual => (5, 10),
-            Invoke::Static => (6, 10),
-            Invoke::StaticInterface => (6, 11),
-            Invoke::Special if name == "<init>" => (8, 10),
-            Invoke::Special => (7, 10),
-            Invoke::SpecialInterface => (7, 11),
-            Invoke::Interface => (9, 11),
-        };
-        let member = self.member(tag, owner, name, descriptor);
-        self.intern(Item::Handle(reference, member))
-    }
-
     pub(super) fn dynamic(
         &mut self,
         name: &str,
         descriptor: &str,
         bootstrap: &Bootstrap,
     ) -> Result<u16> {
-        let method = self.handle(
-            Invoke::Static,
-            &bootstrap.owner,
-            &bootstrap.name,
-            &bootstrap.descriptor,
-        );
+        let member = self.member(10, &bootstrap.owner, &bootstrap.name, &bootstrap.descriptor);
+        let method = self.intern(Item::Handle(6, member));
         if self.bootstraps.is_empty() {
             self.bootstraps.push(0);
         }
@@ -167,6 +149,7 @@ impl Pool {
         ]);
         for arg in &bootstrap.arguments {
             let id = match arg {
+                BootstrapArg::Int(value) => self.constant(&Constant::Int(*value)),
                 BootstrapArg::Class(name) => self.class(name),
                 BootstrapArg::String(text) => {
                     let utf8 = self.utf8(text);
@@ -184,12 +167,16 @@ impl Pool {
                     let text = self.utf8(signature);
                     self.intern(Item::One(16, text))
                 }
-                BootstrapArg::Method {
-                    kind,
-                    owner,
-                    name,
-                    descriptor,
-                } => self.handle(*kind, owner, name, descriptor),
+                BootstrapArg::Method(handle) => {
+                    let tag = match handle.kind {
+                        Invoke::StaticInterface | Invoke::SpecialInterface | Invoke::Interface => {
+                            11
+                        }
+                        _ => 10,
+                    };
+                    let member = self.member(tag, &handle.owner, &handle.name, &handle.descriptor);
+                    self.intern(Item::Handle(handle.reference_kind(), member))
+                }
             };
             self.bootstraps.push(id);
         }

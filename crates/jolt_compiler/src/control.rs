@@ -28,6 +28,7 @@ pub(super) struct Control<'s> {
     cleanups: Vec<Vec<Pending>>,
     exceptions: Option<Effects<'s>>,
     pub(super) lambda_throws: Vec<Ty>,
+    pub(super) lambda_result: Option<Ty>,
     pub(super) catches: Vec<Catch<'s>>,
     protected: Vec<Vec<Assignment>>,
     pub(super) loop_writes: Vec<Vec<Option<jolt_syntax::TextSize>>>,
@@ -309,6 +310,14 @@ impl<'s> Body<'s, '_, '_> {
         match (r.expression(), &self.method.ret) {
             (None, Ty::Void) => (),
             (None, _) | (_, Ty::Void) => return Err(error(at, "incompatible return value")),
+            (Some(expr), _)
+                if matches!(
+                    self.method.body,
+                    crate::declarations::Implementation::Lambda(_)
+                ) =>
+            {
+                self.lambda_return(expr)?;
+            }
             (Some(expr), ret) => self.expect(expr, ret)?,
         }
         // A finally block may still initialize blank final fields, or

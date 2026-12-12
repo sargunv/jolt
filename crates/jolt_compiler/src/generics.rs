@@ -12,7 +12,9 @@ use jolt_classfile::Kind;
 use jolt_classpath::Member;
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
+
+mod lub;
 
 impl Ty {
     pub(super) fn signature(&self) -> String {
@@ -125,13 +127,72 @@ impl Ty {
 
 type Variables<'a> = Vec<(&'a str, Vec<Ty>)>;
 
-/// A capture has a fresh identity at every use, even for two reads of
-/// the same receiver (JLS §5.1.10). Only lower-bounded captures need
-/// extra storage. Their erasure governs reads and the lower bound writes.
+/// A wildcard capture is fresh at each use (§5.1.10). An intersection
+/// has the same identity wherever its ordered bounds recur. Both
+/// erase to one class or interface at the bytecode boundary.
 #[derive(Default)]
 pub(super) struct Captures {
     next: usize,
     pub lower_bounds: HashMap<String, Ty>,
+    intersections: HashMap<String, Arc<[Ty]>>,
+    wildcard_bounds: HashMap<String, Arc<[Ty]>>,
+    names: HashMap<Arc<[Ty]>, String>,
+}
+
+impl Captures {
+    // An unknown subtype of A & B can be read as either bound. It cannot
+    // be assigned an arbitrary value that happens to implement both.
+    fn read_bounds(&self, name: &str) -> Option<&Arc<[Ty]>> {
+        self.intersections
+            .get(name)
+            .or_else(|| self.wildcard_bounds.get(name))
+    }
+
+    fn fresh(&mut self) -> String {
+        let name = format!("capture#{}", self.next);
+        self.next += 1;
+        name
+    }
+}
+
+impl Symbols<'_> {
+    /// Intern nonempty, ordered class and interface bounds. The first
+    /// bound determines the erasure (JLS §4.6).
+    pub(super) fn intersection(&mut self, mut bounds: Vec<Ty>) -> Ty {
+        if bounds.len() == 1 {
+            return bounds.remove(0);
+        }
+        let erasure = bounds[0]
+            .class_name()
+            .expect("named intersection bound")
+            .to_owned();
+        let name = if let Some(name) = self.captures.names.get(bounds.as_slice()) {
+            name.clone()
+        } else {
+            let name = self.captures.fresh();
+            let bounds: Arc<[Ty]> = bounds.into();
+            self.captures
+                .names
+                .insert(Arc::clone(&bounds), name.clone());
+            self.captures.intersections.insert(name.clone(), bounds);
+            name
+        };
+        Ty::Variable(name, erasure)
+    }
+
+    pub(super) fn read_bounds(&self, ty: &Ty) -> Option<Arc<[Ty]>> {
+        let Ty::Variable(name, _) = ty else {
+            return None;
+        };
+        self.captures.read_bounds(name).cloned()
+    }
+
+    pub(super) fn intersection_bounds(&self, ty: &Ty) -> Option<Arc<[Ty]>> {
+        let Ty::Variable(name, _) = ty else {
+            return None;
+        };
+        self.captures.intersections.get(name).cloned()
+    }
 }
 
 pub(super) struct LocalScope {
@@ -150,9 +211,14 @@ struct Signature<'a> {
 #[derive(PartialEq, Eq)]
 enum ReadMode {
     Infer,
-    Constraints(Vec<(String, Ty)>),
+    Constraints {
+        upper: Vec<(String, Ty)>,
+        lower: Vec<(String, Ty)>,
+    },
     Closed,
-    Ground { dependent: bool },
+    Ground {
+        dependent: bool,
+    },
 }
 
 impl<'a> Signature<'a> {
@@ -264,8 +330,16 @@ impl<'a> Signature<'a> {
         let (tag, rest) = self.rest.split_at_checked(1)?;
         self.rest = rest;
         let hint = match (&mut self.mode, tag, hint) {
-            (ReadMode::Constraints(_), "+", _) => None,
-            (ReadMode::Constraints(upper), "-", Some(arg)) if self.rest.starts_with('T') => {
+            (ReadMode::Constraints { lower, .. }, "+", arg) => {
+                if let Some(arg) = arg
+                    && let Some((name, _)) =
+                        self.rest.strip_prefix('T').and_then(|s| s.split_once(';'))
+                {
+                    lower.push((name.into(), arg.clone().read_type()));
+                }
+                None
+            }
+            (ReadMode::Constraints { upper, .. }, "-", Some(arg)) if self.rest.starts_with('T') => {
                 let (name, _) = self.rest[1..].split_once(';')?;
                 upper.push((name.into(), arg.clone()));
                 None
@@ -782,6 +856,7 @@ impl Symbols<'_> {
     ) -> Result<Ty> {
         let mut args = vec![];
         let sig = self.get(owner, at)?.signature.as_deref().at(at)?;
+        let mut intersections = vec![];
         for ((name, bounds), constraint) in Signature::new(sig)
             .declarations()
             .at(at)?
@@ -792,10 +867,16 @@ impl Symbols<'_> {
                 constraint.clone()
             } else if let Some(actual) = bindings.get(name) {
                 actual.clone()
+            } else if bounds.len() > 1 && bounds.iter().all(|b| b.class_name().is_some()) {
+                intersections.push((args.len(), bounds));
+                Ty::Wildcard
             } else {
                 bounds.into_iter().next().at(at)?
             };
             args.push(ty);
+        }
+        for (index, bounds) in intersections {
+            args[index] = self.intersection(bounds);
         }
         let ty = Ty::Applied(owner.into(), args);
         self.validate_arguments(&ty, at)?;
@@ -805,7 +886,11 @@ impl Symbols<'_> {
     /// Source-only edges end at a static boundary. Keep non-generic
     /// intermediates in signatures such as `Outer<T>.Middle.Leaf<U>`.
     pub(super) fn implicit_owner(&self, name: &str) -> Option<Ty> {
-        if self.local_types.get(name).is_some_and(|c| !c.member) {
+        if self
+            .local_types
+            .get(name)
+            .is_some_and(|c| !c.member && !c.simple.is_empty())
+        {
             return None;
         }
         let outer = self.source.get(name)?.enclosing_class.as_ref()?;
@@ -886,6 +971,11 @@ impl Symbols<'_> {
         let failed = || unsupported(at, "generic method signature");
         let mut variables = reader.declarations().ok_or_else(failed)?;
         for (_, bounds) in &mut variables {
+            // An intersection can itself become the target type. Erasing
+            // Consumer<String> here would turn its input into Object.
+            if bounds.len() > 1 {
+                continue;
+            }
             for bound in bounds {
                 if let Ty::Applied(name, _) = bound {
                     *bound = Ty::Class(std::mem::take(name));
@@ -961,6 +1051,16 @@ impl Symbols<'_> {
         self.incorporate_bounds(&mut reader, &variables, sig, at)?;
         for (name, bounds) in variables {
             let bounds_len = bounds.len();
+            if site.functional && bounds_len > 1 && reader.rest.starts_with(&format!("T{name};")) {
+                if bounds.iter().any(|bound| bound.class_name().is_none()) {
+                    return Err(unsupported(at, "unnamed functional intersection bound"));
+                }
+                reader
+                    .bindings
+                    .entry(name.to_owned())
+                    .or_insert_with(|| self.intersection(bounds));
+                continue;
+            }
             if let Some(first) = bounds.into_iter().next() {
                 // A poly argument may still supply checked exception
                 // constraints (JLS §18.2.5). Keep this upper bound open.
@@ -1187,22 +1287,41 @@ impl Symbols<'_> {
             .into_iter()
             .map(|(_, bounds)| bounds)
             .collect();
-        for (argument, bounds) in args.iter_mut().zip(params) {
-            // Preserve structured upper bounds that a nominal erasure alone
-            // cannot represent, such as Class<? extends Enum<?>>.
-            let erasure = match argument {
-                Ty::Wildcard | Ty::Super(_) => bounds
-                    .first()
-                    .and_then(Ty::class_name)
-                    .unwrap_or("java/lang/Object"),
-                Ty::Extends(upper) if matches!(**upper, Ty::Class(_)) => {
-                    upper.class_name().at(at)?
+        for (argument, mut bounds) in args.iter_mut().zip(params) {
+            // ? extends U has upper bound glb(U, declared bounds). Retain
+            // the extra interfaces without making the capture writable.
+            match argument {
+                Ty::Wildcard | Ty::Super(_) => {}
+                Ty::Extends(upper) => {
+                    // Substitution can produce ? extends (? extends U).
+                    let mut upper = upper.as_ref();
+                    while let Ty::Extends(inner) = upper {
+                        upper = inner;
+                    }
+                    if upper.class_name().is_none()
+                        || !matches!(upper, Ty::Class(_))
+                            && bounds
+                                .iter()
+                                .all(|b| b.class_name() == Some("java/lang/Object"))
+                    {
+                        continue;
+                    }
+                    bounds.retain(|b| b.class_name() != Some("java/lang/Object") && b != upper);
+                    bounds.insert(0, upper.clone());
                 }
                 _ => continue,
             }
-            .to_owned();
-            let name = format!("capture#{}", self.captures.next);
-            self.captures.next += 1;
+            let erasure = bounds
+                .first()
+                .and_then(Ty::class_name)
+                .unwrap_or("java/lang/Object")
+                .to_owned();
+            let name = self.captures.fresh();
+            if bounds.len() > 1 && bounds.iter().all(|b| b.class_name().is_some()) {
+                self.captures
+                    .wildcard_bounds
+                    .insert(name.clone(), bounds.into());
+            }
             if let Ty::Super(lower) = argument {
                 self.captures
                     .lower_bounds
@@ -1246,15 +1365,16 @@ impl Symbols<'_> {
         args: &[Ty],
         at: Node<'_>,
     ) -> Result<()> {
-        if !reader
-            .rest
-            .split_once(')')
-            .is_some_and(|(params, _)| params.contains('<'))
-        {
+        if !reader.rest.split_once(')').is_some_and(|(params, _)| {
+            params.contains('<') || (args.len() > 1 && params.matches('T').nth(1).is_some())
+        }) {
             return Ok(());
         }
         let mut input = Signature::new(reader.rest);
-        input.mode = ReadMode::Constraints(Vec::new());
+        input.mode = ReadMode::Constraints {
+            upper: Vec::new(),
+            lower: Vec::new(),
+        };
         let mut direct = Vec::new();
         for arg in args {
             let mut formal = input.rest;
@@ -1288,17 +1408,27 @@ impl Symbols<'_> {
             };
             input.read(hint, 0).at(at)?;
         }
-        // Equality fixes T first. The lower bound from T or T[] comes
-        // next, before the upper bound from Comparator<? super T>.
-        for (name, arg) in direct {
-            if !reader.bindings.contains_key(name) {
-                input
-                    .bindings
-                    .entry(name.into())
-                    .or_insert_with(|| arg.clone());
+        // Equality fixes T first. Otherwise all lower bounds must
+        // fit T simultaneously, before applying '? super T' constraints.
+        if let ReadMode::Constraints { upper, lower } = input.mode {
+            let mut inferred = HashMap::new();
+            for (name, arg) in direct
+                .into_iter()
+                .chain(lower.iter().map(|(n, t)| (n.as_str(), t)))
+            {
+                if reader.bindings.contains_key(name) || input.bindings.contains_key(name) {
+                    continue;
+                }
+                let ty = if let Some(previous) = inferred.remove(name) {
+                    self.join_reference(&previous, arg, at)?
+                } else {
+                    arg.clone()
+                };
+                inferred.insert(name, ty);
             }
-        }
-        if let ReadMode::Constraints(upper) = input.mode {
+            input
+                .bindings
+                .extend(inferred.into_iter().map(|(n, t)| (n.to_owned(), t)));
             let mut candidates = HashMap::new();
             for (name, ty) in upper {
                 if input.bindings.contains_key(&name) {
@@ -1494,6 +1624,10 @@ impl Symbols<'_> {
                     name.to_owned(),
                     Ty::Class("java/lang/RuntimeException".into()),
                 );
+            } else if bounds.len() > 1 && bounds.iter().all(|b| b.class_name().is_some()) {
+                reader
+                    .bindings
+                    .insert(name.to_owned(), self.intersection(bounds));
             } else if let Some(first) = bounds.into_iter().next() {
                 reader.bindings.insert(name.to_owned(), first);
             }
@@ -1855,10 +1989,13 @@ impl Symbols<'_> {
         owner: &str,
         at: Node<'_>,
     ) -> Result<Vec<Ty>> {
-        if target.class_name() == Some(owner) {
+        let mut stack = if let Some(bounds) = self.read_bounds(target) {
+            bounds.to_vec()
+        } else if target.class_name() == Some(owner) {
             return Ok(target.arguments().to_vec());
-        }
-        let mut stack = vec![target.clone()];
+        } else {
+            vec![target.clone()]
+        };
         let mut seen = std::collections::HashSet::new();
         let mut budget = 4096_usize;
         while let Some(ty) = stack.pop() {
@@ -2220,6 +2357,9 @@ impl Symbols<'_> {
         name: &str,
         at: Node<'_>,
     ) -> Result<Vec<Ty>> {
+        if let Some(bounds) = self.captures.read_bounds(name) {
+            return Ok(bounds[0].arguments().to_vec());
+        }
         let Some(list) = variable(name, at).and_then(j::TypeParameter::bounds) else {
             return Ok(vec![]);
         };
@@ -2239,11 +2379,22 @@ impl Symbols<'_> {
         method: &str,
         at: Node<'_>,
     ) -> Result<Option<Ty>> {
-        let Some(list) = variable(variable_name, at).and_then(j::TypeParameter::bounds) else {
-            return Ok(None);
-        };
-        let Some(j::TypeBound::IntersectionType(intersection)) = list.bounds() else {
-            return Ok(None);
+        let secondary = if let Some(bounds) = self.captures.read_bounds(variable_name) {
+            bounds[1..].to_vec()
+        } else {
+            let Some(list) = variable(variable_name, at).and_then(j::TypeParameter::bounds) else {
+                return Ok(None);
+            };
+            let Some(j::TypeBound::IntersectionType(intersection)) = list.bounds() else {
+                return Ok(None);
+            };
+            intersection
+                .remaining_types()
+                .at(at)?
+                .elements()
+                .filter_map(item)
+                .map(|bound| self.ty(unit, bound))
+                .collect::<Result<Vec<_>>>()?
         };
         let declares = |class: &jolt_classpath::Class| {
             class.methods.iter().any(|m| {
@@ -2256,13 +2407,7 @@ impl Symbols<'_> {
             return Ok(None);
         }
         let mut receiver = None;
-        for bound in intersection
-            .remaining_types()
-            .at(at)?
-            .elements()
-            .filter_map(item)
-        {
-            let ty = self.ty(unit, bound)?;
+        for ty in secondary {
             if !self.hierarchy(ty.class_name().at(at)?, at, declares)? {
                 continue;
             }
@@ -2271,7 +2416,8 @@ impl Symbols<'_> {
                     continue;
                 }
                 if !self.assignable(&ty, previous, at)? {
-                    return Err(unsupported(at, "overload across intersection bounds"));
+                    receiver = Some(self.intersection_receiver(previous, &ty, method, at)?);
+                    continue;
                 }
             }
             receiver = Some(ty);

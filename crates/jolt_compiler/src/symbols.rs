@@ -570,6 +570,12 @@ impl Symbols<'_> {
         if raw && qualifier.is_some() {
             return Err(error(at, "missing inner type arguments"));
         }
+        if !raw
+            && qualifier.is_none()
+            && let Some(outer_ty) = self.local_member_owner(member, &outer, at)
+        {
+            return Ok(ty.with_owner(outer_ty));
+        }
         let generic = self.raw_receiver(&outer, &[], at)?;
         if !generic && qualifier.is_none() && self.implicit_owner(&outer).is_none() {
             return Ok(ty);
@@ -739,9 +745,31 @@ impl Symbols<'_> {
     /// Unchecked conversion from a raw class to a parameterized class is
     /// allowed in an assignment. Wildcard containment requires a genuine
     /// subtype, even for the erased receiver of Object.getClass (§4.5.1).
-    fn widening(&mut self, from: &Ty, to: &Ty, at: Node<'_>, unchecked: bool) -> Result<bool> {
+    pub(super) fn widening(
+        &mut self,
+        from: &Ty,
+        to: &Ty,
+        at: Node<'_>,
+        unchecked: bool,
+    ) -> Result<bool> {
         if from.widens_to(to) {
             return Ok(true);
+        }
+        if let Some(bounds) = self.intersection_bounds(to) {
+            for bound in bounds.iter() {
+                if !self.widening(from, bound, at, unchecked)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        if let Some(bounds) = self.read_bounds(from) {
+            for bound in bounds.iter() {
+                if self.widening(bound, to, at, unchecked)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
         }
         if let Ty::Variable(name, _) = to
             && let Some(lower) = self.captures.lower_bounds.get(name).cloned()
@@ -802,37 +830,7 @@ impl Symbols<'_> {
                 if args.len() != to.arguments().len() {
                     return Ok(false);
                 }
-                let mut bounds = None;
-                for (index, (actual, required)) in args.iter().zip(to.arguments()).enumerate() {
-                    if self.contains_argument(actual, required, at)? {
-                        continue;
-                    }
-                    let Ty::Extends(upper) = required else {
-                        return Ok(false);
-                    };
-                    if !matches!(actual, Ty::Wildcard | Ty::Super(_) | Ty::Extends(_)) {
-                        return Ok(false);
-                    }
-                    if bounds.is_none() {
-                        bounds = Some(self.wildcard_bounds(from, t, at)?);
-                    }
-                    let mut fits = false;
-                    for bound in bounds
-                        .as_ref()
-                        .and_then(|b| b.get(index))
-                        .into_iter()
-                        .flatten()
-                    {
-                        if self.widening(bound, upper, at, false)? {
-                            fits = true;
-                            break;
-                        }
-                    }
-                    if !fits {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
+                self.arguments_contained(from, &args, to, at)
             }
             (Ty::Extends(upper), _) => self.widening(upper, to, at, unchecked),
             (_, Ty::Super(lower)) => self.widening(from, lower, at, unchecked),
@@ -845,6 +843,46 @@ impl Symbols<'_> {
             )),
             _ => Ok(false),
         }
+    }
+
+    fn arguments_contained(
+        &mut self,
+        from: &Ty,
+        args: &[Ty],
+        to: &Ty,
+        at: Node<'_>,
+    ) -> Result<bool> {
+        let mut bounds = None;
+        for (index, (actual, required)) in args.iter().zip(to.arguments()).enumerate() {
+            if self.contains_argument(actual, required, at)? {
+                continue;
+            }
+            let Ty::Extends(upper) = required else {
+                return Ok(false);
+            };
+            if !matches!(actual, Ty::Wildcard | Ty::Super(_) | Ty::Extends(_)) {
+                return Ok(false);
+            }
+            if bounds.is_none() {
+                bounds = Some(self.wildcard_bounds(from, to.class_name().at(at)?, at)?);
+            }
+            let mut fits = false;
+            for bound in bounds
+                .as_ref()
+                .and_then(|b| b.get(index))
+                .into_iter()
+                .flatten()
+            {
+                if self.widening(bound, upper, at, false)? {
+                    fits = true;
+                    break;
+                }
+            }
+            if !fits {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub(super) fn accessible(&mut self, caller: &str, r: &Resolved, at: Node<'_>) -> Result<bool> {

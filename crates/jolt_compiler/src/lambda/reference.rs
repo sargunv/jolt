@@ -12,7 +12,7 @@ use crate::{
     types::Ty,
     unsupported,
 };
-use jolt_classfile::{BootstrapArg, Code, Invoke, Kind, Op, access};
+use jolt_classfile::{Code, Invoke, Kind, MethodHandle, Op, access};
 use jolt_classpath::Member;
 use jolt_java_syntax::{self as j, JavaSyntaxKind as K};
 use jolt_syntax::AstNode;
@@ -26,7 +26,7 @@ enum Binding {
 }
 
 struct Reference {
-    implementation: BootstrapArg,
+    implementation: MethodHandle,
     captures: String,
     result: Ty,
     thrown: Vec<Ty>,
@@ -169,7 +169,7 @@ impl<'s> Body<'s, '_, '_> {
         };
         self.symbols.check_exceptions(&thrown, &sam, at)?;
         self.refine_throws(target, &sam, &thrown, &mut refinement, at)?;
-        sam.bind(&mut self.code, &captures, implementation);
+        sam.bind(self, at, &captures, implementation)?;
         Ok(refinement)
     }
 
@@ -377,7 +377,7 @@ impl<'s> Body<'s, '_, '_> {
             at,
         )?;
         let result = call.ret.clone();
-        let implementation = self.link_reference(owner, binding, call, &captures, at)?;
+        let implementation = self.link_reference(owner, binding, call, &captures, sam, at)?;
         Ok(Reference {
             implementation,
             captures,
@@ -392,10 +392,28 @@ impl<'s> Body<'s, '_, '_> {
         binding: Binding,
         mut call: Call,
         captures: &str,
+        sam: &Functional,
         at: Node<'_>,
-    ) -> Result<BootstrapArg> {
+    ) -> Result<MethodHandle> {
         let caller = &self.class.name;
         let resolved = &mut call.method;
+        // The JVM resolves an interface redeclaration of these methods to
+        // Object. SerializedLambda reports that resolved virtual handle.
+        if sam.serializable
+            && resolved.interface
+            && matches!(
+                (
+                    resolved.member.name.as_str(),
+                    resolved.member.descriptor.as_str()
+                ),
+                ("hashCode", "()I")
+                    | ("equals", "(Ljava/lang/Object;)Z")
+                    | ("toString", "()Ljava/lang/String;")
+            )
+        {
+            resolved.owner = "java/lang/Object".into();
+            resolved.interface = false;
+        }
         let needs_adapter = resolved.qualify(self.symbols, caller, owner, at)?;
         let kind = if resolved.member.name == "<init>" {
             Invoke::Special
@@ -417,10 +435,10 @@ impl<'s> Body<'s, '_, '_> {
             || call.spread.is_some()
             || matches!(binding, Binding::Super | Binding::InterfaceSuper)
         {
-            return self.reference_adapter(call, kind, captures, at);
+            return self.reference_adapter(call, kind, captures, sam, at);
         }
         let resolved = call.method;
-        Ok(BootstrapArg::Method {
+        Ok(MethodHandle {
             kind,
             owner: resolved.owner,
             name: resolved.member.name,
@@ -474,7 +492,7 @@ impl<'s> Body<'s, '_, '_> {
         };
         code.return_value(Kind::Ref);
         Ok(Reference {
-            implementation: self.bridge(code, format!("({arg}){array}"), vec![]),
+            implementation: self.bridge(code, format!("({arg}){array}"), vec![], sam, at)?,
             captures,
             result: ty.clone(),
             thrown: vec![],
@@ -488,8 +506,9 @@ impl<'s> Body<'s, '_, '_> {
         call: Call,
         kind: Invoke,
         captures: &str,
+        sam: &Functional,
         at: Node<'_>,
-    ) -> Result<BootstrapArg> {
+    ) -> Result<MethodHandle> {
         let target = call.method.member;
         let owner = call.method.owner;
         let constructor = target.name == "<init>";
@@ -544,11 +563,18 @@ impl<'s> Body<'s, '_, '_> {
             code.checkcast(call.ret.class_name().unwrap_or(&call.ret.descriptor()));
         }
         code.return_value(call.ret.kind());
-        Ok(self.bridge(code, descriptor, target.exceptions))
+        self.bridge(code, descriptor, target.exceptions, sam, at)
     }
 
-    fn bridge(&mut self, code: Code, descriptor: String, exceptions: Vec<String>) -> BootstrapArg {
-        let name = self.lambdas.name(&self.class.methods);
+    fn bridge(
+        &mut self,
+        code: Code,
+        descriptor: String,
+        exceptions: Vec<String>,
+        sam: &Functional,
+        at: Node<'_>,
+    ) -> Result<MethodHandle> {
+        let name = self.synthetic_name(at, sam.serializable)?;
         let method = Member {
             access: access::PRIVATE | access::STATIC | access::SYNTHETIC,
             name: name.clone(),
@@ -558,7 +584,7 @@ impl<'s> Body<'s, '_, '_> {
             exceptions,
         };
         self.lambdas.methods.push((method, code, vec![]));
-        BootstrapArg::Method {
+        Ok(MethodHandle {
             kind: invocation(
                 access::STATIC,
                 self.class.header.flags & access::INTERFACE != 0,
@@ -566,6 +592,6 @@ impl<'s> Body<'s, '_, '_> {
             owner: self.class.name.clone(),
             name,
             descriptor,
-        }
+        })
     }
 }

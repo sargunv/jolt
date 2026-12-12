@@ -218,14 +218,14 @@ fn bridge_parameters<'a>(
 
 /// Class declarations take precedence over defaults. For interfaces, a
 /// declaration hides only those from its own ancestors (JLS §8.4.8.4).
-/// Returns whether a concrete subclass must supply an implementation.
-fn check_inherited(
-    group: &[&Inherited],
+/// Returns the abstract declarations that still require an implementation.
+fn check_inherited<'a>(
+    group: &[&'a Inherited],
     superclass: &str,
     bridges: &mut Vec<Bridge>,
     symbols: &mut Symbols<'_>,
     at: Node<'_>,
-) -> Result<bool> {
+) -> Result<Vec<&'a Inherited>> {
     let class = group.iter().copied().find(|m| !m.interface);
     // Two overloads declared by the nearest superclass can become
     // override-equivalent after substitution. Prefer its concrete method
@@ -284,7 +284,7 @@ fn check_inherited(
                 bridges.push(implementation.forward(&intf.member, at)?);
             }
         }
-        return Ok(false);
+        return Ok(vec![]);
     }
     let mut remaining = Vec::new();
     'candidate: for &m in group {
@@ -315,7 +315,8 @@ fn check_inherited(
                     continue 'subtype;
                 }
             }
-            return Ok(true);
+            remaining.retain(|m| m.member.access & a::ABSTRACT != 0);
+            return Ok(remaining);
         }
         if !subsignature {
             return Err(error(
@@ -328,7 +329,8 @@ fn check_inherited(
         }
         return Err(error(at, "incompatible inherited return types"));
     }
-    Ok(remaining.iter().any(|m| m.member.access & a::ABSTRACT != 0))
+    remaining.retain(|m| m.member.access & a::ABSTRACT != 0);
+    Ok(remaining)
 }
 
 /// JLS §4.5.1. Keep the written wildcard in class-file signatures,
@@ -399,17 +401,93 @@ fn return_subtype(
         || (a.kind() == Kind::Ref && b.kind() == Kind::Ref && symbols.assignable(&a, &b, at)?))
 }
 
+impl Symbols<'_> {
+    /// Two unrelated bounds can inherit the same declaration. Prefer
+    /// the one that overrides it, e.g. by supplying a default method.
+    pub(super) fn intersection_receiver(
+        &mut self,
+        left: &Ty,
+        right: &Ty,
+        name: &str,
+        at: Node<'_>,
+    ) -> Result<Ty> {
+        let parents = Declaration::inherited(None, self, vec![left.clone(), right.clone()], at)?;
+        let mut group = parents.iter().filter(|m| m.member.name == name);
+        let mut best = group.next().at(at)?;
+        for candidate in group {
+            if best.dispatch_key() != candidate.dispatch_key() {
+                return Err(crate::unsupported(
+                    at,
+                    "overload across intersection bounds",
+                ));
+            }
+            if self.hierarchy(&candidate.owner, at, |c| c.name == best.owner)?
+                || !return_subtype(best, candidate, self, at)?
+            {
+                best = candidate;
+            }
+        }
+        Ok(
+            if self.hierarchy(left.class_name().at(at)?, at, |c| c.name == best.owner)? {
+                left.clone()
+            } else {
+                right.clone()
+            },
+        )
+    }
+
+    /// JLS §§4.9 and 9.8. Group methods by substituted source parameters.
+    /// For a lambda, retain every erased descriptor of the abstract contract
+    /// so callers through any superinterface can invoke the implementation.
+    pub(super) fn intersection_contracts(
+        &mut self,
+        roots: Vec<Ty>,
+        functional: bool,
+        at: Node<'_>,
+    ) -> Result<Vec<(String, Member)>> {
+        let parents = Declaration::inherited(None, self, roots, at)?;
+        let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for parent in &parents {
+            groups
+                .entry(parent.dispatch_key())
+                .or_default()
+                .push(parent);
+        }
+        let mut contracts = vec![];
+        for group in groups.values() {
+            if !functional && group.len() == 1 {
+                continue;
+            }
+            let methods = check_inherited(group, "java/lang/Object", &mut vec![], self, at)?;
+            if functional && !methods.is_empty() {
+                if !contracts.is_empty() {
+                    return Err(error(
+                        at,
+                        "multiple abstract methods in functional interface",
+                    ));
+                }
+                contracts.extend(
+                    methods
+                        .into_iter()
+                        .map(|m| (m.owner.clone(), m.member.clone())),
+                );
+            }
+        }
+        Ok(contracts)
+    }
+}
+
 impl Declaration<'_> {
     /// Walk instantiated supertypes once. A diamond must agree on the
     /// instantiation of each common ancestor, even a marker interface.
     fn inherited(
-        &self,
+        declaration: Option<&Self>,
         symbols: &mut Symbols<'_>,
         mut queue: Vec<Ty>,
-        intersection: bool,
         at: Node<'_>,
     ) -> Result<Vec<Inherited>> {
-        let mut interfaces = intersection || !symbols.source[&self.name].interfaces.is_empty();
+        let mut interfaces =
+            declaration.is_none_or(|d| !symbols.source[&d.name].interfaces.is_empty());
         let mut exposed = false;
         let mut seen = HashMap::new();
         let mut inherited = Vec::new();
@@ -417,11 +495,8 @@ impl Declaration<'_> {
         queue.reverse();
         while let Some(ty) = queue.pop() {
             let name = ty.class_name().at(at)?.to_owned();
-            if !intersection && name == self.name {
-                return Err(error(
-                    at,
-                    format!("cyclic inheritance involving {}", self.name),
-                ));
+            if declaration.is_some_and(|d| name == d.name) {
+                return Err(error(at, format!("cyclic inheritance involving {name}")));
             }
             if let Some(previous) = seen.get(&name) {
                 if !same_parameter(previous, &ty) {
@@ -449,21 +524,20 @@ impl Declaration<'_> {
                     || m.access & a::PRIVATE != 0
                     // Interfaces inherit only public Object methods (§9.2).
                     // In particular, Object.clone() is protected.
-                    || (self.header.flags & a::INTERFACE != 0
+                    || (declaration.is_none_or(|d| d.header.flags & a::INTERFACE != 0)
                         && name == "java/lang/Object" && m.access & a::PUBLIC == 0)
                     || (parent.access & a::INTERFACE != 0
                         && m.access & (a::BRIDGE | a::STATIC) != 0)
-                    || (visibility(m.access) == 1 && package(&name) != self.unit.package)
+                    || (visibility(m.access) == 1 && declaration.is_none_or(|d| package(&name) != d.unit.package))
                 {
                     continue;
                 }
                 if m.access & a::ABSTRACT != 0
                     || name != "java/lang/Object"
                     || interfaces
-                    || self
-                        .methods
-                        .iter()
-                        .any(|method| method.member.name == m.name)
+                    || declaration.is_some_and(|d| {
+                        d.methods.iter().any(|method| method.member.name == m.name)
+                    })
                 {
                     inherited.push((
                         name.clone(),
@@ -526,17 +600,7 @@ impl Declaration<'_> {
                 .map(|bound| symbols.ty(self.unit, bound))
                 .collect::<Result<Vec<_>>>()?;
             symbols.capture_arguments(&mut roots, at)?;
-            let parents = self.inherited(symbols, roots, true, at)?;
-            let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
-            for parent in &parents {
-                groups
-                    .entry(parent.dispatch_key())
-                    .or_default()
-                    .push(parent);
-            }
-            for group in groups.values().filter(|group| group.len() > 1) {
-                check_inherited(group, "java/lang/Object", &mut vec![], symbols, at)?;
-            }
+            symbols.intersection_contracts(roots, false, at)?;
         }
         Ok(())
     }
@@ -647,7 +711,7 @@ impl Declaration<'_> {
         let receiver = symbols.implicit_type(&self.name);
         let mut roots = vec![];
         symbols.direct_supertypes(&receiver, &mut roots, &mut 4096, at)?;
-        let parents = self.inherited(symbols, roots, false, at)?;
+        let parents = Self::inherited(Some(self), symbols, roots, at)?;
         let mut generic_methods = HashSet::new();
         for m in &self.methods {
             if let Some(sig) = m.member.signature.as_deref().filter(|s| s.starts_with('<')) {
@@ -781,7 +845,9 @@ impl Declaration<'_> {
             }
         }
         for group in unresolved.values() {
-            if check_inherited(group, &self.parent, &mut self.bridges, symbols, at)? && concrete {
+            if !check_inherited(group, &self.parent, &mut self.bridges, symbols, at)?.is_empty()
+                && concrete
+            {
                 self.require_implementation(group, parents, symbols)?;
             }
             if self.header.source_flags & a::PUBLIC != 0

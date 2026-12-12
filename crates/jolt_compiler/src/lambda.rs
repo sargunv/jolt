@@ -2,12 +2,14 @@
 //! method takes captures followed by the functional interface parameters.
 //! The JVM links captures with `LambdaMetafactory` at the `invokedynamic` site.
 
+mod intersection;
 mod overload;
 mod reference;
+mod serialization;
 
 use std::collections::{HashMap, HashSet};
 
-use jolt_classfile::{Bootstrap, BootstrapArg, Class, Code, TypeAnnotation, access};
+use jolt_classfile::{Class, Code, MethodHandle, TypeAnnotation, access};
 use jolt_classpath::Member;
 use jolt_java_syntax::{self as j, JavaSyntaxKind as K};
 use jolt_syntax::AstNode;
@@ -30,10 +32,14 @@ pub(super) struct Lambdas {
     next: usize,
     reserved: HashSet<usize>,
     depth: usize,
+    serialization: Option<Box<serialization::Serialization>>,
 }
 
 impl Lambdas {
     pub(super) fn write(self, out: &mut Class) {
+        if let Some(serialization) = self.serialization {
+            serialization.write(out);
+        }
         for (method, code, types) in self.methods {
             out.method_with_metadata(
                 method.access,
@@ -70,11 +76,11 @@ impl Lambdas {
 }
 
 impl Symbols<'_> {
-    pub(super) fn functional_method(
+    fn functional_method(
         &mut self,
         interface: &str,
         at: Node<'_>,
-    ) -> Result<(String, Member, bool)> {
+    ) -> Result<Option<(String, Member, bool)>> {
         let target = self.get(interface, at)?;
         let flags = target.access;
         let invalid = || error(at, format!("{interface} is not a functional interface"));
@@ -97,25 +103,47 @@ impl Symbols<'_> {
             .map(key)
             .collect();
         let mut candidates = Vec::new();
+        let mut inherited = false;
         let mut serializable = false;
         self.hierarchy(interface, at, |class| {
             serializable |= class.name == "java/io/Serializable";
             for method in &class.methods {
-                if method.access & (access::STATIC | access::PRIVATE | access::BRIDGE) == 0
-                    && seen.insert(key(method))
-                    && method.access & access::ABSTRACT != 0
-                {
-                    candidates.push((class.name.clone(), method.clone()));
+                if method.access & (access::STATIC | access::PRIVATE | access::BRIDGE) != 0 {
+                    continue;
+                }
+                let first = seen.insert(key(method));
+                if method.access & access::ABSTRACT != 0 {
+                    inherited |= !first;
+                    if first {
+                        candidates.push((class.name.clone(), method.clone()));
+                    }
                 }
             }
             false
         })?;
-        if candidates.len() != 1 {
-            return Err(invalid());
+        if inherited || candidates.len() > 1 {
+            // Specialization can merge abstract overloads with different
+            // descriptors, or leave a more specific inherited result.
+            return Ok(None);
         }
-        let (owner, method) = candidates.pop().at(at)?;
-        Ok((owner, method, serializable))
+        let (owner, method) = candidates.pop().ok_or_else(invalid)?;
+        Ok(Some((owner, method, serializable)))
     }
+
+    pub(super) fn check_functional(&mut self, name: &str, at: Node<'_>) -> Result<()> {
+        if self.functional_method(name, at)?.is_none() {
+            let ty = self.implicit_type(name);
+            if self.intersection_contracts(vec![ty], true, at)?.is_empty() {
+                return Err(error(at, format!("{name} is not a functional interface")));
+            }
+        }
+        Ok(())
+    }
+}
+
+enum Capture {
+    Local(usize),
+    Enclosing(usize),
 }
 
 impl<'s> Body<'s, '_, '_> {
@@ -130,8 +158,11 @@ impl<'s> Body<'s, '_, '_> {
         if self.lambdas.depth >= 32 {
             return Err(unsupported(at, "lambda nesting exceeds 32"));
         }
-        let sam = self.symbols.functional(target, at)?;
-        let name = self.lambdas.name(&self.class.methods);
+        let explicit = self.explicit_lambda_target(expr, target)?;
+        let sam = self
+            .symbols
+            .functional(explicit.as_ref().unwrap_or(target), at)?;
+        let name = self.synthetic_name(at, sam.serializable)?;
         let mut method = Method::new(
             at,
             &name,
@@ -146,7 +177,10 @@ impl<'s> Body<'s, '_, '_> {
             .map(str::to_owned)
             .collect();
         method.generic_throws.clone_from(&sam.throws);
-        let captures = self.captures(expr, &mut method)?;
+        if self.is_static() {
+            method.member.access |= access::STATIC;
+        }
+        let locals = self.captures(expr, &mut method)?;
         let annotations = self.lambda_parameters(expr, &sam.parameters, &mut method)?;
         let args: String = method
             .params
@@ -166,7 +200,25 @@ impl<'s> Body<'s, '_, '_> {
         );
         self.lambdas.depth -= 1;
         let (code, inferred) = body?;
-        let code = code.at(at)?;
+        let mut code = code.at(at)?;
+        // Only resolution can tell whether e.g. an unqualified call uses
+        // this. Retaining an unused receiver can break serialization.
+        let mut captures = String::new();
+        if !self.is_static() {
+            if code.remove_unused_receiver() {
+                method.member.access |= access::STATIC;
+            } else {
+                self.load_this(at)?;
+                captures = format!("L{};", self.class.name);
+            }
+        }
+        for (capture, (_, ty, _)) in locals.into_iter().zip(&method.params) {
+            match capture {
+                Capture::Local(index) => self.code.load(ty.kind(), self.locals[index].slot),
+                Capture::Enclosing(index) => self.load_capture(index, at)?,
+            }
+            captures.push_str(&ty.descriptor());
+        }
         let mut refinement = if let Some(result) = inferred.result {
             self.symbols
                 .refine_lambda_result(target, &sam.method, result, at)?
@@ -177,15 +229,16 @@ impl<'s> Body<'s, '_, '_> {
         let is_interface = self.symbols.source[&self.class.name].access & access::INTERFACE != 0;
         let kind = invocation(method.member.access, is_interface);
         sam.bind(
-            &mut self.code,
+            self,
+            at,
             &captures,
-            BootstrapArg::Method {
+            MethodHandle {
                 kind,
                 owner: self.class.name.clone(),
                 name,
                 descriptor: method.member.descriptor.clone(),
             },
-        );
+        )?;
         self.lambdas
             .methods
             .push((method.member, code, annotations));
@@ -234,95 +287,82 @@ impl<'s> Body<'s, '_, '_> {
         &mut self,
         expr: j::LambdaExpression<'s>,
         method: &mut Method<'s>,
-    ) -> Result<String> {
+    ) -> Result<Vec<Capture>> {
         let mut by_name: HashMap<_, _> = self
             .locals
             .iter()
             .enumerate()
             .map(|(i, l)| (l.name, Some(i)))
             .collect();
+        // Capture an enclosing local's value directly, even if this
+        // method gets it from a local or anonymous class's synthetic field.
+        let mut enclosing: HashMap<_, _> = self
+            .class
+            .captures
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.constant.is_none())
+            .map(|(i, c)| (c.name.as_str(), i))
+            .collect();
         let mut captured = Vec::new();
-        let mut receiver = false;
         for token in expr.syntax().tokens() {
-            let parent = token.parent();
-            let kind = K::from_raw(parent.kind());
-            if matches!(
-                kind,
-                K::ThisExpression
-                    | K::SuperExpression
-                    | K::UnqualifiedMethodInvocation
-                    | K::ObjectCreationExpression
-            ) || kind == K::MethodReferenceExpression && token.kind() == K::NewKw.to_raw()
-                || kind == K::ClassDeclaration
-                    && parent
-                        .parent()
-                        .is_some_and(|p| p.kind() == K::LocalClassOrInterfaceDeclaration.to_raw())
-                || kind == K::NameExpression
-                    && parent
-                        .parent()
-                        .is_some_and(|p| p.kind() == K::UnqualifiedMethodInvocation.to_raw())
-            {
-                receiver = true;
-                continue;
-            }
             if token.kind() != K::Identifier.to_raw() {
                 continue;
             }
             let name = self.class.unit.text(token);
-            if let Some(index) = by_name.get_mut(name) {
-                if matches!(
-                    kind,
-                    K::VariableDeclarator
-                        | K::CatchParameter
-                        | K::EnhancedForVariable
-                        | K::LambdaParameter
-                ) {
+            let parent = token.parent();
+            let kind = K::from_raw(parent.kind());
+            if matches!(
+                kind,
+                K::VariableDeclarator
+                    | K::CatchParameter
+                    | K::EnhancedForVariable
+                    | K::LambdaParameter
+            ) {
+                if by_name.contains_key(name) {
                     return Err(error(parent, format!("lambda redeclares {name}")));
                 }
-                if kind == K::NameExpression
-                    && let Some(i) = index.take()
-                {
-                    captured.push((i, token));
-                }
-            } else if kind == K::NameExpression
-                && !self.is_static()
-                && (self.class.captures.iter().any(|c| c.name == name)
-                    || self
-                        .symbols
-                        .simple_field(self.class.unit, &self.class.name, name, parent)?
-                        .is_some_and(|f| f.member.access & access::STATIC == 0))
-            {
-                receiver = true;
+                enclosing.remove(name);
+                continue;
             }
-        }
-        let mut descriptor = String::new();
-        if receiver && !self.is_static() {
-            self.load_this(expr.syntax())?;
-            descriptor = format!("L{};", self.class.name);
-        } else {
-            method.member.access |= access::STATIC;
-        }
-        for (index, token) in captured {
+            if kind != K::NameExpression
+                || parent
+                    .parent()
+                    .is_some_and(|p| p.kind() == K::UnqualifiedMethodInvocation.to_raw())
+            {
+                continue;
+            }
+            let Some(index) = by_name.get_mut(name) else {
+                if let Some(index) = enclosing.remove(name) {
+                    method
+                        .params
+                        .push((token, self.class.captures[index].ty.clone(), true));
+                    captured.push(Capture::Enclosing(index));
+                }
+                continue;
+            };
+            let Some(index) = index.take() else {
+                continue;
+            };
             let local = &mut self.locals[index];
             if !local.assigned.is_assigned() {
                 return Err(error(
-                    token.parent(),
+                    parent,
                     format!("{} might not be initialized", local.name),
                 ));
             }
             if local.reassigned {
                 return Err(error(
-                    token.parent(),
+                    parent,
                     format!("{} is not effectively final", local.name),
                 ));
             }
             // Any subsequent write to this local also invalidates the capture.
             local.is_final = true;
-            self.code.load(local.ty.kind(), local.slot);
-            descriptor.push_str(&local.ty.descriptor());
             method.params.push((token, local.ty.clone(), true));
+            captured.push(Capture::Local(index));
         }
-        Ok(descriptor)
+        Ok(captured)
     }
 
     fn lambda_parameters(
@@ -385,9 +425,9 @@ impl<'s> Body<'s, '_, '_> {
     ) -> Result<(bool, Option<Ty>)> {
         let body = expr.body().at(expr.syntax())?;
         if let j::LambdaBodySyntax::Block(block) = body {
-            return Ok((self.block(block)?, None));
+            let falls = self.block(block)?;
+            return Ok((falls, self.control.lambda_result.take()));
         }
-        let mut inferred = None;
         let at = body.syntax();
         let value = j::Expression::cast(at).at(at)?;
         self.line(at);
@@ -396,7 +436,16 @@ impl<'s> Body<'s, '_, '_> {
                 return Err(error(at, "void lambda requires a statement expression"));
             }
             self.discard(value)?;
-        } else if (self.method.ret.class_name() == Some("java/lang/Object")
+        } else {
+            self.lambda_return(value)?;
+        }
+        self.code.return_value(self.method.ret.kind());
+        Ok((false, self.control.lambda_result.take()))
+    }
+
+    pub(super) fn lambda_return(&mut self, value: j::Expression<'s>) -> Result<()> {
+        let at = value.syntax();
+        if (self.method.ret.class_name() == Some("java/lang/Object")
             || self.method.ret.has_open_argument())
             && !crate::expression::functional_operand(value)
         {
@@ -409,13 +458,16 @@ impl<'s> Body<'s, '_, '_> {
             }
             ty.adapt(&self.method.ret, &mut self.code);
             if ty != Ty::Null {
-                inferred = Some(ty.wrapper().map_or(ty, |name| Ty::Class(name.into())));
+                let ty = ty.wrapper().map_or(ty, |name| Ty::Class(name.into()));
+                self.control.lambda_result = Some(match self.control.lambda_result.take() {
+                    Some(previous) => self.join_reference(&previous, &ty, at)?,
+                    None => ty,
+                });
             }
         } else {
             self.expect(value, &self.method.ret)?;
         }
-        self.code.return_value(self.method.ret.kind());
-        Ok((false, inferred))
+        Ok(())
     }
 }
 
@@ -433,6 +485,9 @@ fn statement_expression(value: j::Expression<'_>) -> bool {
 /// Keep the erased declaration and instantiated types together. The JVM
 /// links the former, then adapts the implementation to the latter.
 struct Functional {
+    serializable: bool,
+    markers: Vec<String>,
+    bridges: Vec<String>,
     throws: Vec<Ty>,
     interface: String,
     method: Member,
@@ -440,39 +495,17 @@ struct Functional {
     result: Ty,
 }
 
-impl Functional {
-    fn bind(self, code: &mut Code, captures: &str, implementation: BootstrapArg) {
-        let parameters: String = self.parameters.iter().map(Ty::descriptor).collect();
-        let instantiated = format!("({parameters}){}", self.result.descriptor());
-        code.invoke_dynamic(
-            &self.method.name,
-            &format!("({captures})L{};", self.interface),
-            Bootstrap {
-                owner: "java/lang/invoke/LambdaMetafactory".into(),
-                name: "metafactory".into(),
-                descriptor: concat!(
-                    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;",
-                    "Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;",
-                    "Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)",
-                    "Ljava/lang/invoke/CallSite;"
-                )
-                .into(),
-                arguments: vec![
-                    BootstrapArg::MethodType(self.method.descriptor),
-                    implementation,
-                    BootstrapArg::MethodType(instantiated),
-                ],
-            },
-        );
-    }
-}
-
 impl Symbols<'_> {
     fn functional(&mut self, target: &Ty, at: Node<'_>) -> Result<Functional> {
+        if let Some(bounds) = self.intersection_bounds(target) {
+            return self.intersection_functional(&bounds, at);
+        }
         let interface = target
             .class_name()
             .ok_or_else(|| error(at, "expected a functional interface"))?;
-        let descriptor = self.functional_method(interface, at)?;
+        let Some(descriptor) = self.functional_method(interface, at)? else {
+            return self.intersection_functional(std::slice::from_ref(target), at);
+        };
         self.instantiate_functional(target, descriptor, at)
     }
 
@@ -483,15 +516,15 @@ impl Symbols<'_> {
         at: Node<'_>,
     ) -> Result<Functional> {
         let interface = target.class_name().at(at)?;
-        if serializable {
-            return Err(unsupported(at, "serializable lambda"));
-        }
         if method
             .signature
             .as_deref()
             .is_some_and(|s| s.starts_with('<'))
             && j::MethodReferenceExpression::cast(at).is_none()
         {
+            if j::LambdaExpression::cast(at).is_none() {
+                return Err(unsupported(at, "overload with generic function type"));
+            }
             return Err(error(at, "generic method cannot be a lambda target"));
         }
         let ground = self.ground_functional(target, &method, at)?;
@@ -500,6 +533,9 @@ impl Symbols<'_> {
         let (parameters, result) = self.member_signature(&owner, &method, &args, at)?;
         let throws = self.effective_throws(target, &owner, &method, vec![], at)?;
         Ok(Functional {
+            serializable,
+            markers: vec![],
+            bridges: vec![],
             throws,
             interface: interface.to_string(),
             method,

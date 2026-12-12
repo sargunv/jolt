@@ -2,7 +2,7 @@
 use crate::{Node, Result, error};
 use jolt_classfile::{Kind, Op};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum Ty {
     Void,
     Boolean,
@@ -27,7 +27,7 @@ pub(super) enum Ty {
     Null,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct InnerType {
     pub owner: Ty,
     pub arguments: Vec<Ty>,

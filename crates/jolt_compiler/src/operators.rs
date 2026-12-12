@@ -31,6 +31,9 @@ impl<'s> Body<'s, '_, '_> {
         target: &Ty,
         at: Node<'_>,
     ) -> Result<bool> {
+        if self.symbols.intersection_bounds(source).is_some() {
+            return self.symbols.assignable(source, target, at);
+        }
         let bound = self.cast_bound(source, at)?;
         if bound.arguments().is_empty() {
             return self.symbols.assignable(source, target, at);

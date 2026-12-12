@@ -58,7 +58,7 @@ pub(super) fn element<'s>(
     };
     let valid = if let Some(owner) = scalar.class_name() {
         matches!(owner, "java/lang/String" | "java/lang/Class")
-            || (owner != d.name && symbols.get(owner, at)?.access & (a::ANNOTATION | a::ENUM) != 0)
+            || symbols.get(owner, at)?.access & (a::ANNOTATION | a::ENUM) != 0
     } else {
         scalar.numeric() || *scalar == Ty::Boolean
     };
@@ -287,7 +287,7 @@ pub(super) fn constant_cast(
     let ty = cast.r#type().at(cast.syntax())?;
     symbols.body_depth += 8;
     let result =
-        Uses { locals, d, symbols }.visit(ty, Target::Cast, &mut vec![], vec![], &mut vec![]);
+        Uses { locals, d, symbols }.visit(ty, Target::Cast(0), &mut vec![], vec![], &mut vec![]);
     symbols.body_depth -= 8;
     result
 }
@@ -371,7 +371,7 @@ impl Uses<'_, '_, '_> {
             let at = ann.syntax();
             let owner = self.owner(ann)?;
             if owner == "java/lang/FunctionalInterface" {
-                self.symbols.functional_method(&self.d.name, at)?;
+                self.symbols.check_functional(&self.d.name, at)?;
             }
             let value = self.annotation(&owner, ann, 0)?;
             let (index, _) = *indices.entry(owner.clone()).or_insert_with(|| {
@@ -668,8 +668,8 @@ pub(super) fn validate(classes: &[Declaration<'_>]) -> std::result::Result<(), c
             continue;
         }
         active.insert(start.name.as_str());
-        stack.push((start, start.methods.iter()));
-        while let Some((d, edges)) = stack.last_mut() {
+        stack.push((start, start.methods.iter(), None));
+        while let Some((d, edges, first)) = stack.last_mut() {
             let Some(m) = edges.next() else {
                 active.remove(d.name.as_str());
                 done.insert(d.name.as_str());
@@ -690,13 +690,16 @@ pub(super) fn validate(classes: &[Declaration<'_>]) -> std::result::Result<(), c
             if done.contains(name) {
                 continue;
             }
+            // javac reports the element whose return type first leads
+            // into the cycle, even across several annotation interfaces.
+            let site = first.unwrap_or(m.node);
             if !active.insert(name) {
-                return Err(d
+                return Err(start
                     .unit
                     .source
-                    .diagnostic(error(m.node, "cyclic annotation element")));
+                    .diagnostic(error(site, "cyclic annotation element")));
             }
-            stack.push((next, next.methods.iter()));
+            stack.push((next, next.methods.iter(), Some(site)));
         }
     }
     Ok(())

@@ -5,6 +5,7 @@ from cases import Case, invalid, program
 
 def generic_cases():
     yield from dependency_cases()
+    yield from common_bounds()
     yield from lexical_cases()
     yield from poly_invocations()
     yield from capture_cases()
@@ -1620,4 +1621,222 @@ def inheritance_cases():
                 }
             """
         },
+    )
+
+
+def common_bounds():
+    family = """
+        interface Tagged { default int tag() { return 7; } }
+        interface Named<T> { T name(); }
+        static class Base { int size() { return 3; } }
+        static class First extends Base implements Tagged, Named<String> {
+            public String name() { return "Alice"; }
+        }
+        static class Second extends Base implements Named<String>, Tagged {
+            public String name() { return "Bob"; }
+        }
+        static <T> T choose(T left, T right) { return right; }
+    """
+    yield program(
+        "infer-common-intersection",
+        """
+        var value = choose(new First(), new Second());
+        System.out.println(value.size() + value.tag() + value.name().length());
+        var other = args.length == 0 ? new First() : new Second();
+        System.out.println(other.size() + other.tag() + other.name().length());
+        Named<String> named = other;
+        System.out.println(named.name());
+        """,
+        family,
+    )
+    yield program(
+        "infer-common-interfaces",
+        """
+        var both = select(new A(), new B(), new A());
+        System.out.println(both.run() + both.test());
+        """,
+        """
+        interface Run { default int run() { return 17; } }
+        interface Test { default int test() { return 26; } }
+        static class A implements Run, Test {}
+        static class B implements Test, Run {}
+        static <T extends Run & Test> T select(T first, T second, T third) {
+            return second;
+        }
+        """,
+    )
+    yield program(
+        "infer-common-wildcard",
+        """
+        var a = new java.util.ArrayList<String>();
+        var b = new java.util.LinkedList<String>();
+        a.add("three");
+        b.add("seven");
+        System.out.println(first(a, b).get(0).length());
+        """,
+        """
+        static <T extends java.util.List<String>> T first(T a, T b) { return a; }
+        """,
+    )
+    yield program(
+        "infer-common-covariant",
+        """
+        var a = new Box<First>(new First());
+        var b = new Box<Second>(new Second());
+        var selected = unbox(a, b);
+        System.out.println(selected.tag() + selected.size());
+        """,
+        family
+        + """
+        static class Box<T> { T value; Box(T value) { this.value = value; } }
+        static <T> T unbox(Box<? extends T> a, Box<? extends T> b) { return b.value; }
+        """,
+    )
+    yield program(
+        "infer-common-array",
+        """
+        int[][] numbers = {{1, 2}};
+        System.out.println(find(numbers, 3));
+        System.out.println(find(new String[][] {{"a"}}, new Integer[] {8}));
+        """,
+        """
+        static <T> int find(T[] values, T key) {
+            return values[0] == key ? 1 : 0;
+        }
+        """,
+    )
+    yield invalid(
+        "infer-common-missing-member",
+        "cant.resolve.location.args",
+        family
+        + """
+        void test() { choose(new First(), new Base()).tag(); }
+        """,
+    )
+    yield invalid(
+        "infer-common-required-bound",
+        "cant.apply.symbol",
+        family
+        + """
+        static <T extends Tagged> T select(T a, T b) { return a; }
+        void test() { select(new First(), new Base()); }
+        """,
+    )
+    yield invalid(
+        "infer-common-invariant",
+        "cant.apply.symbol",
+        family
+        + """
+        static <T> T checked(Class<T> type, T a, T b) { return a; }
+        void test() { checked(First.class, new First(), new Second()); }
+        """,
+    )
+    yield invalid(
+        "infer-common-incompatible-argument",
+        "prob.found.req",
+        family
+        + """
+        void test() {
+            var selected = choose(new First(), new Second());
+            Named<Integer> named = selected;
+        }
+        """,
+    )
+    yield invalid(
+        "infer-common-wildcard-write",
+        "cant.apply.symbols",
+        family
+        + """
+        void test(java.util.List<String> a, java.util.List<Integer> b) {
+            choose(a, b).add("element");
+        }
+        """,
+    )
+    capture = """
+        interface Entry { int size(); }
+        interface Label { String text(); }
+        static class Item implements Label, Entry {
+            public String text() { return "tag"; }
+            public int size() { return 41; }
+        }
+        static class Store<T extends Entry> {
+            T item;
+            T get() { return item; }
+            void set(T value) { item = value; }
+        }
+    """
+    yield program(
+        "infer-common-captured-upper",
+        """
+        Store<Item> store = new Store<>();
+        store.set(new Item());
+        Store<? extends Label> labels = store;
+        System.out.println(labels.get().text().length() + labels.get().size());
+        """,
+        capture,
+    )
+    yield invalid(
+        "infer-common-captured-write",
+        "cant.apply.symbol",
+        capture
+        + """
+        void test(Store<? extends Label> labels) { labels.set(new Item()); }
+        """,
+    )
+    yield program(
+        "infer-common-nested-captured-upper",
+        """
+        Store<Item> store = new Store<>();
+        store.set(new Item());
+        Source<Item> source = new Source<>(store);
+        Factory<?> factory = new Factory<>(source);
+        System.out.println(factory.make().fetch().get().size());
+        """,
+        capture
+        + """
+        static class Factory<T> {
+            Source<T> source;
+            Factory(Source<T> source) { this.source = source; }
+            Source<? extends T> make() { return source; }
+        }
+        static class Source<T> {
+            Store<? extends T> store;
+            Source(Store<? extends T> store) { this.store = store; }
+            Store<? extends T> fetch() { return store; }
+        }
+        """,
+    )
+    yield program(
+        "infer-common-diamond",
+        """
+        Counter<?> counter = new Counter<>();
+        System.out.println(counter.isEmpty());
+        """,
+        """
+        static class Counter<T extends Number & Comparable<Number>> {
+            T current;
+            boolean isEmpty() { return current == null; }
+        }
+        """,
+    )
+    yield program(
+        "infer-common-unconstrained",
+        """
+        System.out.println(absent() == null);
+        """,
+        """
+        static <T extends Number & Comparable<Number>> T absent() { return null; }
+        """,
+    )
+
+    yield invalid(
+        "infer-common-anonymous-enclosing",
+        "enclosing.class.type.non.denotable",
+        """
+        interface Read {}
+        interface Write {}
+        static class Outer<T> { class View {} }
+        static <T extends Read & Write> Outer<T> make() { return null; }
+        void test() { make().new View() {}; }
+        """,
     )

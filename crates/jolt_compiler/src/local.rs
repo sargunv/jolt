@@ -7,6 +7,8 @@ use crate::{
     body::Body,
     declarations::{Declaration, Header},
     error, literals,
+    symbols::Symbols,
+    types::Ty,
 };
 use jolt_classfile::{Field, Kind, access as a};
 use jolt_java_syntax as j;
@@ -17,6 +19,9 @@ use std::{collections::HashMap, sync::Arc};
 pub(super) struct LocalTypes {
     entries: HashMap<String, LocalClass>,
     scopes: HashMap<String, HashMap<NodeId, Binding>>,
+    /// Reads of blank final fields by anonymous instance initializers.
+    /// Each enclosing constructor reaches the site with its own flow state.
+    pub final_reads: HashMap<NodeId, Vec<(String, NodeId)>>,
 }
 
 struct Binding {
@@ -45,12 +50,27 @@ impl LocalClass {
 }
 
 impl LocalTypes {
-    pub(super) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+    pub(super) fn has_bindings(&self) -> bool {
+        !self.scopes.is_empty()
     }
 
     pub(super) fn get(&self, owner: &str) -> Option<&LocalClass> {
         self.entries.get(owner)
+    }
+
+    pub(super) fn register_captures(&mut self, decl: &Declaration<'_>) -> Result<()> {
+        if decl.captures.iter().any(|c| c.constant.is_none()) {
+            self.entries
+                .get_mut(&decl.name)
+                .at(decl.header.node)?
+                .captures = decl
+                .captures
+                .iter()
+                .filter(|c| c.constant.is_none())
+                .cloned()
+                .collect();
+        }
+        Ok(())
     }
 
     pub(super) fn is_capturing(&self, owner: &str) -> bool {
@@ -65,6 +85,30 @@ impl LocalTypes {
                 .filter(|b| b.start <= at.text_range().start())
                 .map(|b| b.binary.as_str())
         })
+    }
+}
+
+impl Symbols<'_> {
+    /// A member of a local or anonymous class nested within a generic
+    /// instance has a dotted signature suffix (JVMS §4.7.9.1). The local
+    /// class itself keeps its binary name, even in a generic method.
+    pub(super) fn local_member_owner(&self, member: &str, outer: &str, at: Node<'_>) -> Option<Ty> {
+        let entry = self.local_types.get(member)?;
+        if !entry.member || self.local_types.resolve(&entry.simple, at) != Some(member) {
+            return None;
+        }
+        let mut enclosing = outer;
+        loop {
+            if self.type_parameters.contains_key(enclosing) {
+                // Anonymous receivers keep the generic enclosing instance
+                // for method lookup, but signatures name their binary class.
+                if self.local_types.get(outer)?.simple.is_empty() {
+                    return Some(Ty::Class(outer.into()));
+                }
+                return Some(self.implicit_type(outer));
+            }
+            enclosing = self.source.get(enclosing)?.enclosing_class.as_deref()?;
+        }
     }
 }
 
@@ -106,29 +150,34 @@ impl<'s> Body<'s, '_, '_> {
             }
             return Err(error(at, format!("duplicate local class {}", root.name)));
         }
-        if std::iter::successors(at.parent(), |n| n.parent())
-            .any(|n| unit.declared_name(n) == Some(root.name))
-        {
-            return Err(error(at, "local type has an enclosing type's name"));
-        }
         let count = self.class.sites().local.get(&at.id()).at(at)?;
         let binary = format!("{owner}${count}{}", root.name);
-        let mut classes = self.enter_local_family(&headers, scope, &binary)?;
-        self.symbols.pending_bounds = Some(vec![]);
-        crate::enter_members(&mut classes, self.symbols)?;
-        crate::annotations::validate(&classes)?;
-        for decl in &mut classes {
+        let mut classes = self.enter_local_family(&headers, Some(scope), &binary)?;
+        self.finish_local_family(&mut classes)
+    }
+
+    pub(super) fn finish_local_family(&mut self, classes: &mut [Declaration<'s>]) -> Result<()> {
+        // Anonymous roots already have the resolved base and forwarding
+        // constructor from their allocation site. Their member types use
+        // ordinary declaration entry, just like a named local class.
+        let start = usize::from(classes[0].anonymous.is_some());
+        if start < classes.len() {
+            self.symbols.pending_bounds = Some(vec![]);
+            crate::enter_members(&mut classes[start..], self.symbols)?;
+            crate::annotations::validate(classes)?;
+        }
+        for decl in classes.iter_mut() {
             decl.validate(self.symbols)?;
         }
-        crate::constants::fields(&mut classes, self.symbols)?;
-        for i in 0..classes.len() {
+        crate::constants::fields(classes, self.symbols)?;
+        for i in start..classes.len() {
             if classes[i].header.source_flags & a::STATIC == 0 {
                 let (parents, current) = classes.split_at_mut(i);
                 self.prepare_captures(&mut current[0], parents)?;
             }
         }
         let mut lowered = Vec::with_capacity(classes.len());
-        for decl in &classes {
+        for decl in classes {
             lowered.push(decl.lower(self.symbols)?);
         }
         for class in lowered {
@@ -140,10 +189,10 @@ impl<'s> Body<'s, '_, '_> {
 
     /// Enter all member names before resolving the family's signatures,
     /// including forward references between member declarations.
-    fn enter_local_family(
+    pub(super) fn enter_local_family(
         &mut self,
         headers: &[Header<'s>],
-        scope: Node<'s>,
+        scope: Option<Node<'s>>,
         binary: &str,
     ) -> Result<Vec<Declaration<'s>>> {
         let owner = &self.class.name;
@@ -151,6 +200,14 @@ impl<'s> Body<'s, '_, '_> {
         let at = headers[0].node;
         let mut classes: Vec<Declaration<'s>> = Vec::with_capacity(headers.len());
         for &header in headers {
+            // Header entry checks names inside this family. JLS §8.1
+            // also prohibits matching an enclosing type outside it.
+            if !header.name.is_empty()
+                && std::iter::successors(at.parent(), |n| n.parent())
+                    .any(|n| unit.declared_name(n) == Some(header.name))
+            {
+                return Err(error(header.node, "type has an enclosing type's name"));
+            }
             let parent = header.outer.map(|i| classes[i].name.as_str());
             let name = match parent {
                 Some(outer) => format!("{outer}${}", header.name),
@@ -159,7 +216,7 @@ impl<'s> Body<'s, '_, '_> {
             let mut decl = Declaration::enter_as(unit, header, name.clone(), parent, self.symbols)?;
             let (region, start) = if let Some(index) = header.outer {
                 let region = headers[index].members;
-                (region.id(), region.text_range().start())
+                (Some(region), region.text_range().start())
             } else {
                 self.symbols.enter_nest(&name, owner);
                 if header.source_flags & a::STATIC == 0
@@ -168,21 +225,23 @@ impl<'s> Body<'s, '_, '_> {
                     decl.is_inner = true;
                     self.symbols.source.get_mut(&name).at(at)?.enclosing_class = Some(outer);
                 }
-                (scope.id(), at.text_range().start())
+                (scope, at.text_range().start())
             };
-            self.symbols
-                .local_types
-                .scopes
-                .entry(header.name.into())
-                .or_default()
-                .insert(
-                    region,
-                    Binding {
-                        start,
-                        binary: name.clone(),
-                    },
-                );
-            let method = if parent.is_some() {
+            if let Some(region) = region {
+                self.symbols
+                    .local_types
+                    .scopes
+                    .entry(header.name.into())
+                    .or_default()
+                    .insert(
+                        region.id(),
+                        Binding {
+                            start,
+                            binary: name.clone(),
+                        },
+                    );
+            }
+            let method = if parent.is_some() || j::EnumConstant::cast(at).is_some() {
                 None
             } else {
                 self.enclosing_method(at)
@@ -198,7 +257,7 @@ impl<'s> Body<'s, '_, '_> {
                     captures: Arc::default(),
                 },
             );
-            if header.source_flags & a::STATIC == 0 {
+            if region.is_some() && header.source_flags & a::STATIC == 0 {
                 self.symbols
                     .enter_local_scope(unit, &name, None, header.node)?;
             }
@@ -239,22 +298,12 @@ impl<'s> Body<'s, '_, '_> {
             });
         }
         decl.check_capture_fields(&self.symbols.source[&decl.name].fields)?;
-        let captures: Arc<[Capture]> = decl
-            .captures
-            .iter()
-            .filter(|c| c.constant.is_none())
-            .cloned()
-            .collect();
+        self.symbols.local_types.register_captures(decl)?;
+        let captures = &self.symbols.local_types.get(&decl.name).at(at)?.captures;
         if captures.is_empty() {
             return Ok(());
         }
         let suffix: String = captures.iter().map(|c| c.ty.descriptor()).collect();
-        self.symbols
-            .local_types
-            .entries
-            .get_mut(&decl.name)
-            .at(at)?
-            .captures = captures;
         let class = self.symbols.source.get_mut(&decl.name).at(at)?;
         for m in &mut decl.methods {
             if m.member.name != "<init>" {
@@ -322,11 +371,12 @@ impl<'s> Body<'s, '_, '_> {
 
     pub(super) fn pass_capture(&mut self, capture: &Capture, at: Node<'_>) -> Result<()> {
         if capture.origin == self.class.header.node.id()
-            && let Some(local) = self.locals.iter().find(|l| l.name == capture.name)
+            && let Some(local) = self.locals.iter_mut().find(|l| l.name == capture.name)
         {
             if !local.assigned.is_assigned() || local.reassigned || local.ty != capture.ty {
                 return Err(error(at, format!("unavailable capture {}", capture.name)));
             }
+            local.is_final = true;
             self.code.load(local.ty.kind(), local.slot);
             return Ok(());
         }

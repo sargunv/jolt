@@ -231,6 +231,15 @@ impl<'s> Unit<'s> {
         Some(self.text(name))
     }
 
+    pub(super) fn anonymous_headers(&self, header: Header<'s>) -> Result<Vec<Header<'s>>> {
+        let mut headers = HeaderList {
+            lexical: self.lexical,
+            classes: vec![],
+        };
+        headers.add_header(header)?;
+        Ok(headers.classes)
+    }
+
     pub(super) fn local_headers(
         &self,
         local: j::LocalTypeDeclaration<'s>,
@@ -1328,18 +1337,7 @@ impl<'s> Declaration<'s> {
     fn emit_nest(&self, symbols: &Symbols<'_>, generated: &[ClassFile], out: &mut Writer) {
         let host = symbols.nest_host(&self.name);
         let mut entries = vec![];
-        if let Some(info) = &self.anonymous {
-            out.enclosing_method(
-                &info.owner,
-                info.method.as_ref().map(|(n, d)| (n.as_str(), d.as_str())),
-            );
-            entries.push((
-                self.name.as_str(),
-                "",
-                "",
-                self.header.flags & (a::ENUM | a::FINAL),
-            ));
-        } else if let Some(local) = symbols.local_types.get(&self.name) {
+        if let Some(local) = symbols.local_types.get(&self.name) {
             if !local.member {
                 out.enclosing_method(
                     &local.owner,

@@ -4,10 +4,9 @@ use crate::{
     Required, Result,
     body::Body,
     declarations::{Declaration, Finals, Header, Implementation, Method},
-    error, feature,
+    error,
     generics::Inference,
     types::Ty,
-    unsupported,
 };
 use jolt_classfile::{Code, Invoke, Kind, Op, access as a};
 use jolt_classpath::Member;
@@ -16,7 +15,6 @@ use jolt_syntax::AstNode;
 use std::collections::{HashMap, HashSet};
 
 struct SuperCall {
-    parent: Member,
     arguments: Code,
     qualifier: Option<(Ty, Code)>,
 }
@@ -25,7 +23,6 @@ pub(super) struct Enclosing {
     pub owner: String,
     pub parent: Member,
     pub diamond: bool,
-    pub method: Option<(String, String)>,
     pub finals: Finals,
 }
 
@@ -144,47 +141,8 @@ impl<'s> Body<'s, '_, '_> {
         qualifier: Option<(Ty, Code)>,
     ) -> Result<Ty> {
         let at = expr.syntax();
-        self.check_anonymous_site(at)?;
         let parent = allocated.class_name().at(at)?;
-        let supertype = self.symbols.get(parent, at)?;
-        if !supertype.permitted_subclasses.is_empty() {
-            return Err(error(at, "anonymous class cannot extend a sealed type"));
-        }
-        let flags = supertype.access;
-        // An anonymous subclass still needs the same implicit qualifier
-        // as a direct new-expression. It cannot bypass the uninitialized
-        // receiver by using another enclosing subtype further out.
-        if self.before_super
-            && qualifier.is_none()
-            && let Some(outer) = supertype.enclosing_class.clone()
-            && self
-                .symbols
-                .local_types
-                .get(parent)
-                .is_none_or(|c| c.member)
-            && self
-                .symbols
-                .hierarchy(&self.class.name, at, |c| c.name == outer)?
-        {
-            return Err(error(
-                at,
-                "cannot reference this before superclass constructor",
-            ));
-        }
-        if flags & a::FINAL != 0 {
-            return Err(error(at, "cannot extend final class"));
-        }
-        if allocated.enclosing_type().is_some_and(|outer| {
-            outer
-                .arguments()
-                .iter()
-                .any(|ty| matches!(ty, Ty::Wildcard | Ty::Extends(_) | Ty::Super(_)))
-        }) {
-            return Err(error(
-                at,
-                "anonymous superclass cannot capture its enclosing type",
-            ));
-        }
+        let flags = self.check_anonymous_base(allocated, qualifier.is_some(), at)?;
         let interface = flags & a::INTERFACE != 0;
         let diamond = site.diamond;
         if interface && !site.explicit.is_empty() {
@@ -214,24 +172,12 @@ impl<'s> Body<'s, '_, '_> {
             } else {
                 inferred
             };
-            self.check_diamond(&inferred, at)?;
+            self.check_denotable(&inferred, at)?;
             inferred
         } else {
             allocated.clone()
         };
         let name = self.class.anonymous_name(Some(body));
-        let (mut decl, mut class) = self.enter_anonymous(at, body, name, &base, flags)?;
-        let ctor = self.anonymous_constructor(
-            &base,
-            &mut decl,
-            &mut class,
-            diamond,
-            SuperCall {
-                parent: method.member,
-                arguments,
-                qualifier,
-            },
-        )?;
         // The creation expression has the anonymous class's own type.
         // Its declared members are selectable, its parent's private ones
         // are not inherited (JLS §15.9.1).
@@ -245,18 +191,108 @@ impl<'s> Body<'s, '_, '_> {
         {
             base.clone()
         } else {
-            Ty::Class(decl.name.clone())
+            Ty::Class(name.clone())
         };
+        let call = SuperCall {
+            arguments,
+            qualifier,
+        };
+        if self.initializing == Some(false)
+            && let Some(existing) = self.symbols.local_types.get(&name)
+            && existing.site == at.id()
+        {
+            // A field or initializer block is lowered once per constructor.
+            // Keep the class unique but evaluate the allocation afresh.
+            let captures = existing.captures.clone();
+            let descriptor = self.symbols.source[&name]
+                .methods
+                .iter()
+                .find(|m| m.name == "<init>")
+                .at(at)?
+                .descriptor
+                .clone();
+            if let Some(reads) = self.symbols.local_types.final_reads.get(&at.id()) {
+                for (field, site) in reads {
+                    self.finals.read(field, at.node(*site))?;
+                }
+            }
+            self.allocate_anonymous(&name, &descriptor, call, &captures, at)?;
+            return Ok(ty);
+        }
+        let (mut classes, class) = self.enter_anonymous(at, body, &name, &base, flags)?;
+        let decl = &mut classes[0];
+        let ctor =
+            self.anonymous_constructor(&base, decl, &class, diamond, method.member, &call)?;
+        self.allocate_anonymous(
+            &decl.name,
+            &ctor.member.descriptor,
+            call,
+            &decl.captures,
+            at,
+        )?;
         self.symbols
             .enter_local_scope(self.class.unit, &decl.name, Some(base), at)?;
-        self.finish_anonymous(decl, class, ctor)?;
+        self.finish_anonymous(classes, class, ctor)?;
         Ok(ty)
     }
 
-    /// An anonymous diamond records its inferred base in a classfile
-    /// signature. A capture variable cannot be named there (JLS §15.9.3).
-    fn check_diamond(&mut self, base: &Ty, at: crate::Node<'_>) -> Result<()> {
-        let mut pending: Vec<_> = base.arguments().iter().collect();
+    fn check_anonymous_base(
+        &mut self,
+        allocated: &Ty,
+        qualified: bool,
+        at: crate::Node<'_>,
+    ) -> Result<u16> {
+        let parent = allocated.class_name().at(at)?;
+        let supertype = self.symbols.get(parent, at)?;
+        if !supertype.permitted_subclasses.is_empty() {
+            return Err(error(at, "anonymous class cannot extend a sealed type"));
+        }
+        let flags = supertype.access;
+        // An anonymous subclass still needs the same implicit qualifier
+        // as a direct new-expression. It cannot bypass the uninitialized
+        // receiver by using another enclosing subtype further out.
+        if self.before_super
+            && !qualified
+            && let Some(outer) = supertype.enclosing_class.clone()
+            && self
+                .symbols
+                .local_types
+                .get(parent)
+                .is_none_or(|c| c.member)
+            && self
+                .symbols
+                .hierarchy(&self.class.name, at, |c| c.name == outer)?
+        {
+            return Err(error(
+                at,
+                "cannot reference this before superclass constructor",
+            ));
+        }
+        if flags & a::FINAL != 0 {
+            return Err(error(at, "cannot extend final class"));
+        }
+        if allocated.enclosing_type().is_some_and(|outer| {
+            outer
+                .arguments()
+                .iter()
+                .any(|ty| matches!(ty, Ty::Wildcard | Ty::Extends(_) | Ty::Super(_)))
+        }) {
+            return Err(error(
+                at,
+                "anonymous superclass cannot capture its enclosing type",
+            ));
+        }
+        if let Some(outer) = allocated.enclosing_type() {
+            self.check_denotable(outer, at)?;
+        }
+        Ok(flags)
+    }
+
+    /// An anonymous class records its inferred base and enclosing type in
+    /// a classfile signature. Captures and intersections cannot be named
+    /// in a type argument there (JLS §15.9.3).
+    fn check_denotable(&mut self, base: &Ty, at: crate::Node<'_>) -> Result<()> {
+        let mut pending = vec![base];
         while let Some(ty) = pending.pop() {
             match ty {
                 Ty::Variable(name, _) if name.starts_with("capture#") => {
@@ -277,23 +313,28 @@ impl<'s> Body<'s, '_, '_> {
         Ok(())
     }
 
-    fn check_anonymous_site(&self, at: crate::Node<'_>) -> Result<()> {
-        // Instance initializers are lowered separately in each nondelegating
-        // constructor. A class declared there must be emitted only once.
-        if self.initializing == Some(false)
-            && self
-                .class
-                .methods
-                .iter()
-                .filter(|m| m.member.name == "<init>")
-                .nth(1)
-                .is_some()
-        {
-            return Err(unsupported(
-                at,
-                "anonymous class in repeated instance initializer",
-            ));
+    fn allocate_anonymous(
+        &mut self,
+        name: &str,
+        descriptor: &str,
+        call: SuperCall,
+        captures: &[Capture],
+        at: crate::Node<'_>,
+    ) -> Result<()> {
+        self.code.new_object(name);
+        self.code.emit(Op::Dup);
+        if self.symbols.source[name].enclosing_class.is_some() {
+            self.code.load(Kind::Ref, u16::from(self.before_super));
         }
+        if let Some((_, code)) = call.qualifier {
+            self.code.append(code);
+        }
+        self.code.append(call.arguments);
+        for c in captures.iter().filter(|c| c.constant.is_none()) {
+            self.pass_capture(c, at)?;
+        }
+        self.code
+            .invoke(Invoke::Special, name, "<init>", descriptor);
         Ok(())
     }
 
@@ -301,23 +342,12 @@ impl<'s> Body<'s, '_, '_> {
         &mut self,
         at: crate::Node<'s>,
         body: j::ClassBody<'s>,
-        name: String,
+        name: &str,
         base: &Ty,
         flags: u16,
-    ) -> Result<(Declaration<'s>, jolt_classpath::Class)> {
+    ) -> Result<(Vec<Declaration<'s>>, jolt_classpath::Class)> {
         let parent = base.class_name().at(at)?;
         let members = body.members().at(at)?;
-        for m in members.items() {
-            match m {
-                j::ClassBodyMember::MethodDeclaration(_)
-                | j::ClassBodyMember::EmptyDeclaration(_)
-                | j::ClassBodyMember::InstanceInitializer(_)
-                | j::ClassBodyMember::StaticInitializer(_)
-                | j::ClassBodyMember::FieldDeclaration(_) => {}
-                _ => return Err(feature(m.syntax())),
-            }
-        }
-        let owner = &self.class.name;
         let header = Header {
             node: at,
             sealing: crate::sealed::Sealing::Ordinary,
@@ -334,7 +364,9 @@ impl<'s> Body<'s, '_, '_> {
             interfaces: None,
             members: members.syntax(),
         };
-        let mut decl = Declaration::enter_as(self.class.unit, header, name, None, self.symbols)?;
+        let headers = self.class.unit.anonymous_headers(header)?;
+        let mut classes = self.enter_local_family(&headers, None, name)?;
+        let decl = &mut classes[0];
         let mut class = self.symbols.source[&decl.name].clone();
         if flags & a::INTERFACE != 0 {
             class.interfaces.push(parent.to_owned());
@@ -348,61 +380,48 @@ impl<'s> Body<'s, '_, '_> {
                 class.signature = Some(base.signature());
             }
         }
-        self.symbols.enter_nest(&decl.name, owner);
         decl.members(&mut class, self.symbols)?;
-        Ok((decl, class))
+        Ok((classes, class))
     }
 
     pub(super) fn finish_anonymous(
         &mut self,
-        mut decl: Declaration<'s>,
+        mut classes: Vec<Declaration<'s>>,
         mut class: jolt_classpath::Class,
         ctor: Method<'s>,
     ) -> Result<()> {
+        let decl = &mut classes[0];
         decl.methods.push(ctor);
         decl.declare_static_initializer();
         class.methods = decl.methods.iter().map(|m| m.member.clone()).collect();
         self.symbols.source.insert(decl.name.clone(), class);
-        crate::constants::fields(std::slice::from_mut(&mut decl), self.symbols)?;
-        decl.validate(self.symbols)?;
-        let file = decl.lower(self.symbols)?.finish(self.symbols)?;
-        self.symbols.generated.push(file);
-        Ok(())
+        self.symbols.local_types.register_captures(decl)?;
+        self.finish_local_family(&mut classes)
     }
 
     fn anonymous_constructor(
         &mut self,
         base: &Ty,
         decl: &mut Declaration<'s>,
-        class: &mut jolt_classpath::Class,
+        class: &jolt_classpath::Class,
         diamond: bool,
-        SuperCall {
-            parent,
-            arguments,
-            qualifier,
-        }: SuperCall,
+        parent: Member,
+        call: &SuperCall,
     ) -> Result<Method<'s>> {
         let at = decl.header.node;
         let owner = &self.class.name;
         let mut ctor = Method::new(at, "<init>", 0, Ty::Void, Implementation::Anonymous);
-        self.code.new_object(&decl.name);
-        self.code.emit(Op::Dup);
         let mut descriptor = String::from("(");
-        if let Some(outer) = self.local_enclosing_instance() {
-            self.code.load(Kind::Ref, u16::from(self.before_super));
+        if let Some(outer) = &class.enclosing_class {
             descriptor.push('L');
-            descriptor.push_str(&outer);
+            descriptor.push_str(outer);
             descriptor.push(';');
             self.symbols
-                .prepare_inner(&decl.name, &outer, &class.fields, &mut []);
-            class.enclosing_class = Some(outer);
-            decl.is_inner = true;
+                .prepare_inner(&decl.name, outer, &class.fields, &mut []);
         }
-        if let Some((ty, code)) = qualifier {
+        if let Some((ty, _)) = &call.qualifier {
             descriptor.push_str(&ty.descriptor());
-            self.code.append(code);
         }
-        self.code.append(arguments);
         let (params, thrown) = self
             .symbols
             .anonymous_signature(&decl.parent, &parent, base, at)?;
@@ -423,7 +442,6 @@ impl<'s> Body<'s, '_, '_> {
         }
         let captures = self.capture_values(decl, base.class_name().at(at)?)?;
         for c in captures.iter().filter(|c| c.constant.is_none()) {
-            self.pass_capture(c, at)?;
             descriptor.push_str(&c.ty.descriptor());
         }
         descriptor.push_str(")V");
@@ -434,19 +452,12 @@ impl<'s> Body<'s, '_, '_> {
         {
             ctor.member.signature = Some("()V".into());
         }
-        self.code.invoke(
-            Invoke::Special,
-            &decl.name,
-            "<init>",
-            &ctor.member.descriptor,
-        );
         decl.captures = captures;
         decl.check_capture_fields(&class.fields)?;
         decl.anonymous = Some(Enclosing {
             owner: owner.clone(),
             parent,
             diamond,
-            method: self.enclosing_method(at),
             finals: self.finals.clone(),
         });
         Ok(ctor)
@@ -544,7 +555,7 @@ impl<'s> Body<'s, '_, '_> {
         base: &str,
         result: &mut Vec<Capture>,
     ) -> Result<()> {
-        if self.symbols.local_types.is_empty() {
+        if !self.symbols.local_types.has_bindings() {
             return Ok(());
         }
         // A constructor or subclass nested in this body may need an

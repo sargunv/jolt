@@ -150,7 +150,9 @@ intermediate member types. A local type's simple name is visible from its
 declaration to the end of its block. Local and anonymous classes can capture
 effectively final variables from enclosing methods. The JVM receives captured
 values as extra constructor arguments. Class files record the enclosing method
-or constructor for reflection.
+or constructor for reflection. An anonymous class can declare member types. When
+multiple constructors run the same field initializer, they allocate the same
+anonymous class and evaluate its arguments and captures independently.
 
 A Java 25 constructor can check arguments, declare locals and assign fields of
 its own class before calling the superclass constructor. The early assignment
@@ -176,12 +178,28 @@ allocate the requested length when called. A bound method reference evaluates
 its receiver once, including the null check. Some combinations of inexact
 references and generic methods still lack a unique inferred target.
 
+An intersection such as `(Runnable & Serializable)` combines the abstract
+methods and defaults of all its bounds. The compiler checks the combined
+contract and asks `LambdaMetafactory.altMetafactory` for the additional
+interfaces and bridge methods. A serializable lambda or method reference also
+needs a way to restore its captured values. The generated `$deserializeLambda$`
+method checks the implementation, functional interface, method types and capture
+count against the original call sites. Jolt reports an unsupported case if two
+different factories would have indistinguishable serialized forms or if a user
+method conflicts with the generated one. Serialized lambdas can depend on
+compiler-generated names. The tests cover round trips within a single build.
+Avoid using them as a persistent data format.
+
 A generic call uses the receiver's inherited type arguments and constraints from
 the arguments and result context. Capture conversion keeps separate upper and
 lower bounds for wildcard arguments. The compiler discards fresh captures after
-each nest. Conditional expressions in an assignment or invocation context can
-pass the target type to both branches. A generic call returning a boxed number
-can then keep a null result without an implicit unboxing step.
+each nest. For a common type of several arguments, it finds the minimal shared
+supertypes and retains their intersection. It preserves identical type arguments
+and uses an unbounded wildcard for differing arguments. This can lose
+information when a more precise wildcard bound exists. Conditional expressions
+in an assignment or invocation context can pass the target type to both
+branches. A generic call returning a boxed number can then keep a null result
+without an implicit unboxing step.
 
 Checked exceptions flow through each try body and its resource cleanup. Catch
 clauses consume matching exceptions in order. Rethrowing an effectively final

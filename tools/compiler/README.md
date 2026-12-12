@@ -28,11 +28,13 @@ class files and failure report under `target/compiler-oracle/`.
 - `frontier` probes features including lambdas, records, exceptions, generics
   and compact source files.
 - `integration` combines JDK calls with generics, access checks, dispatch,
-  boxing, varargs, exception handling, lambdas, records and annotations. The
-  oracle compiles each separate client with both compilers against each library
-  build, checks the client API, and runs all four combinations. The calculator
-  under `demo/` exercises this in the `frontier` suite with a sealed hierarchy,
-  a guarded switch and record patterns.
+  boxing, varargs, exception handling, lambdas, records and annotations. It
+  exercises serialized lambdas and method references, including capture
+  restoration and dispatch through multiple interfaces. The oracle compiles each
+  separate client with both compilers against each library build, checks the
+  client API, and runs all four combinations. The calculator under `demo/`
+  exercises this in the `frontier` suite with a sealed hierarchy, a guarded
+  switch and record patterns.
 - `spring` uses ten files in eight independently compilable groups from the
   pinned Spring Framework import under `tools/import/.imports`.
 - `library` compiles and verifies complete Java source sets without running

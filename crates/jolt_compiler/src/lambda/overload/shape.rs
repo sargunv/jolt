@@ -218,6 +218,82 @@ impl<'s> Body<'s, '_, '_> {
         }
     }
 
+    /// An explicitly typed lambda can narrow an upper wildcard, or
+    /// widen a lower wildcard (JLS §18.5.3). Project fresh variables
+    /// through inherited SAMs before matching the written parameter types.
+    pub(crate) fn explicit_lambda_target(
+        &mut self,
+        expr: j::LambdaExpression<'s>,
+        target: &Ty,
+    ) -> Result<Option<Ty>> {
+        let at = expr.syntax();
+        if !expr
+            .parameters()
+            .at(at)?
+            .elements()
+            .filter_map(item)
+            .any(|p| p.r#type().is_some())
+        {
+            return Ok(None);
+        }
+        let intersection = self.symbols.intersection_bounds(target);
+        let components = intersection
+            .as_deref()
+            .unwrap_or(std::slice::from_ref(target));
+        let mut changes = None;
+        for (i, ty) in components.iter().enumerate() {
+            let Ty::Applied(name, args) = ty else {
+                continue;
+            };
+            if !args
+                .iter()
+                .any(|t| matches!(t, Ty::Wildcard | Ty::Super(_) | Ty::Extends(_)))
+            {
+                continue;
+            }
+            // A marker component has no descriptor to constrain.
+            if intersection.is_some()
+                && !self.symbols.hierarchy(name, at, |c| {
+                    c.methods.iter().any(|m| m.access & access::ABSTRACT != 0)
+                })?
+            {
+                continue;
+            }
+            let mut open = args.clone();
+            for (slot, arg) in open.iter_mut().enumerate() {
+                if matches!(arg, Ty::Wildcard | Ty::Super(_) | Ty::Extends(_)) {
+                    *arg = Ty::Variable(format!("#lambda{slot}"), "java/lang/Object".into());
+                }
+            }
+            let probe = Ty::Applied(name.clone(), open.clone());
+            let sam = self.symbols.functional(&probe, at)?;
+            let mut bindings = std::collections::HashMap::new();
+            for (formal, (_, actual)) in sam.parameters.iter().zip(self.lambda_bindings(expr)?) {
+                if let Some(actual) = actual {
+                    constrain_result(formal, &actual, &mut bindings);
+                }
+            }
+            let mut grounded = args.clone();
+            for (slot, arg) in grounded.iter_mut().zip(&open) {
+                if let Ty::Variable(var, _) = arg
+                    && let Some(input) = bindings.get(var)
+                {
+                    slot.clone_from(input);
+                }
+            }
+            if *args == grounded {
+                continue;
+            }
+            let candidate = Ty::Applied(name.clone(), grounded);
+            if !self.symbols.assignable(&candidate, ty, at)? {
+                return Err(error(at, "lambda parameter incompatible with target bound"));
+            }
+            self.symbols.validate_arguments(&candidate, at)?;
+            changes.get_or_insert_with(|| components.to_vec())[i] = candidate;
+        }
+        Ok(changes.map(|types| self.symbols.intersection(types)))
+    }
+
     fn lambda_bindings(
         &mut self,
         l: j::LambdaExpression<'s>,
@@ -567,7 +643,9 @@ fn constrain_result(
         {
             bindings.entry(name.clone()).or_insert_with(|| ty.clone());
         }
-        (Ty::Array(t), Ty::Array(u)) => constrain_result(t, u, bindings),
+        (Ty::Array(t), Ty::Array(u))
+        | (Ty::Extends(t), Ty::Extends(u))
+        | (Ty::Super(t), Ty::Super(u)) => constrain_result(t, u, bindings),
         (Ty::Applied(n, formals), Ty::Applied(m, args)) if n == m => {
             for (f, a) in formals.iter().zip(args) {
                 constrain_result(f, a, bindings);

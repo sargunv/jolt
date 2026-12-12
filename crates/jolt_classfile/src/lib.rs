@@ -14,7 +14,9 @@ mod pool;
 pub use annotations::{
     Annotation, Annotations, ElementValue, MethodMetadata, TypeAnnotation, TypeStep, TypeTarget,
 };
-pub use code::{Bootstrap, BootstrapArg, Code, Condition, Field, Invoke, Kind, Label, Op};
+pub use code::{
+    Bootstrap, BootstrapArg, Code, Condition, Field, Invoke, Kind, Label, MethodHandle, Op,
+};
 pub use module::{Exports, Module, Provides, Requires};
 use pool::Pool;
 

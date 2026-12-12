@@ -137,6 +137,7 @@ def integration():
     from generic_cases import generic_cases
     from import_cases import import_cases
     from inner_cases import inner_cases
+    from intersection_cases import intersection_cases
     from local_cases import local_cases
     from module_cases import module_cases
     from record_cases import record_cases
@@ -147,6 +148,7 @@ def integration():
     yield from flow()
     yield from conformance()
     yield from inner_cases()
+    yield from intersection_cases()
     yield from local_cases()
     yield from import_cases()
     yield from generic_cases()

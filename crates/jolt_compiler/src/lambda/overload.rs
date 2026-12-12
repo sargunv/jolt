@@ -89,7 +89,6 @@ impl Symbols<'_> {
             } else if params.len() != arity {
                 continue;
             }
-            let sig = method.member.signature.as_deref().unwrap_or_default();
             for i in 0..params.len() {
                 if expressions.get(i).is_some_and(|&e| {
                     functional_operand(e) || matches!(e, j::Expression::ClassLiteralExpression(_))
@@ -110,14 +109,6 @@ impl Symbols<'_> {
                 .any(|(&e, t)| functional_operand(e) && t.kind() != Kind::Ref)
             {
                 continue;
-            }
-            if sig.starts_with('<')
-                && sig.contains(";:")
-                && expressions.iter().zip(&params).any(|(&e, t)| {
-                    functional_operand(e) && t.class_name() == Some("java/lang/Object")
-                })
-            {
-                return Err(unsupported(at, "functional intersection bound"));
             }
             choices.push(Choice {
                 params,
@@ -335,22 +326,6 @@ impl Symbols<'_> {
                 sams.push(None);
                 continue;
             }
-            let Some(interface) = target.class_name() else {
-                return Ok(None);
-            };
-            let descriptor = match self.functional_method(interface, at) {
-                Ok(descriptor) => descriptor,
-                Err(e) if e.kind == crate::DiagnosticKind::Error => return Ok(None),
-                Err(e) => return Err(e),
-            };
-            if descriptor
-                .1
-                .signature
-                .as_deref()
-                .is_some_and(|s| s.starts_with('<'))
-            {
-                return Err(unsupported(at, "overload with generic function type"));
-            }
             let declared = if let Some(sig) = &choice.generic
                 && let Some(inputs) = shape.inputs()
                 && let Some(open) = Self::open_functional_parameter(sig, i, target)
@@ -359,7 +334,7 @@ impl Symbols<'_> {
             } else {
                 None
             };
-            let sam = match self.instantiate_functional(target, descriptor, at) {
+            let sam = match self.functional(target, at) {
                 Ok(sam) => sam,
                 Err(e) if e.kind == crate::DiagnosticKind::Error => return Ok(None),
                 Err(e) => return Err(e),

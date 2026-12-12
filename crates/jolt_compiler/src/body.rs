@@ -991,7 +991,9 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
 /// entire descriptor, including the dimensions.
 fn verification_type(ty: &Ty) -> Option<String> {
     match ty {
-        Ty::Class(name) | Ty::Applied(name, _) | Ty::Inner(name, _) => Some(name.clone()),
+        Ty::Class(name) | Ty::Applied(name, _) | Ty::Inner(name, _) | Ty::Variable(_, name) => {
+            Some(name.clone())
+        }
         Ty::Array(_) => Some(ty.descriptor()),
         _ => None,
     }
@@ -1007,9 +1009,7 @@ impl Body<'_, '_, '_> {
     }
 
     /// Common type of two standalone expression arms. A target-typed
-    /// conditional can use its declared target directly. For standalone
-    /// joins we retain one representable supertype; intersection types and
-    /// generic least-containing type arguments are not modeled here.
+    /// conditional can use its declared target directly.
     pub(super) fn join_type(&mut self, left: &Ty, right: &Ty, at: Node<'_>) -> Result<Ty> {
         if left == right {
             return Ok(left.clone());
@@ -1042,80 +1042,7 @@ impl Body<'_, '_, '_> {
     }
 
     pub(super) fn join_reference(&mut self, left: &Ty, right: &Ty, at: Node<'_>) -> Result<Ty> {
-        if self.symbols.assignable(left, right, at)? {
-            return Ok(right.clone());
-        }
-        if self.symbols.assignable(right, left, at)? {
-            return Ok(left.clone());
-        }
-        if let (Ty::Array(x), Ty::Array(y)) = (left, right)
-            && x.kind() == Kind::Ref
-            && y.kind() == Kind::Ref
-        {
-            // Component types never undergo numeric unboxing.
-            return Ok(Ty::Array(Box::new(self.join_reference(x, y, at)?)));
-        }
-        let (Some(l), Some(r)) = (left.class_name(), right.class_name()) else {
-            return Ok(Ty::Class("java/lang/Object".into()));
-        };
-        let owner = self.common_reference(l, r, at)?;
-        if owner == "java/lang/Object"
-            || (left.arguments().is_empty() && right.arguments().is_empty())
-        {
-            return Ok(Ty::Class(owner));
-        }
-        let a = self.symbols.supertype_arguments(left, &owner, at)?;
-        let b = self.symbols.supertype_arguments(right, &owner, at)?;
-        if a.is_empty() || b.is_empty() {
-            return Ok(Ty::Class(owner));
-        }
-        let args = a
-            .into_iter()
-            .zip(b)
-            .map(|(x, y)| if x == y { x } else { Ty::Wildcard })
-            .collect();
-        Ok(Ty::Applied(owner, args))
-    }
-
-    /// Visit each ancestor once per operand, including inherited
-    /// interfaces. A shared class other than Object wins. Otherwise keep
-    /// the most specific shared interface if it is unique.
-    fn common_reference(&mut self, left: &str, right: &str, at: Node<'_>) -> Result<String> {
-        use std::collections::{HashSet, VecDeque};
-        let mut left_types = HashSet::new();
-        let mut queue = VecDeque::from([left.to_owned()]);
-        while let Some(name) = queue.pop_front() {
-            if !left_types.insert(name.clone()) {
-                continue;
-            }
-            let class = self.symbols.get(&name, at)?;
-            queue.extend(class.super_name.iter().chain(&class.interfaces).cloned());
-        }
-        queue.push_back(right.to_owned());
-        let mut visited = HashSet::new();
-        let mut interfaces = HashSet::new();
-        let mut parents = HashSet::new();
-        while let Some(name) = queue.pop_front() {
-            if !visited.insert(name.clone()) {
-                continue;
-            }
-            let class = self.symbols.get(&name, at)?;
-            queue.extend(class.super_name.iter().chain(&class.interfaces).cloned());
-            if left_types.contains(&name) && name != "java/lang/Object" {
-                if class.access & access::INTERFACE == 0 {
-                    return Ok(name);
-                }
-                interfaces.insert(name);
-                parents.extend(class.interfaces.iter().cloned());
-            }
-        }
-        let mut remaining = interfaces.difference(&parents);
-        if let Some(name) = remaining.next()
-            && remaining.next().is_none()
-        {
-            return Ok(name.clone());
-        }
-        Ok("java/lang/Object".into())
+        self.symbols.join_reference(left, right, at)
     }
 }
 

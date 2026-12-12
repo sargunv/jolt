@@ -2,10 +2,12 @@
 
 from cases import invalid, program
 from method_reference_cases import method_reference_cases
+from serialization_cases import serialization_cases
 
 
 def functional_cases():
     yield from method_reference_cases()
+    yield from serialization_cases()
     yield program(
         "functional-typed-parameters",
         """

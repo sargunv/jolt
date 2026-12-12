@@ -21,7 +21,7 @@ pub enum Kind {
     Void,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Invoke {
     Static,
     Virtual,
@@ -29,6 +29,30 @@ pub enum Invoke {
     Interface,
     StaticInterface,
     SpecialInterface,
+}
+
+/// Direct JVM implementation handle for a bootstrap method argument.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct MethodHandle {
+    pub kind: Invoke,
+    pub owner: String,
+    pub name: String,
+    pub descriptor: String,
+}
+
+impl MethodHandle {
+    /// JVMS §4.4.8. This tag also identifies the implementation in
+    /// `java.lang.invoke.SerializedLambda`.
+    #[must_use]
+    pub fn reference_kind(&self) -> u8 {
+        match self.kind {
+            Invoke::Virtual => 5,
+            Invoke::Static | Invoke::StaticInterface => 6,
+            Invoke::Special if self.name == "<init>" => 8,
+            Invoke::Special | Invoke::SpecialInterface => 7,
+            Invoke::Interface => 9,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -168,8 +192,9 @@ pub struct Bootstrap {
 }
 
 /// Additional arguments after the JVM-supplied lookup, name and method type.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BootstrapArg {
+    Int(i32),
     Class(String),
     String(String),
     GetField {
@@ -178,12 +203,7 @@ pub enum BootstrapArg {
         descriptor: String,
     },
     MethodType(String),
-    Method {
-        kind: Invoke,
-        owner: String,
-        name: String,
-        descriptor: String,
-    },
+    Method(MethodHandle),
 }
 
 #[derive(Debug)]
@@ -397,6 +417,32 @@ impl Code {
 
     pub fn load(&mut self, kind: Kind, slot: u16) {
         self.insns.push(Insn::Load(kind, slot));
+    }
+
+    /// Turn an instance body into a static body when no instruction needs
+    /// its receiver. Relocate local references before computing frames.
+    #[must_use]
+    pub fn remove_unused_receiver(&mut self) -> bool {
+        if self.local_slots().any(|slot| *slot == 0) {
+            return false;
+        }
+        for slot in self.local_slots() {
+            *slot -= 1;
+        }
+        true
+    }
+
+    fn local_slots(&mut self) -> impl Iterator<Item = &mut u16> {
+        let insns = self.insns.iter_mut().filter_map(|i| match i {
+            Insn::Load(_, slot) | Insn::Store(_, slot) | Insn::Increment(slot, _) => Some(slot),
+            _ => None,
+        });
+        let frames = self.references.iter_mut().filter_map(|r| match r {
+            Reference::Local(slot, _) => Some(slot),
+            Reference::Operand(_, _) => None,
+        });
+        let annotations = self.sites.iter_mut().flat_map(|s| s.local_slots());
+        insns.chain(frames).chain(annotations)
     }
 
     pub fn store(&mut self, kind: Kind, slot: u16) {

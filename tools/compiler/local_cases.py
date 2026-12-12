@@ -4,6 +4,7 @@ from cases import invalid, program
 
 
 def local_cases():
+    yield from anonymous_members()
     yield program(
         "local-anonymous-lambda-capture",
         """
@@ -495,3 +496,199 @@ def local_cases():
         ),
     ]:
         yield invalid(f"local-{name}", code, members)
+
+
+def anonymous_members():
+    yield program(
+        "local-anonymous-member-annotation",
+        """
+        new Runnable() {
+            @Mark(Nested.ID) class Nested { static final String ID = "member"; }
+            public void run() {
+                System.out.println(Nested.class.getAnnotation(Mark.class).value());
+                System.out.println(Nested.class.getDeclaringClass().getName());
+                System.out.println(getClass().getDeclaredClasses().length);
+                System.out.println(Nested.class.getNestHost().getName());
+            }
+        }.run();
+        """,
+        """
+        @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME)
+        @interface Mark { String value(); }
+        """,
+    )
+    yield program(
+        "local-anonymous-member-generic",
+        "new Host<Integer>().make().run();",
+        """
+        @java.lang.annotation.Target(java.lang.annotation.ElementType.TYPE_USE)
+        @interface Mark {}
+        static class Host<T> {
+            Runnable make() {
+                return new Runnable() {
+                    class Inner<U> {
+                        @Mark String @Mark [] labels = {"inner"};
+                        U id(U value) { return value; }
+                    }
+                    Inner<String> field = new Inner<String>();
+                    public void run() { System.out.println(field.id(field.labels[0])); }
+                };
+            }
+        }
+        """,
+    )
+    yield program(
+        "local-anonymous-member-capture",
+        "make(42).run();",
+        """
+        static Runnable make(int n) {
+            return new Runnable() {
+                class Handler { int read() { return n; } }
+                Handler h = new Handler();
+                public void run() { System.out.println(h.read()); }
+            };
+        }
+        """,
+    )
+    yield program(
+        "local-anonymous-inherited-outer",
+        """
+        Host<String> host = new Host<String>();
+        host.value = "inherited";
+        System.out.println(host.new Factory().make().read().length());
+        """,
+        """
+        static class Host<T> {
+            T value;
+            abstract class Base<U> {
+                T inherited() { return value; }
+                abstract U read();
+            }
+            class Factory {
+                Base<T> make() {
+                    return new Base<T>() { T read() { return inherited(); } };
+                }
+            }
+        }
+        """,
+    )
+    yield program(
+        "local-anonymous-repeated-initializer",
+        """
+        Main a = new Main();
+        Main b = new Main(1L, 2.0);
+        Main c = new Main(0);
+        System.out.println(a.value.read() + ":" + b.value.read() + ":" + c.value.read());
+        System.out.println(a.value.getClass() == b.value.getClass());
+        System.out.println(a.value.getClass().getEnclosingMethod() == null);
+        System.out.println(a.value.getClass().getEnclosingConstructor() == null);
+        a.task.run();
+        b.task.run();
+        c.task.run();
+        """,
+        """
+        static int count;
+        abstract static class Base {
+            final int n;
+            Base(int n) { this.n = n; }
+            abstract int read();
+        }
+        Base value = new Base(++count) {
+            class Nested { int get() { return n; } }
+            int read() { return new Nested().get(); }
+        };
+        Runnable task;
+        {
+            long x = ++count;
+            task = new Runnable() { public void run() { System.out.println(x); } };
+        }
+        Main() {}
+        Main(long ignored, double wider) {}
+        Main(int delegating) { this(); }
+        """,
+    )
+    yield program(
+        "local-anonymous-prologue",
+        """
+        System.out.println(new Main().o);
+        System.out.println(new Main(7).o);
+        """,
+        """
+        final int n;
+        Object o = new Object() {
+            int field = n;
+            public String toString() { return "" + field; }
+        };
+        Main() { n = 1; super(); }
+        Main(int arg) { n = arg; super(); }
+        """,
+    )
+    yield invalid(
+        "local-anonymous-prologue-read",
+        "var.might.not.have.been.initialized",
+        """final int n;
+    Object o = new Object() { int field = n; };
+    Bad() { n = 1; super(); }
+    Bad(int arg) { n = arg; }""",
+    )
+    yield invalid(
+        "local-anonymous-member-scope",
+        "cant.resolve.location",
+        """Object o = new Object() { class Nested {} };
+    Nested leaked;""",
+    )
+    yield invalid(
+        "local-anonymous-annotation-cycle",
+        "cyclic.annotation.element",
+        """@interface A {
+        B b();
+    }
+    @interface B { C[] c(); }
+    @interface C { B b(); }""",
+    )
+    yield program(
+        "local-anonymous-enum-member",
+        """
+        System.out.println(Kind.A.read());
+        System.out.println(Kind.A.getClass().getDeclaredClasses().length);
+        """,
+        """
+        enum Kind {
+            A {
+                class Label { String label() { return name(); } }
+                String read() { return new Label().label(); }
+            };
+            abstract String read();
+        }
+        """,
+    )
+    yield program(
+        "local-anonymous-repeated-qualifier",
+        """
+        Main a = new Main();
+        Main b = new Main(1L);
+        System.out.println(a.value.read());
+        System.out.println(b.value.read());
+        """,
+        """
+        static int count;
+        static class Owner {
+            int n = ++count;
+            class Value {
+                int x;
+                Value(int k) { x = k; }
+                int read() { return n * 10 + x; }
+            }
+        }
+        Owner.Value value = new Owner().new Value(++count) {};
+        Main() {}
+        Main(long ignored) {}
+        """,
+    )
+    yield invalid(
+        "local-anonymous-enclosing-name",
+        "already.defined",
+        """Object o = new Object() {
+        class Bad {}
+    };""",
+    )
