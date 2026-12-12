@@ -58,15 +58,21 @@ pub(super) struct Header<'s> {
 }
 
 impl<'s> Header<'s> {
-    /// Enum members are declared after the semicolon, but their scope
-    /// also includes the constants and their class bodies (JLS §6.3).
-    pub(super) fn member_scope(self) -> Node<'s> {
-        if self.flags & a::ENUM != 0
+    /// Enum constants and record components are in scope for member
+    /// lookup (JLS §6.3). A record's implements clause between the
+    /// component list and body is outside both regions.
+    pub(super) fn member_scopes(self) -> impl Iterator<Item = Node<'s>> {
+        let body = if self.flags & a::ENUM != 0
             && let Some(body) = self.members.parent().and_then(j::EnumBody::cast)
         {
-            return body.syntax();
-        }
-        self.members
+            body.syntax()
+        } else {
+            self.members
+        };
+        let components = j::RecordDeclaration::cast(self.node)
+            .and_then(j::RecordDeclaration::components)
+            .map(AstNode::syntax);
+        std::iter::once(body).chain(components)
     }
 }
 
@@ -328,12 +334,13 @@ impl<'s> Unit<'s> {
         let range = site.text_range();
         let mut index = self
             .classes
-            .partition_point(|h| h.member_scope().text_range().start() <= range.start())
+            .partition_point(|h| h.node.text_range().start() <= range.start())
             .checked_sub(1);
         while let Some(i) = index {
             let owner = &self.names[i];
-            let body = self.classes[i].member_scope().text_range();
-            if range.end() <= body.end()
+            let mut scopes = self.classes[i].member_scopes().map(Node::text_range);
+            if let Some(body) =
+                scopes.find(|r| r.start() <= range.start() && range.end() <= r.end())
                 && let Some(member) = symbols.member_type_name(owner, name, site)?
             {
                 return Ok(Some(NestedType {

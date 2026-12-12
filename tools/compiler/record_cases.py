@@ -5,6 +5,38 @@ from cases import Case, invalid, program
 
 def record_cases():
     yield program(
+        "record-component-member-scope",
+        """
+        Piece piece = new Piece(Piece.Kind.TEXT, "comment");
+        System.out.println(piece.kind());
+        System.out.println(new Value(Value.Kind.ONE));
+        record Local(Kind kind) { enum Kind { TWO } }
+        System.out.println(new Local(Local.Kind.TWO));
+        record Inherited(Kind kind) implements Parent {}
+        System.out.println(new Inherited(Inherited.Kind.ONE));
+        """,
+        """
+        enum Kind { OUTER }
+        record Piece(@Mark Kind kind, String text) {
+            @interface Mark {}
+            enum Kind { TEXT }
+        }
+        interface Parent { enum Kind { ONE } }
+        record Value(Kind kind) implements Parent {}
+        """,
+    )
+    for site, declaration in [
+        ("bound", "record R<T extends Tag>(T value) { interface Tag {} }"),
+        ("implements", "record R(int n) implements Tag { interface Tag {} }"),
+        ("annotation", "@Tag record R(int n) { @interface Tag {} }"),
+    ]:
+        yield Case(
+            "record-component-outside-" + site,
+            {"R.java": declaration},
+            None,
+            "cant.resolve",
+        )
+    yield program(
         "record-explicit-assignment",
         """
         System.out.println(new Pair(2, 3));

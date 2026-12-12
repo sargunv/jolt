@@ -19,6 +19,8 @@ use std::{collections::HashMap, sync::Arc};
 pub(super) struct LocalTypes {
     entries: HashMap<String, LocalClass>,
     scopes: HashMap<String, HashMap<NodeId, Binding>>,
+    /// Body and record component scopes with potential inherited types.
+    inherited: HashMap<NodeId, String>,
     /// Reads of blank final fields by anonymous instance initializers.
     /// Each enclosing constructor reaches the site with its own flow state.
     pub final_reads: HashMap<NodeId, Vec<(String, NodeId)>>,
@@ -77,18 +79,43 @@ impl LocalTypes {
         self.get(owner).is_some_and(|c| !c.captures.is_empty())
     }
 
+    fn binding(&self, name: &str, scope: NodeId, at: TextSize) -> Option<&str> {
+        let binding = self.scopes.get(name)?.get(&scope)?;
+        (binding.start <= at).then_some(&binding.binary)
+    }
+
     pub(super) fn resolve(&self, name: &str, at: Node<'_>) -> Option<&str> {
-        let bindings = self.scopes.get(name)?;
-        std::iter::successors(Some(at), |n| n.parent()).find_map(|scope| {
-            bindings
-                .get(&scope.id())
-                .filter(|b| b.start <= at.text_range().start())
-                .map(|b| b.binary.as_str())
-        })
+        if !self.scopes.contains_key(name) {
+            return None;
+        }
+        std::iter::successors(Some(at), |n| n.parent())
+            .find_map(|scope| self.binding(name, scope.id(), at.text_range().start()))
     }
 }
 
 impl Symbols<'_> {
+    /// A local type can inherit a member with the same simple name as
+    /// a local or member type in an enclosing scope. Search inside out.
+    pub(super) fn local_type_name(&mut self, name: &str, at: Node<'_>) -> Result<Option<String>> {
+        if self.local_types.inherited.is_empty() {
+            return Ok(self.local_types.resolve(name, at).map(str::to_owned));
+        }
+        for scope in std::iter::successors(Some(at), |n| n.parent()) {
+            if let Some(local) = self
+                .local_types
+                .binding(name, scope.id(), at.text_range().start())
+            {
+                return Ok(Some(local.to_owned()));
+            }
+            if let Some(owner) = self.local_types.inherited.get(&scope.id()).cloned()
+                && let Some(member) = self.member_type_name(&owner, name, at)?
+            {
+                return Ok(Some(member));
+            }
+        }
+        Ok(None)
+    }
+
     /// A member of a local or anonymous class nested within a generic
     /// instance has a dotted signature suffix (JVMS §4.7.9.1). The local
     /// class itself keeps its binary name, even in a generic method.
@@ -214,10 +241,7 @@ impl<'s> Body<'s, '_, '_> {
                 None => binary.to_owned(),
             };
             let mut decl = Declaration::enter_as(unit, header, name.clone(), parent, self.symbols)?;
-            let (region, start) = if let Some(index) = header.outer {
-                let region = headers[index].member_scope();
-                (Some(region), region.text_range().start())
-            } else {
+            if header.outer.is_none() {
                 self.symbols.enter_nest(&name, owner);
                 if header.source_flags & a::STATIC == 0
                     && let Some(outer) = self.local_enclosing_instance()
@@ -225,9 +249,30 @@ impl<'s> Body<'s, '_, '_> {
                     decl.is_inner = true;
                     self.symbols.source.get_mut(&name).at(at)?.enclosing_class = Some(outer);
                 }
-                (scope, at.text_range().start())
-            };
-            if let Some(region) = region {
+            }
+            if header.parent.is_some()
+                || header.interfaces.is_some()
+                || header.flags & a::ENUM != 0
+                || header.name.is_empty()
+            {
+                for region in header.member_scopes() {
+                    self.symbols
+                        .local_types
+                        .inherited
+                        .insert(region.id(), name.clone());
+                }
+            }
+            let regions = header
+                .outer
+                .into_iter()
+                .flat_map(|i| headers[i].member_scopes())
+                .chain(scope.filter(|_| header.outer.is_none()));
+            for region in regions {
+                let start = if header.outer.is_some() {
+                    region.text_range().start()
+                } else {
+                    at.text_range().start()
+                };
                 self.symbols
                     .local_types
                     .scopes
@@ -257,7 +302,7 @@ impl<'s> Body<'s, '_, '_> {
                     captures: Arc::default(),
                 },
             );
-            if region.is_some() && header.source_flags & a::STATIC == 0 {
+            if (header.outer.is_some() || scope.is_some()) && header.source_flags & a::STATIC == 0 {
                 self.symbols
                     .enter_local_scope(unit, &name, None, header.node)?;
             }
