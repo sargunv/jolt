@@ -1,14 +1,14 @@
 # Java compiler measurements
 
-This run used revision `339f5e21` on an Apple M6 with 12 logical CPUs, macOS
+This run used revision `a18310dc` on an Apple M6 with 12 logical CPUs, macOS
 27.0.1 arm64 and the project's JDK 25.0.3. The [harness guide](README.md)
 describes input selection and verification.
 
 ## Correctness
 
-- The release binary matched all 1,140 cases at seed 2501. The suite included
-  1,107 local probes, eight Spring groups and 25 library builds. Both compilers
-  accepted 464 cases and rejected 676 at the expected file and line. Each
+- The release binary matched all 1,287 cases at seed 2501. The suite included
+  1,254 local probes, eight Spring groups and 25 library builds. Both compilers
+  accepted 534 cases and rejected 753 at the expected file and line. Each
   generator produced 512 methods. Both generated cases also passed at seed 15.
 - With Java executables off `PATH` and `JAVA_HOME` pointing to the pinned JDK,
   Jolt compiled 1,392 sources in 25 library builds. Reversing and shuffling the
@@ -34,22 +34,31 @@ describes input selection and verification.
   files. The other 4,769 files did not enter the comparison. No full Spring
   module build was attempted in this sweep.
 
+The CLI test `compile_switch_restores_wide_arguments_after_cleanup` runs
+separately. It passes a `long` and a `double` to a constructor before a switch
+expression containing `try`, `catch` and `finally`. javac 25.0.3 exits with a
+`NullPointerException` in `Gen.doHandleSwitchExpression`. The JVM verified
+Jolt's output and both execution paths printed the expected results. This test
+is outside the agreement counts.
+
 ### Independent OpenJDK compiler tests
 
-The [OpenJDK sweep](langtools.md) compared 1,491 isolated tests from `jdk-25+36`
-with javac 25.0.3. Of these, 1,386 matched and 105 differed. No invalid program
-was accepted. Every class produced for a valid input passed JVM verification.
+The two [OpenJDK sweeps](langtools.md) compared 1,974 isolated tests from
+`jdk-25+36` with javac 25.0.3. Of these, 1,890 matched and 84 differed. Jolt
+accepted none of the 867 invalid programs. Every class produced for a valid
+input passed JVM verification. Neither sweep runs the test programs.
 
-| Reference outcome | Matched | Unsupported |      Wrong decision | Diagnostic location mismatch | API mismatch |
-| ----------------- | ------: | ----------: | ------------------: | ---------------------------: | -----------: |
-| 624 valid         |     601 |           3 | 19 false rejections |                            0 |            1 |
-| 867 invalid       |     785 |          15 | 0 false acceptances |                           67 |            0 |
+| Selection | Reference outcome | Matched | Unsupported |      Wrong decision | Diagnostic location mismatch | API mismatch |
+| --------- | ----------------- | ------: | ----------: | ------------------: | ---------------------------: | -----------: |
+| Compile   | 624 valid         |     612 |           3 |  8 false rejections |                            0 |            1 |
+| Compile   | 867 invalid       |     806 |           7 | 0 false acceptances |                           54 |            0 |
+| Main      | 483 valid         |     472 |           2 |  9 false rejections |                            0 |            0 |
 
-Thirteen of the 18 unsupported cases involve overload resolution with functional
+Seven of the 12 unsupported cases involve overload resolution with functional
 arguments. Four hit class file limits and one reaches the expression nesting
-limit. The sweep does not run the programs. A negative case matches if Jolt
-reports an error at the same file and line as javac and emits no classes. That
-leaves the diagnostic wording and underlying cause unchecked.
+limit. A negative case matches if Jolt reports an error at the same file and
+line as javac and emits no classes. That leaves the diagnostic wording and
+underlying cause unchecked.
 
 The API mismatch is in
 `annotations/typeAnnotations/newlocations/AllLocations.java`. On two annotations
@@ -69,17 +78,17 @@ reads source files and writes a fresh directory on a warm filesystem cache.
 
 | Workload                           | Jolt CLI | javac CLI | Jolt API | javac API |
 | ---------------------------------- | -------: | --------: | -------: | --------: |
-| ANTLR runtime, 174 files           |   26.756 |   645.758 |   20.860 |    98.383 |
-| Commons Codec, 80 files            |   18.095 |   573.299 |   12.752 |    69.635 |
-| Commons Lang, 249 files            |   52.173 |  1117.935 |   43.507 |   235.043 |
-| Gson, 81 files                     |   22.959 |   617.047 |   16.205 |    83.743 |
-| SnakeYAML, 123 files               |   26.284 |   606.789 |   19.871 |    87.841 |
-| JavaPoet, 17 files                 |   11.868 |   421.585 |    6.379 |    48.433 |
-| SLF4J API, 47 files                |   10.473 |   383.733 |    5.635 |    40.256 |
-| Spring standalone batch, 231 files |   25.531 |   483.677 |   18.006 |    66.393 |
-| Checker qualifiers, 357 files      |   24.456 |   454.975 |   19.317 |    69.225 |
-| Generated, 1,000 files             |   38.943 |   532.830 |   34.454 |   103.373 |
-| Generated, 1 file                  |    2.970 |   147.243 |    0.093 |     5.446 |
+| ANTLR runtime, 174 files           |   29.087 |   650.428 |   21.527 |    96.751 |
+| Commons Codec, 80 files            |   18.273 |   580.748 |   12.597 |    71.498 |
+| Commons Lang, 249 files            |   53.623 |  1100.428 |   43.741 |   237.833 |
+| Gson, 81 files                     |   23.550 |   612.064 |   16.767 |    82.147 |
+| SnakeYAML, 123 files               |   26.986 |   610.747 |   20.288 |    89.776 |
+| JavaPoet, 17 files                 |   11.914 |   422.640 |    6.324 |    49.094 |
+| SLF4J API, 47 files                |   10.402 |   384.064 |    5.650 |    39.050 |
+| Spring standalone batch, 231 files |   25.452 |   484.442 |   18.593 |    68.973 |
+| Checker qualifiers, 357 files      |   24.887 |   459.246 |   22.981 |    66.260 |
+| Generated, 1,000 files             |   39.724 |   533.837 |   35.191 |   108.807 |
+| Generated, 1 file                  |    3.068 |   147.008 |    0.094 |     5.536 |
 
 The relative timings depend on source complexity, filesystem and JVM warmup.
 Jolt implements a subset of javac's checks. These measurements exclude
@@ -114,4 +123,5 @@ acceptances or other conformance failures.
 
 ```sh
 mise exec -- python tools/compiler/langtools.py
+mise exec -- python tools/compiler/langtools.py --suite main
 ```
