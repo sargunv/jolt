@@ -1,14 +1,14 @@
 # Java compiler measurements
 
-This run used revision `b94911f0` on an Apple M6 with 12 logical CPUs, macOS
+This run used revision `97a14513` on an Apple M6 with 12 logical CPUs, macOS
 27.0.1 arm64 and the project's JDK 25.0.3. The [harness guide](README.md)
 describes input selection and verification.
 
 ## Correctness
 
-- The release binary matched all 1,473 cases at seed 2501. The suite included
-  1,427 local probes, eight Spring groups and 38 library builds. Both compilers
-  accepted 620 cases and rejected 853 at the expected file and line. Each
+- The release binary matched all 1,483 cases at seed 2501. The suite included
+  1,437 local probes, eight Spring groups and 38 library builds. Both compilers
+  accepted 622 cases and rejected 861 at the expected file and line. Each
   generator produced 512 methods. Both generated cases also passed at seed 15.
 - With Java executables off `PATH` and `JAVA_HOME` pointing to the pinned JDK,
   Jolt compiled 2,267 sources in 38 library builds. Reversing and shuffling the
@@ -18,8 +18,14 @@ describes input selection and verification.
   compiler. They exercise generated source from JavaPoet, annotated records in
   Gson, JSON record binding and Java time in Jackson, YAML aliases in SnakeYAML,
   stream collectors and reflective calls in Commons Lang and other
-  [library behavior](README.md#running-library-clients). A separate named module
-  test discovers service providers on the module path.
+  [library behavior](README.md#running-library-clients). The separate
+  [module path tests](README.md#testing-the-module-path) passed 20 JVM
+  executions and 44 rejection checks across the four pairings. Three named
+  clients of Gson, Jackson and SLF4J passed all 12 executions.
+- The default JDK visibility sweep matched all 1,951 probes. It covered 71
+  module imports and both a wildcard import and a package declaration for each
+  of 940 packages. Both compilers accepted 992 and rejected 959. These probes
+  check acceptance, diagnostic locations and output paths.
 - The [library suite](README.md) verifies complete Java source sets. These
   include ANTLR, Apache Commons CLI, Codec, CSV and Lang, jopt-simple, lz4-java,
   Gson, JavaPoet, SnakeYAML, RE2/J, JSON-java, minimal-json, the Checker
@@ -35,7 +41,7 @@ describes input selection and verification.
   files. The other 4,769 files did not enter the comparison. No full Spring
   module build was attempted in this sweep.
 
-The `compiler-tools` case builds all four Java helpers from this directory and
+The `compiler-tools` case builds all five Java helpers from this directory and
 runs the resulting inspector on its own class files. The inspector used to check
 both builds is always compiled independently with javac.
 
@@ -86,21 +92,21 @@ reads source files and writes a fresh directory on a warm filesystem cache.
 
 | Workload                           | Jolt CLI | javac CLI | Jolt API | javac API |
 | ---------------------------------- | -------: | --------: | -------: | --------: |
-| ANTLR runtime, 174 files           |   23.517 |   647.735 |   18.128 |   100.531 |
-| Commons Codec, 80 files            |   16.531 |   573.711 |   10.747 |    71.068 |
-| Commons Lang, 249 files            |   44.590 |  1100.182 |   36.403 |   230.053 |
-| Jackson Databind, 478 files        |  112.303 |  1532.574 |   94.673 |   439.974 |
-| Gson, 81 files                     |   20.885 |   614.346 |   14.480 |    82.780 |
-| SnakeYAML, 123 files               |   23.809 |   607.352 |   17.934 |    91.472 |
-| JavaPoet, 17 files                 |   11.545 |   426.075 |    5.662 |    45.379 |
-| SLF4J API, 47 files                |   10.126 |   380.301 |    5.203 |    42.420 |
-| Spring standalone batch, 231 files |   25.190 |   481.108 |   17.639 |    69.667 |
-| Checker qualifiers, 357 files      |   25.414 |   455.817 |   19.595 |    64.252 |
-| Generated, 1,000 files             |   38.527 |   533.282 |   33.966 |   103.480 |
-| Generated, 1 file                  |    2.930 |   146.080 |    0.092 |     5.364 |
+| ANTLR runtime, 174 files           |   23.233 |   645.959 |   16.979 |    96.954 |
+| Commons Codec, 80 files            |   16.287 |   577.723 |   10.894 |    69.681 |
+| Commons Lang, 249 files            |   44.019 |  1104.513 |   36.408 |   235.477 |
+| Jackson Databind, 478 files        |  108.900 |  1537.864 |   91.007 |   439.760 |
+| Gson, 81 files                     |   20.685 |   609.218 |   15.899 |    82.459 |
+| SnakeYAML, 123 files               |   24.118 |   604.503 |   17.705 |    87.349 |
+| JavaPoet, 17 files                 |   11.368 |   426.461 |    5.981 |    50.744 |
+| SLF4J API, 47 files                |   10.238 |   383.106 |    5.350 |    40.411 |
+| Spring standalone batch, 231 files |   24.879 |   484.202 |   18.291 |    68.010 |
+| Checker qualifiers, 357 files      |   25.003 |   455.901 |   19.956 |    64.023 |
+| Generated, 1,000 files             |   38.570 |   531.528 |   34.228 |   103.519 |
+| Generated, 1 file                  |    3.210 |   147.118 |    0.092 |     5.799 |
 
-Across the nine libraries and the Spring batch, javac took 13.6 to 37.6 times as
-long as Jolt with fresh processes and 3.3 to 8.2 times as long with warm APIs.
+Across the nine libraries and the Spring batch, javac took 14.1 to 37.5 times as
+long as Jolt with fresh processes and 3.2 to 8.5 times as long with warm APIs.
 These ratios exclude the two generated workloads. The relative timings depend on
 source complexity, filesystem and JVM warmup. Jolt implements a subset of
 javac's checks. These measurements exclude annotation processing, incremental
@@ -116,6 +122,9 @@ mise exec -- cargo build --release -p jolt_cli -p jolt_compiler --bin jolt --exa
 mise exec -- python tools/compiler/oracle.py --suite all --count 512
 mise exec -- python tools/compiler/oracle.py --case 'generated*' --seed 15 --count 512
 mise exec -- python tools/compiler/clients.py
+mise exec -- python tools/compiler/module_path.py
+mise exec -- python tools/compiler/module_libraries.py
+mise exec -- python tools/compiler/platform_scope.py
 mise exec -- python tools/compiler/sweep.py
 mise run compiler:bench --library antlr --warmups 12 --runs 11
 mise run compiler:bench --library commons-codec --warmups 12 --runs 11

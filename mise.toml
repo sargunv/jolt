@@ -65,6 +65,11 @@ description = "Compile and run separate Java modules with Jolt and javac"
 depends = ["build:jolt"]
 run = "python tools/compiler/module_path.py --jolt target/debug/jolt"
 
+[tasks."compiler:platform"]
+description = "Compare default visibility of every JDK module and package with javac"
+depends = ["build:jolt"]
+run = "python tools/compiler/platform_scope.py --jolt target/debug/jolt"
+
 [tasks."compiler:module-libraries"]
 description = "Run named clients of Gson, Jackson and SLF4J with Jolt and javac"
 depends = ["build:jolt"]

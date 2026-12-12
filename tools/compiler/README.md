@@ -183,6 +183,20 @@ javac-only control, run `tools/compiler/module_path.py --self-test` or
 Failed builds remain under `target/compiler-module-path/` or
 `target/compiler-module-libraries/`.
 
+## Testing default JDK visibility
+
+Run `mise run compiler:platform` to check every module and package from the
+pinned JDK. `PlatformScope.java` enumerates them with `ModuleFinder.ofSystem()`.
+It generates a module import for each module, then a wildcard import and a
+package declaration for each package. Each probe compiles separately with an
+empty classpath. A single JVM runs the reference compilations through
+`Sweep.java`.
+
+The sweep compares acceptance and class output paths for these empty classes.
+For rejections it checks the diagnostic file and line and the absence of class
+files. It does not load classes in the JDK's packages. Failures retain the
+inputs, commands and javac results under `target/compiler-platform/`.
+
 ## Running library clients
 
 ```sh

@@ -108,6 +108,10 @@ An ordinary JAR on this path becomes an automatic module. Its name comes from
 `Automatic-Module-Name` in its manifest or from its filename. A named module
 cannot use libraries on the ordinary classpath. A build without a module
 declaration uses the classpath and ignores application modules for type lookup.
+In this unnamed module, Jolt checks the JDK's default exports. For example,
+`java.util` is available and a source declaration cannot add a class to it. The
+JDK's `jdk.internal.misc` classes are hidden. A library on the classpath can
+still declare its own classes in that package.
 
 Jolt reads platform modules from the JDK image or JMODs. A named module reads
 `java.base`, its direct requirements and their transitive requirements. Reading

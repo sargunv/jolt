@@ -34,6 +34,7 @@ jobs:
       - run: mise run test
       - run: mise run compiler:oracle --suite local
       - run: mise run compiler:modules
+      - run: mise run compiler:platform
       - name: Test documentation and live Java examples
         env:
           VITEPRESS_BASE: /${{ github.event.repository.name }}/
