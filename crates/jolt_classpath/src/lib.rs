@@ -141,10 +141,28 @@ impl Location {
                 (path.clone(), bytes)
             }
         };
-        Class::parse(&bytes, name)
-            .map(Some)
-            .map_err(|e| at(&path, &e))
+        match Class::parse(&bytes, name) {
+            Ok(class) => Ok(Some(class)),
+            Err(_) if matches!(self, Self::Directory(root) if misspelled(root, &path)) => Ok(None),
+            Err(e) => Err(at(&path, &e)),
+        }
     }
+}
+
+// On a case-insensitive volume a probe for p/internal can open p/Internal.class.
+// Only inspect directory entries after a parse failure, and only suppress that
+// error if a complete listing proves a class or package component is absent.
+#[cold]
+fn misspelled(root: &Path, path: &Path) -> bool {
+    for part in path.ancestors().take_while(|&p| p != root) {
+        if let (Some(parent), Some(name)) = (part.parent(), part.file_name())
+            && let Ok(mut entries) = fs::read_dir(parent)
+            && entries.all(|entry| entry.is_ok_and(|e| e.file_name() != name))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>> {

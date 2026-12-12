@@ -349,6 +349,49 @@ fn classpath_order_and_multi_release_archives() -> io::Result<()> {
 }
 
 #[test]
+fn directory_lookups_require_exact_binary_names() -> io::Result<()> {
+    let temp = tempdir()?;
+    let root = temp.path();
+    for (output, name) in [("first", "Internal"), ("second", "internal")] {
+        fs::write(
+            root.join("Types.java"),
+            format!("package sample.nested; class {name} {{}}"),
+        )?;
+        jdk("javac", root, &["-proc:none", "-d", output, "Types.java"]);
+    }
+    let first = root.join("first");
+    let mut path = ClassPath::new(&home(), std::slice::from_ref(&first))?;
+    for name in [
+        "sample/nested/internal",
+        "Sample/nested/Internal",
+        "sample/Nested/Internal",
+    ] {
+        assert!(path.lookup(name)?.is_none(), "{name}");
+    }
+    assert!(path.lookup("sample/nested/Internal")?.is_some());
+    let mut both = ClassPath::new(&home(), &[first.clone(), root.join("second")])?;
+    assert!(both.lookup("sample/nested/internal")?.is_some());
+
+    // A file stored under the requested name must declare that exact class,
+    // even when its declared binary name differs only in case.
+    let broken = root.join("broken");
+    fs::create_dir_all(broken.join("sample/nested"))?;
+    fs::copy(
+        first.join("sample/nested/Internal.class"),
+        broken.join("sample/nested/internal.class"),
+    )?;
+    let mut corrupt = ClassPath::new(&home(), &[broken, root.join("second")])?;
+    let error = corrupt.lookup("sample/nested/internal").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        error
+            .to_string()
+            .contains("declares sample/nested/Internal")
+    );
+    Ok(())
+}
+
+#[test]
 fn reject_malformed_input_without_reading_unrelated_classes() -> io::Result<()> {
     let temp = tempdir()?;
     let dir = temp.path();
