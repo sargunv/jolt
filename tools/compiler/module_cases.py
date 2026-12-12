@@ -5,6 +5,83 @@ from cases import Case
 
 def module_cases():
     yield Case(
+        "module-annotations",
+        {
+            "module-info.java": """import meta.Tag;
+                import static meta.Tag.VERSION;
+                @Tag(value = "one", version = VERSION + 1, type = demo.Run.class)
+                @Tag(value = "two", version = Tag.VERSION, type = int[].class)
+                @Deprecated(since = "2", forRemoval = true)
+                @SuppressWarnings("deprecation")
+                @meta.Invisible
+                module example { exports demo; }
+            """,
+            "meta/Tag.java": """package meta;
+                import java.lang.annotation.*;
+                @Target(ElementType.MODULE)
+                @Retention(RetentionPolicy.RUNTIME)
+                @Repeatable(Tags.class)
+                public @interface Tag {
+                    int VERSION = 7;
+                    String value();
+                    int version();
+                    Class<?> type();
+                }
+            """,
+            "meta/Tags.java": """package meta;
+                import java.lang.annotation.*;
+                @Target(ElementType.MODULE)
+                @Retention(RetentionPolicy.RUNTIME)
+                public @interface Tags { Tag[] value(); }
+            """,
+            "meta/Invisible.java": """package meta;
+                public @interface Invisible {}
+            """,
+            "demo/Run.java": """package demo;
+                import meta.Tag;
+                public class Run {
+                    public static void main(String[] args) {
+                        Module m = Run.class.getModule();
+                        for (Tag t : m.getAnnotationsByType(Tag.class)) {
+                            System.out.println(t.value() + t.version() + t.type().getName());
+                        }
+                        Deprecated d = m.getAnnotation(Deprecated.class);
+                        System.out.println(d.since() + d.forRemoval());
+                        System.out.println(m.isAnnotationPresent(meta.Invisible.class));
+                    }
+                }
+            """,
+        },
+        "example/demo.Run",
+    )
+    for name, annotation, code in [
+        ("target", "@Override", "annotation.type.not.applicable"),
+        (
+            "duplicate",
+            "@Deprecated @Deprecated",
+            "duplicate.annotation.missing.container",
+        ),
+        ("value", "@Deprecated(since = 1)", "prob.found.req"),
+        ("unknown", "@Deprecated(unknown = 0)", "cant.resolve.location.args"),
+    ]:
+        yield Case(
+            f"module-annotation-{name}",
+            {"module-info.java": f"{annotation} module example {{}}"},
+            None,
+            code,
+        )
+    yield Case(
+        "module-annotation-missing",
+        {
+            "module-info.java": "@api.Required module example {}",
+            "api/Required.java": """package api;
+                public @interface Required { String value(); }
+            """,
+        },
+        None,
+        "annotation.missing.default.value",
+    )
+    yield Case(
         "module-service",
         {
             "demo/Run.java": """package demo;

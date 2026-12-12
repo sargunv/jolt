@@ -30,6 +30,21 @@ pub(super) struct Metadata<'s> {
     components: HashMap<&'s str, records::Component>,
 }
 
+/// Module annotations share ordinary declaration attribution, but the
+/// module-info class has no Deprecated attribute, even for @Deprecated.
+pub(super) fn module(
+    d: &Declaration<'_>,
+    list: j::AnnotationList<'_>,
+    symbols: &mut Symbols<'_>,
+) -> Result<Annotations> {
+    Uses {
+        d,
+        symbols,
+        locals: &[],
+    }
+    .list(Some(list.syntax()), "MODULE", None)
+}
+
 pub(super) fn element<'s>(
     d: &Declaration<'s>,
     elem: j::AnnotationElementDeclaration<'s>,

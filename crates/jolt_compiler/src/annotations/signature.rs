@@ -16,6 +16,7 @@ pub(crate) fn check_site(ann: j::Annotation<'_>) -> Result<Option<NodeId>> {
     match K::from_raw(list.kind()) {
         K::AnnotationElementValue => return Ok(None),
         K::AnnotationList if j::PackageDeclaration::cast(node).is_some() => return Ok(None),
+        K::AnnotationList if j::ModuleDeclaration::cast(node).is_some() => return Ok(None),
         K::AnnotationList if j::EnumConstant::cast(node).is_some() => return Ok(None),
         K::ParameterModifierList if j::TypePattern::cast(node).is_some() => return Ok(None),
         K::AnnotationList | K::ModifierList | K::ParameterModifierList | K::LambdaModifierList => {}
