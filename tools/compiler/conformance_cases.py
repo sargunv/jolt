@@ -5,6 +5,106 @@ from cases import Case, invalid, program
 
 def conformance():
     yield program(
+        "conformance-lookup-enclosing",
+        """
+        Owner<Item> owner = new Owner<>();
+        System.out.println(owner.read(new Item()).name());
+        var map = new Store<String, Integer>();
+        map.add("row", 42);
+        System.out.println(map.get("row"));
+        """,
+        """
+        interface Link<T> { T next(); }
+        static class Item implements Link<Item> {
+            public Item next() { return this; }
+            String name() { return "read"; }
+        }
+        static class Owner<T extends Link<T>> {
+            abstract class Base implements java.util.function.Supplier<T> {
+                T cursor;
+                Base(T first) { cursor = first; }
+                abstract T step();
+                public T get() { return step(); }
+            }
+            T read(T t) {
+                return new Base(t) {
+                    T step() { return cursor.next(); }
+                }.get();
+            }
+        }
+        static class Store<K, V> extends java.util.HashMap<K, V> {
+            class Entry extends java.util.AbstractMap.SimpleEntry<K, V> {
+                Entry(K k, V v) { super(k, v); }
+                void update(V v) { put(getKey(), v); }
+            }
+            void add(K key, V value) { new Entry(key, null).update(value); }
+        }
+        """,
+    )
+    yield program(
+        "conformance-lookup-projection",
+        """
+        Class<? extends java.util.List<?>> type = Strings.class;
+        System.out.println(nameOf(type));
+        java.util.List<? extends Iterable<? extends Object>> rows =
+            java.util.List.of(java.util.List.of("element"));
+        iterate(rows.iterator().next());
+        """,
+        """
+        static class Strings extends java.util.ArrayList<String> {}
+        static <T> String nameOf(Class<T> c) { return c.getName(); }
+        static <E> void iterate(Iterable<E> x) {
+            System.out.println(x.iterator().next());
+        }
+        """,
+    )
+    yield invalid(
+        "conformance-lookup-capture-write",
+        "cant.apply.symbol",
+        """
+        <E> void write(java.util.List<E> x, E v) { x.add(v); }
+        void use(java.util.List<? extends java.util.List<? extends Number>> rows) {
+            write(rows.get(0), 1);
+        }
+        """,
+    )
+    yield program(
+        "conformance-lookup-capture-method",
+        """
+        int value = 10;
+        value++;
+        Runnable r = new Runnable() {
+            public void run() { System.out.println(value()); }
+        };
+        r.run();
+        Runnable lambda = () -> System.out.println(value());
+        lambda.run();
+        """,
+        "static int value() { return 42; }",
+    )
+    yield Case(
+        "conformance-lookup-binary-bridge",
+        {
+            "Base.java": """
+            abstract class Parent { abstract Object id(); }
+            public abstract class Base extends Parent {
+                @Override public abstract String id();
+            }
+            """
+        },
+        "Client",
+        client="""
+            abstract class Middle extends Base {}
+            public class Client extends Middle {
+                public String id() { return "bridge"; }
+                public static void main(String[] args) {
+                    Parent p = new Client();
+                    System.out.println(p.id());
+                }
+            }
+        """,
+    )
+    yield program(
         "conformance-result-later-lambda",
         """
         route(wrap(Main::log), n -> "text");

@@ -6,13 +6,14 @@ use crate::{
     symbols::{Symbols, package, qualified},
     types::Ty,
 };
-use jolt_classfile::{Class, Code, Invoke, Kind, access as a};
+use jolt_classfile::{Class, Code, Invoke, Kind, MethodMetadata, access as a};
 use jolt_classpath::Member;
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
+    sync::Arc,
 };
 
 pub(super) fn key(method: &Member) -> (&str, &str) {
@@ -113,6 +114,25 @@ impl Inherited {
         (name, Cow::Borrowed(erased))
     }
 
+    fn check_contract(
+        &self,
+        contract: &Self,
+        symbols: &mut Symbols<'_>,
+        at: Node<'_>,
+    ) -> Result<()> {
+        check_override(&contract.member, &self.member, symbols, at)?;
+        if !return_subtype(self, contract, symbols, at)? {
+            return Err(error(
+                at,
+                format!(
+                    "incompatible inherited return type for {}",
+                    self.member.name
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// Reflection must be able to reach a public implementation even
     /// when its declaring superclass is package-private.
     fn visibility_bridge(&self, at: Node<'_>) -> Result<Option<Bridge>> {
@@ -130,6 +150,7 @@ impl Inherited {
         let (params, result) = Ty::method(&contract.descriptor, at)?;
         let (targets, actual) = Ty::method(&m.descriptor, at)?;
         Ok(Bridge {
+            metadata: None,
             name: m.name.clone(),
             target: m.descriptor.clone(),
             erased: contract.descriptor.clone(),
@@ -137,7 +158,7 @@ impl Inherited {
             result: result.kind(),
             result_cast: bridge_cast(&actual, &result),
             super_owner: Some(self.owner.clone()),
-            access: a::PUBLIC,
+            access: m.access & (a::PUBLIC | a::PROTECTED),
             exceptions: contract.exceptions.clone(),
         })
     }
@@ -165,8 +186,8 @@ impl Inherited {
             if m.specialized.is_none() {
                 return Ok(Ty::method(&m.member.descriptor, at)?.0);
             }
-            let args = symbols.supertype_arguments(&parent, &m.owner, at)?;
-            Ok(symbols.member_signature(&m.owner, &m.member, &args, at)?.0)
+            let ty = symbols.supertype(&parent, &m.owner, at)?.at(at)?;
+            Ok(symbols.member_signature(&ty, &m.member, at)?.0)
         };
         Ok(same_parameters(&parameters(self)?, &parameters(contract)?))
     }
@@ -197,6 +218,7 @@ impl Inherited {
                     .any(|b| b.name == m.member.name && b.erased == inherited.descriptor)
             {
                 bridges.push(Bridge {
+                    metadata: None,
                     super_owner: None,
                     exceptions: inherited.exceptions.clone(),
                     name: m.member.name.clone(),
@@ -265,15 +287,21 @@ fn check_inherited<'a>(
     at: Node<'_>,
 ) -> Result<Vec<&'a Inherited>> {
     let class = group.iter().copied().find(|m| !m.interface);
-    // Two overloads declared by the nearest superclass can become
-    // override-equivalent after substitution. Prefer its concrete method
-    // in either declaration order. A nearer abstract override still wins
-    // over concrete methods further up the hierarchy.
+    // A binary bridge may delegate to an abstract covariant override.
+    // Prefer the source declarations in the nearest class, then choose
+    // a concrete overload when substitution makes two signatures equal.
     let implementation = class.and_then(|nearest| {
         group
             .iter()
             .copied()
-            .find(|m| m.owner == nearest.owner && m.member.access & a::ABSTRACT == 0)
+            .filter(|m| m.owner == nearest.owner)
+            .min_by_key(|m| {
+                (
+                    m.member.access & a::BRIDGE != 0,
+                    m.member.access & a::ABSTRACT != 0,
+                )
+            })
+            .filter(|m| m.member.access & a::ABSTRACT == 0)
     });
     // Only an inherited concrete method implements the interface. An
     // abstract superclass method contributes to the inherited function
@@ -284,14 +312,9 @@ fn check_inherited<'a>(
                 && m.member.access & a::ABSTRACT != 0
                 && m.member.descriptor != implementation.member.descriptor
         }) {
-            check_override(&contract.member, &implementation.member, symbols, at)?;
-            if !return_subtype(implementation, contract, symbols, at)? {
-                return Err(error(at, "incompatible inherited return type"));
-            }
+            implementation.check_contract(contract, symbols, at)?;
             if implementation.owner == superclass {
-                let mut bridge = implementation.forward(&contract.member, at)?;
-                bridge.access = implementation.member.access & (a::PUBLIC | a::PROTECTED);
-                bridges.push(bridge);
+                bridges.push(implementation.forward(&contract.member, at)?);
             }
         }
         for intf in group.iter().filter(|m| m.interface) {
@@ -304,10 +327,7 @@ fn check_inherited<'a>(
                     ),
                 ));
             }
-            check_override(&intf.member, &implementation.member, symbols, at)?;
-            if !return_subtype(implementation, intf, symbols, at)? {
-                return Err(error(at, "incompatible inherited return type"));
-            }
+            implementation.check_contract(intf, symbols, at)?;
             // A newly implemented interface can introduce a different
             // erased descriptor even if this class declares no methods.
             if implementation.member.descriptor != intf.member.descriptor
@@ -326,6 +346,9 @@ fn check_inherited<'a>(
     }
     let mut remaining = Vec::new();
     'candidate: for &m in group {
+        if m.member.access & a::BRIDGE != 0 {
+            continue;
+        }
         for &other in group {
             if m.owner != other.owner
                 && symbols.hierarchy(&other.owner, at, |c| c.name == m.owner)?
@@ -550,6 +573,13 @@ impl Symbols<'_> {
 }
 
 impl Declaration<'_> {
+    fn extends_enclosing(&self, symbols: &Symbols<'_>) -> bool {
+        std::iter::successors(symbols.nests.get(&self.name), |nest| {
+            symbols.nests.get(&nest.owner)
+        })
+        .any(|nest| nest.owner == self.parent)
+    }
+
     /// Walk instantiated supertypes once. A diamond must agree on the
     /// instantiation of each common ancestor, even a marker interface.
     fn inherited(
@@ -558,8 +588,11 @@ impl Declaration<'_> {
         mut queue: Vec<Ty>,
         at: Node<'_>,
     ) -> Result<Vec<Inherited>> {
-        let mut interfaces =
-            declaration.is_none_or(|d| !symbols.source[&d.name].interfaces.is_empty());
+        // A subclass nested in its superclass can need a bridge for
+        // Object.clone even if it declares no methods of its own.
+        let mut retain_object = declaration.is_none_or(|d| {
+            !symbols.source[&d.name].interfaces.is_empty() || d.extends_enclosing(symbols)
+        });
         let mut exposed = false;
         let mut seen = HashMap::new();
         let mut inherited = Vec::new();
@@ -586,7 +619,7 @@ impl Declaration<'_> {
             let parent = symbols.get(&name, at)?;
             // A superclass can introduce an interface whose abstract
             // methods are implemented by Object, e.g. Collection.equals.
-            interfaces |= !parent.interfaces.is_empty();
+            retain_object |= !parent.interfaces.is_empty();
             // The superclass chain is visited nearest first. A public
             // ancestor already exposes more distant public implementations
             // through its own visibility bridges.
@@ -606,7 +639,7 @@ impl Declaration<'_> {
                 }
                 if m.access & a::ABSTRACT != 0
                     || name != "java/lang/Object"
-                    || interfaces
+                    || retain_object
                     || declaration.is_some_and(|d| {
                         d.methods.iter().any(|method| method.member.name == m.name)
                     })
@@ -627,12 +660,7 @@ impl Declaration<'_> {
                 let mut generic_key = None;
                 if let Some(sig) = &member.signature {
                     if sig.starts_with('(') {
-                        specialized = Some(symbols.member_signature(
-                            &owner,
-                            &member,
-                            seen[&owner].arguments(),
-                            at,
-                        )?);
+                        specialized = Some(symbols.member_signature(&seen[&owner], &member, at)?);
                     } else if sig.starts_with('<')
                         && !symbols.raw_receiver(&owner, seen[&owner].arguments(), at)?
                     {
@@ -719,15 +747,14 @@ impl Declaration<'_> {
                 // The nearer declaration may already have overridden this
                 // method before substitution in the current class.
                 let declaring = symbols.implicit_type(&other.owner);
-                let args = symbols.supertype_arguments(&declaring, &parent.owner, at)?;
+                let ty = symbols.supertype(&declaring, &parent.owner, at)?.at(at)?;
                 if parent
                     .member
                     .signature
                     .as_ref()
                     .is_some_and(|s| s.starts_with('('))
                 {
-                    let (params, _) =
-                        symbols.member_signature(&parent.owner, &parent.member, &args, at)?;
+                    let (params, _) = symbols.member_signature(&ty, &parent.member, at)?;
                     let mut descriptor = String::from("(");
                     descriptor.extend(params.iter().map(Ty::descriptor));
                     if descriptor == key(&other.member).1 {
@@ -954,6 +981,29 @@ impl Declaration<'_> {
         {
             self.require_implementation(group, parents, symbols)?;
         }
+        // A class nested in its own superclass is lowered before the
+        // enclosing class's bridges. Like javac, give it direct forwarders
+        // for the erased contracts of the enclosing override (§13.1).
+        if group.len() > 1
+            && let Some(implementation) = group.iter().find(|m| !m.interface)
+            && implementation.owner == self.parent
+            && implementation.member.access & a::STATIC == 0
+            && self.extends_enclosing(symbols)
+        {
+            for contract in group {
+                let m = &contract.member;
+                if contract.owner != self.parent
+                    && m.access & (a::STATIC | a::BRIDGE) == 0
+                    && m.descriptor != implementation.member.descriptor
+                    && !self
+                        .bridges
+                        .iter()
+                        .any(|b| b.name == m.name && b.erased == m.descriptor)
+                {
+                    self.bridges.push(implementation.forward(m, at)?);
+                }
+            }
+        }
         if self.header.source_flags & a::PUBLIC != 0
             && self.header.flags & a::INTERFACE == 0
             && let Some(inherited) = group.iter().find(|m| !m.interface)
@@ -985,11 +1035,13 @@ impl Declaration<'_> {
             return Ok(false);
         }
         let parent = symbols.implicit_type(&self.parent);
-        let args = symbols.supertype_arguments(&parent, &contract.owner, at)?;
-        if args.is_empty() {
+        let Some(ty) = symbols.supertype(&parent, &contract.owner, at)? else {
+            return Ok(false);
+        };
+        if ty.arguments().is_empty() {
             return Ok(false);
         }
-        let (params, _) = symbols.member_signature(&contract.owner, &contract.member, &args, at)?;
+        let (params, _) = symbols.member_signature(&ty, &contract.member, at)?;
         let mut descriptor = String::from("(");
         descriptor.extend(params.iter().map(Ty::descriptor));
         let Some(implementation) = parents.iter().find(|m| {
@@ -999,14 +1051,7 @@ impl Declaration<'_> {
         }) else {
             return Ok(false);
         };
-        // A subclass declared inside its own raw superclass is lowered
-        // before the enclosing declaration's bridges. Emit a direct
-        // forwarder here as javac does for these nested classes.
-        if symbols
-            .nests
-            .get(&self.name)
-            .is_some_and(|nest| nest.owner == self.parent)
-        {
+        if self.extends_enclosing(symbols) {
             self.bridges
                 .push(implementation.forward(&contract.member, at)?);
         }
@@ -1074,6 +1119,7 @@ impl Declaration<'_> {
 /// JVM dispatch includes the return descriptor. A caller compiled against a
 /// supertype must still find the narrowing override (JLS §13.1).
 pub(super) struct Bridge {
+    metadata: Option<Arc<MethodMetadata<'static>>>,
     name: String,
     erased: String,
     target: String,
@@ -1083,6 +1129,92 @@ pub(super) struct Bridge {
     result: Kind,
     result_cast: Option<String>,
     access: u16,
+}
+
+/// A bridge copies declaration, parameter and type annotations from the
+/// implementation, even if that method belongs to a different source unit.
+/// Resolve only bridge targets, once per implementation, after constant
+/// evaluation and before workers lower the declaring classes independently.
+pub(super) fn bridge_metadata(
+    classes: &mut [Declaration<'_>],
+    enclosing: Option<&Declaration<'_>>,
+    symbols: &mut Symbols<'_>,
+) -> std::result::Result<(), crate::Diagnostic> {
+    let mut targets = HashMap::new();
+    for (i, class) in classes.iter().enumerate() {
+        for (j, bridge) in class.bridges.iter().enumerate() {
+            let owner = bridge.super_owner.as_ref().unwrap_or(&class.name);
+            targets
+                .entry(owner)
+                .or_insert_with(HashMap::new)
+                .entry((&bridge.name, &bridge.target))
+                .or_insert_with(Vec::new)
+                .push((i, j));
+        }
+    }
+    let mut resolved = Vec::new();
+    // An anonymous or local class extending its enclosing class is
+    // entered during lowering. Its enclosing bridges have been resolved.
+    if let Some(owner) = enclosing
+        && let Some(mut methods) = targets.remove(&owner.name)
+    {
+        for bridge in &owner.bridges {
+            if bridge.super_owner.is_none()
+                && let Some(metadata) = &bridge.metadata
+                && let Some(bridges) = methods.remove(&(&bridge.name, &bridge.target))
+            {
+                resolved.push((bridges, Arc::clone(metadata)));
+            }
+        }
+    }
+    for class in classes.iter() {
+        if targets.is_empty() {
+            break;
+        }
+        let Some(mut methods) = targets.remove(&class.name) else {
+            continue;
+        };
+        let mut record = None;
+        for method in &class.methods {
+            let m = &method.member;
+            let Some(bridges) = methods.remove(&(&m.name, &m.descriptor)) else {
+                continue;
+            };
+            let mut metadata = MethodMetadata::default();
+            if matches!(method.body, crate::declarations::Implementation::Record) {
+                let attrs = match &mut record {
+                    Some(attrs) => attrs,
+                    None => record.insert(
+                        crate::annotations::prepare(class, symbols)
+                            .map_err(|e| class.unit.source.diagnostic(e))?,
+                    ),
+                };
+                attrs.record_method(class.unit, method, &mut metadata);
+            } else if class.unit.lexical.annotated.contains(&method.node.id()) {
+                let attrs = crate::annotations::method(class, method, symbols)
+                    .map_err(|e| class.unit.source.diagnostic(e))?;
+                metadata.annotations = attrs.annotations;
+                metadata.parameters = attrs.parameters;
+            } else if !method.params.iter().any(|(_, _, is_final)| *is_final) {
+                continue;
+            }
+            // The Deprecated attribute and Signature belong to the source
+            // declaration. The @Deprecated annotation itself is copied.
+            metadata.annotations.deprecated = false;
+            metadata.method_parameters = method
+                .params
+                .iter()
+                .map(|(_, _, is_final)| (None, a::SYNTHETIC | if *is_final { a::FINAL } else { 0 }))
+                .collect();
+            resolved.push((bridges, Arc::new(metadata)));
+        }
+    }
+    for (bridges, metadata) in resolved {
+        for (i, j) in bridges {
+            classes[i].bridges[j].metadata = Some(Arc::clone(&metadata));
+        }
+    }
+    Ok(())
 }
 
 impl Bridge {
@@ -1114,13 +1246,23 @@ impl Bridge {
             code.checkcast(name);
         }
         code.return_value(self.result);
+        let fallback;
+        let metadata = if let Some(attrs) = self.metadata.as_deref() {
+            attrs
+        } else {
+            fallback = MethodMetadata {
+                method_parameters: vec![(None, a::SYNTHETIC); self.params.len()],
+                ..MethodMetadata::default()
+            };
+            &fallback
+        };
         out.method_with_metadata(
             self.access | a::BRIDGE | a::SYNTHETIC,
             &self.name,
             &self.erased,
             Some(code),
             &self.exceptions,
-            &jolt_classfile::MethodMetadata::default(),
+            metadata,
         );
     }
 }

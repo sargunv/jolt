@@ -170,8 +170,8 @@ impl TypeAnnotation {
 #[derive(Default)]
 pub struct MethodMetadata<'a> {
     pub signature: Option<&'a str>,
-    /// Explicit `MethodParameters` names and flags (JVMS §4.7.24).
-    pub method_parameters: Vec<(&'a str, u16)>,
+    /// An unnamed parameter uses `name_index` zero (JVMS §4.7.24).
+    pub method_parameters: Vec<(Option<&'a str>, u16)>,
     pub annotations: Annotations,
     pub default: Option<ElementValue>,
     /// If any parameter carries annotations, include every parameter in order.

@@ -6,6 +6,70 @@ from cases import Case
 def annotations():
     yield from annotation_resolution()
     yield Case(
+        "annotation-bridge-visibility",
+        {
+            "Main.java": """
+                public class Main extends Hidden {
+                    public static void main(String[] args) throws Exception {
+                        var method = Main.class.getDeclaredMethod("read", String.class);
+                        System.out.println(method.isBridge());
+                        System.out.println(method.getAnnotation(Deprecated.class).since());
+                        System.out.println(method.getParameters()[0].isSynthetic());
+                        System.out.println(method.getParameters()[0].getModifiers());
+                        System.out.println(method.invoke(new Main(), "bridge"));
+                    }
+                }
+            """,
+            "Hidden.java": """
+                import java.lang.annotation.*;
+                @Retention(RetentionPolicy.RUNTIME)
+                @Target({ElementType.METHOD, ElementType.PARAMETER, ElementType.TYPE_USE})
+                @interface Mark { String value(); }
+                @Target({ElementType.METHOD, ElementType.PARAMETER})
+                @interface Invisible {}
+                class Hidden {
+                    static final String VERSION = "2" + ".0";
+                    @Deprecated(since = VERSION) @Mark("method") @Invisible
+                    public String read(@Mark("param") @Invisible final String s) { return s; }
+                    /** @deprecated use read */
+                    public String legacy() { return ""; }
+                }
+            """,
+        },
+    )
+    yield Case(
+        "annotation-bridge-override",
+        {
+            "Main.java": """
+                import java.lang.annotation.*;
+                @Retention(RetentionPolicy.RUNTIME)
+                @Target({ElementType.METHOD, ElementType.TYPE_USE, ElementType.PARAMETER})
+                @interface Tag { String value(); }
+                interface Op<T> { @Tag("base") T copy(T s); }
+                interface Read<T> { T text(); }
+                record Entry(@Tag("component") String text) implements Read<String> {}
+                public class Main implements Op<String> {
+                    @Override @Deprecated @Tag("child")
+                    public String copy(@Tag("arg") String s) { return s; }
+                    public static void main(String[] args) throws Exception {
+                        class Local implements Op<String> {
+                            @Tag("local") public String copy(String s) { return s; }
+                        }
+                        System.out.println(Main.class.getDeclaredMethod("copy", Object.class)
+                            .getAnnotation(Tag.class).value());
+                        System.out.println(Local.class.getDeclaredMethod("copy", Object.class)
+                            .getAnnotation(Tag.class).value());
+                        Main inherited = new Main() {};
+                        System.out.println(inherited.getClass().getDeclaredMethod("copy", Object.class)
+                            .getAnnotation(Tag.class).value());
+                        Read<String> r = new Entry("value");
+                        System.out.println(r.text());
+                    }
+                }
+            """,
+        },
+    )
+    yield Case(
         "annotation-lambda",
         {
             "Example.java": """

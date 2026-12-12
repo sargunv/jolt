@@ -1136,15 +1136,13 @@ impl Symbols<'_> {
             && (is_static || site.diamond || !self.raw_receiver(owner, site.receiver, at)?)
         {
             let inherited;
-            let receiver = if owner == declaring || is_static {
-                site.receiver
+            let (receiver, enclosing) = if owner == declaring || is_static {
+                (site.receiver, site.enclosing)
             } else {
-                inherited = self.supertype_arguments(
-                    &Ty::Applied(owner.into(), site.receiver.to_vec()),
-                    declaring,
-                    at,
-                )?;
-                &inherited[..]
+                inherited = self
+                    .supertype(&site.receiver_type(owner), declaring, at)?
+                    .at(at)?;
+                (inherited.arguments(), inherited.enclosing_type())
             };
             let boxed;
             let prior = if site.prior.iter().any(|t| t.wrapper().is_some()) {
@@ -1159,6 +1157,7 @@ impl Symbols<'_> {
                 index,
                 crate::generics::Inference {
                     receiver,
+                    enclosing,
                     prior,
                     ..site
                 },

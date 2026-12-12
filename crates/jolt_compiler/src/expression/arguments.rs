@@ -394,7 +394,7 @@ impl<'s> Body<'s, '_, '_> {
             spread,
         } = call;
         if !method.member.exceptions.is_empty() || !thrown.is_empty() {
-            let receiver = Ty::Applied(owner.to_owned(), site.receiver.to_vec());
+            let receiver = site.receiver_type(owner);
             for exception in self.symbols.effective_throws(
                 &receiver,
                 &method.owner,

@@ -823,19 +823,29 @@ impl Symbols<'_> {
         let mut reader = self.member_reader(owner, signature);
         let mut substituted = false;
         if let Some(ty) = receiver {
-            if ty.class_name() == Some(owner) {
-                self.bind_enclosing(&mut reader, ty.enclosing_type(), at)?;
-                substituted = ty.enclosing_type().is_some();
-            }
-            let arguments = self.supertype_arguments(ty, owner, at)?;
-            if self.raw_receiver(owner, &arguments, at)? {
+            // An inherited field can refer to variables of an enclosing
+            // instance of the declaring class (Outer<T>.Cursor.current).
+            let projected;
+            let declaring = if ty.class_name() == Some(owner) && self.read_bounds(ty).is_none() {
+                ty
+            } else {
+                projected = self.supertype(ty, owner, at)?;
+                let Some(ref declaring) = projected else {
+                    return Ty::parse(descriptor, at);
+                };
+                declaring
+            };
+            self.bind_enclosing(&mut reader, declaring.enclosing_type(), at)?;
+            substituted = declaring.enclosing_type().is_some();
+            let arguments = declaring.arguments();
+            if self.raw_receiver(owner, arguments, at)? {
                 return Ty::parse(descriptor, at);
             }
             if !arguments.is_empty() {
                 let sig = self.get(owner, at)?.signature.as_deref().at(at)?;
                 let names = Signature::new(sig).parameters().at(at)?;
                 for (name, value) in names.into_iter().zip(arguments) {
-                    reader.bindings.insert(name.into(), value);
+                    reader.bindings.insert(name.into(), value.clone());
                 }
                 substituted = true;
             }
@@ -871,6 +881,17 @@ pub(super) struct Inference<'a> {
     pub hints: &'a [Ty],
     pub diamond: bool,
     pub functional: bool,
+}
+
+impl Inference<'_> {
+    pub(super) fn receiver_type(self, owner: &str) -> Ty {
+        let ty = Ty::Applied(owner.into(), self.receiver.to_vec());
+        if let Some(outer) = self.enclosing {
+            ty.with_owner(outer.clone())
+        } else {
+            ty
+        }
+    }
 }
 
 impl Symbols<'_> {
@@ -1594,17 +1615,14 @@ impl Symbols<'_> {
             site.receiver
         };
         let inherited;
-        let receiver = if owner != method.owner
+        let (receiver, enclosing) = if owner != method.owner
             && method.member.access & jolt_classfile::access::STATIC == 0
         {
-            inherited = self.supertype_arguments(
-                &Ty::Applied(owner.into(), receiver.to_vec()),
-                &method.owner,
-                at,
-            )?;
-            &inherited[..]
+            let ty = Inference { receiver, ..site }.receiver_type(owner);
+            inherited = self.supertype(&ty, &method.owner, at)?.at(at)?;
+            (inherited.arguments(), inherited.enclosing_type())
         } else {
-            receiver
+            (receiver, site.enclosing)
         };
         let mut boxed = Self::boxed_arguments(types, &call.params);
         if site.diamond
@@ -1614,12 +1632,24 @@ impl Symbols<'_> {
                 .as_deref()
                 .is_some_and(|s| s.starts_with('<'))
         {
+            // A captured subtype of List<?> supplies a fresh element
+            // variable to a formal List<E>. A direct formal T instead
+            // receives the original capture, with its identity intact.
+            if let Some(sig) = method.member.signature.as_deref()
+                && boxed.iter().any(|t| self.read_bounds(t).is_some())
+            {
+                self.project_captures(sig, &mut boxed, at)?;
+            }
             self.capture_arguments(&mut boxed, at)?;
         }
         let (ty, exceptions) = self.specialize_to(
             &method.owner,
             &method.member,
-            Inference { receiver, ..site },
+            Inference {
+                receiver,
+                enclosing,
+                ..site
+            },
             &boxed,
             &mut call.spread,
             at,
@@ -1628,6 +1658,26 @@ impl Symbols<'_> {
             call.ret = ty;
         }
         Ok(exceptions)
+    }
+
+    fn project_captures(&self, sig: &str, arguments: &mut [Ty], at: Node<'_>) -> Result<()> {
+        let mut reader = Signature::new(sig.split_once('(').at(at)?.1);
+        for ty in arguments {
+            if reader.rest.starts_with(')') {
+                break;
+            }
+            let formal = reader.read(None, 0).at(at)?;
+            if !formal.arguments().is_empty()
+                && let Some(bounds) = self.read_bounds(ty)
+                && let Some(upper) = bounds
+                    .iter()
+                    .find(|b| b.class_name() == formal.class_name())
+                && !upper.arguments().is_empty()
+            {
+                ty.clone_from(upper);
+            }
+        }
+        Ok(())
     }
 
     /// JLS §5.1.10: each captured wildcard in an argument has its own
@@ -1680,12 +1730,7 @@ impl Symbols<'_> {
                     while let Ty::Extends(inner) = upper {
                         upper = inner;
                     }
-                    if upper.class_name().is_none()
-                        || !matches!(upper, Ty::Class(_) | Ty::Variable(..))
-                            && bounds
-                                .iter()
-                                .all(|b| b.class_name() == Some("java/lang/Object"))
-                    {
+                    if upper.class_name().is_none() {
                         continue;
                     }
                     bounds.push(upper.clone());
@@ -2028,22 +2073,24 @@ impl Symbols<'_> {
 
     pub(super) fn member_signature(
         &mut self,
-        owner: &str,
+        declaring: &Ty,
         member: &Member,
-        args: &[Ty],
         at: Node<'_>,
     ) -> Result<(Vec<Ty>, Ty)> {
-        let ty = self.function_type(owner, member, args, at)?;
+        let ty = self.function_type(declaring, member, at)?;
         Ok((ty.parameters, ty.result))
     }
 
+    /// Specialize a member in its declaring type, including the arguments
+    /// of enclosing instances. Outer<T>.Cursor may itself declare no variables.
     pub(super) fn function_type(
         &mut self,
-        owner: &str,
+        declaring: &Ty,
         member: &Member,
-        args: &[Ty],
         at: Node<'_>,
     ) -> Result<FunctionType> {
+        let owner = declaring.class_name().at(at)?;
+        let args = declaring.arguments();
         let signature = if self.raw_receiver(owner, args, at)? {
             None
         } else {
@@ -2057,7 +2104,8 @@ impl Symbols<'_> {
                 result,
             });
         };
-        let mut reader = Signature::new(sig);
+        let mut reader = self.member_reader(owner, sig);
+        self.bind_enclosing(&mut reader, declaring.enclosing_type(), at)?;
         let class = self
             .get(owner, at)?
             .signature

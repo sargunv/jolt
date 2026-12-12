@@ -181,6 +181,7 @@ pub fn compile(
             .map_err(|e| class.unit.source.diagnostic(e))?;
     }
     constants::fields(&mut classes, &mut symbols)?;
+    validate::bridge_metadata(&mut classes, None, &mut symbols)?;
     let descriptor = module.map(|m| m.finish(&mut symbols)).transpose()?;
     let mut files = emit_classes(&classes, &mut symbols)?;
     files.extend(descriptor);

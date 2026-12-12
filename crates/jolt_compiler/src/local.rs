@@ -170,6 +170,7 @@ impl<'s> Body<'s, '_, '_> {
             decl.validate(self.symbols)?;
         }
         crate::constants::fields(classes, self.symbols)?;
+        crate::validate::bridge_metadata(classes, Some(self.class), self.symbols)?;
         for i in start..classes.len() {
             if classes[i].header.source_flags & a::STATIC == 0 {
                 let (parents, current) = classes.split_at_mut(i);

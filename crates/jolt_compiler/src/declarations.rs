@@ -1570,7 +1570,10 @@ impl<'s> Declaration<'s> {
                     .params
                     .iter()
                     .map(|(name, _, is_final)| {
-                        (self.unit.text(*name), if *is_final { a::FINAL } else { 0 })
+                        (
+                            Some(self.unit.text(*name)),
+                            if *is_final { a::FINAL } else { 0 },
+                        )
                     })
                     .collect();
             }

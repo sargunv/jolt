@@ -359,11 +359,7 @@ impl<'s> Body<'s, '_, '_> {
                 enclosing.remove(name);
                 continue;
             }
-            if kind != K::NameExpression
-                || parent
-                    .parent()
-                    .is_some_and(|p| p.kind() == K::UnqualifiedMethodInvocation.to_raw())
-            {
+            if !crate::anonymous::value_reference(parent) {
                 continue;
             }
             let Some(index) = by_name.get_mut(name) else {
@@ -609,8 +605,14 @@ impl Symbols<'_> {
         let interface = target.class_name().at(at)?;
         let ground = self.ground_functional(target, &method, at)?;
         let target = ground.as_ref().unwrap_or(target);
-        let args = self.supertype_arguments(target, &owner, at)?;
-        let ty = self.function_type(&owner, &method, &args, at)?;
+        let inherited;
+        let declaring = if target.class_name() == Some(&owner) {
+            target
+        } else {
+            inherited = self.supertype(target, &owner, at)?.at(at)?;
+            &inherited
+        };
+        let ty = self.function_type(declaring, &method, at)?;
         if !ty.bounds.is_empty() && j::LambdaExpression::cast(at).is_some() {
             return Err(error(at, "generic method cannot be a lambda target"));
         }

@@ -405,7 +405,7 @@ impl Class {
             u4(out, 1 + 4 * u32::from(n));
             out.push(n);
             for &(name, flags) in parameters {
-                u2(out, self.pool.utf8(name));
+                u2(out, name.map_or(0, |name| self.pool.utf8(name)));
                 u2(out, flags);
             }
         }

@@ -108,6 +108,72 @@ def inner_cases():
         """,
     )
     yield program(
+        "inner-bridge-covariant",
+        """
+        Root r = new Cursor.Child();
+        System.out.println(r.parent() == r);
+        System.out.println(Cursor.Child.class.getDeclaredMethods()[0].isBridge());
+        System.out.println(External.class.getDeclaredMethods().length);
+        """,
+        """
+        public static abstract class Root { public abstract Root parent(); }
+        public static abstract class Cursor extends Root {
+            @Override public final Cursor parent() { return this; }
+            protected static final class Child extends Cursor {}
+        }
+        static class External extends Cursor {}
+        """,
+    )
+    yield program(
+        "inner-bridge-erased",
+        """
+        Op<String> op = new Text.Scope.Child();
+        System.out.println(op.echo("forwarded"));
+        try {
+            ((Op) op).echo(1);
+        } catch (ClassCastException expected) {
+            System.out.println("checked");
+        }
+        System.out.println(new Text.Override().echo("direct"));
+        """,
+        """
+        interface Op<T> { T echo(T x); }
+        static class Text implements Op<String> {
+            public String echo(String value) { return value; }
+            static class Scope { static class Child extends Text {} }
+            static class Override extends Text {
+                public String echo(String value) { return value.toUpperCase(); }
+            }
+        }
+        """,
+    )
+    yield program(
+        "inner-bridge-clone",
+        """
+        Copy copy = new Copy.Child();
+        System.out.println(copy.clone() == copy);
+        """,
+        """
+        static class Copy {
+            public Copy clone() { return this; }
+            static class Child extends Copy {}
+        }
+        """,
+    )
+    yield invalid(
+        "inner-bridge-final",
+        "override.meth",
+        """
+        static class Root { Object value() { return null; } }
+        static class Cursor extends Root {
+            final String value() { return "parent"; }
+            static class Child extends Cursor {
+                String value() { return "child"; }
+            }
+        }
+        """,
+    )
+    yield program(
         "inner-anonymous-object-method",
         """
         Contract obj = new Pending() { public int get() { return 42; } };

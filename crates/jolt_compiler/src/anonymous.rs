@@ -14,6 +14,16 @@ use jolt_java_syntax as j;
 use jolt_syntax::{AstNode, TextSize};
 use std::collections::{HashMap, HashSet};
 
+/// An unqualified invocation has a `NameExpression` in the syntax tree,
+/// but its identifier belongs to the method namespace (JLS §6.5).
+pub(super) fn value_reference(node: crate::Node<'_>) -> bool {
+    j::NameExpression::cast(node).is_some()
+        && node
+            .parent()
+            .and_then(j::UnqualifiedMethodInvocation::cast)
+            .is_none()
+}
+
 struct SuperCall {
     arguments: Code,
     qualifier: Option<(Ty, Code)>,
@@ -526,7 +536,7 @@ impl<'s> Body<'s, '_, '_> {
             {
                 continue;
             }
-            if j::NameExpression::cast(t.parent()).is_none() {
+            if !value_reference(t.parent()) {
                 if let Some(scope) = shadow_scope(t.parent()) {
                     shadows.insert(name, scope.text_range());
                 }
