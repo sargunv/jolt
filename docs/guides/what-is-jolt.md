@@ -39,6 +39,10 @@ build uses profile-guided optimization. The dprint measurement disables
 incremental formatting and its second pass to check stability.
 
 For the in-memory cost of parsing, laying out and printing Java, run
-`mise run bench:engine`. The [formatter design](/internals/formatter) explains
-how Jolt limits the work it does to fit a line and checks that its output
-preserves the input.
+`mise run bench:engine`. It measures time and heap allocations separately. It
+repeats both measurements with doc comments turned into ordinary comments in
+memory. The difference estimates the cost of handling documentation, including
+comment placement, wrapping and printing.
+
+The [formatter design](/internals/formatter) explains how Jolt limits the work
+it does to fit a line and checks that its output preserves the input.

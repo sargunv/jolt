@@ -75,6 +75,7 @@ def pgo_build(host: str, target: str, exe: str) -> Path:
             [
                 WORK / f"instrumented/{host}/release/jolt{exe}",
                 "fmt",
+                "--no-config",
                 "--format-with-errors",
                 training,
             ],
@@ -82,8 +83,7 @@ def pgo_build(host: str, target: str, exe: str) -> Path:
                 **os.environ,
                 "LLVM_PROFILE_FILE": str(profiles / "jolt-%m-%p.profraw"),
             },
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            check=True,
         )
     raw = sorted(profiles.glob("*.profraw"))
     if not raw:

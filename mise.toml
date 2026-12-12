@@ -98,6 +98,13 @@ case "${usage_mode?}" in
 esac
 '''
 
+[tasks."bench:engine"]
+description = "Measure in-memory formatting latency and heap traffic on Spring"
+run = """
+cargo run --release --example jbench
+cargo run --release --example jbench --features count-allocations
+"""
+
 [tasks.bench]
 description = "Time formatting the Spring corpus (with --compare, against other formatters, writing docs/bench.json)"
 usage = 'flag "--compare" help="Also time google-java-format and prettier-java"'
@@ -179,10 +186,3 @@ echo "Released $tag"
 
 [hooks]
 postinstall = ["hk install --mise"]
-
-[tasks."bench:engine"]
-description = "Measure in-memory formatting latency and heap traffic on Spring"
-run = """
-cargo run --release --example jbench
-cargo run --release --example jbench --features count-allocations
-"""

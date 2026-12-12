@@ -4,6 +4,7 @@
 use std::hint::black_box;
 use std::path::PathBuf;
 
+use jolt_syntax::TriviaKind;
 use jolt_test_support::{collect_java_files, read_to_string, workspace_root};
 
 fn main() {
@@ -15,13 +16,42 @@ fn main() {
         PathBuf::from,
     );
     let files = collect_java_files(&root);
-    let sources: Vec<_> = files.iter().map(|path| read_to_string(path)).collect();
+    let mut sources: Vec<_> = files.iter().map(|path| read_to_string(path)).collect();
     println!(
         "{} files, {} bytes",
         files.len(),
         sources.iter().map(String::len).sum::<usize>()
     );
     measure(&sources);
+    let count: usize = sources.iter_mut().map(ordinary_comments).sum();
+    if count > 0 {
+        println!("Control with {count} doc comment openers changed to ordinary comments");
+        measure(&sources);
+    }
+}
+
+/// Change only the third byte of literal doc openers in the in-memory inputs.
+/// This keeps file sizes and token positions fixed. The difference includes
+/// printing and placement as well as reading markup and wrapping words.
+fn ordinary_comments(source: &mut String) -> usize {
+    let parse = jolt_java_syntax::parse(source);
+    let offsets: Vec<_> = parse
+        .syntax()
+        .tokens()
+        .flat_map(|token| token.leading().chain(token.trailing()))
+        .filter(|piece| match piece.kind {
+            TriviaKind::DocComment => piece.text.starts_with("/**"),
+            TriviaKind::LineComment => {
+                piece.text.starts_with("///") && !piece.text.starts_with("////")
+            }
+            _ => false,
+        })
+        .map(|piece| piece.range.start().get() + 2)
+        .collect();
+    for &offset in &offsets {
+        source.replace_range(offset..=offset, " ");
+    }
+    offsets.len()
 }
 
 fn format(source: &str) {

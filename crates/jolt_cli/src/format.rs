@@ -125,31 +125,25 @@ fn run_stdin(cwd: &Path, args: &FormatArgs, resolver: &Resolver) -> Result<Exit>
     io::stdin()
         .read_to_string(&mut source)
         .map_err(|error| format!("failed to read stdin as UTF-8: {error}"))?;
-    let mut formatted = String::with_capacity(source.len());
-    if let Err(errors) = format_source(
-        &label,
-        &source,
-        options,
-        args.format_with_errors,
-        &mut formatted,
-    ) {
-        io::stderr()
-            .write_all(errors.as_bytes())
-            .map_err(write_error("stderr"))?;
-        return end(0, 1, 0);
-    }
-
-    if args.check {
-        if formatted == source {
-            return Ok(Exit::Success);
+    match format_source(&label, &source, options, args) {
+        Ok(Output::Text(formatted)) => {
+            io::stdout()
+                .write_all(formatted.as_bytes())
+                .map_err(write_error("stdout"))?;
+            Ok(Exit::Success)
         }
-        writeln!(io::stdout(), "{label}").map_err(write_error("stdout"))?;
-        return end(1, 0, 0);
+        Ok(Output::Checked(true)) => Ok(Exit::Success),
+        Ok(Output::Checked(false)) => {
+            writeln!(io::stdout(), "{label}").map_err(write_error("stdout"))?;
+            end(1, 0, 0)
+        }
+        Err(errors) => {
+            io::stderr()
+                .write_all(errors.as_bytes())
+                .map_err(write_error("stderr"))?;
+            end(0, 1, 0)
+        }
     }
-    io::stdout()
-        .write_all(formatted.as_bytes())
-        .map_err(write_error("stdout"))?;
-    Ok(Exit::Success)
 }
 
 /// Formats the files under the paths named on the command line (or the
@@ -198,7 +192,8 @@ fn format_paths(cwd: &Path, args: &FormatArgs, resolver: &Resolver) -> Vec<Repor
     // A named directory can contain another named path, so the paths
     // compare by location. Without one, only a file named twice can be found
     // twice, and its identity is cheaper to compare.
-    let contained = named.len() > 1 && named.iter().any(|(_, _, metadata)| metadata.is_dir());
+    let directories = named.iter().any(|(_, _, metadata)| metadata.is_dir());
+    let contained = named.len() > 1 && directories;
     let mut locations = HashMap::new();
     let mut files = HashSet::new();
     let mut builder: Option<WalkBuilder> = None;
@@ -246,9 +241,16 @@ fn format_paths(cwd: &Path, args: &FormatArgs, resolver: &Resolver) -> Vec<Repor
             .threads
             .or_else(|| thread::available_parallelism().ok())
             .map_or(1, NonZeroUsize::get);
+        // Editors and hooks often name just one file. An idle walker waits
+        // for other workers before exiting, which can cost more than formatting.
+        let workers = if directories {
+            threads
+        } else {
+            threads.min(walk.roots.len())
+        };
         builder
             .require_git(false)
-            .threads(threads)
+            .threads(workers)
             .build_parallel()
             .run(|| {
                 Box::new(|entry| {
@@ -528,44 +530,20 @@ fn format_file(cwd: &Path, path: &Path, options: FormatOptions, args: &FormatArg
         Ok(source) => source,
         Err(error) => return Report::failed(format!("{label}: failed to read file: {error}\n")),
     };
-    if args.check {
-        let mut compare = Compare {
-            source: &source,
-            at: 0,
-        };
-        return match format_source(
-            &label,
-            &source,
-            options,
-            args.format_with_errors,
-            &mut compare,
-        ) {
-            Err(errors) => Report::failed(errors),
-            Ok(false) if compare.at == source.len() => Report::new(Status::Unchanged),
-            Ok(_) => Report {
-                stdout: format!("{label}\n"),
-                ..Report::new(Status::Unformatted)
-            },
-        };
-    }
-    let mut formatted = String::with_capacity(source.len());
-    if let Err(errors) = format_source(
-        &label,
-        &source,
-        options,
-        args.format_with_errors,
-        &mut formatted,
-    ) {
-        return Report::failed(errors);
-    }
-    if formatted == source {
-        return Report::new(Status::Unchanged);
-    }
-    match fs::write(path, formatted) {
-        Ok(()) => Report::new(Status::Reformatted),
-        Err(error) => Report::failed(format!(
-            "{label}: failed to write formatted file: {error}\n"
-        )),
+    match format_source(&label, &source, options, args) {
+        Err(errors) => Report::failed(errors),
+        Ok(Output::Checked(true)) => Report::new(Status::Unchanged),
+        Ok(Output::Checked(false)) => Report {
+            stdout: format!("{label}\n"),
+            ..Report::new(Status::Unformatted)
+        },
+        Ok(Output::Text(text)) if text == source => Report::new(Status::Unchanged),
+        Ok(Output::Text(text)) => match fs::write(path, text) {
+            Ok(()) => Report::new(Status::Reformatted),
+            Err(error) => Report::failed(format!(
+                "{label}: failed to write formatted file: {error}\n"
+            )),
+        },
     }
 }
 
@@ -589,30 +567,39 @@ impl Sink for Compare<'_> {
     }
 }
 
-/// Formats `source` into `sink`, returning whether the sink stopped it
-/// early, or renders its syntax errors when they block formatting.
-fn format_source<S: Sink>(
-    label: &str,
+enum Output {
+    /// Whether the source is already formatted.
+    Checked(bool),
+    Text(String),
+}
+
+/// Both stdin and files can stop at the first difference in check mode.
+fn format_source(
+    label: &dyn std::fmt::Display,
     source: &str,
     options: FormatOptions,
-    format_with_errors: bool,
-    sink: &mut S,
-) -> std::result::Result<bool, String> {
-    let on_error = if format_with_errors {
+    args: &FormatArgs,
+) -> Result<Output> {
+    let on_error = if args.format_with_errors {
         OnSyntaxError::Format
     } else {
         OnSyntaxError::Refuse
     };
-    match jolt_formatter::format(source, &options, on_error, sink) {
-        Ok(flow) => Ok(flow.is_break()),
-        Err(errors) => {
-            let mut text = String::new();
-            for error in errors {
-                let _ = writeln!(text, "{label}:{error}");
-            }
-            Err(text)
+    let output = if args.check {
+        let mut compare = Compare { source, at: 0 };
+        jolt_formatter::format(source, &options, on_error, &mut compare)
+            .map(|flow| Output::Checked(flow.is_continue() && compare.at == source.len()))
+    } else {
+        let mut text = String::with_capacity(source.len());
+        jolt_formatter::format(source, &options, on_error, &mut text).map(|_| Output::Text(text))
+    };
+    output.map_err(|errors| {
+        let mut text = String::new();
+        for error in errors {
+            let _ = writeln!(text, "{label}:{error}");
         }
-    }
+        text
+    })
 }
 
 /// How a run ends when `unformatted` files need formatting, `failed` files
@@ -659,6 +646,6 @@ fn elapsed(duration: Duration) -> String {
     }
 }
 
-fn display_path(cwd: &Path, path: &Path) -> String {
-    path.strip_prefix(cwd).unwrap_or(path).display().to_string()
+fn display_path<'a>(cwd: &Path, path: &'a Path) -> std::path::Display<'a> {
+    path.strip_prefix(cwd).unwrap_or(path).display()
 }

@@ -57,7 +57,9 @@ def main() -> None:
         manifest = json.loads((CORPUS.parent / "manifest.json").read_text())
         spring = next(s for s in manifest["suites"] if s["name"] == CORPUS.name)
         if len(files) != spring["file_count"]:
-            raise SystemExit("Spring file count disagrees with the import manifest")
+            raise SystemExit(
+                "Spring file count disagrees with the import manifest"
+            )
         home = work / "home"
         home.mkdir()
         clean = work / "formatted"
@@ -65,10 +67,14 @@ def main() -> None:
         result = subprocess.run(
             [JOLT, "format", "--no-config", clean],
             env={**os.environ, "HOME": str(home), "XDG_CONFIG_HOME": str(home)},
-            check=True, text=True, stderr=subprocess.PIPE,
+            check=True,
+            text=True,
+            stderr=subprocess.PIPE,
         )
         if f" of {len(files)} files " not in result.stderr:
-            raise SystemExit(f"Expected {len(files)} Java files. {result.stderr}")
+            raise SystemExit(
+                f"Expected {len(files)} Java files. {result.stderr}"
+            )
         cli = f"HOME={sh(home)} XDG_CONFIG_HOME={sh(home)} {sh(JOLT)} format --no-config"
         commands = {
             "jolt": f"{cli} {sh(copy)}",
@@ -78,6 +84,15 @@ def main() -> None:
         }
         if not args.compare:
             commands["jolt --check (formatted)"] = f"{cli} --check {sh(clean)}"
+            # Include process startup, option parsing and file selection.
+            median_file = sorted(files, key=lambda path: path.stat().st_size)[
+                len(files) // 2
+            ]
+            relative = median_file.relative_to(CORPUS)
+            print(f"Single-file check: {relative}", flush=True)
+            commands["jolt --check (one file)"] = (
+                f"{cli} --check {sh(clean / relative)}"
+            )
         if args.compare:
             file_list = sh(f"@{work / 'files.txt'}")
             commands["google-java-format"] = (
@@ -96,8 +111,16 @@ def main() -> None:
             f"--export-json={work / 'results.json'}",
         ]
         for name, command in commands.items():
-            prepare = ":" if "--check" in command else f"rm -rf {sh(copy)} && cp -R {sh(CORPUS)} {sh(copy)}"
-            hyperfine += [f"--prepare={prepare}", f"--command-name={name}", command]
+            prepare = (
+                ":"
+                if "--check" in command
+                else f"rm -rf {sh(copy)} && cp -R {sh(CORPUS)} {sh(copy)}"
+            )
+            hyperfine += [
+                f"--prepare={prepare}",
+                f"--command-name={name}",
+                command,
+            ]
         subprocess.run(hyperfine, check=True)
         results = json.loads((work / "results.json").read_text())["results"]
 
