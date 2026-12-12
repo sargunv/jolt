@@ -15,4 +15,13 @@ public class Library implements Runnable {
     }
 
     private static class Hidden {}
+
+    @java.lang.annotation.Target(java.lang.annotation.ElementType.RECORD_COMPONENT)
+    public @interface Note {}
+
+    public record Pair<T extends Number>(@Note T value, java.util.List<? super T> history, int[] counts) {
+        static final int TAG = 42;
+    }
+
+    public record Empty() {}
 }

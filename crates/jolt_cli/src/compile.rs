@@ -1,7 +1,8 @@
 use std::{env, ffi::OsString, path::PathBuf};
 
 use clap::Args;
-use jolt_compiler::{ClassPath, CompileError};
+use jolt_compiler::{ClassPath, CompileError, Diagnostic};
+use unicode_width::UnicodeWidthStr;
 
 use crate::{Exit, Result};
 
@@ -37,9 +38,38 @@ pub(crate) fn run(args: CompileArgs) -> Result<Exit> {
     match jolt_compiler::compile_files(&args.files, &mut classpath, &args.output) {
         Ok(()) => Ok(Exit::Success),
         Err(CompileError::Source(diagnostic)) => {
-            eprintln!("{diagnostic}");
+            report(&diagnostic);
             Ok(Exit::Failure)
         }
         Err(CompileError::Io(e)) => Err(e.to_string()),
+    }
+}
+
+/// Preserve UTF-16 positions for editors. Align the caret to terminal cells,
+/// showing at most 48 characters on either side even on generated lines.
+fn report(diagnostic: &Diagnostic) {
+    let (left, right) = diagnostic.line_text.split_at(diagnostic.byte_column);
+    let start = left.char_indices().rev().nth(47).map_or(0, |(i, _)| i);
+    let end = right.char_indices().nth(48).map_or(right.len(), |(i, _)| i);
+    let mut snippet = String::new();
+    if start != 0 {
+        snippet.push('…');
+    }
+    append_text(&mut snippet, &left[start..]);
+    let spaces = snippet.width();
+    append_text(&mut snippet, &right[..end]);
+    if end < right.len() {
+        snippet.push('…');
+    }
+    eprintln!("{diagnostic}\n  | {snippet}\n  | {:spaces$}^", "");
+}
+
+fn append_text(out: &mut String, text: &str) {
+    for c in text.chars() {
+        match c {
+            '\t' => out.push_str("    "),
+            c if c.is_control() => out.push('�'),
+            _ => out.push(c),
+        }
     }
 }

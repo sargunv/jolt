@@ -121,9 +121,15 @@ impl Symbols<'_> {
         };
         // Canonical member type names use dots, binary names use '$'.
         if self.lookup(&candidate, at)?.is_none() {
-            if let Some((first, tail)) = candidate.split_once('/')
-                && let Some(owner) = unit.imports.get(first)
-            {
+            let Some((first, tail)) = candidate.split_once('/') else {
+                return Ok(None);
+            };
+            let owner = unit
+                .imports
+                .get(first)
+                .cloned()
+                .unwrap_or_else(|| unit.qualify(first));
+            if self.lookup(&owner, at)?.is_some() {
                 candidate = format!("{owner}${}", tail.replace('/', "$"));
             } else {
                 while let Some(index) = candidate.rfind('/') {
@@ -415,7 +421,11 @@ impl Symbols<'_> {
                 {
                     return Ok(());
                 }
-                if flags & access::INTERFACE != 0 && flags & access::FINAL == 0 && a != b {
+                if flags & access::INTERFACE != 0
+                    && flags & access::FINAL == 0
+                    && a != b
+                    && crate::sealed::can_overlap(self, a, b, at)?
+                {
                     return Ok(());
                 }
             }

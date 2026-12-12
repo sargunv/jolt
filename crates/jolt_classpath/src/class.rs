@@ -23,10 +23,27 @@ pub struct Class {
     pub super_name: Option<String>,
     /// Direct superinterfaces, in declaration order.
     pub interfaces: Vec<String>,
+    /// Direct permitted subtypes of a sealed class or interface, in class
+    /// file order. Empty for an unsealed declaration.
+    pub permitted_subclasses: Vec<String>,
+    /// Record components in declaration order. A zero-component record
+    /// has an empty list. Other classes have no list.
+    pub record_components: Option<Vec<RecordComponent>>,
     /// Declared fields, including synthetic fields.
     pub fields: Vec<Member>,
     /// Declared methods, constructors and the class initializer.
     pub methods: Vec<Member>,
+}
+
+/// A component of the `Record` attribute (JVMS §4.7.30).
+#[derive(Debug, Clone)]
+pub struct RecordComponent {
+    /// Unqualified name of the component and its accessor.
+    pub name: String,
+    /// Erased field descriptor, also the return descriptor of the accessor.
+    pub descriptor: String,
+    /// Generic type from the component's optional `Signature` attribute.
+    pub signature: Option<String>,
 }
 
 /// Declaration metadata needed by an annotation's users (JLS §§9.6–9.7).
@@ -142,12 +159,42 @@ impl Class {
         let methods = pool.members(&mut input, false, annotation.as_deref_mut())?;
 
         let mut signature = None;
+        let mut permitted_subclasses = Vec::new();
+        let mut record_components = None;
         // The class header alone omits private, protected and static. In
         // particular, protected member classes may have a public header.
         for _ in 0..input.u16()? {
             let (attribute, mut data) = pool.attribute(&mut input)?;
             if attribute == b"Signature" {
                 pool.signature(&mut signature, data)?;
+            } else if attribute == b"Record" && major >= 60 {
+                if record_components.is_some()
+                    || super_name.as_deref() != Some("java/lang/Record")
+                    || access & 0x0010 == 0
+                {
+                    return Err(invalid("invalid or duplicate Record attribute"));
+                }
+                record_components = Some(pool.record(data)?);
+            } else if attribute == b"PermittedSubclasses" && major >= 61 {
+                // JVMS §4.7.31. A final class cannot have this attribute.
+                if access & 0x0010 != 0 || !permitted_subclasses.is_empty() {
+                    return Err(invalid(
+                        "invalid or duplicate PermittedSubclasses attribute",
+                    ));
+                }
+                let count = data.u16()?;
+                if count == 0 {
+                    // Java requires at least one permitted subtype. Never
+                    // silently treat a sealed binary with none as extensible.
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "unsupported: empty PermittedSubclasses attribute",
+                    ));
+                }
+                permitted_subclasses = (0..count)
+                    .map(|_| pool.class(data.u16()?))
+                    .collect::<Result<_>>()?;
+                data.end()?;
             } else if attribute == b"RuntimeVisibleAnnotations"
                 && let Some(ty) = &mut annotation
             {
@@ -173,6 +220,8 @@ impl Class {
             access,
             super_name,
             interfaces,
+            permitted_subclasses,
+            record_components,
             fields,
             methods,
         })
@@ -314,6 +363,45 @@ impl<'a> Pool<'a> {
         }
         *target = Some(self.text(data.u16()?)?);
         data.end()
+    }
+
+    fn record(&mut self, mut data: Input<'a>) -> Result<Vec<RecordComponent>> {
+        let mut components = Vec::new();
+        for _ in 0..data.u16()? {
+            let name = self.text(data.u16()?)?;
+            if name.is_empty() || name.contains(['.', ';', '[', '/', '<', '>']) {
+                return Err(invalid("invalid record component name"));
+            }
+            let descriptor = self.text(data.u16()?)?;
+            let base = descriptor.trim_start_matches('[');
+            if descriptor.len() - base.len() > 255
+                || !(matches!(base, "B" | "C" | "D" | "F" | "I" | "J" | "S" | "Z")
+                    || base
+                        .strip_prefix('L')
+                        .and_then(|s| s.strip_suffix(';'))
+                        .is_some_and(valid_name))
+            {
+                return Err(invalid("invalid record component descriptor"));
+            }
+            let mut signature = None;
+            for _ in 0..data.u16()? {
+                let (attribute, nested) = self.attribute(&mut data)?;
+                if attribute == b"Signature" {
+                    self.signature(&mut signature, nested)?;
+                }
+            }
+            components.push(RecordComponent {
+                name,
+                descriptor,
+                signature,
+            });
+        }
+        data.end()?;
+        let mut names = HashSet::new();
+        if components.iter().any(|c| !names.insert(c.name.as_str())) {
+            return Err(invalid("duplicate record component"));
+        }
+        Ok(components)
     }
 
     /// Decode language-defined meta-annotations. Skip the remaining

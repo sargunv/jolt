@@ -6,3 +6,5 @@ $ jolt compile -d out First.java Second.java
 status: 1
 --- stderr
 Second.java:2:18: error: cannot resolve variable missing
+  |   int x = /*🚀*/ missing;
+  |                  ^

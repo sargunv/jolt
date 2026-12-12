@@ -13,7 +13,7 @@ use std::{
 };
 
 use archive::Archive;
-pub use class::{AnnotationType, Class, Constant, Member, Retention};
+pub use class::{AnnotationType, Class, Constant, Member, RecordComponent, Retention};
 
 /// Platform classes followed by class directories and JARs in command-line order.
 pub struct ClassPath {

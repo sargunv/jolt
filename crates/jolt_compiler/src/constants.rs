@@ -427,7 +427,7 @@ pub(super) fn assigned(value: Value, target: &Ty) -> Option<C> {
     convert(value, target)
 }
 
-fn fits(value: &Value, target: &Ty) -> bool {
+pub(super) fn fits(value: &Value, target: &Ty) -> bool {
     let (Ty::Byte | Ty::Short | Ty::Char | Ty::Int, C::Integer(n)) = value else {
         return false;
     };

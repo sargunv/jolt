@@ -16,7 +16,9 @@ mod imports;
 mod lambda;
 mod literals;
 mod operators;
+mod patterns;
 mod records;
+mod sealed;
 mod symbols;
 mod types;
 mod validate;
@@ -147,15 +149,16 @@ pub fn compile(
         if let Some(checks) = &mut symbols.pending_bounds
             && !checks.is_empty()
         {
-            pending.push((&*class, std::mem::take(checks)));
+            pending.push((class.unit.source, class.header.node, std::mem::take(checks)));
         }
     }
     symbols.pending_bounds = None;
-    for (class, checks) in pending {
+    sealed::validate(&classes, &mut symbols)?;
+    for (source, node, checks) in pending {
         for (offset, ty) in checks {
             symbols
-                .validate_arguments(&ty, class.header.node)
-                .map_err(|e| class.unit.source.diagnostic(Error { offset, ..e }))?;
+                .validate_arguments(&ty, node)
+                .map_err(|e| source.diagnostic(Error { offset, ..e }))?;
         }
     }
     for unit in &units {

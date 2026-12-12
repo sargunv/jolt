@@ -109,7 +109,13 @@ impl<'s> Body<'s, '_, '_> {
                 Ok(target)
             }
             E::InstanceofExpression(i)
-                if matches!(i.target(), Some(j::InstanceofTargetSyntax::TypePattern(_))) =>
+                if matches!(
+                    i.target(),
+                    Some(
+                        j::InstanceofTargetSyntax::TypePattern(_)
+                            | j::InstanceofTargetSyntax::RecordPattern(_)
+                    )
+                ) =>
             {
                 self.boolean_value(expr)
             }
@@ -255,15 +261,22 @@ impl<'s> Body<'s, '_, '_> {
             _ => self.expr(expr)?,
         };
         let at = expr.syntax();
-        if !self.symbols.convertible(&ty, target, at)? {
-            let fits = crate::constants::expression(self, expr)?
-                .and_then(|value| crate::constants::assigned(value, target))
-                .is_some();
-            if !fits {
-                return Err(error(at, format!("cannot convert {ty} to {target}")));
-            }
+        if self.symbols.convertible(&ty, target, at)? {
+            ty.adapt(target, &mut self.code);
+            return Ok(());
         }
-        ty.adapt(target, &mut self.code);
+        // JLS §5.2 allows representable integer constants to narrow before
+        // boxing in assignment contexts. The value already fits on the stack.
+        let boxed = target.primitive().filter(|t| {
+            matches!(target, Ty::Class(_)) && matches!(t, Ty::Byte | Ty::Short | Ty::Char)
+        });
+        let narrowed = boxed.as_ref().unwrap_or(target);
+        if !crate::constants::expression(self, expr)?
+            .is_some_and(|value| crate::constants::fits(&value, narrowed))
+        {
+            return Err(error(at, format!("cannot convert {ty} to {target}")));
+        }
+        narrowed.adapt(target, &mut self.code);
         Ok(())
     }
 

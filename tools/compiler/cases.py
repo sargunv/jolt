@@ -20,7 +20,7 @@ class Case:
     main: str | None = "Main"
     error: str | None = None  # javac -XDrawDiagnostics code
     dependency: str | None = None  # directory or jar
-    client: str | None = None  # separate javac-compiled Client.java
+    client: str | None = None  # separately compiled Client.java
 
 
 def program(name, body, members="", *, dependency=None):
@@ -119,6 +119,14 @@ def generated_numeric(seed, count):
 
 
 LIBRARY = {
+    "library/Gate.java": """
+        package library;
+        public sealed interface Gate permits Allowed {
+            sealed interface Key permits Token {}
+        }
+        final class Allowed implements Gate {}
+        final class Token implements Gate.Key {}
+    """,
     "library/Label.java": """
         package library;
         import java.lang.annotation.*;
@@ -256,6 +264,17 @@ def core(seed, count):
 
 
 def frontier():
+    demo = ROOT / "tools/compiler/demo"
+    yield Case(
+        "calculator",
+        {
+            "calculator/Expr.java": (demo / "Expr.java").read_text(
+                encoding="utf-8"
+            )
+        },
+        main="Client",
+        client=(demo / "Client.java").read_text(encoding="utf-8"),
+    )
     yield program(
         "long",
         """
@@ -419,7 +438,22 @@ def semantics():
         """,
         "Integer field = 41;",
     )
+    yield program(
+        "boxed-constants",
+        """
+        final int n = 120;
+        Byte b = n + 7;
+        Short s = (byte) 42;
+        Character[] text = {65, 66, 67};
+        System.out.println(b + s + suffix());
+        for (Character c : text) System.out.print(c);
+        """,
+        "static Short suffix() { return -32768; }",
+    )
     for name, declaration in [
+        ("widen", "Long x = 1;"),
+        ("unrepresentable", "Byte x = 128;"),
+        ("nonconstant", "Byte f(int n) { return n; }"),
         ("null", "int x = (int) null;"),
         ("narrow", "byte x = (byte) Integer.valueOf(1);"),
         ("narrow-box", "Byte x = (Byte) 1;"),

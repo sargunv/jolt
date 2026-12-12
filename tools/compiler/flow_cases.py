@@ -1,6 +1,6 @@
 """Reference joins must survive JVM verification and preserve virtual dispatch."""
 
-from cases import invalid, program
+from cases import Case, invalid, program
 
 
 SHAPES = """
@@ -680,3 +680,276 @@ def flow():
             code,
             "<T> Object make() { return " + expr + "; }",
         )
+    yield program(
+        "flow-type-switch-guards",
+        """
+        Object[] values = {null, "", "text", 2, -1, new Object()};
+        for (Object value : values) System.out.println(label(value));
+        System.out.println(selects + ":" + guards);
+        """,
+        """
+        static int selects, guards;
+        static Object once(Object value) { selects++; return value; }
+        static boolean empty(String s) { guards++; return s.isEmpty(); }
+        static String label(Object value) {
+            return switch (once(value)) {
+                case null -> "none";
+                case String s when empty(s) -> "empty";
+                case String s -> "length " + s.length();
+                case Integer n when n > 0 -> "positive";
+                case Number n -> "number " + n.intValue();
+                default -> "other";
+            };
+        }
+        """,
+    )
+    yield program(
+        "flow-type-switch-guard-binding",
+        """
+        System.out.println(test("a", "abc"));
+        System.out.println(test("abcd", "ab"));
+        System.out.println(test("x", null));
+        """,
+        """
+        static int test(Object a, Object b) {
+            return switch (a) {
+                case String s when b instanceof String t && t.length() > s.length() -> t.length();
+                case String s -> s.length();
+                default -> 0;
+            };
+        }
+        """,
+    )
+    yield program(
+        "flow-type-switch-null",
+        """
+        System.out.println(pick(2));
+        System.out.println(pick(null));
+        try { other(null); } catch (NullPointerException ex) { System.out.println("null"); }
+        """,
+        """
+        static int pick(Object value) {
+            return switch (value) {
+                case Object o -> o.toString().length();
+                case null -> -1;
+            };
+        }
+        static int other(Object value) {
+            return switch (value) {
+                case String s -> s.length();
+                default -> 0;
+            };
+        }
+        """,
+    )
+    yield program(
+        "flow-type-switch-array",
+        """
+        Object[] inputs = {new int[2], new String[]{"hello"}, java.util.List.of(1, 2, 3), null, 0};
+        for (Object input : inputs) {
+            int result;
+            switch (input) {
+                case int[] a -> result = a.length;
+                case Object[] a -> result = a[0].toString().length();
+                case java.util.List<?> a -> result = a.size();
+                case null, default -> result = -1;
+            }
+            System.out.println(result);
+        }
+        """,
+    )
+    yield program(
+        "flow-type-switch-colon",
+        """
+        Object[] inputs = {"ab", 5, 2L};
+        for (Object value : inputs) {
+            switch (value) {
+                case String s:
+                    System.out.println(s.length());
+                    break;
+                case Integer s:
+                    System.out.println(s.intValue());
+                default:
+                    System.out.println("tail");
+            }
+        }
+        """,
+    )
+    yield program(
+        "flow-type-switch-unnamed",
+        """
+        Object[] inputs = {"hello", 4, 5L, null};
+        for (Object value : inputs) {
+            System.out.println(switch (value) {
+                case String _, Integer _ when args.length == 0 -> 3;
+                case null -> 0;
+                case Object _ -> 4;
+            });
+        }
+        """,
+    )
+    yield program(
+        "flow-type-switch-sealed",
+        """
+        Shape[] shapes = {new Circle(0), new Circle(3), new Square(4)};
+        for (Shape shape : shapes) System.out.println(area(shape));
+        """,
+        """
+        sealed interface Shape permits Circle, Square {}
+        record Circle(int radius) implements Shape {}
+        record Square(int side) implements Shape {}
+        static int area(Shape shape) {
+            return switch (shape) {
+                case Circle c when c.radius() == 0 -> -1;
+                case Circle c -> c.radius() * c.radius() * 3;
+                case Square s -> s.side() * s.side();
+            };
+        }
+        """,
+    )
+    yield program(
+        "flow-type-switch-abstract",
+        """
+        System.out.println(which(new Point()));
+        System.out.println(which(new Line()));
+        System.out.println(which(new Dot()));
+        """,
+        """
+        abstract sealed static class Shape permits Point, Edge {}
+        final static class Point extends Shape {}
+        abstract sealed static class Edge extends Shape permits Line, Dot {}
+        final static class Line extends Edge {}
+        final static class Dot extends Edge {}
+        static int which(Shape value) {
+            return switch (value) {
+                case Point p -> 1;
+                case Dot d -> 2;
+                case Line l -> 3;
+            };
+        }
+        """,
+    )
+    yield Case(
+        "flow-type-switch-binary",
+        {
+            "library/Main.java": """
+                package library;
+                public class Main {
+                    public static void main(String[] args) {
+                        Gate gate = new Allowed();
+                        System.out.println(switch (gate) {
+                            case Allowed a -> "open";
+                        });
+                    }
+                }
+            """
+        },
+        "library.Main",
+        dependency="jar",
+    )
+    yield program(
+        "flow-type-switch-guard-exception",
+        """
+        Object input = "first";
+        try {
+            System.out.println(switch (input) {
+                case String s when fail(s) -> "accepted";
+                case String s -> "fallback";
+                default -> "other";
+            });
+        } catch (IllegalStateException e) { System.out.println(e.getMessage()); }
+        """,
+        """
+        static boolean fail(String value) { throw new IllegalStateException(value); }
+        """,
+    )
+    yield program(
+        "flow-type-switch-string",
+        """
+        String[] items = {"first", "second", "third", null};
+        for (String s : items) {
+            System.out.println(switch (s) {
+                case "first" -> 1;
+                case String value when value.startsWith("s") -> 2;
+                case String value -> value.length();
+                case null -> 0;
+            });
+        }
+        """,
+    )
+    for name, code, labels in [
+        ("missing", "not.exhaustive", "case String s -> 1;"),
+        ("guarded-total", "not.exhaustive", "case Object v when enabled -> 1;"),
+        (
+            "dominance",
+            "pattern.dominated",
+            "case CharSequence a -> 1; case String b -> 2; default -> 3;",
+        ),
+        (
+            "guard-true",
+            "pattern.dominated",
+            "case String a when true -> 1; case String s -> 2; default -> 0;",
+        ),
+        (
+            "guard-false",
+            "guard.has.constant.expression.false",
+            "case String s when 1 == 2 -> 1; default -> 0;",
+        ),
+        (
+            "guard-type",
+            "prob.found.req",
+            "case String s when 3 -> 1; default -> 0;",
+        ),
+        (
+            "guard-write",
+            "cannot.assign.not.declared.guard",
+            "case String s when (enabled = true) -> 1; default -> 0;",
+        ),
+        (
+            "guard-mutable",
+            "cant.ref.non.effectively.final.var",
+            'case String s when s.isEmpty() -> {s = "no"; yield 3;} default -> 0;',
+        ),
+        (
+            "unconditional",
+            "unconditional.pattern.and.default",
+            "case Object v -> 1; default -> 2;",
+        ),
+        (
+            "default-first",
+            "pattern.dominated",
+            "default -> 1; case Integer i -> 2;",
+        ),
+        (
+            "shared",
+            "flows.through.from.pattern",
+            "case String s, Integer i -> 1; default -> 3;",
+        ),
+        (
+            "fallthrough",
+            "flows.through.to.pattern",
+            "case String s: System.out.println(s); case Integer n: yield n; default: yield 0;",
+        ),
+        (
+            "binding-scope",
+            "cant.resolve.location",
+            "case String s -> 1; default -> s.length();",
+        ),
+        (
+            "array",
+            "pattern.dominated",
+            "case Object[] a -> 1; case String[] b -> 2; default -> 3;",
+        ),
+    ]:
+        yield invalid(
+            "flow-type-switch-error-" + name,
+            code,
+            "int f(Object v0, boolean enabled) { return switch(v0) {"
+            + labels
+            + "}; }",
+        )
+    yield invalid(
+        "flow-type-switch-missing-subtype",
+        "not.exhaustive",
+        "sealed interface S permits A, B {} record A() implements S {} record B() implements S {} int f(S s) { return switch(s) { case A a -> 1; }; }",
+    )

@@ -2,6 +2,8 @@
 //! lexical destinations so a switch nested in a loop intercepts break but
 //! leaves continue targeting the loop.
 
+mod patterns;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use jolt_classfile::{Condition, Constant, Invoke, Kind, Label, Op};
@@ -10,7 +12,7 @@ use jolt_syntax::AstNode;
 
 use crate::{
     Node, Required, Result,
-    body::{Assignment, Body},
+    body::{Assignment, Body, Local},
     constants, error, feature, item,
     types::Ty,
     unsupported,
@@ -33,10 +35,16 @@ pub(super) struct Target {
     pub(super) continues: Option<Vec<Assignment>>,
 }
 
-type Arm<'s> = (j::SwitchEntrySyntax<'s>, Label);
+struct Arm<'s> {
+    entry: j::SwitchEntrySyntax<'s>,
+    label: Label,
+    bindings: Vec<Local<'s>>,
+}
 
 #[derive(Default)]
-struct Cases {
+struct Cases<'s> {
+    patterns: Vec<(usize, j::SwitchLabel<'s>)>,
+    enhanced: bool,
     default: Option<Label>,
     null: Option<Label>,
     integers: HashMap<i32, Label>,
@@ -278,24 +286,26 @@ impl<'s> Body<'s, '_, '_> {
         let at = block.syntax();
         let selector_ty = self.expr(selector)?;
         let exit = self.code.label();
-        let (entries, cases) = self.switch_labels(block, &selector_ty)?;
-        let exhaustive = expression || cases.null.is_some();
-        let unmatched = if exhaustive && cases.default.is_none() {
-            if cases
-                .variants
-                .as_ref()
-                .is_none_or(|v| v.len() != cases.names.len())
+        let (mut entries, cases) = self.switch_labels(block, &selector_ty)?;
+        let typed = cases.enhanced || !cases.patterns.is_empty();
+        let exhaustive = expression || cases.null.is_some() || typed;
+        let unmatched = (exhaustive && cases.default.is_none()).then(|| self.code.label());
+        let default = cases.default.or(unmatched);
+        if typed {
+            self.pattern_dispatch(&selector_ty, cases, &mut entries, default.at(at)?, at)?;
+        } else {
+            if unmatched.is_some()
+                && cases
+                    .variants
+                    .as_ref()
+                    .is_none_or(|v| v.len() != cases.names.len())
             {
                 return Err(error(at, "non-exhaustive switch"));
             }
-            Some(self.code.label())
-        } else {
-            None
-        };
-        let default = cases.default.or(unmatched);
-        self.dispatch(&selector_ty, cases, default.unwrap_or(exit), at)?;
+            self.dispatch(&selector_ty, cases, default.unwrap_or(exit), at)?;
+        }
         if let Some(label) = unmatched {
-            // An enum may acquire another constant after this code was compiled.
+            // Separately compiled enum and sealed hierarchies can grow.
             self.code.bind(label);
             self.code.new_object("java/lang/MatchException");
             self.code.emit(Op::Dup);
@@ -349,7 +359,7 @@ impl<'s> Body<'s, '_, '_> {
         &mut self,
         block: j::SwitchBlock<'s>,
         selector: &Ty,
-    ) -> Result<(Vec<Arm<'s>>, Cases)> {
+    ) -> Result<(Vec<Arm<'s>>, Cases<'s>)> {
         let mut cases = Cases::default();
         let mut entries = Vec::new();
         let at = block.syntax();
@@ -359,19 +369,23 @@ impl<'s> Body<'s, '_, '_> {
             if name != "java/lang/String" {
                 let class = self.symbols.get(name, at)?;
                 if class.access & jolt_classfile::access::ENUM == 0 {
-                    return Err(unsupported(at, "pattern switch selector"));
+                    cases.enhanced = true;
+                } else {
+                    cases.variants = Some(
+                        class
+                            .fields
+                            .iter()
+                            .filter(|f| f.access & jolt_classfile::access::ENUM != 0)
+                            .map(|f| f.name.clone())
+                            .collect(),
+                    );
                 }
-                cases.variants = Some(
-                    class
-                        .fields
-                        .iter()
-                        .filter(|f| f.access & jolt_classfile::access::ENUM != 0)
-                        .map(|f| f.name.clone())
-                        .collect(),
-                );
             }
         } else if !ty.integral() || *ty == Ty::Long {
-            return Err(unsupported(at, "switch selector type"));
+            if selector.kind() != Kind::Ref || *selector == Ty::Null {
+                return Err(unsupported(at, "switch selector type"));
+            }
+            cases.enhanced = true;
         }
         let mut arrow = None;
         for entry in block.entries().at(at)?.items() {
@@ -380,7 +394,8 @@ impl<'s> Body<'s, '_, '_> {
             if arrow.replace(rule).is_some_and(|prior| prior != rule) {
                 return Err(error(at, "mixed switch label styles"));
             }
-            let mut add = |case| self.switch_label(case, label, selector, ty, &mut cases);
+            let mut add =
+                |case| self.switch_label(case, label, entries.len(), selector, ty, &mut cases);
             match entry {
                 j::SwitchEntrySyntax::SwitchRule(r) => add(r.label().at(at)?)?,
                 j::SwitchEntrySyntax::SwitchBlockStatementGroup(g) => {
@@ -390,7 +405,11 @@ impl<'s> Body<'s, '_, '_> {
                 }
                 j::SwitchEntrySyntax::Bogus(_) => return Err(feature(at)),
             }
-            entries.push((entry, label));
+            entries.push(Arm {
+                entry,
+                label,
+                bindings: Vec::new(),
+            });
         }
         Ok((entries, cases))
     }
@@ -399,16 +418,29 @@ impl<'s> Body<'s, '_, '_> {
         &mut self,
         case: j::SwitchLabel<'s>,
         label: Label,
+        arm: usize,
         selector: &Ty,
         ty: &Ty,
-        cases: &mut Cases,
+        cases: &mut Cases<'s>,
     ) -> Result<()> {
-        use jolt_classpath::Constant as C;
         let at = case.syntax();
         if j::lexical_text(case.keyword().at(at)?) == "default" {
             if cases.default.replace(label).is_some() {
                 return Err(error(at, "duplicate default label"));
             }
+            return Ok(());
+        }
+        if matches!(
+            case.items().at(at)?.elements().find_map(item),
+            Some(j::SwitchLabelItem::CasePattern(_))
+        ) {
+            if cases.default.is_some() {
+                return Err(error(at, "pattern dominated by default"));
+            }
+            if selector.kind() != Kind::Ref {
+                return Err(unsupported(at, "primitive switch patterns"));
+            }
+            cases.patterns.push((arm, case));
             return Ok(());
         }
         if case.guard().is_some() {
@@ -434,61 +466,78 @@ impl<'s> Body<'s, '_, '_> {
             }
             if matches!(expr,j::Expression::LiteralExpression(l) if l.literal().is_some_and(|t|j::lexical_text(t)=="null"))
             {
-                if selector.kind() != Kind::Ref || i != 0 || cases.null.replace(label).is_some() {
+                if cases.default.is_some()
+                    || selector.kind() != Kind::Ref
+                    || i != 0
+                    || cases.null.replace(label).is_some()
+                {
                     return Err(error(at, "invalid or duplicate case null"));
                 }
                 null = true;
                 continue;
             }
-            let key = if let Some(variants) = &cases.variants {
-                let name = match expr {
-                    j::Expression::NameExpression(n) => n.identifier().at(at)?,
-                    j::Expression::FieldAccessExpression(f) => {
-                        let qualifier = self.receiver(f.receiver().at(at)?)?;
-                        if !matches!(qualifier,crate::expression::Receiver::Type(owner) if Some(owner.as_str()) == selector.class_name())
-                        {
-                            return Err(error(
-                                at,
-                                "case constant must belong to the selector enum",
-                            ));
-                        }
-                        f.name().at(at)?
-                    }
-                    _ => return Err(error(at, "expected enum case constant")),
-                };
-                let name = self.class.unit.text(name);
-                if !variants.contains(name) {
-                    return Err(error(at, format!("unknown enum constant {name}")));
-                }
-                name.encode_utf16().collect()
-            } else {
-                let value = constants::expression(self, expr)?;
-                match value {
-                    Some((_, C::String(s))) if ty.class_name() == Some("java/lang/String") => {
-                        s.encode_utf16().collect()
-                    }
-                    Some((_, C::Utf16(s))) if ty.class_name() == Some("java/lang/String") => s,
-                    Some((kind, C::Integer(n))) if ty.integral() && kind != Ty::Boolean => {
-                        let valid = match ty {
-                            Ty::Byte => i8::try_from(n).is_ok(),
-                            Ty::Short => i16::try_from(n).is_ok(),
-                            Ty::Char => u16::try_from(n).is_ok(),
-                            _ => true,
-                        };
-                        if !valid {
-                            return Err(error(at, "case value outside selector range"));
-                        }
-                        if cases.integers.insert(n, label).is_some() {
-                            return Err(error(at, "duplicate case label"));
-                        }
-                        continue;
-                    }
-                    _ => return Err(error(at, "expected compatible case constant")),
-                }
-            };
-            if cases.names.insert(key, label).is_some() {
-                return Err(error(at, "duplicate case label"));
+            if !cases.patterns.is_empty() {
+                return Err(unsupported(at, "constant label after a type pattern"));
             }
+            self.switch_constant(expr, ty, cases, label)?;
+        }
+        Ok(())
+    }
+
+    fn switch_constant(
+        &mut self,
+        expr: j::Expression<'s>,
+        ty: &Ty,
+        cases: &mut Cases<'s>,
+        label: Label,
+    ) -> Result<()> {
+        use jolt_classpath::Constant as C;
+        let at = expr.syntax();
+        let key = if let Some(variants) = &cases.variants {
+            let name = match expr {
+                j::Expression::NameExpression(n) => n.identifier().at(at)?,
+                j::Expression::FieldAccessExpression(f) => {
+                    let qualifier = self.receiver(f.receiver().at(at)?)?;
+                    if !matches!(qualifier,crate::expression::Receiver::Type(owner) if Some(owner.as_str()) == ty.class_name())
+                    {
+                        return Err(error(at, "case constant must belong to the selector enum"));
+                    }
+                    f.name().at(at)?
+                }
+                _ => return Err(error(at, "expected enum case constant")),
+            };
+            let name = self.class.unit.text(name);
+            if !variants.contains(name) {
+                return Err(error(at, format!("unknown enum constant {name}")));
+            }
+            name.encode_utf16().collect()
+        } else {
+            let value = constants::expression(self, expr)?;
+            match value {
+                Some((_, C::String(s))) if ty.class_name() == Some("java/lang/String") => {
+                    s.encode_utf16().collect()
+                }
+                Some((_, C::Utf16(s))) if ty.class_name() == Some("java/lang/String") => s,
+                Some((kind, C::Integer(n))) if ty.integral() && kind != Ty::Boolean => {
+                    let valid = match ty {
+                        Ty::Byte => i8::try_from(n).is_ok(),
+                        Ty::Short => i16::try_from(n).is_ok(),
+                        Ty::Char => u16::try_from(n).is_ok(),
+                        _ => true,
+                    };
+                    if !valid {
+                        return Err(error(at, "case value outside selector range"));
+                    }
+                    if cases.integers.insert(n, label).is_some() {
+                        return Err(error(at, "duplicate case label"));
+                    }
+                    return Ok(());
+                }
+                _ => return Err(error(at, "expected compatible case constant")),
+            }
+        };
+        if cases.names.insert(key, label).is_some() {
+            return Err(error(at, "duplicate case label"));
         }
         Ok(())
     }
@@ -496,7 +545,7 @@ impl<'s> Body<'s, '_, '_> {
     /// Enum names survive binary reordering and ignore overridden toString.
     /// String.hashCode operates on UTF-16 code units. Dispatch by hash, then
     /// test each colliding constant for equality before entering its arm.
-    fn dispatch(&mut self, ty: &Ty, cases: Cases, default: Label, at: Node<'_>) -> Result<()> {
+    fn dispatch(&mut self, ty: &Ty, cases: Cases<'s>, default: Label, at: Node<'_>) -> Result<()> {
         if let Some(null) = cases.null {
             let slot = self.temp(ty, at)?;
             self.code.store(Kind::Ref, slot);
@@ -565,9 +614,17 @@ impl<'s> Body<'s, '_, '_> {
         exit: Label,
     ) -> Result<bool> {
         let mut falls = false;
-        for (entry, label) in entries {
+        for Arm {
+            entry,
+            label,
+            bindings,
+        } in entries
+        {
             let at = entry.syntax();
             self.code.bind(label);
+            if falls && !bindings.is_empty() {
+                return Err(error(at, "cannot fall through into a pattern binding"));
+            }
             if falls {
                 self.merge(before);
             } else {
@@ -581,6 +638,16 @@ impl<'s> Body<'s, '_, '_> {
                     local.assigned = Assignment::Never;
                 }
             }
+            let start = self.locals.len();
+            let end = start + bindings.len();
+            if !bindings.is_empty()
+                && self.locals[local_count..]
+                    .iter()
+                    .any(|local| bindings.iter().any(|b| local.name == b.name))
+            {
+                return Err(error(at, "pattern redeclares a switch local"));
+            }
+            self.locals.extend(bindings);
             match entry {
                 j::SwitchEntrySyntax::SwitchBlockStatementGroup(g) => {
                     falls = true;
@@ -617,6 +684,7 @@ impl<'s> Body<'s, '_, '_> {
                 }
                 j::SwitchEntrySyntax::Bogus(_) => return Err(feature(at)),
             }
+            self.locals.drain(start..end);
         }
         Ok(falls)
     }

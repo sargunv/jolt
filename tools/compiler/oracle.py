@@ -102,7 +102,7 @@ def compile_command(jolt, output, classpath, files):
     ]
 
 
-def observe(work, output, classpath, main, client=None):
+def observe(work, output, classpath, main, client=None, client_compiler=None):
     """Verify every class, then compare API and exact observable output."""
     cp = os.pathsep.join(map(str, [output, classpath]))
     java = ["java", "-Xverify:all", "-cp"]
@@ -110,10 +110,14 @@ def observe(work, output, classpath, main, client=None):
     if main is None:
         return {"api": api.stdout}
     if client:
-        root = output.with_name(output.name + "-client")
+        suffix = "-jolt-client" if client_compiler else "-javac-client"
+        root = output.with_name(output.name + suffix)
         paths = write_sources(root / "src", {"Client.java": client})
-        run(compile_command(None, root, cp, paths))
-        cp = os.pathsep.join([str(root), cp])
+        run(compile_command(client_compiler, root, cp, paths))
+        result = observe(work, root, cp, main)
+        result["client_api"] = result.pop("api")
+        result["api"] = api.stdout
+        return result
     executed = run([*java, cp, main], timeout=5)
     return {
         "api": api.stdout,
@@ -186,8 +190,19 @@ def compare(case: Case, root, work, jolt):
         return "false acceptance", f"expected {reason[0]}"
     expected = observe(work, reference, classpath, case.main, case.client)
     actual = observe(work, candidate, classpath, case.main, case.client)
-    mismatch = difference(expected, actual)
-    return ("mismatch", mismatch) if mismatch else ("accepted", "")
+    if mismatch := difference(expected, actual):
+        return "mismatch", mismatch
+    if case.client and jolt:
+        for output in (reference, candidate):
+            linked = observe(
+                work, output, classpath, case.main, case.client, jolt
+            )
+            if mismatch := difference(expected, linked):
+                return (
+                    "mismatch",
+                    f"Jolt client with {output.name} library: {mismatch}",
+                )
+    return "accepted", ""
 
 
 def selected(args):

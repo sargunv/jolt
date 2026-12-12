@@ -3,7 +3,7 @@
 //! accessor changes neither equality nor the record's printed representation.
 
 use jolt_classfile::{Bootstrap, BootstrapArg, Class as Writer, Code, Field, Invoke, Kind, access};
-use jolt_classpath::{Class, Member};
+use jolt_classpath::{Class, Member, RecordComponent};
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
 
@@ -26,31 +26,12 @@ pub(super) fn declare(
 ) -> Result<()> {
     let at = decl.header.node;
     let record = j::RecordDeclaration::cast(at).at(at)?;
-    if class
-        .fields
-        .iter()
-        .any(|field| field.access & access::STATIC == 0)
-        || decl
-            .initializers
-            .iter()
-            .any(|init| matches!(init, Initializer::Block(_, false)))
-    {
-        return Err(error(
-            at,
-            "record cannot declare instance fields or initializers",
-        ));
-    }
-    if decl
-        .methods
-        .iter()
-        .any(|m| m.member.access & access::NATIVE != 0)
-    {
-        return Err(error(at, "record cannot declare native methods"));
-    }
+    check_body(decl, class)?;
     let flags = decl.header.source_flags & (access::PUBLIC | access::PROTECTED | access::PRIVATE);
     let mut constructor = constructor(decl, record, flags)?;
     let mut descriptor = String::from("(");
     let mut signature = String::from("(");
+    let mut components = Vec::new();
     for component in record
         .components()
         .into_iter()
@@ -96,20 +77,28 @@ pub(super) fn declare(
         if ty == Ty::Void {
             return Err(error(node, "component cannot be void"));
         }
-        descriptor.push_str(&ty.descriptor());
+        let erased = ty.descriptor();
+        descriptor.push_str(&erased);
         let generic = ty.signature();
         signature.push_str(&generic);
         constructor.params.push((name_token, ty.clone(), false));
-        class.fields.push(Member {
+        let component = RecordComponent {
             name: name.into(),
-            descriptor: ty.descriptor(),
-            signature: (generic != ty.descriptor()).then_some(generic),
+            signature: (generic != erased).then_some(generic),
+            descriptor: erased,
+        };
+        class.fields.push(Member {
+            name: component.name.clone(),
+            descriptor: component.descriptor.clone(),
+            signature: component.signature.clone(),
             constant: None,
             exceptions: vec![],
             access: access::PRIVATE | access::FINAL,
         });
+        components.push(component);
         add_method(decl, name, ty, false)?;
     }
+    class.record_components = Some(components);
     descriptor.push_str(")V");
     signature.push_str(")V");
     constructor.member.signature = (signature != descriptor).then_some(signature);
@@ -118,6 +107,32 @@ pub(super) fn declare(
     add_method(decl, "equals", Ty::Boolean, true)?;
     add_method(decl, "hashCode", Ty::Int, true)?;
     add_method(decl, "toString", Ty::string(), true)?;
+    Ok(())
+}
+
+fn check_body(decl: &Declaration<'_>, class: &Class) -> Result<()> {
+    let at = decl.header.node;
+    if class
+        .fields
+        .iter()
+        .any(|field| field.access & access::STATIC == 0)
+        || decl
+            .initializers
+            .iter()
+            .any(|init| matches!(init, Initializer::Block(_, false)))
+    {
+        return Err(error(
+            at,
+            "record cannot declare instance fields or initializers",
+        ));
+    }
+    if decl
+        .methods
+        .iter()
+        .any(|m| m.member.access & access::NATIVE != 0)
+    {
+        return Err(error(at, "record cannot declare native methods"));
+    }
     Ok(())
 }
 
@@ -201,24 +216,16 @@ fn add_method(decl: &mut Declaration<'_>, name: &str, ret: Ty, object_method: bo
     Ok(())
 }
 
-fn components(class: &Class) -> impl Iterator<Item = &Member> {
-    class
-        .fields
-        .iter()
-        .filter(|f| f.access & access::STATIC == 0)
-}
-
 pub(super) fn metadata(class: &Class, out: &mut Writer) {
-    let fields = components(class)
-        .map(|m| {
+    if let Some(components) = &class.record_components {
+        out.record(components.iter().map(|m| {
             (
                 m.name.as_str(),
                 m.descriptor.as_str(),
                 m.signature.as_deref(),
             )
-        })
-        .collect::<Vec<_>>();
-    out.record(&fields);
+        }));
+    }
 }
 
 pub(super) fn compile(body: &mut Body<'_, '_, '_>) -> Result<()> {
@@ -259,9 +266,11 @@ pub(super) fn compile(body: &mut Body<'_, '_, '_>) -> Result<()> {
             }
         }
         _ if method.member.access & access::FINAL != 0 => {
+            let class = &body.symbols.source[&body.class.name];
             object_method(
                 &mut body.code,
-                &body.symbols.source[&body.class.name],
+                &class.name,
+                class.record_components.as_deref().at(method.node)?,
                 &method.member,
             );
         }
@@ -281,21 +290,22 @@ pub(super) fn compile(body: &mut Body<'_, '_, '_>) -> Result<()> {
 
 /// Use the JDK's record bootstrap for nulls, floating-point bit semantics,
 /// reference identity of arrays and future changes to record formatting.
-fn object_method(code: &mut Code, class: &Class, method: &Member) {
+fn object_method(code: &mut Code, owner: &str, components: &[RecordComponent], method: &Member) {
     code.load(Kind::Ref, 0);
     if method.name == "equals" {
         code.load(Kind::Ref, 1);
     }
-    let names = components(class)
+    let names = components
+        .iter()
         .map(|f| f.name.as_str())
         .collect::<Vec<_>>()
         .join(";");
     let mut arguments = vec![
-        BootstrapArg::Class(class.name.clone()),
+        BootstrapArg::Class(owner.to_owned()),
         BootstrapArg::String(names),
     ];
-    arguments.extend(components(class).map(|f| BootstrapArg::GetField {
-        owner: class.name.clone(),
+    arguments.extend(components.iter().map(|f| BootstrapArg::GetField {
+        owner: owner.to_owned(),
         name: f.name.clone(),
         descriptor: f.descriptor.clone(),
     }));
@@ -310,6 +320,6 @@ fn object_method(code: &mut Code, class: &Class, method: &Member) {
         .into(),
         arguments,
     };
-    let descriptor = format!("(L{};{}", class.name, &method.descriptor[1..]);
+    let descriptor = format!("(L{owner};{}", &method.descriptor[1..]);
     code.invoke_dynamic(&method.name, &descriptor, bootstrap);
 }

@@ -214,15 +214,33 @@ impl Symbols<'_> {
         at: Node<'_>,
     ) -> Result<Ty> {
         let member = &field.member;
-        let Some(signature) = member.signature.as_deref() else {
-            return Ty::parse(&member.descriptor, at);
+        self.member_type(
+            &field.owner,
+            &member.descriptor,
+            member.signature.as_deref(),
+            receiver,
+            at,
+        )
+    }
+
+    /// Fields and record components use the same descriptor and signature grammar.
+    pub(super) fn member_type(
+        &mut self,
+        owner: &str,
+        descriptor: &str,
+        signature: Option<&str>,
+        receiver: Option<&Ty>,
+        at: Node<'_>,
+    ) -> Result<Ty> {
+        let Some(signature) = signature else {
+            return Ty::parse(descriptor, at);
         };
         let mut reader = Signature::new(signature);
         let mut substituted = false;
         if let Some(ty) = receiver {
-            let arguments = self.supertype_arguments(ty, &field.owner, at)?;
+            let arguments = self.supertype_arguments(ty, owner, at)?;
             if !arguments.is_empty() {
-                let sig = self.get(&field.owner, at)?.signature.as_deref().at(at)?;
+                let sig = self.get(owner, at)?.signature.as_deref().at(at)?;
                 let names = Signature::new(sig).parameters().at(at)?;
                 for (name, value) in names.into_iter().zip(arguments) {
                     reader.bindings.insert(name.into(), value);
@@ -233,17 +251,17 @@ impl Symbols<'_> {
             .strip_prefix('T')
             .and_then(|s| s.strip_suffix(';'))
             && variable(name, at).is_some()
-            && let Ty::Class(bound) = Ty::parse(&member.descriptor, at)?
+            && let Ty::Class(bound) = Ty::parse(descriptor, at)?
         {
             return Ok(Ty::Variable(name.into(), bound));
         }
         if let Some(ty) = reader.read(None, 0)
             && reader.rest.is_empty()
-            && (substituted || ty.descriptor() == member.descriptor)
+            && (substituted || ty.descriptor() == descriptor)
         {
             return Ok(ty);
         }
-        Ty::parse(&member.descriptor, at)
+        Ty::parse(descriptor, at)
     }
 }
 

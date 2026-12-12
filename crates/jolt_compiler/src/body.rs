@@ -1033,7 +1033,7 @@ impl<'s> Body<'s, '_, '_> {
                 }
             }
             E::InstanceofExpression(i) => {
-                if let Some(j::InstanceofTargetSyntax::TypePattern(pattern)) = i.target() {
+                if let Some(pattern) = j::Pattern::cast(i.target().at(at)?.syntax()) {
                     return self.pattern(i.expression().at(at)?, pattern, sense, target);
                 }
             }
@@ -1102,7 +1102,7 @@ impl<'s> Body<'s, '_, '_> {
     fn pattern(
         &mut self,
         expr: j::Expression<'s>,
-        pattern: j::TypePattern<'s>,
+        pattern: j::Pattern<'s>,
         sense: bool,
         target: Label,
     ) -> Result<Guard<'s>> {
@@ -1111,56 +1111,21 @@ impl<'s> Body<'s, '_, '_> {
         if source.kind() != Kind::Ref {
             return Err(error(at, "instanceof requires a reference"));
         }
-        let syntax = j::Type::cast(pattern.r#type().at(at)?.syntax()).at(at)?;
-        let ty = self
-            .symbols
-            .ty(self.class.unit, syntax)?
-            .array(dimensions(pattern.dimensions()), at)?;
-        let name =
-            verification_type(&ty).ok_or_else(|| unsupported(at, "primitive type pattern"))?;
-        if ty
-            .arguments()
-            .iter()
-            .any(|arg| !matches!(arg, Ty::Wildcard))
-        {
-            return Err(unsupported(at, "non-reifiable type pattern"));
-        }
-        if !self.symbols.assignable(&source, &ty, at)?
-            && !self.symbols.assignable(&ty, &source, at)?
-        {
-            let source_flags = if let Some(n) = source.class_name() {
-                self.symbols.get(n, at)?.access
-            } else {
-                access::FINAL
-            };
-            let target_flags = if let Some(n) = ty.class_name() {
-                self.symbols.get(n, at)?.access
-            } else {
-                access::FINAL
-            };
-            if (source_flags | target_flags) & access::INTERFACE == 0
-                || (source_flags | target_flags) & access::FINAL != 0
-            {
-                return Err(error(at, "incompatible instanceof types"));
-            }
-        }
         // Evaluate once. A separate slot avoids claiming the narrowed
         // type for the source on paths where instanceof was false.
         let temp = self.temp(&source, at)?;
         self.code.store(Kind::Ref, temp);
-        self.code.load(Kind::Ref, temp);
-        self.code.instance_of(&name);
         let miss = if sense { self.code.label() } else { target };
-        self.code.jump(Condition::Eq, miss);
         let base = self.locals.len();
         let assigned = self.assigned();
-        let id = self.class.unit.text(pattern.name().at(at)?);
-        if id != "_" {
-            let is_final = crate::declarations::final_modifier(pattern.modifiers())?;
-            let slot = self.declare(id, ty, is_final, true, at)?;
-            self.code.load(Kind::Ref, temp);
-            self.code.checkcast(&name);
-            self.code.store(Kind::Ref, slot);
+        match pattern {
+            j::Pattern::TypePattern(p) => {
+                self.test_pattern(&source, temp, p, miss)?;
+            }
+            j::Pattern::RecordPattern(p) => {
+                self.test_record(&source, temp, p, miss)?;
+            }
+            _ => return Err(feature(at)),
         }
         let bindings = if sense {
             self.code.goto(target);
@@ -1170,5 +1135,53 @@ impl<'s> Body<'s, '_, '_> {
             Vec::new()
         };
         Ok(Guard { assigned, bindings })
+    }
+
+    /// A failed test branches with the original locals. On success the
+    /// typed binding is available to the guard and the matching branch.
+    pub(super) fn test_pattern(
+        &mut self,
+        source: &Ty,
+        temp: u16,
+        pattern: j::TypePattern<'s>,
+        miss: Label,
+    ) -> Result<Ty> {
+        let at = pattern.syntax();
+        let syntax = j::Type::cast(pattern.r#type().at(at)?.syntax()).at(at)?;
+        let ty = self
+            .symbols
+            .ty(self.class.unit, syntax)?
+            .array(dimensions(pattern.dimensions()), at)?;
+        let name =
+            verification_type(&ty).ok_or_else(|| unsupported(at, "primitive type pattern"))?;
+        let mut component = &ty;
+        while let Ty::Array(element) = component {
+            component = element;
+        }
+        if matches!(component, Ty::Variable(..))
+            || component
+                .arguments()
+                .iter()
+                .any(|arg| !matches!(arg, Ty::Wildcard))
+        {
+            return Err(unsupported(at, "non-reifiable type pattern"));
+        }
+        self.symbols.check_cast(source, &ty, at)?;
+        self.code.load(Kind::Ref, temp);
+        self.code.instance_of(&name);
+        self.code.jump(Condition::Eq, miss);
+        let id = self.class.unit.text(pattern.name().at(at)?);
+        let is_final = crate::declarations::final_modifier(pattern.modifiers())?;
+        if id != "_" {
+            let slot = self.declare(id, ty.clone(), is_final, true, at)?;
+            self.code.load(Kind::Ref, temp);
+            self.code.checkcast(&name);
+            self.code.store(Kind::Ref, slot);
+        }
+        Ok(ty)
+    }
+
+    pub(super) fn guard_condition(&mut self, expr: j::Expression<'s>, miss: Label) -> Result<()> {
+        self.condition(expr, false, miss).map(drop)
     }
 }

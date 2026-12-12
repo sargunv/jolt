@@ -3,6 +3,7 @@ use crate::{
     ClassFile, Node, Required, Result, Source,
     body::{Assignment, Body},
     error, feature, item, literals,
+    sealed::Sealing,
     symbols::{Symbols, dimensions, qualified},
     types::Ty,
     unsupported,
@@ -47,6 +48,7 @@ pub(super) struct Header<'s> {
     pub(super) node: Node<'s>,
     pub(super) name: &'s str,
     pub(super) flags: u16,
+    pub(super) sealing: Sealing<'s>,
     pub(super) parent: Option<j::ExtendsClause<'s>>,
     pub(super) interfaces: Option<j::TypeList<'s>>,
     pub(super) members: Node<'s>,
@@ -147,6 +149,7 @@ impl<'s> Unit<'s> {
             }
             unit.classes.push(Header {
                 node: at,
+                sealing: Sealing::Ordinary,
                 name,
                 flags: a::FINAL | a::SUPER,
                 source_flags: a::FINAL,
@@ -219,20 +222,18 @@ impl<'s> Unit<'s> {
         outer: Option<Header<'s>>,
     ) -> Result<()> {
         let at = i.syntax();
-        if i.permits().is_some() {
-            return Err(unsupported(at, "sealed interface"));
-        }
         let allowed = if outer.is_some() {
             VIS | a::STATIC
         } else {
             a::PUBLIC
         };
-        let flags = type_modifiers(i.modifiers(), allowed | a::ABSTRACT)?;
+        let (flags, sealing) = class_modifiers(i.modifiers(), allowed | a::ABSTRACT, i.permits())?;
         let body = i.body().and_then(j::InterfaceBody::members).at(at)?;
         let name = self.text(i.name().at(at)?);
         self.add_header(
             Header {
                 node: at,
+                sealing,
                 name,
                 flags: (flags & a::PUBLIC) | a::INTERFACE | a::ABSTRACT,
                 source_flags: flags
@@ -250,15 +251,13 @@ impl<'s> Unit<'s> {
 
     fn add_class(&mut self, c: j::ClassDeclaration<'s>, outer: Option<Header<'s>>) -> Result<()> {
         let at = c.syntax();
-        if c.permits().is_some() {
-            return Err(unsupported(at, "sealed class"));
-        }
         let allowed = if outer.is_some() {
             VIS | a::STATIC
         } else {
             a::PUBLIC
         };
-        let flags = type_modifiers(c.modifiers(), allowed | a::ABSTRACT | a::FINAL)?;
+        let (flags, sealing) =
+            class_modifiers(c.modifiers(), allowed | a::ABSTRACT | a::FINAL, c.permits())?;
         let name = self.text(c.name().at(at)?);
         let members = c.body().and_then(j::ClassBody::members).at(at)?;
         let visibility = if flags & a::PROTECTED != 0 {
@@ -269,6 +268,7 @@ impl<'s> Unit<'s> {
         self.add_header(
             Header {
                 node: at,
+                sealing,
                 name,
                 source_flags: flags,
                 flags: visibility | (flags & (a::FINAL | a::ABSTRACT)) | a::SUPER,
@@ -305,6 +305,7 @@ impl<'s> Unit<'s> {
         self.add_header(
             Header {
                 node: at,
+                sealing: Sealing::Ordinary,
                 name,
                 flags: source_flags & !(a::PRIVATE | a::PROTECTED | a::STATIC),
                 source_flags,
@@ -340,6 +341,7 @@ impl<'s> Unit<'s> {
         self.add_header(
             Header {
                 node: at,
+                sealing: Sealing::Ordinary,
                 name: self.text(e.name().at(at)?),
                 flags,
                 source_flags,
@@ -381,6 +383,7 @@ impl<'s> Unit<'s> {
         self.add_header(
             Header {
                 node: at,
+                sealing: Sealing::Ordinary,
                 name: self.text(r.name().at(at)?),
                 flags,
                 source_flags,
@@ -445,12 +448,55 @@ impl<'s> Unit<'s> {
 const DEFAULT: u16 = 0x8000;
 const VIS: u16 = a::PUBLIC | a::PRIVATE | a::PROTECTED;
 pub(super) fn modifiers(mods: Option<j::ModifierList<'_>>, allowed: u16) -> Result<u16> {
+    let Some(list) = mods else {
+        return Ok(0);
+    };
+    let (flags, sealing) = read_modifiers(list, allowed, None)?;
+    if !matches!(sealing, Sealing::Ordinary) {
+        return Err(error(
+            list.syntax(),
+            "sealed and non-sealed require a class or interface",
+        ));
+    }
+    Ok(flags)
+}
+
+fn class_modifiers<'s>(
+    mods: Option<j::ModifierList<'s>>,
+    allowed: u16,
+    permits: Option<j::PermitsClause<'s>>,
+) -> Result<(u16, Sealing<'s>)> {
+    let (flags, sealing) = if let Some(list) = mods {
+        read_modifiers(list, allowed | a::STRICT, permits)?
+    } else {
+        (0, Sealing::Ordinary)
+    };
+    if let Some(clause) = permits
+        && !matches!(sealing, Sealing::Sealed(_))
+    {
+        return Err(error(
+            clause.syntax(),
+            "permits requires a sealed class or interface",
+        ));
+    }
+    Ok((flags & !a::STRICT, sealing))
+}
+
+fn read_modifiers<'s>(
+    list: j::ModifierList<'s>,
+    allowed: u16,
+    permits: Option<j::PermitsClause<'s>>,
+) -> Result<(u16, Sealing<'s>)> {
+    let mut sealing = Sealing::Ordinary;
     let mut flags = 0;
-    let Some(list) = mods else { return Ok(0) };
     let at = list.syntax();
     for m in list.items() {
         let flag = match m {
             j::ModifierElement::Token(t) => match j::lexical_text(t).as_ref() {
+                "sealed" => {
+                    sealing.set(Sealing::Sealed(permits), at)?;
+                    continue;
+                }
                 "public" => a::PUBLIC,
                 "private" => a::PRIVATE,
                 "protected" => a::PROTECTED,
@@ -466,7 +512,11 @@ pub(super) fn modifiers(mods: Option<j::ModifierList<'_>>, allowed: u16) -> Resu
                 _ => return Err(unsupported(at, format!("modifier {}", t.text()))),
             },
             j::ModifierElement::Annotation(_) => continue,
-            _ => return Err(feature(at)),
+            j::ModifierElement::NonSealedModifier(_) => {
+                sealing.set(Sealing::NonSealed, at)?;
+                continue;
+            }
+            j::ModifierElement::Bogus(_) => return Err(feature(at)),
         };
         if flag & allowed == 0 || flags & flag != 0 || (flag & VIS != 0 && flags & VIS != 0) {
             return Err(error(at, "invalid or duplicate modifier"));
@@ -476,7 +526,10 @@ pub(super) fn modifiers(mods: Option<j::ModifierList<'_>>, allowed: u16) -> Resu
             return Err(error(at, "invalid abstract declaration"));
         }
     }
-    Ok(flags)
+    if flags & a::FINAL != 0 && !matches!(sealing, Sealing::Ordinary) {
+        return Err(error(at, "final conflicts with sealed or non-sealed"));
+    }
+    Ok((flags, sealing))
 }
 
 fn type_modifiers(mods: Option<j::ModifierList<'_>>, allowed: u16) -> Result<u16> {
@@ -589,6 +642,8 @@ impl<'s> Declaration<'s> {
             "java/lang/Object"
         };
         let class = Class {
+            permitted_subclasses: vec![],
+            record_components: None,
             annotation: None,
             signature: {
                 let prefix = crate::generics::prefix(header.node, None, None)?;
@@ -1057,6 +1112,7 @@ impl<'s> Declaration<'s> {
         let metadata = crate::annotations::prepare(self, symbols)?;
         let c = &symbols.source[&self.name];
         let mut out = Writer::new(c.access, &self.name, &self.parent);
+        out.permitted_subclasses(&c.permitted_subclasses);
         if let Some(signature) = &c.signature {
             out.signature(signature);
         }

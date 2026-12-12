@@ -1,0 +1,260 @@
+//! Permitted direct subtypes (JLS §§8.1.6 and 9.1.4). Keep declaration
+//! order for reflection and index permission checks separately.
+use crate::{
+    Diagnostic, Node, Required, Result,
+    declarations::Declaration,
+    error, item,
+    symbols::{Symbols, package, qualified},
+    unsupported,
+};
+use jolt_classfile::access;
+use jolt_java_syntax as j;
+use jolt_syntax::AstNode;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy)]
+pub(super) enum Sealing<'s> {
+    Ordinary,
+    Sealed(Option<j::PermitsClause<'s>>),
+    NonSealed,
+}
+
+impl Sealing<'_> {
+    pub(super) fn set(&mut self, modifier: Self, at: Node<'_>) -> Result<()> {
+        if !matches!(self, Self::Ordinary) {
+            return Err(error(at, "duplicate or conflicting sealing modifiers"));
+        }
+        *self = modifier;
+        Ok(())
+    }
+}
+
+fn explicit(
+    decl: &Declaration<'_>,
+    clause: j::PermitsClause<'_>,
+    symbols: &mut Symbols<'_>,
+    children: &[&Declaration<'_>],
+) -> Result<Vec<String>> {
+    let direct: HashMap<_, _> = children
+        .iter()
+        .map(|child| (child.name.as_str(), *child))
+        .collect();
+    let mut seen = HashSet::new();
+    let mut names = Vec::new();
+    for name in clause
+        .names()
+        .at(clause.syntax())?
+        .elements()
+        .filter_map(item)
+    {
+        let at = name.syntax();
+        let spelling = qualified(name);
+        // Members of the sealed type itself only enter scope in its body.
+        let scope = decl.header.node.parent().unwrap_or(at);
+        let child = symbols
+            .resolve(decl.unit, &spelling, scope)?
+            .ok_or_else(|| error(at, format!("unknown permitted subtype {spelling}")))?;
+        if !seen.insert(child.clone()) {
+            return Err(error(at, "duplicate permitted subtype"));
+        }
+        if package(&child) != decl.unit.package {
+            return Err(error(
+                at,
+                "permitted subtypes in the unnamed module must share a package",
+            ));
+        }
+        let is_direct = if let Some(member) = direct.get(child.as_str()) {
+            if member.header.outer.is_some()
+                && spelling.rsplit('/').next() != Some(member.header.name)
+            {
+                return Err(error(at, "expected a source type name in permits"));
+            }
+            let host = decl.header.outer.unwrap_or(decl.header.name);
+            if member.header.source_flags & access::PRIVATE != 0
+                && member.header.outer != Some(host)
+            {
+                return Err(error(at, "private permitted subtype is inaccessible"));
+            }
+            true
+        } else if symbols.source.contains_key(&child) {
+            false
+        } else {
+            let subtype = symbols.get(&child, at)?;
+            subtype.super_name.as_ref() == Some(&decl.name)
+                || subtype.interfaces.contains(&decl.name)
+        };
+        if child == decl.name || !is_direct {
+            return Err(error(
+                at,
+                format!("{spelling} is not a direct subtype of {}", decl.header.name),
+            ));
+        }
+        names.push(child);
+    }
+    Ok(names)
+}
+
+type Permissions = HashMap<String, HashSet<String>>;
+
+/// Resolve every parent first, since a child can precede its parent or be
+/// in another compilation unit. Only inferred lists are limited to one unit.
+pub(super) fn validate(
+    classes: &[Declaration<'_>],
+    symbols: &mut Symbols<'_>,
+) -> std::result::Result<(), Diagnostic> {
+    let mut children: HashMap<_, _> = classes
+        .iter()
+        .filter(|d| matches!(d.header.sealing, Sealing::Sealed(_)))
+        .map(|d| (d.name.as_str(), Vec::new()))
+        .collect();
+    if !children.is_empty() {
+        for child in classes {
+            let c = &symbols.source[&child.name];
+            for parent in c.super_name.iter().chain(&c.interfaces) {
+                if let Some(subtypes) = children.get_mut(parent.as_str()) {
+                    subtypes.push(child);
+                }
+            }
+        }
+    }
+    let mut permits = Permissions::new();
+    for decl in classes {
+        let Sealing::Sealed(clause) = decl.header.sealing else {
+            continue;
+        };
+        let subtypes = &children[decl.name.as_str()];
+        let names = if let Some(clause) = clause {
+            explicit(decl, clause, symbols, subtypes).map_err(|e| decl.unit.source.diagnostic(e))?
+        } else {
+            subtypes
+                .iter()
+                .filter(|child| std::ptr::eq(child.unit, decl.unit))
+                .map(|child| child.name.clone())
+                .collect()
+        };
+        if names.is_empty() {
+            return Err(decl.unit.source.diagnostic(error(
+                decl.header.node,
+                "sealed type has no permitted direct subtypes",
+            )));
+        }
+        permits.insert(decl.name.clone(), names.iter().cloned().collect());
+        symbols
+            .source
+            .get_mut(&decl.name)
+            .at(decl.header.node)
+            .map_err(|e| decl.unit.source.diagnostic(e))?
+            .permitted_subclasses = names;
+    }
+    for child in classes {
+        if child.header.parent.is_none()
+            && child.header.interfaces.is_none()
+            && !matches!(child.header.sealing, Sealing::NonSealed)
+        {
+            continue;
+        }
+        check_child(child, symbols, &mut permits).map_err(|e| child.unit.source.diagnostic(e))?;
+    }
+    Ok(())
+}
+
+/// JLS §5.1.6.1 requires a possible common subtype. A non-sealed branch may
+/// admit a future implementation. Two unrelated concrete classes never can.
+/// Visit each pair once and bound the product of two large sealed hierarchies.
+pub(super) fn can_overlap(
+    symbols: &mut Symbols<'_>,
+    left: &str,
+    right: &str,
+    at: Node<'_>,
+) -> Result<bool> {
+    if symbols.get(left, at)?.permitted_subclasses.is_empty()
+        && symbols.get(right, at)?.permitted_subclasses.is_empty()
+    {
+        return Ok(true);
+    }
+    let mut pending = vec![(left.to_owned(), right.to_owned())];
+    let mut seen = HashSet::new();
+    let mut budget = 4096_usize;
+    while let Some((a, b)) = pending.pop() {
+        if !seen.insert((a.clone(), b.clone())) {
+            continue;
+        }
+        if a == b
+            || symbols.hierarchy(&a, at, |c| c.name == b)?
+            || symbols.hierarchy(&b, at, |c| c.name == a)?
+        {
+            return Ok(true);
+        }
+        let flags = symbols.get(&a, at)?.access | symbols.get(&b, at)?.access;
+        if flags & access::FINAL != 0 || flags & access::INTERFACE == 0 {
+            continue;
+        }
+        let (sealed, other) = if symbols.get(&a, at)?.permitted_subclasses.is_empty() {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        let permitted = &symbols.get(&sealed, at)?.permitted_subclasses;
+        if permitted.is_empty() {
+            return Ok(true);
+        }
+        budget = budget
+            .checked_sub(permitted.len())
+            .ok_or_else(|| unsupported(at, "sealed hierarchy too large"))?;
+        pending.extend(permitted.iter().map(|child| (child.clone(), other.clone())));
+    }
+    Ok(false)
+}
+
+fn check_child(
+    child: &Declaration<'_>,
+    symbols: &mut Symbols<'_>,
+    permits: &mut Permissions,
+) -> Result<()> {
+    let at = child.header.node;
+    let c = &symbols.source[&child.name];
+    let mut restricted = false;
+    for parent in c
+        .super_name
+        .iter()
+        .filter(|_| child.header.parent.is_some())
+        .chain(&c.interfaces)
+    {
+        if !symbols.source.contains_key(parent) && !permits.contains_key(parent) {
+            let info = symbols
+                .path
+                .lookup(parent)
+                .map_err(|e| unsupported(at, format!("reading {parent}: {e}")))?
+                .ok_or_else(|| error(at, format!("cannot find class {parent}")))?;
+            if !info.permitted_subclasses.is_empty() {
+                permits.insert(
+                    parent.clone(),
+                    info.permitted_subclasses.iter().cloned().collect(),
+                );
+            }
+        }
+        if let Some(allowed) = permits.get(parent) {
+            restricted = true;
+            if !allowed.contains(&child.name) || package(parent) != child.unit.package {
+                return Err(error(
+                    at,
+                    format!(
+                        "{} is not permitted to extend or implement {parent}",
+                        child.name
+                    ),
+                ));
+            }
+        }
+    }
+    match child.header.sealing {
+        Sealing::NonSealed if !restricted => Err(error(
+            at,
+            "non-sealed declaration requires a direct sealed supertype",
+        )),
+        Sealing::Ordinary if restricted && c.access & access::FINAL == 0 => Err(error(
+            at,
+            "direct subtype must be final, sealed or non-sealed",
+        )),
+        _ => Ok(()),
+    }
+}

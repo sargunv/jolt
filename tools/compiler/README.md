@@ -28,9 +28,11 @@ class files and failure report under `target/compiler-oracle/`.
 - `frontier` probes features including lambdas, records, exceptions, generics
   and compact source files.
 - `integration` combines JDK calls with generics, access checks, dispatch,
-  boxing, varargs, exception handling, lambdas, records and annotations.
-  Separate javac clients also compile against and run with both compilers' class
-  files.
+  boxing, varargs, exception handling, lambdas, records and annotations. The
+  oracle compiles each separate client with both compilers against each library
+  build, checks the client API, and runs all four combinations. The calculator
+  under `demo/` exercises this in the `frontier` suite with a sealed hierarchy,
+  a guarded switch and record patterns.
 - `spring` uses ten files in eight independently compilable groups from the
   pinned Spring Framework import under `tools/import/.imports`.
 - `library` checks all Java sources from three libraries. It downloads
@@ -51,14 +53,15 @@ Each positive case must compile with both compilers in separate clean output
 directories. `Inspect.java` loads every emitted class without initializing it,
 resolves declared members with `java -Xverify:all`, and compares sorted Java 25
 class signatures. These include version, hierarchy, flags, ordered record
-components, generic signatures, non-private method and field descriptors,
-constant values, declared exceptions, deprecation, and visible and invisible
-declaration and parameter annotations with their values and defaults. Synthetic
-helper classes such as javac’s enum switch maps are verified but excluded from
-API comparison. Bridge methods remain in the comparison. Type annotations, debug
-tables, private implementation details and bytecode identity are outside the
-comparison. Only local and generated test programs run a main method. Both runs
-must exit successfully and produce identical stdout and stderr bytes.
+components and permitted subclasses, generic signatures, non-private method and
+field descriptors, constant values, declared exceptions, deprecation, and
+visible and invisible declaration and parameter annotations with their values
+and defaults. Synthetic helper classes such as javac’s enum switch maps are
+verified but excluded from API comparison. Bridge methods remain in the
+comparison. Type annotations, debug tables, private implementation details and
+bytecode identity are outside the comparison. Only local and generated test
+programs run a main method. Both runs must exit successfully and produce
+identical stdout and stderr bytes.
 
 Negative cases pin javac's first diagnostic code. Jolt must exit with status 1,
 identify the same source file and line, provide a positive column and an error

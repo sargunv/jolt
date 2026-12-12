@@ -72,6 +72,17 @@ fn standard_library() -> io::Result<()> {
         && m.descriptor == "(Ljava/lang/String;)Ljava/lang/String;"
         && m.exceptions == ["java/sql/SQLException"]));
     assert!(path.lookup("java/util/List$Missing")?.is_none());
+    assert!(
+        path.lookup("java/lang/Record")?
+            .unwrap()
+            .record_components
+            .is_none()
+    );
+    let pem = path.lookup("java/security/PEMRecord")?.unwrap();
+    let components = pem.record_components.as_deref().unwrap();
+    assert_eq!(components.len(), 3);
+    assert_eq!(components[2].name, "leadingData");
+    assert_eq!(components[2].descriptor, "[B");
     Ok(())
 }
 
@@ -86,6 +97,59 @@ fn jdk(tool: &str, dir: &Path, args: &[&str]) {
         "{tool}: {}",
         String::from_utf8_lossy(&result.stderr)
     );
+}
+
+#[test]
+fn sealed_binary_metadata() -> io::Result<()> {
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("Root.java"),
+        "package sample;
+         public sealed interface Root permits Last, First {}
+         final class Last implements Root {}
+         final class First implements Root {}",
+    )?;
+    jdk(
+        "javac",
+        dir.path(),
+        &["-proc:none", "-g:none", "-d", ".", "Root.java"],
+    );
+    let file = dir.path().join("sample/Root.class");
+    let read = || -> io::Result<Vec<String>> {
+        let mut path = ClassPath::new(&home(), &[dir.path().to_owned()])?;
+        Ok(path
+            .lookup("sample/Root")?
+            .unwrap()
+            .permitted_subclasses
+            .clone())
+    };
+    // Resolution preserves declaration order without loading the children.
+    fs::remove_file(dir.path().join("sample/Last.class"))?;
+    assert_eq!(read()?, ["sample/Last", "sample/First"]);
+
+    // The empty interface built with -g:none has one class attribute.
+    // Its last twelve bytes are the header, count and two class indices.
+    let bytes = fs::read(&file)?;
+    let attr = bytes.len() - 12;
+    assert_eq!(&bytes[attr - 2..attr], &[0, 1]);
+    assert_eq!(&bytes[attr + 2..attr + 8], &[0, 0, 0, 6, 0, 2]);
+    let mut duplicate = bytes.clone();
+    duplicate[attr - 1] = 2;
+    duplicate.extend_from_slice(&bytes[attr..]);
+    let mut bad_index = bytes.clone();
+    bad_index.copy_within(attr..attr + 2, attr + 8); // UTF-8 instead of Class
+    let mut bad_count = bytes.clone();
+    bad_count[attr + 7] = 1;
+    for malformed in [duplicate, bad_index, bad_count] {
+        fs::write(&file, malformed)?;
+        assert_eq!(read().unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+    let mut empty = bytes[..attr + 8].to_vec();
+    empty[attr + 5] = 2;
+    empty[attr + 7] = 0;
+    fs::write(&file, empty)?;
+    assert_eq!(read().unwrap_err().kind(), io::ErrorKind::Unsupported);
+    Ok(())
 }
 
 fn compile(dir: &Path, output: &str, version: u8) -> io::Result<()> {
@@ -138,6 +202,23 @@ fn check_version(entries: &[PathBuf], expected: i32) -> io::Result<()> {
     );
     let hidden = path.lookup("sample/Library$Hidden")?.unwrap();
     assert_eq!(hidden.access & 0x0f, 0x0a); // private static
+    let pair = path.lookup("sample/Library$Pair")?.unwrap();
+    let components = pair.record_components.as_deref().unwrap();
+    assert_eq!(components.len(), 3);
+    assert_eq!(components[0].name, "value");
+    assert_eq!(components[0].descriptor, "Ljava/lang/Number;");
+    assert_eq!(components[0].signature.as_deref(), Some("TT;"));
+    assert_eq!(components[1].name, "history");
+    assert_eq!(components[1].descriptor, "Ljava/util/List;");
+    assert_eq!(
+        components[1].signature.as_deref(),
+        Some("Ljava/util/List<-TT;>;")
+    );
+    assert_eq!(components[2].name, "counts");
+    assert_eq!(components[2].descriptor, "[I");
+    assert_eq!(components[2].signature, None);
+    let empty = path.lookup("sample/Library$Empty")?.unwrap();
+    assert!(empty.record_components.as_deref().unwrap().is_empty());
     Ok(())
 }
 
@@ -228,6 +309,15 @@ fn reject_malformed_input_without_reading_unrelated_classes() -> io::Result<()> 
     }
     fs::write(root.join("Alias.class"), &bytes)?;
     fs::write(root.join("Truncated.class"), &bytes[..15])?;
+    // Replace the descriptor of the last component with a void array.
+    let pair = root.join("sample/Library$Pair.class");
+    let mut bytes = fs::read(&pair)?;
+    let index = bytes
+        .windows(5)
+        .position(|b| b == b"\x01\x00\x02[I")
+        .unwrap();
+    bytes[index + 4] = b'V';
+    fs::write(&pair, bytes)?;
     let mut path = ClassPath::new(&home(), &[root])?;
     for invalid in [
         "../Library",
@@ -245,7 +335,7 @@ fn reject_malformed_input_without_reading_unrelated_classes() -> io::Result<()> 
     }
     assert!(path.lookup("sample/Library")?.is_some());
     assert!(path.lookup("Missing")?.is_none());
-    for invalid in ["Alias", "Truncated"] {
+    for invalid in ["Alias", "Truncated", "sample/Library$Pair"] {
         assert_eq!(
             path.lookup(invalid).unwrap_err().kind(),
             io::ErrorKind::InvalidData

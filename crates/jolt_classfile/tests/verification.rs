@@ -195,6 +195,28 @@ fn verify_and_run(class: Class) -> String {
     String::from_utf8(run.stdout).unwrap().replace("\r\n", "\n")
 }
 
+#[test]
+fn sealed_class_attribute() {
+    let mut probe = class();
+    probe.permitted_subclasses(&["Child".into()]);
+    let mut code = Code::new();
+    output(&mut code);
+    code.class_literal("Probe");
+    code.invoke(Invoke::Virtual, "java/lang/Class", "isSealed", "()Z");
+    println(&mut code, "(Z)V");
+    code.return_value(Kind::Void);
+    probe.method(PUBLIC_STATIC, "main", "([Ljava/lang/String;)V", Some(code));
+    assert_eq!(verify_and_run(probe), "true\n");
+
+    let mut duplicate = class();
+    duplicate.permitted_subclasses(&["A".into()]);
+    duplicate.permitted_subclasses(&["B".into()]);
+    assert!(duplicate.finish().is_err());
+    let mut closed = Class::new(access::FINAL | access::SUPER, "Probe", "java/lang/Object");
+    closed.permitted_subclasses(&["Child".into()]);
+    assert!(closed.finish().is_err());
+}
+
 fn reject(build: impl FnOnce(&mut Code), message: &str) {
     let mut code = Code::new();
     build(&mut code);

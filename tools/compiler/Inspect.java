@@ -41,6 +41,9 @@ public class Inspect {
                 model.findAttribute(Attributes.record()).ifPresent(record ->
                         api.add(owner + " record " + record.components().stream()
                                 .map(c -> c.name() + " " + c.descriptor() + metadata(c)).toList()));
+                model.findAttribute(Attributes.permittedSubclasses()).ifPresent(permits ->
+                        api.add(owner + " permits " + permits.permittedSubclasses().stream()
+                                .map(ClassEntry::asInternalName).toList()));
                 for (var field : model.fields()) {
                     if (field.flags().has(AccessFlag.PRIVATE)) continue;
                     api.add(owner + " field " + field.flags().flagsMask() + " "

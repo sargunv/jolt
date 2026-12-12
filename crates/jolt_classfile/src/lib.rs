@@ -40,6 +40,7 @@ pub struct Class {
     methods: Members,
     attributes: Members,
     canonical: Option<(String, Vec<u16>)>,
+    sealed: bool,
     error: Option<String>,
 }
 
@@ -95,6 +96,7 @@ impl Class {
             methods: Members::default(),
             attributes: Members::default(),
             canonical: None,
+            sealed: false,
             error: None,
         }
     }
@@ -173,9 +175,33 @@ impl Class {
         self.attribute("Signature", &[index]);
     }
 
+    /// Direct permitted subtypes of a sealed class or interface (JVMS §4.7.31).
+    /// An empty list denotes an unsealed declaration.
+    pub fn permitted_subclasses(&mut self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        if self.sealed || self.flags & access::FINAL != 0 {
+            self.error = Some("invalid or duplicate PermittedSubclasses attribute".into());
+            return;
+        }
+        let Ok(size) = u16::try_from(names.len()) else {
+            self.error = Some("too many permitted subclasses".into());
+            return;
+        };
+        self.sealed = true;
+        let mut words = Vec::with_capacity(names.len() + 1);
+        words.push(size);
+        words.extend(names.iter().map(|name| self.pool.class(name)));
+        self.attribute("PermittedSubclasses", &words);
+    }
+
     /// Record components in declaration order. The canonical constructor
     /// also carries this list of parameter names (JVMS §§4.7.24, 4.7.30).
-    pub fn record(&mut self, components: &[(&str, &str, Option<&str>)]) {
+    pub fn record<'a>(
+        &mut self,
+        components: impl ExactSizeIterator<Item = (&'a str, &'a str, Option<&'a str>)>,
+    ) {
         let Ok(n) = u8::try_from(components.len()) else {
             self.error = Some("too many record components".into());
             return;
@@ -183,7 +209,7 @@ impl Class {
         let mut words = vec![u16::from(n)];
         let mut descriptor = String::from("(");
         let mut params = Vec::with_capacity(components.len());
-        for &(name, ty, signature) in components {
+        for (name, ty, signature) in components {
             let index = self.pool.utf8(name);
             words.extend([index, self.pool.utf8(ty), u16::from(signature.is_some())]);
             if let Some(signature) = signature {

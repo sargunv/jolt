@@ -132,10 +132,13 @@ def integration():
     from annotation_cases import annotations
     from flow_cases import flow
     from generic_cases import generic_cases
+    from sealed_cases import sealed_cases
 
     yield from annotations()
     yield from flow()
     yield from generic_cases()
+    yield from sealed_cases()
+    yield from deconstruction()
     yield from lambda_cases()
     yield program(
         "jdk-buffer",
@@ -856,3 +859,111 @@ def integration():
             """,
         },
     )
+
+
+def deconstruction():
+    yield program(
+        "deconstruct-nested",
+        """
+        show(new Row(new Point(3, 4), "ok"));
+        show(new Row(new Point(5, 6), 42));
+        show(new Row(null, "no"));
+        show(null);
+        """,
+        """
+        record Point(long x, long y) {}
+        record Row(Point p, Object tag) {}
+        static void show(Object value) {
+            if (value instanceof Row(Point(var x, long y), String s) && y > x) {
+                System.out.println(s + (x + y));
+            } else if (value instanceof Row(_, Object tag)) {
+                System.out.println(tag);
+            } else {
+                System.out.println("none");
+            }
+        }
+        """,
+    )
+    yield program(
+        "deconstruct-accessors",
+        """
+        System.out.println(match(new Item("x", 5)));
+        System.out.println(match(new Item("x", -1)));
+        System.out.println(match(new Item(3, -1)));
+        System.out.println(match(new Item(null, -1)));
+        """,
+        """
+        record Item(Object tag, int n) {
+            public Object tag() { System.out.print("tag "); return tag; }
+            public int n() {
+                System.out.print("n ");
+                if (n < 0) throw new IllegalStateException("negative");
+                return n + 1;
+            }
+        }
+        static int match(Item v) {
+            try {
+                if (v instanceof Item(String s, int n)) return s.length() + n;
+                return 0;
+            } catch (MatchException e) {
+                System.out.println(e.getCause());
+                return -1;
+            }
+        }
+        """,
+    )
+    yield program(
+        "deconstruct-generic",
+        """
+        System.out.println(upper(new Box<>("ok")));
+        System.out.println(upper(new Box<>(null)));
+        System.out.println(upper(null));
+        """,
+        """
+        record Box<T>(T item) {}
+        static String upper(Box<String> box) {
+            if (!(box instanceof Box(var value))) return "empty";
+            return value == null ? "null" : value.toUpperCase();
+        }
+        """,
+    )
+    yield program(
+        "deconstruct-switch",
+        """
+        System.out.println(score(new Data("abc")));
+        System.out.println(score(new Data("")));
+        System.out.println(score(new Data(null)));
+        System.out.println(score(null));
+        """,
+        """
+        record Data(Object v) {}
+        static int score(Data d) {
+            return switch (d) {
+                case null -> -1;
+                case Data(String s) when !s.isEmpty() -> s.length();
+                case Data(Object o) -> o == null ? 1 : 0;
+                default -> 2;
+            };
+        }
+        """,
+    )
+    for name, pattern, code in [
+        ("arity", "P(int x)", "incorrect.number.of.nested.patterns"),
+        ("excess", "P(_, _, _)", "incorrect.number.of.nested.patterns"),
+        ("duplicate", "P(int x, int x)", "match.binding.exists"),
+        ("type", "P(String x, int y)", "prob.found.req"),
+        ("not-record", "String(var s)", "deconstruction.pattern.only.records"),
+        (
+            "scope",
+            "P(int x, int y) && x > 0 || y == 0",
+            "cant.resolve.location",
+        ),
+        ("final", "P(int x, final int y) && ++y > 0", "cant.assign.val.to.var"),
+        ("unsafe", "Box<String>(var x)", "instanceof.reifiable.not.safe"),
+    ]:
+        yield invalid(
+            f"deconstruct-bad-{name}",
+            code,
+            "record P(int x, int y) {} record Box<T>(T t) {}\n"
+            f"    boolean f(Object v) {{ return v instanceof {pattern}; }}",
+        )

@@ -61,13 +61,18 @@ impl<'s> Body<'s, '_, '_> {
         let members = self.anonymous_members(expr, body)?;
         let (base, diamond) = anonymous_base(expr, base, target)?;
         let parent = base.class_name().at(at)?;
-        let flags = self.symbols.get(parent, at)?.access;
+        let supertype = self.symbols.get(parent, at)?;
+        if !supertype.permitted_subclasses.is_empty() {
+            return Err(error(at, "anonymous class cannot extend a sealed type"));
+        }
+        let flags = supertype.access;
         if flags & a::FINAL != 0 {
             return Err(error(at, "cannot extend final class"));
         }
         let owner = &self.class.name;
         let header = Header {
             node: at,
+            sealing: crate::sealed::Sealing::Ordinary,
             name: "",
             flags: a::SUPER,
             source_flags: 0,

@@ -17,6 +17,10 @@ pub struct Diagnostic {
     pub line: usize,
     /// One-based UTF-16 code unit position within the line.
     pub column: usize,
+    /// Original source line without its terminator.
+    pub line_text: String,
+    /// Zero-based UTF-8 offset in `line_text`.
+    pub byte_column: usize,
     pub kind: DiagnosticKind,
     pub message: String,
 }
@@ -49,17 +53,17 @@ impl Source {
             .enumerate()
             .filter(|&(i, &b)| b == b'\n' || (b == b'\r' && bytes.get(i + 1) != Some(&b'\n')))
             .count();
-        let column = before
-            .rsplit(['\r', '\n'])
+        let prefix = before.rsplit(['\r', '\n']).next().unwrap_or_default();
+        let suffix = self.text[e.offset.get()..]
+            .split(['\r', '\n'])
             .next()
-            .unwrap_or_default()
-            .encode_utf16()
-            .count()
-            + 1;
+            .unwrap_or_default();
         Diagnostic {
             path: self.path.clone(),
             line,
-            column,
+            column: prefix.encode_utf16().count() + 1,
+            line_text: format!("{prefix}{suffix}"),
+            byte_column: prefix.len(),
             kind: e.kind,
             message: e.message,
         }

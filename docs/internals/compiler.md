@@ -36,11 +36,29 @@ every source file in the batch as an argument. Use `--classpath` for directories
 and JARs, separated by `:` on Unix or `;` on Windows.
 
 The first source diagnostic gives the file, one-based line, and one-based UTF-16
-column. The CLI exits with status 1 for a source error or an explicit
-`unsupported` diagnostic, 2 for an invocation or I/O failure, and 0 on success.
-A source diagnostic leaves the output directory untouched. Existing class files
-remain there, so use a clean directory when checking a build. An I/O failure
-during writing can leave partial output.
+column. The CLI shows the surrounding source with a caret under the error. It
+exits with status 1 for a source error or an explicit `unsupported` diagnostic,
+2 for an invocation or I/O failure, and 0 on success. A source diagnostic leaves
+the output directory untouched. Existing class files remain there, so use a
+clean directory when checking a build. An I/O failure during writing can leave
+partial output.
+
+## Compile a library and its client
+
+The
+[calculator example](https://github.com/sargunv/jolt/tree/main/tools/compiler/demo)
+defines a sealed expression interface and three record types in `Expr.java`. A
+separate client evaluates expressions with a guarded pattern switch. Compile the
+two parts independently to exercise binary symbol resolution.
+
+```sh
+mise run jolt compile -d out/lib tools/compiler/demo/Expr.java
+mise run jolt compile --classpath out/lib -d out/app tools/compiler/demo/Client.java
+mise exec -- java -Xverify:all -cp out/app:out/lib Client
+```
+
+The client prints `42` and `0`. The zero multiplier guard returns before
+evaluating a null operand. On Windows use `"out/app;out/lib"` for the classpath.
 
 ## How a batch compiles
 
@@ -79,10 +97,13 @@ boxing, varargs, annotations, records, enums, lambdas, method references,
 anonymous classes, loops, switches, synchronized blocks and exception handling.
 Generic records support implicit and compact constructors. Explicit canonical
 constructors and annotated components are unsupported. Other gaps include module
-declarations, annotation processing, sealed hierarchies, non-static member
-classes, pattern switches, type-use annotations, and parts of generic inference,
-overload resolution and flow analysis. Very deep expressions can reach an
-explicit nesting limit. There is no fallback compiler.
+declarations, annotation processing, non-static member classes, type-use
+annotations, and parts of generic inference, overload resolution and flow
+analysis. Sealed types, type and record patterns, guards and switch
+exhaustiveness work for common cases. Exhaustiveness is incomplete for nested
+record patterns and generic sealed hierarchies. Constant labels after pattern
+labels are unsupported. Very deep expressions can reach an explicit nesting
+limit. There is no fallback compiler.
 
 ## Verification and measurement
 

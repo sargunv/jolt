@@ -66,9 +66,12 @@ impl Symbols<'_> {
         interface: &str,
         at: Node<'_>,
     ) -> Result<(String, Member, bool)> {
-        let flags = self.get(interface, at)?.access;
+        let target = self.get(interface, at)?;
+        let flags = target.access;
         let invalid = || error(at, format!("{interface} is not a functional interface"));
-        if flags & (access::INTERFACE | access::ANNOTATION) != access::INTERFACE {
+        if flags & (access::INTERFACE | access::ANNOTATION) != access::INTERFACE
+            || !target.permitted_subclasses.is_empty()
+        {
             return Err(invalid());
         }
         // An abstract declaration overriding a public Object method does not
