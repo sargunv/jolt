@@ -60,6 +60,16 @@ depends = ["build:jolt"]
 raw_args = true
 run = "python tools/compiler/oracle.py --jolt target/debug/jolt"
 
+[tasks."compiler:modules"]
+description = "Compile and run separate Java modules with Jolt and javac"
+depends = ["build:jolt"]
+run = "python tools/compiler/module_path.py --jolt target/debug/jolt"
+
+[tasks."compiler:module-libraries"]
+description = "Run named clients of Gson, Jackson and SLF4J with Jolt and javac"
+depends = ["build:jolt"]
+run = "python tools/compiler/module_libraries.py --jolt target/debug/jolt"
+
 [tasks."compiler:clients"]
 description = "Run locally written Java clients against pinned third-party libraries built by both compilers"
 depends = ["build:jolt"]

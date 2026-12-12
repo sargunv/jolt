@@ -154,6 +154,35 @@ Unsupported features, crashes, timeouts, and mismatches all fail the run.
 Passing a suite establishes agreement on these observations for these programs.
 It does not establish Java conformance.
 
+## Testing the module path
+
+```sh
+mise run compiler:modules
+mise run compiler:module-libraries
+```
+
+The first command runs in CI with local Java sources. It builds an API, a bridge
+with a transitive dependency, a service provider and an unrelated module that
+exports a conflicting package. Both compilers build clients of each library
+graph. The JVM runs the client with exploded modules, modular JARs and a
+directory containing both forms. The checks include qualified exports, an
+inherited method reference through a public subclass, automatic modules, service
+discovery and classpath isolation. The negative cases check the file and line of
+the first error and require an empty output directory.
+
+The second command downloads and **runs pinned third-party code**. It builds
+Gson with its module descriptor and uses published Jackson and SLF4J JARs. Three
+named clients exercise record serialization, JSON binding and logging under all
+four compiler pairings. The client module opens its package to the two
+serializers for reflection.
+
+Both scripts check class APIs and module descriptors, reverse unique module path
+entries and source order independently, and run with `-Xverify:all`. For a
+javac-only control, run `tools/compiler/module_path.py --self-test` or
+`tools/compiler/module_libraries.py --self-test` with the pinned toolchain.
+Failed builds remain under `target/compiler-module-path/` or
+`target/compiler-module-libraries/`.
+
 ## Running library clients
 
 ```sh

@@ -76,19 +76,59 @@ mise run jolt compile -d out/module module-info.java Main.java
 mise exec -- java -Xverify:all --module-path out/module -m example/demo.Main Java
 ```
 
-Jolt reads dependencies from the JDK image or JMODs. The module graph includes
-`java.base`, each required platform module and their transitive requirements. An
-explicit `import module` makes exported types available by simple name. Ordinary
-on-demand imports take precedence. Compact source files implicitly import
-`java.base`. In a compact source file, top-level type declarations become
+To call this program from another module, save the following files as
+`client/module-info.java` and `client/Run.java`.
+
+```java
+module client {
+  requires example;
+}
+```
+
+```java
+package app;
+
+import module example;
+
+public class Run {
+  public static void main(String[] args) {
+    Main.main(args);
+  }
+}
+```
+
+```sh
+mise run jolt compile -p out/module -d out/client client/module-info.java client/Run.java
+mise exec -- java -Xverify:all -p out/module:out/client -m client/app.Run Java
+```
+
+Use `--module-path` or `-p` for modular JARs, exploded modules and directories
+containing modules. On Windows the last command uses `"out/module;out/client"`.
+An ordinary JAR on this path becomes an automatic module. Its name comes from
+`Automatic-Module-Name` in its manifest or from its filename. A named module
+cannot use libraries on the ordinary classpath. A build without a module
+declaration uses the classpath and ignores application modules for type lookup.
+
+Jolt reads platform modules from the JDK image or JMODs. A named module reads
+`java.base`, its direct requirements and their transitive requirements. Reading
+one automatic module also makes the other automatic modules readable. Each
+visible package must have a single owner. Jolt keeps other dependencies
+available to resolve inherited members. For example, if a public subclass
+inherits a method from a hidden superclass, the JVM instruction refers to the
+accessible subclass.
+
+An explicit `import module` makes exported types available by simple name.
+Ordinary on-demand imports take precedence. Compact source files implicitly
+import `java.base`. In a compact source file, top-level type declarations become
 members of the implicit class, including declarations before the first method.
 
 Jolt emits `requires`, `exports`, `opens`, `uses` and `provides` directives. The
 JVM uses the order of providers in a `provides` directive during service
 discovery. An annotation on a module uses the imports in `module-info.java`. The
 generated descriptor retains annotations with class or runtime retention.
-Dependencies on application modules and compiling several named modules together
-are outside the supported subset.
+Compile one source module at a time, starting with its dependencies. Jolt does
+not support `--module-source-path`, `--add-modules` or overrides of module
+readability and exports.
 
 ## How a batch compiles
 
