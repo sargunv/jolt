@@ -2,6 +2,7 @@
 """Time clean builds of generated Java or a pinned library, checking every output."""
 
 import argparse
+import hashlib
 import os
 import platform
 import statistics
@@ -143,7 +144,6 @@ def main():
     parser.add_argument(
         "--warm-jolt",
         type=Path,
-        default=DEFAULT_JOLT.parent / "examples/warm",
         help="release build of the compiler warm example",
     )
     inputs = parser.add_mutually_exclusive_group()
@@ -157,12 +157,23 @@ def main():
     parser.add_argument("--warmups", type=int, default=3)
     parser.add_argument("--runs", type=int, default=7)
     args = parser.parse_args()
+    if args.warm_jolt is None:
+        if args.jolt.resolve() != DEFAULT_JOLT.resolve():
+            parser.error("a custom --jolt requires its matching --warm-jolt")
+        args.warm_jolt = DEFAULT_JOLT.parent / "examples/warm"
     if not 1 <= args.files <= 2000 or args.runs < 1 or args.warmups < 1:
         parser.error("expected 1..2000 files, at least one warmup and one run")
     with tempfile.TemporaryDirectory() as temp:
         work = Path(temp)
         jolt = args.jolt.resolve()
+        warm_jolt = args.warm_jolt.resolve()
         prepare(work, jolt, HERE / "Warm.java")
+        binaries = {
+            path: hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in (jolt, warm_jolt)
+        }
+        for binary, digest in binaries.items():
+            print(f"{digest}  {binary}")
         if args.spring_reference:
             files, _ = sweep.sources()
             accepted = sweep.reference(work, args.spring_reference, files)
@@ -176,9 +187,10 @@ def main():
             )
         else:
             case = workload(args.library, args.files)
-        benchmark(
-            work, jolt, args.warm_jolt.resolve(), case, args.warmups, args.runs
-        )
+        benchmark(work, jolt, warm_jolt, case, args.warmups, args.runs)
+        for binary, digest in binaries.items():
+            if hashlib.sha256(binary.read_bytes()).hexdigest() != digest:
+                raise RuntimeError(f"{binary} changed during the benchmark")
 
 
 if __name__ == "__main__":

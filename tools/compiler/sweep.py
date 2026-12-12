@@ -19,6 +19,7 @@ from oracle import (
     HERE,
     compile_command,
     difference,
+    fingerprint as class_files,
     observe,
     prepare,
     run,
@@ -45,24 +46,22 @@ def sources():
 
 def fingerprint(files):
     digest = hashlib.sha256()
-    for f in [(HERE / "Sweep.java"), Path(os.environ["JAVA_HOME"]) / "release"]:
-        digest.update(f.read_bytes())
+    home = Path(os.environ["JAVA_HOME"])
+    for f in [HERE / "Sweep.java", home / "release", home / "lib/modules"]:
+        with f.open("rb") as stream:
+            digest.update(hashlib.file_digest(stream, "sha256").digest())
     for file in files:
         digest.update(file.encode())
         digest.update(hashlib.sha256((SPRING / file).read_bytes()).digest())
-    return digest.hexdigest()
+    return digest
 
 
 def reference(work, previous, files):
     (work / "sources.txt").write_text(
         "".join(f + "\n" for f in files), encoding="utf-8"
     )
-    key = fingerprint(files)
+    digest = fingerprint(files)
     if previous:
-        if (previous / "reference.sha256").read_text().strip() != key:
-            raise SystemExit(
-                "cached reference uses different sources, helper, or JDK"
-            )
         shutil.copyfile(previous / "reference.tsv", work / "reference.tsv")
     else:
         subprocess.run(
@@ -70,7 +69,9 @@ def reference(work, previous, files):
             check=True,
             timeout=240,
         )
-    lines = (work / "reference.tsv").read_text(encoding="utf-8").splitlines()
+    manifest = (work / "reference.tsv").read_bytes()
+    digest.update(hashlib.sha256(manifest).digest())
+    lines = manifest.decode("utf-8").splitlines()
     accepted = []
     for i, (name, line) in enumerate(zip(files, lines, strict=True)):
         source, status, _ = line.split("\t", 2)
@@ -80,11 +81,15 @@ def reference(work, previous, files):
             out = work / str(i) / "javac"
             if previous:
                 shutil.copytree(previous / str(i) / "javac", out)
-            if not any(out.rglob("*.class")):
-                raise RuntimeError(f"no javac output for {name}")
+            digest.update(class_files(out)[0])
             accepted.append((i, name))
     if not accepted:
         raise RuntimeError("javac accepted no files")
+    key = digest.hexdigest()
+    if previous and (previous / "reference.sha256").read_text().strip() != key:
+        raise SystemExit(
+            "damaged reference or different Spring sources, helper or JDK"
+        )
     (work / "reference.sha256").write_text(key + "\n")
     print(
         f"javac accepted {len(accepted)} and excluded {len(files) - len(accepted)} of {len(files)} inputs",

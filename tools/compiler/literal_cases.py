@@ -15,6 +15,12 @@ def literal_cases():
         System.out.println("\400\378\77\01\7\s!");
         System.out.println(tr\uuuu0075e);
         System.out.println(4\u0032);
+        System.out.println((int) HIGH.charAt(0) + (int) LOW.charAt(0));
+        """,
+        r"""
+        public static final String HIGH = "\ud800";
+        public static final String LOW = "\udc00";
+        public static final String QUESTION = "?";
         """,
     )
     yield program(

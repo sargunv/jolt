@@ -151,7 +151,11 @@ def observe(
     """Verify every class, then compare API and exact observable output."""
     cp = os.pathsep.join(map(str, [output, classpath]))
     java = ["java", "-Xverify:all", "-cp"]
-    api = run([*java, str(work) + os.pathsep + cp, "Inspect", output])
+    # Give the verifier its own loader. The output can itself contain an
+    # Inspect.class, and must never resolve a missing dependency from work.
+    api = run(
+        [*java, work, "Inspect", output, *str(classpath).split(os.pathsep)]
+    )
     if main is None:
         return {"api": api.stdout}
     if client:

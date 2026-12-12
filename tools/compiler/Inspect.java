@@ -7,6 +7,8 @@ import java.lang.classfile.TypeAnnotation;
 import java.lang.classfile.constantpool.ClassEntry;
 import java.lang.module.ModuleDescriptor;
 import java.lang.reflect.AccessFlag;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -18,7 +20,10 @@ public class Inspect {
     public static void main(String[] args) throws Exception {
         Path root = Path.of(args[0]);
         var api = new ArrayList<String>();
-        try (var files = Files.walk(root)) {
+        var entries = new URL[args.length];
+        for (int i = 0; i < args.length; i++) entries[i] = Path.of(args[i]).toUri().toURL();
+        try (var loader = new URLClassLoader(entries, ClassLoader.getPlatformClassLoader());
+                var files = Files.walk(root)) {
             for (Path file : files.filter(p -> p.toString().endsWith(".class")).toList()) {
                 var model = ClassFile.of().parse(file);
                 String owner = model.thisClass().asInternalName();
@@ -52,7 +57,10 @@ public class Inspect {
                     }
                     continue;
                 }
-                var type = Class.forName(owner.replace('/', '.'), false, Inspect.class.getClassLoader());
+                var type = Class.forName(owner.replace('/', '.'), false, loader);
+                if (type.getClassLoader() != loader) {
+                    throw new IllegalStateException("platform class shadows " + file);
+                }
                 type.getDeclaredMethods();
                 type.getDeclaredConstructors();
                 type.getDeclaredFields();
@@ -88,8 +96,7 @@ public class Inspect {
                     api.add(owner + " field " + field.flags().flagsMask() + " "
                             + field.fieldName() + " " + field.fieldType() + metadata(field)
                             + field.findAttribute(Attributes.constantValue())
-                                    .map(a -> " = " + a.constant().constantValue().toString()
-                                            .replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r"))
+                                    .map(a -> " = " + literal(a.constant().constantValue()))
                                     .orElse(""));
                 }
                 for (var method : model.methods()) {
@@ -180,11 +187,13 @@ public class Inspect {
             case AnnotationValue.OfClass type -> type.className().stringValue();
             case AnnotationValue.OfEnum field ->
                     field.className().stringValue() + "." + field.constantName();
-            case AnnotationValue.OfConstant constant -> {
-                var literal = constant.resolvedValue();
-                yield literal instanceof String || literal instanceof Character
-                        ? literal.toString().chars().boxed().toList().toString() : literal.toString();
-            }
+            case AnnotationValue.OfConstant constant -> literal(constant.resolvedValue());
         };
+    }
+
+    // Printing a lone surrogate directly loses it during UTF-8 encoding.
+    private static String literal(Object value) {
+        return value instanceof String || value instanceof Character
+                ? value.toString().chars().boxed().toList().toString() : value.toString();
     }
 }
