@@ -69,6 +69,7 @@ pub struct Diagnostic {
 pub(super) enum Detail {
     CyclicInheritance(String),
     CyclicAnnotation(String),
+    NoSuitableFunctionalInstantiation(String),
     StaticFromParameterized,
     MissingInnerArguments,
     RawEnclosingType,
@@ -125,6 +126,10 @@ impl fmt::Display for Detail {
                 argument,
                 parameter,
             } => write!(f, "compiler.err.not.within.bounds: {argument}, {parameter}"),
+            Self::NoSuitableFunctionalInstantiation(target) => write!(
+                f,
+                "compiler.err.prob.found.req: (compiler.misc.no.suitable.functional.intf.inst: {target})"
+            ),
             Self::CyclicAnnotation(name) => {
                 write!(f, "compiler.err.cyclic.annotation.element: {name}")
             }
@@ -184,6 +189,26 @@ impl fmt::Display for Detail {
             Self::PrematureEof => f.write_str("compiler.err.premature.eof"),
         }
     }
+}
+
+/// A failed functional component diagnoses the entire grounded target,
+/// including the implicit Object superclass of an interface intersection.
+pub(super) fn invalid_functional(components: &[Ty], at: Node<'_>) -> Error {
+    let mut target = String::new();
+    if components.len() > 1 && components[0].class_name() != Some("java/lang/Object") {
+        target.push_str("java.lang.Object");
+    }
+    for component in components {
+        if !target.is_empty() {
+            target.push('&');
+        }
+        target.push_str(&component.to_string().replace('$', ".").replace(", ", ","));
+    }
+    error(
+        at,
+        format!("no suitable functional interface instantiation for {target}"),
+    )
+    .with_detail(Detail::NoSuitableFunctionalInstantiation(target))
 }
 
 impl Error {

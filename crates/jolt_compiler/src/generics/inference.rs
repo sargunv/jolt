@@ -248,9 +248,13 @@ impl Symbols<'_> {
             {
                 candidate = Ty::Class("java/lang/RuntimeException".into());
             }
+            // A declared upper bound also constrains the solution (JLS
+            // §18.4), even when wildcard containment gave a proper class
+            // instead of a capture. Ignore the implicit Object bound.
             for bound in bounds {
-                if matches!(candidate, Ty::Variable(..))
+                if matches!(candidate, Ty::Class(_) | Ty::Variable(..))
                     && matches!(bound, Ty::Class(_) | Ty::Variable(..))
+                    && !matches!(bound, Ty::Class(name) if name == "java/lang/Object")
                 {
                     candidate = self.common_upper(candidate, bound.clone(), at)?;
                 }

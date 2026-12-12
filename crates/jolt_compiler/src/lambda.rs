@@ -708,11 +708,22 @@ impl Functional {
 impl Symbols<'_> {
     fn functional(&mut self, target: &Ty, at: Node<'_>) -> Result<Functional> {
         if let Some(bounds) = self.intersection_bounds(target) {
-            return self.intersection_functional(&bounds, at);
+            let mut grounded = None;
+            for (index, bound) in bounds.iter().enumerate() {
+                if let Some(ty) = self.ground_functional(bound, at)? {
+                    grounded.get_or_insert_with(|| bounds.to_vec())[index] = ty;
+                }
+            }
+            let components = grounded.as_deref().unwrap_or(&bounds);
+            self.check_descriptor(components, at)?;
+            return self.intersection_functional(components, at);
         }
         let interface = target
             .class_name()
             .ok_or_else(|| error(at, "expected a functional interface"))?;
+        let ground = self.ground_functional(target, at)?;
+        let target = ground.as_ref().unwrap_or(target);
+        self.check_descriptor(std::slice::from_ref(target), at)?;
         let Some(descriptor) = self.functional_method(interface, at)? else {
             return self.intersection_functional(std::slice::from_ref(target), at);
         };
@@ -726,8 +737,6 @@ impl Symbols<'_> {
         at: Node<'_>,
     ) -> Result<Functional> {
         let interface = target.class_name().at(at)?;
-        let ground = self.ground_functional(target, &method, at)?;
-        let target = ground.as_ref().unwrap_or(target);
         let inherited;
         let declaring = if target.class_name() == Some(&owner) {
             target
@@ -756,12 +765,7 @@ impl Symbols<'_> {
     // JLS §9.9. Ground at the declared interface before projecting to the
     // owner of its abstract method. For Child<T> extends Parent<List<T>>,
     // grounding Child<?> must substitute T inside List as well.
-    fn ground_functional(
-        &mut self,
-        target: &Ty,
-        method: &Member,
-        at: Node<'_>,
-    ) -> Result<Option<Ty>> {
+    fn ground_functional(&mut self, target: &Ty, at: Node<'_>) -> Result<Option<Ty>> {
         let Ty::Applied(name, args) = target else {
             return Ok(None);
         };
@@ -772,14 +776,12 @@ impl Symbols<'_> {
             return Ok(None);
         }
         let bounds = self.functional_bounds(name, at)?;
-        // With no dependent bounds or type variables in the descriptor,
-        // no inferred argument (even an intersection) can affect the SAM.
-        if method.signature.is_none() && bounds.iter().all(|b| !b.is_empty()) {
-            return Ok(None);
-        }
         let mut args = args.clone();
         for (arg, bounds) in args.iter_mut().zip(bounds) {
-            let upper = matches!(arg, Ty::Wildcard | Ty::Extends(_));
+            if !matches!(arg, Ty::Wildcard | Ty::Extends(_) | Ty::Super(_)) {
+                continue;
+            }
+            let upper = !matches!(arg, Ty::Super(_));
             // A substituted lower bound may itself be a captured wildcard,
             // e.g. Function<? super T, R> on Stream<? extends Widget>.
             let mut ground = &*arg;
@@ -788,21 +790,57 @@ impl Symbols<'_> {
             }
             *arg = ground.clone().read_type();
             if upper {
+                let mut extra = Vec::new();
                 for bound in bounds {
-                    if self.assignable(&bound, arg, at)? {
+                    if self.widening(&bound, arg, at, false)? {
                         *arg = bound;
-                    } else if !self.assignable(arg, &bound, at)?
+                    } else if !self.widening(arg, &bound, at, false)?
                         && self.check_cast(arg, &bound, at).is_ok()
                     {
+                        extra.push(bound);
+                    }
+                }
+                if !extra.is_empty() {
+                    let Some(owner) = arg.class_name() else {
                         return Err(unsupported(at, "functional intersection type argument"));
+                    };
+                    // Keep a class first for erasure and the remaining bounds
+                    // flat, even if the declaration has many interfaces.
+                    if self.get(owner, at)?.access & access::INTERFACE == 0 {
+                        extra.insert(0, arg.clone());
+                    } else {
+                        extra.push(arg.clone());
+                    }
+                    *arg = self.intersection(extra);
+                }
+            }
+        }
+        Ok(Some(Ty::Applied(name.clone(), args)))
+    }
+
+    /// `Types.FunctionDescriptor.getType` checks every component after
+    /// grounding, including inferred targets without wildcards. As in
+    /// `Check.checkExtends`, an unchecked raw conversion is insufficient.
+    fn check_descriptor(&mut self, components: &[Ty], at: Node<'_>) -> Result<()> {
+        for target in components {
+            let Ty::Applied(owner, args) = target else {
+                continue;
+            };
+            // Grounding can violate a dependent bound, e.g. V extends List<T>
+            // where V becomes ArrayList<? extends String> and T becomes String.
+            let bounds = self.wildcard_bounds(target, owner, at)?;
+            for (arg, bounds) in args.iter().zip(bounds) {
+                // Open inputs are checked again after invocation inference.
+                if matches!(arg, Ty::Variable(..)) && self.read_bounds(arg).is_none() {
+                    continue;
+                }
+                for bound in bounds {
+                    if !self.widening(arg, &bound, at, false)? {
+                        return Err(crate::diagnostic::invalid_functional(components, at));
                     }
                 }
             }
         }
-        // Grounding can violate a dependent bound, e.g. V extends List<T>
-        // where V becomes ArrayList<? extends String> and T becomes String.
-        let grounded = Ty::Applied(name.clone(), args);
-        self.validate_arguments(&grounded, at)?;
-        Ok(Some(grounded))
+        Ok(())
     }
 }

@@ -616,12 +616,23 @@ impl<'a> Signature<'a> {
                 }
                 None
             }
-            (ReadMode::Constraints { upper, .. }, "-", Some(arg)) if self.rest.starts_with('T') => {
-                let (name, _) = self.rest[1..].split_once(';')?;
-                if *arg != Ty::Null {
-                    upper.push((name.into(), arg.clone()));
+            (ReadMode::Constraints { upper, .. }, "-", Some(mut arg)) => {
+                // Types.containsType compares lower bounds without capture.
+                // In an array component, ? super S <= ? super T gives
+                // T <: S. A capture variable retains its own identity.
+                while let Ty::Super(bound) = arg {
+                    arg = bound;
                 }
-                None
+                if matches!(arg, Ty::Null | Ty::Wildcard | Ty::Extends(_)) {
+                    None
+                } else if let Some((name, _)) =
+                    self.rest.strip_prefix('T').and_then(|s| s.split_once(';'))
+                {
+                    upper.push((name.into(), arg.clone()));
+                    None
+                } else {
+                    Some(arg)
+                }
             }
             _ => hint,
         };

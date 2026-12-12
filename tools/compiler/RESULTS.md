@@ -89,14 +89,14 @@ these problem areas. They cover constructor prologues, array creation, method
 references and lambda bodies in initializers. They do not change how the
 independent sweep scores the original programs.
 
-The API mismatch is in
+The API mismatch at `c3d2b813` was in
 `annotations/typeAnnotations/newlocations/AllLocations.java`. On two annotations
 of a constructor type argument in an anonymous class creation, javac 25.0.3
-attaches `CLASS_EXTENDS` to the enclosing method. Jolt emits
+attaches `CLASS_EXTENDS` to the enclosing method. That Jolt build emitted
 `CONSTRUCTOR_INVOCATION_TYPE_ARGUMENT` in its `Code` attribute.
 [JVMS §4.7.20, tables B and C](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.7.20-410)
 associate constructor type arguments with `Code` and reserve `CLASS_EXTENDS` for
-the class itself. The harness records the difference as a failure.
+the class itself. See the [parity ledger](PARITY.md) for the current results.
 
 ## Clean builds
 

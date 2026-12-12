@@ -387,7 +387,15 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         self.next_slot = slot
             .checked_add(1 + u16::from(ty.wide()))
             .ok_or_else(|| error(at, "too many local variables"))?;
+        self.code.reserve_locals(self.next_slot);
         Ok(slot)
+    }
+
+    /// Gen saves Code.nextreg on entry to a scope. Retiring the whole
+    /// segment also releases scratch slots with no source-level binding.
+    pub(super) fn end_scopes(&mut self, first: u16) {
+        self.code.end_locals(first..self.next_slot);
+        self.next_slot = first;
     }
 
     pub(super) fn declare(
@@ -695,12 +703,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             .parent()
             .is_some_and(|n| n.id() == self.method.node.id())
         {
-            self.code.end_locals(first);
-            for local in &self.locals[start..] {
-                if local.constant.is_none() {
-                    self.code.release_local(local.slot);
-                }
-            }
+            self.end_scopes(first);
         }
         self.locals.truncate(start);
         Ok(falls)
@@ -876,13 +879,13 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                     form.body().at(at)?,
                     form.update().and_then(j::ForUpdate::expressions),
                 )?;
-                self.code.end_locals(first);
-                // A pattern from the loop condition can stay in scope
-                // after the loop. Only the initializer's bindings end here.
-                for local in self.locals.drain(start..init_end) {
-                    if local.constant.is_none() {
-                        self.code.release_local(local.slot);
-                    }
+                // A pattern from the condition can stay in scope after
+                // the loop. Its storage outlives the initializer.
+                self.locals.drain(start..init_end);
+                if self.locals.len() == start {
+                    self.end_scopes(first);
+                } else {
+                    self.code.end_locals(first..self.locals[start].slot);
                 }
                 Ok(falls)
             }
@@ -1317,12 +1320,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             self.end_loop(None, at)?;
         }
         self.code.bind(exit);
-        self.code.end_locals(slot);
-        self.code.release_local(slot);
-        self.code.release_local(sequence);
-        if let Some(index) = index {
-            self.code.release_local(index);
-        }
+        self.end_scopes(sequence);
         self.locals.pop();
         self.restore(&before);
         if let Some(breaks) = state.breaks {

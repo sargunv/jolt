@@ -16,15 +16,17 @@ mise run compiler:parity --suite library --case spring-combined
 
 The default CI suite includes the `parity()` cases in `parity_cases.py` and the
 full `core` suite. It checks multiple errors, warning suppression, unchecked
-notes, diagnostic limits and partial output. CI generates 512 methods per
-family. `extended` combines `parity()` with additional diagnostic probes for
-deprecation, removal and expression recovery. `core` combines handwritten cases
-with seeded integer arithmetic, mixed numeric and lexical binding generators.
-`local` and `all` use the semantic suite selections below. `all` also includes
-the extended parity cases. `langtools-compile`, `langtools-main` and
-`langtools-multi` use the [OpenJDK source selectors](langtools.md) separately
-and record every excluded path and reason. All parity suites are compile-only.
-Use the semantic suite for client compilation, JVM verification and execution.
+notes, diagnostic limits and partial output. The `slots-*` cases check slot
+reuse across nested blocks, loops and handlers, including stack maps and
+annotated locals. CI generates 512 methods per family. `extended` combines
+`parity()` with probes for `finally` lowering, unchecked calls, deprecation,
+removal and expression recovery. `core` combines handwritten cases with seeded
+integer arithmetic, mixed numeric and lexical binding generators. `local` and
+`all` use the semantic suite selections below. `all` also includes the extended
+parity cases. `langtools-compile`, `langtools-main` and `langtools-multi` use
+the [OpenJDK source selectors](langtools.md) separately and record every
+excluded path and reason. All parity suites are compile-only. Use the semantic
+suite for client compilation, JVM verification and execution.
 
 The [source and license inventory](../../licenses/openjdk/README.md) identifies
 the compiler source. The runner checks the JDK release fields and a digest over
@@ -400,7 +402,10 @@ classes. Generated programs also run and must produce identical output.
 Subsequent class files must match that compiler's validated output byte for
 byte. Final Jolt builds reverse and shuffle the source order and check every
 class name and byte again. Generation and validation are outside the timed
-interval.
+interval. The benchmark checks the same JDK build and source digest as the
+parity runner. It reports identical, changed, missing and extra output files
+alongside timings. Use the parity runner for diagnostic comparisons and decoded
+class file differences.
 
 With a custom `--jolt` path, pass the corresponding `--warm-jolt` binary from
 the same build. The benchmark prints both executable digests and checks that

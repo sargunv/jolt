@@ -232,10 +232,16 @@ readability and exports.
    lowering in reverse translation order. Other folded expressions contribute
    their references when the method loads the value. `jolt_classfile` propagates
    stack and local types through each method, resolves branch targets and
-   encodes the instructions. A comparison can branch directly or produce a
-   boolean value. The constant pool assigns an index on first reference, then
-   processes that entry's dependencies in FIFO order. Equal strings share one
-   entry in modified UTF-8, including isolated UTF-16 surrogates.
+   encodes the instructions. Generation saves the first free JVM slot at each
+   block, loop and handler. Leaving a scope frees its slots, including
+   temporaries. The largest allocation determines `max_locals` even when a
+   declaration has no store. A stack map keeps a value only if the defining
+   store and the branch target belong to the same lifetime of that slot. Local
+   type annotations use those same boundaries. A comparison can branch directly
+   or produce a boolean value. The constant pool assigns an index on first
+   reference, then processes that entry's dependencies in FIFO order. Equal
+   strings share one entry in modified UTF-8, including isolated UTF-16
+   surrogates.
 6. **Write class files.** The writer enters class headers, fields, methods and
    attributes after instruction references. It writes compressed stack maps and
    line numbers with the corresponding method. Generation order and declaration
@@ -321,10 +327,12 @@ cannot capture a local or evaluate a receiver. When one lambda returns another,
 the overload check compares the inner function types as well. A bound on nested
 checks limits the work spent trying overloads. The interface declaration must be
 functional even if two different abstract method signatures would coincide for
-the chosen type arguments. Array constructor references allocate the requested
-length when called. A bound method reference evaluates its receiver once,
-including the null check. Some combinations of inexact references and generic
-methods still lack a unique inferred target.
+the chosen type arguments. Each component of the grounded target must satisfy
+its declared bounds. An unchecked conversion from a raw type cannot establish
+that relationship. Array constructor references allocate the requested length
+when called. A bound method reference evaluates its receiver once, including the
+null check. Some combinations of inexact references and generic methods still
+lack a unique inferred target.
 
 An intersection such as `(Runnable & Serializable)` combines the abstract
 methods and defaults of all its bounds. The compiler checks the combined
@@ -342,16 +350,17 @@ A generic call uses the receiver's inherited type arguments and constraints from
 the arguments and result context. For an inherited member of `Outer<T>.Inner`,
 the declaring type includes the enclosing instance's argument for `T`, even when
 `Inner` declares no type parameters. Capture conversion keeps separate upper and
-lower bounds for wildcard arguments. The compiler discards fresh captures after
-each nest. For a common type of several arguments, it finds the minimal shared
-supertypes and retains their intersection. It preserves identical type arguments
-and computes upper wildcard bounds for differing arguments. Recursive
-parameterizations can feed the same pair of arguments back through an interface
-such as `Comparable<T>`. The compiler widens to `?` after two levels of nested
-projections or sixteen branches in one join. Conditional expressions in an
-assignment or invocation context can pass the target type to both branches. A
-generic call returning a boxed number can then keep a null result without an
-implicit unboxing step.
+lower bounds for wildcard arguments. In an array component, matching
+`Rule<? super Number>` against `Rule<? super T>` constrains `T` to be a subtype
+of `Number`. The compiler discards fresh captures after each nest. For a common
+type of several arguments, it finds the minimal shared supertypes and retains
+their intersection. It preserves identical type arguments and computes upper
+wildcard bounds for differing arguments. Recursive parameterizations can feed
+the same pair of arguments back through an interface such as `Comparable<T>`.
+The compiler widens to `?` after two levels of nested projections or sixteen
+branches in one join. Conditional expressions in an assignment or invocation
+context can pass the target type to both branches. A generic call returning a
+boxed number can then keep a null result without an implicit unboxing step.
 
 A result target can also constrain a generic call through a supertype. For
 example, assigning a call returning `ArrayList<T>` to a `List<String>` projects
@@ -382,8 +391,11 @@ or jump. A switch expression inside a larger expression may need to preserve
 operands while entering an exception handler. For example, in a constructor call
 those operands can include an uninitialized object and the arguments already
 evaluated. Jolt saves them in temporary locals before the protected expression
-and restores them below the result. A multi-catch variable retains the
-interfaces shared by all alternatives along with their common superclass.
+and restores them below the result. The result occupies a slot before the
+selector and case locals. For a standalone switch, the yields determine its
+width, so the compiler relocates the fragment's slots after checking all arms. A
+multi-catch variable retains the interfaces shared by all alternatives along
+with their common superclass.
 
 Inference for generic throws clauses is incomplete when several functional
 arguments constrain the same type variables.
@@ -400,9 +412,13 @@ Type annotations in method bodies can describe casts, `instanceof` tests, object
 and array creation, explicit method type arguments, catch parameters, local
 variables, resources and method references. Assembly resolves instruction
 offsets, handler indices and local variable ranges after laying out the code.
-Some combinations of nested declarations and annotation processing remain
-unsupported. Generic inference, overload resolution and flow analysis are
-incomplete.
+For an explicit constructor type argument in an anonymous class creation, Jolt
+follows javac 25.0.3 and writes `CLASS_EXTENDS` on the enclosing method. This
+placement conflicts with
+[JVMS §4.7.20](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.7.20),
+which reserves this target for a class. Some combinations of nested declarations
+and annotation processing remain unsupported. Generic inference, overload
+resolution and flow analysis are incomplete.
 
 Sealed types, type and record patterns, guards and switch exhaustiveness work
 for common cases. In an assignment, each arm of a switch expression receives the

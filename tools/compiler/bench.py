@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 import sweep
+from parity import manifest, pinned_jdk
 from cases import Case, library, spring
 from libraries import LIBRARIES
 from oracle import (
@@ -134,6 +135,16 @@ def benchmark(work, jolt, warm_jolt, case, warmups, runs):
     print(
         f"Verified classes: javac {fingerprints['javac CLI'][2]}, Jolt {fingerprints['jolt CLI'][2]}"
     )
+    reference = manifest(work / "javac CLI-0")
+    candidate = manifest(work / "jolt CLI-0")
+    shared = reference.keys() & candidate.keys()
+    identical = sum(reference[p] == candidate[p] for p in shared)
+    print(
+        f"Output files vs javac: {identical} identical, "
+        f"{len(shared) - identical} changed, "
+        f"{len(reference) - len(shared)} missing, "
+        f"{len(candidate) - len(shared)} extra"
+    )
     for name, ns in times.items():
         print(
             f"{name:16} {statistics.median(ns) / 1e6:9.3f} ms, {fingerprints[name][1]} class bytes"
@@ -170,6 +181,10 @@ def main():
         jolt = args.jolt.resolve()
         warm_jolt = args.warm_jolt.resolve()
         prepare(work, jolt, HERE / "Warm.java")
+        jdk = pinned_jdk()
+        print(
+            f"JDK {jdk['release']['JAVA_RUNTIME_VERSION']} {jdk['release']['SOURCE']}"
+        )
         binaries = {
             path: hashlib.sha256(path.read_bytes()).hexdigest()
             for path in (jolt, warm_jolt)

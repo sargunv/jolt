@@ -75,7 +75,7 @@ impl Flow<'_> {
                 Insn::Load(kind, slot) => state.push(state.load(slot, kind)?),
                 Insn::Store(kind, slot) => {
                     let value = state.pop(kind)?;
-                    state.store(usize::from(slot), value);
+                    state.store(usize::from(slot), value, pc);
                 }
                 Insn::Plain(Op::Nop) => (),
                 _ => return Err("invalid spill instruction".into()),

@@ -318,9 +318,9 @@ impl Class {
         flags: u16,
         name: &str,
         descriptor: &str,
-        body: Option<Code>,
+        mut body: Option<Code>,
         exceptions: &[String],
-        metadata: MethodMetadata,
+        mut metadata: MethodMetadata,
     ) {
         if self.error.is_some() {
             return;
@@ -330,6 +330,9 @@ impl Class {
                 "{name}{descriptor}: incorrect presence of Code attribute"
             )));
             return;
+        }
+        if let Some(code) = &mut body {
+            code.append_method_types(&mut metadata.annotations.types);
         }
         self.methods.push(MethodInfo {
             flags,

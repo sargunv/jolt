@@ -26,30 +26,31 @@ are private modules of the same formatter.
 
 ## Experimental Java compiler
 
-The goal is a fast native Java 25 compiler in Rust that emits ordinary JVM class
-files. The compiler shares the Java parser with the formatter. It reads the JDK
-and dependencies directly. The
-[compiler design](../../docs/internals/compiler.md) lists supported features and
-limitations.
+Jolt aims to be a faithful, fast native Rust port of OpenJDK 25 javac. The
+[implementation reference](../../licenses/openjdk/README.md) is the source of
+the exact pinned JDK build. The compiler shares the parser with the formatter
+and reads platform classes and dependencies directly. Compilation must work
+without starting a JVM or delegating to another compiler.
 
-The [differential harness](../../tools/compiler/README.md) uses javac as the
-reference and the JVM as the verifier. Preserve negative programs as well as
-positive ones. Exercise binary compatibility by compiling a client and its
-library separately with each compiler. Measure both fresh command invocations
-and warm APIs on identical inputs, with fresh output directories.
-
-These priorities guide the work toward broader use.
-
-1. Guard against false acceptances, verification failures and API mismatches in
-   the [OpenJDK sweep](../../tools/compiler/langtools.md). Compare each file
-   against a previous run. Minimize disagreements on local classes, generic
-   inference, definite assignment and diagnostics into regression tests.
-2. Compile larger dependency-backed libraries and run clients against them.
-   Exercise module boundaries and services. Track the full input set and explain
-   any exclusions.
-3. Profile successful clean builds and common edits separately. Protect
-   deterministic output, source order for errors and isolation between builds
-   when adding parallelism or reuse.
+1. **Measure exact output.** The [oracle](../../tools/compiler/README.md) first
+   checks javac against itself. Match output paths and every class file byte,
+   including instruction choices, pool order and debugging information. Compare
+   errors, warnings and partial output on invalid programs. Keep every
+   difference visible in the [parity ledger](../../tools/compiler/PARITY.md).
+   Record conflicts with the Java specifications separately.
+2. **Port the decision that differs.** Trace the earliest divergence in javac.
+   Preserve the responsibilities of parsing, symbol entry, attribution, flow
+   analysis, lowering, generation and class writing. Share declarations, types
+   and bindings across phases. Resolve conversions, captures and effects before
+   emission. The [compiler design](../../docs/internals/compiler.md) describes
+   the current implementation and its limits.
+3. **Check behavior independently.** Verify and execute programs on the JVM.
+   Exercise binary replacement and all four compiler pairings for libraries and
+   clients. Expand coverage across generated inputs, OpenJDK tests, modules and
+   real projects. Report selection, exclusions and regressions.
+4. **Measure speed on equivalent work.** Compare fresh command invocations and
+   warm APIs with identical inputs and clean output directories. Profile before
+   optimizing. Preserve deterministic results and isolation between builds.
 
 ## Other directions
 

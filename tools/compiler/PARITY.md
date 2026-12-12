@@ -15,36 +15,34 @@ harness failures.
 
 | Selection                          | Exact cases | Javac classes | Identical | Changed | Missing |
 | ---------------------------------- | ----------: | ------------: | --------: | ------: | ------: |
-| Default parity                     |       85/85 |           480 |       480 |       0 |       0 |
-| Extended parity                    |       65/68 |            89 |        89 |       0 |       0 |
+| Default parity                     |       97/97 |           495 |       495 |       0 |       0 |
+| Extended parity                    |       77/82 |           105 |       104 |       1 |       0 |
 | Core                               |       20/20 |           395 |       395 |       0 |       0 |
-| OpenJDK multi-file compile actions |       16/30 |            80 |        79 |       1 |       0 |
-| Guava 33.4.8-jre, 615 sources      |         0/1 |         1,914 |       683 |   1,231 |       0 |
-| Spring combined, 1,325 sources     |         0/1 |         1,758 |       782 |     976 |       0 |
+| OpenJDK multi-file compile actions |       17/30 |            80 |        80 |       0 |       0 |
+| SLF4J API 2.0.17, 47 sources       |         0/1 |            53 |        38 |      15 |       0 |
+| Guava 33.4.8-jre, 615 sources      |         0/1 |         1,914 |       685 |   1,229 |       0 |
+| Spring combined, 1,325 sources     |         0/1 |         1,758 |       787 |     971 |       0 |
 
-The default selection includes all of core and 34 rejected programs. The
-diagnostic streams match on 156 displayed errors, four warnings and 14 notes.
+The default selection includes all of core and 35 rejected programs. The
+diagnostic streams match on 157 displayed errors, four warnings and 14 notes.
 One program triggers 103 errors and checks javac's summary at the display limit.
 CI also runs the independent semantic oracle. Neither selection establishes Java
 language conformance. The compiler checkpoint for comparison is `38f7f50c`.
 
 ## Independent checks
 
-The local semantic oracle agrees on 630 accepted and 925 rejected cases with
+The local semantic oracle agrees on 631 accepted and 925 rejected cases with
 seed 2501 and 64 generated methods per family. All 33 library clients and the
 module-path checks pass with both compilers in each producer and consumer role.
 The platform check agrees on 992 accessible and 959 inaccessible inputs.
 
 The [OpenJDK compile sweep](langtools.md) selects 1,517 of 5,554 paths and
 excludes 25 more actions whose isolated javac results differ from the upstream
-expectations. Of 625 positive programs, 623 pass verification and API
-comparison. Jolt rejects `generics/inference/8159680/T8159680.java` and differs
-on type annotations in `AllLocations.java`. Of 867 negative programs, 843 match
-on rejection, diagnostic file and line, and class paths. There are 19 diagnostic
+expectations. All 1,492 acceptance decisions agree. All 625 positive programs
+pass verification and API comparison. Of 867 negative programs, 844 match on
+rejection, diagnostic file and line, and class paths. There are 19 diagnostic
 location differences. Four programs leave different class paths because the
-shared parser rejects constructs that javac checks during attribution. Jolt
-accepts the invalid lambda in
-`lambda/T8038182/CrashFunctionDescriptorExceptionTest.java`.
+shared parser rejects constructs that javac checks during attribution.
 
 The [OpenJDK execution suite](langtools-runtime.md) passes all 151 reviewed
 programs. It excludes 5,403 paths, including helpers and programs outside the
@@ -52,21 +50,41 @@ reviewed set. These counts measure behavior separately from byte equality.
 
 ## What the differences mean
 
-- The extended cases expose missing deprecation notes, a missing removal warning
-  and a second unresolved name in one addition expression. All 89 class files
-  match, including those produced by rejected batches.
+- Four extended cases expose missing deprecation and unchecked invocation notes,
+  a missing removal warning and a second unresolved name in one addition
+  expression. The `slots-finally` case differs in bytecode. Jolt routes exits
+  through a shared cleanup block. Javac emits the cleanup separately for the
+  normal path and the exception handler.
 - The multi-file selector uses 30 descriptions from 5,554 Java files at OpenJDK
   tag `jdk-25+36`. It excludes 5,524 paths as descriptions. Some are sources
   named by selected actions. The report records the reason for each path. All 30
   acceptance decisions and output paths agree. Thirteen rejected batches have
-  different diagnostic streams. In `flow/T8042741/PositionTest.java`, javac
-  reuses the first catch parameter's slot. Jolt allocates a second slot. This
-  changes two bytes, the local variable count and the second store instruction.
+  different diagnostic streams. All 80 generated class files match.
+- SLF4J has nine missing warnings. Four concern uses of APIs marked for removal.
+  Five concern declarations with a Javadoc `@deprecated` tag without the
+  `@Deprecated` annotation.
 - All 13 Guava and 11 Spring switch mapping classes match javac. For Guava,
   javac reports 46 warnings and four notes. Jolt reports the two
   unchecked-operation notes and omits the deprecation notes and removal
   warnings. Use the per-class offsets and decoded diffs to investigate changed
   files independently.
+
+## Clean build timings
+
+The [benchmark](README.md#measuring-clean-builds) used the release CLI and warm
+example on macOS 27.0.1 arm64 with 12 logical CPUs. Each row gives median
+milliseconds for 11 full builds after 12 warmups. The CLI timings include
+startup. Warm builds reuse a file manager or classpath and write to fresh
+directories. All 100 generated classes match byte for byte. SLF4J has the same
+15 class differences as the debug build.
+
+| Input             | javac CLI | Jolt CLI | javac warm | Jolt warm |
+| ----------------- | --------: | -------: | ---------: | --------: |
+| `--files 100`     |   234.689 |    7.104 |     17.053 |     3.538 |
+| `--library slf4j` |   443.154 |   10.619 |     46.720 |     5.988 |
+
+These small inputs do not measure incremental builds or predict performance on
+large applications.
 
 ## Limits of constant and lambda lowering
 
@@ -78,6 +96,16 @@ Serializable lambdas have a separate naming algorithm and can differ from javac
 even when ordinary lambda methods match.
 
 ## Javac and the Java specification
+
+In `new <@Tag String> Build() {}`, javac's `TypeAnnotations.resolveFrame` checks
+for an anonymous class before it checks explicit constructor arguments. Both
+compilers emit `CLASS_EXTENDS` on the enclosing method, as measured by
+`anonymous-constructor-annotations` and the OpenJDK `AllLocations.java` API
+check.
+[JVMS §4.7.20, tables B and C](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.7.20)
+reserve this target for `ClassFile` and assign constructor arguments to
+`CONSTRUCTOR_INVOCATION_TYPE_ARGUMENT` under `Code`. Both compilers use that
+target for the same invocation without an anonymous class body.
 
 Two numeric examples in `numeric-coercions` illustrate why exact output and
 language conformance need separate checks.

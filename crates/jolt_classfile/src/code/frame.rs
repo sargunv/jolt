@@ -40,6 +40,9 @@ use crate::{Result, access};
 pub(super) struct Frame<'a> {
     // Locals are indexed by slot, including the second half of long/double.
     pub(super) locals: Vec<Ty<'a>>,
+    // A store belongs to one lexical lifetime of a reusable slot. The
+    // instruction count is bounded by u16::MAX before analysis starts.
+    defined_at: Vec<u16>,
     // Stack entries are indexed by value. Depth counts slots.
     pub(super) stack: Vec<Ty<'a>>,
     depth: usize,
@@ -54,23 +57,25 @@ impl<'a> Frame<'a> {
             } else {
                 Ty::Object(owner)
             };
-            frame.locals.push(receiver);
+            frame.store(0, receiver, 0);
         }
         for &arg in &signature.args {
-            frame.store(frame.locals.len(), arg);
+            frame.store(frame.locals.len(), arg, 0);
         }
         frame
     }
 
-    fn store(&mut self, index: usize, value: Ty<'a>) {
+    fn store(&mut self, index: usize, value: Ty<'a>, pc: usize) {
         let end = index + value.slots();
         if self.locals.len() < end {
             self.locals.resize(end, Ty::Top);
+            self.defined_at.resize(end, 0);
         }
         if index > 0 && self.locals[index - 1].slots() == 2 {
             self.locals[index - 1] = Ty::Top;
         }
         self.locals[index] = value;
+        self.defined_at[index] = u16::try_from(pc).expect("method size checked");
         if value.slots() == 2 {
             self.locals[index + 1] = Ty::Top;
         }
@@ -104,14 +109,24 @@ impl<'a> Frame<'a> {
         Ok(ty)
     }
 
-    fn merge(&mut self, other: &Self, locals: &[Local<'a>], top: Option<&'a str>) -> Result<bool> {
+    fn merge(
+        &mut self,
+        other: &Self,
+        locals: &[Slot<'a>],
+        target: usize,
+        top: Option<&'a str>,
+    ) -> Result<bool> {
         if self.stack.len() != other.stack.len() {
             return Err("inconsistent stack heights at branch target".into());
         }
         let mut changed = self.locals.len() > other.locals.len();
         self.locals.truncate(other.locals.len());
+        self.defined_at.truncate(other.locals.len());
         for (i, (old, &next)) in self.locals.iter_mut().zip(&other.locals).enumerate() {
-            let merged = old.merge(next.declared(locals.get(i).and_then(|local| local.name)));
+            let next = locals
+                .get(i)
+                .map_or(next, |slot| slot.project(next, other.defined_at[i], target));
+            let merged = old.merge(next);
             changed |= merged != *old;
             *old = merged;
         }
@@ -147,7 +162,7 @@ impl<'a> Frame<'a> {
             Insn::Load(kind, slot) => self.push(self.load(*slot, *kind)?),
             Insn::Store(kind, slot) => {
                 let value = self.pop(*kind)?;
-                self.store(usize::from(*slot), value);
+                self.store(usize::from(*slot), value, pc);
             }
             Insn::Increment(slot, _) => {
                 self.load(*slot, Kind::Int)?;
@@ -441,15 +456,31 @@ pub(super) struct Handler<'a> {
     pub(super) index: u16,
 }
 
-#[derive(Clone, Copy)]
-struct Local<'a> {
-    name: Option<&'a str>,
-    end: usize,
+/// Releases arrive in instruction order, including in appended fragments.
+/// Each one separates two unrelated variables, even if their types agree.
+#[derive(Default)]
+struct Slot<'a> {
+    closed: Vec<(usize, Option<&'a str>)>,
+    current: Option<&'a str>,
+}
+
+impl<'a> Slot<'a> {
+    fn lifetime(&self, pc: usize) -> usize {
+        self.closed.partition_point(|&(end, _)| end <= pc)
+    }
+
+    fn project(&self, ty: Ty<'a>, store: u16, target: usize) -> Ty<'a> {
+        let i = self.lifetime(target);
+        if self.lifetime(usize::from(store)) != i {
+            return Ty::Top;
+        }
+        ty.declared(self.closed.get(i).map_or(self.current, |&(_, name)| name))
+    }
 }
 
 pub(super) struct Flow<'a> {
     spills: Option<Box<spill::Spills>>,
-    local_types: Vec<Local<'a>>,
+    local_types: Vec<Slot<'a>>,
     results: Vec<Option<&'a str>>,
     pub(super) initial_locals: Vec<Ty<'a>>,
     pub(super) handlers: Vec<Handler<'a>>,
@@ -470,24 +501,28 @@ impl<'a> Flow<'a> {
                     }
                     self.results[pc] = Some(name);
                 }
-                FrameHint::Local(slot, ref name) => self.local(slot).name = Some(name),
-                FrameHint::LocalEnd(pc, slot) => self.local(slot).end = pc,
+                FrameHint::Local(slot, ref name) => self.local(slot).current = Some(name),
+                FrameHint::LocalEnd(pc, slot) => {
+                    let slot = self.local(slot);
+                    slot.closed.push((pc, slot.current.take()));
+                }
             }
         }
     }
 
-    fn local(&mut self, slot: u16) -> &mut Local<'a> {
+    fn local(&mut self, slot: u16) -> &mut Slot<'a> {
         let i = usize::from(slot);
         if self.local_types.len() <= i {
-            self.local_types.resize(
-                i + 1,
-                Local {
-                    name: None,
-                    end: usize::MAX,
-                },
-            );
+            self.local_types.resize_with(i + 1, Slot::default);
         }
         &mut self.local_types[i]
+    }
+
+    pub(super) fn scope_end(&self, slot: usize, pc: usize, len: usize) -> usize {
+        self.local_types
+            .get(slot)
+            .and_then(|s| s.closed.get(s.lifetime(pc)))
+            .map_or(len, |&(end, _)| end)
     }
 
     fn incoming(
@@ -500,7 +535,7 @@ impl<'a> Flow<'a> {
         let result = self.results.get(index).copied().flatten();
         match &mut self.entries[index] {
             Some(previous) => {
-                if previous.merge(state, &self.local_types, result)? {
+                if previous.merge(state, &self.local_types, index, result)? {
                     work.push(index);
                 }
             }
@@ -512,14 +547,8 @@ impl<'a> Flow<'a> {
                 // subtype can propagate to a later temporary slot before
                 // this block sees its second incoming edge.
                 let mut first = Box::new(state.clone());
-                // Top remains Top on subsequent merges. End only the
-                // indicated slot, as later slots can hold live temporaries.
-                for (ty, local) in first.locals.iter_mut().zip(&self.local_types) {
-                    *ty = if index >= local.end {
-                        Ty::Top
-                    } else {
-                        ty.declared(local.name)
-                    };
+                for (i, (ty, slot)) in first.locals.iter_mut().zip(&self.local_types).enumerate() {
+                    *ty = slot.project(*ty, first.defined_at[i], index);
                 }
                 if let Some(ty) = first.stack.last_mut() {
                     *ty = ty.declared(result);
@@ -669,9 +698,14 @@ impl Code {
             entries: vec![None; len],
             live: vec![false; len],
             max_stack: 0,
-            max_locals: usize::from(signature.slots),
+            max_locals: usize::from(u16::from(signature.slots).max(self.max_locals)),
         };
-        if starts.contains(&true) {
+        if starts.contains(&true)
+            || self
+                .hints
+                .iter()
+                .any(|h| matches!(h, FrameHint::LocalEnd(..)))
+        {
             flow.register_types(self);
         }
         let mut work = Vec::new();
@@ -699,6 +733,7 @@ impl Code {
                     // An exception discards all operands, preserving only
                     // locals and the caught throwable (JVMS §4.10.1.6).
                     std::mem::swap(&mut exception.locals, &mut state.locals);
+                    std::mem::swap(&mut exception.defined_at, &mut state.defined_at);
                     flow.max_stack = flow.max_stack.max(1);
                     for &index in edges {
                         let handler = &flow.handlers[index];
@@ -709,6 +744,7 @@ impl Code {
                         flow.incoming(handler.target, &exception, &mut work, &mut budget)?;
                     }
                     std::mem::swap(&mut exception.locals, &mut state.locals);
+                    std::mem::swap(&mut exception.defined_at, &mut state.defined_at);
                 }
                 flow.live[pc] = true;
                 match insn {

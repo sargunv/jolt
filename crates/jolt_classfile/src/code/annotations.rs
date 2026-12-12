@@ -1,18 +1,51 @@
-//! Relocate Code type annotations along with the instructions they describe.
-//! A fragment's instruction and handler numbers are independent. A slot is
-//! unique to its local for the entire body, including any appended fragment.
+/*
+ * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
 
-use super::{Code, Insn, frame::Flow, types::Ty};
+//! Relocate Code type annotations along with the instructions they describe.
+//! Instruction and handler numbers are independent. A slot and the end
+//! of its scope identify a variable across appended fragments.
+
+use std::collections::HashMap;
+
+use super::{Code, FrameHint, Insn, frame::Flow, types::Ty};
 use crate::{Pool, Result, TypeAnnotation, TypeTarget as Target, annotations::Position, count};
 
 #[derive(Debug, Default)]
 pub(super) struct Sites {
     entries: Vec<(Location, TypeAnnotation)>,
-    open: Vec<(u16, TypeAnnotation)>,
+    open: Vec<(usize, TypeAnnotation)>,
+    method: Vec<TypeAnnotation>,
 }
 
 impl Sites {
     pub(super) fn relocate(&mut self, offset: impl Fn(usize) -> usize) {
+        for (start, _) in &mut self.open {
+            *start = offset(*start);
+        }
         for (location, _) in &mut self.entries {
             match location {
                 Location::Instruction(i) | Location::ScopeEnd(i) => *i = offset(*i),
@@ -28,12 +61,10 @@ impl Sites {
                 _ => None,
             }
         }
-        let closed = self.entries.iter_mut().filter_map(|(_, t)| local(t));
-        let open = self
-            .open
+        self.entries
             .iter_mut()
-            .flat_map(|(slot, t)| std::iter::once(slot).chain(local(t)));
-        closed.chain(open)
+            .filter_map(|(_, t)| local(t))
+            .chain(self.open.iter_mut().filter_map(|(_, t)| local(t)))
     }
 }
 
@@ -54,8 +85,14 @@ impl Code {
         let sites = self.sites.get_or_insert_with(Box::default);
         for t in types {
             let site = match t.target {
-                Target::Local(slot) | Target::Resource(slot) => {
-                    sites.open.push((slot, t));
+                Target::Local(_) | Target::Resource(_) => {
+                    sites.open.push((self.insns.len(), t));
+                    continue;
+                }
+                // ClassWriter.writeTypeAnnotations partitions by target.
+                // A non-local target from the body belongs to method_info.
+                Target::Superclass => {
+                    sites.method.push(t);
                     continue;
                 }
                 Target::Catch(i) => Location::Handler(self.catches.len().saturating_add(i)),
@@ -77,26 +114,38 @@ impl Code {
         }
     }
 
-    /// Close type annotation ranges for the locals allocated in this scope.
-    /// Unclosed ranges extend to the end of the method. Stack maps track
-    /// the lifetime of each individual slot through [`Self::release_local`].
-    pub fn end_locals(&mut self, first_slot: u16) {
+    pub(crate) fn append_method_types(&mut self, types: &mut Vec<TypeAnnotation>) {
+        if let Some(sites) = &mut self.sites {
+            types.append(&mut sites.method);
+        }
+    }
+
+    /// Close the same lifetime for stack maps and type annotations.
+    /// Unclosed ranges extend to the end of the method.
+    pub fn end_locals(&mut self, slots: std::ops::Range<u16>) {
+        if slots.is_empty() {
+            return;
+        }
+        let end = self.insns.len();
+        self.hints
+            .extend(slots.clone().map(|slot| FrameHint::LocalEnd(end, slot)));
         if let Some(sites) = self.sites.as_mut() {
-            while sites
-                .open
-                .last()
-                .is_some_and(|&(slot, _)| slot >= first_slot)
-            {
-                if let Some((_, t)) = sites.open.pop() {
-                    sites
-                        .entries
-                        .push((Location::ScopeEnd(self.insns.len()), t));
+            while let Some((start, t)) = sites.open.pop_if(|(_, t)| {
+                matches!(t.target, Target::Local(i) | Target::Resource(i) if slots.contains(&i))
+            }) {
+                // An empty scope can end at the very same instruction as
+                // its predecessor. It cannot have an initialized range.
+                if start < end {
+                    sites.entries.push((Location::ScopeEnd(end), t));
                 }
             }
         }
     }
 
     pub(super) fn append_sites(&mut self, mut other: Sites) {
+        for (start, _) in &mut other.open {
+            *start += self.insns.len();
+        }
         for (loc, _) in &mut other.entries {
             match loc {
                 Location::Instruction(i) | Location::ScopeEnd(i) => *i += self.insns.len(),
@@ -106,12 +155,25 @@ impl Code {
         let sites = self.sites.get_or_insert_with(Box::default);
         sites.entries.append(&mut other.entries);
         sites.open.append(&mut other.open);
+        sites.method.append(&mut other.method);
     }
 
     /// Within a basic block, a store initializes its slot until the next
     /// frame. At a join only the initialized slots of the merged frame carry
-    /// over. The work is linear in instructions and retained frame entries.
-    fn ranges(&self, locals: &mut [Ranges], flow: &Flow<'_>, offsets: &[u16]) {
+    /// over. Each store and live frame entry takes one binary search
+    /// among the releases for its slot.
+    fn ranges(
+        &self,
+        locals: &mut HashMap<(usize, usize), Ranges>,
+        flow: &Flow<'_>,
+        offsets: &[u16],
+    ) {
+        let mut extend = |slot, pc, start, end: u16| {
+            let limit = flow.scope_end(slot, pc, self.insns.len());
+            if let Some(ranges) = locals.get_mut(&(slot, limit)) {
+                ranges.extend(start, end.min(offsets[limit]));
+            }
+        };
         let mut frames = flow
             .entries
             .iter()
@@ -121,18 +183,17 @@ impl Code {
         for (i, insn) in self.insns.iter().enumerate() {
             if let Some((_, frame)) = frames.next_if(|(pc, _)| *pc == i) {
                 let end = offsets[frames.peek().map_or(self.insns.len(), |&(pc, _)| pc)];
-                for (ranges, ty) in locals.iter_mut().zip(&frame.locals) {
+                for (slot, ty) in frame.locals.iter().enumerate() {
                     if *ty != Ty::Top {
-                        ranges.extend(offsets[i], end);
+                        extend(slot, i, offsets[i], end);
                     }
                 }
             }
             if let Insn::Store(_, slot) = insn
                 && flow.live[i]
-                && let Some(ranges) = locals.get_mut(usize::from(*slot))
             {
                 let end = offsets[frames.peek().map_or(self.insns.len(), |&(pc, _)| pc)];
-                ranges.extend(offsets[i + 1], end);
+                extend(usize::from(*slot), i, offsets[i + 1], end);
             }
         }
     }
@@ -141,12 +202,12 @@ impl Code {
 enum Resolved {
     Instruction(u16),
     Handler(u16),
-    Local(u16),
+    Local(usize, usize),
 }
 
 pub(super) struct CodeAnnotations {
     entries: Vec<(Resolved, TypeAnnotation)>,
-    locals: Vec<Ranges>,
+    locals: HashMap<(usize, usize), Ranges>,
 }
 
 impl CodeAnnotations {
@@ -155,7 +216,7 @@ impl CodeAnnotations {
             let position = match *site {
                 Resolved::Instruction(pc) => Position::Instruction(pc),
                 Resolved::Handler(index) => Position::Handler(index),
-                Resolved::Local(slot) => Position::Ranges(&self.locals[usize::from(slot)].spans),
+                Resolved::Local(slot, end) => Position::Ranges(&self.locals[&(slot, end)].spans),
             };
             (annotation, position)
         });
@@ -171,18 +232,18 @@ impl Sites {
         offsets: &[u16],
     ) -> Result<CodeAnnotations> {
         let end = Location::ScopeEnd(code.insns.len());
-        self.entries
-            .extend(self.open.into_iter().map(|(_, t)| (end, t)));
-        let mut locals = Vec::new();
+        self.entries.extend(
+            self.open
+                .into_iter()
+                .filter(|(start, _)| *start < code.insns.len())
+                .map(|(_, t)| (end, t)),
+        );
+        let mut locals = HashMap::new();
         for (location, t) in &self.entries {
             if let (Location::ScopeEnd(i), Target::Local(slot) | Target::Resource(slot)) =
                 (location, t.target)
             {
-                let slot = usize::from(slot);
-                if locals.len() <= slot {
-                    locals.resize_with(slot + 1, Ranges::default);
-                }
-                locals[slot].limit = offsets[*i];
+                locals.entry((usize::from(slot), *i)).or_default();
             }
         }
         if !locals.is_empty() {
@@ -212,15 +273,16 @@ impl Sites {
                     };
                     Resolved::Handler(*index)
                 }
-                Location::ScopeEnd(_) => {
+                Location::ScopeEnd(end) => {
                     let (Target::Local(slot) | Target::Resource(slot)) = t.target else {
                         return Err("invalid local variable annotation".into());
                     };
-                    let ranges = &locals[usize::from(slot)].spans;
+                    let slot = usize::from(slot);
+                    let ranges = &locals[&(slot, end)].spans;
                     if ranges.is_empty() {
                         continue;
                     }
-                    Resolved::Local(slot)
+                    Resolved::Local(slot, end)
                 }
             };
             result.push((pos, t));
@@ -234,13 +296,11 @@ impl Sites {
 
 #[derive(Default)]
 struct Ranges {
-    limit: u16,
     spans: Vec<(u16, u16)>,
 }
 
 impl Ranges {
     fn extend(&mut self, start: u16, end: u16) {
-        let end = end.min(self.limit);
         if start >= end {
             return;
         }

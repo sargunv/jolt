@@ -27,7 +27,7 @@ formatter and parser, retain their own licenses.
 | `jolt_classfile/src/code/mod.rs`            | `jvm/Code.java`, `jvm/Gen.java`                                                                                                                |
 | `jolt_classfile/src/code/assemble.rs`       | `jvm/Code.java`, `jvm/ClassWriter.java`, `jvm/Gen.java`, `jvm/Items.java`                                                                      |
 | `jolt_compiler/src/records.rs`              | `comp/TypeEnter.java`, `comp/Lower.java`, `jvm/Gen.java`, `jvm/ClassWriter.java`                                                               |
-| `jolt_compiler/src/body.rs`                 | `jvm/Gen.java`, `comp/Flow.java`, `comp/Attr.java`, `comp/Lower.java`                                                                          |
+| `jolt_compiler/src/body.rs`                 | `jvm/Gen.java`, `comp/Flow.java`, `comp/Attr.java`, `comp/Lower.java`, `jvm/Code.java`                                                         |
 | `jolt_compiler/src/declarations.rs`         | `comp/TypeEnter.java`, `jvm/ClassWriter.java`, `comp/Lower.java`, `comp/Attr.java`, `jvm/Gen.java`, `comp/MemberEnter.java`, `comp/Check.java` |
 | `jolt_compiler/src/anonymous.rs`            | `comp/Check.java`, `comp/Lower.java`, `jvm/Gen.java`                                                                                           |
 | `jolt_compiler/src/control.rs`              | `jvm/Gen.java`, `comp/Lower.java`, `tree/TreeInfo.java`                                                                                        |
@@ -43,7 +43,7 @@ formatter and parser, retain their own licenses.
 | `jolt_compiler/src/expression/arguments.rs` | `jvm/Gen.java`, `jvm/Items.java`, `comp/Attr.java`, `comp/Check.java`                                                                          |
 | `jolt_compiler/src/inner.rs`                | `comp/Lower.java`, `jvm/ClassWriter.java`, `jvm/Gen.java`                                                                                      |
 | `jolt_compiler/src/local.rs`                | `comp/Lower.java`                                                                                                                              |
-| `jolt_compiler/src/lambda.rs`               | `comp/LambdaToMethod.java`                                                                                                                     |
+| `jolt_compiler/src/lambda.rs`               | `comp/LambdaToMethod.java`, `code/Types.java`, `comp/Check.java`                                                                               |
 | `jolt_compiler/src/diagnostic.rs`           | `parser/JavacParser.java`, `util/RawDiagnosticFormatter.java`, `comp/Check.java`                                                               |
 | `jolt_compiler/src/annotations.rs`          | `comp/Annotate.java`, `comp/Check.java`                                                                                                        |
 | `jolt_compiler/src/lib.rs`                  | `main/JavaCompiler.java`, `comp/Enter.java`, `comp/TypeEnter.java`                                                                             |
@@ -53,7 +53,9 @@ formatter and parser, retain their own licenses.
 | `jolt_compiler/src/diagnostic/cycles.rs`    | `comp/Check.java`                                                                                                                              |
 | `jolt_compiler/src/diagnostic/lint.rs`      | `comp/Check.java`, `code/Lint.java`                                                                                                            |
 | `jolt_compiler/src/generics/inference.rs`   | `comp/Attr.java`, `comp/Check.java`                                                                                                            |
-| `jolt_compiler/src/generics.rs`             | `comp/Check.java`, `comp/Attr.java`                                                                                                            |
+| `jolt_compiler/src/generics.rs`             | `comp/Check.java`, `comp/Attr.java`, `code/Types.java`                                                                                         |
 | `jolt_compiler/src/validate.rs`             | `comp/Check.java`, `comp/Attr.java`                                                                                                            |
 | `jolt_compiler/src/sealed.rs`               | `comp/TypeEnter.java`, `comp/Attr.java`                                                                                                        |
 | `jolt_compiler/src/symbols.rs`              | `comp/Check.java`, `comp/TypeEnter.java`                                                                                                       |
+| `jolt_classfile/src/code/annotations.rs`    | `jvm/Code.java`, `jvm/ClassWriter.java`                                                                                                        |
+| `jolt_compiler/src/annotations/code.rs`     | `code/TypeAnnotations.java`                                                                                                                    |

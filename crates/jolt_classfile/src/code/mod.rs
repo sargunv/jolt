@@ -358,6 +358,7 @@ pub struct Code {
     hints: Vec<FrameHint>,
     invalid: bool,
     switch_bytes: usize,
+    max_locals: u16,
 }
 
 impl Code {
@@ -387,18 +388,15 @@ impl Code {
         self.hints.push(FrameHint::Entry(self.insns.len()));
     }
 
-    /// Give this slot its declared reference type for stack-map joins.
-    /// The caller must check all assignments against that type and reserve
-    /// the slot for this variable throughout the method.
-    pub fn reference_local(&mut self, slot: u16, name: String) {
-        self.hints.push(FrameHint::Local(slot, name));
+    /// Gen counts even a variable with no initializer or later store.
+    pub fn reserve_locals(&mut self, limit: u16) {
+        self.max_locals = self.max_locals.max(limit);
     }
 
-    /// End the lexical lifetime of a local at this instruction boundary.
-    /// The slot must be unique to the local throughout the method. Frames
-    /// after this point must not retain its verification type.
-    pub fn release_local(&mut self, slot: u16) {
-        self.hints.push(FrameHint::LocalEnd(self.insns.len(), slot));
+    /// Give this slot its declared reference type until the next scope end.
+    /// The caller must check all assignments against that type.
+    pub fn reference_local(&mut self, slot: u16, name: String) {
+        self.hints.push(FrameHint::Local(slot, name));
     }
 
     /// Bind a value-producing branch target with the common type of the
@@ -433,9 +431,11 @@ impl Code {
             && self.hints.is_empty()
             && !self.invalid
         {
+            other.reserve_locals(self.max_locals);
             *self = other;
             return;
         }
+        self.reserve_locals(other.max_locals);
         self.invalid |= other.invalid;
         self.switch_bytes += other.switch_bytes;
         if !self.labels.is_empty() {
@@ -669,6 +669,26 @@ impl Code {
         self.insns.push(Insn::Load(kind, slot));
     }
 
+    /// Insert a temporary before the locals of a self-contained fragment
+    /// once attribution has determined its width. Relocate the instructions,
+    /// stack-map hints and annotation targets together.
+    ///
+    /// # Errors
+    /// Returns an error if the shifted locals exceed the JVM slot limit.
+    pub fn insert_local(&mut self, first: u16, width: u16) -> crate::Result<()> {
+        self.max_locals = self
+            .max_locals
+            .max(first)
+            .checked_add(width)
+            .ok_or("too many local variables")?;
+        for slot in self.local_slots() {
+            if *slot >= first {
+                *slot = slot.checked_add(width).ok_or("too many local variables")?;
+            }
+        }
+        Ok(())
+    }
+
     /// Turn an instance body into a static body when no instruction needs
     /// its receiver. Relocate local references before computing frames.
     #[must_use]
@@ -676,6 +696,7 @@ impl Code {
         if self.local_slots().any(|slot| *slot == 0) {
             return false;
         }
+        self.max_locals = self.max_locals.saturating_sub(1);
         for slot in self.local_slots() {
             *slot -= 1;
         }

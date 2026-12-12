@@ -3,6 +3,17 @@
 from cases import Case
 
 
+def slots(name, body):
+    source = f"""class Slots {{
+    static int f(int n) {{
+{body}
+        return n;
+    }}
+}}
+"""
+    return Case(f"slots-{name}", {"Slots.java": source}, None)
+
+
 def parity():
     yield Case("empty", {"Empty.java": "class Empty {}\n"}, None)
     yield Case(
@@ -921,9 +932,194 @@ class Before {}
         "cyclic.annotation.element",
     )
 
+    yield Case(
+        "wildcard-array-containment",
+        {
+            "Rules.java": """class Rules {
+    interface Rule<T> {}
+    @SafeVarargs static <T> Rule<T> combine(Rule<? super T>... rules) {
+        return null;
+    }
+    static void check(Rule<? super Number>[] inputs) {
+        combine(inputs);
+    }
+}
+"""
+        },
+        None,
+    )
+    yield raw_bound(
+        "functional-raw-bound-suppressed", '@SuppressWarnings("unchecked") '
+    )
+
+    yield Case(
+        "anonymous-constructor-annotations",
+        {
+            "Build.java": """import java.lang.annotation.*;
+@Target(ElementType.TYPE_USE)
+@Retention(RetentionPolicy.RUNTIME)
+@interface Tag {}
+class Build {
+    <T> Build() {}
+    static Build direct() { return new <@Tag String> Build(); }
+    static Build subclass() { return new <@Tag String> Build() {}; }
+}
+"""
+        },
+        None,
+    )
+
+    # Keep each lifetime pattern in a separate classfile. A branch inside
+    # a scope makes the verifier type of the live local visible at its join.
+    yield slots(
+        "siblings",
+        """        {
+            int x = n;
+            if (n > 0) n++;
+            n += x;
+        }
+        {
+            String x = "abc";
+            if (n < 0) n--;
+            n += x.length();
+        }""",
+    )
+    yield slots(
+        "nested",
+        """        {
+            int outer = n;
+            { int a = n; n += a; }
+            { int b = n; n += b; }
+            n += outer;
+        }
+        int last = n;
+        n += last;""",
+    )
+    yield slots(
+        "wide",
+        """        {
+            long x = n;
+            if (n > 0) n++;
+            n += (int) x;
+        }
+        {
+            int x = n, y = n + 1;
+            if (n < 0) n--;
+            n += x + y;
+        }
+        double x = n;
+        if (n == 0) n++;
+        n += (int) x;""",
+    )
+    yield slots(
+        "branches",
+        """        if (n > 0) { long x = n; n += (int) x; }
+        else { String x = "abc"; n += x.length(); }
+        int y = n;
+        n += y;""",
+    )
+    yield slots(
+        "loop",
+        """        for (int i = 0; i < n; i++) {
+            int x = i;
+            n -= x;
+        }
+        long y = n;
+        if (n > 0) n += (int) y;""",
+    )
+    yield slots(
+        "catches",
+        """        try {
+            int x = 42 / n;
+            n += x;
+        } catch (ArithmeticException e) {
+            if (n < 0) throw e;
+            n++;
+        } catch (RuntimeException e) {
+            if (n > 0) throw e;
+            n--;
+        }
+        int y = n;
+        n += y;""",
+    )
+    yield slots(
+        "nested-catch",
+        """        try {
+            try {
+                n = 1 / n;
+            } catch (ArithmeticException e) {
+                n++;
+            }
+            n = 2 / n;
+        } catch (RuntimeException e) {
+            n--;
+        }""",
+    )
+    yield Case(
+        "slots-annotations",
+        {
+            "Slots.java": """import java.lang.annotation.*;
+
+@Target(ElementType.TYPE_USE)
+@Retention(RetentionPolicy.RUNTIME)
+@interface Mark { int value(); }
+
+class Slots {
+    static int f(int n) {
+        { @Mark(1) int x = n; n += x; }
+        { @Mark(2) int unused; }
+        { @Mark(3) String x = "abc"; n += x.length(); }
+        return n;
+    }
+}
+"""
+        },
+        None,
+    )
+    # Even without a store, the long sets max_locals to three. The int
+    # that follows the block reuses its first slot.
+    yield slots(
+        "unused",
+        """        { long unused; }
+        int x = n;
+        n += x;""",
+    )
+
+
+def raw_bound(name, suppression):
+    return Case(
+        name,
+        {
+            "Tasks.java": """class Tasks {
+    static class Node<T> {}
+    static class Child<T> extends Node<T> {}
+    interface Task<T extends Node<T>> { void run(T value); }
+    static <T extends Node<T>> void submit(Task<T> task) {}
+    %sstatic void test() { submit((Child raw) -> {}); }
+}
+"""
+            % suppression
+        },
+        None,
+        "prob.found.req",
+    )
+
 
 def extended():
     yield from parity()
+    yield raw_bound("functional-raw-bound", "")
+    yield slots(
+        "finally",
+        """        try {
+            int x = 42 / n;
+            n += x;
+        } finally {
+            int y = n;
+            n += y;
+        }
+        int z = n;
+        n += z;""",
+    )
     yield Case(
         "deprecated-use",
         {

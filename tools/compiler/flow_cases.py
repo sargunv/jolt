@@ -1788,6 +1788,29 @@ def unnamed_variables():
 
 def protected_switches():
     yield program(
+        "flow-protected-sibling-slots",
+        """
+        for (String key : new String[] {"skip", "0", "3"}) {
+            System.out.println(read(key));
+        }
+        """,
+        """
+        static Object read(String key) {
+            return switch (key) {
+                case "skip" -> key;
+                default -> {
+                    try {
+                        long divisor = Long.parseLong(key);
+                        yield 42 / divisor;
+                    } catch (ArithmeticException failure) {
+                        yield failure.getClass().getName();
+                    }
+                }
+            };
+        }
+        """,
+    )
+    yield program(
         "flow-protected-unbox",
         """
         var value = switch (1) {

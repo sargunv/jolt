@@ -530,6 +530,7 @@ impl<'s> Body<'s, '_, '_> {
                         K::TryStatement | K::TryWithResourcesStatement | K::SynchronizedStatement
                     )
                 });
+        let switch_slot = self.next_slot;
         let prefix = protected.then(|| Box::new(std::mem::take(&mut self.code)));
         let (selector_ty, selector_code) = self.fragment(selector)?;
         let exit = self.code.label();
@@ -539,8 +540,6 @@ impl<'s> Body<'s, '_, '_> {
                 .tests
                 .iter()
                 .any(|(_, test)| !matches!(test, LabelTest::Variant { .. }));
-        let nullable_enum = !typed && cases.enum_selector && cases.null.is_some();
-        let switch_slot = self.next_slot;
         let exhaustive = expression || cases.null.is_some() || typed;
         let unmatched = (exhaustive && cases.default.is_none()).then(|| self.code.label());
         let default = cases.default.or(unmatched);
@@ -587,22 +586,17 @@ impl<'s> Body<'s, '_, '_> {
         }
         let before = self.assigned();
         let locals = self.locals.len();
-        let first = self.next_slot;
         let falls = self.switch_entries(entries, expression, &before, exit)?;
-        self.code.end_locals(first);
-        if nullable_enum {
-            for slot in switch_slot..first {
-                self.code.release_local(slot);
-            }
-        }
         self.locals.truncate(locals);
         if expression {
             if falls {
                 return Err(error(at, "switch expression may complete without a value"));
             }
-            let ty = self.finish_switch_value(at, exit, outcomes)?;
+            let ty = self.finish_switch_value(at, exit, outcomes, switch_slot)?;
+            self.end_scopes(switch_slot);
             return Ok((true, Some(ty)));
         }
+        self.end_scopes(switch_slot);
         let mut state = self.leave(at, falls)?;
         if default.is_none() {
             intersect(&mut state.breaks, before);
@@ -957,6 +951,7 @@ impl<'s> Body<'s, '_, '_> {
         at: Node<'_>,
         exit: Label,
         outcomes: Option<&mut Outcomes>,
+        slot: u16,
     ) -> Result<Ty> {
         let mut value = self.control.expressions.pop().at(at)?;
         let missing = || error(at, "switch has no result expression");
@@ -976,9 +971,17 @@ impl<'s> Body<'s, '_, '_> {
         if let Some(prefix) = &mut value.prefix
             && outcomes.is_none()
         {
-            // One slot holds the result through all intervening cleanups.
-            // The exceptional edges into a shared finally also need its type.
-            let slot = self.temp(&ty, at)?;
+            // Gen.doHandleSwitchExpression reserves the result before
+            // generating the selector and cases. Standalone switches only
+            // reveal its width after all yields have been attributed.
+            let width = 1 + u16::from(ty.wide());
+            self.code
+                .insert_local(slot, width)
+                .map_err(|_| error(at, "too many local variables"))?;
+            self.next_slot = self
+                .next_slot
+                .checked_add(width)
+                .ok_or_else(|| error(at, "too many local variables"))?;
             Self::default_value(prefix, ty.kind(), slot);
             if let Some(name) = crate::body::verification_type(&ty) {
                 self.code.reference_local(slot, name);
@@ -1112,6 +1115,7 @@ impl<'s> Body<'s, '_, '_> {
         self.enter_catch(name, alternatives, is_final, body);
         let completes = self.block(body)?;
         self.control.catches.pop();
+        self.end_scopes(slot);
         self.locals.pop();
         Ok(completes)
     }
@@ -1124,6 +1128,7 @@ impl<'s> Body<'s, '_, '_> {
         resources: Option<j::ResourceSpecification<'s>>,
     ) -> Result<bool> {
         let at = body.syntax();
+        let limit = self.next_slot;
         let mut groups = Vec::new();
         let mut declared = Vec::new();
         for clause in catches
@@ -1197,6 +1202,7 @@ impl<'s> Body<'s, '_, '_> {
                 success.is_some(),
                 at,
             )? {
+                self.end_scopes(limit);
                 return Ok(false);
             }
             if let Some(flags) = &mut success {
@@ -1205,6 +1211,7 @@ impl<'s> Body<'s, '_, '_> {
         } else {
             self.code.bind(done);
         }
+        self.end_scopes(limit);
         self.propagate(escaping)?;
         if let Some(flags) = success {
             self.restore(&flags);
@@ -1235,6 +1242,7 @@ impl<'s> Body<'s, '_, '_> {
             self.code.goto(done);
         }
         self.finally(Cleanup::Monitor(slot), start, done, normal, at)?;
+        self.end_scopes(slot);
         Ok(normal)
     }
 
@@ -1276,7 +1284,7 @@ impl<'s> Body<'s, '_, '_> {
                 self.code.goto(done);
             }
             self.finally(Cleanup::Resource(slot), start, done, falls, at)?;
-            self.code.end_locals(slot);
+            self.end_scopes(slot);
         }
         self.locals.truncate(keep);
         Ok(falls)
