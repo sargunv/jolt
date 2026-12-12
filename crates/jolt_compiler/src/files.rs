@@ -3,6 +3,7 @@ use crate::{ClassPath, Diagnostic, Source};
 use std::{
     collections::HashSet,
     fs, io,
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -62,6 +63,24 @@ pub fn compile_files(
         if directories.insert(package) {
             let dir = output.join(package);
             fs::create_dir_all(&dir).map_err(|e| file_error(&dir, &e))?;
+        }
+    }
+    // Independent clean writes scale up to a few threads. Require
+    // exclusive creation so existing links and case-insensitive paths
+    // can never cause two workers to write the same file. On a collision
+    // join the workers and replay the batch in source order.
+    if files.len() >= 32 {
+        let chunk = 16.max(files.len() / 4);
+        let result = crate::map_batch(&files, chunk, |class| {
+            let target = output.join(format!("{}.class", class.name));
+            fs::File::create_new(&target)
+                .and_then(|mut f| f.write_all(&class.bytes))
+                .map_err(|e| file_error(&target, &e))
+        });
+        match result {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e.into()),
         }
     }
     for class in &files {

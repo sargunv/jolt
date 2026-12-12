@@ -507,3 +507,36 @@ fn compile_package_without_java_on_path() {
         assert_eq!(&bytes[..8], b"\xca\xfe\xba\xbe\0\0\0\x45");
     }
 }
+
+#[test]
+fn compile_large_batch_replaces_existing_files_only_after_success() {
+    let project = Project::new(&[]);
+    let classes = |expr: &str| {
+        let mut source = String::from("package p;\n");
+        for i in 0..64 {
+            writeln!(source, "class C{i} {{ int value() {{ return {expr}; }} }}").unwrap();
+        }
+        source
+    };
+    let outputs = |dir: &str| {
+        (0..64)
+            .map(|i| fs::read(project.dir.path().join(format!("{dir}/p/C{i}.class"))).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let build = |dir: &str, status: i32| {
+        let output = project.output("", &["compile", "-d", dir, "Batch.java"], "");
+        assert!(output.contains(&format!("status: {status}\n")), "{output}");
+    };
+    project.write("Batch.java", &classes("1"));
+    build("out", 0);
+    let original = outputs("out");
+    project.write("Batch.java", &classes("unknown"));
+    build("out", 1);
+    assert_eq!(outputs("out"), original);
+    project.write("Batch.java", &classes("2"));
+    build("clean", 0);
+    build("out", 0);
+    let rebuilt = outputs("out");
+    assert!(original.iter().zip(&rebuilt).all(|(a, b)| a != b));
+    assert_eq!(rebuilt, outputs("clean"));
+}

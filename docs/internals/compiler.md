@@ -99,7 +99,10 @@ evaluating a null operand. On Windows use `"out/app;out/lib"` for the classpath.
    UTF-8, including isolated surrogate code units. It resolves branch targets,
    propagates stack and local types through the control flow graph, and writes
    stack maps, exception tables and class metadata. The CLI starts writing only
-   after every class has assembled successfully.
+   after every class has assembled successfully. Batches of at least 32 class
+   files use up to four writers. Each creates files exclusively. If an output
+   already exists, the workers finish before the CLI writes the batch in order.
+   This serializes writes through aliases on case-insensitive filesystems.
 
 ## Coverage and limits
 
