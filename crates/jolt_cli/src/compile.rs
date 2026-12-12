@@ -24,6 +24,10 @@ pub(crate) struct CompileArgs {
     #[arg(long, value_name = "DIR")]
     java_home: Option<PathBuf>,
 
+    /// Print javac diagnostic keys for supported errors.
+    #[arg(long)]
+    draw_diagnostics: bool,
+
     /// Source files compiled together, in any order.
     #[arg(required = true)]
     files: Vec<PathBuf>,
@@ -44,7 +48,11 @@ pub(crate) fn run(args: CompileArgs) -> Result<Exit> {
     match jolt_compiler::compile_files(&args.files, &mut classpath, &args.output) {
         Ok(()) => Ok(Exit::Success),
         Err(CompileError::Source(diagnostic)) => {
-            report(&diagnostic);
+            if args.draw_diagnostics {
+                eprintln!("{}\n1 error", diagnostic.draw());
+            } else {
+                report(&diagnostic);
+            }
             Ok(Exit::Failure)
         }
         Err(CompileError::Io(e)) => Err(e.to_string()),

@@ -598,7 +598,7 @@ impl<'s> Body<'s, '_, '_> {
         })
     }
 
-    /// Integer.compareTo(Integer) overrides Comparable<T>.compareTo(T).
+    /// `Integer.compareTo(Integer)` overrides `Comparable<T>.compareTo(T)`.
     /// For exactness (§15.13.1), count the inherited method in the
     /// declaration's context, before applying use-site type arguments.
     fn reference_candidates(

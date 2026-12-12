@@ -1,0 +1,34 @@
+# OpenJDK compiler sources
+
+`crates/jolt_compiler` and `crates/jolt_classfile` are licensed under
+[GPL version 2 only with the Classpath exception](LICENSE). Jolt extends the
+exception to its modifications. [NOTICES](NOTICES) preserves the original
+headers. [Additional license information](ADDITIONAL_LICENSE_INFO) and the
+[assembly exception](ASSEMBLY_EXCEPTION) accompany the pinned JDK.
+
+The implementation reference is Azul Zulu 25.34+17-CA, OpenJDK 25.0.3+9-LTS,
+source revision `.:git:a6c8c3aa940a`. Run `mise where java` to find the JDK. The
+source paths below are relative to `jdk.compiler/com/sun/tools/javac/` in
+`lib/src.zip`. The parity harness checks the source archive's compiler entries
+against the pinned SHA-256 in `tools/compiler/parity.py`. The OpenJDK test
+corpus has a separate revision.
+
+The following files contain Rust adaptations of javac algorithms. Other files in
+the two crates also use the crate license. Independent modules, including the
+formatter and parser, retain their own licenses.
+
+| Rust file under `crates/`             | OpenJDK sources                                                                                |
+| ------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `jolt_classfile/src/lib.rs`           | `jvm/ClassWriter.java`, `comp/TypeEnter.java`                                                  |
+| `jolt_classfile/src/annotations.rs`   | `jvm/ClassWriter.java`                                                                         |
+| `jolt_classfile/src/inner.rs`         | `jvm/ClassWriter.java`, `jvm/PoolWriter.java`                                                  |
+| `jolt_classfile/src/pool.rs`          | `jvm/PoolWriter.java`, `jvm/PoolConstant.java`, `jvm/ClassWriter.java`, `util/ByteBuffer.java` |
+| `jolt_classfile/src/concat.rs`        | `jvm/StringConcat.java`                                                                        |
+| `jolt_classfile/src/code/mod.rs`      | `jvm/Code.java`, `jvm/Gen.java`                                                                |
+| `jolt_classfile/src/code/assemble.rs` | `jvm/Code.java`, `jvm/ClassWriter.java`, `jvm/Gen.java`, `jvm/Items.java`                      |
+| `jolt_compiler/src/records.rs`        | `comp/TypeEnter.java`, `comp/Lower.java`, `jvm/Gen.java`, `jvm/ClassWriter.java`               |
+| `jolt_compiler/src/body.rs`           | `jvm/Gen.java`, `comp/Flow.java`, `comp/Attr.java`                                             |
+| `jolt_compiler/src/declarations.rs`   | `comp/TypeEnter.java`, `jvm/ClassWriter.java`                                                  |
+| `jolt_compiler/src/operators.rs`      | `jvm/Gen.java`, `jvm/Items.java`, `jvm/StringConcat.java`                                      |
+| `jolt_compiler/src/expression.rs`     | `jvm/Gen.java`, `jvm/Items.java`                                                               |
+| `jolt_compiler/src/diagnostic.rs`     | `parser/JavacParser.java`, `util/RawDiagnosticFormatter.java`                                  |

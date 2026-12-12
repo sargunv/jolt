@@ -1,3 +1,30 @@
+/*
+ * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! Symbolic JVM instructions. Concrete opcodes for loads, branches and
 //! constants are selected when the method is assembled.
 
@@ -7,6 +34,7 @@ mod frame;
 pub(super) mod types;
 
 use super::Constant;
+pub(crate) use assemble::Prepared;
 
 /// The computational types used by load, store and return instructions.
 /// Java's boolean, char, byte and short use [`Kind::Int`].
@@ -84,6 +112,30 @@ pub enum Condition {
     RefNe,
     Null = 0xc6,
     NonNull,
+}
+
+impl std::ops::Not for Condition {
+    type Output = Self;
+    fn not(self) -> Self {
+        match self {
+            Self::Eq => Self::Ne,
+            Self::Ne => Self::Eq,
+            Self::Lt => Self::Ge,
+            Self::Ge => Self::Lt,
+            Self::Gt => Self::Le,
+            Self::Le => Self::Gt,
+            Self::IntEq => Self::IntNe,
+            Self::IntNe => Self::IntEq,
+            Self::IntLt => Self::IntGe,
+            Self::IntGe => Self::IntLt,
+            Self::IntGt => Self::IntLe,
+            Self::IntLe => Self::IntGt,
+            Self::RefEq => Self::RefNe,
+            Self::RefNe => Self::RefEq,
+            Self::Null => Self::NonNull,
+            Self::NonNull => Self::Null,
+        }
+    }
 }
 
 /// JVM instructions without immediate operands.
@@ -197,6 +249,8 @@ pub enum BootstrapArg {
     Int(i32),
     Class(String),
     String(String),
+    /// A string constant whose Java code units can include lone surrogates.
+    Utf16(Vec<u16>),
     GetField {
         owner: String,
         name: String,
@@ -259,6 +313,17 @@ struct Switch {
 }
 
 impl Switch {
+    /// Gen.visitSwitch weighs one comparison like three 32-bit words.
+    /// The table costs four words plus its range and three comparisons.
+    /// The lookup costs three words plus two words and a comparison per key.
+    fn dense_range(&self) -> Option<std::ops::RangeInclusive<i32>> {
+        let low = self.cases.first()?.0;
+        let high = self.cases.last()?.0;
+        let width = i64::from(high) - i64::from(low) + 1;
+        let n = i64::try_from(self.cases.len()).ok()?;
+        (4 + width + 3 * 3 <= 3 + 2 * n + 3 * n).then_some(low..=high)
+    }
+
     fn targets(&self) -> impl Iterator<Item = Label> + '_ {
         std::iter::once(self.default).chain(self.cases.iter().map(|&(_, label)| label))
     }
@@ -273,9 +338,10 @@ struct Catch {
 }
 
 #[derive(Debug)]
-enum Reference {
+enum FrameHint {
     Local(u16, String),
     Operand(usize, String),
+    LocalEnd(usize, u16),
 }
 
 /// A method body or a relocatable fragment. Labels must be local to it.
@@ -286,7 +352,7 @@ pub struct Code {
     lines: Vec<(usize, u16)>,
     sites: Option<Box<annotations::Sites>>,
     catches: Vec<Catch>,
-    references: Vec<Reference>,
+    hints: Vec<FrameHint>,
     invalid: bool,
     switch_bytes: usize,
 }
@@ -316,7 +382,14 @@ impl Code {
     /// The caller must check all assignments against that type and reserve
     /// the slot for this variable throughout the method.
     pub fn reference_local(&mut self, slot: u16, name: String) {
-        self.references.push(Reference::Local(slot, name));
+        self.hints.push(FrameHint::Local(slot, name));
+    }
+
+    /// End the lexical lifetime of a local at this instruction boundary.
+    /// The slot must be unique to the local throughout the method. Frames
+    /// after this point must not retain its verification type.
+    pub fn release_local(&mut self, slot: u16) {
+        self.hints.push(FrameHint::LocalEnd(self.insns.len(), slot));
     }
 
     /// Bind a value-producing branch target with the common type of the
@@ -324,8 +397,7 @@ impl Code {
     /// with this internal class name or array descriptor.
     pub fn bind_reference(&mut self, label: Label, name: String) {
         self.bind(label);
-        self.references
-            .push(Reference::Operand(self.insns.len(), name));
+        self.hints.push(FrameHint::Operand(self.insns.len(), name));
     }
 
     pub fn line(&mut self, line: u16) {
@@ -349,7 +421,7 @@ impl Code {
             && self.lines.is_empty()
             && self.sites.is_none()
             && self.catches.is_empty()
-            && self.references.is_empty()
+            && self.hints.is_empty()
             && !self.invalid
         {
             *self = other;
@@ -376,15 +448,12 @@ impl Code {
                 }
             }
         }
-        self.references.extend(
-            other
-                .references
-                .into_iter()
-                .map(|reference| match reference {
-                    Reference::Operand(pc, ty) => Reference::Operand(pc + base, ty),
-                    local @ Reference::Local(..) => local,
-                }),
-        );
+        self.hints
+            .extend(other.hints.into_iter().map(|hint| match hint {
+                FrameHint::Operand(pc, ty) => FrameHint::Operand(pc + base, ty),
+                FrameHint::LocalEnd(pc, slot) => FrameHint::LocalEnd(pc + base, slot),
+                local @ FrameHint::Local(..) => local,
+            }));
         if let Some(sites) = other.sites {
             self.append_sites(*sites);
         }
@@ -417,7 +486,7 @@ impl Code {
                 || code.invalid
                 || !code.labels.is_empty()
                 || !code.catches.is_empty()
-                || !code.references.is_empty()
+                || !code.hints.is_empty()
                 || !code.lines.is_empty()
                 || code.sites.is_some()
                 || !code
@@ -443,8 +512,8 @@ impl Code {
         for (pc, _) in &mut self.lines {
             *pc = offsets[*pc];
         }
-        for reference in &mut self.references {
-            if let Reference::Operand(pc, _) = reference {
+        for hint in &mut self.hints {
+            if let FrameHint::Operand(pc, _) | FrameHint::LocalEnd(pc, _) = hint {
                 *pc = offsets[*pc];
             }
         }
@@ -516,9 +585,9 @@ impl Code {
             Insn::Load(_, slot) | Insn::Store(_, slot) | Insn::Increment(slot, _) => Some(slot),
             _ => None,
         });
-        let frames = self.references.iter_mut().filter_map(|r| match r {
-            Reference::Local(slot, _) => Some(slot),
-            Reference::Operand(_, _) => None,
+        let frames = self.hints.iter_mut().filter_map(|r| match r {
+            FrameHint::Local(slot, _) | FrameHint::LocalEnd(_, slot) => Some(slot),
+            FrameHint::Operand(_, _) => None,
         });
         let annotations = self.sites.iter_mut().flat_map(|s| s.local_slots());
         insns.chain(frames).chain(annotations)
@@ -589,14 +658,17 @@ impl Code {
     }
 
     /// Dispatch an int to a case target, falling back to `default`.
-    /// Select the smaller of the dense and sparse JVM forms at assembly.
+    /// Choose the JVM form using javac’s space and time costs.
     pub fn switch(&mut self, mut cases: Vec<(i32, Label)>, default: Label) {
         cases.sort_unstable_by_key(|&(key, _)| key);
         self.invalid |= cases.windows(2).any(|pair| pair[0].0 == pair[1].0);
-        // lookupswitch is an upper bound including worst-case padding.
-        self.switch_bytes += 12 + 8 * cases.len();
-        self.insns
-            .push(Insn::Switch(Box::new(Switch { default, cases })));
+        let switch = Box::new(Switch { default, cases });
+        // Include worst-case padding when bounding jump displacement.
+        self.switch_bytes += switch.dense_range().map_or_else(
+            || 12 + 8 * switch.cases.len(),
+            |keys| 16 + 4 * keys.size_hint().0,
+        );
+        self.insns.push(Insn::Switch(switch));
     }
 
     /// The largest expansion of an ordinary instruction is an inverted

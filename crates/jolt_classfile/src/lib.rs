@@ -1,3 +1,30 @@
+/*
+ * Copyright (c) 1999, 2024, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! Java 25 class file generation (JVMS §§4, 6).
 //!
 //! Names use JVM internal form (`java/lang/String`), types use field or
@@ -8,7 +35,9 @@ pub mod access;
 mod annotations;
 mod code;
 mod concat;
+mod inner;
 mod module;
+pub use inner::MemberClass;
 mod pool;
 
 pub use annotations::{
@@ -86,25 +115,58 @@ pub enum Constant {
     Utf16(Vec<u16>),
 }
 
-/// Class file under construction. Each class owns a fresh constant pool.
+/// Generation assigns constant pool indices to live bytecode operands.
+/// `ClassWriter` then enters the header, fields, methods and attributes in
+/// class file order. Keep symbolic names until their turn in that traversal.
 pub struct Class {
     flags: u16,
     name: String,
-    this: u16,
-    parent: u16,
+    parent: Option<String>,
     pool: Pool,
-    interfaces: Vec<u16>,
-    fields: Members,
-    methods: Members,
-    attributes: Members,
-    sealed: bool,
+    interfaces: Vec<String>,
+    fields: Vec<FieldInfo>,
+    methods: Vec<MethodInfo>,
+    signature: Option<String>,
+    source: Option<String>,
+    annotations: Annotations,
+    enclosing: Option<EnclosingMethod>,
+    module: Option<Module>,
+    nest: Option<Nest>,
+    record: Option<Vec<Component>>,
+    permitted: Vec<String>,
     error: Option<Error>,
 }
 
-#[derive(Default)]
-struct Members {
-    count: usize,
-    bytes: Vec<u8>,
+struct EnclosingMethod {
+    owner: String,
+    method: Option<(String, String)>,
+}
+
+struct Nest {
+    host: String,
+    members: Vec<(String, String, String, u16)>,
+}
+
+struct Component {
+    name: String,
+    descriptor: String,
+    signature: Option<String>,
+    annotations: Option<Box<Annotations>>,
+}
+
+struct FieldInfo {
+    flags: u16,
+    component: Component,
+    value: Option<Constant>,
+}
+
+struct MethodInfo {
+    flags: u16,
+    name: String,
+    descriptor: String,
+    code: Option<code::Prepared>,
+    exceptions: Vec<String>,
+    metadata: MethodMetadata,
 }
 
 fn u2(out: &mut Vec<u8>, n: u16) {
@@ -117,21 +179,6 @@ fn u4(out: &mut Vec<u8>, n: u32) {
 
 fn count(n: usize, what: &'static str) -> Result<u16> {
     u16::try_from(n).map_err(|_| Error::limit(what))
-}
-
-impl Members {
-    fn header(&mut self, flags: u16, name: u16, descriptor: u16, attributes: u16) {
-        self.count += 1;
-        for n in [flags, name, descriptor, attributes] {
-            u2(&mut self.bytes, n);
-        }
-    }
-
-    fn write(self, bytes: &mut Vec<u8>) -> Result<()> {
-        u2(bytes, count(self.count, "too many fields or methods")?);
-        bytes.extend(self.bytes);
-        Ok(())
-    }
 }
 
 impl Class {
@@ -149,122 +196,68 @@ impl Class {
     }
 
     fn header(flags: u16, name: &str, parent: Option<&str>) -> Self {
-        let mut pool = Pool::new();
         Self {
             flags,
             name: name.into(),
-            this: pool.class(name),
-            parent: parent.map_or(0, |name| pool.class(name)),
-            pool,
+            parent: parent.map(String::from),
+            pool: Pool::new(),
             interfaces: Vec::new(),
-            fields: Members::default(),
-            methods: Members::default(),
-            attributes: Members::default(),
-            sealed: false,
+            fields: Vec::new(),
+            methods: Vec::new(),
+            signature: None,
+            source: None,
+            annotations: Annotations::default(),
+            enclosing: None,
+            module: None,
+            nest: None,
+            record: None,
+            permitted: Vec::new(),
             error: None,
         }
     }
 
     pub fn interface(&mut self, name: &str) {
-        self.interfaces.push(self.pool.class(name));
+        self.interfaces.push(name.into());
     }
-
     pub fn source_file(&mut self, name: &str) {
-        let name = self.pool.utf8(name);
-        self.attribute("SourceFile", &[name]);
+        self.source = Some(name.into());
     }
-
-    fn attribute(&mut self, name: &str, words: &[u16]) {
-        self.attributes.count += 1;
-        u2(&mut self.attributes.bytes, self.pool.utf8(name));
-        let Ok(length) = u32::try_from(words.len() * 2) else {
-            self.error = Some(Error::limit("class attribute too large"));
-            return;
-        };
-        u4(&mut self.attributes.bytes, length);
-        for word in words {
-            u2(&mut self.attributes.bytes, *word);
-        }
+    pub fn signature(&mut self, signature: &str) {
+        self.signature = Some(signature.into());
     }
-
-    /// Declaration annotations on this class.
     pub fn annotations(&mut self, annotations: &Annotations) {
-        self.attributes.count += usize::from(annotations.count());
-        if let Err(e) = annotations.write(&mut self.attributes.bytes, &mut self.pool) {
-            self.error = Some(e);
-        }
+        self.annotations.clone_from(annotations);
     }
 
-    /// Identify the declaration enclosing a local or anonymous class.
     /// A field or initializer has no associated method (JVMS §4.7.7).
     pub fn enclosing_method(&mut self, owner: &str, method: Option<(&str, &str)>) {
-        let owner = self.pool.class(owner);
-        let index = method.map_or(0, |(name, desc)| self.pool.name_and_type(name, desc));
-        self.attribute("EnclosingMethod", &[owner, index]);
+        self.enclosing = Some(EnclosingMethod {
+            owner: owner.into(),
+            method: method.map(|(n, d)| (n.into(), d.into())),
+        });
     }
 
-    /// A nest host lists every member. Each member points back to its host.
-    /// Entries contain the binary name, direct declaring type, simple name
-    /// and source access flags. A local or anonymous class has no declaring
-    /// type. Anonymous classes also have no simple name.
+    /// Members give the binary name, declaring type, simple name and flags.
+    /// Local types have no declaring type. Anonymous types also lack a name.
     pub fn nest(&mut self, host: &str, members: &[(&str, &str, &str, u16)]) {
-        if members.is_empty() {
-            return;
+        if !members.is_empty() {
+            self.nest = Some(Nest {
+                host: host.into(),
+                members: members
+                    .iter()
+                    .map(|&(n, o, s, f)| (n.into(), o.into(), s.into(), f))
+                    .collect(),
+            });
         }
-        let Ok(size) = u16::try_from(members.len()) else {
-            self.error = Some(Error::limit("too many nested types"));
-            return;
-        };
-        let host_id = self.pool.class(host);
-        let mut nest = vec![size];
-        let mut inner = vec![size];
-        for &(name, owner, simple, flags) in members {
-            let class = self.pool.class(name);
-            nest.push(class);
-            if simple.is_empty() {
-                inner.extend([class, 0, 0, flags]);
-            } else {
-                let declaring = if owner.is_empty() {
-                    0
-                } else {
-                    self.pool.class(owner)
-                };
-                inner.extend([class, declaring, self.pool.utf8(simple), flags]);
-            }
-        }
-        if host == self.name {
-            self.attribute("NestMembers", &nest);
-        } else {
-            self.attribute("NestHost", &[host_id]);
-        }
-        self.attribute("InnerClasses", &inner);
     }
 
-    /// Generic class signature (JVMS §4.7.9).
-    pub fn signature(&mut self, signature: &str) {
-        let index = self.pool.utf8(signature);
-        self.attribute("Signature", &[index]);
-    }
-
-    /// Direct permitted subtypes of a sealed class or interface (JVMS §4.7.31).
-    /// An empty list denotes an unsealed declaration.
     pub fn permitted_subclasses(&mut self, names: &[String]) {
-        if names.is_empty() {
-            return;
+        if !names.is_empty() {
+            if !self.permitted.is_empty() || self.flags & access::FINAL != 0 {
+                self.error = Some("invalid or duplicate PermittedSubclasses attribute".into());
+            }
+            self.permitted = names.to_vec();
         }
-        if self.sealed || self.flags & access::FINAL != 0 {
-            self.error = Some("invalid or duplicate PermittedSubclasses attribute".into());
-            return;
-        }
-        let Ok(size) = u16::try_from(names.len()) else {
-            self.error = Some(Error::limit("too many permitted subclasses"));
-            return;
-        };
-        self.sealed = true;
-        let mut words = Vec::with_capacity(names.len() + 1);
-        words.push(size);
-        words.extend(names.iter().map(|name| self.pool.class(name)));
-        self.attribute("PermittedSubclasses", &words);
     }
 
     /// Record components in declaration order (JVMS §4.7.30).
@@ -274,39 +267,16 @@ impl Class {
             Item = (&'a str, &'a str, Option<&'a str>, Option<&'a Annotations>),
         >,
     ) {
-        self.attributes.count += 1;
-        let result = annotations::attribute(
-            &mut self.attributes.bytes,
-            &mut self.pool,
-            "Record",
-            |out, pool| {
-                u2(out, count(components.len(), "too many record components")?);
-                for (name, ty, signature, annotations) in components {
-                    u2(out, pool.utf8(name));
-                    u2(out, pool.utf8(ty));
-                    u2(
-                        out,
-                        u16::from(signature.is_some()) + annotations.map_or(0, Annotations::count),
-                    );
-                    if let Some(signature) = signature {
-                        write_signature(out, pool, signature);
-                    }
-                    if let Some(annotations) = annotations {
-                        annotations.write(out, pool)?;
-                    }
-                }
-                Ok(())
-            },
+        self.record = Some(
+            components
+                .map(|(name, desc, sig, attrs)| Component::new(name, desc, sig, attrs))
+                .collect(),
         );
-        if let Err(error) = result {
-            self.error = Some(error);
-        }
     }
 
     pub fn field(&mut self, flags: u16, name: &str, descriptor: &str, value: Option<Constant>) {
         self.field_with_metadata(flags, name, descriptor, value, None, None);
     }
-
     pub fn field_with_metadata(
         &mut self,
         flags: u16,
@@ -316,36 +286,11 @@ impl Class {
         signature: Option<&str>,
         annotations: Option<&Annotations>,
     ) {
-        if self.error.is_some() {
-            return;
-        }
-        if let Err(error) = code::types::field(descriptor, value.as_ref()) {
-            self.error = Some(Error::Invalid(format!("{name}: {error}")));
-            return;
-        }
-        self.fields.header(
+        self.fields.push(FieldInfo {
             flags,
-            self.pool.utf8(name),
-            self.pool.utf8(descriptor),
-            u16::from(value.is_some())
-                + u16::from(signature.is_some())
-                + annotations.map_or(0, Annotations::count),
-        );
-        if let Some(annotations) = annotations
-            && let Err(e) = annotations.write(&mut self.fields.bytes, &mut self.pool)
-        {
-            self.error = Some(e);
-            return;
-        }
-        if let Some(signature) = signature {
-            write_signature(&mut self.fields.bytes, &mut self.pool, signature);
-        }
-        if let Some(value) = value {
-            let out = &mut self.fields.bytes;
-            u2(out, self.pool.utf8("ConstantValue"));
-            u4(out, 2);
-            u2(out, self.pool.constant(&value));
-        }
+            component: Component::new(name, descriptor, signature, annotations),
+            value,
+        });
     }
 
     pub fn method(&mut self, flags: u16, name: &str, descriptor: &str, body: Option<Code>) {
@@ -355,7 +300,7 @@ impl Class {
             descriptor,
             body,
             &[],
-            &MethodMetadata::default(),
+            MethodMetadata::default(),
         );
     }
 
@@ -366,7 +311,7 @@ impl Class {
         descriptor: &str,
         body: Option<Code>,
         exceptions: &[String],
-        metadata: &MethodMetadata<'_>,
+        metadata: MethodMetadata,
     ) {
         if self.error.is_some() {
             return;
@@ -377,108 +322,245 @@ impl Class {
             )));
             return;
         }
-        let parameters = &metadata.method_parameters;
-        self.methods.header(
-            flags,
-            self.pool.utf8(name),
-            self.pool.utf8(descriptor),
-            u16::from(body.is_some())
-                + u16::from(!exceptions.is_empty())
-                + u16::from(metadata.signature.is_some())
-                + u16::from(!parameters.is_empty())
-                + metadata.count(),
-        );
-        if let Err(e) = metadata.write(&mut self.methods.bytes, &mut self.pool) {
-            self.error = Some(e);
-            return;
-        }
-        if let Some(signature) = metadata.signature {
-            write_signature(&mut self.methods.bytes, &mut self.pool, signature);
-        }
-        if !parameters.is_empty() {
-            let out = &mut self.methods.bytes;
-            let Ok(n) = u8::try_from(parameters.len()) else {
-                self.error = Some(Error::limit("too many method parameters"));
-                return;
-            };
-            u2(out, self.pool.utf8("MethodParameters"));
-            u4(out, 1 + 4 * u32::from(n));
-            out.push(n);
-            for &(name, flags) in parameters {
-                u2(out, name.map_or(0, |name| self.pool.utf8(name)));
-                u2(out, flags);
-            }
-        }
-        if !exceptions.is_empty() {
-            let Ok(n) = u16::try_from(exceptions.len()) else {
-                self.error = Some(Error::limit("too many declared exceptions"));
-                return;
-            };
-            let out = &mut self.methods.bytes;
-            u2(out, self.pool.utf8("Exceptions"));
-            u4(out, 2 + 2 * u32::from(n));
-            u2(out, n);
-            for name in exceptions {
-                u2(out, self.pool.class(name));
-            }
-        }
-        if let Some(body) = body
-            && let Err(error) = body.write(
-                &mut self.pool,
-                &mut self.methods.bytes,
-                &self.name,
-                flags,
-                name,
-                descriptor,
-            )
+        let code = match body
+            .map(|code| code.prepare(&mut self.pool, &self.name, flags, name, descriptor))
+            .transpose()
         {
-            self.error = Some(error.in_method(name, descriptor));
-        }
+            Ok(code) => code,
+            Err(error) => {
+                self.error = Some(error.in_method(name, descriptor));
+                return;
+            }
+        };
+        self.methods.push(MethodInfo {
+            flags,
+            name: name.into(),
+            descriptor: descriptor.into(),
+            code,
+            exceptions: exceptions.to_vec(),
+            metadata,
+        });
     }
 
     /// Serialize this class, including all code attributes.
     ///
     /// # Errors
     /// Reports an invalid instruction sequence or a JVM encoding limit.
-    pub fn finish(mut self) -> Result<Vec<u8>> {
-        if self.flags == access::MODULE
-            && (!self.interfaces.is_empty() || self.fields.count != 0 || self.methods.count != 0)
-        {
-            return Err("module-info cannot declare interfaces, fields or methods".into());
-        }
-        let words = self.pool.take_bootstraps();
-        if !words.is_empty() {
-            self.attribute("BootstrapMethods", &words);
-        }
+    pub fn finish(self) -> Result<Vec<u8>> {
+        self.finish_with(|_| Ok(None))
+    }
+
+    /// Resolve member classes mentioned in the generated code, including
+    /// signatures of bootstrap methods, for the `InnerClasses` attribute.
+    ///
+    /// # Errors
+    /// Reports a resolution failure, invalid instruction or JVM encoding limit.
+    pub fn finish_with(
+        mut self,
+        resolve: impl FnMut(&str) -> Result<Option<MemberClass>>,
+    ) -> Result<Vec<u8>> {
         if let Some(error) = self.error {
             return Err(error);
         }
-        // JVMS §4.1: 24 fixed bytes including all five table counts.
-        let mut bytes = Vec::with_capacity(
-            24 + self.pool.byte_len()
-                + self.interfaces.len() * 2
-                + self.fields.bytes.len()
-                + self.methods.bytes.len()
-                + self.attributes.bytes.len(),
-        );
-        u4(&mut bytes, 0xcafe_babe);
-        u2(&mut bytes, 0);
-        u2(&mut bytes, 69);
-        self.pool.write(&mut bytes)?;
-        u2(&mut bytes, self.flags);
-        u2(&mut bytes, self.this);
-        u2(&mut bytes, self.parent);
-        u2(
-            &mut bytes,
-            count(self.interfaces.len(), "too many interfaces")?,
-        );
-        for interface in self.interfaces {
-            u2(&mut bytes, interface);
+        if self.flags == access::MODULE
+            && (!self.interfaces.is_empty() || !self.fields.is_empty() || !self.methods.is_empty())
+        {
+            return Err("module-info cannot declare interfaces, fields or methods".into());
         }
-        self.fields.write(&mut bytes)?;
-        self.methods.write(&mut bytes)?;
-        self.attributes.write(&mut bytes)?;
-        Ok(bytes)
+        let pool = &mut self.pool;
+        let mut data = Vec::new();
+        let out = &mut data;
+        u2(out, self.flags);
+        u2(out, pool.class(&self.name));
+        u2(out, self.parent.as_ref().map_or(0, |name| pool.class(name)));
+        write_classes(out, pool, &self.interfaces, "too many interfaces")?;
+        u2(out, count(self.fields.len(), "too many fields")?);
+        for field in self.fields {
+            code::types::field(&field.component.descriptor, field.value.as_ref())
+                .map_err(|error| Error::Invalid(format!("{}: {error}", field.component.name)))?;
+            u2(out, field.flags);
+            field.component.write(out, pool, field.value.as_ref())?;
+        }
+        u2(out, count(self.methods.len(), "too many methods")?);
+        for method in self.methods {
+            method.write(out, pool)?;
+        }
+
+        let start = out.len();
+        u2(out, 0);
+        let mut attributes = self.annotations.count();
+        if let Some(signature) = self.signature {
+            write_signature(out, pool, &signature);
+            attributes += 1;
+        }
+        if let Some(source) = self.source {
+            annotations::attribute(out, pool, "SourceFile", |out, pool| {
+                u2(out, pool.utf8(&source));
+                Ok(())
+            })?;
+            attributes += 1;
+        }
+        self.annotations.write(out, pool)?;
+        if let Some(enclosing) = self.enclosing {
+            annotations::attribute(out, pool, "EnclosingMethod", |out, pool| {
+                u2(out, pool.class(&enclosing.owner));
+                u2(
+                    out,
+                    enclosing
+                        .method
+                        .map_or(0, |(name, desc)| pool.name_and_type(&name, &desc)),
+                );
+                Ok(())
+            })?;
+            attributes += 1;
+        }
+        if let Some(module) = self.module {
+            annotations::attribute(out, pool, "Module", |out, pool| {
+                for word in module.encode(pool)? {
+                    u2(out, word);
+                }
+                Ok(())
+            })?;
+            attributes += 1;
+        }
+        if let Some(nest) = &self.nest {
+            nest.write_host(out, pool, &self.name)?;
+            attributes += 1;
+        }
+        if let Some(components) = self.record {
+            annotations::attribute(out, pool, "Record", |out, pool| {
+                u2(out, count(components.len(), "too many record components")?);
+                for component in components {
+                    component.write(out, pool, None)?;
+                }
+                Ok(())
+            })?;
+            attributes += 1;
+        }
+        if !self.permitted.is_empty() {
+            annotations::attribute(out, pool, "PermittedSubclasses", |out, pool| {
+                write_classes(out, pool, &self.permitted, "too many permitted subclasses")
+            })?;
+            attributes += 1;
+        }
+        let words = pool.take_bootstraps();
+        if !words.is_empty() {
+            annotations::attribute(out, pool, "BootstrapMethods", |out, _| {
+                for word in words {
+                    u2(out, word);
+                }
+                Ok(())
+            })?;
+            attributes += 1;
+        }
+        attributes += inner::write(out, pool, self.nest, resolve)?;
+        out[start..start + 2].copy_from_slice(&attributes.to_be_bytes());
+        serialize(self.pool, data)
+    }
+}
+
+fn serialize(pool: Pool, data: Vec<u8>) -> Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(10 + pool.byte_len() + data.len());
+    u4(&mut bytes, 0xcafe_babe);
+    u2(&mut bytes, 0);
+    u2(&mut bytes, 69);
+    pool.write(&mut bytes)?;
+    bytes.extend(data);
+    Ok(bytes)
+}
+
+fn write_classes(
+    out: &mut Vec<u8>,
+    pool: &mut Pool,
+    names: &[String],
+    limit: &'static str,
+) -> Result<()> {
+    u2(out, count(names.len(), limit)?);
+    for name in names {
+        u2(out, pool.class(name));
+    }
+    Ok(())
+}
+
+impl Component {
+    fn new(
+        name: &str,
+        descriptor: &str,
+        signature: Option<&str>,
+        annotations: Option<&Annotations>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            descriptor: descriptor.into(),
+            signature: signature.map(String::from),
+            annotations: annotations.map(|a| Box::new(a.clone())),
+        }
+    }
+    fn write(self, out: &mut Vec<u8>, pool: &mut Pool, value: Option<&Constant>) -> Result<()> {
+        u2(out, pool.utf8(&self.name));
+        u2(out, pool.descriptor(&self.descriptor));
+        u2(
+            out,
+            u16::from(value.is_some())
+                + u16::from(self.signature.is_some())
+                + self.annotations.as_deref().map_or(0, Annotations::count),
+        );
+        if let Some(value) = value {
+            u2(out, pool.utf8("ConstantValue"));
+            u4(out, 2);
+            u2(out, pool.constant(value));
+        }
+        if let Some(annotations) = self.annotations {
+            annotations.write_member(out, pool, self.signature.as_deref())?;
+        } else if let Some(signature) = self.signature {
+            write_signature(out, pool, &signature);
+        }
+        Ok(())
+    }
+}
+
+impl MethodInfo {
+    fn write(self, out: &mut Vec<u8>, pool: &mut Pool) -> Result<()> {
+        u2(out, self.flags);
+        u2(out, pool.utf8(&self.name));
+        u2(out, pool.descriptor(&self.descriptor));
+        u2(
+            out,
+            u16::from(self.code.is_some())
+                + u16::from(!self.exceptions.is_empty())
+                + u16::from(self.metadata.signature.is_some())
+                + u16::from(!self.metadata.method_parameters.is_empty())
+                + self.metadata.count(),
+        );
+        if let Some(code) = self.code {
+            code.write(pool, out)
+                .map_err(|error| error.in_method(&self.name, &self.descriptor))?;
+        }
+        if !self.exceptions.is_empty() {
+            annotations::attribute(out, pool, "Exceptions", |out, pool| {
+                write_classes(out, pool, &self.exceptions, "too many declared exceptions")
+            })?;
+        }
+        self.metadata.write(out, pool)
+    }
+}
+
+impl Nest {
+    fn write_host(&self, out: &mut Vec<u8>, pool: &mut Pool, class: &str) -> Result<()> {
+        if self.host == class {
+            annotations::attribute(out, pool, "NestMembers", |out, pool| {
+                u2(out, count(self.members.len(), "too many nested types")?);
+                for (name, ..) in &self.members {
+                    u2(out, pool.class(name));
+                }
+                Ok(())
+            })
+        } else {
+            annotations::attribute(out, pool, "NestHost", |out, pool| {
+                u2(out, pool.class(&self.host));
+                Ok(())
+            })
+        }
     }
 }
 
@@ -486,4 +568,22 @@ fn write_signature(out: &mut Vec<u8>, pool: &mut Pool, signature: &str) {
     u2(out, pool.utf8("Signature"));
     u4(out, 2);
     u2(out, pool.utf8(signature));
+}
+
+impl Class {
+    /// Record constructors are entered before other methods. An implicit
+    /// canonical constructor is generated first but entered after every
+    /// source constructor. Reorder prepared methods so their instruction
+    /// constants keep generation order.
+    pub fn order_record_constructors(&mut self, implicit: bool) {
+        self.methods.sort_by_key(|method| method.name != "<init>");
+        if implicit {
+            let constructors = self
+                .methods
+                .partition_point(|method| method.name == "<init>");
+            if constructors > 1 {
+                self.methods[..constructors].rotate_left(1);
+            }
+        }
+    }
 }

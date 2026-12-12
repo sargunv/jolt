@@ -1,5 +1,33 @@
+/*
+ * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! Java numeric promotion, comparisons, short-circuiting and conversions.
-use jolt_classfile::{Code, Condition as C, Invoke, Kind, Op};
+use jolt_classfile::{BootstrapArg, Code, Condition as C, Invoke, Kind, Op};
+use jolt_classpath::Constant;
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
 use std::borrow::Cow;
@@ -194,16 +222,31 @@ impl<'s> Body<'s, '_, '_> {
     pub(super) fn binary(&mut self, b: j::BinaryExpression<'s>) -> Result<Ty> {
         let at = b.syntax();
         let op = &*j::lexical_text(b.operator().at(at)?);
-        let mut l = b.left().at(at)?;
-        let r = b.right().at(at)?;
         if matches!(op, "&&" | "||") {
             return self.boolean_value(j::Expression::BinaryExpression(b));
         }
-        // Evaluate the left spine iteratively, retaining Java's promotion
-        // and evaluation order at each operator. Stop at a constant prefix
-        // so a folded String still has the required interned identity.
+        let (ty, value) = self.binary_chain(b, true)?;
+        value.load(&mut self.code);
+        Ok(ty)
+    }
+
+    pub(super) fn binary_left(&mut self, b: j::BinaryExpression<'s>) -> Result<Ty> {
+        let (ty, value) = self.binary_chain(b, false)?;
+        value.load(&mut self.code);
+        Ok(ty)
+    }
+
+    fn binary_chain(
+        &mut self,
+        b: j::BinaryExpression<'s>,
+        include_root: bool,
+    ) -> Result<(Ty, Pending)> {
+        let at = b.syntax();
+        let mut l = b.left().at(at)?;
+        // Evaluate the left spine iteratively. The constant prefix retains
+        // its interned identity until we know the enclosing operation.
         let mut spine = Vec::new();
-        while let j::Expression::BinaryExpression(inner) = l {
+        while let j::Expression::BinaryExpression(inner) = unparenthesized(l)? {
             let op = j::lexical_text(inner.operator().at(at)?);
             if matches!(op.as_ref(), "&&" | "||") {
                 break;
@@ -211,19 +254,191 @@ impl<'s> Body<'s, '_, '_> {
             spine.push(inner);
             l = inner.left().at(at)?;
         }
-        let mut left = if let Some((ty, value)) = crate::constants::prefix(self, l, &mut spine)? {
-            self.code.constant(crate::literals::constant(&value));
-            ty
+        let prefix =
+            if spine.is_empty() && include_root && j::lexical_text(b.operator().at(at)?) == "+" {
+                crate::constants::expression(self, l)?
+            } else {
+                crate::constants::prefix(self, l, &mut spine)?
+            };
+        let (mut left, mut value) = if let Some((ty, value)) = prefix {
+            (ty, Pending::Constant(value))
+        } else if crate::body::null_arm(l) {
+            (Ty::Null, Pending::Null)
         } else {
-            self.expr(l)?
+            (self.expr(l)?, Pending::Stack)
         };
-        for inner in spine.into_iter().rev() {
+        for inner in spine.into_iter().rev().chain(include_root.then_some(b)) {
+            let at = inner.syntax();
             let op = j::lexical_text(inner.operator().at(at)?);
-            let (right, fragment) = self.fragment(inner.right().at(at)?)?;
-            left = self.combine(&left, &op, &right, fragment, inner.syntax())?;
+            if op == "+" {
+                (left, value) = self.add(&left, value, inner.right().at(at)?, at)?;
+            } else {
+                value.load(&mut self.code);
+                left = self.binary_value(&left, &op, inner)?;
+                value = Pending::Stack;
+            }
         }
-        let (right, fragment) = self.fragment(r)?;
-        self.combine(&left, op, &right, fragment, at)
+        Ok((left, value))
+    }
+
+    /// The assignment target is already duplicated and loaded by the caller.
+    pub(super) fn add_assign(
+        &mut self,
+        left: &Ty,
+        rhs: j::Expression<'s>,
+        at: Node<'_>,
+    ) -> Result<Ty> {
+        let (ty, value) = self.add(left, Pending::Stack, rhs, at)?;
+        value.load(&mut self.code);
+        Ok(ty)
+    }
+
+    fn add(
+        &mut self,
+        left: &Ty,
+        value: Pending,
+        rhs: j::Expression<'s>,
+        at: Node<'_>,
+    ) -> Result<(Ty, Pending)> {
+        // A parenthesized addition can be numeric or a nested string
+        // concatenation. Only the latter contributes its individual terms.
+        let rhs = unparenthesized(rhs)?;
+        let (right, right_value, mut fragment) = if let j::Expression::BinaryExpression(b) = rhs
+            && j::lexical_text(b.operator().at(at)?) == "+"
+            && crate::constants::expression(self, rhs)?.is_none()
+        {
+            let outer = std::mem::take(&mut self.code);
+            let (ty, pending) =
+                self.nested_expression(rhs.syntax(), |body| body.binary_chain(b, true))?;
+            (ty, pending, std::mem::replace(&mut self.code, outer))
+        } else {
+            let (ty, fragment) = self.fragment(rhs)?;
+            let pending = if is_string(left) || is_string(&ty) {
+                if crate::body::null_arm(rhs) {
+                    Pending::Null
+                } else if let Some((_, value)) = crate::constants::expression(self, rhs)? {
+                    Pending::Constant(value)
+                } else {
+                    Pending::Stack
+                }
+            } else {
+                Pending::Stack
+            };
+            (ty, pending, fragment)
+        };
+        if !is_string(left) && !is_string(&right) {
+            value.load(&mut self.code);
+            right_value.load(&mut fragment);
+            return Ok((
+                self.combine(left, "+", &right, fragment, at)?,
+                Pending::Stack,
+            ));
+        }
+        if left == &Ty::Void || right == Ty::Void {
+            return Err(error(at, "void in string concatenation"));
+        }
+        let mut args = if let Pending::Concat(args) = value {
+            args
+        } else {
+            let mut args = Vec::with_capacity(2);
+            value.collect(&mut args, left, Code::new(), at)?;
+            args
+        };
+        right_value.collect(&mut args, &right, fragment, at)?;
+        Ok((Ty::string(), Pending::Concat(args)))
+    }
+
+    fn binary_value(&mut self, left: &Ty, op: &str, b: j::BinaryExpression<'s>) -> Result<Ty> {
+        if comparison(op) {
+            let condition = self.compare(left, op, b)?;
+            // CondItem.load branches to false and falls through to true.
+            let no = self.code.label();
+            let done = self.code.label();
+            self.code.jump(!condition, no);
+            self.code.int(1);
+            self.code.goto(done);
+            self.code.bind(no);
+            self.code.int(0);
+            self.code.bind(done);
+            return Ok(Ty::Boolean);
+        }
+        let at = b.syntax();
+        let (right, fragment) = self.fragment(b.right().at(at)?)?;
+        self.combine(left, op, &right, fragment, at)
+    }
+
+    /// Gen.completeBinop leaves a comparison as a pending branch. Only a
+    /// use as a value needs to materialize the two boolean constants.
+    pub(super) fn compare(&mut self, l: &Ty, op: &str, b: j::BinaryExpression<'s>) -> Result<C> {
+        let at = b.syntax();
+        let rhs = b.right().at(at)?;
+        let eq = matches!(op, "==" | "!=");
+        if eq && l.kind() == Kind::Ref && crate::body::null_arm(rhs) {
+            self.symbols.check_cast(l, &Ty::Null, at)?;
+            return Ok(if op == "==" { C::Null } else { C::NonNull });
+        }
+        let (unary, binary) = match op {
+            "==" => (C::Eq, C::IntEq),
+            "!=" => (C::Ne, C::IntNe),
+            "<" => (C::Lt, C::IntLt),
+            ">" => (C::Gt, C::IntGt),
+            "<=" => (C::Le, C::IntLe),
+            _ => (C::Ge, C::IntGe),
+        };
+        let (r, mut fragment) = if let Some((ty, value)) = crate::constants::expression(self, rhs)?
+        {
+            let plain = l.primitive().unwrap_or_else(|| l.clone());
+            if plain.kind() == Kind::Int
+                && matches!(value, jolt_classpath::Constant::Integer(0))
+                && ((plain.numeric() && ty.numeric())
+                    || (eq && plain == Ty::Boolean && ty == Ty::Boolean))
+            {
+                l.unbox(&mut self.code);
+                return Ok(unary);
+            }
+            let mut code = Code::new();
+            code.constant(crate::literals::constant(&value));
+            (ty, code)
+        } else {
+            self.fragment(rhs)?
+        };
+        if eq && l.kind() == Kind::Ref && r.kind() == Kind::Ref {
+            let left = self.cast_bound(l, at)?;
+            let right = self.cast_bound(&r, at)?;
+            self.symbols.check_cast(&left, &right, at)?;
+            self.code.append(fragment);
+            return Ok(if op == "==" { C::RefEq } else { C::RefNe });
+        }
+        let l = l.unbox(&mut self.code);
+        let r = r.unbox(&mut fragment);
+        let ty = if eq && l == Ty::Boolean && r == l {
+            Ty::Boolean
+        } else {
+            l.promote(&r, at)?
+        };
+        l.convert(&ty, &mut self.code);
+        self.code.append(fragment);
+        r.convert(&ty, &mut self.code);
+        let lower = matches!(op, "<" | "<=");
+        self.code.emit(match ty {
+            Ty::Double => {
+                if lower {
+                    Op::DCmpG
+                } else {
+                    Op::DCmpL
+                }
+            }
+            Ty::Float => {
+                if lower {
+                    Op::FCmpG
+                } else {
+                    Op::FCmpL
+                }
+            }
+            Ty::Long => Op::LCmp,
+            _ => return Ok(binary),
+        });
+        Ok(unary)
     }
 
     pub(super) fn combine(
@@ -234,38 +449,6 @@ impl<'s> Body<'s, '_, '_> {
         fragment: Code,
         at: Node<'_>,
     ) -> Result<Ty> {
-        if op == "+"
-            && (matches!(l,Ty::Class(s) if s=="java/lang/String")
-                || matches!(r,Ty::Class(s) if s=="java/lang/String"))
-        {
-            if *l == Ty::Void || *r == Ty::Void {
-                return Err(error(at, "void in string concatenation"));
-            }
-            // Convert a mutable reference before evaluating the right
-            // operand, which may change it (JLS §15.18.1).
-            let left = if l.kind() == Kind::Ref && *l != Ty::string() {
-                self.code.invoke(
-                    Invoke::Static,
-                    "java/lang/String",
-                    "valueOf",
-                    "(Ljava/lang/Object;)Ljava/lang/String;",
-                );
-                Ty::string().descriptor()
-            } else {
-                l.descriptor()
-            };
-            self.code.append(fragment);
-            self.code.concat(&left, &r.descriptor());
-            return Ok(Ty::string());
-        }
-        if matches!(op, "==" | "!=") && l.kind() == Kind::Ref && r.kind() == Kind::Ref {
-            let left = self.cast_bound(l, at)?;
-            let right = self.cast_bound(r, at)?;
-            self.symbols.check_cast(&left, &right, at)?;
-            self.code.append(fragment);
-            self.boolean(if op == "==" { C::RefEq } else { C::RefNe });
-            return Ok(Ty::Boolean);
-        }
         let mut fragment = fragment;
         let l = &l.unbox(&mut self.code);
         let r = &r.unbox(&mut fragment);
@@ -279,7 +462,7 @@ impl<'s> Body<'s, '_, '_> {
             self.code.emit(arithmetic(&ty, op, at)?);
             return Ok(ty);
         }
-        let ty = if l == &Ty::Boolean && r == l && matches!(op, "==" | "!=" | "&" | "|" | "^") {
+        let ty = if l == &Ty::Boolean && r == l && matches!(op, "&" | "|" | "^") {
             Ty::Boolean
         } else {
             l.promote(r, at)?
@@ -287,42 +470,126 @@ impl<'s> Body<'s, '_, '_> {
         l.convert(&ty, &mut self.code);
         self.code.append(fragment);
         r.convert(&ty, &mut self.code);
-        if matches!(op, "==" | "!=" | "<" | ">" | "<=" | ">=") {
-            let lower = matches!(op, "<" | "<=");
-            match ty {
-                Ty::Double => self.code.emit(if lower { Op::DCmpG } else { Op::DCmpL }),
-                Ty::Float => self.code.emit(if lower { Op::FCmpG } else { Op::FCmpL }),
-                Ty::Long => self.code.emit(Op::LCmp),
-                _ => (),
-            }
-            let (unary, binary) = match op {
-                "==" => (C::Eq, C::IntEq),
-                "!=" => (C::Ne, C::IntNe),
-                "<" => (C::Lt, C::IntLt),
-                ">" => (C::Gt, C::IntGt),
-                "<=" => (C::Le, C::IntLe),
-                _ => (C::Ge, C::IntGe),
-            };
-            self.boolean(if ty.kind() == Kind::Int {
-                binary
-            } else {
-                unary
-            });
-            return Ok(Ty::Boolean);
-        }
         self.code.emit(arithmetic(&ty, op, at)?);
         Ok(ty)
     }
+}
 
-    fn boolean(&mut self, condition: C) {
-        let yes = self.code.label();
-        let done = self.code.label();
-        self.code.jump(condition, yes);
-        self.code.int(0);
-        self.code.goto(done);
-        self.code.bind(yes);
-        self.code.int(1);
-        self.code.bind(done);
+pub(super) fn comparison(op: &str) -> bool {
+    matches!(op, "==" | "!=" | "<" | ">" | "<=" | ">=")
+}
+
+fn is_string(ty: &Ty) -> bool {
+    matches!(ty, Ty::Class(name) if name == "java/lang/String")
+}
+
+fn unparenthesized(mut expr: j::Expression<'_>) -> Result<j::Expression<'_>> {
+    while let j::Expression::ParenthesizedExpression(p) = expr {
+        expr = p.expression().at(p.syntax())?;
+    }
+    Ok(expr)
+}
+
+/// The leftmost dynamic operand is already on the stack. Defer constants
+/// and string additions until their enclosing operator is known.
+enum Pending {
+    Stack,
+    Null,
+    Constant(Constant),
+    Concat(Vec<Argument>),
+}
+
+impl Pending {
+    fn load(self, code: &mut Code) {
+        match self {
+            Self::Stack => (),
+            Self::Null => code.emit(Op::AConstNull),
+            Self::Constant(c) => code.constant(crate::literals::constant(&c)),
+            Self::Concat(args) => emit_concat(code, args),
+        }
+    }
+
+    fn collect(
+        self,
+        args: &mut Vec<Argument>,
+        ty: &Ty,
+        fragment: Code,
+        at: Node<'_>,
+    ) -> Result<()> {
+        let text = match self {
+            Self::Stack => None,
+            Self::Null => Some("null".encode_utf16().collect()),
+            Self::Constant(c) => Some(crate::constants::text((ty.clone(), c)).at(at)?),
+            Self::Concat(mut nested) => {
+                // A grouped RHS was lowered in its own fragment. Its
+                // leftmost value belongs just before the remaining terms.
+                nested[0].fragment = fragment;
+                args.extend(nested);
+                return Ok(());
+            }
+        };
+        args.push(Argument {
+            ty: ty.clone(),
+            text,
+            fragment,
+        });
+        Ok(())
+    }
+}
+
+struct Argument {
+    ty: Ty,
+    text: Option<Vec<u16>>,
+    fragment: Code,
+}
+
+/// javac StringConcat.IndyConstants. Split by source operand width before
+/// extracting constants, including empty strings, into the UTF-16 recipe.
+fn emit_concat(code: &mut Code, args: Vec<Argument>) {
+    let mut args = args.into_iter().peekable();
+    let mut chunks = 0;
+    while args.peek().is_some() {
+        let mut slots = 0;
+        let mut parameters = String::new();
+        let mut recipe = Vec::new();
+        let mut constants = Vec::new();
+        while let Some(arg) = args.next_if(|arg| slots + 1 + usize::from(arg.ty.wide()) < 200) {
+            slots += 1 + usize::from(arg.ty.wide());
+            if let Some(text) = arg.text {
+                if text.iter().any(|unit| matches!(unit, 1 | 2)) {
+                    recipe.push(2);
+                    constants.push(BootstrapArg::Utf16(text));
+                } else {
+                    recipe.extend(text);
+                }
+                continue;
+            }
+            code.append(arg.fragment);
+            // Convert mutable references before the next operand can
+            // change them (JLS §15.18.1). Wrapper values can stay boxed.
+            recipe.push(1);
+            let ty = arg.ty;
+            if ty.kind() == Kind::Ref && !is_string(&ty) && ty.primitive().is_none() {
+                code.invoke(
+                    Invoke::Static,
+                    "java/lang/String",
+                    "valueOf",
+                    "(Ljava/lang/Object;)Ljava/lang/String;",
+                );
+                parameters.push_str("Ljava/lang/String;");
+            } else {
+                parameters.push_str(&ty.descriptor());
+            }
+        }
+        code.concat(&parameters, recipe, constants);
+        chunks += 1;
+    }
+    if chunks > 1 {
+        code.concat(
+            &"Ljava/lang/String;".repeat(chunks),
+            vec![1; chunks],
+            Vec::new(),
+        );
     }
 }
 

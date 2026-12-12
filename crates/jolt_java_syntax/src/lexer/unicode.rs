@@ -5,7 +5,7 @@
 
 use std::{borrow::Cow, ops::Range};
 
-use jolt_syntax::{Diagnostic, SyntaxToken, TextRange, TextSize};
+use jolt_syntax::{Diagnostic, Expected, SyntaxToken, TextRange, TextSize};
 
 use super::JavaLexDiagnosticCode;
 
@@ -84,6 +84,9 @@ impl NormalizedJavaSource<'_> {
     pub(crate) fn remap_diagnostics(&self, diagnostics: &mut [Diagnostic]) {
         for diagnostic in diagnostics {
             diagnostic.range = self.raw_range(diagnostic.range);
+            if let Some(Expected::Token { offset, .. }) = &mut diagnostic.expected {
+                *offset = TextSize::new(self.raw_offset(offset.get()));
+            }
         }
     }
 

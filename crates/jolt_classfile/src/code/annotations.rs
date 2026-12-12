@@ -77,8 +77,9 @@ impl Code {
         }
     }
 
-    /// Close the lexical ranges of the locals allocated in this scope.
-    /// Unclosed locals extend to the end of the method.
+    /// Close type annotation ranges for the locals allocated in this scope.
+    /// Unclosed ranges extend to the end of the method. Stack maps track
+    /// the lifetime of each individual slot through [`Self::release_local`].
     pub fn end_locals(&mut self, first_slot: u16) {
         if let Some(sites) = self.sites.as_mut() {
             while sites
@@ -105,77 +106,6 @@ impl Code {
         let sites = self.sites.get_or_insert_with(Box::default);
         sites.entries.append(&mut other.entries);
         sites.open.append(&mut other.open);
-    }
-
-    pub(super) fn write_annotations(
-        &self,
-        out: &mut Vec<u8>,
-        pool: &mut Pool,
-        flow: &Flow<'_>,
-        offsets: &[u16],
-    ) -> Result<u16> {
-        let Some(sites) = &self.sites else {
-            return Ok(0);
-        };
-        let entries = sites.entries.iter().map(|(l, t)| (*l, t)).chain(
-            sites
-                .open
-                .iter()
-                .map(|(_, t)| (Location::ScopeEnd(self.insns.len()), t)),
-        );
-        let mut locals = Vec::new();
-        for (location, t) in entries.clone() {
-            if let (Location::ScopeEnd(i), Target::Local(slot) | Target::Resource(slot)) =
-                (location, t.target)
-            {
-                let slot = usize::from(slot);
-                if locals.len() <= slot {
-                    locals.resize_with(slot + 1, Ranges::default);
-                }
-                locals[slot].limit = offsets[i];
-            }
-        }
-        if !locals.is_empty() {
-            self.ranges(&mut locals, flow, offsets);
-        }
-        let mut exceptions = vec![None; self.catches.len()];
-        let mut next = 0;
-        for handler in &flow.handlers {
-            if offsets[handler.start] != offsets[handler.end] {
-                exceptions[handler.source] = Some(count(next, "too many catch annotations")?);
-                next += 1;
-            }
-        }
-        let mut result = Vec::with_capacity(sites.entries.len() + sites.open.len());
-        for (location, t) in entries {
-            let pos = match location {
-                Location::Instruction(i) => {
-                    let next = offsets.get(i + 1).ok_or("missing annotated instruction")?;
-                    if offsets[i] == *next {
-                        continue;
-                    }
-                    Position::Instruction(offsets[i])
-                }
-                Location::Handler(i) => {
-                    let Some(index) = exceptions.get(i).ok_or("missing annotated catch")? else {
-                        continue;
-                    };
-                    Position::Handler(*index)
-                }
-                Location::ScopeEnd(_) => {
-                    let (Target::Local(slot) | Target::Resource(slot)) = t.target else {
-                        return Err("invalid local variable annotation".into());
-                    };
-                    let ranges = &locals[usize::from(slot)].spans;
-                    if ranges.is_empty() {
-                        continue;
-                    }
-                    Position::Ranges(ranges)
-                }
-            };
-            result.push((t, pos));
-        }
-        crate::annotations::write_types(out, pool, &result.into_iter())
     }
 
     /// Within a basic block, a store initializes its slot until the next
@@ -205,6 +135,100 @@ impl Code {
                 ranges.extend(offsets[i + 1], end);
             }
         }
+    }
+}
+
+enum Resolved {
+    Instruction(u16),
+    Handler(u16),
+    Local(u16),
+}
+
+pub(super) struct CodeAnnotations {
+    entries: Vec<(Resolved, TypeAnnotation)>,
+    locals: Vec<Ranges>,
+}
+
+impl CodeAnnotations {
+    pub(super) fn write(&self, out: &mut Vec<u8>, pool: &mut Pool) -> Result<u16> {
+        let entries = self.entries.iter().map(|(site, annotation)| {
+            let position = match *site {
+                Resolved::Instruction(pc) => Position::Instruction(pc),
+                Resolved::Handler(index) => Position::Handler(index),
+                Resolved::Local(slot) => Position::Ranges(&self.locals[usize::from(slot)].spans),
+            };
+            (annotation, position)
+        });
+        crate::annotations::write_types(out, pool, &entries)
+    }
+}
+
+impl Sites {
+    pub(super) fn resolve(
+        mut self,
+        code: &Code,
+        flow: &Flow<'_>,
+        offsets: &[u16],
+    ) -> Result<CodeAnnotations> {
+        let end = Location::ScopeEnd(code.insns.len());
+        self.entries
+            .extend(self.open.into_iter().map(|(_, t)| (end, t)));
+        let mut locals = Vec::new();
+        for (location, t) in &self.entries {
+            if let (Location::ScopeEnd(i), Target::Local(slot) | Target::Resource(slot)) =
+                (location, t.target)
+            {
+                let slot = usize::from(slot);
+                if locals.len() <= slot {
+                    locals.resize_with(slot + 1, Ranges::default);
+                }
+                locals[slot].limit = offsets[*i];
+            }
+        }
+        if !locals.is_empty() {
+            code.ranges(&mut locals, flow, offsets);
+        }
+        let mut exceptions = vec![None; code.catches.len()];
+        let mut next = 0;
+        for handler in &flow.handlers {
+            if offsets[handler.start] != offsets[handler.end] {
+                exceptions[handler.source] = Some(count(next, "too many catch annotations")?);
+                next += 1;
+            }
+        }
+        let mut result = Vec::with_capacity(self.entries.len());
+        for (location, t) in self.entries {
+            let pos = match location {
+                Location::Instruction(i) => {
+                    let next = offsets.get(i + 1).ok_or("missing annotated instruction")?;
+                    if offsets[i] == *next {
+                        continue;
+                    }
+                    Resolved::Instruction(offsets[i])
+                }
+                Location::Handler(i) => {
+                    let Some(index) = exceptions.get(i).ok_or("missing annotated catch")? else {
+                        continue;
+                    };
+                    Resolved::Handler(*index)
+                }
+                Location::ScopeEnd(_) => {
+                    let (Target::Local(slot) | Target::Resource(slot)) = t.target else {
+                        return Err("invalid local variable annotation".into());
+                    };
+                    let ranges = &locals[usize::from(slot)].spans;
+                    if ranges.is_empty() {
+                        continue;
+                    }
+                    Resolved::Local(slot)
+                }
+            };
+            result.push((pos, t));
+        }
+        Ok(CodeAnnotations {
+            entries: result,
+            locals,
+        })
     }
 }
 

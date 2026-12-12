@@ -43,6 +43,11 @@ the output directory untouched. Existing class files remain there, so use a
 clean directory when checking a build. An I/O failure during writing can leave
 partial output.
 
+`--draw-diagnostics` renders supported errors with javac diagnostic keys,
+arguments and source positions. An error without a mapped key retains its Jolt
+message. The compiler stops at the first error and lacks javac's warning and
+note reporting.
+
 ## Compile a library and its client
 
 The
@@ -211,16 +216,22 @@ readability and exports.
    conversions. Named transfers to an enclosing statement run intervening
    cleanup code. Generic signatures describe source types. Descriptors describe
    the types used at JVM linkage.
-5. **Assemble.** `jolt_classfile` owns each constant pool and encodes modified
-   UTF-8, including isolated surrogate code units. The pool indexes strings by
-   offset and length in its encoded bytes, so equal strings share one entry even
-   when one came from UTF-16. It resolves branch targets, propagates stack and
-   local types through the control flow graph, and writes stack maps, exception
-   tables and class metadata. The CLI starts writing only after every class has
-   assembled successfully. Batches of at least 32 class files use up to four
-   writers. Each creates files exclusively. If an output already exists, the
-   workers finish before the CLI writes the batch in order. This serializes
-   writes through aliases on case-insensitive filesystems.
+5. **Generate method code.** `jolt_classfile` propagates stack and local types
+   through each method, resolves branch targets and encodes the instructions. A
+   comparison can branch directly or produce a boolean value. The constant pool
+   assigns an index on first reference, then processes that entry's dependencies
+   in FIFO order. Equal strings share one entry in modified UTF-8, including
+   isolated UTF-16 surrogates.
+6. **Write class files.** The writer enters class headers, fields, methods and
+   attributes after instruction references. It writes compressed stack maps and
+   line numbers with the corresponding method. Generation order and declaration
+   order can differ. For example, the implicit canonical constructor of a record
+   generates code first, while source constructors precede it in the class file.
+   The CLI starts writing only after every class has assembled successfully.
+   Batches of at least 32 class files use up to four writers. Each creates files
+   exclusively. If an output already exists, the workers finish before the CLI
+   writes the batch in order. This serializes writes through aliases on
+   case-insensitive filesystems.
 
 ## Coverage and limits
 
@@ -376,6 +387,14 @@ incomplete for overlapping patterns and generic sealed hierarchies. Very deep
 expressions can reach an explicit nesting limit. There is no fallback compiler.
 
 ## Verification and measurement
+
+The port targets the javac sources in the pinned Zulu 25.0.3+9 JDK.
+`mise run compiler:parity` compiles each selected case with javac twice, then
+with Jolt. Both runs must reproduce every output path, file byte, exit status
+and diagnostic stream. The reports under `target/compiler-parity/` include raw
+output, input hashes and a decoded diff for the first changed class. This checks
+javac compatibility on a limited sample. It cannot establish Java language
+conformance.
 
 `mise run compiler:oracle --suite local` runs the local differential suite. The
 harness compiles the same sources with the pinned javac and with Jolt in

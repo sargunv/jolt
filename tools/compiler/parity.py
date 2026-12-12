@@ -1,0 +1,464 @@
+#!/usr/bin/env python3
+"""Require byte-for-byte javac 25.0.3 outputs, including diagnostics."""
+
+import argparse
+import difflib
+import hashlib
+import json
+import os
+import platform
+import re
+import subprocess
+import tempfile
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from fnmatch import fnmatchcase
+from pathlib import Path
+from zipfile import ZipFile
+
+import oracle
+from cases import ROOT, Case, basics, generated
+from langtools_inputs import SHA256, TAG, URL, digest, extract, inventory
+from parity_cases import extended, parity
+
+RELEASE = {
+    "IMPLEMENTOR": "Azul Systems, Inc.",
+    "IMPLEMENTOR_VERSION": "Zulu25.34+17-CA",
+    "JAVA_RUNTIME_VERSION": "25.0.3+9-LTS",
+    "JAVA_VERSION": "25.0.3",
+    "SOURCE": ".:git:a6c8c3aa940a",
+}
+COMPILER_SHA256 = (
+    "ea09acb03877303a59a8bf1603c0f1c99b71d770b2f503a502ca3730f29f233a"
+)
+DIAGNOSTIC = re.compile(
+    r"^(?:(.+?):(\d+):(\d+): |- )(compiler\.(?:err|warn|note)\.[\w.-]+)(?:: (.*))?$"
+)
+
+
+def pinned_jdk():
+    home = Path(os.environ["JAVA_HOME"])
+    release = dict(
+        re.findall(
+            r'^([A-Z_]+)="(.*)"$',
+            (home / "release").read_text(encoding="utf-8"),
+            re.MULTILINE,
+        )
+    )
+    for key, expected in RELEASE.items():
+        if release.get(key) != expected:
+            raise ValueError(
+                f"expected {key}={expected}, got {release.get(key)}"
+            )
+    # Exclude ZIP timestamps, compression, directory entries and other modules.
+    sources = hashlib.sha256()
+    with ZipFile(home / "lib/src.zip") as archive:
+        names = sorted(
+            entry.filename
+            for entry in archive.infolist()
+            if entry.filename.startswith("jdk.compiler/") and not entry.is_dir()
+        )
+        for name in names:
+            sources.update(name.encode() + b"\0")
+            sources.update(hashlib.sha256(archive.read(name)).digest())
+    if sources.hexdigest() != COMPILER_SHA256:
+        raise ValueError(
+            f"unexpected jdk.compiler source SHA-256: {sources.hexdigest()}"
+        )
+    version = oracle.run(["javac", "-version"]).stdout.decode().strip()
+    if version != "javac " + RELEASE["JAVA_VERSION"]:
+        raise ValueError(f"unexpected javac version: {version}")
+    suffix = ".exe" if os.name == "nt" else ""
+    tools = [
+        f"bin/{tool}{suffix}" for tool in ("java", "javac", "javap", "jar")
+    ]
+    return {
+        "home": str(home),
+        "release": release,
+        "version": version,
+        "sha256": {
+            name: digest(home / name)
+            for name in ["release", "lib/modules", *tools]
+        },
+        "jdk.compiler": {
+            "entries": len(names),
+            "sha256": sources.hexdigest(),
+            "algorithm": "SHA256 of sorted jdk.compiler/ files: UTF-8 ZIP name, NUL, raw SHA256 of bytes",
+        },
+    }
+
+
+def manifest(root):
+    paths = {}
+    # Path.rglob suppresses I/O errors. An unreadable directory must fail.
+    stack = [root]
+    while stack:
+        file = stack.pop()
+        if file.is_symlink():
+            raise ValueError(f"unexpected symbolic link: {file}")
+        if file.is_dir():
+            stack.extend(file.iterdir())
+        elif file.is_file():
+            paths[file.relative_to(root).as_posix()] = digest(file)
+        else:
+            raise ValueError(f"unexpected path: {file}")
+    return dict(sorted(paths.items()))
+
+
+def dependencies(search_path):
+    result = []
+    if not search_path:
+        return result
+    for name in str(search_path).split(os.pathsep):
+        path = Path(name)
+        result.append(
+            {
+                "path": name,
+                "sha256": manifest(path) if path.is_dir() else digest(path),
+            }
+        )
+    return result
+
+
+def diagnostics(data):
+    # An index for inspection. Even unrecognized lines count in the byte check.
+    for line in data.decode("utf-8", errors="replace").splitlines():
+        if match := DIAGNOSTIC.fullmatch(line):
+            file, row, column, key, args = match.groups()
+            yield {
+                "file": file,
+                "line": int(row) if row else None,
+                "column": int(column) if column else None,
+                "key": key,
+                "arguments": args,
+            }
+
+
+def compile_once(root, jolt, files, cp, mp):
+    output = root / "out"
+    output.mkdir(parents=True)
+    command = oracle.compile_command(jolt, output, cp, files, mp)
+    env = None
+    if jolt:
+        command.insert(2, "--draw-diagnostics")
+        env = {**os.environ, "PATH": str(root / "no-tools")}
+    result = oracle.run(command, check=False, env=env)
+    (root / "stdout").write_bytes(result.stdout)
+    (root / "stderr").write_bytes(result.stderr)
+    return {
+        "command": list(map(str, command)),
+        "path": (env or os.environ)["PATH"],
+        "exit": result.returncode,
+        "stdout": hashlib.sha256(result.stdout).hexdigest(),
+        "stderr": hashlib.sha256(result.stderr).hexdigest(),
+        "diagnostics": list(diagnostics(result.stderr)),
+        "outputs": manifest(output),
+    }
+
+
+def first_difference(left, right):
+    for index, (a, b) in enumerate(zip(left, right)):
+        if a != b:
+            return index
+    return min(len(left), len(right))
+
+
+def compare(root, runs, name):
+    reference, candidate = runs["javac"], runs[name]
+    left, right = root / "javac", root / name
+    mismatch = {}
+    if reference["exit"] != candidate["exit"]:
+        mismatch["exit"] = [reference["exit"], candidate["exit"]]
+    for stream in ("stderr", "stdout"):
+        a = (left / stream).read_bytes()
+        b = (right / stream).read_bytes()
+        if a != b:
+            mismatch[stream] = first_difference(a, b)
+    if reference["diagnostics"] != candidate["diagnostics"]:
+        mismatch["diagnostics"] = first_difference(
+            reference["diagnostics"], candidate["diagnostics"]
+        )
+
+    expected, actual = reference["outputs"].keys(), candidate["outputs"].keys()
+    if missing := expected - actual:
+        mismatch["missing"] = sorted(missing)
+    if extra := actual - expected:
+        mismatch["extra"] = sorted(extra)
+    for path in sorted(expected & actual):
+        a = (left / "out" / path).read_bytes()
+        b = (right / "out" / path).read_bytes()
+        if a != b:
+            mismatch.setdefault("changed", {})[path] = first_difference(a, b)
+    return mismatch
+
+
+def explain(root, name, mismatch):
+    """Show one differing class. javap never participates in the verdict."""
+    path = next(
+        (p for p in mismatch.get("changed", {}) if p.endswith(".class")), None
+    )
+    if not path:
+        return
+    texts = []
+    for side in ("javac", name):
+        result = oracle.run(
+            ["javap", "-v", "-p", root / side / "out" / path], check=False
+        )
+        data = result.stdout + result.stderr
+        (root / side / "javap.txt").write_bytes(data)
+        texts.append(data.splitlines(keepends=True))
+    # Bound difflib on generated classes. Both complete dumps stay on disk.
+    limit = 2000
+    delta = difflib.diff_bytes(
+        difflib.unified_diff,
+        texts[0][:limit],
+        texts[1][:limit],
+        f"javac/{path}".encode(),
+        f"{name}/{path}".encode(),
+    )
+    with (root / f"{name}.javap.diff").open("wb") as file:
+        file.writelines(delta)
+        if any(len(lines) > limit for lines in texts):
+            file.write(
+                b"\nDiff limited to first 2000 lines; see full javap.txt files.\n"
+            )
+
+
+def check(case, root, jolt):
+    report = {"name": case.name, "expected_error": case.error, "runs": {}}
+    runs = report["runs"]
+    try:
+        files = oracle.write_sources(root / "src", case.sources)
+        cp, mp, _ = oracle.dependency_paths(case, root)
+
+        def inputs():
+            return {
+                "sources": manifest(root / "src"),
+                "classpath": dependencies(cp),
+                "module_path": dependencies(mp),
+            }
+
+        report["inputs"] = inputs()
+        runs["javac"] = ref = compile_once(root / "javac", None, files, cp, mp)
+        runs["repeat"] = compile_once(root / "repeat", None, files, cp, mp)
+        if mismatch := compare(root, runs, "repeat"):
+            report["unstable_reference"] = mismatch
+            explain(root, "repeat", mismatch)
+            raise ValueError("repeated javac builds differ")
+        errors = [
+            d["key"]
+            for d in ref["diagnostics"]
+            if d["key"].startswith("compiler.err.")
+        ]
+        if case.error:
+            if ref["exit"] != 1 or errors[:1] != ["compiler.err." + case.error]:
+                raise ValueError(
+                    f"expected javac rejection {case.error}, got exit {ref['exit']} and {errors}"
+                )
+        elif (
+            ref["exit"]
+            or errors
+            or not any(p.endswith(".class") for p in ref["outputs"])
+        ):
+            raise ValueError("positive fixture failed or emitted no classes")
+
+        runs["candidate"] = compile_once(
+            root / "candidate", jolt, files, cp, mp
+        )
+        report["differences"] = compare(root, runs, "candidate")
+        if inputs() != report["inputs"]:
+            raise ValueError("compiler inputs changed")
+        explain(root, "candidate", report["differences"])
+        report["status"] = "different" if report["differences"] else "identical"
+    except (
+        OSError,
+        RuntimeError,
+        ValueError,
+        subprocess.TimeoutExpired,
+    ) as error:
+        report["failure"] = str(error)
+        report["status"] = "failure"
+    return report
+
+
+def counts(reports):
+    classes = Counter(javac=0, candidate=0, changed=0, missing=0, extra=0)
+    totals = Counter(identical=0, different=0, failure=0)
+    diagnostics = {
+        side: Counter(err=0, warn=0, note=0) for side in ("javac", "candidate")
+    }
+    for report in reports:
+        totals[report["status"]] += 1
+        if "differences" not in report:
+            continue
+        differences = report["differences"]
+        for side in ("javac", "candidate"):
+            run = report["runs"][side]
+            classes[side] += sum(p.endswith(".class") for p in run["outputs"])
+            for message in run["diagnostics"]:
+                diagnostics[side][message["key"].split(".")[1]] += 1
+        for change in ("changed", "missing", "extra"):
+            classes[change] += sum(
+                p.endswith(".class") for p in differences.get(change, ())
+            )
+        for change in ("exit", "stdout", "stderr", "diagnostics"):
+            totals[change] += change in differences
+    classes["identical"] = (
+        classes["javac"] - classes["changed"] - classes["missing"]
+    )
+    return {"cases": totals, "classes": classes, "diagnostics": diagnostics}
+
+
+def upstream(work, suite, pattern):
+    # Keep the upstream spelling, line endings and argument order. Only
+    # compile inputs. Do not launch a jtreg action or an upstream program.
+    cache = ROOT / "target/langtools"
+    cache.mkdir(parents=True, exist_ok=True)
+    tree = work / "langtools"
+    extract(cache, tree)
+    selected, excluded = inventory(tree, suite)
+    cases = []
+    for test in selected:
+        if not fnmatchcase(test.path, pattern):
+            excluded[test.path] = "outside selector"
+            continue
+        sources = {
+            name: (tree / name).read_bytes().decode("utf-8")
+            for name in test.sources
+        }
+        key = test.diagnostic[3] if test.diagnostic else None
+        cases.append(Case(test.path, sources, None, key))
+    return cases, {
+        "tag": TAG,
+        "archive": URL,
+        "sha256": SHA256,
+        "candidates": len(selected),
+        "excluded": excluded,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--self-test",
+        action="store_true",
+        help="compare three fresh javac builds",
+    )
+    group.add_argument("--jolt", type=Path, default=oracle.DEFAULT_JOLT)
+    parser.add_argument(
+        "--suite",
+        default="parity",
+        choices=[
+            "parity",
+            "extended",
+            "langtools-compile",
+            "langtools-main",
+            "langtools-multi",
+            "core",
+            "local",
+            "frontier",
+            "semantics",
+            "integration",
+            "spring",
+            "library",
+            "all",
+        ],
+    )
+    parser.add_argument("--case", default="*", help="case name or glob")
+    parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 1, 4))
+    parser.add_argument("--seed", type=int, default=2501)
+    parser.add_argument(
+        "--count", type=int, default=64, help="generated methods"
+    )
+    args = parser.parse_args()
+    if args.jobs < 1 or not 1 <= args.count <= 512:
+        parser.error("jobs must be positive and count must be in 1..512")
+    jolt = None if args.self_test else args.jolt.resolve()
+    base = ROOT / "target/compiler-parity"
+    base.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(dir=base))
+    print(f"report: {work / 'summary.json'}", flush=True)
+    # Make locale, time and file encoding reproducible without recording
+    # personal shell settings or authentication variables in the report.
+    os.environ.update(LC_ALL="C", LANG="C", TZ="UTC")
+    oracle.prepare(work, jolt)
+    summary = {
+        "jdk": pinned_jdk(),
+        "jolt_sha256": digest(jolt) if jolt else None,
+        "options": vars(args),
+        "cwd": os.getcwd(),
+        "platform": platform.platform(),
+        "environment": {
+            name: os.environ.get(name)
+            for name in (
+                "JAVA_HOME",
+                "PATH",
+                "CLASSPATH",
+                "LC_ALL",
+                "LANG",
+                "TZ",
+                "_JAVA_OPTIONS",
+                "JDK_JAVA_OPTIONS",
+                "JDK_JAVAC_OPTIONS",
+                "JAVA_TOOL_OPTIONS",
+            )
+        },
+        "cases": {},
+    }
+
+    if args.suite.startswith("langtools-"):
+        cases, summary["langtools"] = upstream(
+            work, args.suite.removeprefix("langtools-"), args.case
+        )
+    else:
+        cases = []
+        if args.suite == "parity":
+            cases.extend(parity())
+            cases.extend(basics())
+            cases.append(generated(args.seed, args.count))
+        if args.suite in ("extended", "all"):
+            cases.extend(extended())
+        cases.extend(oracle.selected(args))
+        cases = [case for case in cases if fnmatchcase(case.name, args.case)]
+
+    if not cases or len({case.name for case in cases}) != len(cases):
+        parser.error("empty or duplicate case selection")
+
+    def check_case(item):
+        index, case = item
+        root = work / str(index)
+        root.mkdir()
+        report = check(case, root, jolt)
+        (root / "case.json").write_text(
+            json.dumps(report, indent=2), encoding="utf-8"
+        )
+        return {"directory": str(index), "status": report["status"]}, report
+
+    reports = []
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        for entry, report in pool.map(check_case, enumerate(cases)):
+            reports.append(report)
+            summary["cases"][report["name"]] = entry
+            detail = report.get("failure") or ", ".join(
+                report.get("differences", {})
+            )
+            print(
+                f"{entry['directory']} {report['name']}: {entry['status']} {detail}".rstrip(),
+                flush=True,
+            )
+    summary["counts"] = counts(reports)
+    if jolt and digest(jolt) != summary["jolt_sha256"]:
+        summary["failure"] = "candidate executable changed during the run"
+    (work / "summary.json").write_text(
+        json.dumps(summary, indent=2, default=str), encoding="utf-8"
+    )
+    print(json.dumps(summary["counts"]))
+    return int(
+        "failure" in summary
+        or any(report["status"] != "identical" for report in reports)
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

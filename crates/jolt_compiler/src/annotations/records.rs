@@ -173,7 +173,7 @@ impl Metadata<'_> {
         &mut self,
         unit: &Unit<'_>,
         m: &Method<'_>,
-        out: &mut MethodMetadata<'_>,
+        out: &mut MethodMetadata,
     ) {
         if self.components.is_empty() {
             return;

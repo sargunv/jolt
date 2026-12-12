@@ -58,6 +58,7 @@ impl JavaLexDiagnosticCode {
             code: self.id(),
             message: self.message().to_owned(),
             range,
+            expected: None,
         }
     }
 }

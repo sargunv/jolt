@@ -190,7 +190,7 @@ LIBRARY = {
 }
 
 
-def core(seed, count):
+def basics():
     yield program("hello", 'System.out.println("Hello, Java!");')
     yield program("unicode", r'System.out.println("漢字\0🚀\t\n");')
     yield program(
@@ -300,6 +300,10 @@ def core(seed, count):
     )
     yield invalid("missing-return", "missing.ret.stmt", "int f() {}")
     yield invalid("syntax", "illegal.start.of.expr", "int f() { return 1 + ; }")
+
+
+def core(seed, count):
+    yield from basics()
     yield generated(seed, count)
     yield generated_numeric(seed, count)
     yield generated_bindings(seed, count)

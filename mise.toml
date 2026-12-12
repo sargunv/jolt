@@ -54,6 +54,12 @@ description = "Run all tests"
 usage = 'flag "--update" help="Update insta snapshots"'
 run = 'INSTA_UPDATE="$([ "${usage_update:-false}" = "true" ] && printf always || printf no)" cargo nextest run --workspace'
 
+[tasks."compiler:parity"]
+description = "Require identical javac output paths, class files and diagnostic streams"
+depends = ["build:jolt"]
+raw_args = true
+run = "python tools/compiler/parity.py --jolt target/debug/jolt"
+
 [tasks."compiler:oracle"]
 description = "Compare the native compiler with javac and verify the output on the pinned JVM"
 depends = ["build:jolt"]

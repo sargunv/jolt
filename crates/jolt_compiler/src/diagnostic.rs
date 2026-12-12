@@ -1,3 +1,30 @@
+/*
+ * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! Source positions and the boundary between invalid and unsupported input.
 use super::{Error, Node, Source, error, item, types::Ty};
 use jolt_java_syntax as j;
@@ -26,6 +53,88 @@ pub struct Diagnostic {
     pub byte_column: usize,
     pub kind: DiagnosticKind,
     pub message: String,
+    pub(super) detail: Option<Box<Detail>>,
+}
+
+/// Arguments to javac's diagnostic resources, captured where resolution or
+/// attribution fails. The CLI never has to parse a human-readable message.
+#[derive(Debug)]
+pub(super) enum Detail {
+    MissingVariable {
+        name: String,
+        owner: String,
+    },
+    DuplicateLocal {
+        name: String,
+        method: String,
+    },
+    Incompatible {
+        found: String,
+        required: String,
+        lossy: bool,
+    },
+    MissingReturn,
+    Expected(&'static str),
+    IllegalStartOfExpression,
+    PrematureEof,
+}
+
+impl fmt::Display for Detail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingVariable { name, owner } => write!(
+                f,
+                "compiler.err.cant.resolve.location: kindname.variable, {name}, , , (compiler.misc.location: kindname.class, {owner}, null)"
+            ),
+            Self::DuplicateLocal { name, method } => write!(
+                f,
+                "compiler.err.already.defined: kindname.variable, {name}, kindname.method, {method}"
+            ),
+            Self::Incompatible {
+                found,
+                required,
+                lossy,
+            } => {
+                let reason = if *lossy {
+                    "possible.loss.of.precision"
+                } else {
+                    "inconvertible.types"
+                };
+                write!(
+                    f,
+                    "compiler.err.prob.found.req: (compiler.misc.{reason}: {found}, {required})"
+                )
+            }
+            Self::MissingReturn => f.write_str("compiler.err.missing.ret.stmt"),
+            Self::Expected(token) => write!(f, "compiler.err.expected: '{token}'"),
+            Self::IllegalStartOfExpression => f.write_str("compiler.err.illegal.start.of.expr"),
+            Self::PrematureEof => f.write_str("compiler.err.premature.eof"),
+        }
+    }
+}
+
+impl Error {
+    pub(super) fn with_detail(mut self, detail: Detail) -> Self {
+        self.detail = Some(Box::new(detail));
+        self
+    }
+}
+
+impl Diagnostic {
+    /// Render the supported subset of javac's `-XDrawDiagnostics` format.
+    /// Unported diagnostics retain their Jolt identity in the oracle.
+    #[must_use]
+    pub fn draw(&self) -> String {
+        let Some(detail) = &self.detail else {
+            return self.to_string();
+        };
+        let name = self.path.file_name().unwrap_or_default().to_string_lossy();
+        let column = self.line_text[..self.byte_column]
+            .encode_utf16()
+            .fold(0, |col, c| if c == 9 { (col / 8 + 1) * 8 } else { col + 1 })
+            + 1;
+        format!("{name}:{}:{column}: {detail}", self.line)
+    }
 }
 
 impl fmt::Display for Diagnostic {
@@ -55,8 +164,47 @@ impl From<Diagnostic> for Error {
             offset: d.offset,
             kind: d.kind,
             message: d.message,
+            detail: d.detail,
         }
     }
+}
+
+pub(super) fn syntax(d: &jolt_syntax::Diagnostic) -> Error {
+    use j::JavaSyntaxKind as K;
+    use jolt_syntax::Expected;
+    let mut failure = Error {
+        offset: d.range.start(),
+        kind: DiagnosticKind::Error,
+        message: d.message.clone(),
+        detail: None,
+    };
+    // JavacParser.accept points at the previous token's end, while
+    // illegal() points at the token that cannot start an expression.
+    if let Some(Expected::Token { offset, .. }) = d.expected {
+        failure.offset = offset;
+    }
+    let detail = match d.expected {
+        None => return failure,
+        Some(_) if d.range.is_empty() => Detail::PrematureEof,
+        Some(Expected::Expression) => Detail::IllegalStartOfExpression,
+        Some(Expected::Token { kind, .. }) => Detail::Expected(match K::from_raw(kind) {
+            K::Semicolon => ";",
+            K::Comma => ",",
+            K::Colon => ":",
+            K::Dot => ".",
+            K::LParen => "(",
+            K::RParen => ")",
+            K::LBrace => "{",
+            K::RBrace => "}",
+            K::LBracket => "[",
+            K::RBracket => "]",
+            K::Assign => "=",
+            K::Gt => ">",
+            K::Lt => "<",
+            _ => return failure,
+        }),
+    };
+    failure.with_detail(detail)
 }
 
 /// A qualified call can span many lines. Point at the method that
@@ -124,6 +272,7 @@ impl Source {
             byte_column: prefix.len(),
             kind: e.kind,
             message: e.message,
+            detail: e.detail,
         }
     }
 }

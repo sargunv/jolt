@@ -1,3 +1,30 @@
+/*
+ * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! Statement lowering and local-variable flow. A statement's result says
 //! whether control can fall through to the following instruction.
 use crate::{
@@ -247,10 +274,23 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             }
         };
         if falls {
+            let end = match method.body {
+                Implementation::Block(block) => block.close_brace(),
+                Implementation::Constructor(Some(block)) => block.close_brace(),
+                _ => None,
+            };
             if method.ret != Ty::Void {
-                return Err(error(method.node, "missing return statement"));
+                let mut failure = error(method.node, "missing return statement")
+                    .with_detail(crate::diagnostic::Detail::MissingReturn);
+                if let Some(brace) = end {
+                    failure.offset = brace.text_range().start();
+                }
+                return Err(failure);
             }
             b.finals.complete(method.node)?;
+            if let Some(brace) = end {
+                b.line_at(brace.text_range().start());
+            }
             b.code.return_value(Kind::Void);
         }
         Ok((Some(b.code), b.control.lambda))
@@ -322,7 +362,21 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 || std::iter::successors(self.lambda_context.as_ref(), |scope| scope.parent)
                     .any(|scope| scope.enclosing.iter().any(|l| l.name == name)))
         {
-            return Err(error(at, format!("duplicate local variable {name}")));
+            let params = self
+                .method
+                .params
+                .iter()
+                .map(|(_, ty, _)| ty.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            return Err(
+                error(at, format!("duplicate local variable {name}")).with_detail(
+                    crate::diagnostic::Detail::DuplicateLocal {
+                        name: name.into(),
+                        method: format!("{}({params})", self.method.member.name),
+                    },
+                ),
+            );
         }
         Ok(())
     }
@@ -375,6 +429,24 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         Ok((ty, slot))
     }
 
+    // MemberEnter gives the generated constructor the class position.
+    // Attr inserts implicit super() at the start of a written body.
+    pub(super) fn constructor_line(&mut self, block: Option<j::ConstructorBody<'s>>) {
+        let at = self.class.header.node;
+        if let Some(block) = block {
+            self.line(block.syntax());
+        } else if let Some(keyword) = j::ClassDeclaration::cast(at)
+            .and_then(j::ClassDeclaration::class_keyword)
+            .or_else(|| {
+                j::RecordDeclaration::cast(at).and_then(j::RecordDeclaration::record_keyword)
+            })
+        {
+            self.line_at(keyword.text_range().start());
+        } else {
+            self.line(at);
+        }
+    }
+
     fn constructor(&mut self, block: Option<j::ConstructorBody<'s>>) -> Result<bool> {
         let mut entries = block
             .and_then(j::ConstructorBody::entries)
@@ -395,6 +467,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         let delegates = invocation
             .and_then(j::ConstructorInvocation::target)
             .is_some_and(|t| j::lexical_text(t) == "this");
+        self.constructor_line(block);
         self.initialize_captures(delegates)?;
         // A delegating constructor cannot assign blank final fields in
         // either its prologue or its arguments (JLS §16.9).
@@ -422,6 +495,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         {
             qualifier = invocation.qualifier();
             invocation_site = invocation.syntax();
+            self.line(invocation_site);
             self.annotate_invocation(invocation.type_arguments())?;
             if delegates && qualifier.is_some() {
                 return Err(error(
@@ -485,9 +559,11 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 Initializer::Field {
                     name,
                     value,
+                    declaration,
                     ty,
                     is_static,
                 } if *is_static == static_init => {
+                    self.line(*declaration);
                     if !static_init {
                         self.code.load(Kind::Ref, 0);
                     }
@@ -535,6 +611,9 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             .is_some_and(|n| n.id() == self.method.node.id())
         {
             self.code.end_locals(first);
+            for local in &self.locals[start..] {
+                self.code.release_local(local.slot);
+            }
         }
         self.locals.truncate(start);
         Ok(falls)
@@ -563,8 +642,12 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
     }
 
     pub(super) fn line(&mut self, at: Node<'_>) {
+        self.line_at(at.text_range().start());
+    }
+
+    pub(super) fn line_at(&mut self, offset: jolt_syntax::TextSize) {
         let lines = &self.class.unit.lexical.lines;
-        if let Ok(n) = u16::try_from(lines.line_col(at.text_range().start()).line + 1) {
+        if let Ok(n) = u16::try_from(lines.line_col(offset).line + 1) {
             self.code.line(n);
         }
     }
@@ -597,7 +680,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             )?;
             if let Some(base) = &declared {
                 let ty = base.clone().array(dimensions(v.dimensions()), at)?;
-                let slot = self.declare(name, ty.clone(), is_final, false, at)?;
+                let slot = self.declare(name, ty.clone(), is_final, false, v.syntax())?;
                 if let Some(value) = v.initializer() {
                     self.locals.last_mut().at(at)?.blank = false;
                     if is_final
@@ -618,7 +701,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                     .and_then(j::VariableInitializer::value)
                     .and_then(|i| j::Expression::cast(i.syntax()))
                     .ok_or_else(|| error(at, "var needs an initializer"))?;
-                let (ty, slot) = self.inferred_local(name, expr, is_final, at)?;
+                let (ty, slot) = self.inferred_local(name, expr, is_final, v.syntax())?;
                 self.code.store(ty.kind(), slot);
             }
         }
@@ -664,7 +747,10 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 let first = self.next_slot;
                 if let Some(init) = form.initializer().and_then(j::ForInitializer::value) {
                     match init {
-                        j::ForInitializerValue::LocalVariableDeclaration(d) => self.local(d)?,
+                        j::ForInitializerValue::LocalVariableDeclaration(d) => {
+                            self.line(d.syntax());
+                            self.local(d)?;
+                        }
                         j::ForInitializerValue::StatementExpressionList(l) => {
                             self.expressions(l)?;
                         }
@@ -677,7 +763,11 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                     form.update().and_then(j::ForUpdate::expressions),
                 )?;
                 self.code.end_locals(first);
-                self.locals.drain(start..init_end);
+                // A pattern from the loop condition can stay in scope
+                // after the loop. Only the initializer's bindings end here.
+                for local in self.locals.drain(start..init_end) {
+                    self.code.release_local(local.slot);
+                }
                 Ok(falls)
             }
             S::LabeledStatement(l) => self.labeled(l),
@@ -753,15 +843,8 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
 
     fn expressions(&mut self, list: j::StatementExpressionList<'s>) -> Result<()> {
         for expr in list.elements().filter_map(item) {
+            self.line(expr.syntax());
             self.discard(expr)?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn discard(&mut self, expr: j::Expression<'s>) -> Result<()> {
-        let ty = self.expr(expr)?;
-        if ty != Ty::Void {
-            self.code.emit(if ty.wide() { Op::Pop2 } else { Op::Pop });
         }
         Ok(())
     }
@@ -905,6 +988,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         let next = self.code.label();
         self.code.bind(top);
         let negative = if let Some(cond) = condition {
+            self.line(cond.syntax());
             match self.constant_boolean(cond)? {
                 Some(false) => return Err(error(body.syntax(), "unreachable loop body")),
                 Some(true) => None,
@@ -959,6 +1043,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         if !repeats {
             self.impossible();
         }
+        self.line(cond.syntax());
         let constant = self.constant_boolean(cond)?;
         let edge = self.condition(cond, true, top)?;
         self.end_loop(repeats.then_some(&edge.assigned[..]), at)?;
@@ -982,6 +1067,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         let top = self.code.label();
         let next = self.code.label();
         let exit = self.code.label();
+        let sequence = self.next_slot;
         let (element, index) = self.next_element(source, top, exit, at)?;
         let ty = match var.r#type().at(at)? {
             j::EnhancedForVariableType::Type(t) => self
@@ -1052,6 +1138,11 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         }
         self.code.bind(exit);
         self.code.end_locals(slot);
+        self.code.release_local(slot);
+        self.code.release_local(sequence);
+        if let Some(index) = index {
+            self.code.release_local(index);
+        }
         self.locals.pop();
         self.restore(&before);
         if let Some(breaks) = state.breaks {
@@ -1214,7 +1305,7 @@ fn reference_conditional(yes: &Ty, no: &Ty) -> bool {
     !(numeric(yes) && numeric(no) || boolean(yes) && boolean(no))
 }
 
-fn null_arm(mut expr: j::Expression<'_>) -> bool {
+pub(super) fn null_arm(mut expr: j::Expression<'_>) -> bool {
     while let j::Expression::ParenthesizedExpression(p) = expr {
         let Some(inner) = p.expression() else {
             return false;
@@ -1452,9 +1543,18 @@ impl<'s> Body<'s, '_, '_> {
                 assigned.fill(Assignment::Vacuous);
             }
         } else {
-            self.expect(expr, &Ty::Boolean)?;
+            let condition = if let E::BinaryExpression(binary) = expr
+                && let op = j::lexical_text(binary.operator().at(at)?)
+                && crate::operators::comparison(&op)
+            {
+                let left = self.binary_left(binary)?;
+                self.compare(&left, &op, binary)?
+            } else {
+                self.expect(expr, &Ty::Boolean)?;
+                Condition::Ne
+            };
             self.code
-                .jump(if sense { Condition::Ne } else { Condition::Eq }, target);
+                .jump(if sense { condition } else { !condition }, target);
             assigned = self.assigned();
         }
         Ok(Guard {

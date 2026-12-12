@@ -3,6 +3,46 @@
 Run from the repository root. The scripts use the JDK pinned in `mise.toml`,
 clear ambient JVM and classpath options, and disable annotation processing.
 
+## Exact javac parity
+
+```sh
+mise run compiler:parity
+mise run compiler:parity --self-test --suite extended
+mise run compiler:parity --suite core --count 512
+mise run compiler:parity --suite langtools-multi
+mise run compiler:parity --suite library --case guava
+mise run compiler:parity --suite library --case spring-combined
+```
+
+The default CI suite covers the ordinary classes and negative cases in
+`parity_cases.py`, all handwritten core cases, and seeded integer arithmetic.
+`extended` runs the cases in `parity_cases.py` including warnings, notes and
+multiple errors. `core` adds mixed numeric and lexical binding generators to the
+handwritten core cases. `local` and `all` use the semantic suite selections
+below. `all` also includes the extended parity cases. `langtools-compile`,
+`langtools-main` and `langtools-multi` use the
+[OpenJDK source selectors](langtools.md) separately and record every excluded
+path and reason. All parity suites are compile-only. Use the semantic suite for
+client compilation, JVM verification and execution.
+
+The [source and license inventory](../../licenses/openjdk/README.md) identifies
+the compiler source. The runner checks the JDK release fields and a digest over
+every file in the `jdk.compiler/` subtree of `lib/src.zip`. It records the
+environment settings, executable hashes, inputs, options, paths and output
+hashes. The compiler sees an empty executable search path. Each case uses fresh
+output directories. Two independent javac builds must agree. The candidate is
+Jolt, or a third javac process with `--self-test`.
+
+Every difference in exit code, stdout, stderr, output paths or file bytes fails
+the run. Each directory under `target/compiler-parity/` contains a
+`summary.json` and numbered cases. Open the corresponding `case.json` for
+diagnostic keys and positions, changed paths and first byte offsets. The raw
+files determine the verdict. For the first changed class, compare the two full
+`javap.txt` files or read the bounded `candidate.javap.diff`. The
+[parity ledger](PARITY.md) reports the wider gaps.
+
+## Verification and runtime behavior
+
 ```sh
 mise run compiler:oracle
 mise exec -- cargo build --release -p jolt_cli -p jolt_compiler --bin jolt --example warm
@@ -14,13 +54,14 @@ mise exec -- python tools/compiler/oracle.py --suite library --case '*slf4j*' --
 CI runs `--suite local`, combining `core`, `semantics`, `frontier` and
 `integration` without downloads after tool installation. The default `core`
 suite exercises ordinary classes, control flow, calls, arrays, packages, class
-directories and JARs, and checks invalid programs. The two seeded generators
-build expression trees over runtime parameters. One checks integer overflow,
-masked shift distances and signed division. The other mixes casts, shifts,
-conditionals, and floating-point arithmetic. It compares the bits of the
+directories and JARs, and checks invalid programs. The first two seeded
+generators build expression trees over runtime parameters. One checks integer
+overflow, masked shift distances and signed division. The other mixes casts,
+shifts, conditionals, and floating-point arithmetic. It compares the bits of the
 resulting doubles, including signed zeros and canonicalized NaNs. Each method
-runs on four pairs of inputs. A failing run preserves the Java source, available
-class files and failure report under `target/compiler-oracle/`.
+runs on four pairs of inputs. A third generator combines lexical bindings, local
+classes, lambdas and switches. A failing run preserves the Java source,
+available class files and failure report under `target/compiler-oracle/`.
 
 - `semantics` checks evaluation order, definite assignment, constant
   expressions, Java literals, overload resolution, inheritance and invalid

@@ -2,7 +2,9 @@
 
 use std::ops::Range;
 
-use crate::{Diagnostic, Language, RawSyntaxKind, TextRange, TextSize, TokenData, Trivia};
+use crate::{
+    Diagnostic, Expected, Language, RawSyntaxKind, TextRange, TextSize, TokenData, Trivia,
+};
 
 /// Active `nested` calls allowed at once. Calibrated for the 1 MiB WASM stack.
 pub const MAX_DEPTH: u32 = 128;
@@ -252,11 +254,32 @@ impl<'s, L: Language> Parser<'s, L> {
     /// Eats `kind` or records `message` as an `expected` diagnostic at the
     /// current token. The factory turns the absent token into a missing slot.
     pub fn expect(&mut self, kind: L::Kind, message: &str) -> bool {
-        let eaten = self.eat(kind);
-        if !eaten {
-            self.error(L::EXPECTED_CODE, message);
+        if self.eat(kind) {
+            return true;
         }
-        eaten
+        // A consumed prefix of e.g. `>>` shares the current input index.
+        let previous = match self.prefixes.last() {
+            Some((index, prefix)) if *index == self.pos => Some(prefix),
+            _ => self.input[..self.pos].last(),
+        };
+        self.missing(
+            Expected::Token {
+                kind: L::to_raw(kind),
+                offset: previous.map_or_else(TextSize::default, |token| token.range().end()),
+            },
+            message,
+        );
+        false
+    }
+
+    /// Records missing syntax at the current token without consuming it.
+    pub fn missing(&mut self, expected: Expected, message: &str) {
+        self.diagnostics.push(Diagnostic {
+            code: L::EXPECTED_CODE,
+            message: message.into(),
+            range: self.range_at(self.pos),
+            expected: Some(expected),
+        });
     }
 
     /// Records a diagnostic at the current token.
@@ -271,6 +294,7 @@ impl<'s, L: Language> Parser<'s, L> {
             code,
             message: message.into(),
             range,
+            expected: None,
         });
     }
 

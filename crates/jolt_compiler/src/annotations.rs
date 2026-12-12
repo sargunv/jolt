@@ -310,11 +310,11 @@ pub(super) fn prepare<'s>(d: &Declaration<'s>, symbols: &mut Symbols<'_>) -> Res
     Ok(metadata)
 }
 
-pub(super) fn method<'m>(
+pub(super) fn method(
     d: &Declaration<'_>,
-    m: &'m Method<'_>,
+    m: &Method<'_>,
     symbols: &mut Symbols<'_>,
-) -> Result<MethodMetadata<'m>> {
+) -> Result<MethodMetadata> {
     let at = m.node;
     let mut uses = Uses {
         d,
@@ -322,7 +322,7 @@ pub(super) fn method<'m>(
         locals: &[],
     };
     let mut result = MethodMetadata {
-        signature: m.member.signature.as_deref(),
+        signature: m.member.signature.clone(),
         ..MethodMetadata::default()
     };
     let (target, parameters) = if let Some(decl) = j::MethodDeclaration::cast(at) {

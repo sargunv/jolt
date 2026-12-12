@@ -585,7 +585,7 @@ fn unary(op: &str, (ty, c): Value) -> Option<Value> {
 
 /// Concatenation is defined on UTF-16 code units. Carry a growable buffer
 /// through the left spine, including lone surrogates.
-fn text((ty, c): Value) -> Option<Vec<u16>> {
+pub(super) fn text((ty, c): Value) -> Option<Vec<u16>> {
     let s = match c {
         C::Utf16(units) => return Some(units),
         C::String(s) => s,

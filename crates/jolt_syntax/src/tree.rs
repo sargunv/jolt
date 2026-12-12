@@ -749,6 +749,7 @@ fn report_unexpected<L: Language>(
             code: L::UNEXPECTED_CODE,
             message,
             range: item.range,
+            expected: None,
         });
     }
     diagnostics.sort_by_key(|diagnostic| diagnostic.range.start());

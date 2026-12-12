@@ -1,6 +1,6 @@
 //! Expressions.
 
-use jolt_syntax::{CompletedMarker, RawSyntaxKind, TokenSet};
+use jolt_syntax::{CompletedMarker, Expected, RawSyntaxKind, TokenSet};
 
 use super::{EXPRESSION_STOPS, JavaSyntaxKind, Parser, support::SeparatedElement};
 use crate::parser::codes;
@@ -24,9 +24,9 @@ pub(super) struct ParsedLambdaParameter {
 }
 
 impl Parser<'_> {
-    fn expected_bogus_expression(&mut self, message: &str, consume: bool) -> CompletedMarker {
+    fn expected_bogus_expression(&mut self, consume: bool) -> CompletedMarker {
         let expression = self.start();
-        self.error_expected(message);
+        self.missing(Expected::Expression, "expected expression");
         if consume && !self.at_eof() {
             self.bump();
         }
@@ -105,7 +105,7 @@ impl Parser<'_> {
     ) {
         let stops = stops.union(STATEMENT_ENDS);
         if self.at_eof() || self.at_any(stops) {
-            self.expected_bogus_expression("expected expression", false);
+            self.expected_bogus_expression(false);
             return;
         }
 
@@ -260,7 +260,7 @@ impl Parser<'_> {
             let unary = self.start();
             self.bump();
             if Self::is_expression_recovery_boundary(self.current()) {
-                self.expected_bogus_expression("expected expression", false);
+                self.expected_bogus_expression(false);
             } else {
                 self.parse_unary_expression();
             }
@@ -491,7 +491,7 @@ impl Parser<'_> {
                 return self.complete(annotated, JavaSyntaxKind::NameExpression);
             }
 
-            self.error_expected("expected expression after annotation");
+            self.missing(Expected::Expression, "expected expression after annotation");
             return self.complete(annotated, JavaSyntaxKind::Bogus);
         }
 
@@ -502,7 +502,7 @@ impl Parser<'_> {
         }
 
         let consume = !Self::is_expression_recovery_boundary(self.current());
-        self.expected_bogus_expression("expected expression", consume)
+        self.expected_bogus_expression(consume)
     }
 
     pub(super) fn starts_array_method_reference_type(&self) -> bool {

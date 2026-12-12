@@ -176,7 +176,7 @@ impl Uses<'_, '_, '_> {
         at: Node<'_>,
         params: Option<j::FormalParameterList<'_>>,
         count: usize,
-        out: &mut MethodMetadata<'_>,
+        out: &mut MethodMetadata,
     ) -> Result<()> {
         let anns = &mut out.annotations;
         let throws = if let Some(decl) = j::MethodDeclaration::cast(at) {

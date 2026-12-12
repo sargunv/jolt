@@ -1,11 +1,39 @@
+/*
+ * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! Bytecode, branch relocation, and Code subattributes.
 
 use super::{
     Code, Condition, Constant, Insn, Invoke, Label, Switch,
-    frame::{Frame, Handler},
+    annotations::CodeAnnotations,
+    frame::{Flow, Frame, Handler},
     types::{self, Ty},
 };
-use crate::{Pool, Result, access, count, u2, u4};
+use crate::{Pool, Result, access, count, pool::Name, u2, u4};
 
 fn begin(bytes: &mut Vec<u8>, name: u16) -> usize {
     u2(bytes, name);
@@ -19,30 +47,84 @@ fn end(bytes: &mut [u8], start: usize) -> Result<()> {
     Ok(())
 }
 
+/// Instructions use pool entries in generation order, before the class
+/// header. Attribute names and verification types belong to the later
+/// serialization pass. Retain only their locations and the assembled bytes.
+pub(crate) struct Prepared {
+    bytes: Vec<u8>,
+    attributes: usize,
+    lines: Option<usize>,
+    maps: Option<usize>,
+    classes: Vec<(usize, Name)>,
+    annotations: Option<Box<CodeAnnotations>>,
+}
+
+impl Prepared {
+    pub(crate) fn write(mut self, pool: &mut Pool, out: &mut Vec<u8>) -> Result<()> {
+        let start = begin(out, pool.utf8("Code"));
+        for (offset, name) in [
+            (self.lines, "LineNumberTable"),
+            (self.maps, "StackMapTable"),
+        ] {
+            if let Some(at) = offset {
+                self.bytes[at..at + 2].copy_from_slice(&pool.utf8(name).to_be_bytes());
+            }
+        }
+        for (at, name) in self.classes {
+            self.bytes[at..at + 2].copy_from_slice(&pool.named_class(name).to_be_bytes());
+        }
+        out.extend(self.bytes);
+        let mut n = u16::from(self.lines.is_some()) + u16::from(self.maps.is_some());
+        if let Some(sites) = self.annotations {
+            n += sites.write(out, pool)?;
+        }
+        let at = start + self.attributes;
+        out[at..at + 2].copy_from_slice(&n.to_be_bytes());
+        end(out, start)
+    }
+}
+
 impl Code {
-    pub(crate) fn write(
-        &self,
+    pub(crate) fn prepare(
+        mut self,
         pool: &mut Pool,
-        out: &mut Vec<u8>,
         owner: &str,
         flags: u16,
         name: &str,
         descriptor: &str,
-    ) -> Result<()> {
+    ) -> Result<Prepared> {
+        let sites = self.sites.take();
         let signature = types::signature(descriptor, flags & access::STATIC == 0)?;
-        let flow = self.analyze(owner, name, flags, &signature)?;
-        let start = begin(out, pool.utf8("Code"));
+        let mut flow = self.analyze(owner, name, flags, &signature)?;
+        let mut bytes = Vec::with_capacity(20 + self.insns.len() * 2 + self.lines.len() * 4);
+        let out = &mut bytes;
         u2(out, count(flow.max_stack, "operand stack too deep")?);
         u2(out, count(flow.max_locals, "too many local variables")?);
         u4(out, 0);
         let base = out.len();
-        let mut offsets = Vec::with_capacity(self.insns.len());
+        let mut offsets = Vec::with_capacity(self.insns.len() + 1);
         let mut jumps = Vec::new();
+        // A typed catch first references its class at the handler entry.
+        let mut catches: Vec<_> = flow
+            .handlers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| {
+                h.exception
+                    .filter(|_| flow.live[h.target])
+                    .map(|name| (h.target, name, i))
+            })
+            .collect();
+        catches.sort_by_key(|&(pc, ..)| pc);
+        let mut catches = catches.into_iter().peekable();
         for (i, insn) in self.insns.iter().enumerate() {
             let offset = count(out.len() - base, "method code exceeds 65535 bytes")?;
             offsets.push(offset);
             if !flow.live[i] {
                 continue;
+            }
+            while let Some((_, name, index)) = catches.next_if(|&(pc, ..)| pc == i) {
+                flow.handlers[index].index = pool.class(name);
             }
             match insn {
                 Insn::Jump(condition, label) => {
@@ -57,7 +139,7 @@ impl Code {
                     });
                 }
                 Insn::Spill | Insn::Restore(..) => {
-                    flow.expand(self, i, |op| encode(&op, pool, out))?;
+                    flow.expand(&self, i, |op| encode(&op, pool, out))?;
                 }
                 Insn::Switch(table) => dispatch(table, out, base, &mut jumps)?,
                 _ => encode(insn, pool, out)?,
@@ -70,49 +152,99 @@ impl Code {
             relocation.patch(out, base, target)?;
         }
         offsets.push(length);
-        exceptions(out, pool, &flow.handlers, &offsets)?;
-        let maps = flow.entries.iter().flatten().count();
+        exceptions(out, &flow.handlers, &offsets)?;
         let attributes = out.len();
         u2(out, 0);
-        let mut n = u16::from(maps > 0) + u16::from(!self.lines.is_empty());
-        n += self.write_annotations(out, pool, &flow, &offsets)?;
-        out[attributes..attributes + 2].copy_from_slice(&n.to_be_bytes());
-        if maps > 0 {
-            let table = begin(out, pool.utf8("StackMapTable"));
-            u2(out, count(maps, "too many stack maps")?);
-            let mut next = 0;
-            let mut previous = None;
-            for (i, entry) in flow.entries.iter().enumerate() {
-                if let Some(frame) = entry {
-                    let offset = offsets[i];
-                    frame.write(out, pool, &offsets, offset - next, previous)?;
-                    next = offset + 1;
-                    previous = Some(frame.locals.as_slice());
-                }
-            }
-            end(out, table)?;
+        let lines = self.write_lines(out, &offsets, length)?;
+        let mut refs = MapReferences {
+            pool,
+            offsets: &offsets,
+            classes: Vec::new(),
+        };
+        let maps = flow.write_maps(out, &mut refs)?;
+        let annotations = sites
+            .map(|s| s.resolve(&self, &flow, &offsets).map(Box::new))
+            .transpose()?;
+        Ok(Prepared {
+            bytes,
+            attributes,
+            lines,
+            maps,
+            classes: refs.classes,
+            annotations,
+        })
+    }
+
+    fn write_lines(
+        &self,
+        out: &mut Vec<u8>,
+        offsets: &[u16],
+        length: u16,
+    ) -> Result<Option<usize>> {
+        if self.lines.is_empty() {
+            return Ok(None);
         }
-        if !self.lines.is_empty() {
-            let table = begin(out, pool.utf8("LineNumberTable"));
-            u2(out, 0);
-            let mut last = None;
-            for &(i, line) in &self.lines {
-                if let Some(&offset) = offsets.get(i)
-                    && offset < length
-                {
-                    if last == Some(offset) {
-                        out.truncate(out.len() - 4);
-                    }
-                    u2(out, offset);
-                    u2(out, line);
-                    last = Some(offset);
-                }
+        let at = out.len();
+        let table = begin(out, 0);
+        u2(out, 0);
+        // A code fragment or eliminated instruction can share a bytecode
+        // position with its successor. Keep only the last mark at that PC.
+        let mut previous = None;
+        for (index, &(i, line)) in self.lines.iter().enumerate() {
+            let offset = offsets[i];
+            if offset == length
+                || previous == Some(line)
+                || self
+                    .lines
+                    .get(index + 1)
+                    .is_some_and(|&(next, _)| offsets[next] == offset)
+            {
+                continue;
             }
-            let n = count((out.len() - table - 2) / 4, "too many line numbers")?;
-            out[table..table + 2].copy_from_slice(&n.to_be_bytes());
-            end(out, table)?;
+            u2(out, offset);
+            u2(out, line);
+            previous = Some(line);
         }
-        end(out, start)
+        let n = count((out.len() - table - 2) / 4, "too many line numbers")?;
+        if n == 0 {
+            out.truncate(at);
+            return Ok(None);
+        }
+        out[table..table + 2].copy_from_slice(&n.to_be_bytes());
+        end(out, table)?;
+        Ok(Some(at))
+    }
+}
+
+/// A class name is interned once, even when it recurs in a large
+/// number of full frames. Its class index is assigned during writing.
+struct MapReferences<'a> {
+    pool: &'a mut Pool,
+    offsets: &'a [u16],
+    classes: Vec<(usize, Name)>,
+}
+
+impl Flow<'_> {
+    fn write_maps(&self, out: &mut Vec<u8>, refs: &mut MapReferences<'_>) -> Result<Option<usize>> {
+        let maps = self.entries.iter().flatten().count();
+        if maps == 0 {
+            return Ok(None);
+        }
+        let at = out.len();
+        let table = begin(out, 0);
+        u2(out, count(maps, "too many stack maps")?);
+        let mut next = 0;
+        let mut previous = self.initial_locals.as_slice();
+        for (i, entry) in self.entries.iter().enumerate() {
+            if let Some(frame) = entry {
+                let offset = refs.offsets[i];
+                frame.write(out, refs, offset - next, previous)?;
+                next = offset + 1;
+                previous = frame.locals();
+            }
+        }
+        end(out, table)?;
+        Ok(Some(at))
     }
 }
 
@@ -121,13 +253,7 @@ fn jump(out: &mut Vec<u8>, condition: Option<Condition>, wide: bool) -> usize {
         if let Some(test) = condition {
             // Conditional branches have no wide opcode. Reverse the test
             // and skip the goto_w. The fall-through gets its own frame.
-            let base = if matches!(test, Condition::Null | Condition::NonNull) {
-                0xc6
-            } else {
-                0x99
-            };
-            let inverse = ((test as u8 - base) ^ 1) + base;
-            out.extend([inverse, 0, 8]);
+            out.extend([!test as u8, 0, 8]);
         }
         out.extend([0xc8, 0, 0, 0, 0]);
         out.len() - 5
@@ -271,16 +397,37 @@ fn ldc(out: &mut Vec<u8>, index: u16) {
     }
 }
 
-impl Frame<'_> {
+/// JVMS §4.7.4 counts long and double as one verification entry, even
+/// though the analysis tracks them as two local slots.
+fn entries<'a>(mut slots: &[Ty<'a>]) -> impl Iterator<Item = Ty<'a>> {
+    std::iter::from_fn(move || {
+        let &ty = slots.first()?;
+        slots = &slots[ty.slots()..];
+        Some(ty)
+    })
+}
+
+impl<'a> Frame<'a> {
+    fn locals(&self) -> &[Ty<'a>] {
+        // Omit undefined trailing locals, retaining both slots of a
+        // category-two value so prefix comparisons stay slot aligned.
+        let end = self
+            .locals
+            .iter()
+            .rposition(|&ty| ty != Ty::Top)
+            .map_or(0, |i| i + self.locals[i].slots());
+        &self.locals[..end]
+    }
+
     fn write(
         &self,
         out: &mut Vec<u8>,
-        pool: &mut Pool,
-        offsets: &[u16],
+        refs: &mut MapReferences<'_>,
         delta: u16,
-        previous: Option<&[Ty<'_>]>,
+        previous: &[Ty<'_>],
     ) -> Result<()> {
-        if previous == Some(&self.locals) && self.stack.len() <= 1 {
+        let locals = self.locals();
+        if previous == locals && self.stack.len() <= 1 {
             let empty = self.stack.is_empty();
             if let Ok(n @ 0..=63) = u8::try_from(delta) {
                 out.push(if empty { n } else { n + 64 });
@@ -288,32 +435,39 @@ impl Frame<'_> {
                 out.push(if empty { 251 } else { 247 });
                 u2(out, delta);
             }
-        } else {
-            out.push(255); // full_frame
+        } else if self.stack.is_empty()
+            && let Some(extra) = locals.strip_prefix(previous)
+            && let Ok(n @ 1..=3) = u8::try_from(entries(extra).count())
+        {
+            out.push(251 + n);
             u2(out, delta);
-            let position = out.len();
-            u2(out, 0);
-            let mut i = 0;
-            let mut entries = 0;
-            while i < self.locals.len() {
-                let ty = self.locals[i];
-                ty.write(out, pool, offsets);
-                entries += 1;
-                i += ty.slots();
+            for ty in entries(extra) {
+                ty.write(out, refs);
             }
-            out[position..position + 2]
-                .copy_from_slice(&count(entries, "stack map locals")?.to_be_bytes());
+        } else if self.stack.is_empty()
+            && let Some(removed) = previous.strip_prefix(locals)
+            && let Ok(n @ 1..=3) = u8::try_from(entries(removed).count())
+        {
+            out.push(251 - n);
+            u2(out, delta);
+        } else {
+            out.push(255);
+            u2(out, delta);
+            u2(out, count(entries(locals).count(), "stack map locals")?);
+            for ty in entries(locals) {
+                ty.write(out, refs);
+            }
             u2(out, count(self.stack.len(), "stack map operands")?);
         }
         for ty in &self.stack {
-            ty.write(out, pool, offsets);
+            ty.write(out, refs);
         }
         Ok(())
     }
 }
 
 impl Ty<'_> {
-    fn write(self, out: &mut Vec<u8>, pool: &mut Pool, offsets: &[u16]) {
+    fn write(self, out: &mut Vec<u8>, refs: &mut MapReferences<'_>) {
         match self {
             Self::Top => out.push(0),
             Self::Int => out.push(1),
@@ -324,22 +478,18 @@ impl Ty<'_> {
             Self::This => out.push(6),
             Self::Object(name) => {
                 out.push(7);
-                u2(out, pool.class(name));
+                refs.classes.push((out.len(), refs.pool.name(name)));
+                u2(out, 0);
             }
             Self::Uninit(i) => {
                 out.push(8);
-                u2(out, offsets[i]);
+                u2(out, refs.offsets[i]);
             }
         }
     }
 }
 
-fn exceptions(
-    out: &mut Vec<u8>,
-    pool: &mut Pool,
-    handlers: &[Handler<'_>],
-    offsets: &[u16],
-) -> Result<()> {
+fn exceptions(out: &mut Vec<u8>, handlers: &[Handler<'_>], offsets: &[u16]) -> Result<()> {
     let count_at = out.len();
     u2(out, 0);
     let mut size = 0;
@@ -352,7 +502,7 @@ fn exceptions(
         u2(out, start);
         u2(out, end);
         u2(out, offsets[handler.target]);
-        u2(out, handler.exception.map_or(0, |name| pool.class(name)));
+        u2(out, handler.index);
         size += 1;
     }
     out[count_at..count_at + 2]
@@ -405,15 +555,12 @@ fn dispatch(
     }
     target(out, table.default);
     let count = i32::try_from(table.cases.len()).map_err(|_| "too many switch cases")?;
-    // A table has one more header word. Each lookup needs two words.
-    if let (Some(&(low, _)), Some(&(high, _))) = (table.cases.first(), table.cases.last())
-        && i64::from(high) - i64::from(low) + 2 <= 2 * i64::from(count)
-    {
+    if let Some(keys) = table.dense_range() {
         out[origin] = 0xaa;
-        out.extend(low.to_be_bytes());
-        out.extend(high.to_be_bytes());
+        out.extend(keys.start().to_be_bytes());
+        out.extend(keys.end().to_be_bytes());
         let mut cases = table.cases.iter().copied().peekable();
-        for key in low..=high {
+        for key in keys {
             let label = cases
                 .next_if(|&(n, _)| n == key)
                 .map_or(table.default, |(_, l)| l);

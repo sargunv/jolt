@@ -1,3 +1,30 @@
+/*
+ * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! Expression attribution and lowering. Resolve assignable locations once,
 //! preserving Java's left-to-right receiver, index and argument evaluation.
 mod arguments;
@@ -38,6 +65,24 @@ impl CallResult {
 impl From<Option<Ty>> for CallResult {
     fn from(ty: Option<Ty>) -> Self {
         ty.map_or(Self::Unknown, Self::Known)
+    }
+}
+
+/// The update can leave the old operand, the new value or nothing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Update {
+    Postfix,
+    Prefix,
+    Discard,
+}
+
+impl Update {
+    fn keeping(self, keep: bool) -> Self {
+        if keep { self } else { Self::Discard }
+    }
+
+    fn result(self, ty: Ty) -> Ty {
+        if self == Self::Discard { Ty::Void } else { ty }
     }
 }
 
@@ -138,10 +183,18 @@ enum Selector<'s> {
 
 impl<'s> Body<'s, '_, '_> {
     pub(super) fn expr(&mut self, expr: j::Expression<'s>) -> Result<Ty> {
-        self.nested_expression(expr.syntax(), |body| body.lower(expr))
+        self.nested_expression(expr.syntax(), |body| body.lower(expr, true))
     }
 
-    fn lower(&mut self, expr: j::Expression<'s>) -> Result<Ty> {
+    pub(super) fn discard(&mut self, expr: j::Expression<'s>) -> Result<()> {
+        let ty = self.nested_expression(expr.syntax(), |body| body.lower(expr, false))?;
+        if ty != Ty::Void {
+            self.code.emit(if ty.wide() { Op::Pop2 } else { Op::Pop });
+        }
+        Ok(())
+    }
+
+    fn lower(&mut self, expr: j::Expression<'s>, keep: bool) -> Result<Ty> {
         use j::Expression as E;
         let at = expr.syntax();
         if let Some((ty, v)) = crate::constants::expression(self, expr)? {
@@ -168,28 +221,7 @@ impl<'s> Body<'s, '_, '_> {
             E::ObjectCreationExpression(o) => self.create_object(o, None),
             E::ThisExpression(t) => self.qualified_this(t),
             E::ArrayCreationExpression(a) => self.create_array(a),
-            E::AssignmentExpression(a) => {
-                let lhs = j::Expression::cast(a.left().at(at)?.syntax()).at(at)?;
-                let op = &*j::lexical_text(a.operator().at(at)?);
-                let place = if self.before_super && op == "=" {
-                    self.early_assignment(lhs)?
-                } else {
-                    self.place(lhs)?
-                };
-                let ty = self.place_type(&place);
-                let rhs = a.right().at(at)?;
-                if op == "=" {
-                    self.expect(rhs, &ty)?;
-                } else {
-                    self.read(&place, lhs.syntax(), true)?;
-                    let (right, fragment) = self.fragment(rhs)?;
-                    let result =
-                        self.combine(&ty, op.trim_end_matches('='), &right, fragment, at)?;
-                    self.cast(&result, &ty, at)?;
-                }
-                self.write(&place, &ty, lhs.syntax(), true)?;
-                Ok(ty)
-            }
+            E::AssignmentExpression(a) => self.assignment(a, keep),
             E::BinaryExpression(b) => self.binary(b),
             E::ConditionalExpression(c) => {
                 Ok(self.conditional(c, ConditionalContext::Standalone)?.0)
@@ -198,7 +230,7 @@ impl<'s> Body<'s, '_, '_> {
                 let op = &*j::lexical_text(u.operator().at(at)?);
                 let operand = u.operand().at(at)?;
                 if matches!(op, "++" | "--") {
-                    self.increment(operand, op, true)
+                    self.increment(operand, op, Update::Prefix.keeping(keep))
                 } else {
                     self.unary(operand, op)
                 }
@@ -206,7 +238,7 @@ impl<'s> Body<'s, '_, '_> {
             E::PostfixExpression(p) => self.increment(
                 p.operand().at(at)?,
                 &j::lexical_text(p.operator().at(at)?),
-                false,
+                Update::Postfix.keeping(keep),
             ),
             E::CastExpression(c) => self.cast_expression(c),
             E::InstanceofExpression(i)
@@ -223,6 +255,47 @@ impl<'s> Body<'s, '_, '_> {
             E::InstanceofExpression(i) => self.instance_of(i),
             _ => Err(feature(at)),
         }
+    }
+
+    fn assignment(&mut self, a: j::AssignmentExpression<'s>, keep: bool) -> Result<Ty> {
+        let at = a.syntax();
+        let lhs = j::Expression::cast(a.left().at(at)?.syntax()).at(at)?;
+        let op = &*j::lexical_text(a.operator().at(at)?);
+        let place = if self.before_super && op == "=" {
+            self.early_assignment(lhs)?
+        } else {
+            self.place(lhs)?
+        };
+        let ty = self.place_type(&place);
+        let rhs = a.right().at(at)?;
+        if op == "=" {
+            self.expect(rhs, &ty)?;
+        } else if let Place::Local(i) = place
+            && ty == Ty::Int
+            && matches!(op, "+=" | "-=")
+            && let Some((
+                Ty::Byte | Ty::Short | Ty::Char | Ty::Int,
+                jolt_classpath::Constant::Integer(value),
+            )) = crate::constants::expression(self, rhs)?
+        {
+            let delta = if op == "-=" {
+                value.wrapping_neg()
+            } else {
+                value
+            };
+            return self.increment_local(i, lhs.syntax(), delta, Update::Prefix.keeping(keep));
+        } else {
+            self.read(&place, lhs.syntax(), true)?;
+            let result = if op == "+=" {
+                self.add_assign(&ty, rhs, at)?
+            } else {
+                let (right, fragment) = self.fragment(rhs)?;
+                self.combine(&ty, op.trim_end_matches('='), &right, fragment, at)?
+            };
+            self.cast(&result, &ty, at)?;
+        }
+        self.write(&place, &ty, lhs.syntax(), keep)?;
+        Ok(if keep { ty } else { Ty::Void })
     }
 
     fn cast_expression(&mut self, c: j::CastExpression<'s>) -> Result<Ty> {
@@ -470,7 +543,15 @@ impl<'s> Body<'s, '_, '_> {
         if !crate::constants::expression(self, expr)?
             .is_some_and(|value| crate::constants::fits(&value, narrowed))
         {
-            return Err(error(at, format!("cannot convert {ty} to {target}")));
+            return Err(
+                error(at, format!("cannot convert {ty} to {target}")).with_detail(
+                    crate::diagnostic::Detail::Incompatible {
+                        found: ty.to_string(),
+                        required: target.to_string(),
+                        lossy: ty.numeric() && target.numeric(),
+                    },
+                ),
+            );
         }
         narrowed.adapt(target, &mut self.code);
         Ok(ty)
@@ -937,7 +1018,12 @@ impl<'s> Body<'s, '_, '_> {
             let (member, resolved) = self
                 .symbols
                 .lexical_field(self.class.unit, &self.class.name, name, at)?
-                .ok_or_else(missing)?;
+                .ok_or_else(|| {
+                    missing().with_detail(crate::diagnostic::Detail::MissingVariable {
+                        name: name.into(),
+                        owner: self.class.name.replace('/', "."),
+                    })
+                })?;
             lexical = resolved;
             (member, &lexical)
         } else {
@@ -1024,9 +1110,8 @@ impl<'s> Body<'s, '_, '_> {
         match p {
             Place::Capture(i) => self.load_capture(*i, at)?,
             Place::Local(i) => {
-                let l = &mut self.locals[*i];
-                l.read(at, self.guard_start.is_some_and(|start| l.slot < start))?;
-                self.code.load(ty.kind(), l.slot);
+                let slot = self.read_local(*i, at)?;
+                self.code.load(ty.kind(), slot);
             }
             Place::Field(r, _, accessor) => {
                 let is_static = r.member.access & access::STATIC != 0;
@@ -1144,26 +1229,8 @@ impl<'s> Body<'s, '_, '_> {
         }
         match p {
             Place::Local(i) => {
-                let l = &mut self.locals[*i];
-                if self.guard_start.is_some_and(|start| l.slot < start) {
-                    return Err(error(
-                        at,
-                        "cannot assign to a variable declared outside the guard",
-                    ));
-                }
-                if l.is_final && (!l.blank || !l.assigned.is_unassigned()) {
-                    return Err(error(
-                        at,
-                        format!("cannot assign to final variable {}", l.name),
-                    ));
-                }
-                self.code.store(ty.kind(), l.slot);
-                self.control
-                    .wrote(self.finals.assigned.len() + i, l.assigned, at);
-                if !l.assigned.is_unassigned() {
-                    l.reassign(at)?;
-                }
-                l.assigned = Assignment::Always;
+                let slot = self.write_local(*i, at)?;
+                self.code.store(ty.kind(), slot);
             }
             Place::Field(r, _, accessor) => {
                 if self.guard_start.is_some() {
@@ -1200,16 +1267,80 @@ impl<'s> Body<'s, '_, '_> {
         Ok(())
     }
 
-    fn increment(&mut self, operand: j::Expression<'s>, op: &str, prefix: bool) -> Result<Ty> {
+    fn read_local(&mut self, i: usize, at: Node<'_>) -> Result<u16> {
+        let l = &mut self.locals[i];
+        l.read(at, self.guard_start.is_some_and(|start| l.slot < start))?;
+        Ok(l.slot)
+    }
+
+    fn write_local(&mut self, i: usize, at: Node<'_>) -> Result<u16> {
+        let l = &mut self.locals[i];
+        if self.guard_start.is_some_and(|start| l.slot < start) {
+            return Err(error(
+                at,
+                "cannot assign to a variable declared outside the guard",
+            ));
+        }
+        if l.is_final && (!l.blank || !l.assigned.is_unassigned()) {
+            return Err(error(
+                at,
+                format!("cannot assign to final variable {}", l.name),
+            ));
+        }
+        self.control
+            .wrote(self.finals.assigned.len() + i, l.assigned, at);
+        if !l.assigned.is_unassigned() {
+            l.reassign(at)?;
+        }
+        l.assigned = Assignment::Always;
+        Ok(l.slot)
+    }
+
+    /// iinc changes one int local without touching the operand stack.
+    /// Preserve the old or new value only in a value context. A delta
+    /// beyond the wide form's signed short needs explicit arithmetic.
+    fn increment_local(
+        &mut self,
+        i: usize,
+        at: Node<'_>,
+        delta: i32,
+        update: Update,
+    ) -> Result<Ty> {
+        let slot = self.read_local(i, at)?;
+        self.write_local(i, at)?;
+        if update == Update::Postfix {
+            self.code.load(Kind::Int, slot);
+        }
+        if let Ok(n) = i16::try_from(delta) {
+            self.code.iinc(slot, n);
+        } else {
+            self.code.load(Kind::Int, slot);
+            self.code.int(delta.wrapping_abs());
+            self.code.emit(if delta < 0 { Op::ISub } else { Op::IAdd });
+            self.code.store(Kind::Int, slot);
+        }
+        if update == Update::Prefix {
+            self.code.load(Kind::Int, slot);
+        }
+        Ok(update.result(Ty::Int))
+    }
+
+    fn increment(&mut self, operand: j::Expression<'s>, op: &str, update: Update) -> Result<Ty> {
         let at = operand.syntax();
         let place = self.place(operand)?;
+        // Smaller integral types still require narrowing after arithmetic.
+        if let Place::Local(i) = place
+            && self.locals[i].ty == Ty::Int
+        {
+            return self.increment_local(i, at, if op == "++" { 1 } else { -1 }, update);
+        }
         let ty = self.read(&place, at, true)?;
         let unboxed = ty.primitive();
         let numeric = unboxed.as_ref().unwrap_or(&ty);
         if !numeric.numeric() {
             return Err(error(at, "increment requires a numeric variable"));
         }
-        if !prefix {
+        if update == Update::Postfix {
             self.duplicate(&place, &ty);
         }
         let mut one = Code::new();
@@ -1218,8 +1349,8 @@ impl<'s> Body<'s, '_, '_> {
         // JLS §15.14.2 narrows before boxing, even for Byte and Character.
         self.cast(&result, numeric, at)?;
         numeric.adapt(&ty, &mut self.code);
-        self.write(&place, &ty, at, prefix)?;
-        Ok(ty)
+        self.write(&place, &ty, at, update == Update::Prefix)?;
+        Ok(update.result(ty))
     }
 
     pub(super) fn operand(

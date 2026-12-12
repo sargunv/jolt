@@ -43,7 +43,12 @@ A source checkout includes a native compiler for a subset of Java 25. With JDK
 25 available through `JAVA_HOME`, run `mise run jolt compile -d out Main.java`.
 See the [compiler guide](./docs/internals/compiler.md) for a runnable example
 and known limitations, and the [correctness harness](./tools/compiler/README.md)
-for differential testing against javac.
+for differential testing against javac. Run `mise run compiler:parity` to check
+exact class files and diagnostics on the initial porting cases.
+
+The compiler and class file writer use
+[GPLv2 with the Classpath exception](./licenses/openjdk/README.md). The
+independent formatter and parser use [Apache 2.0](./LICENSE).
 
 ## Docs
 

@@ -1245,7 +1245,7 @@ impl Declaration<'_> {
 /// JVM dispatch includes the return descriptor. A caller compiled against a
 /// supertype must still find the narrowing override (JLS §13.1).
 pub(super) struct Bridge {
-    metadata: Option<Arc<MethodMetadata<'static>>>,
+    metadata: Option<Arc<MethodMetadata>>,
     name: String,
     erased: String,
     target: String,
@@ -1372,16 +1372,14 @@ impl Bridge {
             code.checkcast(name);
         }
         code.return_value(self.result);
-        let fallback;
-        let metadata = if let Some(attrs) = self.metadata.as_deref() {
-            attrs
-        } else {
-            fallback = MethodMetadata {
+        let metadata = self
+            .metadata
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| MethodMetadata {
                 method_parameters: vec![(None, a::SYNTHETIC); self.params.len()],
                 ..MethodMetadata::default()
-            };
-            &fallback
-        };
+            });
         out.method_with_metadata(
             self.access | a::BRIDGE | a::SYNTHETIC,
             &self.name,

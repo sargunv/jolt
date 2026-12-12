@@ -53,6 +53,7 @@ struct Error {
     offset: TextSize,
     kind: DiagnosticKind,
     message: String,
+    detail: Option<Box<diagnostic::Detail>>,
 }
 
 type Result<T> = std::result::Result<T, Error>;
@@ -63,6 +64,7 @@ fn error(node: Node<'_>, message: impl Into<String>) -> Error {
         offset: node.text_range().start(),
         kind: DiagnosticKind::Error,
         message: message.into(),
+        detail: None,
     }
 }
 
@@ -101,12 +103,8 @@ fn parse(
 ) -> std::result::Result<(java::JavaParse<'_>, declarations::Lexical), Diagnostic> {
     let parse = java::parse(&source.text);
     if let Some(d) = parse.diagnostics().first() {
-        let error =
-            annotations::syntax_error(parse.syntax(), d.range.start()).unwrap_or_else(|| Error {
-                offset: d.range.start(),
-                kind: DiagnosticKind::Error,
-                message: d.message.clone(),
-            });
+        let error = annotations::syntax_error(parse.syntax(), d.range.start())
+            .unwrap_or_else(|| diagnostic::syntax(d));
         return Err(source.diagnostic(error));
     }
     if !parse.syntax().is_recovery_free() {

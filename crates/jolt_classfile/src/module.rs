@@ -3,7 +3,7 @@ use super::{Class, Pool, Result, access, count};
 
 /// A module descriptor. Module names use dots. Package, service and
 /// implementation names use the class file's slash-separated spelling.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Module {
     pub name: String,
     pub flags: u16,
@@ -15,7 +15,7 @@ pub struct Module {
     pub provides: Vec<Provides>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Requires {
     pub name: String,
     pub flags: u16,
@@ -24,14 +24,14 @@ pub struct Requires {
 }
 
 /// An exports or opens directive. Empty targets grant access to all modules.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Exports {
     pub package: String,
     pub flags: u16,
     pub targets: Vec<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Provides {
     pub service: String,
     /// Provider order is observable through `ServiceLoader`.
@@ -44,16 +44,13 @@ impl Class {
     #[must_use]
     pub fn module(descriptor: &Module) -> Self {
         let mut class = Self::header(access::MODULE, "module-info", None);
-        match descriptor.encode(&mut class.pool) {
-            Ok(words) => class.attribute("Module", &words),
-            Err(e) => class.error = Some(e),
-        }
+        class.module = Some(descriptor.clone());
         class
     }
 }
 
 impl Module {
-    fn encode(&self, pool: &mut Pool) -> Result<Vec<u16>> {
+    pub(super) fn encode(&self, pool: &mut Pool) -> Result<Vec<u16>> {
         if self.flags & access::OPEN != 0 && !self.opens.is_empty() {
             return Err("open module cannot declare opens".into());
         }

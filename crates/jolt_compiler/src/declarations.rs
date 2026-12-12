@@ -1,3 +1,30 @@
+/*
+ * Copyright (c) 2003, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! Compilation units, type headers, and member entry (before body attribution).
 use crate::{
     ClassFile, Node, Required, Result, Source,
@@ -734,6 +761,7 @@ pub(super) enum Initializer<'s> {
         name: &'s str,
         ty: Ty,
         value: j::VariableInitializer<'s>,
+        declaration: Node<'s>,
         is_static: bool,
     },
     Block(j::Block<'s>, bool),
@@ -814,6 +842,7 @@ impl<'s> Declaration<'s> {
             .map(str::to_owned);
         let is_inner = enclosing_class.is_some();
         let class = Class {
+            member_of: member_of.map(|owner| (owner.to_owned(), header.name.to_owned())),
             enclosing_class,
             member_types: Vec::new(),
             permitted_subclasses: vec![],
@@ -890,17 +919,20 @@ impl<'s> Declaration<'s> {
             return Err(error(h.node, "compact source must declare a main method"));
         }
         if !interface && !self.methods.iter().any(|m| m.member.name == "<init>") {
-            self.methods.push(Method::new(
-                h.node,
-                "<init>",
-                if h.flags & a::ENUM != 0 {
-                    a::PRIVATE
-                } else {
-                    h.source_flags & VIS
-                },
-                Ty::Void,
-                Implementation::Constructor(None),
-            ));
+            self.methods.insert(
+                0,
+                Method::new(
+                    h.node,
+                    "<init>",
+                    if h.flags & a::ENUM != 0 {
+                        a::PRIVATE
+                    } else {
+                        h.source_flags & VIS
+                    },
+                    Ty::Void,
+                    Implementation::Constructor(None),
+                ),
+            );
         }
         self.declare_static_initializer();
         if self.is_inner {
@@ -1224,6 +1256,7 @@ impl<'s> Declaration<'s> {
             };
             if let Some(value) = var.initializer() {
                 self.initializers.push(Initializer::Field {
+                    declaration: at,
                     name,
                     ty,
                     value,
@@ -1576,16 +1609,7 @@ impl<'s> Declaration<'s> {
                 && j::RecordDeclaration::cast(at).is_some()
                 && m.delegates_to.get().is_none()
             {
-                attributes.method_parameters = m
-                    .params
-                    .iter()
-                    .map(|(name, _, is_final)| {
-                        (
-                            Some(self.unit.text(*name)),
-                            if *is_final { a::FINAL } else { 0 },
-                        )
-                    })
-                    .collect();
+                attributes.method_parameters = crate::records::parameters(self, m);
             }
             out.method_with_metadata(
                 m.member.access,
@@ -1593,8 +1617,14 @@ impl<'s> Declaration<'s> {
                 desc,
                 code,
                 &m.member.exceptions,
-                &attributes,
+                attributes,
             );
+        }
+        if j::RecordDeclaration::cast(at).is_some() {
+            let implicit = self.methods.first().is_some_and(|m| {
+                m.member.name == "<init>" && j::RecordDeclaration::cast(m.node).is_some()
+            });
+            out.order_record_constructors(implicit);
         }
         self.emit_initializer(&mut out, initializer, symbols)?;
         for bridge in &self.bridges {
@@ -1642,19 +1672,38 @@ impl Lowered<'_, '_> {
         };
         decl.emit_nest(symbols, members, &mut out);
         let at = decl.header.node;
-        let bytes = out.finish().map_err(|e| {
-            let location = match &e {
-                jolt_classfile::Error::Limit {
-                    method: Some(key), ..
-                } => decl
-                    .methods
-                    .iter()
-                    .find(|m| m.member.name == key.0 && m.member.descriptor == key.1)
-                    .map_or(at, |m| m.node),
-                _ => at,
-            };
-            crate::diagnostic::encoding(location, e)
-        })?;
+        let bytes = out
+            .finish_with(|name| {
+                let class = if let Some(class) = symbols.source.get(name) {
+                    Some(class)
+                } else {
+                    symbols.path.lookup(name).map_err(|e| {
+                        jolt_classfile::Error::Invalid(format!("reading {name}: {e}"))
+                    })?
+                };
+                Ok(class.and_then(|c| {
+                    c.member_of
+                        .as_ref()
+                        .map(|(owner, simple)| jolt_classfile::MemberClass {
+                            owner: owner.clone(),
+                            simple: simple.clone(),
+                            flags: c.access & !a::SUPER,
+                        })
+                }))
+            })
+            .map_err(|e| {
+                let location = match &e {
+                    jolt_classfile::Error::Limit {
+                        method: Some(key), ..
+                    } => decl
+                        .methods
+                        .iter()
+                        .find(|m| m.member.name == key.0 && m.member.descriptor == key.1)
+                        .map_or(at, |m| m.node),
+                    _ => at,
+                };
+                crate::diagnostic::encoding(location, e)
+            })?;
         Ok(ClassFile {
             name: decl.name.clone(),
             bytes,

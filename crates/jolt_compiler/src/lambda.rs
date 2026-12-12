@@ -52,7 +52,7 @@ impl Lambdas<'_> {
                 &method.descriptor,
                 Some(code),
                 &method.exceptions,
-                &jolt_classfile::MethodMetadata {
+                jolt_classfile::MethodMetadata {
                     annotations: jolt_classfile::Annotations {
                         types,
                         ..Default::default()

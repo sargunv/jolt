@@ -1,20 +1,58 @@
+/*
+ * Copyright (c) 2019, 2024, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
+//! Constant pool assignment follows javac's `PoolWriter`. A new entry gets
+//! its index before it refers to any other constants. Its dependencies
+//! join the tail of the same FIFO, skipping entries already in the pool.
 use std::hash::BuildHasher;
 
-use hashbrown::{HashMap, HashTable, hash_map::Entry, hash_table};
+use hashbrown::{HashMap, HashTable, hash_table};
 
 use super::{Bootstrap, BootstrapArg, Constant, Invoke, Result, count, u2};
 
-/// The serialized pool owns the keys for `CONSTANT_Utf8`. Offsets remain
-/// valid when the buffer grows. All other entries have fixed-size keys.
 pub(super) struct Pool {
-    strings: HashTable<Utf8>,
+    pub(super) referenced: Vec<String>,
+    strings: HashTable<Name>,
+    names: Vec<Utf8>,
+    text: Vec<u8>,
+    scratch: Vec<u8>,
     items: HashMap<Item, u16>,
+    pending: Vec<Item>,
     slots: usize,
     bytes: Vec<u8>,
-    scratch: Vec<u8>,
     overflow: bool,
-    bootstraps: Vec<u16>,
+    bootstraps: Vec<BootstrapKey>,
+    bootstrap_indices: HashTable<u16>,
 }
+
+// A spelling gets a stable identity as soon as it is used in a key.
+// Its CONSTANT_Utf8 index stays zero until the pool actually needs it.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) struct Name(u16);
 
 struct Utf8 {
     start: usize,
@@ -23,34 +61,66 @@ struct Utf8 {
 }
 
 impl Utf8 {
-    fn bytes<'a>(&self, pool: &'a [u8]) -> &'a [u8] {
-        &pool[self.start..self.start + usize::from(self.length)]
+    fn bytes<'a>(&self, text: &'a [u8]) -> &'a [u8] {
+        &text[self.start..self.start + usize::from(self.length)]
     }
 }
 
-#[derive(Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct Member {
+    tag: u8,
+    owner: Name,
+    name: Name,
+    descriptor: Name,
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
 enum Item {
-    One(u8, u16),
-    Handle(u8, u16),
-    Two(u8, u16, u16),
+    Utf8(Name),
+    Named(u8, Name),
+    Member(Member),
+    Handle(u8, Member),
+    NameAndType(Name, Name),
+    Dynamic(u16, Name, Name),
     Bits32(u8, [u8; 4]),
     Bits64(u8, [u8; 8]),
+}
+
+#[derive(Eq, Hash, PartialEq)]
+struct BootstrapKey {
+    method: Member,
+    arguments: Vec<Item>,
 }
 
 impl Pool {
     pub(super) fn new() -> Self {
         Self {
+            referenced: Vec::new(),
             strings: HashTable::with_capacity(12),
+            names: Vec::with_capacity(12),
+            text: Vec::with_capacity(128),
+            scratch: Vec::new(),
             items: HashMap::with_capacity(12),
+            pending: Vec::with_capacity(7),
             slots: 0,
             bytes: Vec::with_capacity(256),
-            scratch: Vec::new(),
             overflow: false,
             bootstraps: Vec::new(),
+            bootstrap_indices: HashTable::new(),
         }
     }
 
     pub(super) fn utf8(&mut self, text: &str) -> u16 {
+        let name = self.name(text);
+        self.intern(Item::Utf8(name))
+    }
+
+    pub(super) fn utf16(&mut self, units: &[u16]) -> u16 {
+        let name = self.modified(units.iter().copied());
+        self.intern(Item::Utf8(name))
+    }
+
+    pub(super) fn name(&mut self, text: &str) -> Name {
         if text.is_ascii() && !text.as_bytes().contains(&0) {
             self.encoded(text.as_bytes())
         } else {
@@ -58,11 +128,7 @@ impl Pool {
         }
     }
 
-    pub(super) fn utf16(&mut self, units: &[u16]) -> u16 {
-        self.modified(units.iter().copied())
-    }
-
-    fn modified(&mut self, units: impl Iterator<Item = u16>) -> u16 {
+    fn modified(&mut self, units: impl Iterator<Item = u16>) -> Name {
         let mut bytes = std::mem::take(&mut self.scratch);
         modified_utf8(&mut bytes, units);
         let index = self.encoded(&bytes);
@@ -71,54 +137,98 @@ impl Pool {
         index
     }
 
-    fn encoded(&mut self, text: &[u8]) -> u16 {
+    fn encoded(&mut self, text: &[u8]) -> Name {
         let Ok(length) = u16::try_from(text.len()) else {
             self.overflow = true;
-            return 0;
+            return self.encoded(&[]);
         };
         let hasher = self.items.hasher();
         let entry = match self.strings.entry(
             hasher.hash_one(text),
-            |key| key.bytes(&self.bytes) == text,
-            |key| hasher.hash_one(key.bytes(&self.bytes)),
+            |id| self.names[usize::from(id.0)].bytes(&self.text) == text,
+            |id| hasher.hash_one(self.names[usize::from(id.0)].bytes(&self.text)),
         ) {
-            hash_table::Entry::Occupied(entry) => return entry.get().index,
+            hash_table::Entry::Occupied(entry) => return *entry.get(),
             hash_table::Entry::Vacant(entry) => entry,
         };
-        self.slots += 1;
-        let index = u16::try_from(self.slots).unwrap_or_default();
-        self.bytes.push(1);
-        u2(&mut self.bytes, length);
-        let start = self.bytes.len();
-        self.bytes.extend_from_slice(text);
-        entry.insert(Utf8 {
-            start,
+        let Ok(id) = u16::try_from(self.names.len()) else {
+            // Every distinct spelling requires a pool slot. Keep an existing
+            // key usable until write() reports the class-file limit.
+            self.slots = usize::from(u16::MAX);
+            return Name(0);
+        };
+        self.names.push(Utf8 {
+            start: self.text.len(),
             length,
-            index,
+            index: 0,
         });
+        self.text.extend_from_slice(text);
+        entry.insert(Name(id));
+        Name(id)
+    }
+
+    fn enqueue(&mut self, item: Item) -> u16 {
+        let index = match item {
+            Item::Utf8(name) => &mut self.names[usize::from(name.0)].index,
+            _ => self.items.entry(item).or_default(),
+        };
+        if *index == 0 && self.slots < usize::from(u16::MAX) {
+            self.slots += 1;
+            *index = u16::try_from(self.slots).unwrap_or_default();
+            if matches!(item, Item::Bits64(..)) {
+                self.slots += 1;
+            }
+            self.pending.push(item);
+        }
+        *index
+    }
+
+    fn intern(&mut self, item: Item) -> u16 {
+        let index = self.enqueue(item);
+        let mut next = 0;
+        while next < self.pending.len() {
+            self.write_constant(self.pending[next]);
+            next += 1;
+        }
+        self.pending.clear();
         index
     }
 
-    fn intern(&mut self, key: Item) -> u16 {
-        let entry = match self.items.entry(key) {
-            Entry::Occupied(entry) => return *entry.get(),
-            Entry::Vacant(entry) => entry,
-        };
-        self.slots += 1;
-        let index = u16::try_from(self.slots).unwrap_or_default();
-        match *entry.key() {
-            Item::Handle(kind, reference) => {
+    fn reference(&mut self, dependency: Item) {
+        let id = self.enqueue(dependency);
+        u2(&mut self.bytes, id);
+    }
+
+    fn write_constant(&mut self, item: Item) {
+        match item {
+            Item::Utf8(name) => {
+                let text = &self.names[usize::from(name.0)];
+                self.bytes.push(1);
+                u2(&mut self.bytes, text.length);
+                self.bytes.extend_from_slice(text.bytes(&self.text));
+            }
+            Item::Named(tag, name) => {
+                self.bytes.push(tag);
+                self.reference(Item::Utf8(name));
+            }
+            Item::Member(member) => {
+                self.bytes.push(member.tag);
+                self.reference(Item::Named(7, member.owner));
+                self.reference(Item::NameAndType(member.name, member.descriptor));
+            }
+            Item::Handle(kind, member) => {
                 self.bytes.extend([15, kind]);
-                u2(&mut self.bytes, reference);
+                self.reference(Item::Member(member));
             }
-            Item::One(tag, value) => {
-                self.bytes.push(tag);
-                u2(&mut self.bytes, value);
+            Item::NameAndType(name, descriptor) => {
+                self.bytes.push(12);
+                self.reference(Item::Utf8(name));
+                self.reference(Item::Utf8(descriptor));
             }
-            Item::Two(tag, a, b) => {
-                self.bytes.push(tag);
-                u2(&mut self.bytes, a);
-                u2(&mut self.bytes, b);
+            Item::Dynamic(bootstrap, name, descriptor) => {
+                self.bytes.push(18);
+                u2(&mut self.bytes, bootstrap);
+                self.reference(Item::NameAndType(name, descriptor));
             }
             Item::Bits32(tag, bits) => {
                 self.bytes.push(tag);
@@ -127,50 +237,128 @@ impl Pool {
             Item::Bits64(tag, bits) => {
                 self.bytes.push(tag);
                 self.bytes.extend(bits);
-                self.slots += 1;
             }
         }
-        entry.insert(index);
-        index
     }
 
     pub(super) fn constant(&mut self, value: &Constant) -> u16 {
         let key = match value {
             Constant::Int(int) => Item::Bits32(3, int.to_be_bytes()),
+            // Java Float and Double equality canonicalizes all NaNs and
+            // distinguishes negative zero, as does DataOutputStream.
+            Constant::Float(float) if float.is_nan() => {
+                Item::Bits32(4, 0x7fc0_0000_u32.to_be_bytes())
+            }
             Constant::Float(float) => Item::Bits32(4, float.to_be_bytes()),
             Constant::Long(long) => Item::Bits64(5, long.to_be_bytes()),
+            Constant::Double(double) if double.is_nan() => {
+                Item::Bits64(6, 0x7ff8_0000_0000_0000_u64.to_be_bytes())
+            }
             Constant::Double(double) => Item::Bits64(6, double.to_be_bytes()),
-            Constant::String(text) => Item::One(8, self.utf8(text)),
-            Constant::Utf16(units) => Item::One(8, self.utf16(units)),
+            Constant::String(text) => Item::Named(8, self.name(text)),
+            Constant::Utf16(units) => Item::Named(8, self.modified(units.iter().copied())),
         };
         self.intern(key)
     }
 
+    // A binary name can contain '$' even at top level. Only the symbol
+    // table can confirm a declaring class and the source-level simple name.
+    fn reference_type(&mut self, name: &str) {
+        if name.contains('$') {
+            if name.starts_with('[') {
+                self.refer_descriptor(name);
+            } else {
+                self.referenced.push(name.into());
+            }
+        }
+    }
+
+    fn refer_descriptor(&mut self, descriptor: &str) {
+        if descriptor.contains('$') {
+            for part in descriptor.split_terminator(';') {
+                if let Some((_, name)) = part.split_once('L')
+                    && name.contains('$')
+                {
+                    self.referenced.push(name.into());
+                }
+            }
+        }
+    }
+
+    pub(super) fn descriptor(&mut self, descriptor: &str) -> u16 {
+        self.refer_descriptor(descriptor);
+        self.utf8(descriptor)
+    }
+
     pub(super) fn class(&mut self, name: &str) -> u16 {
-        let utf8 = self.utf8(name);
-        self.intern(Item::One(7, utf8))
+        self.reference_type(name);
+        let name = self.name(name);
+        self.named_class(name)
+    }
+
+    pub(super) fn named_class(&mut self, name: Name) -> u16 {
+        self.intern(Item::Named(7, name))
     }
 
     pub(super) fn module(&mut self, name: &str) -> u16 {
-        let utf8 = self.utf8(name);
-        self.intern(Item::One(19, utf8))
+        let name = self.name(name);
+        self.intern(Item::Named(19, name))
     }
 
     pub(super) fn package(&mut self, name: &str) -> u16 {
-        let utf8 = self.utf8(name);
-        self.intern(Item::One(20, utf8))
+        let name = self.name(name);
+        self.intern(Item::Named(20, name))
+    }
+
+    fn member_key(&mut self, tag: u8, owner: &str, name: &str, descriptor: &str) -> Member {
+        self.reference_type(owner);
+        self.refer_descriptor(descriptor);
+        Member {
+            tag,
+            owner: self.name(owner),
+            name: self.name(name),
+            descriptor: self.name(descriptor),
+        }
     }
 
     pub(super) fn member(&mut self, tag: u8, owner: &str, name: &str, descriptor: &str) -> u16 {
-        let owner = self.class(owner);
-        let ty = self.name_and_type(name, descriptor);
-        self.intern(Item::Two(tag, owner, ty))
+        let member = self.member_key(tag, owner, name, descriptor);
+        self.intern(Item::Member(member))
     }
 
     pub(super) fn name_and_type(&mut self, name: &str, descriptor: &str) -> u16 {
-        let name = self.utf8(name);
-        let descriptor = self.utf8(descriptor);
-        self.intern(Item::Two(12, name, descriptor))
+        let name = self.name(name);
+        let descriptor = self.name(descriptor);
+        self.intern(Item::NameAndType(name, descriptor))
+    }
+
+    fn bootstrap_argument(&mut self, arg: &BootstrapArg) -> Item {
+        match arg {
+            BootstrapArg::Int(value) => Item::Bits32(3, value.to_be_bytes()),
+            BootstrapArg::Class(name) => {
+                self.reference_type(name);
+                Item::Named(7, self.name(name))
+            }
+            BootstrapArg::String(text) => Item::Named(8, self.name(text)),
+            BootstrapArg::Utf16(units) => Item::Named(8, self.modified(units.iter().copied())),
+            BootstrapArg::GetField {
+                owner,
+                name,
+                descriptor,
+            } => Item::Handle(1, self.member_key(9, owner, name, descriptor)),
+            BootstrapArg::MethodType(signature) => {
+                self.refer_descriptor(signature);
+                Item::Named(16, self.name(signature))
+            }
+            BootstrapArg::Method(handle) => {
+                let tag = match handle.kind {
+                    Invoke::StaticInterface | Invoke::SpecialInterface | Invoke::Interface => 11,
+                    _ => 10,
+                };
+                let member = self.member_key(tag, &handle.owner, &handle.name, &handle.descriptor);
+                Item::Handle(handle.reference_kind(), member)
+            }
+        }
     }
 
     pub(super) fn dynamic(
@@ -179,57 +367,60 @@ impl Pool {
         descriptor: &str,
         bootstrap: &Bootstrap,
     ) -> Result<u16> {
-        let member = self.member(10, &bootstrap.owner, &bootstrap.name, &bootstrap.descriptor);
-        let method = self.intern(Item::Handle(6, member));
-        if self.bootstraps.is_empty() {
-            self.bootstraps.push(0);
-        }
-        // The bootstrap index is zero-based, unlike constant pool indices.
-        let index = self.bootstraps[0];
-        self.bootstraps[0] = index.checked_add(1).ok_or("too many bootstrap methods")?;
-        self.bootstraps.extend([
-            method,
-            count(bootstrap.arguments.len(), "too many bootstrap arguments")?,
-        ]);
-        for arg in &bootstrap.arguments {
-            let id = match arg {
-                BootstrapArg::Int(value) => self.constant(&Constant::Int(*value)),
-                BootstrapArg::Class(name) => self.class(name),
-                BootstrapArg::String(text) => {
-                    let utf8 = self.utf8(text);
-                    self.intern(Item::One(8, utf8))
-                }
-                BootstrapArg::GetField {
-                    owner,
-                    name,
-                    descriptor,
-                } => {
-                    let field = self.member(9, owner, name, descriptor);
-                    self.intern(Item::Handle(1, field))
-                }
-                BootstrapArg::MethodType(signature) => {
-                    let text = self.utf8(signature);
-                    self.intern(Item::One(16, text))
-                }
-                BootstrapArg::Method(handle) => {
-                    let tag = match handle.kind {
-                        Invoke::StaticInterface | Invoke::SpecialInterface | Invoke::Interface => {
-                            11
-                        }
-                        _ => 10,
-                    };
-                    let member = self.member(tag, &handle.owner, &handle.name, &handle.descriptor);
-                    self.intern(Item::Handle(handle.reference_kind(), member))
-                }
-            };
-            self.bootstraps.push(id);
-        }
-        let ty = self.name_and_type(name, descriptor);
-        Ok(self.intern(Item::Two(18, index, ty)))
+        count(bootstrap.arguments.len(), "too many bootstrap arguments")?;
+        self.refer_descriptor(descriptor);
+        let key = BootstrapKey {
+            method: self.member_key(10, &bootstrap.owner, &bootstrap.name, &bootstrap.descriptor),
+            arguments: bootstrap
+                .arguments
+                .iter()
+                .map(|a| self.bootstrap_argument(a))
+                .collect(),
+        };
+        let hasher = self.items.hasher();
+        let index = match self.bootstrap_indices.entry(
+            hasher.hash_one(&key),
+            |id| self.bootstraps[usize::from(*id)] == key,
+            |id| hasher.hash_one(&self.bootstraps[usize::from(*id)]),
+        ) {
+            hash_table::Entry::Occupied(entry) => *entry.get(),
+            hash_table::Entry::Vacant(entry) => {
+                let id = count(self.bootstraps.len() + 1, "too many bootstrap methods")? - 1;
+                self.bootstraps.push(key);
+                entry.insert(id);
+                id
+            }
+        };
+        let name = self.name(name);
+        let descriptor = self.name(descriptor);
+        Ok(self.intern(Item::Dynamic(index, name, descriptor)))
     }
 
     pub(super) fn take_bootstraps(&mut self) -> Vec<u16> {
-        std::mem::take(&mut self.bootstraps)
+        if self.bootstraps.is_empty() {
+            return Vec::new();
+        }
+        // ClassWriter.writeBootstrapMethods first enters every static
+        // argument, then writes the bootstrap handles in encounter order.
+        self.utf8("BootstrapMethods");
+        let methods = std::mem::take(&mut self.bootstraps);
+        self.bootstrap_indices.clear();
+        let size = 1 + methods
+            .iter()
+            .map(|key| 2 + key.arguments.len())
+            .sum::<usize>();
+        let mut words = Vec::with_capacity(size);
+        words.push(u16::try_from(methods.len()).unwrap_or_default());
+        for key in &methods {
+            words.extend([0, u16::try_from(key.arguments.len()).unwrap_or_default()]);
+            words.extend(key.arguments.iter().map(|&arg| self.intern(arg)));
+        }
+        let mut offset = 1;
+        for key in methods {
+            words[offset] = self.intern(Item::Handle(6, key.method));
+            offset += 2 + key.arguments.len();
+        }
+        words
     }
 
     pub(super) fn byte_len(&self) -> usize {

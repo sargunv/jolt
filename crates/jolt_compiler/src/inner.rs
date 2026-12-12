@@ -300,7 +300,7 @@ impl Declaration<'_> {
                 &m.member.descriptor,
                 Some(code),
                 &m.member.exceptions,
-                &crate::annotations::method(self, m, symbols)?,
+                crate::annotations::method(self, m, symbols)?,
             );
         }
         Ok(())

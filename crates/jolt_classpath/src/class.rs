@@ -18,6 +18,9 @@ pub struct Class {
     /// A non-static member class receives an instance of this type as
     /// the first constructor parameter (JVMS §4.7.6, JLS §8.8.1).
     pub enclosing_class: Option<String>,
+    /// The declaring type and simple name recorded in `InnerClasses`, including
+    /// static members. Local and anonymous classes have no declaring type.
+    pub member_of: Option<(String, String)>,
     /// Directly declared member types, by simple and binary name, including static ones.
     pub member_types: Vec<(String, String)>,
     /// Generic signature from the optional JVMS §4.7.9 attribute.
@@ -151,7 +154,7 @@ impl Class {
         let fields = pool.members(&mut input, true, None)?;
         let methods = pool.members(&mut input, false, annotation.as_deref_mut())?;
 
-        let mut enclosing_class = None;
+        let mut member_of = None;
         let mut member_types = Vec::new();
         let mut signature = None;
         let mut permitted_subclasses = Vec::new();
@@ -195,20 +198,18 @@ impl Class {
             {
                 pool.meta_annotations(data, ty)?;
             } else if attribute == b"InnerClasses" {
-                pool.inner_classes(
-                    data,
-                    this,
-                    &mut access,
-                    &mut enclosing_class,
-                    &mut member_types,
-                )?;
+                pool.inner_classes(data, this, &mut access, &mut member_of, &mut member_types)?;
             }
         }
         input.end()?;
         Ok(Self {
             annotation,
             name,
-            enclosing_class,
+            enclosing_class: member_of
+                .as_ref()
+                .filter(|_| access & 0x0008 == 0)
+                .map(|(owner, _)| owner.clone()),
+            member_of,
             member_types,
             signature,
             access,
@@ -260,7 +261,7 @@ impl<'a> Pool<'a> {
         mut data: Input<'a>,
         this: u16,
         access: &mut u16,
-        enclosing_class: &mut Option<String>,
+        member_of: &mut Option<(String, String)>,
         member_types: &mut Vec<(String, String)>,
     ) -> Result<()> {
         const MEMBER_FLAGS: u16 = 0x000f;
@@ -274,8 +275,8 @@ impl<'a> Pool<'a> {
                 member_types.push((self.text(simple)?, self.class(inner)?));
             }
             if self.class_named(inner, name)? {
-                if outer != 0 && flags & 0x0008 == 0 {
-                    *enclosing_class = Some(self.class(outer)?);
+                if outer != 0 && simple != 0 {
+                    *member_of = Some((self.class(outer)?, self.text(simple)?));
                 }
                 *access = (*access & !MEMBER_FLAGS) | (flags & MEMBER_FLAGS);
             }

@@ -4,7 +4,7 @@
 mod spill;
 
 use super::{
-    Code, Condition, Constant, Field, Insn, Invoke, Kind, Op,
+    Code, Condition, Constant, Field, FrameHint, Insn, Invoke, Kind, Op,
     types::{self, Signature, Ty},
 };
 use crate::{Result, access};
@@ -77,19 +77,14 @@ impl<'a> Frame<'a> {
         Ok(ty)
     }
 
-    fn merge(
-        &mut self,
-        other: &Self,
-        locals: &[Option<&'a str>],
-        top: Option<&'a str>,
-    ) -> Result<bool> {
+    fn merge(&mut self, other: &Self, locals: &[Local<'a>], top: Option<&'a str>) -> Result<bool> {
         if self.stack.len() != other.stack.len() {
             return Err("inconsistent stack heights at branch target".into());
         }
         let mut changed = self.locals.len() > other.locals.len();
         self.locals.truncate(other.locals.len());
         for (i, (old, &next)) in self.locals.iter_mut().zip(&other.locals).enumerate() {
-            let merged = old.merge(next.declared(locals.get(i).copied().flatten()));
+            let merged = old.merge(next.declared(locals.get(i).and_then(|local| local.name)));
             changed |= merged != *old;
             *old = merged;
         }
@@ -410,12 +405,20 @@ pub(super) struct Handler<'a> {
     pub(super) end: usize,
     pub(super) target: usize,
     pub(super) exception: Option<&'a str>,
+    pub(super) index: u16,
+}
+
+#[derive(Clone, Copy)]
+struct Local<'a> {
+    name: Option<&'a str>,
+    end: usize,
 }
 
 pub(super) struct Flow<'a> {
     spills: Option<Box<spill::Spills>>,
-    local_types: Vec<Option<&'a str>>,
+    local_types: Vec<Local<'a>>,
     results: Vec<Option<&'a str>>,
+    pub(super) initial_locals: Vec<Ty<'a>>,
     pub(super) handlers: Vec<Handler<'a>>,
     pub(super) entries: Vec<Option<Box<Frame<'a>>>>,
     pub(super) live: Vec<bool>,
@@ -425,18 +428,32 @@ pub(super) struct Flow<'a> {
 
 impl<'a> Flow<'a> {
     fn register_types(&mut self, code: &'a Code) {
-        for reference in &code.references {
-            let (types, index, name) = match reference {
-                super::Reference::Operand(pc, name) => (&mut self.results, *pc, name),
-                super::Reference::Local(slot, name) => {
-                    (&mut self.local_types, usize::from(*slot), name)
+        for hint in &code.hints {
+            match *hint {
+                FrameHint::Operand(pc, ref name) => {
+                    if self.results.len() <= pc {
+                        self.results.resize(pc + 1, None);
+                    }
+                    self.results[pc] = Some(name);
                 }
-            };
-            if types.len() <= index {
-                types.resize(index + 1, None);
+                FrameHint::Local(slot, ref name) => self.local(slot).name = Some(name),
+                FrameHint::LocalEnd(pc, slot) => self.local(slot).end = pc,
             }
-            types[index] = Some(name);
         }
+    }
+
+    fn local(&mut self, slot: u16) -> &mut Local<'a> {
+        let i = usize::from(slot);
+        if self.local_types.len() <= i {
+            self.local_types.resize(
+                i + 1,
+                Local {
+                    name: None,
+                    end: usize::MAX,
+                },
+            );
+        }
+        &mut self.local_types[i]
     }
 
     fn incoming(
@@ -461,8 +478,14 @@ impl<'a> Flow<'a> {
                 // subtype can propagate to a later temporary slot before
                 // this block sees its second incoming edge.
                 let mut first = Box::new(state.clone());
-                for (ty, &name) in first.locals.iter_mut().zip(&self.local_types) {
-                    *ty = ty.declared(name);
+                // Top remains Top on subsequent merges. End only the
+                // indicated slot, as later slots can hold live temporaries.
+                for (ty, local) in first.locals.iter_mut().zip(&self.local_types) {
+                    *ty = if index >= local.end {
+                        Ty::Top
+                    } else {
+                        ty.declared(local.name)
+                    };
                 }
                 if let Some(ty) = first.stack.last_mut() {
                     *ty = ty.declared(result);
@@ -502,6 +525,7 @@ impl Code {
                 end,
                 target,
                 exception: catch.exception.as_deref(),
+                index: 0,
             });
         }
         Ok(handlers)
@@ -555,6 +579,7 @@ impl Code {
             spills: None,
             local_types: Vec::new(),
             results: Vec::new(),
+            initial_locals: Vec::new(),
             handlers,
             entries: vec![None; len],
             live: vec![false; len],
@@ -570,6 +595,7 @@ impl Code {
         let mut budget = 4 * 1024 * 1024;
         let initial = Frame::initial(owner, name, flags, signature);
         flow.incoming(0, &initial, &mut work, &mut budget)?;
+        flow.initial_locals = initial.locals;
         let result = signature.result.map_or(Kind::Void, Ty::kind);
         while let Some(start) = work.pop() {
             let mut state = flow.entries[start]
