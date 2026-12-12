@@ -231,7 +231,6 @@ fn constant_body<'s>(
         parent,
         diamond: false,
         method: None,
-        captures: Vec::new(),
         finals: Finals::default(),
     });
     b.finish_anonymous(decl, class, ctor)

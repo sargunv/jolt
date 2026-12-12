@@ -62,9 +62,13 @@ pub enum TypeTarget {
     Catch(usize),
     InstanceOf,
     New,
+    ConstructorReference,
+    MethodReference,
     Cast,
     ConstructorArgument(usize),
     MethodArgument(usize),
+    ConstructorReferenceArgument(usize),
+    MethodReferenceArgument(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -135,9 +139,13 @@ impl TypeAnnotation {
                 let (tag, arg) = match target {
                     TypeTarget::InstanceOf => (0x43, None),
                     TypeTarget::New => (0x44, None),
+                    TypeTarget::ConstructorReference => (0x45, None),
+                    TypeTarget::MethodReference => (0x46, None),
                     TypeTarget::Cast => (0x47, Some(0)),
                     TypeTarget::ConstructorArgument(i) => (0x48, Some(index(i)?)),
                     TypeTarget::MethodArgument(i) => (0x49, Some(index(i)?)),
+                    TypeTarget::ConstructorReferenceArgument(i) => (0x4a, Some(index(i)?)),
+                    TypeTarget::MethodReferenceArgument(i) => (0x4b, Some(index(i)?)),
                     _ => return Err("invalid instruction type annotation".into()),
                 };
                 out.push(tag);

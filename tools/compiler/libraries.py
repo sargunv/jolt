@@ -118,6 +118,10 @@ LIBRARIES = {
         "commons-cli:commons-cli:1.9.0",
         "d551046d6abf01a6cd27cacb607b320daa90ade1b7a6e96ea98d142b18d9170e",
     ),
+    "commons-lang3": Library(
+        "org.apache.commons:commons-lang3:3.17.0",
+        "5fdcac21ad329766054a95367d7583dfcdca737d221d5e01a5f2a198c04c6b18",
+    ),
     "re2j": Library(
         "com.google.re2j:re2j:1.8",
         "4378db846db2d91c8028fe32efcb183a1f1b4157339d0a3b4c46b2c6b0655d7c",

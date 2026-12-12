@@ -3,6 +3,7 @@
 use crate::{
     Node, Required, Result,
     body::{Assignment, Body, ConditionalContext},
+    control::SwitchResult,
     error, feature,
     generics::Inference,
     item, literals,
@@ -15,6 +16,7 @@ use jolt_syntax::AstNode;
 
 enum Place {
     Local(usize),
+    Capture(usize),
     Field(Resolved, Ty),
     Element(Ty),
     Length,
@@ -81,7 +83,7 @@ impl<'s> Body<'s, '_, '_> {
             return Ok(ty);
         }
         match expr {
-            E::SwitchExpression(s) => self.switch_expr(s),
+            E::SwitchExpression(s) => self.switch_expr(s, SwitchResult::Standalone),
             E::LiteralExpression(lit) => self.literal(lit, false),
             E::ClassLiteralExpression(literal) => self.class_object(literal),
             E::ParenthesizedExpression(p) => self.expr(p.expression().at(at)?),
@@ -99,9 +101,13 @@ impl<'s> Body<'s, '_, '_> {
             E::ArrayCreationExpression(a) => self.create_array(a),
             E::AssignmentExpression(a) => {
                 let lhs = j::Expression::cast(a.left().at(at)?.syntax()).at(at)?;
-                let place = self.place(lhs)?;
-                let ty = self.place_type(&place);
                 let op = &*j::lexical_text(a.operator().at(at)?);
+                let place = if self.before_super && op == "=" {
+                    self.early_assignment(lhs)?
+                } else {
+                    self.place(lhs)?
+                };
+                let ty = self.place_type(&place);
                 let rhs = a.right().at(at)?;
                 if op == "=" {
                     self.expect(rhs, &ty)?;
@@ -543,6 +549,7 @@ impl<'s> Body<'s, '_, '_> {
         if let j::Expression::NameExpression(n) = expr {
             let first = self.class.unit.text(n.identifier().at(at)?);
             if !self.locals.iter().any(|l| l.name == first)
+                && !self.class.captures.iter().any(|c| c.name == first)
                 && self
                     .symbols
                     .simple_field(self.class.unit, &self.class.name, first, at)?
@@ -684,10 +691,78 @@ impl<'s> Body<'s, '_, '_> {
         let place = self.place(expr)?;
         match &place {
             Place::Local(i) if !self.locals[*i].reassigned => self.locals[*i].is_final = true,
+            Place::Capture(_) => (),
             Place::Field(r, _) if r.member.access & access::FINAL != 0 => (),
             _ => return Err(error(at, "resource must be final or effectively final")),
         }
         self.read(&place, at, false)
+    }
+
+    /// JLS §8.8.7.1 permits a write to a field declared by this class
+    /// with no initializer. The verifier permits only putfield on the
+    /// uninitialized receiver. Reads, increments and compound assignments
+    /// therefore still go through the ordinary receiver checks.
+    fn early_assignment(&mut self, mut lhs: j::Expression<'s>) -> Result<Place> {
+        use j::Expression as E;
+        while let E::ParenthesizedExpression(p) = lhs {
+            lhs = p.expression().at(p.syntax())?;
+        }
+        let at = lhs.syntax();
+        let (name, qualified) = match lhs {
+            E::NameExpression(n) => {
+                let name = self.class.unit.text(n.identifier().at(at)?);
+                if self.locals.iter().any(|l| l.name == name)
+                    || self.class.captures.iter().any(|c| c.name == name)
+                {
+                    return self.place(lhs);
+                }
+                (name, false)
+            }
+            E::FieldAccessExpression(f) => {
+                let mut receiver = f.receiver().at(at)?;
+                while let E::ParenthesizedExpression(p) = receiver {
+                    receiver = p.expression().at(p.syntax())?;
+                }
+                let E::ThisExpression(this) = receiver else {
+                    return self.place(lhs);
+                };
+                if let Some(q) = this.qualifier()
+                    && self.qualifier_type(q, at)? != self.class.name
+                {
+                    return self.place(lhs);
+                }
+                (
+                    self.class.unit.text(f.name().at(at)?),
+                    this.qualifier().is_some(),
+                )
+            }
+            _ => return self.place(lhs),
+        };
+        let Some(&(site, is_static)) = self.class.field_sites.get(name) else {
+            return self.place(lhs);
+        };
+        if !is_static
+            && j::VariableDeclarator::cast(site)
+                .and_then(j::VariableDeclarator::initializer)
+                .is_some()
+        {
+            return Err(error(
+                at,
+                format!("cannot assign initialized field {name} before constructor invocation"),
+            ));
+        }
+        let owner = &self.class.name;
+        let member = self.symbols.field(owner, owner, name, at)?.at(at)?;
+        if qualified && member.member.access & access::FINAL != 0 {
+            return Err(error(at, "cannot assign to qualified final field"));
+        }
+        if !is_static {
+            self.code.load(Kind::Ref, 0);
+        }
+        let ty = self
+            .symbols
+            .field_type(&member, Some(&self.this_type(owner)), at)?;
+        Ok(Place::Field(member, ty))
     }
 
     fn place(&mut self, mut expr: j::Expression<'s>) -> Result<Place> {
@@ -701,12 +776,8 @@ impl<'s> Body<'s, '_, '_> {
                 if let Some(i) = self.locals.iter().rposition(|l| l.name == name) {
                     return Ok(Place::Local(i));
                 }
-                if let Some(info) = &self.class.anonymous
-                    && let Some(capture) = info.captures.iter().find(|c| c.name == name)
-                {
-                    self.load_this(at)?;
-                    let field = capture.resolved(&self.class.name);
-                    return Ok(Place::Field(field, capture.ty.clone()));
+                if let Some(i) = self.class.captures.iter().position(|c| c.name == name) {
+                    return Ok(Place::Capture(i));
                 }
                 (Receiver::Implicit, name)
             }
@@ -813,6 +884,7 @@ impl<'s> Body<'s, '_, '_> {
     fn place_type(&self, p: &Place) -> Ty {
         match p {
             Place::Local(i) => self.locals[*i].ty.clone(),
+            Place::Capture(i) => self.class.captures[*i].ty.clone(),
             Place::Field(_, ty) | Place::Element(ty) => ty.clone(),
             Place::Length => Ty::Int,
         }
@@ -821,9 +893,10 @@ impl<'s> Body<'s, '_, '_> {
     fn read(&mut self, p: &Place, at: Node<'_>, retain: bool) -> Result<Ty> {
         let ty = self.place_type(p).read_type();
         match p {
+            Place::Capture(i) => self.load_capture(*i, at)?,
             Place::Local(i) => {
                 let l = &self.locals[*i];
-                if l.assigned != Assignment::Always {
+                if !l.assigned.is_assigned() {
                     return Err(error(at, format!("{} might not be initialized", l.name)));
                 }
                 self.code.load(ty.kind(), l.slot);
@@ -929,16 +1002,17 @@ impl<'s> Body<'s, '_, '_> {
         match p {
             Place::Local(i) => {
                 let l = &mut self.locals[*i];
-                if l.is_final && l.assigned != Assignment::Never {
+                if l.is_final && (!l.blank || !l.assigned.is_unassigned()) {
                     return Err(error(
                         at,
                         format!("cannot assign to final variable {}", l.name),
                     ));
                 }
                 self.code.store(ty.kind(), l.slot);
-                l.reassigned |= l.assigned != Assignment::Never;
+                self.control
+                    .wrote(self.finals.assigned.len() + i, l.assigned, at);
+                l.reassigned |= !l.assigned.is_unassigned();
                 l.assigned = Assignment::Always;
-                self.control.wrote(self.finals.assigned.len() + i);
             }
             Place::Field(r, _) => {
                 let is_static = r.member.access & access::STATIC != 0;
@@ -946,8 +1020,8 @@ impl<'s> Body<'s, '_, '_> {
                     if r.owner != self.class.name || !self_reference(at) {
                         return Err(error(at, "cannot assign to final field"));
                     }
-                    let index = self.finals.write(&r.member.name, at)?;
-                    self.control.wrote(index);
+                    let (index, before) = self.finals.write(&r.member.name, at)?;
+                    self.control.wrote(index, before, at);
                 }
                 self.code.field(
                     if is_static {
@@ -961,6 +1035,7 @@ impl<'s> Body<'s, '_, '_> {
                 );
             }
             Place::Element(t) => self.code.emit(t.array_ops().1),
+            Place::Capture(_) => return Err(error(at, "cannot assign to captured variable")),
             Place::Length => return Err(error(at, "array length is final")),
         }
         Ok(())
@@ -1005,6 +1080,9 @@ impl<'s> Body<'s, '_, '_> {
             (E::ObjectCreationExpression(o), _) => {
                 self.nested_expression(at, |body| body.create_object(o, target))?
             }
+            (E::SwitchExpression(s), Some(target)) => self.nested_expression(at, |body| {
+                body.switch_expr(s, SwitchResult::Assignment(target.clone()))
+            })?,
             (E::ConditionalExpression(c), Some(target)) => {
                 self.nested_expression(at, |body| {
                     body.conditional(c, ConditionalContext::Assignment(target))
@@ -1071,7 +1149,7 @@ impl<'s> Body<'s, '_, '_> {
         at: Node<'_>,
     ) -> Result<std::borrow::Cow<'a, [Ty]>> {
         use std::borrow::Cow;
-        Ok(match receiver {
+        let mut args = match receiver {
             Receiver::Implicit | Receiver::Enclosing(_) => {
                 Cow::Owned(self.symbols.implicit_arguments(owner))
             }
@@ -1083,8 +1161,17 @@ impl<'s> Body<'s, '_, '_> {
                 Cow::Owned(self.symbols.bound_arguments(self.class.unit, name, at)?)
             }
             Receiver::Value(t) => Cow::Borrowed(t.arguments()),
-            Receiver::Type(_) | Receiver::Imported(_) => Cow::Borrowed(&[]),
-        })
+            Receiver::Type(_) | Receiver::Imported(_) => Cow::Borrowed(&[][..]),
+        };
+        // Target typing and final applicability must share one capture
+        // for this receiver, including uses of it inside a SAM signature.
+        if args
+            .iter()
+            .any(|arg| matches!(arg, Ty::Wildcard | Ty::Extends(_) | Ty::Super(_)))
+        {
+            self.symbols.capture_parameters(owner, args.to_mut(), at)?;
+        }
+        Ok(args)
     }
 
     fn secondary_receiver(
@@ -1270,6 +1357,7 @@ impl<'s> Body<'s, '_, '_> {
                 .map_err(|_| error(at, "multiple constructor invocations"))?;
         }
         self.code.append(arguments);
+        self.pass_captures(owner, at)?;
         let descriptor = if owner == self.class.name && self.class.header.flags & access::ENUM != 0
         {
             crate::enums::descriptor(&method.member.descriptor)
@@ -1304,6 +1392,93 @@ impl<'s> Body<'s, '_, '_> {
             }
         }
         Ok(actual)
+    }
+
+    /// A nested invocation can receive a target before lowering if every
+    /// still-applicable signature supplies the same parameter type.
+    fn argument_target(
+        &mut self,
+        lookup: MethodLookup<'_>,
+        name: &str,
+        arity: usize,
+        arg: j::Expression<'s>,
+        site: Inference<'_>,
+        at: Node<'_>,
+    ) -> Result<Option<Ty>> {
+        let owner = lookup.owner(at)?;
+        let prior = site.prior;
+        let index = prior.len();
+        let candidates = self.symbols.candidates(lookup, name, at)?;
+        let result = match arg {
+            // The return type of a nested invocation can rule out a
+            // parameter even while its type arguments are unresolved.
+            j::Expression::MethodInvocationExpression(call) if candidates.len() > 1 => {
+                self.standalone_call(call, &[], true)?
+            }
+            // A primitive parameter competes before boxing.
+            j::Expression::SwitchExpression(_) if candidates.len() != 1 => return Ok(None),
+            _ => None,
+        };
+        let mut target = None;
+        for candidate in candidates {
+            let (params, _) = self.symbols.source_parameters(
+                &candidate.owner,
+                name,
+                &candidate.member.descriptor,
+                at,
+            )?;
+            // With more arguments than formals only a spread invocation
+            // is possible. Every tail expression targets the same element.
+            let spread = candidate.member.access & access::VARARGS != 0
+                && arity > params.len()
+                && !params.is_empty();
+            if !spread && params.len() != arity {
+                continue;
+            }
+            let slot = index.min(params.len() - 1);
+            if params[slot].kind() != Kind::Ref
+                || !self
+                    .symbols
+                    .applicable(&prior[..slot], &params[..slot], Phase::Loose, at)?
+            {
+                continue;
+            }
+            let mut param = self
+                .symbols
+                .contextual_parameter(owner, &candidate, slot, &params, site, at)?;
+            if spread && slot + 1 == params.len() {
+                let Ty::Array(element) = param else {
+                    continue;
+                };
+                param = *element;
+            }
+            if let Some(erasure) = &result
+                && !self.symbols.convertible(erasure, &param, at)?
+            {
+                continue;
+            }
+            if target.as_ref().is_some_and(|t| *t != param) {
+                return Ok(None);
+            }
+            target = Some(param);
+        }
+        Ok(target.filter(|t| t.class_name() != Some("java/lang/Object")))
+    }
+
+    fn poly_argument(&mut self, arg: j::Expression<'s>, target: Option<Ty>) -> Result<(Ty, Phase)> {
+        let ty = match arg {
+            j::Expression::SwitchExpression(s) => {
+                let mode = target.map_or(SwitchResult::Standalone, SwitchResult::Argument);
+                self.nested_expression(s.syntax(), |body| body.switch_expr(s, mode))?
+            }
+            j::Expression::ConditionalExpression(c) => {
+                return self.nested_expression(c.syntax(), |body| {
+                    body.conditional(c, ConditionalContext::Argument(target.as_ref()))
+                });
+            }
+            _ => self.operand(arg, target.as_ref())?.ty,
+        };
+        Ok((ty, Phase::Strict))
     }
 
     pub(super) fn arguments(
@@ -1353,20 +1528,17 @@ impl<'s> Body<'s, '_, '_> {
                 j::Expression::MethodInvocationExpression(_)
                     | j::Expression::ObjectCreationExpression(_)
                     | j::Expression::ConditionalExpression(_)
+                    | j::Expression::SwitchExpression(_)
             ) {
-                let target = self
-                    .symbols
-                    .argument_target(lookup, name, expressions.len(), &types, site, at)?
-                    .filter(|t| !matches!(t, Ty::Class(c) if c == "java/lang/Object"));
-                if let j::Expression::ConditionalExpression(c) = arg {
-                    let (ty, first) = self.nested_expression(c.syntax(), |body| {
-                        body.conditional(c, ConditionalContext::Argument(target.as_ref()))
-                    })?;
-                    phase = phase.max(first);
-                    ty
-                } else {
-                    self.operand(arg, target.as_ref())?.ty
-                }
+                let nested = Inference {
+                    prior: &types,
+                    ..site
+                };
+                let target =
+                    self.argument_target(lookup, name, expressions.len(), arg, nested, at)?;
+                let (ty, first) = self.poly_argument(arg, target)?;
+                phase = phase.max(first);
+                ty
             } else {
                 self.expr(arg)?
             };
@@ -1462,7 +1634,13 @@ fn check_array_element(element: &Ty, at: Node<'_>) -> Result<()> {
     Ok(())
 }
 
-fn self_reference(at: Node<'_>) -> bool {
+fn self_reference(mut at: Node<'_>) -> bool {
+    while let Some(p) = j::ParenthesizedExpression::cast(at) {
+        let Some(expr) = p.expression() else {
+            return false;
+        };
+        at = expr.syntax();
+    }
     let mut receiver =
         j::FieldAccessExpression::cast(at).and_then(j::FieldAccessExpression::receiver);
     while let Some(j::Expression::ParenthesizedExpression(p)) = receiver {

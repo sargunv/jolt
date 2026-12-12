@@ -40,16 +40,7 @@ impl Choice {
             let Some(open) = Symbols::open_functional_parameter(sig, i, param) else {
                 continue;
             };
-            if let Ty::Applied(_, args) = param {
-                for (arg, source) in args.iter_mut().zip(open.arguments()) {
-                    if matches!(arg, Ty::Class(n) if n=="java/lang/Object")
-                        && let Ty::Variable(name, _) = source
-                        && let Some(ty) = self.inputs.get(name)
-                    {
-                        arg.clone_from(ty);
-                    }
-                }
-            }
+            param.substitute_functional(&open, Some(&self.inputs));
         }
         self.params
     }
@@ -100,8 +91,9 @@ impl Symbols<'_> {
             }
             let sig = method.member.signature.as_deref().unwrap_or_default();
             for i in 0..params.len() {
-                if expressions.get(i).is_some_and(|&e| functional_operand(e))
-                    || spread && i + 1 == params.len()
+                if expressions.get(i).is_some_and(|&e| {
+                    functional_operand(e) || matches!(e, j::Expression::ClassLiteralExpression(_))
+                }) || spread && i + 1 == params.len()
                 {
                     params[i] = self.contextual_parameter(owner, &method, i, &params, site, at)?;
                 }
@@ -131,10 +123,7 @@ impl Symbols<'_> {
                 params,
                 spread,
                 inputs: HashMap::new(),
-                generic: method
-                    .member
-                    .signature
-                    .filter(|s| s.starts_with('<') && site.explicit.is_empty()),
+                generic: self.functional_signature(owner, method.member.signature, site, at)?,
             });
         }
         Ok(choices)
@@ -152,13 +141,24 @@ impl<'s> Body<'s, '_, '_> {
     ) -> Result<Vec<Ty>> {
         if let Some(sig) = &choice.generic {
             for (i, (ty, &expr)) in choice.params.iter_mut().zip(expressions).enumerate() {
-                if !functional_operand(expr) {
-                    continue;
-                }
                 let Some(open) = Symbols::open_functional_parameter(sig, i, ty) else {
                     continue;
                 };
-                if let Some(inputs) = self.exact_inputs(expr)? {
+                // Class<T> pins T by equality even if its class literal
+                // follows a lambda whose return type depends on T.
+                if let j::Expression::ClassLiteralExpression(literal) = expr
+                    && open.class_name() == Some("java/lang/Class")
+                    && let [Ty::Variable(name, _)] = open.arguments()
+                {
+                    let actual = self.symbols.class_literal(self.class.unit, literal)?;
+                    let actual = match actual.kind() {
+                        Kind::Ref => actual,
+                        _ => Ty::Class(actual.wrapper().unwrap_or("java/lang/Void").into()),
+                    };
+                    choice.inputs.insert(name.clone(), actual);
+                } else if functional_operand(expr)
+                    && let Some(inputs) = self.exact_inputs(expr, &open, &mut choice.inputs)?
+                {
                     self.symbols
                         .infer_inputs(inputs, &open, ty, &mut choice.inputs, at)?;
                 }
@@ -292,6 +292,10 @@ impl Symbols<'_> {
                 continue;
             }
             for (arg, source) in args.iter_mut().zip(open.arguments()) {
+                let (source, arg) = match (source, arg) {
+                    (Ty::Super(s), Ty::Super(a)) => (&**s, &mut **a),
+                    pair => pair,
+                };
                 if source == formal && matches!(arg, Ty::Class(n) if n=="java/lang/Object") {
                     arg.clone_from(&actual);
                     bindings

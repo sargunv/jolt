@@ -8,7 +8,7 @@ use jolt_syntax::AstNode;
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    Result,
+    Required, Result,
     body::{Body, Local},
     declarations::{Declaration, Implementation, Initializer},
     error, literals,
@@ -192,7 +192,9 @@ pub(super) fn expression(body: &mut Body<'_, '_, '_>, expr: E<'_>) -> Result<Opt
         initializer: body.initializing,
         class: body.class,
         index: None,
-        is_static: body.is_static(),
+        // An instance constant still denotes a forbidden receiver when
+        // read before the constructor invocation (JLS §8.8.7.1).
+        is_static: body.is_static() || body.before_super,
     };
     let mut eval = Eval {
         symbols: body.symbols,
@@ -205,6 +207,40 @@ pub(super) fn expression(body: &mut Body<'_, '_, '_>, expr: E<'_>) -> Result<Opt
         return Err(error(expr.syntax(), "constant string too long"));
     }
     Ok(value)
+}
+
+/// Fold the constant prefix of a dynamic binary chain once. Probing
+/// every successively shorter prefix separately would take quadratic time.
+pub(super) fn prefix<'s>(
+    body: &mut Body<'_, '_, '_>,
+    mut left: E<'s>,
+    spine: &mut Vec<j::BinaryExpression<'s>>,
+) -> Result<Option<Value>> {
+    if spine.is_empty() {
+        return Ok(None);
+    }
+    let Some(mut value) = expression(body, left)? else {
+        return Ok(None);
+    };
+    while let Some(&node) = spine.last() {
+        let at = node.syntax();
+        let Some(right) = expression(body, node.right().at(at)?)? else {
+            break;
+        };
+        let op = j::lexical_text(node.operator().at(at)?);
+        let Some(next) = binary(value, &op, right) else {
+            // For example, integer division by zero is a runtime operation.
+            // Recover the consumed prefix and leave that operator in place.
+            return expression(body, left);
+        };
+        if matches!(&next.1, C::Utf16(s) if s.len() > usize::from(u16::MAX)) {
+            return Err(error(at, "constant string too long"));
+        }
+        value = next;
+        left = E::BinaryExpression(node);
+        spine.pop();
+    }
+    Ok(Some(value))
 }
 
 impl Eval<'_, '_> {
@@ -243,6 +279,9 @@ impl Eval<'_, '_> {
                 if let Some(local) = self.locals.iter().rev().find(|l| l.name == name) {
                     return Some((local.ty.clone(), local.constant.clone()?));
                 }
+                if let Some(c) = scope.class.captures.iter().find(|c| c.name == name) {
+                    return Some((c.ty.clone(), c.constant.clone()?));
+                }
                 if scope
                     .initializer
                     .is_some_and(|mode| scope.class.forward_read(name, at, mode))
@@ -266,20 +305,31 @@ impl Eval<'_, '_> {
                 unary(&op, value)
             }
             E::BinaryExpression(b) => {
-                let left = self.eval(scope, b.left()?, depth)?;
-                let right = self.eval(scope, b.right()?, depth)?;
-                let result = binary(left, &j::lexical_text(b.operator()?), right)?;
-                if let C::Utf16(s) = &result.1
-                    && s.len() > usize::from(u16::MAX)
-                {
-                    self.failure = Some(
-                        scope
-                            .class
-                            .unit
-                            .source
-                            .diagnostic(error(at, "constant string too long")),
-                    );
-                    return None;
+                // The parser constructs long additive chains iteratively.
+                // Fold in source order with one growing UTF-16 buffer,
+                // charging depth only for nested expressions.
+                let mut left = b.left()?;
+                let mut spine = Vec::new();
+                while let E::BinaryExpression(inner) = left {
+                    spine.push(inner);
+                    left = inner.left()?;
+                }
+                let mut result = self.eval(scope, left, depth)?;
+                for node in spine.into_iter().rev().chain(std::iter::once(b)) {
+                    let right = self.eval(scope, node.right()?, depth)?;
+                    result = binary(result, &j::lexical_text(node.operator()?), right)?;
+                    if let C::Utf16(s) = &result.1
+                        && s.len() > usize::from(u16::MAX)
+                    {
+                        self.failure = Some(
+                            scope
+                                .class
+                                .unit
+                                .source
+                                .diagnostic(error(node.syntax(), "constant string too long")),
+                        );
+                        return None;
+                    }
                 }
                 Some(result)
             }

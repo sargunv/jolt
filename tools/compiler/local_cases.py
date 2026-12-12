@@ -1,0 +1,497 @@
+"""Local types, captured variables and enclosing instances (JLS §14.3)."""
+
+from cases import invalid, program
+
+
+def local_cases():
+    yield program(
+        "local-anonymous-lambda-capture",
+        """
+        make("through").run();
+        """,
+        """
+        interface Task<E extends Exception> { void run() throws E; }
+        static <E extends Exception> void invoke(Task<E> task) throws E { task.run(); }
+        static Runnable make(String message) {
+            return new Runnable() {
+                public void run() {
+                    invoke(() -> System.out.println(message));
+                }
+            };
+        }
+        """,
+    )
+    yield program(
+        "local-interface-generic",
+        """
+        System.out.println(new Main().new Source().identity("inside").length());
+        """,
+        """
+        interface Identity<T> {
+            default T identity(T value) {
+                class Cell { T read() { return value; } }
+                return new Cell().read();
+            }
+        }
+        class Source implements Identity<String> {}
+        """,
+    )
+    yield program(
+        "local-member-capture",
+        """
+        System.out.println(make(42));
+        """,
+        """
+        static int make(int n) {
+            class Outer {
+                class Inner { int read() { return n; } }
+                int get() { return new Inner().read(); }
+            }
+            return new Outer().get();
+        }
+        """,
+    )
+    yield program(
+        "local-metadata",
+        """
+        class Cell {
+            class Item { int read() { return 42; } }
+            Item item() { return new Item(); }
+        }
+        System.out.println(Cell.class.getName());
+        System.out.println(Cell.class.getSimpleName());
+        System.out.println(Cell.class.isLocalClass());
+        System.out.println(Cell.class.getDeclaringClass() == null);
+        System.out.println(Cell.class.getEnclosingClass().getName());
+        System.out.println(Cell.class.getEnclosingMethod().getName());
+        System.out.println(Cell.Item.class.getDeclaringClass().getName());
+        System.out.println(Cell.Item.class.getNestHost().getName());
+        System.out.println(new Cell().item().read());
+        """,
+    )
+    yield program(
+        "local-shadow",
+        """
+        System.out.println(new Node().getClass().getName());
+        {
+            class Node { int n = 1; }
+            class Child extends Node { int get() { return n; } }
+            System.out.println(new Child().get());
+            System.out.println(Node.class.getName());
+        }
+        {
+            class Node { int n = 2; }
+            System.out.println(new Node().n);
+            System.out.println(Node.class.getName());
+        }
+        System.out.println(new Node().getClass().getName());
+        """,
+        "static class Node {}",
+    )
+    yield program(
+        "local-static-kinds",
+        """
+        interface Shape { int perimeter(); }
+        record Square(int edge) implements Shape {
+            public int perimeter() { return edge * 4; }
+        }
+        enum Unit { CM, IN }
+        Shape shape = new Square(5);
+        System.out.println(shape.perimeter());
+        System.out.println(new Square(5));
+        System.out.println(Unit.CM);
+        System.out.println(Square.class.isRecord());
+        System.out.println(Shape.class.isLocalClass());
+        System.out.println(Unit.class.getEnclosingMethod().getName());
+        """,
+    )
+    yield program(
+        "local-capture-wide",
+        """
+        Main main = new Main();
+        System.out.println(main.make(7L, 4, "value").get());
+        """,
+        """
+        private int stride = 3;
+        java.util.function.Supplier<String> make(long x, int y, String label) {
+            class Result implements java.util.function.Supplier<String> {
+                final long n;
+                Result() { this(y); }
+                Result(double delta) { n = x * stride + (int) delta; }
+                public String get() { return label + n; }
+            }
+            return new Result();
+        }
+        """,
+    )
+    yield program(
+        "local-generic",
+        """
+        System.out.println(identity("abc").length());
+        """,
+        """
+        static <T> T identity(T value) {
+            class Pair<U> {
+                final U other;
+                Pair(U other) { this.other = other; }
+                T first() { return value; }
+                U second() { return other; }
+            }
+            Pair<Integer> p = new Pair<>(42);
+            System.out.println(p.second().intValue());
+            return p.first();
+        }
+        """,
+    )
+    yield program(
+        "local-capture-super",
+        """
+        int x = args.length + 42;
+        class A {
+            A() { print(); }
+            void print() { System.out.println(x); }
+        }
+        class B extends A {
+            void print() { System.out.println(x + 1); super.print(); }
+        }
+        new B();
+        """,
+    )
+    yield program(
+        "local-constant",
+        """
+        final int n = 42;
+        class Answer {
+            int read() { return n; }
+        }
+        System.out.println(new Answer().read());
+        """,
+    )
+    yield program(
+        "local-initializer",
+        """
+        System.out.println(new Main(1).kind.getName());
+        System.out.println(new Main().kind.getEnclosingMethod() == null);
+        """,
+        """
+        Class<?> kind;
+        { class Token {} kind = Token.class; }
+        Main() {}
+        Main(int n) {}
+        """,
+    )
+    yield program(
+        "local-lambda",
+        """
+        new Main().make(42).run();
+        """,
+        """
+        Runnable make(int n) {
+            return () -> {
+                class Task { int read() { return n; } }
+                System.out.println(new Task().read());
+                System.out.println(Task.class.getEnclosingMethod().getName());
+            };
+        }
+        """,
+    )
+    yield program(
+        "local-constructor",
+        """
+        Main m = new Main(42);
+        System.out.println(m.number.intValue());
+        System.out.println(m.number.getClass().getEnclosingConstructor().getParameterCount());
+        """,
+        """
+        Number number;
+        Main(int n) {
+            class N extends Number {
+                public int intValue() { return n; }
+                public long longValue() { return n; }
+                public double doubleValue() { return n; }
+                public float floatValue() { return n; }
+            }
+            number = new N();
+        }
+        """,
+    )
+    yield program(
+        "local-transitive",
+        """
+        new Main().run(41);
+        """,
+        """
+        void run(int n) {
+            class First { int read() { return n; } }
+            class Second {
+                void call(int n) {
+                    class Sum extends First {
+                        int read() { return super.read() + n; }
+                    }
+                    System.out.println(new Sum().read());
+                }
+            }
+            new Second().call(1);
+        }
+        """,
+    )
+    yield program(
+        "local-numbering",
+        """
+        System.out.println(earlier.getName());
+        class Id {}
+        System.out.println(Id.class.getName());
+        """,
+        """
+        static Class<?> earlier;
+        static { class Id {} earlier = Id.class; }
+        """,
+    )
+    yield program(
+        "local-early",
+        """
+        new Main().run();
+        """,
+        """
+        void run() {
+            class One {
+                One(Object value) { System.out.println(value == null); }
+                One() { this(new Object() { { new One(null); } }); }
+            }
+            new One();
+        }
+        """,
+    )
+    yield program(
+        "local-constructor-prologue",
+        """
+        new Main().new Derived(40);
+        """,
+        """
+        int extra = 2;
+        static class Base { Base(Runnable task) { task.run(); } }
+        class Derived extends Base {
+            Derived(int n) {
+                class Task implements Runnable {
+                    public void run() { System.out.println(n + extra); }
+                }
+                super(new Task());
+            }
+        }
+        """,
+    )
+    yield invalid(
+        "local-early-indirect",
+        "cant.ref.before.ctor.called",
+        """
+        Bad() {}
+        Bad(Object value) {}
+        class Inner {}
+        static class Enclosing extends Bad {
+            class Derived extends Bad {
+                Derived() { super(new Inner() {}); }
+            }
+        }
+        """,
+    )
+    yield program(
+        "local-early-assignments",
+        """
+        Child c = new Child(4, 9L);
+        System.out.println(c.read());
+        System.out.println(c.after);
+        """,
+        """
+        static abstract class Base {
+            Base(long n) { System.out.println(n); System.out.println(read()); }
+            abstract long read();
+        }
+        static class Child extends Base {
+            final long value;
+            int scale;
+            int extra;
+            long after = value + 1;
+            Child(int scale, long v) {
+                this.scale = scale;
+                Child.this.extra = 2;
+                super(value = v);
+            }
+            long read() { return value * scale + extra; }
+        }
+        """,
+    )
+    yield program(
+        "local-early-delegation",
+        """
+        System.out.println(new Main().x);
+        """,
+        """
+        int x;
+        Main() { this((this.x = 21) * 2); }
+        Main(int n) { System.out.println(x); x = n; }
+        """,
+    )
+    yield program(
+        "local-early-branch",
+        """
+        System.out.println(new Main(2).x);
+        System.out.println(new Main(-3).x);
+        """,
+        """
+        final int x;
+        Main(int n) {
+            int y = n * 2;
+            if (y < 0) x = -y;
+            else this.x = y;
+            super();
+            System.out.println(y);
+        }
+        """,
+    )
+    yield program(
+        "local-early-enclosing",
+        """
+        Main main = new Main();
+        System.out.println(main.new A(3).v);
+        System.out.println(main.x);
+        """,
+        """
+        int x;
+        class A {
+            int v;
+            A(int x) {
+                Main.this.x = x;
+                this.v = Main.this.x * 2;
+                super();
+            }
+        }
+        """,
+    )
+    for name, code, members in [
+        (
+            "early-read",
+            "cant.ref.before.ctor.called",
+            "int x; Bad() { this.x = 1; int y = x; super(); }",
+        ),
+        (
+            "early-constant-read",
+            "cant.ref.before.ctor.called",
+            "final int x = 1; Bad() { int y = x; super(); }",
+        ),
+        (
+            "early-initialized",
+            "cant.assign.initialized.before.ctor.called",
+            "int x = 2; Bad() { this.x = 1; super(); }",
+        ),
+        (
+            "early-inherited",
+            "cant.ref.before.ctor.called",
+            "static class Base { int x; } static class Child extends Base { Child() { x=3; super(); } }",
+        ),
+        (
+            "early-increment",
+            "cant.ref.before.ctor.called",
+            "int x; Bad() { x++; super(); }",
+        ),
+        (
+            "early-compound",
+            "cant.ref.before.ctor.called",
+            "int x; Bad() { this.x+=3; super(); }",
+        ),
+        (
+            "early-final-delegate",
+            "var.might.already.be.assigned",
+            "final int x; Bad() { this(x=3); } Bad(int n) { x=n; }",
+        ),
+        (
+            "early-final-double",
+            "var.might.already.be.assigned",
+            "final int x; Bad() { x=3; super(); x=4; }",
+        ),
+        (
+            "early-final-qualified",
+            "cant.assign.val.to.var",
+            "final int x; Bad() { Bad.this.x=3; super(); }",
+        ),
+        (
+            "early-final-missing",
+            "var.might.not.have.been.initialized",
+            "final int x; Bad(boolean b) { if (b) this.x=3; super(); }",
+        ),
+        (
+            "early-this",
+            "cant.ref.before.ctor.called",
+            "Bad() { Object other = this; super(); }",
+        ),
+        (
+            "early-return",
+            "return.before.superclass.initialized",
+            "Bad(boolean b) { if (b) return; super(); }",
+        ),
+    ]:
+        yield invalid(f"local-{name}", code, members)
+    for name, code, members in [
+        (
+            "duplicate",
+            "already.defined",
+            "void f() { class A {} { class A {} } }",
+        ),
+        ("before", "cant.resolve.location", "void f() { new A(); class A {} }"),
+        (
+            "after",
+            "cant.resolve.location",
+            "void f() { { class A {} } new A(); }",
+        ),
+        (
+            "binary-name",
+            "cant.resolve.location",
+            "static void f() { class A {} new Bad$1A(); }",
+        ),
+        (
+            "source-member",
+            "cant.resolve.location",
+            "void f() { class A {} Bad.A a; }",
+        ),
+        (
+            "annotation",
+            "annotation.decl.not.allowed.here",
+            "void f() { @interface A {} }",
+        ),
+        ("access", "illegal.start.of.expr", "void f() { public class A {} }"),
+        (
+            "static-field",
+            "non-static.cant.be.ref",
+            "void f(int x) { class A { static int n = x; } }",
+        ),
+        (
+            "static-record",
+            "non-static.cant.be.ref",
+            "void f(int x) { record A() { int n() { return x; } } }",
+        ),
+        (
+            "captured-write",
+            "cant.ref.non.effectively.final.var",
+            "void f(int x) { x++; class A { int v = x; } }",
+        ),
+        (
+            "capture-mutate",
+            "cant.ref.non.effectively.final.var",
+            "void f(int x) { class A { int v = x; } x++; }",
+        ),
+        (
+            "static-instantiation",
+            "local.cant.be.inst.static",
+            "static void f(int x) { class A { int n = x; static A a = new A(); } }",
+        ),
+        (
+            "capture-field",
+            "cannot.generate.class",
+            "void f(int x) { class A { int val$x = x; } }",
+        ),
+        (
+            "class-break",
+            "break.outside.switch.loop",
+            "void f() { while (true) { class A { void g() { break; } } } }",
+        ),
+    ]:
+        yield invalid(f"local-{name}", code, members)

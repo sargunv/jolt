@@ -2,15 +2,14 @@
 //! site, where the target type and the values in lexical scope are known.
 use crate::{
     Required, Result,
-    body::{Assignment, Body},
+    body::Body,
     declarations::{Declaration, Finals, Header, Implementation, Method},
     error, feature,
     generics::Inference,
-    symbols::Resolved,
     types::Ty,
     unsupported,
 };
-use jolt_classfile::{Code, Field, Invoke, Kind, Op, access as a};
+use jolt_classfile::{Code, Invoke, Kind, Op, access as a};
 use jolt_classpath::Member;
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
@@ -27,54 +26,67 @@ pub(super) struct Enclosing {
     pub parent: Member,
     pub diamond: bool,
     pub method: Option<(String, String)>,
-    pub captures: Vec<Capture>,
     pub finals: Finals,
 }
 
 #[derive(Clone)]
 pub(super) struct Capture {
     pub name: String,
-    field: String,
+    pub field: String,
     pub ty: Ty,
+    pub origin: jolt_syntax::NodeId,
+    pub constant: Option<jolt_classpath::Constant>,
 }
 
-impl Capture {
-    fn member(&self) -> Member {
-        Member {
-            name: self.field.clone(),
-            descriptor: self.ty.descriptor(),
-            access: a::FINAL | a::SYNTHETIC,
-            constant: None,
-            signature: None,
-            exceptions: vec![],
-        }
-    }
-    pub(super) fn resolved(&self, owner: &str) -> Resolved {
-        Resolved {
-            owner: owner.into(),
-            member: self.member(),
-            interface: false,
-        }
-    }
+#[derive(Default)]
+pub(super) struct Sites {
+    anonymous: HashMap<jolt_syntax::NodeId, usize>,
+    pub local: HashMap<jolt_syntax::NodeId, usize>,
 }
 
 impl Declaration<'_> {
+    pub(super) fn check_capture_fields(&self, fields: &[Member]) -> Result<()> {
+        for c in &self.captures {
+            if c.constant.is_none()
+                && self.field_sites.contains_key(c.field.as_str())
+                && fields
+                    .iter()
+                    .any(|f| f.name == c.field && f.descriptor == c.ty.descriptor())
+            {
+                return Err(error(
+                    self.header.node,
+                    format!("field {} conflicts with captured local", c.field),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Number bodies in source order even though initializers lower with
     /// their constructor or `<clinit>`. Nested types have a separate sequence.
-    pub(super) fn anonymous_name(&self, body: Option<j::ClassBody<'_>>) -> String {
-        let sites = self.anonymous_sites.get_or_init(|| {
-            let mut sites = HashMap::new();
+    pub(super) fn sites(&self) -> &Sites {
+        self.sites.get_or_init(|| {
+            let mut sites = Sites::default();
+            let mut counts = HashMap::new();
             let root = j::EnumDeclaration::cast(self.header.node)
                 .and_then(j::EnumDeclaration::body)
                 .map_or(self.header.members, AstNode::syntax);
             let mut stack = vec![root];
             while let Some(node) = stack.pop() {
-                if j::ClassBody::cast(node).is_some() {
+                if let Some(local) = j::LocalClassOrInterfaceDeclaration::cast(node) {
+                    if let Some(decl) = local.declaration()
+                        && let Some(name) = self.unit.declared_name(decl.syntax())
+                    {
+                        let count = counts.entry(name).or_insert(0);
+                        *count += 1;
+                        sites.local.insert(decl.syntax().id(),*count);
+                    }
+                } else if j::ClassBody::cast(node).is_some() {
                     if node.parent().is_some_and(|p| {
                         j::ObjectCreationExpression::cast(p).is_some()
                             || j::EnumConstant::cast(p).is_some()
                     }) {
-                        sites.insert(node.id(), sites.len() + 1);
+                        sites.anonymous.insert(node.id(), sites.anonymous.len() + 1);
                     }
                 } else if let Some(o) = j::ObjectCreationExpression::cast(node)
                     && let Some(body) = o.body()
@@ -111,7 +123,11 @@ impl Declaration<'_> {
                 }
             }
             sites
-        });
+        })
+    }
+
+    pub(super) fn anonymous_name(&self, body: Option<j::ClassBody<'_>>) -> String {
+        let sites = &self.sites().anonymous;
         // Interface assertions use an additional compiler-generated class.
         let index = body.map_or_else(|| sites.len() + 1, |b| sites[&b.syntax().id()]);
         format!("{}${index}", self.name)
@@ -135,6 +151,26 @@ impl<'s> Body<'s, '_, '_> {
             return Err(error(at, "anonymous class cannot extend a sealed type"));
         }
         let flags = supertype.access;
+        // An anonymous subclass still needs the same implicit qualifier
+        // as a direct new-expression. It cannot bypass the uninitialized
+        // receiver by using another enclosing subtype further out.
+        if self.before_super
+            && qualifier.is_none()
+            && let Some(outer) = supertype.enclosing_class.clone()
+            && self
+                .symbols
+                .local_types
+                .get(parent)
+                .is_none_or(|c| c.member)
+            && self
+                .symbols
+                .hierarchy(&self.class.name, at, |c| c.name == outer)?
+        {
+            return Err(error(
+                at,
+                "cannot reference this before superclass constructor",
+            ));
+        }
         if flags & a::FINAL != 0 {
             return Err(error(at, "cannot extend final class"));
         }
@@ -186,7 +222,6 @@ impl<'s> Body<'s, '_, '_> {
         let name = self.class.anonymous_name(Some(body));
         let (mut decl, mut class) = self.enter_anonymous(at, body, name, &base, flags)?;
         let ctor = self.anonymous_constructor(
-            body,
             &base,
             &mut decl,
             &mut class,
@@ -213,7 +248,7 @@ impl<'s> Body<'s, '_, '_> {
             Ty::Class(decl.name.clone())
         };
         self.symbols
-            .enter_anonymous_scope(self.class.unit, &decl.name, base, at)?;
+            .enter_local_scope(self.class.unit, &decl.name, Some(base), at)?;
         self.finish_anonymous(decl, class, ctor)?;
         Ok(ty)
     }
@@ -243,12 +278,6 @@ impl<'s> Body<'s, '_, '_> {
     }
 
     fn check_anonymous_site(&self, at: crate::Node<'_>) -> Result<()> {
-        if self.before_super {
-            return Err(unsupported(
-                at,
-                "anonymous class before superclass initialization",
-            ));
-        }
         // Instance initializers are lowered separately in each nondelegating
         // constructor. A class declared there must be emitted only once.
         if self.initializing == Some(false)
@@ -305,7 +334,7 @@ impl<'s> Body<'s, '_, '_> {
             interfaces: None,
             members: members.syntax(),
         };
-        let mut decl = Declaration::enter_as(self.class.unit, header, name, self.symbols)?;
+        let mut decl = Declaration::enter_as(self.class.unit, header, name, None, self.symbols)?;
         let mut class = self.symbols.source[&decl.name].clone();
         if flags & a::INTERFACE != 0 {
             class.interfaces.push(parent.to_owned());
@@ -334,13 +363,7 @@ impl<'s> Body<'s, '_, '_> {
         decl.declare_static_initializer();
         class.methods = decl.methods.iter().map(|m| m.member.clone()).collect();
         self.symbols.source.insert(decl.name.clone(), class);
-        crate::constants::fields(std::slice::from_mut(&mut decl), self.symbols).map_err(|d| {
-            crate::Error {
-                offset: decl.header.node.text_range().start(),
-                kind: d.kind,
-                message: d.message,
-            }
-        })?;
+        crate::constants::fields(std::slice::from_mut(&mut decl), self.symbols)?;
         decl.validate(self.symbols)?;
         let file = decl.lower(self.symbols)?.finish(self.symbols)?;
         self.symbols.generated.push(file);
@@ -349,7 +372,6 @@ impl<'s> Body<'s, '_, '_> {
 
     fn anonymous_constructor(
         &mut self,
-        body: j::ClassBody<'s>,
         base: &Ty,
         decl: &mut Declaration<'s>,
         class: &mut jolt_classpath::Class,
@@ -366,13 +388,15 @@ impl<'s> Body<'s, '_, '_> {
         self.code.new_object(&decl.name);
         self.code.emit(Op::Dup);
         let mut descriptor = String::from("(");
-        if !self.is_static() {
-            self.code.load(Kind::Ref, 0);
-            descriptor.push_str(&Ty::Class(owner.clone()).descriptor());
-            class.enclosing_class = Some(owner.clone());
-            decl.is_inner = true;
+        if let Some(outer) = self.local_enclosing_instance() {
+            self.code.load(Kind::Ref, u16::from(self.before_super));
+            descriptor.push('L');
+            descriptor.push_str(&outer);
+            descriptor.push(';');
             self.symbols
-                .prepare_inner(&decl.name, &class.fields, &mut []);
+                .prepare_inner(&decl.name, &outer, &class.fields, &mut []);
+            class.enclosing_class = Some(outer);
+            decl.is_inner = true;
         }
         if let Some((ty, code)) = qualifier {
             descriptor.push_str(&ty.descriptor());
@@ -397,15 +421,17 @@ impl<'s> Body<'s, '_, '_> {
         for param in params {
             descriptor.push_str(&param.descriptor());
         }
-        let captures = self.capture_values(body, &class.fields, base.class_name().at(at)?)?;
-        for c in &captures {
+        let captures = self.capture_values(decl, base.class_name().at(at)?)?;
+        for c in captures.iter().filter(|c| c.constant.is_none()) {
+            self.pass_capture(c, at)?;
             descriptor.push_str(&c.ty.descriptor());
         }
         descriptor.push_str(")V");
         ctor.member.descriptor = descriptor;
         // Explicit interface implementations expose source constructor
         // arity in the generic signature, excluding captured locals.
-        if !diamond && !class.interfaces.is_empty() && !captures.is_empty() {
+        if !diamond && !class.interfaces.is_empty() && captures.iter().any(|c| c.constant.is_none())
+        {
             ctor.member.signature = Some("()V".into());
         }
         self.code.invoke(
@@ -414,7 +440,19 @@ impl<'s> Body<'s, '_, '_> {
             "<init>",
             &ctor.member.descriptor,
         );
-        class.fields.extend(captures.iter().map(Capture::member));
+        decl.captures = captures;
+        decl.check_capture_fields(&class.fields)?;
+        decl.anonymous = Some(Enclosing {
+            owner: owner.clone(),
+            parent,
+            diamond,
+            method: self.enclosing_method(at),
+            finals: self.finals.clone(),
+        });
+        Ok(ctor)
+    }
+
+    pub(super) fn enclosing_method(&self, at: crate::Node<'_>) -> Option<(String, String)> {
         // Lambda implementation methods are synthetic. EnclosingMethod
         // names the source method or constructor that encloses the lambda.
         let method = if self.initializing.is_some() {
@@ -429,36 +467,25 @@ impl<'s> Body<'s, '_, '_> {
         } else {
             Some(self.method)
         };
-        decl.anonymous = Some(Enclosing {
-            owner: owner.clone(),
-            parent,
-            diamond,
-            method: method.map(|m| (m.member.name.clone(), m.member.descriptor.clone())),
-            captures,
-            finals: self.finals.clone(),
-        });
-        Ok(ctor)
+        method.map(|m| (m.member.name.clone(), m.member.descriptor.clone()))
     }
 
-    fn capture_values(
+    pub(super) fn capture_values(
         &mut self,
-        body: j::ClassBody<'s>,
-        fields: &[Member],
+        decl: &Declaration<'s>,
         base: &str,
     ) -> Result<Vec<Capture>> {
+        let body = decl.header.members;
         let mut result = Vec::new();
-        let inherited = self.class.anonymous.as_ref();
         let mut names: HashSet<_> = self.locals.iter().map(|l| l.name).collect();
-        if let Some(info) = inherited {
-            names.extend(info.captures.iter().map(|c| c.name.as_str()));
-        }
-        for field in fields {
-            names.remove(field.name.as_str());
+        names.extend(self.class.captures.iter().map(|c| c.name.as_str()));
+        for name in decl.field_sites.keys() {
+            names.remove(name);
         }
         let mut shadows: HashMap<_, jolt_syntax::TextRange> = HashMap::new();
         // Constructor arguments and fields follow first use, which need
         // not coincide with the declaration order of the enclosing locals.
-        for t in body.syntax().tokens() {
+        for t in body.tokens() {
             if names.is_empty() {
                 break;
             }
@@ -489,33 +516,89 @@ impl<'s> Body<'s, '_, '_> {
                 continue;
             }
             if let Some(local) = self.locals.iter_mut().find(|l| l.name == name) {
-                if local.assigned != Assignment::Always || local.reassigned {
+                if !local.assigned.is_assigned() || local.reassigned {
                     return Err(error(
-                        body.syntax(),
+                        body,
                         format!("{} must be assigned and effectively final", local.name),
                     ));
                 }
                 local.is_final = true;
-                self.code.load(local.ty.kind(), local.slot);
                 result.push(Capture {
                     name: local.name.into(),
                     field: format!("val${}", local.name),
                     ty: local.ty.clone(),
+                    origin: self.class.header.node.id(),
+                    constant: local.constant.clone(),
                 });
-            } else if let Some(info) = &self.class.anonymous
-                && let Some(c) = info.captures.iter().find(|c| c.name == name)
-            {
-                self.load_this(body.syntax())?;
-                self.code.field(
-                    Field::GetField,
-                    &self.class.name,
-                    &c.field,
-                    &c.ty.descriptor(),
-                );
+            } else if let Some(c) = self.class.captures.iter().find(|c| c.name == name) {
                 result.push(c.clone());
             }
         }
+        self.forward_captures(body, base, &mut result)?;
         Ok(result)
+    }
+
+    fn forward_captures(
+        &self,
+        body: crate::Node<'_>,
+        base: &str,
+        result: &mut Vec<Capture>,
+    ) -> Result<()> {
+        if self.symbols.local_types.is_empty() {
+            return Ok(());
+        }
+        // A constructor or subclass nested in this body may need an
+        // enclosing value even without a direct reference to its name.
+        let mut forwarded = HashSet::new();
+        let mut forward = |owner: &str| {
+            let Some(parent) = self.symbols.local_types.get(owner) else {
+                return;
+            };
+            if !forwarded.insert(parent.site) {
+                return;
+            }
+            for capture in parent.captures.iter() {
+                if result
+                    .iter()
+                    .any(|c| c.origin == capture.origin && c.name == capture.name)
+                {
+                    continue;
+                }
+                let mut capture = capture.clone();
+                if result.iter().any(|c| c.field == capture.field) {
+                    let mut i = 1;
+                    let field = capture.field.clone();
+                    while result.iter().any(|c| c.field == capture.field) {
+                        capture.field = format!("{field}${i}");
+                        i += 1;
+                    }
+                }
+                result.push(capture);
+            }
+        };
+        forward(base);
+        for ty in body
+            .descendants()
+            .filter_map(|n| j::ClassType::cast(n.as_node()?))
+        {
+            let node = ty.syntax();
+            if node.parent().is_some_and(|p| {
+                j::ObjectCreationExpression::cast(p).is_some()
+                    || p.parent()
+                        .is_some_and(|n| j::ExtendsClause::cast(n).is_some())
+            }) && let Some(segment) = ty
+                .segments()
+                .and_then(|s| s.elements().find_map(crate::item))
+                && let Some(j::NameSyntax::Name(name)) = segment.name()
+                && let Some(owner) = self
+                    .symbols
+                    .local_types
+                    .resolve(self.class.unit.text(name.identifier().at(node)?), node)
+            {
+                forward(owner);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -539,7 +622,9 @@ fn shadow_scope(node: crate::Node<'_>) -> Option<crate::Node<'_>> {
         _ => return None,
     };
     std::iter::successors(node.parent(), |n| n.parent()).find(|n| {
-        n.kind() == scope.to_raw() || scope == K::Block && n.kind() == K::BasicForStatement.to_raw()
+        n.kind() == scope.to_raw()
+            || scope == K::MethodDeclaration && n.kind() == K::ConstructorDeclaration.to_raw()
+            || scope == K::Block && n.kind() == K::BasicForStatement.to_raw()
     })
 }
 
@@ -564,13 +649,8 @@ pub(super) fn constructor(b: &mut Body<'_, '_, '_>) -> Result<Code> {
     for p in &params {
         b.temp(p, at)?;
     }
-    for c in &info.captures {
-        let slot = b.temp(&c.ty, at)?;
-        b.code.load(Kind::Ref, 0);
-        b.code.load(c.ty.kind(), slot);
-        b.code
-            .field(Field::PutField, &b.class.name, &c.field, &c.ty.descriptor());
-    }
+    b.initialize_captures(false)?;
+    b.before_super = true;
     b.code.load(Kind::Ref, 0);
     if !qualified(at) {
         b.implicit_outer(&b.class.parent, true, at)?;
@@ -580,12 +660,14 @@ pub(super) fn constructor(b: &mut Body<'_, '_, '_>) -> Result<Code> {
         b.code.load(p.kind(), slot);
         slot += 1 + u16::from(p.wide());
     }
+    b.pass_captures(&b.class.parent, at)?;
     b.code.invoke(
         Invoke::Special,
         &b.class.parent,
         "<init>",
         &info.parent.descriptor,
     );
+    b.before_super = false;
     b.initialize(false)?;
     b.finals.complete(at)?;
 

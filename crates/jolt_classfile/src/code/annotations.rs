@@ -35,6 +35,10 @@ impl Code {
                 Target::Catch(i) => Location::Handler(self.catches.len().saturating_add(i)),
                 Target::New
                 | Target::InstanceOf
+                | Target::ConstructorReference
+                | Target::MethodReference
+                | Target::ConstructorReferenceArgument(_)
+                | Target::MethodReferenceArgument(_)
                 | Target::Cast
                 | Target::ConstructorArgument(_)
                 | Target::MethodArgument(_) => Location::Instruction(self.insns.len()),

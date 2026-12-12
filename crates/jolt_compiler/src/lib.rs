@@ -16,6 +16,7 @@ mod imports;
 mod inner;
 mod lambda;
 mod literals;
+mod local;
 mod modules;
 mod operators;
 mod patterns;
@@ -132,7 +133,8 @@ pub fn compile(
         path,
         nests: Table::new(),
         accessors: HashMap::new(),
-        anonymous_scopes: HashMap::new(),
+        local_scopes: HashMap::new(),
+        local_types: local::LocalTypes::default(),
         captures: generics::Captures::default(),
         generated: Vec::new(),
         source: Table::new(),
@@ -241,12 +243,13 @@ fn enter_members(
     symbols.pending_bounds = None;
     sealed::validate(classes, symbols)?;
     for (index, checks) in pending {
-        let node = classes[index].header.node;
-        let source = classes[index].unit.source;
-        for (offset, ty) in checks {
+        let class = &classes[index];
+        let mut declared = HashMap::new();
+        for (id, ty) in checks {
+            let at = class.header.node.node(id);
             symbols
-                .validate_arguments(&ty, node)
-                .map_err(|e| source.diagnostic(Error { offset, ..e }))?;
+                .validate_source_arguments(class.unit, &ty, at, &mut declared)
+                .map_err(|e| class.unit.source.diagnostic(e))?;
         }
     }
     Ok(())
@@ -275,7 +278,8 @@ fn emit_classes(
             path: &mut path,
             nests: symbols.nests.worker(),
             accessors: HashMap::new(),
-            anonymous_scopes: HashMap::new(),
+            local_scopes: HashMap::new(),
+            local_types: local::LocalTypes::default(),
             captures: generics::Captures::default(),
             generated: Vec::new(),
             source: symbols.source.worker(),

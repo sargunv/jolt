@@ -66,6 +66,8 @@ class files and failure report under `target/compiler-oracle/`.
   [Apache Commons Codec 1.18.0](https://repo.maven.apache.org/maven2/commons-codec/commons-codec/1.18.0/)
   (Apache-2.0),
   [Apache Commons CSV 1.9.0](https://repo.maven.apache.org/maven2/org/apache/commons/commons-csv/1.9.0/)
+  (Apache-2.0),
+  [Apache Commons Lang 3.17.0](https://repo.maven.apache.org/maven2/org/apache/commons/commons-lang3/3.17.0/)
   (Apache-2.0) and
   [SLF4J 2.0.17](https://repo.maven.apache.org/maven2/org/slf4j/) (MIT). The
   `slf4j` case builds the API. The `slf4j-simple`, `slf4j-jdk14`, `slf4j-nop`,
@@ -137,7 +139,7 @@ mise run compiler:clients
 mise exec -- python tools/compiler/clients.py --case 'commons-*' --jolt target/release/jolt
 ```
 
-This separate suite **runs code from thirteen pinned third-party libraries**.
+This separate suite **runs code from fourteen pinned third-party libraries**.
 Each [local client](clients/) exercises a library built from its sources JAR.
 The harness builds and runs the client with all four pairings of javac and Jolt
 as the library and client compilers. It checks class APIs, JVM verification,
@@ -147,9 +149,10 @@ their sources, classes and report under `target/compiler-clients/`.
 The clients cover JavaPoet source generation, Gson record serialization,
 SnakeYAML aliases and round trips, ANTLR token streams, parse trees and
 rewriting, JSON-java and minimal-json parsing, RE2/J matching, Murmur hashing,
-Commons Codec, CSV and CLI, jopt-simple and SLF4J message formatting. No
-upstream test suites or build scripts run. The `library` and `all` oracle suites
-keep third-party classes uninitialized.
+Commons Codec, CSV and CLI, Commons Lang string normalization, object diffs,
+stream collectors and reflective varargs, jopt-simple and SLF4J message
+formatting. No upstream test suites or build scripts run. The `library` and
+`all` oracle suites keep third-party classes uninitialized.
 
 ## Sweeping Spring sources
 

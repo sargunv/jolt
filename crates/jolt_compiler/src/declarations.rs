@@ -76,12 +76,17 @@ pub(super) struct Header<'s> {
     pub(super) source_flags: u16,
 }
 
-impl<'s> Unit<'s> {
-    pub(super) fn text(&self, token: SyntaxToken<'s>) -> &'s str {
-        self.lexical
-            .names
+impl Lexical {
+    fn text<'s>(&'s self, token: SyntaxToken<'s>) -> &'s str {
+        self.names
             .get(&token.id())
             .map_or_else(|| token.text(), String::as_str)
+    }
+}
+
+impl<'s> Unit<'s> {
+    pub(super) fn text(&self, token: SyntaxToken<'s>) -> &'s str {
+        self.lexical.text(token)
     }
 
     pub(super) fn new(
@@ -102,8 +107,17 @@ impl<'s> Unit<'s> {
             classes: vec![],
             names: vec![],
         };
-        let mut compact = false;
-        for entry in root.items().at(root.syntax())?.items() {
+        let mut headers = HeaderList {
+            lexical,
+            classes: vec![],
+        };
+        // A field or method makes *every* type in this unit a member of
+        // its implicit class, even types preceding the first method (§7.3).
+        let items = root.items().at(root.syntax())?;
+        let compact = items
+            .items()
+            .any(|item| matches!(item, I::FieldDeclaration(_) | I::MethodDeclaration(_)));
+        for entry in items.items() {
             let at = entry.syntax();
             if unit.module.is_some() {
                 return Err(error(at, "declaration after module"));
@@ -112,7 +126,7 @@ impl<'s> Unit<'s> {
                 I::ModuleDeclaration(m) => {
                     if !source.path.ends_with("module-info.java")
                         || unit.package_site.is_some()
-                        || !unit.classes.is_empty()
+                        || !headers.classes.is_empty()
                         || compact
                     {
                         return Err(error(
@@ -125,7 +139,7 @@ impl<'s> Unit<'s> {
                 I::PackageDeclaration(p) => {
                     if !unit.package.is_empty()
                         || !unit.imports.is_empty()
-                        || !unit.classes.is_empty()
+                        || !headers.classes.is_empty()
                     {
                         return Err(error(at, "misplaced package declaration"));
                     }
@@ -141,24 +155,27 @@ impl<'s> Unit<'s> {
                     unit.package = qualified(p.name().at(at)?);
                 }
                 I::ImportDeclaration(i) => {
-                    if !unit.classes.is_empty() {
+                    if !headers.classes.is_empty() {
                         return Err(error(at, "import after type declaration"));
                     }
                     unit.imports.push(i);
                 }
-                I::AnnotationInterfaceDeclaration(a) => unit.add_annotation(a, None)?,
-                I::EnumDeclaration(e) => unit.add_enum(e, None)?,
-                I::RecordDeclaration(r) => unit.add_record(r, None)?,
-                I::ClassDeclaration(c) => unit.add_class(c, None)?,
-                I::FieldDeclaration(_) | I::MethodDeclaration(_) => compact = true,
-                I::InterfaceDeclaration(i) => unit.add_interface(i, None)?,
                 I::EmptyDeclaration(_) => (),
                 I::Bogus(_) => return Err(feature(at)),
+                _ if compact => {
+                    if headers.classes.is_empty() {
+                        headers.add_header(unit.compact_header(root)?)?;
+                    }
+                }
+                I::AnnotationInterfaceDeclaration(a) => headers.add_annotation(a, None)?,
+                I::EnumDeclaration(e) => headers.add_enum(e, None)?,
+                I::RecordDeclaration(r) => headers.add_record(r, None)?,
+                I::ClassDeclaration(c) => headers.add_class(c, None)?,
+                I::InterfaceDeclaration(i) => headers.add_interface(i, None)?,
+                I::FieldDeclaration(_) | I::MethodDeclaration(_) => return Err(feature(at)),
             }
         }
-        if compact {
-            unit.add_compact(root)?;
-        }
+        unit.classes = headers.classes;
         unit.names.reserve(unit.classes.len());
         for h in &unit.classes {
             unit.names.push(match h.outer {
@@ -169,13 +186,10 @@ impl<'s> Unit<'s> {
         Ok(unit)
     }
 
-    fn add_compact(&mut self, root: j::CompilationUnit<'s>) -> Result<()> {
+    fn compact_header(&self, root: j::CompilationUnit<'s>) -> Result<Header<'s>> {
         let at = root.syntax();
-        if !self.package.is_empty() || !self.classes.is_empty() {
-            return Err(unsupported(
-                at,
-                "compact source with package or nested types",
-            ));
+        if let Some(package) = self.package_site {
+            return Err(error(package, "compact source cannot declare a package"));
         }
         let name = self
             .source
@@ -191,7 +205,7 @@ impl<'s> Unit<'s> {
         {
             return Err(error(at, "invalid compact source name"));
         }
-        self.classes.push(Header {
+        Ok(Header {
             node: at,
             sealing: Sealing::Ordinary,
             name,
@@ -201,10 +215,96 @@ impl<'s> Unit<'s> {
             parent: None,
             interfaces: None,
             members: root.items().at(at)?.syntax(),
-        });
-        Ok(())
+        })
     }
 
+    pub(super) fn declared_name(&self, node: Node<'s>) -> Option<&'s str> {
+        let name = j::ClassDeclaration::cast(node)
+            .and_then(j::ClassDeclaration::name)
+            .or_else(|| j::InterfaceDeclaration::cast(node).and_then(j::InterfaceDeclaration::name))
+            .or_else(|| j::RecordDeclaration::cast(node).and_then(j::RecordDeclaration::name))
+            .or_else(|| j::EnumDeclaration::cast(node).and_then(j::EnumDeclaration::name))
+            .or_else(|| {
+                j::AnnotationInterfaceDeclaration::cast(node)
+                    .and_then(j::AnnotationInterfaceDeclaration::name)
+            })?;
+        Some(self.text(name))
+    }
+
+    pub(super) fn local_headers(
+        &self,
+        local: j::LocalTypeDeclaration<'s>,
+    ) -> Result<Vec<Header<'s>>> {
+        use j::LocalTypeDeclaration as L;
+        let mut headers = HeaderList {
+            lexical: self.lexical,
+            classes: vec![],
+        };
+        match local {
+            L::ClassDeclaration(c) => headers.add_class(c, None)?,
+            L::EnumDeclaration(e) => headers.add_enum(e, None)?,
+            L::RecordDeclaration(r) => headers.add_record(r, None)?,
+            L::InterfaceDeclaration(i) => headers.add_interface(i, None)?,
+            L::AnnotationInterfaceDeclaration(a) => {
+                return Err(error(
+                    a.syntax(),
+                    "a local interface cannot be an annotation interface",
+                ));
+            }
+            L::Bogus(b) => return Err(feature(b.syntax())),
+        }
+        let root = &mut headers.classes[0];
+        if root.source_flags & VIS != 0 || !matches!(root.sealing, Sealing::Ordinary) {
+            return Err(error(root.node, "invalid local type modifier"));
+        }
+        if !matches!(local, L::ClassDeclaration(_)) {
+            root.source_flags |= a::STATIC;
+        }
+        Ok(headers.classes)
+    }
+
+    pub(super) fn nested(
+        &self,
+        symbols: &mut Symbols<'_>,
+        name: &str,
+        site: Node<'_>,
+    ) -> Result<Option<NestedType<'_>>> {
+        let range = site.text_range();
+        let mut index = self
+            .classes
+            .partition_point(|h| h.members.text_range().start() <= range.start())
+            .checked_sub(1);
+        while let Some(i) = index {
+            let owner = &self.names[i];
+            if range.end() <= self.classes[i].members.text_range().end()
+                && let Some(member) = symbols.member_type_name(owner, name, site)?
+            {
+                return Ok(Some(NestedType {
+                    binary: member,
+                    scope: owner,
+                    body: self.classes[i].members.text_range(),
+                }));
+            }
+            index = self.classes[i].outer;
+        }
+        Ok(None)
+    }
+
+    pub(super) fn qualify(&self, name: &str) -> String {
+        if self.package.is_empty() {
+            name.into()
+        } else {
+            format!("{}/{name}", self.package)
+        }
+    }
+}
+
+struct HeaderList<'s> {
+    lexical: &'s Lexical,
+    classes: Vec<Header<'s>>,
+}
+
+impl<'s> HeaderList<'s> {
     /// Enter member types before resolving any declarations. Members of an
     /// interface (including an annotation interface) are implicitly public
     /// and static, regardless of the member's own declaration kind.
@@ -277,7 +377,7 @@ impl<'s> Unit<'s> {
         };
         let (flags, sealing) = class_modifiers(i.modifiers(), allowed | a::ABSTRACT, i.permits())?;
         let body = i.body().and_then(j::InterfaceBody::members).at(at)?;
-        let name = self.text(i.name().at(at)?);
+        let name = self.lexical.text(i.name().at(at)?);
         self.add_header(Header {
             node: at,
             sealing,
@@ -303,7 +403,7 @@ impl<'s> Unit<'s> {
         };
         let (flags, sealing) =
             class_modifiers(c.modifiers(), allowed | a::ABSTRACT | a::FINAL, c.permits())?;
-        let name = self.text(c.name().at(at)?);
+        let name = self.lexical.text(c.name().at(at)?);
         let members = c.body().and_then(j::ClassBody::members).at(at)?;
         let visibility = if flags & a::PROTECTED != 0 {
             a::PUBLIC
@@ -343,7 +443,7 @@ impl<'s> Unit<'s> {
             .body()
             .and_then(j::AnnotationInterfaceBody::members)
             .at(at)?;
-        let name = self.text(decl.name().at(at)?);
+        let name = self.lexical.text(decl.name().at(at)?);
         self.add_header(Header {
             node: at,
             sealing: Sealing::Ordinary,
@@ -390,7 +490,7 @@ impl<'s> Unit<'s> {
         self.add_header(Header {
             node: at,
             sealing: Sealing::Ordinary,
-            name: self.text(e.name().at(at)?),
+            name: self.lexical.text(e.name().at(at)?),
             flags,
             source_flags,
             outer,
@@ -423,7 +523,7 @@ impl<'s> Unit<'s> {
         self.add_header(Header {
             node: at,
             sealing: Sealing::Ordinary,
-            name: self.text(r.name().at(at)?),
+            name: self.lexical.text(r.name().at(at)?),
             flags,
             source_flags,
             outer,
@@ -431,41 +531,6 @@ impl<'s> Unit<'s> {
             interfaces: r.implements().and_then(j::ImplementsClause::types),
             members: members.syntax(),
         })
-    }
-
-    pub(super) fn nested(
-        &self,
-        symbols: &mut Symbols<'_>,
-        name: &str,
-        site: Node<'_>,
-    ) -> Result<Option<NestedType<'_>>> {
-        let range = site.text_range();
-        let mut index = self
-            .classes
-            .partition_point(|h| h.members.text_range().start() <= range.start())
-            .checked_sub(1);
-        while let Some(i) = index {
-            let owner = &self.names[i];
-            if range.end() <= self.classes[i].members.text_range().end()
-                && let Some(member) = symbols.member_type_name(owner, name, site)?
-            {
-                return Ok(Some(NestedType {
-                    binary: member,
-                    scope: owner,
-                    body: self.classes[i].members.text_range(),
-                }));
-            }
-            index = self.classes[i].outer;
-        }
-        Ok(None)
-    }
-
-    pub(super) fn qualify(&self, name: &str) -> String {
-        if self.package.is_empty() {
-            name.into()
-        } else {
-            format!("{}/{name}", self.package)
-        }
     }
 }
 
@@ -592,9 +657,10 @@ pub(super) struct Declaration<'s> {
     pub(super) methods: Vec<Method<'s>>,
     pub(super) finals: Vec<(String, bool)>,
     pub(super) is_inner: bool,
-    pub(super) anonymous_sites: std::sync::OnceLock<HashMap<jolt_syntax::NodeId, usize>>,
+    pub(super) sites: std::sync::OnceLock<crate::anonymous::Sites>,
     pub(super) assertions: std::sync::OnceLock<String>,
     pub(super) anonymous: Option<crate::anonymous::Enclosing>,
+    pub(super) captures: Vec<crate::anonymous::Capture>,
     pub initializers: Vec<Initializer<'s>>,
     pub(super) field_sites: HashMap<&'s str, (Node<'s>, bool)>,
 }
@@ -642,6 +708,7 @@ impl<'s> Declaration<'s> {
             unit,
             unit.classes[index],
             unit.names[index].clone(),
+            unit.classes[index].outer.map(|i| unit.names[i].as_str()),
             symbols,
         )
     }
@@ -650,10 +717,11 @@ impl<'s> Declaration<'s> {
         unit: &'s Unit<'s>,
         header: Header<'s>,
         name: String,
+        member_of: Option<&str>,
         symbols: &mut Symbols<'_>,
     ) -> Result<Self> {
-        if let Some(outer) = header.outer {
-            symbols.enter_nest(&name, &unit.names[outer]);
+        if let Some(outer) = member_of {
+            symbols.enter_nest(&name, outer);
         }
         if header.outer.is_none()
             && header.flags & a::PUBLIC != 0
@@ -675,10 +743,9 @@ impl<'s> Declaration<'s> {
         } else {
             "java/lang/Object"
         };
-        let enclosing_class = header
-            .outer
+        let enclosing_class = member_of
             .filter(|_| header.source_flags & a::STATIC == 0)
-            .map(|outer| unit.names[outer].clone());
+            .map(str::to_owned);
         let is_inner = enclosing_class.is_some();
         let class = Class {
             enclosing_class,
@@ -701,10 +768,10 @@ impl<'s> Declaration<'s> {
             fields: vec![],
             methods: vec![],
         };
-        if let Some(outer) = header.outer {
+        if let Some(outer) = member_of {
             symbols
                 .source
-                .get_mut(&unit.names[outer])
+                .get_mut(outer)
                 .at(header.node)?
                 .member_types
                 .push((header.name.to_owned(), name.clone()));
@@ -721,9 +788,10 @@ impl<'s> Declaration<'s> {
             methods: vec![],
             bridges: vec![],
             is_inner,
-            anonymous_sites: std::sync::OnceLock::new(),
+            sites: std::sync::OnceLock::new(),
             assertions: std::sync::OnceLock::new(),
             anonymous: None,
+            captures: vec![],
             initializers: vec![],
             field_sites: HashMap::new(),
             finals: vec![],
@@ -773,7 +841,12 @@ impl<'s> Declaration<'s> {
         }
         self.declare_static_initializer();
         if self.is_inner {
-            symbols.prepare_inner(&self.name, &class.fields, &mut self.methods);
+            symbols.prepare_inner(
+                &self.name,
+                class.enclosing_class.as_deref().at(h.node)?,
+                &class.fields,
+                &mut self.methods,
+            );
         }
         class.methods = self.methods.iter().map(|m| m.member.clone()).collect();
         symbols.source.insert(self.name.clone(), class);
@@ -1097,7 +1170,9 @@ impl<'s> Declaration<'s> {
         let qualifier = receiver.qualifier().map(|token| self.unit.text(token));
         let ty = symbols.ty(self.unit, receiver.r#type().at(at)?)?;
         let owner = if method.member.name == "<init>" {
-            if !self.is_inner || qualifier != self.header.outer.map(|i| self.unit.classes[i].name) {
+            let enclosing = std::iter::successors(self.header.node.parent(), |n| n.parent())
+                .find_map(|n| self.unit.declared_name(n));
+            if !self.is_inner || qualifier.is_none() || qualifier != enclosing {
                 return Err(error(at, "expected enclosing instance receiver"));
             }
             symbols.source[&self.name]
@@ -1264,11 +1339,32 @@ impl<'s> Declaration<'s> {
                 "",
                 self.header.flags & (a::ENUM | a::FINAL),
             ));
+        } else if let Some(local) = symbols.local_types.get(&self.name) {
+            if !local.member {
+                out.enclosing_method(
+                    &local.owner,
+                    local.method.as_ref().map(|(n, d)| (n.as_str(), d.as_str())),
+                );
+            }
+            entries.push(local.nest_entry(&self.name, symbols.source[&self.name].access));
+            for (simple, binary) in &symbols.source[&self.name].member_types {
+                entries.push((
+                    binary,
+                    &self.name,
+                    simple,
+                    symbols.source[binary].access & !a::SUPER,
+                ));
+            }
         } else {
             let unit = self.unit;
-            let start = unit.classes.partition_point(|h| {
-                h.node.text_range().start() < self.header.node.text_range().start()
-            });
+            // A compact unit and its first member can start at the same
+            // token. The containing declaration precedes its descendants.
+            let order = |h: &Header<'_>| {
+                let range = h.node.text_range();
+                (range.start(), std::cmp::Reverse(range.end()))
+            };
+            let key = order(&self.header);
+            let start = unit.classes.partition_point(|h| order(h) < key);
             // The host lists all descendants. Members list their own chain
             // of declaring types and their direct children (JVMS §4.7.6).
             let entry = |i: usize, parent: usize| {
@@ -1304,6 +1400,9 @@ impl<'s> Declaration<'s> {
             }
         }
         entries.extend(generated.iter().map(|c| {
+            if let Some(local) = symbols.local_types.get(&c.name) {
+                return local.nest_entry(&c.name, symbols.source[&c.name].access);
+            }
             (
                 c.name.as_str(),
                 "",
@@ -1346,6 +1445,14 @@ impl<'s> Declaration<'s> {
                 f.constant.as_ref().map(literals::constant),
                 f.signature.as_deref(),
                 metadata.fields.get(f.name.as_str()),
+            );
+        }
+        for capture in self.captures.iter().filter(|c| c.constant.is_none()) {
+            out.field(
+                a::FINAL | a::SYNTHETIC,
+                &capture.field,
+                &capture.ty.descriptor(),
+                None,
             );
         }
         let mut lambdas = crate::lambda::Lambdas::default();
@@ -1438,7 +1545,7 @@ impl Lowered<'_, '_> {
         if decl.is_inner {
             decl.emit_inner(symbols, &mut out, constructors)?;
         }
-        let members = if decl.header.outer.is_none() && decl.anonymous.is_none() {
+        let members = if symbols.nest_host(&decl.name) == decl.name {
             &symbols.generated[..]
         } else {
             &symbols.generated[generated]
@@ -1519,7 +1626,7 @@ impl Finals {
     }
 
     pub(super) fn complete_edge(&self, assigned: &[Assignment], at: Node<'_>) -> Result<()> {
-        if let Some(i) = assigned.iter().position(|a| *a != Assignment::Always) {
+        if let Some(i) = assigned.iter().position(|a| !a.is_assigned()) {
             return Err(error(
                 at,
                 format!("{} might not have been initialized", self.names[i]),
@@ -1530,19 +1637,19 @@ impl Finals {
 
     pub(super) fn read(&self, name: &str, at: Node<'_>) -> Result<()> {
         if let Some(i) = self.names.iter().position(|n| n == name)
-            && self.assigned[i] != Assignment::Always
+            && !self.assigned[i].is_assigned()
         {
             return Err(error(at, format!("{name} might not have been initialized")));
         }
         Ok(())
     }
 
-    pub(super) fn write(&mut self, name: &str, at: Node<'_>) -> Result<usize> {
+    pub(super) fn write(&mut self, name: &str, at: Node<'_>) -> Result<(usize, Assignment)> {
         if let Some(i) = self.names.iter().position(|n| n == name)
-            && self.assigned[i] == Assignment::Never
+            && self.assigned[i].is_unassigned()
         {
-            self.assigned[i] = Assignment::Always;
-            return Ok(i);
+            let previous = std::mem::replace(&mut self.assigned[i], Assignment::Always);
+            return Ok((i, previous));
         }
         Err(error(at, format!("cannot assign to final field {name}")))
     }

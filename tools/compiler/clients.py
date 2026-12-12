@@ -30,6 +30,7 @@ CLIENTS = {
     "commons-codec": "CommonsCodec",
     "commons-csv": "CommonsCsv",
     "commons-cli": "CommonsCli",
+    "commons-lang3": "CommonsLang",
     "jopt-simple": "JoptSimple",
     "slf4j": "Slf4j",
 }

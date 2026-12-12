@@ -18,25 +18,15 @@ pub(crate) fn check_site(ann: j::Annotation<'_>) -> Result<Option<NodeId>> {
         K::AnnotationList if j::PackageDeclaration::cast(node).is_some() => return Ok(None),
         K::AnnotationList if j::EnumConstant::cast(node).is_some() => return Ok(None),
         K::ParameterModifierList if j::TypePattern::cast(node).is_some() => return Ok(None),
-        K::AnnotationList | K::ModifierList | K::ParameterModifierList => (),
+        K::AnnotationList | K::ModifierList | K::ParameterModifierList | K::LambdaModifierList => {}
         _ => return Err(unsupported(at, "annotation at this location")),
     }
     loop {
         match K::from_raw(node.kind()) {
-            K::TypeArgumentList
-                if node.parent().is_some_and(|p| {
-                    matches!(
-                        K::from_raw(p.kind()),
-                        K::QualifiedMethodInvocation
-                            | K::UnqualifiedMethodInvocation
-                            | K::ObjectCreationExpression
-                            | K::ConstructorInvocation
-                    )
-                }) =>
-            {
-                return Ok(Some(node.id()));
-            }
-            K::RecordComponent
+            K::TypeArgumentList if invocation_arguments(node) => return Ok(Some(node.id())),
+            K::MethodReferenceExpression
+            | K::LambdaParameter
+            | K::RecordComponent
             | K::CastExpression
             | K::InstanceofExpression
             | K::ObjectCreationExpression
@@ -89,7 +79,7 @@ pub(crate) fn check_site(ann: j::Annotation<'_>) -> Result<Option<NodeId>> {
             | K::FormalParameter
             | K::ReceiverParameter
             | K::FormalParameterList => node = node.parent().at(at)?,
-            K::NameExpression => {
+            K::NameExpression | K::FieldAccessExpression => {
                 // A type qualifier of a method reference may carry a type
                 // annotation. An ordinary expression name cannot (JLS §9.7.4).
                 let mut outer = node;
@@ -97,7 +87,7 @@ pub(crate) fn check_site(ann: j::Annotation<'_>) -> Result<Option<NodeId>> {
                     match K::from_raw(p.kind()) {
                         K::FieldAccessExpression => outer = p,
                         K::MethodReferenceExpression => {
-                            return Err(unsupported(at, "annotated method reference"));
+                            return Ok(Some(p.id()));
                         }
                         _ => break,
                     }
@@ -107,6 +97,23 @@ pub(crate) fn check_site(ann: j::Annotation<'_>) -> Result<Option<NodeId>> {
             _ => return Err(unsupported(at, "annotation at this location")),
         }
     }
+}
+
+// Keep explicit invocation arguments separate from type arguments
+// within the receiver of an expression such as C<A>::<B>new.
+fn invocation_arguments(node: Node<'_>) -> bool {
+    use j::JavaSyntaxKind as K;
+    node.parent().is_some_and(|p| {
+        matches!(
+            K::from_raw(p.kind()),
+            K::QualifiedMethodInvocation
+                | K::UnqualifiedMethodInvocation
+                | K::ObjectCreationExpression
+                | K::ConstructorInvocation
+        ) || j::MethodReferenceExpression::cast(p)
+            .and_then(j::MethodReferenceExpression::target_type_arguments)
+            .is_some_and(|args| args.syntax().id() == node.id())
+    })
 }
 
 type Types = Vec<TypeAnnotation>;
@@ -432,7 +439,7 @@ impl Uses<'_, '_, '_> {
                             }
                         }
                     }
-                    self.visit_arguments(segment, target, path, out)?;
+                    self.visit_arguments(segment.type_arguments(), target, path, out)?;
                 }
             }
             j::Type::VoidType(_) if leading.is_empty() => (),
@@ -445,15 +452,12 @@ impl Uses<'_, '_, '_> {
 
     pub(super) fn visit_arguments(
         &mut self,
-        segment: j::ClassTypeSegmentNode<'_>,
+        args: Option<j::TypeArgumentList<'_>>,
         target: Target,
         path: &mut Vec<Step>,
         out: &mut Types,
     ) -> Result<()> {
-        if let Some(args) = segment
-            .type_arguments()
-            .and_then(j::TypeArgumentList::arguments)
-        {
+        if let Some(args) = args.and_then(j::TypeArgumentList::arguments) {
             for (i, arg) in args.elements().filter_map(item).enumerate() {
                 path.push(Step::Argument(i));
                 let leading = self.explicit(arg.annotations(), target)?;
@@ -472,6 +476,9 @@ impl Uses<'_, '_, '_> {
         let list = ann.parent().at(ann)?;
         let node = list.parent().at(ann)?;
         let ty = match K::from_raw(node.kind()) {
+            K::LambdaParameter if j::LambdaModifierList::cast(list).is_some() => {
+                j::LambdaParameter::cast(node).and_then(j::LambdaParameter::r#type)
+            }
             K::RecordComponent if j::ParameterModifierList::cast(list).is_some() => {
                 j::RecordComponent::cast(node).and_then(j::RecordComponent::r#type)
             }

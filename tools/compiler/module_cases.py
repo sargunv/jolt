@@ -144,6 +144,23 @@ def module_cases():
         },
     )
     yield Case(
+        "module-import-compact-nested",
+        {
+            "Main.java": """enum Day { MON, TUE }
+                record Entry(Day day, int n) {}
+                List<Entry> entries = List.of(new Entry(Day.MON, 3));
+                void main() { IO.println(new Group().pick()); }
+                class Group { Entry pick() { return entries.getFirst(); } }
+            """
+        },
+    )
+    yield Case(
+        "module-import-compact-package",
+        {"Main.java": "package p; void main() {}"},
+        None,
+        "implicit.class.should.not.have.package.declaration",
+    )
+    yield Case(
         "module-import-ambiguous",
         {
             "C.java": "import module java.base; import module java.desktop; class C { List list; }"

@@ -1,7 +1,7 @@
 //! Code type uses share the signature path rules. Only the root target and
 //! the point in the instruction stream at which it is attached differ.
 use super::{Target, Uses, signature::attach};
-use crate::{Node, Required, Result, body::Body, feature, item};
+use crate::{Node, Required, Result, body::Body, error, feature, item};
 use jolt_classfile::{Annotations, TypeStep};
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
@@ -57,12 +57,27 @@ impl<'s, 'p> Body<'s, '_, 'p> {
                 &path,
                 uses.explicit(segment.annotations(), Target::New)?,
             );
-            uses.visit_arguments(segment, Target::New, &mut path, &mut annotations)?;
+            uses.visit_arguments(
+                segment.type_arguments(),
+                Target::New,
+                &mut path,
+                &mut annotations,
+            )?;
         } else {
-            if expr.body().is_some() {
-                path.push(TypeStep::Inner);
-            }
             uses.visit(ty, Target::New, &mut path, vec![], &mut annotations)?;
+        }
+        if expr.body().is_some() {
+            // The anonymous class carries the full annotated supertype.
+            // Only annotations on the selected type also apply to NEW,
+            // with a single INNER_TYPE step for the anonymous class.
+            let depth = uses.owner_depth(owner.to_owned(), at)?;
+            annotations.retain_mut(|a| {
+                if a.path.len() != depth || !a.path.iter().all(|p| matches!(p, TypeStep::Inner)) {
+                    return false;
+                }
+                a.path.resize(1, TypeStep::Inner);
+                true
+            });
         }
         self.code.annotate(annotations);
         Ok(())
@@ -117,10 +132,21 @@ impl<'s, 'p> Body<'s, '_, 'p> {
         };
         let mut annotations = vec![];
         let mut uses = self.uses();
-        let constructor = args.syntax().parent().is_some_and(|node| {
-            j::ConstructorInvocation::cast(node).is_some()
-                || j::ObjectCreationExpression::cast(node).is_some()
-        });
+        let parent = args.syntax().parent().at(args.syntax())?;
+        let target: fn(usize) -> Target =
+            if let Some(expr) = j::MethodReferenceExpression::cast(parent) {
+                if expr.target().at(parent)?.kind() == j::JavaSyntaxKind::NewKw.to_raw() {
+                    Target::ConstructorReferenceArgument
+                } else {
+                    Target::MethodReferenceArgument
+                }
+            } else if j::ConstructorInvocation::cast(parent).is_some()
+                || j::ObjectCreationExpression::cast(parent).is_some()
+            {
+                Target::ConstructorArgument
+            } else {
+                Target::MethodArgument
+            };
         for (i, arg) in args
             .arguments()
             .at(args.syntax())?
@@ -128,11 +154,7 @@ impl<'s, 'p> Body<'s, '_, 'p> {
             .filter_map(item)
             .enumerate()
         {
-            let target = if constructor {
-                Target::ConstructorArgument(i)
-            } else {
-                Target::MethodArgument(i)
-            };
+            let target = target(i);
             let leading = uses.explicit(arg.annotations(), target)?;
             uses.visit(
                 arg.r#type().at(arg.syntax())?,
@@ -143,6 +165,88 @@ impl<'s, 'p> Body<'s, '_, 'p> {
             )?;
         }
         self.code.annotate(annotations);
+        Ok(())
+    }
+
+    pub(crate) fn annotate_reference(
+        &mut self,
+        expr: j::MethodReferenceExpression<'s>,
+        constructor: bool,
+        owner: Option<&str>,
+    ) -> Result<()> {
+        let at = expr.syntax();
+        if !self.class.unit.lexical.annotated.contains(&at.id()) {
+            return Ok(());
+        }
+        let target = if constructor {
+            Target::ConstructorReference
+        } else {
+            Target::MethodReference
+        };
+        let node = expr.receiver().at(at)?.syntax();
+        if let Some(ty) = j::Type::cast(node) {
+            return self.annotate_type(at, ty, target);
+        }
+        let Some(owner) = owner else {
+            return Err(error(node, "cannot annotate an expression name"));
+        };
+        // The parser keeps an ambiguous name as an expression until
+        // resolution. Its leading annotation precedes the first segment.
+        let args = expr.receiver_type_arguments().or_else(|| {
+            j::FieldAccessExpression::cast(node).and_then(j::FieldAccessExpression::type_arguments)
+        });
+        let mut head = node;
+        let mut dots = 0;
+        while let Some(field) = j::FieldAccessExpression::cast(head) {
+            head = field.receiver().at(at)?.syntax();
+            dots += 1;
+        }
+        let mut uses = self.uses();
+        let depth = uses.owner_depth(owner.to_owned(), at)?;
+        let mut path = vec![TypeStep::Inner; depth];
+        let mut annotations = vec![];
+        let leading = j::NameExpression::cast(head).and_then(j::NameExpression::annotations);
+        if dots > depth && leading.into_iter().any(|a| a.elements().next().is_some()) {
+            return Err(error(node, "cannot annotate a scoping name"));
+        }
+        attach(&mut annotations, &path, uses.explicit(leading, target)?);
+        uses.visit_arguments(args, target, &mut path, &mut annotations)?;
+        self.code.annotate(annotations);
+        Ok(())
+    }
+
+    /// javac emits the explicit type uses on the synthetic body method.
+    /// Indices count source parameters, excluding synthetic captures.
+    /// Declaration annotations and inferred types are checked only.
+    pub(crate) fn lambda_annotations(
+        &mut self,
+        parameter: j::LambdaParameter<'s>,
+        index: usize,
+        out: &mut Vec<jolt_classfile::TypeAnnotation>,
+    ) -> Result<()> {
+        let at = parameter.syntax();
+        if !self.class.unit.lexical.annotated.contains(&at.id()) {
+            return Ok(());
+        }
+        let target = Target::FormalParameter(index);
+        let mut uses = self.uses();
+        let mut local = uses.list(
+            parameter.modifiers().map(AstNode::syntax),
+            "PARAMETER",
+            Some(target),
+        )?;
+        if let Some(ty) = parameter.r#type() {
+            let leading = std::mem::take(&mut local.types);
+            uses.visit(ty, target, &mut vec![], leading, &mut local.types)?;
+            uses.array_suffix(parameter.dimensions(), target, &mut local)?;
+            uses.varargs(
+                parameter.varargs_annotations(),
+                parameter.ellipsis().is_some(),
+                target,
+                &mut local,
+            )?;
+            out.append(&mut local.types);
+        }
         Ok(())
     }
 

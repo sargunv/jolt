@@ -9,10 +9,7 @@ use jolt_syntax::AstNode;
 
 use super::{Arm, Cases};
 use crate::{
-    Node, Required, Result,
-    body::{Assignment, Body},
-    constants, error, feature, item,
-    symbols::Symbols,
+    Node, Required, Result, body::Body, constants, error, feature, item, symbols::Symbols,
     types::Ty,
 };
 
@@ -274,7 +271,7 @@ impl<'s> Body<'s, '_, '_> {
                 continue;
             }
             if let Some(local) = locals.remove(self.class.unit.text(token)) {
-                if local.reassigned || local.assigned != Assignment::Always {
+                if local.reassigned || !local.assigned.is_assigned() {
                     return Err(error(
                         at,
                         format!("{} is not effectively final in guard", local.name),

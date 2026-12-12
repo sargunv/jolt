@@ -1,9 +1,11 @@
 """Overload resolution at functional arguments (JLS §§15.12, 15.13, 15.27)."""
 
 from cases import invalid, program
+from method_reference_cases import method_reference_cases
 
 
 def functional_cases():
+    yield from method_reference_cases()
     yield program(
         "functional-typed-parameters",
         """

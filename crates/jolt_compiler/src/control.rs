@@ -30,6 +30,7 @@ pub(super) struct Control<'s> {
     pub(super) lambda_throws: Vec<Ty>,
     pub(super) catches: Vec<Catch<'s>>,
     protected: Vec<Vec<Assignment>>,
+    pub(super) loop_writes: Vec<Vec<Option<jolt_syntax::TextSize>>>,
 }
 
 pub(super) struct Target<'s> {
@@ -61,7 +62,17 @@ struct Cases<'s> {
     variants: Option<HashSet<String>>,
 }
 
+/// The target of a switch result expression (§15.28). Invocation
+/// conversion excludes the narrowing of integer constant expressions.
+pub(super) enum SwitchResult {
+    Standalone,
+    Assignment(Ty),
+    Argument(Ty),
+}
+
 struct SwitchValue {
+    result: SwitchResult,
+    exit: Label,
     scope: usize,
     values: Vec<(Ty, Label)>,
     assigned: Option<Vec<Assignment>>,
@@ -95,7 +106,14 @@ struct Pending {
 impl Control<'_> {
     /// An assignment in a protected region can precede an abrupt exit.
     /// A catch or finally cannot assume this variable is still blank.
-    pub(super) fn wrote(&mut self, index: usize) {
+    pub(super) fn wrote(&mut self, index: usize, before: Assignment, at: Node<'_>) {
+        if before == Assignment::Never {
+            for writes in &mut self.loop_writes {
+                if let Some(wrote) = writes.get_mut(index) {
+                    wrote.get_or_insert(at.text_range().start());
+                }
+            }
+        }
         for state in &mut self.protected {
             if let Some(assignment) = state.get_mut(index) {
                 assignment.merge(Assignment::Always);
@@ -299,9 +317,13 @@ impl<'s> Body<'s, '_, '_> {
         Ok(false)
     }
 
-    pub(super) fn switch_expr(&mut self, expr: j::SwitchExpression<'s>) -> Result<Ty> {
+    pub(super) fn switch_expr(
+        &mut self,
+        expr: j::SwitchExpression<'s>,
+        result: SwitchResult,
+    ) -> Result<Ty> {
         let at = expr.syntax();
-        self.switch(expr.selector().at(at)?, expr.body().at(at)?, true)?
+        self.switch(expr.selector().at(at)?, expr.body().at(at)?, Some(result))?
             .1
             .at(at)
     }
@@ -309,26 +331,53 @@ impl<'s> Body<'s, '_, '_> {
     pub(super) fn switch_stmt(&mut self, stmt: j::SwitchStatement<'s>) -> Result<bool> {
         let at = stmt.syntax();
         Ok(self
-            .switch(stmt.selector().at(at)?, stmt.body().at(at)?, false)?
+            .switch(stmt.selector().at(at)?, stmt.body().at(at)?, None)?
             .0)
     }
 
     pub(super) fn yield_value(&mut self, expr: j::Expression<'s>) -> Result<bool> {
         let at = expr.syntax();
-        let ty = self.expr(expr)?;
-        if ty == Ty::Void {
-            return Err(error(at, "yield requires a value"));
-        }
-        let assigned = self.assigned();
-        let target = self
+        let result = &self
             .control
             .expressions
-            .last_mut()
-            .ok_or_else(|| error(at, "yield outside switch expression"))?;
-        let label = self.code.label();
-        target.values.push((ty, label));
+            .last()
+            .ok_or_else(|| error(at, "yield outside switch expression"))?
+            .result;
+        let standalone = match result {
+            SwitchResult::Standalone => {
+                let ty = self.expr(expr)?;
+                if ty == Ty::Void {
+                    return Err(error(at, "yield requires a value"));
+                }
+                Some(ty)
+            }
+            SwitchResult::Assignment(ty) => {
+                self.expect(expr, &ty.clone())?;
+                None
+            }
+            SwitchResult::Argument(ty) => {
+                let ty = ty.clone();
+                let from = self.operand(expr, Some(&ty))?.ty;
+                if !self.symbols.convertible(&from, &ty, at)? {
+                    return Err(error(at, format!("cannot convert {from} to {ty}")));
+                }
+                from.adapt(&ty, &mut self.code);
+                None
+            }
+        };
+        let assigned = self.assigned();
+        let target = self.control.expressions.last_mut().at(at)?;
         intersect(&mut target.assigned, assigned);
-        self.code.goto(label);
+        // Only standalone switches defer conversions until every arm's
+        // type is known. A target-typed result can jump straight to the join.
+        let destination = if let Some(ty) = standalone {
+            let label = self.code.label();
+            target.values.push((ty, label));
+            label
+        } else {
+            target.exit
+        };
+        self.code.goto(destination);
         Ok(false)
     }
 
@@ -336,9 +385,10 @@ impl<'s> Body<'s, '_, '_> {
         &mut self,
         selector: j::Expression<'s>,
         block: j::SwitchBlock<'s>,
-        expression: bool,
+        result: Option<SwitchResult>,
     ) -> Result<(bool, Option<Ty>)> {
         let at = block.syntax();
+        let expression = result.is_some();
         let selector_ty = self.expr(selector)?;
         let exit = self.code.label();
         let (mut entries, cases) = self.switch_labels(block, &selector_ty)?;
@@ -374,8 +424,10 @@ impl<'s> Body<'s, '_, '_> {
             );
             self.code.emit(Op::AThrow);
         }
-        if expression {
+        if let Some(result) = result {
             self.control.expressions.push(SwitchValue {
+                result,
+                exit,
                 scope: self.control.targets.len(),
                 values: vec![],
                 assigned: None,
@@ -748,22 +800,25 @@ impl<'s> Body<'s, '_, '_> {
 
     fn finish_switch_value(&mut self, at: Node<'_>, exit: Label) -> Result<Ty> {
         let value = self.control.expressions.pop().at(at)?;
-        let mut ty = value
-            .values
-            .first()
-            .ok_or_else(|| error(at, "switch has no result expression"))?
-            .0
-            .clone();
-        for (next, _) in &value.values {
-            ty = self.join_type(&ty, next, at)?;
-        }
-        for (from, label) in value.values {
-            self.code.bind(label);
-            from.adapt(&ty, &mut self.code);
-            self.code.goto(exit);
-        }
+        let missing = || error(at, "switch has no result expression");
+        let assigned = value.assigned.ok_or_else(missing)?;
+        let ty = match value.result {
+            SwitchResult::Assignment(ty) | SwitchResult::Argument(ty) => ty,
+            SwitchResult::Standalone => {
+                let mut ty = value.values.first().ok_or_else(missing)?.0.clone();
+                for (next, _) in value.values.iter().skip(1) {
+                    ty = self.join_type(&ty, next, at)?;
+                }
+                for (from, label) in value.values {
+                    self.code.bind(label);
+                    from.adapt(&ty, &mut self.code);
+                    self.code.goto(exit);
+                }
+                ty
+            }
+        };
         self.bind_result(exit, &ty);
-        self.restore(&value.assigned.at(at)?);
+        self.restore(&assigned);
         Ok(ty)
     }
 }
@@ -992,7 +1047,7 @@ impl<'s> Body<'s, '_, '_> {
         // Give those slots a verifier type without changing source flow.
         for i in 0..self.locals.len() {
             let local = &self.locals[i];
-            if local.assigned != Assignment::Always {
+            if !local.assigned.is_assigned() {
                 self.default_value(local.ty.kind(), local.slot);
             }
         }
@@ -1049,6 +1104,7 @@ impl<'s> Body<'s, '_, '_> {
                     j::ResourceVariableType::Type(source) => {
                         let ty = self.symbols.ty(self.class.unit, source)?;
                         let slot = self.declare(name, ty.clone(), true, false, at)?;
+                        self.locals.last_mut().at(at)?.blank = false;
                         self.initializer(init, &ty)?;
                         self.locals.last_mut().at(at)?.assigned = Assignment::Always;
                         (ty, slot)

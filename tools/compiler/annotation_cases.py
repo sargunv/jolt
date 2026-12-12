@@ -4,6 +4,77 @@ from cases import Case
 
 
 def annotations():
+    yield Case(
+        "annotation-lambda",
+        {
+            "Example.java": """
+                import java.lang.annotation.*;
+                import java.util.List;
+                import java.util.function.*;
+                @Target(ElementType.PARAMETER)
+                @Retention(RetentionPolicy.RUNTIME)
+                @interface P {}
+                @Target(ElementType.TYPE_USE)
+                @Retention(RetentionPolicy.RUNTIME)
+                @interface T {}
+                @Target({ElementType.PARAMETER, ElementType.TYPE_USE})
+                @interface Both {}
+                public class Example {
+                    public static Function<String, String> f(int capture) {
+                        return (@P @T @Both final String s) -> s + capture;
+                    }
+                    public static Function<String, String> g() {
+                        return (@P @Both var s) -> s;
+                    }
+                    public static BiFunction<String, List<String>, String> h(long capture) {
+                        return (@P @Both String x, @T List<@T String> y) -> x + capture;
+                    }
+                    public static Function<int[], Integer> i() {
+                        return (@T int @Both ... nums) -> nums.length;
+                    }
+                }
+            """
+        },
+        main="Client",
+        client="""
+            import java.lang.classfile.*;
+            import java.util.*;
+            public class Client {
+                static String describe(MethodModel m, TypeAnnotation a) {
+                    var target = (TypeAnnotation.FormalParameterTarget) a.targetInfo();
+                    String text = m.methodType().stringValue() + a.annotation().className().stringValue()
+                            + target.formalParameterIndex();
+                    for (var step : a.targetPath()) {
+                        text += "/" + step.typePathKind().name() + ":" + step.typeArgumentIndex();
+                    }
+                    return text;
+                }
+                public static void main(String[] args) throws Exception {
+                    var file = ClassFile.of().parse(Example.class.getResourceAsStream("Example.class").readAllBytes());
+                    var rows = new ArrayList<String>();
+                    for (var m : file.methods()) {
+                        if (!m.methodName().stringValue().startsWith("lambda$")) continue;
+                        if (m.findAttribute(Attributes.runtimeVisibleParameterAnnotations()).isPresent()
+                                || m.findAttribute(Attributes.runtimeInvisibleParameterAnnotations()).isPresent()) {
+                            throw new IllegalStateException();
+                        }
+                        var runtime = m.findAttribute(Attributes.runtimeVisibleTypeAnnotations());
+                        if (runtime.isPresent()) {
+                            for (var a : runtime.get().annotations()) rows.add("runtime " + describe(m, a));
+                        }
+                        var hidden = m.findAttribute(Attributes.runtimeInvisibleTypeAnnotations());
+                        if (hidden.isPresent()) {
+                            for (var a : hidden.get().annotations()) rows.add("class " + describe(m, a));
+                        }
+                    }
+                    Collections.sort(rows);
+                    System.out.println(rows);
+                    System.out.println(Example.f(5).apply("x"));
+                    System.out.println(Example.i().apply(new int[]{1, 2, 3}));
+                }
+            }
+        """,
+    )
     # Compare Code annotations separately from the API. Branch widths and
     # constant pool indices can differ, so resolve labels to opcodes and
     # exception indices to caught types before comparing sorted entries.
@@ -12,6 +83,8 @@ def annotations():
         {
             "Example.java": """
                 import java.lang.annotation.*;
+                import java.util.function.*;
+                import java.util.List;
                 @Target(ElementType.TYPE_USE)
                 @Retention(RetentionPolicy.RUNTIME)
                 @interface Visible {}
@@ -28,6 +101,18 @@ def annotations():
                     static Example run(long x) { return new <@Hidden Long>Example(x); }
                     static <T> void pass() {}
                     static Object consume(Object obj) { return obj; }
+                    class Inner<T> {}
+                    void run(float x) {
+                        Supplier<Inner<String>> make = @Visible Example.Inner<@Hidden String>::new;
+                        Object anonymous = new @Visible Inner<@Hidden String>() {};
+                    }
+                    static void run(String value) {
+                        Runnable f = @Visible Example::<@Hidden List<@Visible String>>pass;
+                        Function<String, Example> g = @Hidden Example::<@Visible String>new;
+                        Function<List<String>, Integer> size = @Hidden List<@Visible String>::size;
+                        IntFunction<int[]> h = int @Visible []::new;
+                        Supplier<String> name = value::<@Hidden String>toString;
+                    }
                     static void run(int x) {
                         @Local var inferred = x;
                         @Hidden int last = inferred;
@@ -433,6 +518,11 @@ def annotations():
         main=None,
     )
     for name, reason, src in [
+        (
+            "lambda-target",
+            "annotation.type.not.applicable",
+            "import java.lang.annotation.*; @Target(ElementType.FIELD) @interface F {} class C { java.util.function.IntConsumer c = (@F int value) -> {}; }",
+        ),
         (
             "record-target",
             "annotation.type.not.applicable",

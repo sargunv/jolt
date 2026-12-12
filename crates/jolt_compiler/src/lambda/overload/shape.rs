@@ -172,18 +172,45 @@ impl<'s> Body<'s, '_, '_> {
         })
     }
 
-    pub(super) fn exact_inputs(&mut self, expr: E<'s>) -> Result<Option<Vec<Ty>>> {
+    pub(super) fn exact_inputs(
+        &mut self,
+        expr: E<'s>,
+        open: &Ty,
+        bindings: &mut std::collections::HashMap<String, Ty>,
+    ) -> Result<Option<Vec<Ty>>> {
         match expr {
             E::LambdaExpression(l) => {
-                let bindings = self.lambda_bindings(l)?;
-                Ok(if bindings.is_empty() {
+                let inputs = self.lambda_bindings(l)?;
+                if inputs.is_empty()
+                    && let Some(o) = l
+                        .body()
+                        .and_then(|b| j::ObjectCreationExpression::cast(b.syntax()))
+                    && o.qualifier().is_none()
+                    && let Some(ty) = o.r#type().and_then(|t| j::Type::cast(t.syntax()))
+                {
+                    let result = self.symbols.ty(self.class.unit, ty)?;
+                    let sam = self.symbols.functional(open, l.syntax())?;
+                    constrain_result(&sam.result, &result, bindings);
+                }
+                Ok(if inputs.is_empty() {
                     None
                 } else {
-                    bindings.into_iter().map(|(_, ty)| ty).collect()
+                    inputs.into_iter().map(|(_, ty)| ty).collect()
                 })
             }
             E::MethodReferenceExpression(r) => match self.reference_shape(r) {
-                Ok(shape) => Ok(shape.inputs()),
+                Ok(shape) => {
+                    if let Shape::Reference(methods) = &shape
+                        && let Some(method) = methods.first()
+                        && (methods.len() == 1
+                            && matches!(method.result, Ty::Array(_) | Ty::Applied(..))
+                            || r.target().is_some_and(|t| t.kind() == K::NewKw.to_raw()))
+                    {
+                        let sam = self.symbols.functional(open, r.syntax())?;
+                        constrain_result(&sam.result, &method.result, bindings);
+                    }
+                    Ok(shape.inputs())
+                }
                 Err(e) if e.kind == crate::DiagnosticKind::Unsupported => Ok(None),
                 Err(e) => Err(e),
             },
@@ -284,7 +311,27 @@ impl<'s> Body<'s, '_, '_> {
         } else {
             self.class.unit.text(token)
         };
-        let Some((owner, is_type)) = self.probe_receiver(receiver, &[])? else {
+        if let Some(array) = j::ArrayType::cast(receiver)
+            && (constructor || name == "clone")
+        {
+            let result = self
+                .symbols
+                .ty(self.class.unit, j::Type::ArrayType(array))?;
+            let input = if constructor { Ty::Int } else { result.clone() };
+            return Ok(Shape::Reference(vec![Prototype {
+                params: vec![input],
+                result,
+                varargs: false,
+                generic: false,
+            }]));
+        }
+        let variable = self.reference_variable(receiver)?;
+        let probe = if let Some(ty) = &variable {
+            Some((ty.class_name().at(at)?.to_owned(), true))
+        } else {
+            self.probe_receiver(receiver, &[])?
+        };
+        let Some((owner, is_type)) = probe else {
             if j::NameExpression::cast(receiver).is_some() {
                 return Err(error(receiver, "cannot resolve method reference receiver"));
             }
@@ -313,8 +360,25 @@ impl<'s> Body<'s, '_, '_> {
                     .source_parameters(&m.owner, name, &m.member.descriptor, at)?;
             if constructor {
                 result = Ty::Class(owner.clone());
-            } else if is_type && !static_method {
-                params.insert(0, Ty::Class(owner.clone()));
+            } else {
+                if is_type && !static_method {
+                    params.insert(
+                        0,
+                        variable.clone().unwrap_or_else(|| Ty::Class(owner.clone())),
+                    );
+                }
+                let bound = j::NameExpression::cast(receiver)
+                    .and_then(j::NameExpression::identifier)
+                    .and_then(|name| {
+                        self.locals
+                            .iter()
+                            .rev()
+                            .find(|l| l.name == self.class.unit.text(name))
+                    })
+                    .map(|local| &local.ty);
+                if let Some(ty) = self.symbols.reference_result(bound, &m, at)? {
+                    result = ty;
+                }
             }
             methods.push(Prototype {
                 params,
@@ -341,6 +405,19 @@ impl<'s> Body<'s, '_, '_> {
         at: Node<'s>,
         bindings: &[(&str, Option<Ty>)],
     ) -> Result<Option<(String, bool)>> {
+        if let Some(expr) = j::SuperExpression::cast(at) {
+            if let Some(q) = expr.qualifier() {
+                let Some(n) = j::NameExpression::cast(q.syntax()) else {
+                    return Ok(None);
+                };
+                let name = self.class.unit.text(n.identifier().at(at)?);
+                return Ok(self
+                    .symbols
+                    .resolve(self.class.unit, name, at)?
+                    .map(|s| (s, false)));
+            }
+            return Ok(Some((self.class.parent.clone(), false)));
+        }
         if let Some(ty) = j::Type::cast(at) {
             return Ok(self
                 .symbols
@@ -405,7 +482,7 @@ impl<'s> Body<'s, '_, '_> {
                 let ty = j::Type::cast(o.r#type().at(at)?.syntax()).at(at)?;
                 Some(self.symbols.ty(self.class.unit, ty)?)
             }
-            E::MethodInvocationExpression(m) => self.standalone_call(m, bindings)?,
+            E::MethodInvocationExpression(m) => self.standalone_call(m, bindings, false)?,
             E::FieldAccessExpression(f) => {
                 let Some((owner, _)) =
                     self.probe_receiver(f.receiver().at(at)?.syntax(), bindings)?
@@ -422,10 +499,11 @@ impl<'s> Body<'s, '_, '_> {
         })
     }
 
-    fn standalone_call(
+    pub(crate) fn standalone_call(
         &mut self,
         m: j::MethodInvocationExpression<'s>,
         bindings: &[(&str, Option<Ty>)],
+        allow_erased: bool,
     ) -> Result<Option<Ty>> {
         let at = m.syntax();
         let (owner, name, args) = match m.form().at(at)? {
@@ -458,7 +536,13 @@ impl<'s> Body<'s, '_, '_> {
             {
                 continue;
             }
-            if ret.kind() == Kind::Ref && method.member.signature.is_some()
+            if ret.kind() == Kind::Ref
+                && method.member.signature.as_deref().is_some_and(|sig| {
+                    !allow_erased
+                        || !sig
+                            .split_once(')')
+                            .is_some_and(|(_, result)| result.starts_with('L'))
+                })
                 || result.as_ref().is_some_and(|t| *t != ret)
             {
                 return Ok(None);
@@ -466,5 +550,29 @@ impl<'s> Body<'s, '_, '_> {
             result = Some(ret);
         }
         Ok(result)
+    }
+}
+
+/// Nested invariant slots and array components in a standalone result
+/// constrain an invocation's open variables (JLS §18.2.1).
+fn constrain_result(
+    formal: &Ty,
+    actual: &Ty,
+    bindings: &mut std::collections::HashMap<String, Ty>,
+) {
+    match (formal, actual) {
+        (Ty::Variable(name, _), ty)
+            if ty.kind() == Kind::Ref
+                && !matches!(ty, Ty::Wildcard | Ty::Extends(_) | Ty::Super(_)) =>
+        {
+            bindings.entry(name.clone()).or_insert_with(|| ty.clone());
+        }
+        (Ty::Array(t), Ty::Array(u)) => constrain_result(t, u, bindings),
+        (Ty::Applied(n, formals), Ty::Applied(m, args)) if n == m => {
+            for (f, a) in formals.iter().zip(args) {
+                constrain_result(f, a, bindings);
+            }
+        }
+        _ => (),
     }
 }

@@ -72,3 +72,21 @@ fn deeply_nested_members_fail_with_diagnostics() {
         "{diagnostic}"
     );
 }
+
+#[test]
+fn deeply_nested_local_classes_fail_with_a_diagnostic() {
+    use std::fmt::Write;
+    let mut nested = String::new();
+    for i in 0..24 {
+        write!(nested, "void f() {{ class C{i} {{").unwrap();
+    }
+    nested.push_str(&"}}".repeat(24));
+    let diagnostic = compile_members(&nested)
+        .err()
+        .expect("excessive local class nesting");
+    assert!(
+        diagnostic.kind == jolt_compiler::DiagnosticKind::Unsupported
+            && diagnostic.message.contains("nesting"),
+        "{diagnostic}"
+    );
+}

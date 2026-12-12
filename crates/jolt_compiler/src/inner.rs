@@ -141,10 +141,10 @@ impl Symbols<'_> {
     pub(super) fn prepare_inner(
         &mut self,
         name: &str,
+        owner: &str,
         fields: &[Member],
         methods: &mut [Method<'_>],
     ) {
-        let owner = &self.nests[name].owner;
         let level = self.instance_depth(owner);
         let mut field = format!("this${level}");
         while fields.iter().any(|f| f.name == field) {
@@ -183,10 +183,13 @@ impl Declaration<'_> {
             let next = class.super_name.clone();
             if let Some(nest) = symbols.nests.get(&parent)
                 && let Some(capture) = &nest.capture
-                && symbols.source[&self.name]
-                    .fields
-                    .iter()
-                    .any(|f| f.name == capture.field && f.descriptor == format!("L{};", nest.owner))
+                && symbols.source[&self.name].fields.iter().any(|f| {
+                    f.name == capture.field
+                        && class
+                            .enclosing_class
+                            .as_ref()
+                            .is_some_and(|owner| f.descriptor == format!("L{owner};"))
+                })
             {
                 let name = capture.field.clone();
                 if capture.retained
@@ -217,7 +220,13 @@ impl Declaration<'_> {
         let retain = symbols.nests[&self.name].capture.as_ref().at(at)?.retained
             || symbols.hierarchy(&self.name, at, |c| c.name == "java/io/Serializable")?;
         let nest = &symbols.nests[&self.name];
-        let descriptor = format!("L{};", nest.owner);
+        let descriptor = format!(
+            "L{};",
+            symbols.source[&self.name]
+                .enclosing_class
+                .as_deref()
+                .at(at)?
+        );
         let field = &nest.capture.as_ref().at(at)?.field;
         if retain {
             out.field(access::FINAL | access::SYNTHETIC, field, &descriptor, None);
@@ -282,6 +291,11 @@ impl Symbols<'_> {
                 ));
             }
             params.remove(0);
+        }
+        if name == "<init>"
+            && let Some(local) = self.local_types.get(owner)
+        {
+            params.truncate(params.len().checked_sub(local.captures.len()).at(at)?);
         }
         Ok((params, ret))
     }
@@ -395,10 +409,19 @@ impl<'s> Body<'s, '_, '_> {
         let Some(outer) = self.symbols.get(owner, at)?.enclosing_class.clone() else {
             return Ok(None);
         };
+        // A local class always captures the lexical instance at its
+        // declaration, even inside another subclass of that same type.
+        let local = self
+            .symbols
+            .local_types
+            .get(owner)
+            .is_some_and(|c| !c.member);
         if !constructor_chain
-            && self
-                .symbols
-                .hierarchy(&self.class.name, at, |c| c.name == outer)?
+            && (self.class.name == outer
+                || !local
+                    && self
+                        .symbols
+                        .hierarchy(&self.class.name, at, |c| c.name == outer)?)
         {
             self.load_this(at)?;
             return Ok(Some(outer));
@@ -407,7 +430,7 @@ impl<'s> Body<'s, '_, '_> {
             .enclosing_class
             .clone();
         while let Some(name) = next.take() {
-            if self.symbols.hierarchy(&name, at, |c| c.name == outer)? {
+            if name == outer || !local && self.symbols.hierarchy(&name, at, |c| c.name == outer)? {
                 self.load_outer(&name, at)?;
                 return Ok(Some(outer));
             }
@@ -416,7 +439,11 @@ impl<'s> Body<'s, '_, '_> {
         Err(error(at, format!("no enclosing instance of {outer}")))
     }
 
-    fn qualifier_type(&mut self, mut q: j::Expression<'s>, at: Node<'_>) -> Result<String> {
+    pub(super) fn qualifier_type(
+        &mut self,
+        mut q: j::Expression<'s>,
+        at: Node<'_>,
+    ) -> Result<String> {
         let mut parts = vec![];
         while let j::Expression::FieldAccessExpression(f) = q {
             parts.push(self.class.unit.text(f.name().at(at)?));

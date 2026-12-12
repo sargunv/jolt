@@ -4,6 +4,7 @@ from cases import Case, invalid, program
 
 
 def generic_cases():
+    yield from dependency_cases()
     yield from lexical_cases()
     yield from poly_invocations()
     yield from capture_cases()
@@ -836,6 +837,160 @@ def argument_conversions():
     )
 
 
+def dependency_cases():
+    yield program(
+        "infer-dependent-projected",
+        """
+        java.util.ArrayList<String> names = empty();
+        System.out.println(names == null);
+        names = new java.util.ArrayList<>();
+        names.add("hello");
+        System.out.println(first(names).length());
+        System.out.println(first(values()).length());
+        """,
+        """
+        static <T, E extends java.util.List<T>> E empty() { return null; }
+        static <T, E extends Iterable<T>> T first(E values) { return values.iterator().next(); }
+        static class Words extends java.util.ArrayList<String> {}
+        static Words values() {
+            Words words = new Words();
+            words.add("xy");
+            return words;
+        }
+        """,
+    )
+    yield program(
+        "infer-dependent-recursive",
+        """
+        System.out.println(wrap(new Derived()).value().id());
+        System.out.println(both(new Item()).id());
+        """,
+        """
+        interface Key<T extends Key<T>> { int id(); }
+        static class Base implements Key<Base> { public int id() { return 7; } }
+        static class Derived extends Base {}
+        record Box<T>(T value) {}
+        static <T extends Key<T>, S extends T> Box<T> wrap(S key) { return new Box<T>(key); }
+        interface L { int id(); }
+        interface R {}
+        static class Item implements L, R { public int id() { return 11; } }
+        static <W extends L & R, S extends W> W both(S item) { return item; }
+        """,
+    )
+    yield invalid(
+        "infer-dependent-wildcard",
+        "cant.apply.symbol",
+        """
+        static <Z, U extends java.util.List<Z>> void take(java.util.List<U> values) {}
+        void test(java.util.List<java.util.List<?>> values) { take(values); }
+        """,
+    )
+    yield invalid(
+        "infer-dependent-conflict",
+        "cant.apply.symbol",
+        """
+        static <T, U extends Iterable<T>> void pair(Class<T> key, U values) {}
+        void test(java.util.List<Integer> values) { pair(String.class, values); }
+        """,
+    )
+    yield program(
+        "infer-dependent-boxed",
+        """
+        boolean b = pass(true, x -> System.out.println(!x));
+        System.out.println(b);
+        long wide = identity(42);
+        System.out.println(wide);
+        try {
+            byte value = empty();
+            System.out.println(value);
+        } catch (NullPointerException expected) {
+            System.out.println("unboxed null");
+        }
+        """,
+        """
+        static <T> T pass(T value, java.util.function.Consumer<T> action) {
+            action.accept(value);
+            return value;
+        }
+        static <T> T identity(T value) { return value; }
+        static <T> T empty() { return null; }
+        """,
+    )
+    yield invalid(
+        "infer-dependent-primitive-bound",
+        "prob.found.req",
+        """
+        static <T extends String> T empty() { return null; }
+        int result = empty();
+        """,
+    )
+    yield program(
+        "infer-dependent-diamond",
+        """
+        Holder<? extends Object> holder = new Holder<>(new Key());
+        System.out.println(holder != null);
+        """,
+        """
+        interface Ordered<T> {}
+        static class Key implements Ordered<Key> {}
+        static class Holder<T extends Ordered<T>> {
+            Holder(T value) {}
+        }
+        """,
+    )
+    yield program(
+        "infer-dependent-lexical",
+        """
+        System.out.println(new Values<Integer>().wrap("text").get());
+        """,
+        """
+        static class Checked<T extends Comparable<T>> {
+            final T value;
+            Checked(T value) { this.value = value; }
+            T get() { return value; }
+        }
+        static class Values<T> {
+            <T extends Object & Comparable<T>> Checked<T> wrap(T value) {
+                Checked<T> box = new Checked<T>(value);
+                return box;
+            }
+        }
+        """,
+    )
+    yield invalid(
+        "infer-dependent-lexical-error",
+        "not.within.bounds",
+        """
+        static class Checked<T extends Comparable<T>> {}
+        <T extends Comparable<String>> Checked<T> invalid() { return null; }
+        """,
+    )
+    yield invalid(
+        "infer-dependent-secondary-error",
+        "not.within.bounds",
+        """
+        static class Checked<T extends Comparable<Integer>> {}
+        static class Other<T extends Number & Comparable<String>> {
+            Checked<T> invalid;
+        }
+        """,
+    )
+    yield program(
+        "infer-dependent-spread",
+        """
+        java.util.List<Step<String>> steps = java.util.Arrays.asList(
+            step(s -> s.trim()), step(s -> s.toUpperCase()));
+        String value = "   word ";
+        for (Step<String> next : steps) value = next.run(value);
+        System.out.println(value);
+        """,
+        """
+        interface Step<T> { T run(T value); }
+        static <T> Step<T> step(Step<T> step) { return step; }
+        """,
+    )
+
+
 def lexical_cases():
     yield Case(
         "infer-forward-member",
@@ -1014,6 +1169,53 @@ def lexical_cases():
 
 
 def poly_invocations():
+    yield program(
+        "infer-overloaded-nested-factory",
+        """
+        System.out.println(read(factory()));
+        System.out.println(selected);
+        """,
+        """
+        static int selected;
+        static <T> java.util.function.Supplier<T> factory() {
+            selected++;
+            return () -> null;
+        }
+        static String read(String value) { return value; }
+        static String read(java.util.function.Supplier<String> value) {
+            return value.get() == null ? "empty" : value.get();
+        }
+        """,
+    )
+    yield program(
+        "infer-trailing-class-literal",
+        """
+        System.out.println(make(() -> 42, int.class));
+        System.out.println(make(() -> new String[]{"array"}, String[].class)[0]);
+        """,
+        """
+        static <T> T make(java.util.function.Supplier<T> create, Class<T> type) {
+            return create.get();
+        }
+        """,
+    )
+    yield invalid(
+        "infer-trailing-class-mismatch",
+        "cant.apply.symbol",
+        """
+        static <T> void accept(java.util.function.Supplier<T> create, Class<T> type) {}
+        void run() { accept(() -> "bad", Integer.class); }
+        """,
+    )
+    yield program(
+        "infer-capture-consumer",
+        """
+        Iterable<?> values = java.util.List.of("one", "two");
+        StringBuilder text = new StringBuilder();
+        values.forEach(text::append);
+        System.out.println(text);
+        """,
+    )
     yield program(
         "infer-prior-extends-diamond",
         """

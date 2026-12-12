@@ -69,18 +69,19 @@ pub(super) struct Symbols<'a> {
     pub readable: Option<&'a crate::modules::Readable>,
     /// Shared by methods compiled recursively for lambdas and anonymous classes.
     pub body_depth: usize,
-    pub pending_bounds: Option<Vec<(jolt_syntax::TextSize, Ty)>>,
+    pub pending_bounds: Option<Vec<(jolt_syntax::NodeId, Ty)>>,
     pub headers: Headers,
     pub source: Table<'a, Class>,
     /// Formal types of generic source classes, including the resolved erasure
     /// of dependent bounds such as U extends T where T extends Number.
     pub type_parameters: Table<'a, Vec<Ty>>,
     pub generated: Vec<crate::ClassFile>,
+    pub local_types: crate::local::LocalTypes,
     pub nests: Table<'a, crate::inner::Nest>,
     pub accessors: HashMap<String, crate::inner::Accessors>,
-    /// Anonymous classes can use type variables from the enclosing class
+    /// Local and anonymous classes can use variables from the enclosing class
     /// or method that are absent from their own type parameter list.
-    pub anonymous_scopes: HashMap<String, crate::generics::AnonymousScope>,
+    pub local_scopes: HashMap<String, crate::generics::LocalScope>,
     pub captures: crate::generics::Captures,
     pub path: &'a mut ClassPath,
 }
@@ -118,10 +119,12 @@ impl Symbols<'_> {
     /// top-level classes, even when those classes share the same worker.
     pub(super) fn finish_nest(&mut self, files: &mut Vec<crate::ClassFile>) {
         self.captures = crate::generics::Captures::default();
+        self.local_types = crate::local::LocalTypes::default();
         for file in self.generated.drain(..) {
+            self.type_parameters.local.remove(&file.name);
             self.source.local.remove(&file.name);
             self.nests.local.remove(&file.name);
-            self.anonymous_scopes.remove(&file.name);
+            self.local_scopes.remove(&file.name);
             files.push(file);
         }
     }
@@ -308,6 +311,9 @@ impl Symbols<'_> {
     /// A binary name containing `$` can denote a legal top-level class.
     /// Only the declaration, not the character, distinguishes member types.
     pub(super) fn top_level(&mut self, name: &str, at: Node<'_>) -> Result<Option<&Class>> {
+        if self.local_types.get(name).is_some() {
+            return Ok(None);
+        }
         Ok(self
             .lookup(name, at)?
             .filter(|c| c.enclosing_class.is_none() && c.access & access::STATIC == 0))
@@ -546,7 +552,7 @@ impl Symbols<'_> {
         at: Node<'_>,
     ) -> Result<Ty> {
         let member = ty.class_name().at(at)?;
-        if !member.contains('$') {
+        if !member.contains('$') || self.local_types.get(member).is_some_and(|c| !c.member) {
             return Ok(ty);
         }
         let class = self.get(member, at)?;
@@ -662,9 +668,9 @@ impl Symbols<'_> {
         }
         let ty = Ty::Applied(owner, types);
         if let Some(checks) = &mut self.pending_bounds {
-            checks.push((at.text_range().start(), ty.clone()));
+            checks.push((at.id(), ty.clone()));
         } else {
-            self.validate_arguments(&ty, at)?;
+            self.validate_source_arguments(unit, &ty, at, &mut HashMap::new())?;
         }
         Ok(ty)
     }
@@ -953,7 +959,7 @@ impl Symbols<'_> {
         Ok(false)
     }
 
-    fn applicable(
+    pub(super) fn applicable(
         &mut self,
         actual: &[Ty],
         formal: &[Ty],
@@ -974,39 +980,6 @@ impl Symbols<'_> {
             }
         }
         Ok(true)
-    }
-
-    /// A nested invocation can receive a target before lowering if every
-    /// still-applicable signature supplies the same parameter type.
-    pub(super) fn argument_target(
-        &mut self,
-        lookup: MethodLookup<'_>,
-        name: &str,
-        arity: usize,
-        prior: &[Ty],
-        site: crate::generics::Inference<'_>,
-        at: Node<'_>,
-    ) -> Result<Option<Ty>> {
-        let owner = lookup.owner(at)?;
-        let index = prior.len();
-        let site = crate::generics::Inference { prior, ..site };
-        let mut target = None;
-        for candidate in self.candidates(lookup, name, at)? {
-            let (params, _) =
-                self.source_parameters(&candidate.owner, name, &candidate.member.descriptor, at)?;
-            if params.len() != arity
-                || params[index].kind() != Kind::Ref
-                || !self.applicable(prior, &params[..index], Phase::Loose, at)?
-            {
-                continue;
-            }
-            let param = self.contextual_parameter(owner, &candidate, index, &params, site, at)?;
-            if target.as_ref().is_some_and(|t| *t != param) {
-                return Ok(None);
-            }
-            target = Some(param);
-        }
-        Ok(target)
     }
 
     pub(super) fn contextual_parameter(
@@ -1034,11 +1007,22 @@ impl Symbols<'_> {
                 )?;
                 &inherited[..]
             };
+            let boxed;
+            let prior = if site.prior.iter().any(|t| t.wrapper().is_some()) {
+                boxed = Self::boxed_arguments(site.prior, params);
+                &boxed[..]
+            } else {
+                site.prior
+            };
             self.parameter_target(
                 declaring,
                 sig,
                 index,
-                crate::generics::Inference { receiver, ..site },
+                crate::generics::Inference {
+                    receiver,
+                    prior,
+                    ..site
+                },
                 at,
             )
         } else {
@@ -1057,15 +1041,18 @@ impl Symbols<'_> {
             let a = &left.method;
             let b = &right.method;
             // Distinct overloads on one class can acquire identical parameter
-            // types on substitution. Neither overrides the other.
+            // types on substitution. If only one implementation is concrete
+            // it is the most specific method (§15.12.2.5).
             if a.owner == b.owner
                 && crate::validate::key(&a.member) != crate::validate::key(&b.member)
             {
-                return Ok(false);
+                return Ok(a.member.access & access::ABSTRACT == 0
+                    && b.member.access & access::ABSTRACT != 0);
             }
-            // Among override-equivalent abstract methods prefer a covariant
-            // return, independent of the order of the superinterfaces.
-            if a.member.access & b.member.access & access::ABSTRACT != 0 && left.ret != right.ret {
+            // Override-equivalent abstract and default methods can have
+            // covariant returns, independent of the order of the parents.
+            if (a.member.access | b.member.access) & access::ABSTRACT != 0 && left.ret != right.ret
+            {
                 return self.assignable(&left.ret, &right.ret, at);
             }
         }
@@ -1118,9 +1105,18 @@ impl Symbols<'_> {
             MethodLookup::Imported(methods) => return Ok(methods.to_vec()),
         };
         let mut candidates = Vec::new();
+        let mut interface = false;
         self.hierarchy(owner, at, |class| {
+            if class.name == owner {
+                interface = class.access & access::INTERFACE != 0;
+            }
             for m in &class.methods {
-                if m.name == name && Self::method_visible_on(owner, class, m) {
+                if m.name == name
+                    && Self::method_visible_on(owner, class, m)
+                    && (!interface
+                        || class.name != "java/lang/Object"
+                        || m.access & access::PUBLIC != 0)
+                {
                     candidates.push(Resolved {
                         owner: class.name.clone(),
                         member: m.clone(),
@@ -1176,7 +1172,13 @@ impl Symbols<'_> {
             }
             let (mut params, ret) =
                 self.source_parameters(owner, name, &candidate.member.descriptor, at)?;
-            if overloaded && !params.is_empty() && candidate.member.signature.is_some() {
+            // A type variable may satisfy the erased parameter only via
+            // a secondary bound. Check the substituted source formal even
+            // for a unique candidate in that case.
+            if !params.is_empty()
+                && candidate.member.signature.is_some()
+                && (overloaded || receiver.iter().any(|t| matches!(t, Ty::Variable(..))))
+            {
                 self.closed_parameters(owner, receiver, &candidate, &mut params, at)?;
             }
             let choice = Call {

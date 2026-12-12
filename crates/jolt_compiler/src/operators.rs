@@ -178,15 +178,18 @@ impl<'s> Body<'s, '_, '_> {
         let mut spine = Vec::new();
         while let j::Expression::BinaryExpression(inner) = l {
             let op = j::lexical_text(inner.operator().at(at)?);
-            if matches!(op.as_ref(), "&&" | "||")
-                || crate::constants::expression(self, l)?.is_some()
-            {
+            if matches!(op.as_ref(), "&&" | "||") {
                 break;
             }
             spine.push(inner);
             l = inner.left().at(at)?;
         }
-        let mut left = self.expr(l)?;
+        let mut left = if let Some((ty, value)) = crate::constants::prefix(self, l, &mut spine)? {
+            self.code.constant(crate::literals::constant(&value));
+            ty
+        } else {
+            self.expr(l)?
+        };
         for inner in spine.into_iter().rev() {
             let op = j::lexical_text(inner.operator().at(at)?);
             let (right, fragment) = self.fragment(inner.right().at(at)?)?;

@@ -20,11 +20,24 @@ pub(super) enum Assignment {
     Never,
     Maybe,
     Always,
+    /// Both definitely assigned and definitely unassigned on an impossible
+    /// edge (§16.1.1). A subsequent write still consumes unassignment.
+    Vacuous,
 }
 
 impl Assignment {
+    pub(super) fn is_assigned(self) -> bool {
+        matches!(self, Self::Always | Self::Vacuous)
+    }
+
+    pub(super) fn is_unassigned(self) -> bool {
+        matches!(self, Self::Never | Self::Vacuous)
+    }
+
     pub(super) fn merge(&mut self, other: Self) {
-        if *self != other {
+        if *self == Self::Vacuous {
+            *self = other;
+        } else if other != Self::Vacuous && *self != other {
             *self = Self::Maybe;
         }
     }
@@ -43,6 +56,7 @@ pub(super) struct Local<'s> {
     pub ty: Ty,
     pub assigned: Assignment,
     pub is_final: bool,
+    pub(super) blank: bool,
     pub(super) reassigned: bool,
     pub constant: Option<jolt_classpath::Constant>,
 }
@@ -65,6 +79,7 @@ pub(super) struct Body<'s, 'b, 'p> {
     /// own writes and returns cannot initialize its enclosing class.
     pub(super) captured_finals: Option<&'b Finals>,
     pub(super) next_slot: u16,
+    pub(super) capture_start: u16,
     pub(super) before_super: bool,
     /// Whether the enclosing field or block initializer is static. Lambda
     /// bodies inherit this context even when lowered to a synthetic method.
@@ -93,6 +108,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             code: Code::new(),
             next_slot: u16::from(method.member.access & access::STATIC == 0),
             before_super: false,
+            capture_start: 0,
             initializing,
         };
         if class.header.flags & access::ENUM != 0
@@ -208,6 +224,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             slot,
             ty,
             is_final,
+            blank: !assigned,
             reassigned: false,
             assigned: if assigned {
                 Assignment::Always
@@ -228,14 +245,24 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         // A delegating constructor may validate or transform its arguments
         // before this(...) (JLS §8.8.7). Its prologue shares the scope of
         // the epilogue, but cannot use the uninitialized receiver.
-        if self.class.parent == crate::records::RECORD
-            && block
-                .and_then(j::ConstructorBody::entries)
-                .is_some_and(|list| {
-                    list.items()
-                        .any(|e| matches!(e, j::ConstructorBodyEntry::ConstructorInvocation(_)))
+        let invocation = block
+            .and_then(j::ConstructorBody::entries)
+            .and_then(|list| {
+                list.items().find_map(|e| match e {
+                    j::ConstructorBodyEntry::ConstructorInvocation(i) => Some(i),
+                    _ => None,
                 })
-        {
+            });
+        let delegates = invocation
+            .and_then(j::ConstructorInvocation::target)
+            .is_some_and(|t| j::lexical_text(t) == "this");
+        self.initialize_captures(delegates)?;
+        // A delegating constructor cannot assign blank final fields in
+        // either its prologue or its arguments (JLS §16.9).
+        if delegates {
+            self.finals.delegate();
+        }
+        if invocation.is_some() {
             self.before_super = true;
             while let Some(j::ConstructorBodyEntry::BlockStatement(stmt)) = entries.peek().copied()
             {
@@ -251,14 +278,12 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         let mut args = None;
         let mut invocation_site = self.method.node;
         let mut qualifier = None;
-        let mut delegates = false;
         if let Some(j::ConstructorBodyEntry::ConstructorInvocation(invocation)) =
             entries.peek().copied()
         {
             qualifier = invocation.qualifier();
             invocation_site = invocation.syntax();
             self.annotate_invocation(invocation.type_arguments())?;
-            delegates = j::lexical_text(invocation.target().at(invocation.syntax())?) == "this";
             if delegates && qualifier.is_some() {
                 return Err(error(
                     invocation.syntax(),
@@ -299,9 +324,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             self.construct(owner, args, invocation_site)?;
         }
         self.before_super = false;
-        if delegates {
-            self.finals.delegate();
-        } else {
+        if !delegates {
             self.initialize(false)?;
         }
         let mut falls = true;
@@ -393,6 +416,10 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             self.local(decl)?;
             return Ok(true);
         }
+        if let j::BlockItem::LocalClassOrInterfaceDeclaration(decl) = entry {
+            self.nested(6, at, |body| body.local_type(decl.declaration().at(at)?))?;
+            return Ok(true);
+        }
         self.statement(j::Statement::cast(entry.syntax()).ok_or_else(|| feature(at))?)
     }
 
@@ -427,6 +454,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 let ty = base.clone().array(dimensions(v.dimensions()), at)?;
                 let slot = self.declare(name, ty.clone(), is_final, false, at)?;
                 if let Some(value) = v.initializer() {
+                    self.locals.last_mut().at(at)?.blank = false;
                     if is_final
                         && let Some(expr) =
                             value.value().and_then(|i| j::Expression::cast(i.syntax()))
@@ -693,16 +721,21 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         Ok(falls)
     }
 
-    /// A blank final outside the loop must still be definitely unassigned
-    /// on each back edge. Writes that only reach break or return are fine.
-    fn back_edge(
-        &mut self,
-        before: &[Assignment],
-        after: &[Assignment],
-        at: Node<'_>,
-    ) -> Result<()> {
-        for (index, (&was, &now)) in before.iter().zip(after).enumerate() {
-            if was != Assignment::Never || now == Assignment::Never {
+    fn begin_loop(&mut self) {
+        let count = self.finals.assigned.len() + self.locals.len();
+        self.control.loop_writes.push(vec![None; count]);
+    }
+
+    /// A write that relied on definite unassignment at loop entry has to
+    /// be legal on the next iteration too. Tracking those writes avoids
+    /// lowering the body twice. A write under `if (false)` does not depend
+    /// on the entry state, even when it reaches the back edge (§16.2).
+    fn end_loop(&mut self, back: Option<&[Assignment]>, at: Node<'_>) -> Result<()> {
+        let writes = self.control.loop_writes.pop().at(at)?;
+        let Some(after) = back else { return Ok(()) };
+        for (index, (wrote, now)) in writes.into_iter().zip(after).enumerate() {
+            let Some(offset) = wrote else { continue };
+            if now.is_unassigned() {
                 continue;
             }
             if let Some(local) = index.checked_sub(self.finals.assigned.len())
@@ -711,7 +744,10 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 self.locals[local].reassigned = true;
                 continue;
             }
-            return Err(error(at, "final variable might be assigned in a loop"));
+            return Err(crate::Error {
+                offset,
+                ..error(at, "final variable might be assigned in a loop")
+            });
         }
         Ok(())
     }
@@ -723,21 +759,16 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         update: Option<j::StatementExpressionList<'s>>,
     ) -> Result<bool> {
         let base = self.locals.len();
-        let before = self.assigned();
+        self.begin_loop();
         let top = self.code.label();
         let exit = self.code.label();
         let next = self.code.label();
         self.code.bind(top);
         let negative = if let Some(cond) = condition {
-            let literal = if let j::Expression::LiteralExpression(lit) = cond {
-                lit.literal().map(j::lexical_text)
-            } else {
-                None
-            };
-            match literal.as_deref() {
-                Some("false") => return Err(error(body.syntax(), "unreachable loop body")),
-                Some("true") => None,
-                _ => Some(self.condition(cond, false, exit)?),
+            match self.constant_boolean(cond)? {
+                Some(false) => return Err(error(body.syntax(), "unreachable loop body")),
+                Some(true) => None,
+                None => Some(self.condition(cond, false, exit)?),
             }
         } else {
             None
@@ -750,8 +781,10 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             if let Some(list) = update {
                 self.expressions(list)?;
             }
-            self.back_edge(&before, &self.assigned(), body.syntax())?;
+            self.end_loop(Some(&self.assigned()), body.syntax())?;
             self.code.goto(top);
+        } else {
+            self.end_loop(None, body.syntax())?;
         }
         self.code.bind(exit);
         self.locals.truncate(base);
@@ -772,7 +805,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
     fn do_loop(&mut self, stmt: j::DoStatement<'s>) -> Result<bool> {
         let at = stmt.syntax();
         let base = self.locals.len();
-        let before = self.assigned();
+        self.begin_loop();
         let top = self.code.label();
         let exit = self.code.label();
         let next = self.code.label();
@@ -782,25 +815,15 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         let state = self.leave(at, falls)?;
         self.code.bind(next);
         let cond = stmt.condition().at(at)?;
-        let literal = if let j::Expression::LiteralExpression(lit) = cond {
-            lit.literal().map(j::lexical_text)
-        } else {
-            None
-        };
         let repeats = falls || state.continues.is_some();
-        if literal.as_deref() == Some("true") {
-            if repeats {
-                self.back_edge(&before, &self.assigned(), at)?;
-                self.code.goto(top);
-            }
-        } else {
-            let edge = self.condition(cond, true, top)?;
-            if repeats && literal.as_deref() != Some("false") {
-                self.back_edge(&before, &edge.assigned, at)?;
-            }
+        if !repeats {
+            self.impossible();
         }
+        let constant = self.constant_boolean(cond)?;
+        let edge = self.condition(cond, true, top)?;
+        self.end_loop(repeats.then_some(&edge.assigned[..]), at)?;
         self.code.bind(exit);
-        let normal = literal.as_deref() != Some("true") && repeats;
+        let normal = constant != Some(true) && repeats;
         if let Some(breaks) = state.breaks {
             self.locals.truncate(base);
             self.merge_assignments(&breaks, normal);
@@ -835,6 +858,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         }
         element.adapt(&ty, &mut self.code);
         let before = self.assigned();
+        self.begin_loop();
         let is_final = crate::declarations::final_modifier(var.modifiers())?;
         let source = match var.r#type().at(at)? {
             j::EnhancedForVariableType::Type(t) => Some(t),
@@ -861,11 +885,13 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         let state = self.leave(at, falls)?;
         self.code.bind(next);
         if falls || state.continues.is_some() {
-            self.back_edge(&before, &self.assigned(), at)?;
+            self.end_loop(Some(&self.assigned()), at)?;
             if let Some(index) = index {
                 self.code.iinc(index, 1);
             }
             self.code.goto(top);
+        } else {
+            self.end_loop(None, at)?;
         }
         self.code.bind(exit);
         self.code.end_locals(slot);
@@ -899,11 +925,8 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             self.code.load(Kind::Int, index);
             self.code.emit(component.array_ops().0);
             Ok((component.read_type(), Some(index)))
-        } else if source != Ty::Null
-            && self
-                .symbols
-                .assignable(&source, &Ty::Class("java/lang/Iterable".into()), at)?
-        {
+        } else {
+            let source = self.iterable_bound(source, at)?;
             self.code.invoke(
                 Invoke::Interface,
                 "java/lang/Iterable",
@@ -938,6 +961,26 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 None => self.code.checkcast(&element.descriptor()),
             }
             Ok((element, None))
+        }
+    }
+
+    /// The loop variable reads Iterable's argument as inherited through
+    /// the declared bounds of the sequence, including secondary bounds.
+    fn iterable_bound(&mut self, source: Ty, at: Node<'_>) -> Result<Ty> {
+        let iterable = Ty::Class("java/lang/Iterable".into());
+        if let Ty::Variable(name, _) = &source
+            && let Some(list) =
+                crate::generics::variable(name, at).and_then(j::TypeParameter::bounds)
+        {
+            for bound in crate::generics::bounds(list)? {
+                let ty = self.symbols.ty(self.class.unit, bound)?;
+                if self.symbols.assignable(&ty, &iterable, at)? {
+                    return Ok(ty);
+                }
+            }
+        }
+        if source != Ty::Null && self.symbols.assignable(&source, &iterable, at)? {
+            Ok(source)
         } else {
             Err(error(at, "enhanced for requires an array or Iterable"))
         }
@@ -1084,6 +1127,24 @@ struct Guard<'s> {
     bindings: Vec<Local<'s>>,
 }
 
+/// §15.25 classifies a conditional with one boolean and one numeric
+/// operand as a reference expression. Both operands can require boxing.
+fn reference_conditional(yes: &Ty, no: &Ty) -> bool {
+    let numeric = |t: &Ty| t.numeric() || t.primitive().is_some_and(|p| p.numeric());
+    let boolean = |t: &Ty| *t == Ty::Boolean || t.primitive() == Some(Ty::Boolean);
+    !(numeric(yes) && numeric(no) || boolean(yes) && boolean(no))
+}
+
+fn null_arm(mut expr: j::Expression<'_>) -> bool {
+    while let j::Expression::ParenthesizedExpression(p) = expr {
+        let Some(inner) = p.expression() else {
+            return false;
+        };
+        expr = inner;
+    }
+    matches!(expr, j::Expression::LiteralExpression(l) if l.literal().is_some_and(|t| j::lexical_text(t) == "null"))
+}
+
 impl Guard<'_> {
     fn check_bindings(&self, other: &[Local<'_>], at: Node<'_>) -> Result<()> {
         if !self.bindings.is_empty() && !other.is_empty() {
@@ -1113,6 +1174,35 @@ impl<'s> Body<'s, '_, '_> {
     fn follow(&mut self, guard: Guard<'s>) {
         self.restore(&guard.assigned);
         self.locals.extend(guard.bindings);
+    }
+
+    /// Numeric choice contexts (§5.6) can preserve a narrow primitive,
+    /// including when the other arm is an int constant that fits it.
+    fn narrow_choice(
+        &mut self,
+        c: j::ConditionalExpression<'s>,
+        yes: &Ty,
+        no: &Ty,
+    ) -> Result<Option<Ty>> {
+        let a = yes.primitive();
+        let b = no.primitive();
+        let a = a.as_ref().unwrap_or(yes);
+        let b = b.as_ref().unwrap_or(no);
+        let (constant, narrow) = match (a, b) {
+            (Ty::Short, Ty::Byte) | (Ty::Byte, Ty::Short) => return Ok(Some(Ty::Short)),
+            (Ty::Int, Ty::Byte | Ty::Short | Ty::Char) if yes == &Ty::Int => {
+                (c.then_expression(), b)
+            }
+            (Ty::Byte | Ty::Short | Ty::Char, Ty::Int) if no == &Ty::Int => {
+                (c.else_expression(), a)
+            }
+            _ => return Ok(None),
+        };
+        Ok(
+            crate::constants::expression(self, constant.at(c.syntax())?)?
+                .filter(|v| crate::constants::fits(v, narrow))
+                .map(|_| narrow.clone()),
+        )
     }
 
     /// Like an if statement, each arm of ?: sees only the patterns and
@@ -1167,13 +1257,16 @@ impl<'s> Body<'s, '_, '_> {
             self.join_reference(&boxed(&yes), &boxed(&no), at)?
         } else if let Some(target) = target
             && target.kind() == Kind::Ref
-            && !primitive_arm
-            && yes.kind() == Kind::Ref
+            && (generic || reference_conditional(&yes, &no))
             && self.symbols.convertible(&yes, target, at)?
             && self.symbols.convertible(&no, target, at)?
-            && (generic || yes.primitive().is_none() || no.primitive().is_none())
         {
+            if yes.kind() != Kind::Ref || no.kind() != Kind::Ref {
+                phase = Phase::Loose;
+            }
             target.clone()
+        } else if let Some(narrow) = self.narrow_choice(c, &yes, &no)? {
+            narrow
         } else {
             self.join_type(&yes, &no, at)?
         };
@@ -1210,6 +1303,20 @@ impl<'s> Body<'s, '_, '_> {
         self.nested(1, expr.syntax(), |body| body.test(expr, sense, target))
     }
 
+    fn constant_boolean(&mut self, expr: j::Expression<'s>) -> Result<Option<bool>> {
+        Ok(match crate::constants::expression(self, expr)? {
+            Some((Ty::Boolean, jolt_classpath::Constant::Integer(n))) => Some(n != 0),
+            _ => None,
+        })
+    }
+
+    fn impossible(&mut self) {
+        self.finals.assigned.fill(Assignment::Vacuous);
+        for local in &mut self.locals {
+            local.assigned = Assignment::Vacuous;
+        }
+    }
+
     fn test(&mut self, expr: j::Expression<'s>, sense: bool, target: Label) -> Result<Guard<'s>> {
         use j::Expression as E;
         let at = expr.syntax();
@@ -1226,6 +1333,18 @@ impl<'s> Body<'s, '_, '_> {
                     return self.logical(b, op == "||", sense, target);
                 }
             }
+            E::ConditionalExpression(c) => {
+                let yes = c.then_expression().at(at)?;
+                let no = c.else_expression().at(at)?;
+                if matches!(no, E::AssignmentExpression(_)) {
+                    return Err(error(at, "cannot assign to a conditional expression"));
+                }
+                // A null arm needs the type of its other arm for boxing
+                // before the condition unboxes the result (§15.25).
+                if !null_arm(yes) && !null_arm(no) {
+                    return self.conditional_test(c.condition().at(at)?, yes, no, sense, target);
+                }
+            }
             E::InstanceofExpression(i) => {
                 if let Some(pattern) = j::Pattern::cast(i.target().at(at)?.syntax()) {
                     return self.pattern(i.expression().at(at)?, pattern, sense, target);
@@ -1233,13 +1352,56 @@ impl<'s> Body<'s, '_, '_> {
             }
             _ => (),
         }
-        self.expect(expr, &Ty::Boolean)?;
-        self.code
-            .jump(if sense { Condition::Ne } else { Condition::Eq }, target);
+        // Keep attributing both branches. The JVM verifier must see only
+        // the possible edge, since the other one can read uninitialized slots.
+        let mut assigned;
+        if let Some(value) = self.constant_boolean(expr)? {
+            assigned = self.assigned();
+            if value == sense {
+                self.code.goto(target);
+                self.impossible();
+            } else {
+                assigned.fill(Assignment::Vacuous);
+            }
+        } else {
+            self.expect(expr, &Ty::Boolean)?;
+            self.code
+                .jump(if sense { Condition::Ne } else { Condition::Eq }, target);
+            assigned = self.assigned();
+        }
         Ok(Guard {
-            assigned: self.assigned(),
+            assigned,
             bindings: Vec::new(),
         })
+    }
+
+    /// A boolean conditional has two joins, one per truth value (§16.1.5).
+    /// Bindings from the condition are scoped to the appropriate arm.
+    fn conditional_test(
+        &mut self,
+        test: j::Expression<'s>,
+        yes: j::Expression<'s>,
+        no: j::Expression<'s>,
+        sense: bool,
+        target: Label,
+    ) -> Result<Guard<'s>> {
+        let base = self.locals.len();
+        let otherwise = self.code.label();
+        let done = self.code.label();
+        let negative = self.condition(test, false, otherwise)?;
+        let mut taken = self.condition(yes, sense, target)?;
+        self.locals.truncate(base);
+        let fallthrough = self.assigned();
+        taken.assigned.truncate(fallthrough.len());
+        self.code.goto(done);
+        self.code.bind(otherwise);
+        self.follow(negative);
+        let alternative = self.condition(no, sense, target)?;
+        self.locals.truncate(base);
+        self.code.bind(done);
+        self.merge(&fallthrough);
+        taken.merge_short(alternative, no.syntax())?;
+        Ok(taken)
     }
 
     fn logical(

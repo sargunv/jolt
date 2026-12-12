@@ -3,29 +3,30 @@
 //! The JVM links captures with `LambdaMetafactory` at the `invokedynamic` site.
 
 mod overload;
+mod reference;
 
 use std::collections::{HashMap, HashSet};
 
-use jolt_classfile::{Bootstrap, BootstrapArg, Class, Code, Invoke, Kind, Op, access};
+use jolt_classfile::{Bootstrap, BootstrapArg, Class, Code, TypeAnnotation, access};
 use jolt_classpath::Member;
 use jolt_java_syntax::{self as j, JavaSyntaxKind as K};
 use jolt_syntax::AstNode;
 
 use crate::{
     Node, Required, Result,
-    body::{Assignment, Body},
+    body::Body,
     declarations::{Implementation, Method},
     error,
-    expression::{Receiver, invocation},
+    expression::invocation,
     item,
-    symbols::{Call, Symbols, dimensions},
+    symbols::{Symbols, dimensions},
     types::Ty,
     unsupported,
 };
 
 #[derive(Default)]
 pub(super) struct Lambdas {
-    methods: Vec<(Member, Code)>,
+    methods: Vec<(Member, Code, Vec<TypeAnnotation>)>,
     next: usize,
     reserved: HashSet<usize>,
     depth: usize,
@@ -33,14 +34,20 @@ pub(super) struct Lambdas {
 
 impl Lambdas {
     pub(super) fn write(self, out: &mut Class) {
-        for (method, code) in self.methods {
+        for (method, code, types) in self.methods {
             out.method_with_metadata(
                 method.access,
                 &method.name,
                 &method.descriptor,
                 Some(code),
                 &method.exceptions,
-                &jolt_classfile::MethodMetadata::default(),
+                &jolt_classfile::MethodMetadata {
+                    annotations: jolt_classfile::Annotations {
+                        types,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
             );
         }
     }
@@ -140,7 +147,7 @@ impl<'s> Body<'s, '_, '_> {
             .collect();
         method.generic_throws.clone_from(&sam.throws);
         let captures = self.captures(expr, &mut method)?;
-        self.lambda_parameters(expr, &sam.parameters, &mut method)?;
+        let annotations = self.lambda_parameters(expr, &sam.parameters, &mut method)?;
         let args: String = method
             .params
             .iter()
@@ -179,7 +186,9 @@ impl<'s> Body<'s, '_, '_> {
                 descriptor: method.member.descriptor.clone(),
             },
         );
-        self.lambdas.methods.push((method.member, code));
+        self.lambdas
+            .methods
+            .push((method.member, code, annotations));
         Ok(refinement)
     }
 
@@ -243,10 +252,15 @@ impl<'s> Body<'s, '_, '_> {
                     | K::SuperExpression
                     | K::UnqualifiedMethodInvocation
                     | K::ObjectCreationExpression
-            ) || kind == K::NameExpression
-                && parent
-                    .parent()
-                    .is_some_and(|p| p.kind() == K::UnqualifiedMethodInvocation.to_raw())
+            ) || kind == K::MethodReferenceExpression && token.kind() == K::NewKw.to_raw()
+                || kind == K::ClassDeclaration
+                    && parent
+                        .parent()
+                        .is_some_and(|p| p.kind() == K::LocalClassOrInterfaceDeclaration.to_raw())
+                || kind == K::NameExpression
+                    && parent
+                        .parent()
+                        .is_some_and(|p| p.kind() == K::UnqualifiedMethodInvocation.to_raw())
             {
                 receiver = true;
                 continue;
@@ -272,10 +286,11 @@ impl<'s> Body<'s, '_, '_> {
                 }
             } else if kind == K::NameExpression
                 && !self.is_static()
-                && self
-                    .symbols
-                    .simple_field(self.class.unit, &self.class.name, name, parent)?
-                    .is_some_and(|f| f.member.access & access::STATIC == 0)
+                && (self.class.captures.iter().any(|c| c.name == name)
+                    || self
+                        .symbols
+                        .simple_field(self.class.unit, &self.class.name, name, parent)?
+                        .is_some_and(|f| f.member.access & access::STATIC == 0))
             {
                 receiver = true;
             }
@@ -289,7 +304,7 @@ impl<'s> Body<'s, '_, '_> {
         }
         for (index, token) in captured {
             let local = &mut self.locals[index];
-            if local.assigned != Assignment::Always {
+            if !local.assigned.is_assigned() {
                 return Err(error(
                     token.parent(),
                     format!("{} might not be initialized", local.name),
@@ -315,10 +330,11 @@ impl<'s> Body<'s, '_, '_> {
         expr: j::LambdaExpression<'s>,
         types: &[Ty],
         method: &mut Method<'s>,
-    ) -> Result<()> {
+    ) -> Result<Vec<TypeAnnotation>> {
+        let mut annotations = vec![];
         let at = expr.syntax();
         let mut params = expr.parameters().at(at)?.elements().filter_map(item);
-        for ty in types {
+        for (index, ty) in types.iter().enumerate() {
             let param = params
                 .next()
                 .ok_or_else(|| error(at, "too few lambda parameters"))?;
@@ -328,17 +344,21 @@ impl<'s> Body<'s, '_, '_> {
                 return Err(unsupported(node, "unnamed lambda parameter"));
             }
             let mut is_final = false;
-            for t in param
+            for modifier in param
                 .modifiers()
                 .into_iter()
-                .flat_map(|m| m.syntax().tokens())
+                .flat_map(j::LambdaModifierList::items)
             {
-                if t.kind() == K::FinalKw.to_raw() && !is_final {
-                    is_final = true;
-                } else if !j::is_contextual(t, "var") {
-                    return Err(unsupported(node, "lambda parameter modifier"));
+                match modifier {
+                    j::LambdaModifier::Annotation(_) => (),
+                    j::LambdaModifier::Token(t) if t.kind() == K::FinalKw.to_raw() && !is_final => {
+                        is_final = true;
+                    }
+                    j::LambdaModifier::Token(t) if j::is_contextual(t, "var") => (),
+                    _ => return Err(error(node, "invalid lambda parameter modifier")),
                 }
             }
+            self.lambda_annotations(param, index, &mut annotations)?;
             if let Some(explicit) = param.r#type() {
                 let dims = dimensions(param.dimensions()) + usize::from(param.ellipsis().is_some());
                 let declared = self
@@ -356,7 +376,7 @@ impl<'s> Body<'s, '_, '_> {
         if params.next().is_some() {
             return Err(error(at, "too many lambda parameters"));
         }
-        Ok(())
+        Ok(annotations)
     }
 
     pub(super) fn lambda_body(
@@ -376,12 +396,16 @@ impl<'s> Body<'s, '_, '_> {
                 return Err(error(at, "void lambda requires a statement expression"));
             }
             self.discard(value)?;
-        } else if self.method.ret.class_name() == Some("java/lang/Object")
+        } else if (self.method.ret.class_name() == Some("java/lang/Object")
+            || self.method.ret.has_open_argument())
             && !crate::expression::functional_operand(value)
         {
             let ty = self.expr(value)?;
-            if ty == Ty::Void {
-                return Err(error(at, "lambda must return a value"));
+            if !self.symbols.convertible(&ty, &self.method.ret, at)? {
+                return Err(error(
+                    at,
+                    format!("lambda returns {ty}, expected {}", self.method.ret),
+                ));
             }
             ty.adapt(&self.method.ret, &mut self.code);
             if ty != Ty::Null {
@@ -464,8 +488,9 @@ impl Symbols<'_> {
         }
         if method
             .signature
-            .as_ref()
+            .as_deref()
             .is_some_and(|s| s.starts_with('<'))
+            && j::MethodReferenceExpression::cast(at).is_none()
         {
             return Err(error(at, "generic method cannot be a lambda target"));
         }
@@ -534,323 +559,5 @@ impl Symbols<'_> {
         let grounded = Ty::Applied(name.clone(), args);
         self.validate_arguments(&grounded, at)?;
         Ok(Some(grounded))
-    }
-
-    // A Type::name reference may be a static method, or its first
-    // functional parameter can supply the receiver of an instance method.
-    fn reference_call(
-        &mut self,
-        caller: &str,
-        owner: &str,
-        name: &str,
-        args: &[Ty],
-        at: Node<'_>,
-    ) -> Result<Call> {
-        let direct = self.method(caller, owner, name, args, at);
-        let receiver = Ty::Class(owner.to_owned());
-        if let Some((first, rest)) = args.split_first()
-            && self.assignable(first, &receiver, at)?
-            && let Ok(unbound) = self.method(caller, owner, name, rest, at)
-            && unbound.method.member.access & access::STATIC == 0
-        {
-            if direct
-                .as_ref()
-                .is_ok_and(|c| c.method.member.access & access::STATIC != 0)
-            {
-                return Err(error(at, "ambiguous method reference"));
-            }
-            return Ok(unbound);
-        }
-        let direct = direct?;
-        if direct.method.member.access & access::STATIC == 0 {
-            return Err(error(at, "method reference requires a receiver"));
-        }
-        Ok(direct)
-    }
-
-    fn check_exceptions(&mut self, thrown: &[Ty], sam: &Functional, at: Node<'_>) -> Result<()> {
-        'throws: for ty in thrown {
-            for allowed in sam.throws.iter().chain(&[
-                Ty::Class("java/lang/RuntimeException".into()),
-                Ty::Class("java/lang/Error".into()),
-            ]) {
-                if self.assignable(ty, allowed, at)? {
-                    continue 'throws;
-                }
-            }
-            return Err(error(at, format!("unreported exception {ty}")));
-        }
-        Ok(())
-    }
-}
-
-impl<'s> Body<'s, '_, '_> {
-    fn reference_receiver(
-        &mut self,
-        expr: j::MethodReferenceExpression<'s>,
-        new: bool,
-    ) -> Result<Receiver> {
-        let at = expr.syntax();
-        let receiver = expr.receiver().at(at)?.syntax();
-        // A constructor reference always names a type, even if an
-        // expression name in the same scope has the same spelling.
-        Ok(if new && let Some(n) = j::NameExpression::cast(receiver) {
-            let name = self.class.unit.text(n.identifier().at(at)?);
-            Receiver::Type(
-                self.symbols
-                    .resolve(self.class.unit, name, receiver)?
-                    .ok_or_else(|| error(receiver, format!("cannot resolve type {name}")))?,
-            )
-        } else if let Some(value) = j::Expression::cast(receiver) {
-            self.receiver(value)?
-        } else if let Some(ty) = j::Type::cast(receiver) {
-            let ty = self.symbols.ty(self.class.unit, ty)?;
-            Receiver::Type(
-                ty.class_name()
-                    .ok_or_else(|| unsupported(at, "array constructor reference"))?
-                    .to_owned(),
-            )
-        } else {
-            return Err(unsupported(at, "method reference receiver"));
-        })
-    }
-
-    fn reference_target(
-        &mut self,
-        receiver: &Receiver,
-        name: &str,
-        sam: &Functional,
-        at: Node<'_>,
-    ) -> Result<(Call, String)> {
-        let caller = &self.class.name;
-        let new = name == "<init>";
-        let mut captures = String::new();
-        let call = match receiver {
-            Receiver::Type(owner) if new => {
-                if self.symbols.get(owner, at)?.access & (access::ABSTRACT | access::ENUM) != 0 {
-                    return Err(error(at, "cannot instantiate abstract type"));
-                }
-                if let Some(outer) = self.implicit_outer(owner, false, at)? {
-                    captures = format!("L{outer};");
-                }
-                let mut call = self
-                    .symbols
-                    .method(caller, owner, name, &sam.parameters, at)?;
-                call.ret = Ty::Class(owner.clone());
-                call
-            }
-            Receiver::Type(owner) => {
-                self.symbols
-                    .reference_call(caller, owner, name, &sam.parameters, at)?
-            }
-            Receiver::Value(ty) if !new => {
-                let owner = ty
-                    .class_name()
-                    .ok_or_else(|| unsupported(at, "bound method reference receiver"))?;
-                let call = self
-                    .symbols
-                    .method(caller, owner, name, &sam.parameters, at)?;
-                if call.method.member.access & access::STATIC != 0 {
-                    return Err(error(at, "bound reference to static method"));
-                }
-                // JLS §15.13.3 checks for null when evaluating the reference.
-                crate::inner::check_qualifier(&mut self.code);
-                captures = ty.descriptor();
-                call
-            }
-            _ => return Err(unsupported(at, "method reference receiver")),
-        };
-        // For a generic constructor or method, project the constraints
-        // from a parameterized SAM return type onto the produced class.
-        // A raw conversion must not hide incompatible type arguments.
-        if !sam.result.arguments().is_empty()
-            && (new
-                || call.method.member.signature.as_deref().is_some_and(|s| {
-                    s.starts_with('<')
-                        && s.split_once(')')
-                            .is_some_and(|(_, r)| r.starts_with('L') && r.contains('<'))
-                }))
-            && let Some(class) = call.ret.class_name()
-            && self.symbols.raw_receiver(class, &[], at)?
-        {
-            let args = self
-                .symbols
-                .diamond_arguments(class, Some(&sam.result), at)?;
-            self.symbols
-                .validate_arguments(&Ty::Applied(class.into(), args), at)?;
-        }
-        Ok((call, captures))
-    }
-
-    pub(super) fn method_reference(
-        &mut self,
-        expr: j::MethodReferenceExpression<'s>,
-        target: &Ty,
-    ) -> Result<Option<Ty>> {
-        let at = expr.syntax();
-        if expr.receiver_type_arguments().is_some() || expr.target_type_arguments().is_some() {
-            return Err(unsupported(at, "explicit method reference type arguments"));
-        }
-        let sam = self.symbols.functional(target, at)?;
-        let interface = target;
-        let target = expr.target().at(at)?;
-        let new = target.kind() == K::NewKw.to_raw();
-        let receiver = self.reference_receiver(expr, new)?;
-        let name = if new {
-            "<init>"
-        } else {
-            self.class.unit.text(target)
-        };
-        let caller = &self.class.name;
-        let (mut call, captures) = self.reference_target(&receiver, name, &sam, at)?;
-        if sam.result != Ty::Void && !self.symbols.convertible(&call.ret, &sam.result, at)? {
-            return Err(error(at, "incompatible return type for method reference"));
-        }
-        let mut refinement = if sam.result.class_name() == Some("java/lang/Object") {
-            let result = call
-                .ret
-                .wrapper()
-                .map_or_else(|| call.ret.clone(), |name| Ty::Class(name.into()));
-            self.symbols
-                .refine_lambda_result(interface, &sam.method, result, at)?
-        } else {
-            None
-        };
-        let unbound = matches!(receiver, Receiver::Type(_))
-            && !new
-            && call.method.member.access & access::STATIC == 0;
-        let receiver = match &receiver {
-            Receiver::Type(name) => Ty::Class(name.clone()),
-            Receiver::Value(ty) => ty.clone(),
-            _ => return Err(unsupported(at, "method reference receiver")),
-        };
-        let owner = receiver.class_name().at(at)?;
-        let specialized = if call
-            .method
-            .member
-            .signature
-            .as_deref()
-            .is_some_and(|sig| sig.starts_with('<') && sig.contains("^T"))
-        {
-            let site = crate::generics::Inference {
-                receiver: receiver.arguments(),
-                target: Some(&sam.result),
-                ..crate::generics::Inference::default()
-            };
-            self.symbols.specialize_call(
-                owner,
-                &mut call,
-                site,
-                &sam.parameters[usize::from(unbound)..],
-                at,
-            )?
-        } else {
-            vec![]
-        };
-        let thrown = self.symbols.effective_throws(
-            &receiver,
-            &call.method.owner,
-            &call.method.member,
-            specialized,
-            at,
-        )?;
-        self.symbols.check_exceptions(&thrown, &sam, at)?;
-        self.refine_throws(interface, &sam, &thrown, &mut refinement, at)?;
-        let resolved = &mut call.method;
-        let needs_adapter = resolved.qualify(self.symbols, caller, owner, at)?;
-        let kind = if new {
-            Invoke::Special
-        } else {
-            invocation(resolved.member.access, resolved.interface)
-        };
-        let implementation = if needs_adapter || call.spread.is_some() {
-            self.reference_adapter(call, kind, &captures, at)?
-        } else {
-            let resolved = call.method;
-            BootstrapArg::Method {
-                kind,
-                owner: resolved.owner,
-                name: resolved.member.name,
-                descriptor: resolved.member.descriptor,
-            }
-        };
-        sam.bind(&mut self.code, &captures, implementation);
-        Ok(refinement)
-    }
-
-    // LambdaMetafactory needs direct access to the declaring class even when
-    // ordinary bytecode can invoke the method via its public subclass.
-    fn reference_adapter(
-        &mut self,
-        call: Call,
-        kind: Invoke,
-        captures: &str,
-        at: Node<'_>,
-    ) -> Result<BootstrapArg> {
-        let target = call.method.member;
-        let owner = call.method.owner;
-        let constructor = target.name == "<init>";
-        let mut code = Code::new();
-        if constructor {
-            code.new_object(&owner);
-            code.emit(Op::Dup);
-        }
-        // The metafactory adapts SAM arguments to this flattened signature.
-        // The adapter supplies the receiver and packs the trailing array.
-        let mut descriptor = String::from("(");
-        let mut slot = 0;
-        if !captures.is_empty() || (!constructor && target.access & access::STATIC == 0) {
-            if captures.is_empty() {
-                descriptor.push_str(&Ty::Class(owner.clone()).descriptor());
-            } else {
-                descriptor.push_str(captures);
-            }
-            code.load(Kind::Ref, slot);
-            slot += 1;
-        }
-        let mut load = |ty: &Ty, code: &mut Code| {
-            descriptor.push_str(&ty.descriptor());
-            code.load(ty.kind(), slot);
-            slot += 1 + u16::from(ty.wide());
-        };
-        let fixed = call.spread.as_ref().map_or(call.params.len(), |(n, _)| *n);
-        for ty in &call.params[..fixed] {
-            load(ty, &mut code);
-        }
-        if let Some((_, component)) = call.spread {
-            let length = i32::try_from(call.params.len() - fixed)
-                .map_err(|_| error(at, "too many arguments"))?;
-            code.int(length);
-            code.new_array(&component.descriptor());
-            for index in 0..length {
-                code.emit(Op::Dup);
-                code.int(index);
-                load(&component, &mut code);
-                code.emit(component.array_ops().1);
-            }
-        }
-        descriptor.push(')');
-        descriptor.push_str(&call.ret.descriptor());
-        code.invoke(kind, &owner, &target.name, &target.descriptor);
-        code.return_value(call.ret.kind());
-        let name = self.lambdas.name(&self.class.methods);
-        let method = Member {
-            access: access::PRIVATE | access::STATIC | access::SYNTHETIC,
-            name: name.clone(),
-            descriptor: descriptor.clone(),
-            signature: None,
-            constant: None,
-            exceptions: target.exceptions,
-        };
-        self.lambdas.methods.push((method, code));
-        Ok(BootstrapArg::Method {
-            kind: invocation(
-                access::STATIC,
-                self.class.header.flags & access::INTERFACE != 0,
-            ),
-            owner: self.class.name.clone(),
-            name,
-            descriptor,
-        })
     }
 }

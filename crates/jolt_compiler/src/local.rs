@@ -1,0 +1,353 @@
+//! Block-scoped classes and interfaces (JLS §14.3). A binary name lives
+//! for the nest. A source name lives only from its declaration to the end
+//! of its block, including within nested method and initializer bodies.
+use crate::{
+    Node, Required, Result,
+    anonymous::Capture,
+    body::Body,
+    declarations::{Declaration, Header},
+    error, literals,
+};
+use jolt_classfile::{Field, Kind, access as a};
+use jolt_java_syntax as j;
+use jolt_syntax::{AstNode, NodeId, TextSize};
+use std::{collections::HashMap, sync::Arc};
+
+#[derive(Default)]
+pub(super) struct LocalTypes {
+    entries: HashMap<String, LocalClass>,
+    scopes: HashMap<String, HashMap<NodeId, Binding>>,
+}
+
+struct Binding {
+    start: TextSize,
+    binary: String,
+}
+
+pub(super) struct LocalClass {
+    pub site: NodeId,
+    pub simple: String,
+    pub owner: String,
+    pub member: bool,
+    pub method: Option<(String, String)>,
+    pub captures: Arc<[Capture]>,
+}
+
+impl LocalClass {
+    pub(super) fn nest_entry<'a>(
+        &'a self,
+        name: &'a str,
+        flags: u16,
+    ) -> (&'a str, &'a str, &'a str, u16) {
+        let owner = if self.member { self.owner.as_str() } else { "" };
+        (name, owner, &self.simple, flags & !a::SUPER)
+    }
+}
+
+impl LocalTypes {
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(super) fn get(&self, owner: &str) -> Option<&LocalClass> {
+        self.entries.get(owner)
+    }
+
+    pub(super) fn is_capturing(&self, owner: &str) -> bool {
+        self.get(owner).is_some_and(|c| !c.captures.is_empty())
+    }
+
+    pub(super) fn resolve(&self, name: &str, at: Node<'_>) -> Option<&str> {
+        let bindings = self.scopes.get(name)?;
+        std::iter::successors(Some(at), |n| n.parent()).find_map(|scope| {
+            bindings
+                .get(&scope.id())
+                .filter(|b| b.start <= at.text_range().start())
+                .map(|b| b.binary.as_str())
+        })
+    }
+}
+
+impl<'s> Body<'s, '_, '_> {
+    /// The receiver of a constructor prologue is uninitialized. A class
+    /// declared there can still capture its enclosing instance (JLS §8.8.7).
+    pub(super) fn local_enclosing_instance(&self) -> Option<String> {
+        if self.is_static() {
+            None
+        } else if self.before_super {
+            self.symbols.source[&self.class.name]
+                .enclosing_class
+                .clone()
+        } else {
+            Some(self.class.name.clone())
+        }
+    }
+
+    pub(super) fn local_type(&mut self, local: j::LocalTypeDeclaration<'s>) -> Result<()> {
+        let unit = self.class.unit;
+        let headers = unit.local_headers(local)?;
+        let root = headers[0];
+        let at = root.node;
+        let scope = std::iter::successors(at.parent(), |n| n.parent())
+            .find(|&n| {
+                j::BlockStatementList::cast(n).is_some()
+                    || j::ConstructorBodyEntryList::cast(n).is_some()
+            })
+            .at(at)?;
+        let owner = &self.class.name;
+        if let Some(existing) = self.symbols.local_types.resolve(root.name, at)
+            && let Some(info) = self.symbols.local_types.get(existing)
+            && info.owner == *owner
+            && !info.member
+        {
+            // Initializers can be compiled once per constructor.
+            if info.site == at.id() {
+                return Ok(());
+            }
+            return Err(error(at, format!("duplicate local class {}", root.name)));
+        }
+        if std::iter::successors(at.parent(), |n| n.parent())
+            .any(|n| unit.declared_name(n) == Some(root.name))
+        {
+            return Err(error(at, "local type has an enclosing type's name"));
+        }
+        let count = self.class.sites().local.get(&at.id()).at(at)?;
+        let binary = format!("{owner}${count}{}", root.name);
+        let mut classes = self.enter_local_family(&headers, scope, &binary)?;
+        self.symbols.pending_bounds = Some(vec![]);
+        crate::enter_members(&mut classes, self.symbols)?;
+        crate::annotations::validate(&classes)?;
+        for decl in &mut classes {
+            decl.validate(self.symbols)?;
+        }
+        crate::constants::fields(&mut classes, self.symbols)?;
+        for i in 0..classes.len() {
+            if classes[i].header.source_flags & a::STATIC == 0 {
+                let (parents, current) = classes.split_at_mut(i);
+                self.prepare_captures(&mut current[0], parents)?;
+            }
+        }
+        let mut lowered = Vec::with_capacity(classes.len());
+        for decl in &classes {
+            lowered.push(decl.lower(self.symbols)?);
+        }
+        for class in lowered {
+            let file = class.finish(self.symbols)?;
+            self.symbols.generated.push(file);
+        }
+        Ok(())
+    }
+
+    /// Enter all member names before resolving the family's signatures,
+    /// including forward references between member declarations.
+    fn enter_local_family(
+        &mut self,
+        headers: &[Header<'s>],
+        scope: Node<'s>,
+        binary: &str,
+    ) -> Result<Vec<Declaration<'s>>> {
+        let owner = &self.class.name;
+        let unit = self.class.unit;
+        let at = headers[0].node;
+        let mut classes: Vec<Declaration<'s>> = Vec::with_capacity(headers.len());
+        for &header in headers {
+            let parent = header.outer.map(|i| classes[i].name.as_str());
+            let name = match parent {
+                Some(outer) => format!("{outer}${}", header.name),
+                None => binary.to_owned(),
+            };
+            let mut decl = Declaration::enter_as(unit, header, name.clone(), parent, self.symbols)?;
+            let (region, start) = if let Some(index) = header.outer {
+                let region = headers[index].members;
+                (region.id(), region.text_range().start())
+            } else {
+                self.symbols.enter_nest(&name, owner);
+                if header.source_flags & a::STATIC == 0
+                    && let Some(outer) = self.local_enclosing_instance()
+                {
+                    decl.is_inner = true;
+                    self.symbols.source.get_mut(&name).at(at)?.enclosing_class = Some(outer);
+                }
+                (scope.id(), at.text_range().start())
+            };
+            self.symbols
+                .local_types
+                .scopes
+                .entry(header.name.into())
+                .or_default()
+                .insert(
+                    region,
+                    Binding {
+                        start,
+                        binary: name.clone(),
+                    },
+                );
+            let method = if parent.is_some() {
+                None
+            } else {
+                self.enclosing_method(at)
+            };
+            self.symbols.local_types.entries.insert(
+                name.clone(),
+                LocalClass {
+                    site: header.node.id(),
+                    simple: header.name.into(),
+                    owner: parent.unwrap_or(owner).into(),
+                    member: parent.is_some(),
+                    method,
+                    captures: Arc::default(),
+                },
+            );
+            if header.source_flags & a::STATIC == 0 {
+                self.symbols
+                    .enter_local_scope(unit, &name, None, header.node)?;
+            }
+            classes.push(decl);
+        }
+        Ok(classes)
+    }
+
+    fn prepare_captures(
+        &mut self,
+        decl: &mut Declaration<'s>,
+        parents: &[Declaration<'s>],
+    ) -> Result<()> {
+        let at = decl.header.node;
+        if self.is_static()
+            && self
+                .symbols
+                .local_types
+                .get(&decl.parent)
+                .is_some_and(|parent| {
+                    parent
+                        .captures
+                        .iter()
+                        .any(|c| c.origin != self.class.header.node.id())
+                })
+        {
+            return Err(error(at, "no enclosing value for superclass capture"));
+        }
+        decl.captures = self.capture_values(decl, &decl.parent)?;
+        // A member of a local class receives the same values directly.
+        // Its enclosing class may shadow some of those names with fields.
+        if let Some(parent) = decl.header.outer {
+            decl.captures.retain(|c| {
+                parents[parent]
+                    .captures
+                    .iter()
+                    .any(|p| p.name == c.name && p.origin == c.origin)
+            });
+        }
+        decl.check_capture_fields(&self.symbols.source[&decl.name].fields)?;
+        let captures: Arc<[Capture]> = decl
+            .captures
+            .iter()
+            .filter(|c| c.constant.is_none())
+            .cloned()
+            .collect();
+        if captures.is_empty() {
+            return Ok(());
+        }
+        let suffix: String = captures.iter().map(|c| c.ty.descriptor()).collect();
+        self.symbols
+            .local_types
+            .entries
+            .get_mut(&decl.name)
+            .at(at)?
+            .captures = captures;
+        let class = self.symbols.source.get_mut(&decl.name).at(at)?;
+        for m in &mut decl.methods {
+            if m.member.name != "<init>" {
+                continue;
+            }
+            // Reflection reports the source signature without the
+            // enclosing instance or the trailing captured variables.
+            m.member.signature.get_or_insert_with(|| {
+                let mut signature = String::from("(");
+                for (_, ty, _) in &m.params {
+                    signature.push_str(&ty.signature());
+                }
+                signature.push_str(")V");
+                signature
+            });
+            let descriptor = &mut m.member.descriptor;
+            descriptor.insert_str(descriptor.len() - 2, &suffix);
+        }
+        class.methods = decl.methods.iter().map(|m| m.member.clone()).collect();
+        Ok(())
+    }
+
+    /// A constructor stores its captured locals before invoking `super()`, so
+    /// calls dispatched back to an override can already see those values.
+    pub(super) fn initialize_captures(&mut self, delegates: bool) -> Result<()> {
+        self.capture_start = self.next_slot;
+        for c in self.class.captures.iter().filter(|c| c.constant.is_none()) {
+            let slot = self.temp(&c.ty, self.method.node)?;
+            if !delegates {
+                self.code.load(Kind::Ref, 0);
+                self.code.load(c.ty.kind(), slot);
+                self.code.field(
+                    Field::PutField,
+                    &self.class.name,
+                    &c.field,
+                    &c.ty.descriptor(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn load_capture(&mut self, index: usize, at: Node<'_>) -> Result<()> {
+        let c = &self.class.captures[index];
+        if let Some(value) = &c.constant {
+            self.code.constant(literals::constant(value));
+        } else if self.before_super {
+            let offset: u16 = self.class.captures[..index]
+                .iter()
+                .filter(|p| p.constant.is_none())
+                .map(|p| 1 + u16::from(p.ty.wide()))
+                .sum();
+            self.code.load(c.ty.kind(), self.capture_start + offset);
+        } else {
+            self.load_this(at)?;
+            self.code.field(
+                Field::GetField,
+                &self.class.name,
+                &c.field,
+                &c.ty.descriptor(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn pass_capture(&mut self, capture: &Capture, at: Node<'_>) -> Result<()> {
+        if capture.origin == self.class.header.node.id()
+            && let Some(local) = self.locals.iter().find(|l| l.name == capture.name)
+        {
+            if !local.assigned.is_assigned() || local.reassigned || local.ty != capture.ty {
+                return Err(error(at, format!("unavailable capture {}", capture.name)));
+            }
+            self.code.load(local.ty.kind(), local.slot);
+            return Ok(());
+        }
+        if let Some(index) = self
+            .class
+            .captures
+            .iter()
+            .position(|c| c.origin == capture.origin && c.name == capture.name)
+        {
+            return self.load_capture(index, at);
+        }
+        Err(error(at, format!("no enclosing value of {}", capture.name)))
+    }
+
+    pub(super) fn pass_captures(&mut self, owner: &str, at: Node<'_>) -> Result<()> {
+        if let Some(local) = self.symbols.local_types.get(owner) {
+            let captures = Arc::clone(&local.captures);
+            for capture in captures.iter() {
+                self.pass_capture(capture, at)?;
+            }
+        }
+        Ok(())
+    }
+}

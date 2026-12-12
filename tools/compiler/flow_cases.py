@@ -10,6 +10,64 @@ SHAPES = """
 
 
 def flow():
+    yield from definite_assignment()
+    yield program(
+        "flow-switch-target",
+        """
+        for (int n = 0; n < 3; n++) {
+            System.out.println(pick(n).get());
+            consume(switch (n) {
+                case 0 -> Main::text;
+                default -> () -> "argument";
+            });
+            Number number = switch (n) { case 0 -> 1; default -> 2.0; };
+            System.out.println(number.getClass().getName());
+            byte small = switch (n) { case 0 -> 1; default -> 2; };
+            System.out.println(small);
+        }
+        """,
+        """
+        interface Source { String get(); }
+        static String text() { return "zero"; }
+        static void consume(Source s) { System.out.println(s.get()); }
+        static Source pick(int n) {
+            return switch (n) {
+                case 0 -> Main::text;
+                case 1 -> () -> "one " + n;
+                default -> {
+                    int k = n * n;
+                    yield () -> "square " + k;
+                }
+            };
+        }
+        """,
+    )
+    yield invalid(
+        "flow-switch-argument-conversion",
+        "cant.apply.symbol",
+        "void take(Byte n) {} void f(int i) { take(switch(i) { default -> 1; }); }",
+    )
+    yield invalid(
+        "flow-switch-incompatible",
+        "prob.found.req",
+        'int f(int i) { return switch(i) { case 0 -> 5; default -> "bad"; }; }',
+    )
+    yield invalid(
+        "flow-loop-write-location",
+        "var.might.be.assigned.in.loop",
+        """void f(boolean b) {
+            final int n;
+            while (b) {
+                n = 1;
+                continue;
+            }
+        }""",
+    )
+    yield invalid(
+        "flow-static-final-location",
+        "var.might.not.have.been.initialized",
+        "static final int unassigned;",
+    )
     yield from exception_flow()
     yield program(
         "flow-expression-chains",
@@ -1310,3 +1368,96 @@ def exception_flow():
         }
         """,
     )
+
+
+def definite_assignment():
+    yield program(
+        "flow-constant-edges",
+        """
+        final int answer;
+        final boolean enabled = 2 * 3 == 6;
+        if (enabled) answer = 42;
+        else System.out.println(answer);
+        if (!enabled) answer = -1;
+        System.out.println(answer);
+        final boolean test;
+        for (; (test = args.length == 0) && false; ) {}
+        System.out.println(test);
+        final int once;
+        do { once = 7; } while (1 > 2);
+        System.out.println(once);
+        System.out.println(loop());
+        int unused;
+        do { break; } while (unused > 1);
+        """,
+        """
+        static int loop() {
+            final int dead;
+            int n = 3;
+            while (2 + 2 == 4) {
+                if (false) dead = 1;
+                if (--n == 0) return n;
+            }
+        }
+        """,
+    )
+    yield program(
+        "flow-conditional-edges",
+        """
+        check("java", false);
+        check(4, true);
+        check(0, false);
+        """,
+        """
+        static void check(Object v, boolean b) {
+            int n;
+            if (v instanceof String s ? (n = s.length()) > 0 : false)
+                System.out.println(n);
+            int m;
+            if (!(b ? (m = 1) < 0 : (m = 2) < 0)) System.out.println(m);
+            if (b ? true : Boolean.FALSE) System.out.println("boxed");
+            try {
+                if (b ? true : null) System.out.println("unboxed");
+            } catch (NullPointerException e) {
+                System.out.println("null");
+            }
+        }
+        """,
+    )
+    for name, code, body in [
+        (
+            "dead-read",
+            "var.might.not.have.been.initialized",
+            "int x; if (false) x = 1; return x;",
+        ),
+        (
+            "dead-local",
+            "var.might.not.have.been.initialized",
+            "if (false) { int x; return x; } return 0;",
+        ),
+        (
+            "dead-write",
+            "var.might.already.be.assigned",
+            "final int x; if (false) x = 1; x = 2; return x;",
+        ),
+        (
+            "initialized",
+            "cant.assign.val.to.var",
+            "final int x = 1; if (false) x = 2; return x;",
+        ),
+        ("return", "missing.ret.stmt", "if (true) return 1;"),
+        ("loop", "unreachable.stmt", "while (1 == 2) {} return 1;"),
+        (
+            "conditional",
+            "var.might.not.have.been.initialized",
+            "int x; if (b ? (x = 0) == 0 : true) return x; return 0;",
+        ),
+        (
+            "second-iteration",
+            "var.might.be.assigned.in.loop",
+            "final int x; while (true) { if (false) x = 1; else if (b) { x = 2; break; } } return 0;",
+        ),
+    ]:
+        yield invalid(
+            "flow-constant-" + name, code, "int f(boolean b) { " + body + " }"
+        )

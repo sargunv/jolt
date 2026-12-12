@@ -80,7 +80,8 @@ Jolt reads dependencies from the JDK image or JMODs. The module graph includes
 `java.base`, each required platform module and their transitive requirements. An
 explicit `import module` makes exported types available by simple name. Ordinary
 on-demand imports take precedence. Compact source files implicitly import
-`java.base`.
+`java.base`. In a compact source file, top-level type declarations become
+members of the implicit class, including declarations before the first method.
 
 Jolt emits `requires`, `exports`, `opens`, `uses` and `provides` directives. The
 JVM uses the order of providers in a `provides` directive during service
@@ -113,15 +114,20 @@ several named modules together are outside the supported subset.
 4. **Check bodies and generate instructions.** After declaration checks and
    constant evaluation, workers can read the complete set of source symbols. A
    top-level type and all its nested classes stay on one worker. Each worker
-   tracks anonymous classes and enclosing-instance captures locally. A nested
-   method may require an enclosing instance several levels up, so inner
+   tracks local classes, anonymous classes and enclosing-instance captures. A
+   nested method may require an enclosing instance several levels up, so inner
    constructors are finalized after checking the entire nest. Workers return
    results in input order. Expression attribution determines types and emits
    symbolic JVM instructions. Local flow tracks definite assignment,
-   reachability and pattern bindings. Argument fragments preserve evaluation
-   order while overload resolution chooses conversions. Named transfers to an
-   enclosing statement run intervening cleanup code. Generic signatures describe
-   source types. Descriptors describe the types used at JVM linkage.
+   reachability and pattern bindings. A constant condition can rule out one edge
+   for assignment analysis and bytecode generation. Both branches of an `if`
+   still undergo type checking. A loop records writes that depend on a variable
+   being unassigned when the loop starts. The compiler checks these writes
+   against the paths that can start another iteration. Argument fragments
+   preserve evaluation order while overload resolution chooses conversions.
+   Named transfers to an enclosing statement run intervening cleanup code.
+   Generic signatures describe source types. Descriptors describe the types used
+   at JVM linkage.
 5. **Assemble.** `jolt_classfile` owns each constant pool and encodes modified
    UTF-8, including isolated surrogate code units. It resolves branch targets,
    propagates stack and local types through the control flow graph, and writes
@@ -135,14 +141,22 @@ several named modules together are outside the supported subset.
 
 The oracle exercises packages, inheritance, overloaded calls, generics, arrays,
 boxing, varargs, annotations, records, enums, lambdas, method references, member
-and anonymous classes, labeled loops, switches, assertions, synchronized blocks
-and exception handling.
+classes, local types, anonymous classes, labeled loops, switches, assertions,
+synchronized blocks and exception handling.
 
 A non-static member class constructor receives its immediate enclosing instance
 as the first JVM argument. Class files retain the nesting chain, including
-intermediate member types. Anonymous classes can also capture effectively final
-locals. An enum with constant-specific class bodies is implicitly sealed. Each
-body supplies a final anonymous subclass.
+intermediate member types. A local type's simple name is visible from its
+declaration to the end of its block. Local and anonymous classes can capture
+effectively final variables from enclosing methods. The JVM receives captured
+values as extra constructor arguments. Class files record the enclosing method
+or constructor for reflection.
+
+A Java 25 constructor can check arguments, declare locals and assign fields of
+its own class before calling the superclass constructor. The early assignment
+rules forbid reading the uninitialized instance. An enum with constant-specific
+class bodies is implicitly sealed. Each body supplies a final anonymous
+subclass.
 
 Assertions use the assertion status of the top-level type. The compiler
 initializes a synthetic flag before user static initializers and skips both
@@ -157,7 +171,9 @@ qualifier that would bypass a more specific override.
 Overload resolution considers functional arguments together. It uses lambda
 arity, explicit parameter types, return expressions and the signatures of exact
 method references to select a target before emitting code. A candidate check
-cannot capture a local or evaluate a receiver. Some combinations of inexact
+cannot capture a local or evaluate a receiver. Array constructor references
+allocate the requested length when called. A bound method reference evaluates
+its receiver once, including the null check. Some combinations of inexact
 references and generic methods still lack a unique inferred target.
 
 A generic call uses the receiver's inherited type arguments and constraints from
@@ -181,17 +197,19 @@ targets. Explicit members carry their own annotations.
 
 Type annotations in method bodies can describe casts, `instanceof` tests, object
 and array creation, explicit method type arguments, catch parameters, local
-variables and resources. Assembly resolves instruction offsets, handler indices
-and local variable ranges after laying out the code. Annotated method
-references, some combinations of nested declarations, local classes and
-annotation processing remain unsupported. Generic inference, overload resolution
-and flow analysis are incomplete.
+variables, resources and method references. Assembly resolves instruction
+offsets, handler indices and local variable ranges after laying out the code.
+Constructor references to capturing local classes, some combinations of nested
+declarations and annotation processing remain unsupported. Generic inference,
+overload resolution and flow analysis are incomplete.
 
 Sealed types, type and record patterns, guards and switch exhaustiveness work
-for common cases. Exhaustiveness is incomplete for nested record patterns and
-generic sealed hierarchies. Constant labels after pattern labels are
-unsupported. Very deep expressions can reach an explicit nesting limit. There is
-no fallback compiler.
+for common cases. In an assignment, each arm of a switch expression receives the
+target type, so it can yield a lambda or a method reference. A standalone switch
+expression computes a common result type from its arms. Exhaustiveness is
+incomplete for nested record patterns and generic sealed hierarchies. Constant
+labels after pattern labels are unsupported. Very deep expressions can reach an
+explicit nesting limit. There is no fallback compiler.
 
 ## Verification and measurement
 
@@ -205,7 +223,7 @@ expected source location without writing classes.
 `mise run compiler:oracle --suite all --count 512` includes pinned third-party
 sources. The harness verifies imported classes without executing their
 application code. A separate `mise run compiler:clients` suite runs local
-clients against thirteen pinned third-party libraries built from source. Each
+clients against fourteen pinned third-party libraries built from source. Each
 compiler builds the client against both versions of the library. All four
 combinations must produce the same output as the javac-only build. The
 [OpenJDK compiler test sweep](https://github.com/sargunv/jolt/blob/main/tools/compiler/langtools.md)

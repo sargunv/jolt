@@ -13,6 +13,7 @@ pub enum DiagnosticKind {
 #[derive(Debug)]
 pub struct Diagnostic {
     pub path: PathBuf,
+    offset: jolt_syntax::TextSize,
     /// One-based line number in the original source.
     pub line: usize,
     /// One-based UTF-16 code unit position within the line.
@@ -44,6 +45,18 @@ impl fmt::Display for Diagnostic {
 
 impl std::error::Error for Diagnostic {}
 
+// Body attribution can re-enter declaration checks for a local class.
+// Keep the exact failing token when propagating that unit's diagnostic.
+impl From<Diagnostic> for Error {
+    fn from(d: Diagnostic) -> Self {
+        Self {
+            offset: d.offset,
+            kind: d.kind,
+            message: d.message,
+        }
+    }
+}
+
 impl Source {
     pub(super) fn diagnostic(&self, e: Error) -> Diagnostic {
         let before = &self.text[..e.offset.get()];
@@ -60,6 +73,7 @@ impl Source {
             .unwrap_or_default();
         Diagnostic {
             path: self.path.clone(),
+            offset: e.offset,
             line,
             column: prefix.encode_utf16().count() + 1,
             line_text: format!("{prefix}{suffix}"),

@@ -184,6 +184,9 @@ impl Symbols<'_> {
         at: Node<'_>,
     ) -> Result<Option<String>> {
         let imports = unit.bindings.get().at(at)?;
+        if let Some(local) = self.local_types.resolve(name, at) {
+            return Ok(Some(local.to_owned()));
+        }
         if let Some(nested) = unit.nested(self, name, at)? {
             return Ok(Some(nested.binary));
         }

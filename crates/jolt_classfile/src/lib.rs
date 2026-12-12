@@ -151,7 +151,8 @@ impl Class {
 
     /// A nest host lists every member. Each member points back to its host.
     /// Entries contain the binary name, direct declaring type, simple name
-    /// and source access flags. Anonymous classes have no declaring type.
+    /// and source access flags. A local or anonymous class has no declaring
+    /// type. Anonymous classes also have no simple name.
     pub fn nest(&mut self, host: &str, members: &[(&str, &str, &str, u16)]) {
         if members.is_empty() {
             return;
@@ -169,7 +170,12 @@ impl Class {
             if simple.is_empty() {
                 inner.extend([class, 0, 0, flags]);
             } else {
-                inner.extend([class, self.pool.class(owner), self.pool.utf8(simple), flags]);
+                let declaring = if owner.is_empty() {
+                    0
+                } else {
+                    self.pool.class(owner)
+                };
+                inner.extend([class, declaring, self.pool.utf8(simple), flags]);
             }
         }
         if host == self.name {

@@ -5,6 +5,162 @@ from cases import Case, invalid, program
 
 def conformance():
     yield program(
+        "conformance-raw-bridge",
+        """
+        Op value = new Raw();
+        System.out.println(value.test(new Raw()));
+        """,
+        """
+        static class Raw extends Generic {}
+        static abstract class Generic<E extends Generic<E>> implements Op<E> {
+            public int test(E other) { return 42; }
+        }
+        interface Op<T extends Op<T>> { int test(T other); }
+        """,
+    )
+    yield invalid(
+        "conformance-raw-bridge-missing",
+        "does.not.override.abstract",
+        """interface Op<T extends Op<T>> { int test(T other); }
+        static abstract class Generic<E extends Generic<E>> implements Op<E> {
+            public abstract int test(E other);
+        }
+        static class Raw extends Generic {}""",
+    )
+    yield program(
+        "conformance-loop-variable-bound",
+        """
+        Items items = new Items();
+        items.add("value");
+        first(items);
+        second(items);
+        """,
+        """
+        interface Marker {}
+        static class Items extends java.util.ArrayList<String> implements Marker {}
+        static <T extends java.util.ArrayList<String>> void first(T data) {
+            for (String value : data) System.out.println(value);
+        }
+        static <T extends Marker & Iterable<String>> void second(T data) {
+            for (String value : data) System.out.println(value);
+        }
+        """,
+    )
+    yield program(
+        "conformance-conditional-boxes",
+        """
+        boolean b = args.length == 0;
+        Comparable<?> value = b ? true : 1;
+        System.out.println(value.getClass());
+        Integer n = null;
+        Comparable<?> other = b ? n : false;
+        System.out.println(other);
+        """,
+    )
+    yield program(
+        "conformance-specialized-bridge",
+        """
+        Base<String> value = new Concrete();
+        System.out.println(value.apply("hello"));
+        System.out.println(invoke(value, "bridge"));
+        Reverse<String> other = new Second();
+        System.out.println(other.apply("world"));
+        """,
+        """
+        static abstract class Base<T> {
+            abstract String apply(T value);
+            String apply(String value) { return value.toUpperCase(java.util.Locale.ROOT); }
+        }
+        static abstract class Reverse<T> {
+            String apply(String value) { return value + "!"; }
+            abstract String apply(T value);
+        }
+        static class Concrete extends Base<String> {}
+        static class Second extends Reverse<String> {}
+        static <T> String invoke(Base<T> base, T value) { return base.apply(value); }
+        """,
+    )
+    yield program(
+        "conformance-conditional-narrow",
+        """
+        boolean b = args.length == 0;
+        char c = 'y';
+        Character ch = 'x';
+        byte small = -1;
+        Short n = 17;
+        System.out.println(b ? 32 : c);
+        System.out.println(b ? ch : 65535);
+        System.out.println(kind(b ? 8 * 16 - 1 : small));
+        System.out.println(kind(b ? 128 : small));
+        System.out.println(kind(b ? small : n));
+        System.out.println(kind(b ? n : -32768));
+        """,
+        """
+        static String kind(int i) { return "int"; }
+        static String kind(short i) { return "short"; }
+        static String kind(byte i) { return "byte"; }
+        """,
+    )
+    yield invalid(
+        "conformance-conditional-narrow-overflow",
+        "prob.found.req",
+        "char f(boolean b, char c) { return b ? 65536 : c; }",
+    )
+    chain = "+".join(['"x"'] * 1024)
+    yield program(
+        "conformance-constant-prefix",
+        f"""
+        String value = {chain};
+        System.out.println(value == TEXT);
+        String dynamic = args.length == 0 ? "tail" : "other";
+        System.out.println(({chain} + dynamic).length());
+        """,
+        f"static final String TEXT = {chain};",
+    )
+    yield program(
+        "conformance-interface-object",
+        """
+        Child value = new Copy();
+        System.out.println(value.clone().toString());
+        System.out.println(new Implementation().length());
+        """,
+        """
+        interface Parent extends Cloneable { Object clone(); }
+        interface Child extends Parent {}
+        static class Copy implements Child {
+            public Object clone() { return "copy"; }
+        }
+        interface Text { default String text() { return ""; } }
+        static abstract class Source { public abstract Object text(); }
+        static abstract class Base extends Source implements Text {
+            int length() { return text().length(); }
+        }
+        static class Implementation extends Base {
+            public String text() { return "Hello"; }
+        }
+        """,
+    )
+    yield program(
+        "conformance-parenthesized-variable",
+        """
+        int[] values = {2};
+        final int local;
+        ((local)) = (values[0]) += 3;
+        System.out.println(local + new Main().n + first);
+        """,
+        """
+        static int first = ((next)) = 7;
+        static int next;
+        final int n;
+        Main() { ((this.n)) = 11; }
+        """,
+    )
+    yield invalid(
+        "conformance-parenthesized-value",
+        "unexpected.type",
+        "void f(int x) { (x + 1) = 0; }",
+    )
+    yield program(
         "conformance-labels",
         """
         int sum = 0;
