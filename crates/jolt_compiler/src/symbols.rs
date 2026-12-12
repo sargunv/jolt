@@ -1467,7 +1467,7 @@ impl Symbols<'_> {
         params: &[Ty],
         site: crate::generics::Inference<'_>,
         at: Node<'_>,
-    ) -> Result<Ty> {
+    ) -> Result<(Ty, Option<usize>)> {
         let declaring = &candidate.owner;
         let is_static = candidate.member.access & access::STATIC != 0;
         if let Some(sig) = candidate.member.signature.as_deref() {
@@ -1481,7 +1481,7 @@ impl Symbols<'_> {
                 (inherited.arguments(), inherited.enclosing_type())
             };
             if !is_static && !site.diamond && self.raw_member(declaring, receiver, enclosing, at)? {
-                return Ok(params[index].clone());
+                return Ok((params[index].clone(), None));
             }
             let boxed;
             let prior = if site.prior.iter().any(|t| t.wrapper().is_some()) {
@@ -1503,7 +1503,7 @@ impl Symbols<'_> {
                 at,
             )
         } else {
-            Ok(params[index].clone())
+            Ok((params[index].clone(), None))
         }
     }
 

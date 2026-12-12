@@ -264,7 +264,7 @@ def reference(case, root, report):
     return files, cp, mp
 
 
-def check(case, root, jolt, *, client):
+def check(case, root, jolt, *, client=False):
     report = {"name": case.name, "expected_error": case.error}
     try:
         if client:

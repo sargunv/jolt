@@ -45,7 +45,7 @@ mod functional;
 mod inference;
 mod lub;
 
-pub(super) use functional::FunctionalTargets;
+pub(super) use functional::{FunctionalContext, FunctionalTargets};
 
 impl Ty {
     pub(super) fn signature(&self) -> String {
@@ -1553,6 +1553,18 @@ impl Symbols<'_> {
         }
         for (name, bounds) in variables {
             if let Some(value) = output.bindings.remove(*name) {
+                // A direct R <: Object adds no constraint (§18.2.3).
+                // Leave an independent producer free to infer R from
+                // its result. List<Object> instead requires R = Object.
+                if matches!(target, Ty::Class(n) if n == "java/lang/Object")
+                    && let Some((inputs, result)) = reader.rest.split_once(")T")
+                    && result
+                        .strip_prefix(*name)
+                        .is_some_and(|s| s.starts_with(';'))
+                    && inputs.matches(&format!("T{name};")).nth(1).is_none()
+                {
+                    continue;
+                }
                 // A target for E is only an upper bound. Leave a throws
                 // variable open for more precise argument constraints.
                 if self.defaults_to_runtime(reader.rest, name, bounds, Some(&value), at)?
@@ -1647,7 +1659,7 @@ impl Symbols<'_> {
         index: usize,
         site: Inference<'_>,
         at: Node<'_>,
-    ) -> Result<Ty> {
+    ) -> Result<(Ty, Option<usize>)> {
         let (mut reader, variables) = self.method_signature(owner, sig, site, at)?;
         // Expanded varargs may provide more operands than declared parameters.
         let prior = &site.prior[..site.prior.len().min(index)];
@@ -1672,7 +1684,7 @@ impl Symbols<'_> {
                 .and_then(|s| s.split_once('<'))
                 .is_some_and(|(owner, _)| target.class_name() == Some(owner))
         {
-            return Ok(target.clone());
+            return Ok((target.clone(), None));
         }
         if (!known.is_empty() || matches!(reader.mode, ReadMode::ResultLower(_)))
             && site.explicit.is_empty()
@@ -1705,7 +1717,7 @@ impl Symbols<'_> {
                 .iter()
                 .any(|(name, _)| !reader.bindings.contains_key(*name))
         {
-            self.functional_result(reader.rest, &variables, &reader.bindings, at)?
+            self.functional_result(reader.rest, inputs, &variables, &reader.bindings, at)?
         } else {
             None
         };
@@ -1745,12 +1757,13 @@ impl Symbols<'_> {
             }
         }
         let mut target = reader.read(None, 0).ok_or_else(failed)?;
-        if let (Some((index, result)), Ty::Applied(_, args)) = (result, &mut target)
-            && let Some(slot) = args.get_mut(index)
+        if let (Some(result), Ty::Applied(_, args)) = (result, &mut target)
+            && let Some(slot) = args.get_mut(result.index)
         {
-            *slot = result;
+            *slot = result.provisional;
+            return Ok((target, result.independent.then_some(result.index)));
         }
-        Ok(target)
+        Ok((target, None))
     }
 
     /// Diamond makes the class's unbound variables available for

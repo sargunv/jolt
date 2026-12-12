@@ -951,13 +951,8 @@ fn qualified(at: crate::Node<'_>) -> bool {
         .is_some()
 }
 
-pub(super) fn constructor(b: &mut Body<'_, '_, '_>) -> Result<Code> {
+pub(super) fn constructor(b: &mut Body<'_, '_, '_>) -> Result<()> {
     let at = b.method.node;
-    // The implicit constructor starts at the opening brace of the
-    // anonymous class, which can be on a later line than the allocation.
-    if let Some(creation) = j::ObjectCreationExpression::cast(at) {
-        b.line(creation.body().at(at)?.syntax());
-    }
     let info = b.class.anonymous.as_ref().at(at)?;
     // A qualified superclass receives a dedicated constructor parameter.
     // An unqualified inner superclass uses the lexical enclosing instance.
@@ -995,9 +990,5 @@ pub(super) fn constructor(b: &mut Body<'_, '_, '_>) -> Result<Code> {
         &info.parent.descriptor,
     );
     b.before_super = false;
-    b.initialize(false)?;
-    b.finals.complete(at)?;
-
-    b.code.return_value(Kind::Void);
-    Ok(std::mem::take(&mut b.code))
+    b.initialize(false)
 }

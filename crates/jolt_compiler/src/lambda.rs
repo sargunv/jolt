@@ -241,7 +241,7 @@ impl<'s> Body<'s, '_, '_> {
         &mut self,
         expr: j::LambdaExpression<'s>,
         target: &Ty,
-        formal: Option<&Ty>,
+        context: crate::generics::FunctionalContext<'_>,
     ) -> Result<(Option<Ty>, bool)> {
         let at = expr.syntax();
         // Each nested body needs its own capture walk over the references
@@ -263,7 +263,7 @@ impl<'s> Body<'s, '_, '_> {
         } else {
             None
         };
-        let sam = if let Some(ty) = deferred.as_ref().filter(|ty| *ty != target) {
+        let mut sam = if let Some(ty) = deferred.as_ref().filter(|ty| *ty != target) {
             self.symbols.functional(ty, at)?
         } else {
             sam
@@ -333,13 +333,18 @@ impl<'s> Body<'s, '_, '_> {
         if let Some((slot, index, ty)) =
             self.refine_throws(target, &sam, &inferred.thrown, &mut refinement, at)?
             && matches!(
-                formal.and_then(|t| t.arguments().get(slot)),
+                context.formal.and_then(|t| t.arguments().get(slot)),
                 Some(Ty::Variable(..))
             )
             && let Some(class) = ty.class_name()
             && let Some(entry) = method.member.exceptions.get_mut(index)
         {
             class.clone_into(entry);
+        }
+        if sam.instantiate_result(context.result, refinement.as_ref()) {
+            let descriptor = &mut method.member.descriptor;
+            descriptor.truncate(descriptor.find(')').at(at)? + 1);
+            descriptor.push_str(&sam.result.descriptor());
         }
         self.bind_lambda(sam, &method, name, &captures)?;
         self.lambdas
@@ -688,6 +693,19 @@ struct Functional {
 }
 
 impl Functional {
+    /// `LambdaToMethod.generatedLambdaSig` and `makeMetafactoryIndyCall`
+    /// erase the instantiated descriptor, including the boxed result.
+    fn instantiate_result(&mut self, slot: Option<usize>, refined: Option<&Ty>) -> bool {
+        if let Some(index) = slot
+            && let Some(ty) = refined.and_then(|t| t.arguments().get(index))
+            && !matches!(ty, Ty::Null | Ty::Void)
+        {
+            self.result.clone_from(ty);
+            return true;
+        }
+        false
+    }
+
     fn implementation<'s>(&self, expr: j::LambdaExpression<'s>, name: &str) -> Method<'s> {
         let mut method = Method::new(
             expr.syntax(),

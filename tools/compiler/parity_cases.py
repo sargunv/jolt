@@ -1,6 +1,6 @@
 """Small compile-only inputs for javac byte and diagnostic parity."""
 
-from cases import Case
+from cases import ROOT, Case
 
 
 def slots(name, body):
@@ -15,6 +15,68 @@ def slots(name, body):
 
 
 def retype():
+    yield Case(
+        "retype-secondary-bounds",
+        {
+            "Bounds.java": """class Bounds<T extends Object & AutoCloseable> {
+    T field;
+    T read() { return field; }
+    static void take(AutoCloseable c) {}
+    void pass(T t) { take(t); take(field); take(read()); }
+    AutoCloseable ret(T t) { return t; }
+    AutoCloseable cast(T t) { return (AutoCloseable) t; }
+    AutoCloseable choose(T t, boolean b) { return b ? t : field; }
+    void call(T t) throws Exception { t.close(); }
+    AutoCloseable select(int n, T t) {
+        return switch (n) { case 1 -> t; default -> read(); };
+    }
+    void argument(int n, T t) {
+        take(switch (n) { case 1 -> t; default -> field; });
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "retype-array-casts",
+        {
+            "Arrays.java": """class Arrays {
+    Object[] widen(String[] x) { return (Object[]) x; }
+    Object[] assign(String[] x) { return x; }
+    Object[] identity(Object[] x) { return (Object[]) x; }
+    CharSequence[] widen2(String[] x) { return (CharSequence[]) x; }
+    Cloneable widen3(String[] x) { return (Cloneable) x; }
+    Object[] narrow(Object x) { return (Object[]) x; }
+    Object[][] dim(String[][] x) { return (Object[][]) x; }
+    Object[] erased(java.util.List<String[]> x) { return (Object[]) x.get(0); }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "qualifier-null-checks",
+        {
+            "Outer.java": """import java.util.function.Supplier;
+class Outer {
+    String name() { return "name"; }
+    Supplier<String> self() { return this::name; }
+    Supplier<String> parens() { return (this)::name; }
+    Supplier<String> allocation() { return new Outer()::name; }
+    Supplier<String> method(Outer o) { return o::name; }
+    Inner one() { return this.new Inner(); }
+    Inner two() { return new Outer().new Inner(); }
+    Inner three(Outer o) { return o.new Inner(); }
+    class Inner {
+        Supplier<String> ref() { return Outer.this::name; }
+        Inner make() { return Outer.this.new Inner(); }
+    }
+}
+"""
+        },
+        None,
+    )
     yield Case(
         "retype-explicit",
         {
@@ -556,7 +618,369 @@ class Calls extends Parent {
     )
 
 
+def initializers():
+    yield Case(
+        "field-assignment-lines",
+        {
+            "Fields.java": """class Fields {
+    @Deprecated
+    static int
+        a = 1,
+        b =
+            Math.abs(a);
+    @Deprecated
+    int
+        x = 3,
+        y =
+            Math.abs(x);
+    static int
+        z =
+            Math.abs(b);
+    static final int UNUSED = 7;
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "nested-constructor-lines",
+        {
+            "Nested.java": """class Nested {
+    @Deprecated
+    class Member {
+        int a = 1;
+    }
+    class Explicit {
+        int a = 2;
+        Explicit() {
+        }
+    }
+    static class StaticMember {
+        int a = 1;
+    }
+    Object make() {
+        return new Object()
+        {
+            int a = 2;
+        };
+    }
+    static Object local(int n) {
+        class Local {
+            int x = n;
+        }
+        return new Local();
+    }
+    static Object capture(int n) {
+        return new Object()
+        {
+            int a = n;
+        };
+    }
+    static Object omitted() {
+        return new Object()
+        {
+            int a = 4;
+            static int b = 5;
+        };
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "enum-initializer-lines",
+        {
+            "Choice.java": """@Deprecated
+enum Choice {
+    @Deprecated
+    A
+    {
+        int a = 1;
+    },
+    B
+    {
+        int b = 2;
+    };
+    @Deprecated
+    int c = 3;
+    static int d = 4;
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "enum-block-lines",
+        {
+            "Extras.java": """// comment
+@Deprecated
+enum Extras {
+    @Deprecated
+    A
+    {
+        void test() { assert false; }
+    };
+    {
+        touch();
+    }
+    void touch() {}
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "assertion-flag-lines",
+        {
+            "Flags.java": """@Deprecated
+class Flags {
+    static int i = 2;
+    void test(boolean b) {
+        assert b;
+    }
+    static class Inner {
+        void check(boolean b) {
+            assert b;
+        }
+    }
+    Object nested() {
+        return new Object()
+        {
+            void test() {
+                assert false;
+            }
+        };
+    }
+}
+interface Spec {
+    default void run(boolean b) {
+        assert b;
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "block-initializer-lines",
+        {
+            "Blocks.java": """class Blocks {
+    {
+        touch();
+    }
+    static {
+        touch();
+    }
+    static void touch() {}
+}
+
+class Plain {
+    {
+        touch();
+    }
+    void touch() {}
+}
+
+enum EnumBlocks {
+    A,
+    B;
+    {
+        touch();
+    }
+    void touch() {}
+}
+"""
+        },
+        None,
+    )
+
+
+def type_tests():
+    yield Case(
+        "pattern-local",
+        {
+            "Local.java": """class Local {
+    int parameter(Object value) {
+        if (value instanceof String text) return text.length();
+        return 0;
+    }
+    boolean parens(Object value) {
+        return (((value))) instanceof String text && text.isEmpty();
+    }
+    int local(Object input) {
+        Object value = input;
+        if (value instanceof int[] data) return data.length;
+        return -1;
+    }
+    boolean unnamed(Object value) {
+        if (value instanceof String _) return true;
+        return false;
+    }
+    int widen(String value) {
+        if (value instanceof CharSequence text) return text.length();
+        return -1;
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "pattern-effects",
+        {
+            "Effects.java": """class Effects {
+    Object value;
+    int field() {
+        if (value instanceof String s) return s.length();
+        return -1;
+    }
+    int call() {
+        if (toString() instanceof String s) return s.length();
+        return -1;
+    }
+    int assign(Object o) {
+        Object p;
+        if ((p = o) instanceof String s) return s.length();
+        return p.hashCode();
+    }
+    int array(Object[] items, int i) {
+        if (items[i++] instanceof String s) return s.length();
+        return i;
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "pattern-erased",
+        {
+            "Erased.java": """import java.util.List;
+class Erased {
+    int generic(List<String> values) {
+        if (values.get(0) instanceof String s) return s.length();
+        return -1;
+    }
+    int chained(Object value) {
+        if (value instanceof CharSequence cs && cs instanceof String s) return s.length();
+        return -1;
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "pattern-binding-scope",
+        {
+            "Scope.java": """class Scope {
+    int sequence(Object p) {
+        if (p instanceof String s) return s.length();
+        if (p instanceof Number n) return n.intValue();
+        return 0;
+    }
+    int keep(Object p, Object q) {
+        if (!(p instanceof String s)) return -1;
+        if (q instanceof String n) return n.length();
+        return s.length();
+    }
+}
+"""
+        },
+        None,
+    )
+
+
+def functional_results():
+    yield Case(
+        "sam-mapping",
+        {
+            "Mapping.java": """import java.util.List;
+import java.util.stream.Stream;
+class Mapping {
+    static int count(List<Integer> numbers) {
+        return numbers.stream().map(n -> Integer.toHexString(n)).toList().size();
+    }
+    static List<Integer> lengths(List<String> words) {
+        return words.stream().map(String::length).toList();
+    }
+    static List<Integer> add(List<Integer> numbers, int offset) {
+        return numbers.stream().map(n -> n + offset).toList();
+    }
+    static Stream<Object> fixed(List<Integer> numbers) {
+        return numbers.stream().map(n -> Integer.toHexString(n));
+    }
+    static Stream<Number> target(List<String> words) {
+        return words.stream().map(String::length);
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "sam-transform",
+        {
+            "Transform.java": """import java.util.List;
+import java.util.function.Function;
+class Transform {
+    static <A, B> List<B> apply(List<A> values, Function<? super A, B> f) { return null; }
+    static int first(List<Integer> values) { return apply(values, n -> n + 1).get(0); }
+    static int length(List<String> words) { return apply(words, String::length).get(0); }
+    static List<Object> fixed(List<Integer> values) { return apply(values, n -> n + 1); }
+    static Number explicit(List<Integer> values) {
+        return Transform.<Integer, Number>apply(values, n -> n + 1).get(0);
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "sam-factories",
+        {
+            "Factories.java": """import java.util.ArrayList;
+import java.util.function.Function;
+import java.util.function.Supplier;
+class Factories {
+    static <T> T make(Supplier<T> supplier) { return supplier.get(); }
+    static void consume(Function<String, ? extends Object> f) {}
+    static void test() {
+        consume(String::length);
+        consume(s -> s.length());
+        var number = make(() -> 4);
+        var array = make(() -> new int[10]);
+        var empty = make(() -> null);
+        var ref = make(ArrayList::new);
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "sam-lambdas",
+        {
+            "Lambdas.java": """import java.util.List;
+import java.util.function.Function;
+class Lambdas {
+    static <R> R map(Function<Integer, ? extends R> f) { return f.apply(0); }
+    static Object test(List<String> xs) { return map(i -> xs.get(i)); }
+    static void unused(List<String> xs) { map(i -> xs.get(i)); }
+    static int size(List<String> xs) { return map(i -> xs.get(i)).length(); }
+    public static void main(String[] args) { System.out.println(size(List.of("a"))); }
+}
+"""
+        },
+        None,
+    )
+
+
 def parity():
+    yield from initializers()
+    yield from type_tests()
+    yield from functional_results()
     yield from line_numbers()
     yield from bridges()
     yield from loops()
@@ -2143,4 +2567,30 @@ def extended():
         {"Bad.java": "class Bad { int f() { return first + second; } }\n"},
         None,
         "cant.resolve.location",
+    )
+    # The CLI test verifies the same fixture independently. The pinned
+    # javac accepts this source but the JVM rejects its output.
+    pattern = (
+        ROOT / "crates/jolt_cli/tests/java/pattern-constant-local/Main.java"
+    )
+    yield Case(
+        "pattern-constant-local",
+        {"Main.java": pattern.read_text(encoding="utf-8")},
+        None,
+    )
+    yield Case(
+        "assertion-constructor-block",
+        {
+            "Guard.java": """// class declaration on line 2
+class Guard {
+    {
+        touch();
+    }
+    void touch() {
+        assert false;
+    }
+}
+"""
+        },
+        None,
     )

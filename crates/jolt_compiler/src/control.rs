@@ -45,7 +45,9 @@ use jolt_syntax::AstNode;
 use crate::{
     Node, Required, Result,
     body::{Assignment, Body, Local},
-    constants, error, feature, item,
+    constants, error,
+    expression::Operand,
+    feature, item,
     types::Ty,
     unsupported,
 };
@@ -572,20 +574,25 @@ impl<'s> Body<'s, '_, '_> {
                 }
                 ty
             }
-            SwitchResult::Assignment(ty) => {
+            SwitchResult::Assignment(ty) | SwitchResult::Argument(ty) => {
                 let ty = ty.clone();
-                self.assignment_conversion(expr, &ty, None)?;
-                ty
-            }
-            SwitchResult::Argument(ty) => {
-                let ty = ty.clone();
-                let value = self.operand(expr, Some(&ty))?;
+                let argument = matches!(target.result, SwitchResult::Argument(_));
+                let (value, item) = self.deferred_operand(expr, Some(&ty))?;
+                // TransTypes.visitYield first converts the expression to
+                // its own erasure, then the switch result type. The second
+                // conversion can require a secondary interface bound.
                 self.retype(&value, &value.ty, at)?;
-                let from = value.ty;
-                if !self.symbols.convertible(&from, &ty, at)? {
-                    return Err(error(at, format!("cannot convert {from} to {ty}")));
+                let result = Operand::plain(value.ty);
+                self.retype(&result, &ty, at)?;
+                if argument {
+                    let from = result.ty;
+                    if !self.assignment_compatible(&from, &ty, at)? {
+                        return Err(error(at, format!("cannot convert {from} to {ty}")));
+                    }
+                    from.adapt_item(item, &ty, &mut self.code);
+                } else {
+                    self.assign_value(result.ty, item, &ty, at)?;
                 }
-                from.adapt(&ty, &mut self.code);
                 ty
             }
         };

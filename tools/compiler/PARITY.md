@@ -15,15 +15,22 @@ harness failures.
 
 | Selection                          | Exact cases | Javac classes | Identical | Changed | Missing |
 | ---------------------------------- | ----------: | ------------: | --------: | ------: | ------: |
-| Default parity                     |     161/161 |           601 |       601 |       0 |       0 |
-| Extended parity                    |     141/142 |           206 |       206 |       0 |       0 |
+| Default parity                     |     178/178 |           635 |       635 |       0 |       0 |
+| Extended parity                    |     158/161 |           242 |       240 |       2 |       0 |
 | Core                               |       20/20 |           395 |       395 |       0 |       0 |
 | Local `flow-cleanup-*`             |         3/6 |             7 |         5 |       2 |       0 |
 | OpenJDK multi-file compile actions |       17/30 |            80 |        80 |       0 |       0 |
+| All library builds                 |       13/46 |         8,638 |     7,951 |     687 |       0 |
 | SLF4J API 2.0.17, 47 sources       |         1/1 |            53 |        53 |       0 |       0 |
-| Guava 33.4.8-jre, 615 sources      |         0/1 |         1,914 |     1,721 |     193 |       0 |
-| Spring combined, 1,325 sources     |         0/1 |         1,758 |     1,329 |     429 |       0 |
-| Library clients                    |       31/33 |            62 |        60 |       2 |       0 |
+| Guava 33.4.8-jre, 615 sources      |         0/1 |         1,914 |     1,811 |     103 |       0 |
+| Spring combined, 1,325 sources     |         0/1 |         1,758 |     1,571 |     187 |       0 |
+| Library clients                    |       33/33 |            62 |        62 |       0 |       0 |
+
+The library suite includes six Spring modules individually and together in
+`spring-combined`. Counting only the 45 individual builds gives 6,380 identical
+classfiles out of 6,880. All 46 builds agree on acceptance and output paths.
+Fourteen match on every classfile. One of those, `slf4j-reload4j`, differs on
+diagnostics.
 
 The default selection includes all of core and 36 rejected programs. The
 diagnostic streams match on 158 displayed errors, 54 warnings and 30 notes. One
@@ -33,7 +40,7 @@ language conformance. The compiler checkpoint for comparison is `38f7f50c`.
 
 ## Independent checks
 
-The local semantic oracle agrees on 636 accepted and 925 rejected cases with
+The local semantic oracle agrees on 637 accepted and 925 rejected cases with
 seed 2501 and 64 generated methods per family. All 33 library clients and the
 module-path checks pass with both compilers in each producer and consumer role.
 The platform check agrees on 992 accessible and 959 inaccessible inputs.
@@ -54,6 +61,10 @@ reviewed set. These counts measure behavior separately from byte equality.
 
 - In `multiple-operands`, Jolt reports only the first unresolved name. This
   accounts for the extended suite's one diagnostic mismatch.
+- In `assertion-constructor-block`, javac creates the synthetic assertion flag
+  before generating the default constructor. Jolt discovers the flag in a later
+  method. The constructor's implicit return uses line 1 instead of 2. The other
+  extended class difference is `pattern-constant-local` below.
 - All six `flow-cleanup-*` cases agree on acceptance and observable behavior.
   The generated matrix executes 216 nesting combinations on five inputs each.
   Some methods use a different temporary slot count and different jump targets.
@@ -65,15 +76,39 @@ reviewed set. These counts measure behavior separately from byte equality.
   named by selected actions. The report records the reason for each path. All 30
   acceptance decisions and output paths agree. Thirteen rejected batches have
   different diagnostic streams. All 80 generated class files match.
-- All 33 clients match on diagnostics and output paths. The Guava and JavaPoet
-  clients differ in the instantiated functional interface descriptors for
-  lambdas and method references.
-- SLF4J matches on all files and all nine warnings. Guava's 46 warnings and four
-  notes match. All 13 Guava and 11 Spring switch mapping classes match javac.
-  Differences in the libraries include the source positions of annotated field
-  initializers in Guava's `Charsets` and an extra temporary for an `instanceof`
-  pattern in Spring's
-  `AbstractAspectJAdvice.AdviceExcludingMethodMatcher.equals`.
+- The 33 clients use javac-built libraries. Their class paths, bytes and
+  diagnostics all match. This selection measures client compilation separately
+  from the libraries' own output.
+- Six library builds differ on diagnostics. Jolt emits 97 of 100 warnings. Two
+  missing warnings concern `Object.finalize` in LZ4 and one concerns a
+  non-varargs invocation in Commons Lang. Deprecation notes are missing in
+  Jackson Properties and Commons CLI. The unchecked note is missing in SLF4J
+  Reload4j and names one file instead of several in Jackson Databind.
+- SLF4J API matches on all files and all nine warnings. Guava's 46 warnings and
+  four notes match. All 13 Guava and 11 Spring switch mapping classes match
+  javac. Guava's `Converter.FunctionBasedConverter.hashCode` uses two constant
+  pool entries for the same interface method in javac and one in Jolt. In
+  Spring's `AspectComponentDefinition`, the order of type annotations on
+  constructor parameters differs.
+
+## Locating library differences
+
+Running [ClassDifferences](README.md#exact-javac-parity) on the 45 individual
+builds gives one hint per differing class. A hint identifies a place to inspect.
+It cannot establish that the rest of the class matches. For example, a different
+instruction length also changes subsequent line table offsets.
+
+| First reported clue                           | Classes |
+| --------------------------------------------- | ------: |
+| Line table offset or line number              |     213 |
+| Instruction opcode, method or field reference |      87 |
+| Method signature or order                     |      60 |
+| Local slot count                              |      12 |
+| Other byte difference in method code          |      56 |
+| Other classfile difference                    |      72 |
+
+Of the 60 hints about method signatures or order, 56 involve a synthetic lambda
+method.
 
 ## Clean build timings
 
@@ -86,8 +121,8 @@ byte.
 
 | Input             | javac CLI | Jolt CLI | javac warm | Jolt warm |
 | ----------------- | --------: | -------: | ---------: | --------: |
-| `--files 100`     |   233.991 |    6.678 |     18.547 |     3.627 |
-| `--library slf4j` |   391.851 |   10.530 |     41.157 |     5.446 |
+| `--files 100`     |   232.055 |    6.788 |     18.537 |     3.574 |
+| `--library slf4j` |   389.891 |   10.500 |     40.224 |     5.085 |
 
 These small inputs do not measure incremental builds or predict performance on
 large applications.
@@ -102,6 +137,12 @@ Serializable lambdas have a separate naming algorithm and can differ from javac
 even when ordinary lambda methods match.
 
 ## Javac and the Java specification
+
+In `pattern-constant-local`, a pattern tests a local `final String` initialized
+with a literal. The pinned javac accepts the source but emits `aload_1` before
+any instruction has assigned slot 1. Under `java -Xverify:all` the JVM rejects
+`Main.main` with `VerifyError` at bytecode offset 0. Jolt loads the constant,
+passes verification and prints `3`. This counts as a byte mismatch.
 
 In `new <@Tag String> Build() {}`, javac's `TypeAnnotations.resolveFrame` checks
 for an anonymous class before it checks explicit constructor arguments. Both

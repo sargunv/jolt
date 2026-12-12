@@ -10,7 +10,7 @@ use jolt_syntax::AstNode;
 use super::{Arm, Cases, LabelTest};
 use crate::{
     Node, Required, Result,
-    body::Body,
+    body::{Body, PatternValue},
     constants, error, feature, item,
     patterns::{Component, Restriction},
     symbols::Symbols,
@@ -293,9 +293,10 @@ impl<'s> Body<'s, '_, '_> {
             let more = items.peek().is_some();
             let next = if more { self.code.label() } else { miss };
             let (ty, record) = match p.pattern().at(at)? {
-                j::Pattern::TypePattern(pattern) => {
-                    (self.test_pattern(selector, slot, pattern, next)?, None)
-                }
+                j::Pattern::TypePattern(pattern) => (
+                    self.test_pattern(selector, &PatternValue::Slot(slot), pattern, next)?,
+                    None,
+                ),
                 j::Pattern::RecordPattern(pattern) => {
                     let (ty, fields) = self.test_record(selector, slot, pattern, next)?;
                     (ty, Some(fields))

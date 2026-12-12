@@ -77,6 +77,13 @@ pub(super) enum ConditionalContext<'a> {
     Argument(Option<&'a Ty>),
 }
 
+/// The current value of a type test. An expression on the stack can have
+/// a different erased type from its source type, e.g. `List<String>.get`.
+pub(super) enum PatternValue {
+    Slot(u16),
+    Stack(Option<Ty>),
+}
+
 pub(super) struct Local<'s> {
     pub name: &'s str,
     /// First free JVM slot at declaration. A constant consumes no slot.
@@ -263,10 +270,9 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             Implementation::Lambda(expr) => b.lambda_body(expr)?,
             Implementation::Abstract => return Ok((None, inferred)),
             Implementation::Anonymous => {
-                if class.header.flags & access::ENUM != 0 {
-                    b.line(method.node);
-                }
-                return Ok((Some(crate::anonymous::constructor(&mut b)?), inferred));
+                b.constructor_line(None);
+                crate::anonymous::constructor(&mut b)?;
+                true
             }
             Implementation::Enum => return Ok((Some(crate::enums::compile(&mut b)?), inferred)),
             Implementation::Record => {
@@ -312,26 +318,40 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                         block.close_brace().map(|t| t.text_range().start())
                     }
                     Initializer::Field {
-                        declaration,
+                        position,
                         is_static: true,
                         ..
-                    } => Some(declaration.text_range().start()),
+                    } => Some(*position),
                     _ => None,
                 });
             }
-            Implementation::Constructor(None) => {
+            Implementation::Constructor(None) | Implementation::Anonymous => {
+                // Lower already wrapped super() in a block for the outer
+                // instance or captured locals. Gen.normalizeMethod inserts
+                // assignments inside it, leaving its position unchanged.
+                if self.class.is_inner || self.class.captures.iter().any(|c| c.constant.is_none()) {
+                    return Some(self.class.generated_constructor_position());
+                }
                 // TreeMaker is positioned at the last field assignment
                 // created by normalizeDefs, or at zero if it made none.
-                let mut pos = jolt_syntax::TextSize::default();
+                // Lower prepends the enum values array and assertion flag
+                // before the ordinary fields.
+                let mut pos = if j::EnumDeclaration::cast(self.class.header.node).is_some()
+                    || self.class.assertions.get().is_some()
+                {
+                    self.class.class_start()
+                } else {
+                    jolt_syntax::TextSize::default()
+                };
                 let mut instance = false;
                 for init in initializers {
                     let is_static = match init {
                         Initializer::Field {
-                            declaration,
+                            position,
                             is_static,
                             ..
                         } => {
-                            pos = declaration.text_range().start();
+                            pos = *position;
                             *is_static
                         }
                         Initializer::Block(_, is_static) => *is_static,
@@ -520,19 +540,10 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
     // MemberEnter gives the generated constructor the class position.
     // Attr inserts implicit super() at the start of a written body.
     pub(super) fn constructor_line(&mut self, block: Option<j::ConstructorBody<'s>>) {
-        let at = self.class.header.node;
         if let Some(block) = block {
             self.line(block.syntax());
-        } else if let Some(keyword) = j::ClassDeclaration::cast(at)
-            .and_then(j::ClassDeclaration::class_keyword)
-            .or_else(|| {
-                j::RecordDeclaration::cast(at).and_then(j::RecordDeclaration::record_keyword)
-            })
-            .or_else(|| j::EnumDeclaration::cast(at).and_then(j::EnumDeclaration::enum_keyword))
-        {
-            self.line_at(keyword.text_range().start());
         } else {
-            self.line(at);
+            self.line_at(self.class.generated_constructor_position());
         }
     }
 
@@ -652,11 +663,11 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 Initializer::Field {
                     name,
                     value,
-                    declaration,
+                    position,
                     ty,
                     is_static,
                 } if *is_static == static_init => {
-                    self.line(*declaration);
+                    self.line_at(*position);
                     if !static_init {
                         self.code.load(Kind::Ref, 0);
                     }
@@ -1070,6 +1081,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
     fn if_statement(&mut self, mut i: j::IfStatement<'s>) -> Result<bool> {
         // Like the parser, walk an arbitrarily long else-if ladder without
         // recursion. Every arm that completes flows to the same join.
+        let first_slot = self.next_slot;
         let base = self.locals.len();
         let end = self.code.label();
         let mut joined = None;
@@ -1128,14 +1140,18 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         self.symbols.outer_cache.pruned = enclosing;
         self.code.bind(end);
         self.locals.truncate(scope);
-        if let Some(assigned) = joined {
-            self.merge_assignments(&assigned, falls);
+        if let Some(assigned) = &joined {
+            self.merge_assignments(assigned, falls);
             if !falls {
                 self.locals.extend(bindings);
             }
-            return Ok(true);
         }
-        Ok(falls)
+        // TransPatterns.visitIf wraps non-escaping bindings in a block.
+        // Retire its slots only after both branches have completed.
+        if self.locals.len() == base {
+            self.end_scopes(first_slot);
+        }
+        Ok(falls || joined.is_some())
     }
 
     fn scoped_statement(&mut self, statement: j::Statement<'s>) -> Result<bool> {
@@ -1317,9 +1333,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 return Err(error(at, "var cannot have array dimensions"));
             }
         };
-        if !self.symbols.convertible(&element, &ty, at)?
-            && !self.secondary_assignment(&element, &ty, at)?
-        {
+        if !self.assignment_compatible(&element, &ty, at)? {
             return Err(error(at, "incompatible enhanced-for element type"));
         }
         // The translation of a for-each over Iterable casts next() to
@@ -1724,8 +1738,8 @@ impl<'s> Body<'s, '_, '_> {
         } else if let Some(target) = target
             && target.kind() == Kind::Ref
             && (generic || reference_conditional(yes, no))
-            && self.symbols.convertible(yes, target, at)?
-            && self.symbols.convertible(no, target, at)?
+            && self.assignment_compatible(yes, target, at)?
+            && self.assignment_compatible(no, target, at)?
         {
             if yes.kind() != Kind::Ref || no.kind() != Kind::Ref {
                 phase = Phase::Loose;
@@ -1996,6 +2010,37 @@ impl<'s> Body<'s, '_, '_> {
         Ok(right)
     }
 
+    /// TransPatterns.visitTypeTest reuses local variables, including
+    /// parameters and earlier pattern bindings. Fields and array elements
+    /// must be evaluated once, even if their expressions are simple names.
+    fn pattern_value(&mut self, expr: j::Expression<'s>) -> Result<(Ty, PatternValue)> {
+        let expr = crate::operators::unparenthesized(expr)?;
+        let at = expr.syntax();
+        if let j::Expression::NameExpression(n) = expr
+            && let name = self.class.unit.text(n.identifier().at(at)?)
+            && let Some(i) = self.locals.iter().rposition(|l| l.name == name)
+            // A constant variable has no JVM slot to reuse.
+            && self.locals[i].constant.is_none()
+        {
+            let slot = self.read_local(i, at)?;
+            return Ok((
+                self.locals[i].ty.clone().read_type(),
+                PatternValue::Slot(slot),
+            ));
+        }
+        let value = self.operand(expr, None)?;
+        Ok((value.ty, PatternValue::Stack(value.erased)))
+    }
+
+    fn pattern_slot(&mut self, value: &PatternValue, source: &Ty, at: Node<'_>) -> Result<u16> {
+        if let PatternValue::Slot(slot) = value {
+            return Ok(*slot);
+        }
+        let slot = self.temp(source, at)?;
+        self.code.store(Kind::Ref, slot);
+        Ok(slot)
+    }
+
     fn pattern(
         &mut self,
         expr: j::Expression<'s>,
@@ -2004,22 +2049,19 @@ impl<'s> Body<'s, '_, '_> {
         target: Label,
     ) -> Result<Guard<'s>> {
         let at = pattern.syntax();
-        let source = self.operand(expr, None)?.ty;
+        let (source, value) = self.pattern_value(expr)?;
         if source.kind() != Kind::Ref {
             return Err(error(at, "instanceof requires a reference"));
         }
-        // Evaluate once. A separate slot avoids claiming the narrowed
-        // type for the source on paths where instanceof was false.
-        let temp = self.temp(&source, at)?;
-        self.code.store(Kind::Ref, temp);
         let miss = if sense { self.code.label() } else { target };
         let base = self.locals.len();
         let assigned = self.assigned();
         match pattern {
             j::Pattern::TypePattern(p) => {
-                self.test_pattern(&source, temp, p, miss)?;
+                self.test_pattern(&source, &value, p, miss)?;
             }
             j::Pattern::RecordPattern(p) => {
+                let temp = self.pattern_slot(&value, &source, at)?;
                 self.test_record(&source, temp, p, miss)?;
             }
             _ => return Err(feature(at)),
@@ -2044,7 +2086,7 @@ impl<'s> Body<'s, '_, '_> {
     pub(super) fn test_pattern(
         &mut self,
         source: &Ty,
-        temp: u16,
+        value: &PatternValue,
         pattern: j::TypePattern<'s>,
         miss: Label,
     ) -> Result<Ty> {
@@ -2057,16 +2099,33 @@ impl<'s> Body<'s, '_, '_> {
         let name =
             verification_type(&ty).ok_or_else(|| unsupported(at, "primitive type pattern"))?;
         self.check_type_test(source, &ty, at)?;
+        // BasicBindingContext hoists the binding outside the temporary
+        // for the operand. The store still runs only on the matching edge.
+        let id = self.class.unit.text(pattern.name().at(at)?);
+        let is_final = self.local_modifiers(pattern.modifiers())?;
+        let binding = (id != "_")
+            .then(|| self.declare(id, ty.clone(), is_final, true, at))
+            .transpose()?;
+        let temp = self.pattern_slot(value, source, at)?;
         self.code.load(Kind::Ref, temp);
         self.code.instance_of(&name);
         self.code.jump(Condition::Eq, miss);
-        let id = self.class.unit.text(pattern.name().at(at)?);
-        let is_final = self.local_modifiers(pattern.modifiers())?;
-        if id != "_" {
-            let slot = self.declare(id, ty.clone(), is_final, true, at)?;
+        if let Some(slot) = binding {
             self.code.load(Kind::Ref, temp);
-            self.code.checkcast(&name);
+            // TransPatterns.convert compares erased types. A generic call
+            // returning String at the source can still require checkcast.
+            let erased = match value {
+                PatternValue::Stack(Some(t)) => std::borrow::Cow::Borrowed(t),
+                _ => source.erasure(),
+            };
+            if !self.symbols.assignable(&erased, &ty.erasure(), at)? {
+                self.code.checkcast(&name);
+            }
             self.code.store(Kind::Ref, slot);
+        }
+        // Gen.genCond closes the operand's let-expression on both edges.
+        if matches!(value, PatternValue::Stack(_)) {
+            self.end_scopes(temp);
         }
         Ok(ty)
     }
@@ -2113,6 +2172,34 @@ pub(super) fn assertion_flag(out: &mut jolt_classfile::Class, host: &str, holder
 }
 
 impl Declaration<'_> {
+    // Anonymous declarations start at the body brace or enum constant
+    // name. A named class starts at its first modifier or keyword.
+    fn class_start(&self) -> jolt_syntax::TextSize {
+        let at = self.header.node;
+        if let Some(body) =
+            j::ObjectCreationExpression::cast(at).and_then(j::ObjectCreationExpression::body)
+        {
+            return body.syntax().text_range().start();
+        }
+        j::EnumConstant::cast(at)
+            .and_then(j::EnumConstant::name)
+            .map_or_else(
+                || at.text_range().start(),
+                |token| token.text_range().start(),
+            )
+    }
+
+    fn generated_constructor_position(&self) -> jolt_syntax::TextSize {
+        let at = self.header.node;
+        j::ClassDeclaration::cast(at)
+            .and_then(j::ClassDeclaration::class_keyword)
+            .or_else(|| {
+                j::RecordDeclaration::cast(at).and_then(j::RecordDeclaration::record_keyword)
+            })
+            .or_else(|| j::EnumDeclaration::cast(at).and_then(j::EnumDeclaration::enum_keyword))
+            .map_or_else(|| self.class_start(), |token| token.text_range().start())
+    }
+
     pub(super) fn emit_initializer(
         &self,
         out: &mut jolt_classfile::Class,
@@ -2126,7 +2213,14 @@ impl Declaration<'_> {
             return Ok(());
         };
         let host = symbols.nest_host(&self.name);
-        let mut code = if self.header.flags & access::INTERFACE == 0 {
+        // Lower.assertFlagTest prepends a statement at the start of
+        // the class or interface declaration, including its modifiers.
+        let mut code = Code::new();
+        let start = self.class_start();
+        if let Ok(line) = u16::try_from(self.unit.lexical.lines.line_col(start).line + 1) {
+            code.line(line);
+        }
+        if self.header.flags & access::INTERFACE == 0 {
             if symbols.source[holder]
                 .fields
                 .iter()
@@ -2137,14 +2231,15 @@ impl Declaration<'_> {
                     "field conflicts with generated assertion flag",
                 ));
             }
-            assertion_flag(out, host, holder)
+            code.append(assertion_flag(out, host, holder));
         } else {
-            // Force initialization of the holder before any user code.
-            let mut code = Code::new();
+            // Lower's empty if forces initialization of the holder
+            // before any user code in the interface.
+            let next = code.label();
             code.field(Field::GetStatic, holder, ASSERTIONS_DISABLED, "Z");
-            code.emit(Op::Pop);
-            code
-        };
+            code.jump(Condition::Eq, next);
+            code.bind(next);
+        }
         if let Some(init) = initializer {
             code.append(init);
         } else {

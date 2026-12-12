@@ -1,3 +1,30 @@
+/*
+ * Copyright (c) 2010, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! Method and constructor references (JLS §15.13). Resolve against the
 //! source-level functional type before choosing a JVM method handle.
 //! Capture bound receivers once, including the eager null check.
@@ -190,11 +217,12 @@ impl<'s> Body<'s, '_, '_> {
         &mut self,
         expr: j::MethodReferenceExpression<'s>,
         target: &Ty,
+        result_slot: Option<usize>,
     ) -> Result<Option<Ty>> {
         let at = expr.syntax();
         self.symbols
             .check_reference_access(self.class.unit, target, at)?;
-        let sam = self.symbols.functional(target, at)?;
+        let mut sam = self.symbols.functional(target, at)?;
         let token = expr.target().at(at)?;
         let new = token.kind() == K::NewKw.to_raw();
         let name = if new {
@@ -249,6 +277,7 @@ impl<'s> Body<'s, '_, '_> {
         };
         self.symbols.check_exceptions(&thrown, &sam, at)?;
         self.refine_throws(target, &sam, &thrown, &mut refinement, at)?;
+        sam.instantiate_result(result_slot, refinement.as_ref());
         sam.bind(self, at, &captures, implementation)?;
         Ok(refinement)
     }
@@ -362,7 +391,9 @@ impl<'s> Body<'s, '_, '_> {
                 if ty.kind() != Kind::Ref || ty == Ty::Null {
                     return Err(error(at, "invalid method reference receiver"));
                 }
-                crate::inner::check_qualifier(&mut self.code);
+                if crate::inner::needs_null_check(value, &ty, &self.class.name) {
+                    crate::inner::check_qualifier(&mut self.code);
+                }
                 Ok((ty, Binding::Bound))
             }
             Receiver::Super => {
@@ -456,7 +487,7 @@ impl<'s> Body<'s, '_, '_> {
         if new && !diamond {
             call.ret = receiver.clone();
         } else if name == "getClass" && call.method.owner == "java/lang/Object" {
-            let erased = Ty::parse(&receiver.descriptor(), at)?;
+            let erased = receiver.erasure().into_owned();
             call.ret = Ty::Applied(
                 "java/lang/Class".into(),
                 vec![Ty::Extends(Box::new(erased))],

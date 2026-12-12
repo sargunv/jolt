@@ -11,6 +11,7 @@ mise exec -- python tools/compiler/parity.py --self-test --suite extended
 mise run compiler:parity --suite core --count 512
 mise run compiler:parity --suite local --case 'flow-cleanup-*'
 mise run compiler:parity --suite langtools-multi
+mise run compiler:parity --suite library
 mise run compiler:parity --suite library --case slf4j
 mise run compiler:parity --suite library --case guava
 mise run compiler:parity --suite library --case spring-combined
@@ -26,16 +27,20 @@ cleanup instructions, handler ranges, line numbers and stack maps. Other cases
 cover inherited method qualifiers, enhanced loops, line numbers and warnings for
 deprecated and internal APIs. The `bridge-*` cases check synthetic method order,
 invocation targets, exceptions and annotations. The `retype-*` cases check cast
-placement after erasure. Run the `cast-polluted-*` semantic cases to observe the
-corresponding reads, writes and exceptions on the JVM.
+placement after erasure, including secondary bounds and switch expressions. The
+`pattern-*` cases check local slots, side effects and erased operands. The
+`sam-*` cases check inferred and fixed functional descriptors. Run the
+`cast-polluted-*` semantic cases to observe the corresponding reads, writes and
+exceptions on the JVM.
 
 CI generates 512 methods per family. A separate CI step downloads the pinned
 SLF4J API sources and checks the complete library with the same byte comparison.
-`extended` combines `parity()` with a probe for expression recovery. `core`
-combines handwritten cases with seeded integer arithmetic, mixed numeric and
-lexical binding generators. `local` and `all` use the semantic suite selections
-below. `all` also includes the extended parity cases. `langtools-compile`,
-`langtools-main` and `langtools-multi` use the
+`extended` combines `parity()` with probes for expression recovery, constructor
+line numbers and a constant-local pattern that fails verification with javac.
+`core` combines handwritten cases with seeded integer arithmetic, mixed numeric
+and lexical binding generators. `local` and `all` use the semantic suite
+selections below. `all` also includes the extended parity cases.
+`langtools-compile`, `langtools-main` and `langtools-multi` use the
 [OpenJDK source selectors](langtools.md) separately and record every excluded
 path and reason.
 
@@ -63,6 +68,19 @@ diagnostic keys and positions, changed paths and first byte offsets. The raw
 files determine the verdict. For the first changed class, compare the two full
 `javap.txt` files or read the bounded `candidate.javap.diff`. The
 [parity ledger](PARITY.md) reports the wider gaps.
+
+To inspect all changed classes from one case, pass its numbered directory to the
+JDK source launcher.
+
+```sh
+mise exec -- java tools/compiler/ClassDifferences.java target/compiler-parity/RUN/0
+```
+
+The tool lists missing and extra classes, and gives the first differing byte and
+a decoded clue for each changed class. It compares method signatures in order,
+opcodes, field and method references, line tables and local slot counts. Other
+differences can require a full `javap -v -p` dump. It exits with 1 on any class
+difference. It does not execute the inputs or compare diagnostics.
 
 Use two report paths to check whether a change loses previously exact results,
 even when the total number of matches goes up.

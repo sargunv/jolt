@@ -296,7 +296,10 @@ constructor.
 
 An anonymous class can declare member types. When multiple constructors run the
 same field initializer, they allocate the same anonymous class and evaluate its
-arguments and captures independently.
+arguments and captures independently. Field initializer line numbers use the
+name of each static field and the declaration start for instance fields. A
+generated constructor for an inner class or one with captured locals can use the
+class position again for its implicit return.
 
 A constructor reference such as `Local::new` captures the values the local class
 needs when the reference is created. The JVM passes bound values to a method
@@ -348,9 +351,16 @@ functional even if two different abstract method signatures would coincide for
 the chosen type arguments. Each component of the grounded target must satisfy
 its declared bounds. An unchecked conversion from a raw type cannot establish
 that relationship. Array constructor references allocate the requested length
-when called. A bound method reference evaluates its receiver once, including the
-null check. Some combinations of inexact references and generic methods still
-lack a unique inferred target.
+when called. A bound method reference evaluates its receiver once. The compiler
+omits the null check for a direct `this` or a new instance. A reference to an
+enclosing instance can still need the check after lowering to a field read.
+
+When a single functional argument determines a method's result variable, its
+inferred result contributes to both the lambda implementation signature and the
+instantiated descriptor passed to the JVM. For example, mapping `String::length`
+over a stream of strings can supply `Integer` as the result type. A fixed target
+such as `Stream<Number>` constrains that choice. A variable shared by several
+operands can still produce a broader descriptor than javac.
 
 An intersection such as `(Runnable & Serializable)` combines the abstract
 methods and defaults of all its bounds. The compiler checks the combined
@@ -389,6 +399,13 @@ it checks for `String`. This distinction is observable when a raw reference has
 allowed a different object into the list. An invocation uses the instantiated
 parameter types for its argument conversions. A primitive destination first
 checks the wrapper required for unboxing.
+
+A type variable erases to its first bound. For `T extends Object & Runnable`,
+passing a value of type `T` to a method expecting `Runnable` requires a
+`checkcast`. A `yield` first converts its operand to the expression's own
+erasure, then to the switch result type. Either step can require a cast. An
+explicit cast from `String[]` to `Object[]` also emits a check, even though
+ordinary assignment permits that conversion without an instruction.
 
 A result target can also constrain a generic call through a supertype. For
 example, assigning a call returning `ArrayList<T>` to a `List<String>` projects
@@ -470,12 +487,17 @@ and annotation processing remain unsupported. Generic inference, overload
 resolution and flow analysis are incomplete.
 
 Sealed types, type and record patterns, guards and switch exhaustiveness work
-for common cases. In an assignment, each arm of a switch expression receives the
-target type, so it can yield a lambda or a method reference. A standalone switch
-expression computes a common result type from its arms. Constants before the
-first pattern can share an integer or hash dispatch. Constants after a guarded
-pattern must wait for the guard to fail. Enum labels identify the declaring enum
-and the constant name, including through a sealed interface.
+for common cases. An `instanceof` pattern can reuse a local variable's slot for
+its input. The compiler saves a field read, call or array access in a temporary
+so that the test and the binding use the same value. Only a successful match
+stores the binding.
+
+In an assignment, each arm of a switch expression receives the target type, so
+it can yield a lambda or a method reference. A standalone switch expression
+computes a common result type from its arms. Constants before the first pattern
+can share an integer or hash dispatch. Constants after a guarded pattern must
+wait for the guard to fail. Enum labels identify the declaring enum and the
+constant name, including through a sealed interface.
 
 An ordinary switch on an enum declared in the same top-level nest uses the
 constant ordinals directly, except inside a constant-specific subclass. For a

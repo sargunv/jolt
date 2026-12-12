@@ -28,6 +28,7 @@
 //! JVM descriptors at linkage boundaries, Java types during attribution.
 use crate::{Node, Result, error};
 use jolt_classfile::{Kind, Op};
+use std::borrow::Cow;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum Ty {
@@ -115,6 +116,25 @@ impl Ty {
             self = Self::Array(Box::new(self));
         }
         Ok(self)
+    }
+
+    /// JVM type of a value at a linkage boundary. Preserve array rank
+    /// and erase each type variable to its leftmost bound (§4.6).
+    pub(super) fn erasure(&self) -> Cow<'_, Self> {
+        match self {
+            Self::Applied(name, _) | Self::Inner(name, _) | Self::Variable(_, name) => {
+                Cow::Owned(Self::Class(name.clone()))
+            }
+            Self::Extends(bound) => Cow::Owned(bound.erasure().into_owned()),
+            Self::Null | Self::Wildcard | Self::Super(_) => {
+                Cow::Owned(Self::Class("java/lang/Object".into()))
+            }
+            Self::Array(element) => match element.erasure() {
+                Cow::Borrowed(_) => Cow::Borrowed(self),
+                Cow::Owned(erased) => Cow::Owned(Self::Array(Box::new(erased))),
+            },
+            _ => Cow::Borrowed(self),
+        }
     }
 
     pub(super) fn descriptor(&self) -> String {

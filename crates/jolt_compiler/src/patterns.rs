@@ -1,7 +1,11 @@
 //! Record deconstruction (JLS §14.30.2). Read components through their
 //! accessors, in order, only while all earlier component patterns match.
 use crate::{
-    Node, Required, Result, body::Body, error, feature, item, symbols::dimensions, types::Ty,
+    Node, Required, Result,
+    body::{Body, PatternValue},
+    error, feature, item,
+    symbols::dimensions,
+    types::Ty,
 };
 use jolt_classfile::{Condition, Invoke, Kind, Label, Op, access};
 use jolt_java_syntax as j;
@@ -183,9 +187,7 @@ impl<'s> Body<'s, '_, '_> {
                     }
                     Ok(Restriction::Any)
                 } else {
-                    let slot = self.temp(value, at)?;
-                    self.code.store(value.kind(), slot);
-                    let tested = self.test_pattern(value, slot, p, miss)?;
+                    let tested = self.test_pattern(value, &PatternValue::Stack(None), p, miss)?;
                     Ok(Restriction::Type(tested))
                 }
             }

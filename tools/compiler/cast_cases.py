@@ -5,6 +5,25 @@ from cases import Case, invalid, program
 
 def cast_cases():
     yield program(
+        "cast-polluted-secondary-bound",
+        """
+        Box raw = new Box();
+        raw.pass((Runnable) () -> {});
+        try { raw.pass("polluted"); }
+        catch (ClassCastException expected) { System.out.println("argument"); }
+        try { raw.choose(true, "polluted"); }
+        catch (ClassCastException expected) { System.out.println("conditional"); }
+        System.out.println(raw.choose(false, "polluted"));
+        """,
+        """
+        static class Box<T extends Object & Runnable> {
+            void consume(Runnable r) { System.out.println("called"); }
+            void pass(T value) { consume(value); }
+            Runnable choose(boolean b, T value) { return b ? value : null; }
+        }
+        """,
+    )
+    yield program(
         "cast-polluted-results",
         """
         java.util.List<String> xs = (java.util.List) java.util.List.of(1);

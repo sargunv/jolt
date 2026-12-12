@@ -356,6 +356,17 @@ impl Declaration<'_> {
     }
 }
 
+/// Attr.makeNullCheck inspects the translated expression directly.
+/// Parentheses survive, and a reference to an enclosing instance has
+/// already become a field read in Lower.
+pub(super) fn needs_null_check(expr: j::Expression<'_>, ty: &Ty, current: &str) -> bool {
+    match expr {
+        j::Expression::ObjectCreationExpression(_) => false,
+        j::Expression::ThisExpression(_) => ty.class_name() != Some(current),
+        _ => true,
+    }
+}
+
 pub(super) fn check_qualifier(code: &mut Code) {
     code.emit(Op::Dup);
     discard_qualifier(code);
@@ -439,8 +450,10 @@ impl<'s> Body<'s, '_, '_> {
         } else {
             Ty::Class(name)
         };
-        if owner == enclosing && value.enclosing_type().is_some() {
+        if needs_null_check(q, &value, &self.class.name) {
             check_qualifier(&mut code);
+        }
+        if owner == enclosing && value.enclosing_type().is_some() {
             return Ok((allocated.with_owner(value.clone()), (value, code)));
         }
         let projected = self.symbols.supertype_arguments(&value, &enclosing, at)?;
@@ -454,7 +467,6 @@ impl<'s> Body<'s, '_, '_> {
         } else {
             allocated.with_owner(Ty::Applied(enclosing, projected))
         };
-        check_qualifier(&mut code);
         Ok((allocated, (value, code)))
     }
 

@@ -157,12 +157,20 @@ impl<'s> Body<'s, '_, '_> {
         // Gen.visitTypeCast compares erased types. A widening source
         // cast may narrow the stack value. Conversely, casting List<?>
         // to List<String> requires a warning but no instruction.
-        if narrow || erased.is_some() {
+        // For an explicit array cast, Types.asSuper tests the array
+        // class symbol. Only identical erased arrays avoid checkcast,
+        // even when the component type widens.
+        if matches!(to, Ty::Array(_)) {
+            let descriptor = to.descriptor();
+            if erased.unwrap_or(from).descriptor() != descriptor {
+                self.code.checkcast(&descriptor);
+            }
+        } else if narrow || erased.is_some() {
             let source;
             let erased = if let Some(erased) = erased {
                 erased
             } else {
-                source = Ty::parse(&from.descriptor(), at)?;
+                source = from.erasure();
                 &source
             };
             if let Some(name) = self.coercion(from, erased, to, at)? {

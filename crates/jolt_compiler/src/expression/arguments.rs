@@ -430,8 +430,8 @@ impl<'s> Body<'s, '_, '_> {
                         at,
                     )?),
                 };
-                let (target, formal) = selected.target(types.len());
-                let (mut actual, raw) = self.functional_argument(arg, target, formal)?;
+                let (target, context) = selected.target(types.len());
+                let (mut actual, raw) = self.functional_argument(arg, target, context)?;
                 unchecked |= raw;
                 selected.refine(types.len(), arg, &mut actual);
                 super::Operand::plain(actual)

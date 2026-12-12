@@ -792,7 +792,7 @@ impl Symbols<'_> {
         let result = if site.diamond {
             self.complete_diamond(owner, site.receiver, &reader.bindings, at)?
         } else if unchecked {
-            Ty::parse(&ret.descriptor(), at)?
+            ret.erasure().into_owned()
         } else {
             ret
         };

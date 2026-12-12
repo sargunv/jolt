@@ -569,6 +569,33 @@ fn compile_instance_constants_across_library_replacement() {
     }
 }
 
+fn verify_main(project: &Project) -> String {
+    let output = project.output("", &["compile", "-d", "out", "Main.java"], "");
+    assert!(output.contains("status: 0\n"), "{output}");
+    let result = Command::new("java")
+        .current_dir(project.dir.path())
+        .args(["-Xverify:all", "-cp", "out", "Main"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    String::from_utf8(result.stdout).unwrap()
+}
+
+/// JVMS §4.10.1. A constant local has no initialized slot to load.
+/// The pinned javac emits an invalid aload here, so run Jolt independently.
+#[test]
+fn compile_pattern_on_constant_local() {
+    let project = Project::new(&[(
+        "Main.java",
+        include_str!("java/pattern-constant-local/Main.java"),
+    )]);
+    assert_eq!(verify_main(&project).trim_end(), "3");
+}
+
 /// A constructor call keeps two uninitialized references plus a long and
 /// a double live across a switch expression with an exception handler.
 /// javac 25.0.3 crashes during generation, so check the JLS result directly.
@@ -593,23 +620,8 @@ fn compile_switch_restores_wide_arguments_after_cleanup() {
             }
         }"#,
     )]);
-    let output = project.output("", &["compile", "-d", "out", "Main.java"], "");
-    assert!(output.contains("status: 0\n"), "{output}");
-    let result = Command::new("java")
-        .current_dir(project.dir.path())
-        .args(["-Xverify:all", "-cp", "out", "Main"])
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
     assert_eq!(
-        String::from_utf8(result.stdout)
-            .unwrap()
-            .lines()
-            .collect::<Vec<_>>(),
+        verify_main(&project).lines().collect::<Vec<_>>(),
         ["cleaned 10000000001", "cleaned 10000000009"]
     );
 }

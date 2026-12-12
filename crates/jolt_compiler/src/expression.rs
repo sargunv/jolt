@@ -35,7 +35,7 @@ use crate::{
     constants::{self, Immediate},
     control::SwitchResult,
     error, feature,
-    generics::Inference,
+    generics::{FunctionalContext, Inference},
     inner::Access,
     item, literals,
     symbols::{MethodLookup, Phase, Resolved, dimensions},
@@ -213,10 +213,17 @@ pub(super) struct Operand {
 }
 
 impl Operand {
-    fn plain(ty: Ty) -> Self {
+    pub(super) fn plain(ty: Ty) -> Self {
+        // TransTypes.visitIdent uses the symbol's erasure even when
+        // its descriptor agrees with the source type. A type variable
+        // can be consumed through a bound other than its first.
+        let erased = match &ty {
+            Ty::Variable(_, bound) => Some(Ty::Class(bound.clone())),
+            _ => None,
+        };
         Self {
             ty,
-            erased: None,
+            erased,
             generic_result: false,
         }
     }
@@ -276,15 +283,15 @@ impl<'s> Body<'s, '_, '_> {
         } else {
             from
         };
-        let target = Ty::parse(&target.descriptor(), at)?;
+        let target = target.erasure();
         if self.symbols.assignable(erased, &target, at)? {
             return Ok(None);
         }
         self.symbols
             .check_reference_access(self.class.unit, &target, at)?;
-        Ok(Some(match target {
+        Ok(Some(match target.into_owned() {
             Ty::Class(name) => name,
-            _ => target.descriptor(),
+            other => other.descriptor(),
         }))
     }
 
@@ -384,7 +391,7 @@ impl<'s> Body<'s, '_, '_> {
                 _ => Operand::plain(ty),
             };
             let storage = result.erased.as_ref().unwrap_or(&result.ty);
-            self.assignment_conversion(rhs, &result.ty, Some(storage))?;
+            self.assignment_conversion(rhs, &result.ty, storage)?;
             self.write(&place, storage, lhs.syntax(), keep)?;
             return Ok(if keep {
                 result
@@ -657,35 +664,48 @@ impl<'s> Body<'s, '_, '_> {
         expr: j::Expression<'s>,
         target: &Ty,
     ) -> Result<Ty> {
-        self.assignment_conversion(expr, target, Some(target))
+        self.assignment_conversion(expr, target, target)
     }
 
-    /// Inference uses the source target. The JVM destination can be a
-    /// field descriptor or, for `yield`, the expression's own erasure.
-    pub(super) fn assignment_conversion(
+    pub(super) fn assignment_compatible(
+        &mut self,
+        from: &Ty,
+        to: &Ty,
+        at: Node<'_>,
+    ) -> Result<bool> {
+        let converts = if matches!(from, Ty::Variable(..)) && !to.arguments().is_empty() {
+            self.variable_assignment(from, to, at)?
+        } else {
+            self.symbols.convertible(from, to, at)?
+        };
+        Ok(converts || self.secondary_assignment(from, to, at)?)
+    }
+
+    /// Inference uses the source target. Field stores use their JVM descriptor.
+    fn assignment_conversion(
         &mut self,
         expr: j::Expression<'s>,
         target: &Ty,
-        destination: Option<&Ty>,
+        destination: &Ty,
     ) -> Result<Ty> {
         let (operand, item) = self.deferred_operand(expr, Some(target))?;
         let at = expr.syntax();
-        self.retype(&operand, destination.unwrap_or(&operand.ty), at)?;
-        let ty = operand.ty;
-        let converts = if matches!(ty, Ty::Variable(..)) && !target.arguments().is_empty() {
-            self.variable_assignment(&ty, target, at)?
-        } else {
-            self.symbols.convertible(&ty, target, at)?
-        };
-        if converts {
+        self.retype(&operand, destination, at)?;
+        self.assign_value(operand.ty, item, target, at)
+    }
+
+    pub(super) fn assign_value(
+        &mut self,
+        ty: Ty,
+        item: Option<Immediate>,
+        target: &Ty,
+        at: Node<'_>,
+    ) -> Result<Ty> {
+        if self.assignment_compatible(&ty, target, at)? {
             if self.symbols.unchecked_conversion(&ty, target, at)? {
                 crate::diagnostic::lint::unchecked(self.class, self.symbols, at, &self.locals);
             }
             ty.adapt_item(item, target, &mut self.code);
-            return Ok(ty);
-        }
-        if self.secondary_assignment(&ty, target, at)? {
-            self.code.checkcast(target.class_name().at(at)?);
             return Ok(ty);
         }
         // JLS §5.2 allows representable integer constants to narrow before
@@ -1052,6 +1072,11 @@ impl<'s> Body<'s, '_, '_> {
         };
         if !self.symbols.hierarchy(name, at, |c| c.name == outer)? {
             return Err(error(at, "incompatible enclosing instance"));
+        }
+        if let j::ConstructorQualifier::Expression(expr) = q
+            && !crate::inner::needs_null_check(expr, &ty, &self.class.name)
+        {
+            return Ok(());
         }
         crate::inner::check_qualifier(&mut self.code);
         Ok(())
@@ -1490,7 +1515,7 @@ impl<'s> Body<'s, '_, '_> {
         Ok(())
     }
 
-    fn read_local(&mut self, i: usize, at: Node<'_>) -> Result<u16> {
+    pub(super) fn read_local(&mut self, i: usize, at: Node<'_>) -> Result<u16> {
         let l = &mut self.locals[i];
         l.read(at, self.guard_start.is_some_and(|start| l.slot < start))?;
         Ok(l.slot)
@@ -1630,11 +1655,13 @@ impl<'s> Body<'s, '_, '_> {
                 .0
             }
             (E::LambdaExpression(lambda), Some(target)) => {
-                self.nested_expression(at, |body| body.lambda(lambda, target, None))?;
+                self.nested_expression(at, |body| {
+                    body.lambda(lambda, target, FunctionalContext::default())
+                })?;
                 target.clone()
             }
             (E::MethodReferenceExpression(reference), Some(target)) => {
-                self.method_reference(reference, target)?;
+                self.method_reference(reference, target, None)?;
                 target.clone()
             }
             _ => return Ok((self.dynamic_operand(expr)?, None)),
@@ -1880,7 +1907,7 @@ impl<'s> Body<'s, '_, '_> {
         // JLS §15.12.2.6 gives Object.getClass its receiver's erased type.
         if method.member.name == "getClass" && method.owner == "java/lang/Object" {
             let erased = match receiver {
-                Receiver::Value(ty @ Ty::Array(_)) => Ty::parse(&ty.descriptor(), at)?,
+                Receiver::Value(ty @ Ty::Array(_)) => ty.erasure().into_owned(),
                 _ => Ty::Class(lookup.owner(at)?.to_owned()),
             };
             return Ok(Operand::plain(Ty::Applied(
@@ -1974,15 +2001,17 @@ impl<'s> Body<'s, '_, '_> {
         &mut self,
         arg: j::Expression<'s>,
         target: Ty,
-        formal: Option<&Ty>,
+        context: FunctionalContext<'_>,
     ) -> Result<(Ty, bool)> {
         use j::Expression as E;
         let (refined, unchecked) = match arg {
-            E::LambdaExpression(lambda) => self
-                .nested_expression(lambda.syntax(), |body| body.lambda(lambda, &target, formal))?,
-            E::MethodReferenceExpression(reference) => {
-                (self.method_reference(reference, &target)?, false)
-            }
+            E::LambdaExpression(lambda) => self.nested_expression(lambda.syntax(), |body| {
+                body.lambda(lambda, &target, context)
+            })?,
+            E::MethodReferenceExpression(reference) => (
+                self.method_reference(reference, &target, context.result)?,
+                false,
+            ),
             _ => {
                 self.expect(arg, &target)?;
                 (None, false)
@@ -2098,7 +2127,7 @@ impl<'s> Body<'s, '_, '_> {
             } else {
                 site
             };
-            let mut param = self
+            let (mut param, _) = self
                 .symbols
                 .contextual_parameter(owner, &candidate, slot, &params, site, at)?;
             if spread && slot + 1 == params.len() {

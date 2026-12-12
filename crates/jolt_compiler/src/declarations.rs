@@ -811,7 +811,7 @@ pub(super) enum Initializer<'s> {
         name: &'s str,
         ty: Ty,
         value: j::VariableInitializer<'s>,
-        declaration: Node<'s>,
+        position: jolt_syntax::TextSize,
         is_static: bool,
     },
     Block(j::Block<'s>, bool),
@@ -1302,10 +1302,12 @@ impl<'s> Declaration<'s> {
         };
         for var in field.declarators().at(at)?.elements().filter_map(item) {
             let ty = base.clone().array(dimensions(var.dimensions()), at)?;
-            let name = self.unit.text(var.name().at(at)?);
+            let token = var.name().at(at)?;
+            let name = self.unit.text(token);
+            let is_static = flags & a::STATIC != 0;
             if self
                 .field_sites
-                .insert(name, (var.syntax(), flags & a::STATIC != 0))
+                .insert(name, (var.syntax(), is_static))
                 .is_some()
             {
                 return Err(error(var.syntax(), format!("duplicate field {name}")));
@@ -1321,17 +1323,24 @@ impl<'s> Declaration<'s> {
                 exceptions: vec![],
             };
             if let Some(value) = var.initializer() {
+                // Gen.normalizeDefs uses vdef.pos (the name) for static
+                // fields and vdef.pos() (the declaration start) for instances.
+                let position = if is_static {
+                    token.text_range().start()
+                } else {
+                    at.text_range().start()
+                };
                 self.initializers.push(Initializer::Field {
-                    declaration: at,
+                    position,
                     name,
                     ty,
                     value,
-                    is_static: flags & a::STATIC != 0,
+                    is_static,
                 });
             } else if class.access & a::INTERFACE != 0 {
                 return Err(error(at, "missing initializer for interface field"));
             } else if flags & a::FINAL != 0 {
-                self.finals.push((name.into(), flags & a::STATIC != 0));
+                self.finals.push((name.into(), is_static));
             }
             class.fields.push(member);
         }

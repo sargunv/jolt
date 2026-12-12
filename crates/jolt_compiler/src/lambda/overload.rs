@@ -25,6 +25,7 @@ use shape::Shape;
 
 struct Choice {
     params: Vec<Ty>,
+    results: Vec<Option<usize>>,
     result: Ty,
     spread: bool,
     can_spread: bool,
@@ -37,7 +38,7 @@ impl Choice {
     /// a supplier or implicitly typed lambda elsewhere in the same invocation.
     fn targets(mut self) -> FunctionalTargets {
         let Some(sig) = self.generic.as_deref().filter(|_| !self.inputs.is_empty()) else {
-            return FunctionalTargets::new(self.params, self.generic);
+            return FunctionalTargets::new(self.params, self.generic, self.results);
         };
         for (i, param) in self.params.iter_mut().enumerate() {
             let Some(formal) = Symbols::functional_formal(sig, i) else {
@@ -45,7 +46,7 @@ impl Choice {
             };
             param.substitute_functional(&formal, Some(&self.inputs));
         }
-        FunctionalTargets::new(self.params, self.generic)
+        FunctionalTargets::new(self.params, self.generic, self.results)
     }
 }
 
@@ -103,6 +104,7 @@ impl Symbols<'_> {
             } else if params.len() != arity {
                 continue;
             }
+            let mut results = Vec::new();
             for i in 0..params.len() {
                 if expressions.get(i).is_some_and(|&e| {
                     functional_operand(e) || matches!(e, j::Expression::ClassLiteralExpression(_))
@@ -119,8 +121,13 @@ impl Symbols<'_> {
                     } else {
                         site
                     };
-                    params[i] =
+                    let (param, result_slot) =
                         self.contextual_parameter(owner, &method, i, &params, context, at)?;
+                    params[i] = param;
+                    if let Some(slot) = result_slot {
+                        results.resize(i + 1, None);
+                        results[i] = Some(slot);
+                    }
                 }
             }
             if spread {
@@ -138,6 +145,7 @@ impl Symbols<'_> {
             }
             choices.push(Choice {
                 params,
+                results,
                 result,
                 spread,
                 can_spread: varargs && !spread,

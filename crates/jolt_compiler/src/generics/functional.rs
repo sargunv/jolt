@@ -20,17 +20,36 @@ impl Signature<'_> {
     }
 }
 
+/// A return variable left open in a functional target (JLS §18.2.1).
+pub(super) struct OpenResult {
+    pub index: usize,
+    pub provisional: Ty,
+    /// Only an independent result can be bound before all operands are known.
+    pub independent: bool,
+}
+
+/// Information about a functional parameter before inference replaces
+/// method variables with their upper bounds. A fixed wildcard and an
+/// unresolved return variable can otherwise both look like ? extends Object.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FunctionalContext<'a> {
+    pub formal: Option<&'a Ty>,
+    /// Index of the result argument supplied by this operand alone.
+    pub result: Option<usize>,
+}
+
 /// Keep the selected overload fixed. A lambda result can still constrain
 /// inputs of later operands, e.g. `compose(x -> x.items(), s -> s.count())`.
 /// Walk each parameter once, without re-attributing any expression.
 pub(crate) struct FunctionalTargets {
     params: Vec<Ty>,
+    results: Vec<Option<usize>>,
     formals: Vec<Ty>,
     bindings: HashMap<String, Ty>,
 }
 
 impl FunctionalTargets {
-    pub(crate) fn new(params: Vec<Ty>, sig: Option<String>) -> Self {
+    pub(crate) fn new(params: Vec<Ty>, sig: Option<String>, results: Vec<Option<usize>>) -> Self {
         let mut formals = vec![];
         // A lone direct producer needs no propagation table. An exception
         // bound needs its formal to distinguish an inferred throws variable
@@ -59,15 +78,22 @@ impl FunctionalTargets {
         }
         Self {
             params,
+            results,
             formals,
             bindings: HashMap::new(),
         }
     }
 
-    pub(crate) fn target(&self, i: usize) -> (Ty, Option<&Ty>) {
+    pub(crate) fn target(&self, i: usize) -> (Ty, FunctionalContext<'_>) {
         let mut target = self.params[i].clone();
         self.apply(i, &mut target);
-        (target, self.formals.get(i))
+        (
+            target,
+            FunctionalContext {
+                formal: self.formals.get(i),
+                result: self.results.get(i).copied().flatten(),
+            },
+        )
     }
 
     fn apply(&self, i: usize, target: &mut Ty) {
@@ -175,10 +201,11 @@ impl Symbols<'_> {
     pub(super) fn functional_result(
         &mut self,
         parameter: &str,
+        inputs: &str,
         variables: &Variables<'_>,
         bindings: &HashMap<String, Ty>,
         at: Node<'_>,
-    ) -> Result<Option<(usize, Ty)>> {
+    ) -> Result<Option<OpenResult>> {
         if !parameter.starts_with('L') {
             return Ok(None);
         }
@@ -204,23 +231,27 @@ impl Symbols<'_> {
         };
         let later = reader.rest.split_once(')').at(at)?.0;
         let shared = |name: &str| later.contains(&format!("T{name};"));
-        if let Ty::Variable(name, bound) = result
-            && let Some(var) = name.strip_prefix("#inv:")
-            && (bound == "java/lang/Object" || shared(var))
-            && args.iter().filter(|arg| *arg == result).count() == 1
-        {
-            return Ok(Some((
-                index,
-                Ty::Extends(Box::new(Ty::Class(bound.clone()))),
-            )));
-        }
-        // An invariant nested result may fix its own implicit input.
-        // Keep the original contextual target if a later operand also
-        // consumes that nested variable and can impose an equality.
+        // Both Function<A,R> and Function<A,? extends R> can infer R
+        // from the boxed body result. Only a free variable can do so.
         let nested_result = match result {
             Ty::Extends(inner) => inner.as_ref(),
             other => other,
         };
+        if let Ty::Variable(name, bound) = nested_result
+            && let Some(var) = name.strip_prefix("#inv:")
+            && (bound == "java/lang/Object" || result == nested_result && shared(var))
+            && args.iter().filter(|arg| *arg == result).count() == 1
+        {
+            let operands = inputs.split_once(')').at(at)?.0;
+            return Ok(Some(OpenResult {
+                index,
+                provisional: Ty::Extends(Box::new(Ty::Class(bound.clone()))),
+                independent: operands.matches(&format!("T{var};")).nth(1).is_none(),
+            }));
+        }
+        // An invariant nested result may fix its own implicit input.
+        // Keep the original contextual target if a later operand also
+        // consumes that nested variable and can impose an equality.
         if let Ty::Applied(container, nested) = nested_result
             && let [Ty::Variable(name, bound)] = &nested[..]
             && bound == "java/lang/Object"
@@ -228,7 +259,11 @@ impl Symbols<'_> {
         {
             let slot = Ty::Extends(Box::new(Ty::Class(bound.clone())));
             let open = Ty::Applied(container.clone(), vec![slot]);
-            return Ok(Some((index, Ty::Extends(Box::new(open)))));
+            return Ok(Some(OpenResult {
+                index,
+                provisional: Ty::Extends(Box::new(open)),
+                independent: false,
+            }));
         }
         Ok(None)
     }
