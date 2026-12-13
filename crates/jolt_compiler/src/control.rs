@@ -233,6 +233,12 @@ struct Pending {
 }
 
 impl Control<'_> {
+    /// A failed expression may leave an unfinished switch on the yield
+    /// stack. Such a failure must propagate out of the enclosing method.
+    pub(super) fn switch_depth(&self) -> usize {
+        self.expressions.len()
+    }
+
     /// Attr.addBindings2Scope excludes patterns when a break can
     /// bypass their match through an immediately enclosing label.
     pub(super) fn breaks_enclosing_label(&self, mut statement: Node<'_>) -> bool {
@@ -1382,13 +1388,7 @@ impl<'s> Body<'s, '_, '_> {
         let param = clause.parameter().at(node)?;
         let is_final =
             crate::declarations::final_modifier(param.modifiers())? || alternatives.len() > 1;
-        let slot = self.declare(
-            self.class.unit.text(param.name().at(node)?),
-            ty,
-            is_final,
-            true,
-            node,
-        )?;
+        let slot = self.declare(param.name().at(node)?, ty, is_final, true, node)?;
         self.line(node);
         self.code.store(Kind::Ref, slot);
         let body = clause.body().at(node)?;

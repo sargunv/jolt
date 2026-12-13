@@ -1268,10 +1268,17 @@ impl<'s> Body<'s, '_, '_> {
             j::Expression::NameExpression(n) => {
                 let name = self.class.unit.text(n.identifier().at(at)?);
                 if let Some(i) = self.locals.iter().rposition(|l| l.name == name) {
+                    self.locals[i].check_inferred()?;
                     // TransPatterns.visitIdent replaces a reference to a
                     // binding with an identifier at the original use. A
                     // preserved binding can be used after its statement.
-                    if self.locals[i].role == LocalRole::InstanceofBinding {
+                    if matches!(
+                        self.locals[i].role,
+                        LocalRole::Pattern {
+                            instanceof: true,
+                            ..
+                        }
+                    ) {
                         self.pattern_position(at.text_range().start());
                     }
                     return Ok(Place::Local(i));
@@ -1360,20 +1367,7 @@ impl<'s> Body<'s, '_, '_> {
             (field.ok_or_else(missing)?, receiver)
         };
         self.deprecated_member(&member, at);
-        // Enum constants precede static field initialization. Constructors
-        // and instance initializers may only access constant variables here.
-        if self.class.header.flags & access::ENUM != 0
-            && (member.owner == self.class.name
-                || self.class.anonymous.is_some() && member.owner == self.class.parent)
-            && member.member.access & access::STATIC != 0
-            && member.member.constant.is_none()
-            && (self.method.member.name == "<init>" || self.initializing == Some(false))
-        {
-            return Err(error(
-                at,
-                "enum initialization cannot reference a non-constant static field",
-            ));
-        }
+        self.check_init(&member, at);
         self.prepare_receiver(receiver, &member, at)?;
         let implicit;
         let source =
@@ -1528,19 +1522,6 @@ impl<'s> Body<'s, '_, '_> {
             }
             Place::Field(r, _, link, _) => {
                 let is_static = r.member.access & access::STATIC != 0;
-                if r.member.access & access::ENUM != 0
-                    && r.owner == self.class.name
-                    && self.class.forward_read(&r.member.name, at, true)
-                    && self.method.member.name == "<clinit>"
-                {
-                    return Err(error(at, "enum constant is not initialized"));
-                }
-                if let Some(static_init) = self.initializing
-                    && j::NameExpression::cast(at).is_some()
-                    && self.class.forward_read(&r.member.name, at, static_init)
-                {
-                    return Err(error(at, "illegal forward reference"));
-                }
                 if r.owner == self.class.name
                     && r.member.access & access::FINAL != 0
                     && self_reference(at)

@@ -162,7 +162,7 @@ impl<'s> Body<'s, '_, '_> {
                     TypeTarget::Resource(self.next_slot),
                 )?;
                 self.code.annotate(annotations);
-                let name = self.class.unit.text(v.name().at(at)?);
+                let token = v.name().at(at)?;
                 let init = v.initializer().at(at)?;
                 let expr = j::Expression::cast(init.value().at(at)?.syntax()).at(at)?;
                 let nullable = !matches!(
@@ -171,13 +171,13 @@ impl<'s> Body<'s, '_, '_> {
                 );
                 let (ty, slot) = if let Some(source) = source {
                     let ty = self.symbols.ty(self.class.unit, source)?;
-                    let slot = self.declare(name, ty.clone(), true, false, at)?;
+                    let slot = self.declare(token, ty.clone(), true, false, at)?;
                     self.locals.last_mut().at(at)?.blank = false;
                     self.initializer(init, &ty)?;
                     self.locals.last_mut().at(at)?.assigned = Assignment::Always;
                     (ty, slot)
                 } else {
-                    self.inferred_local(name, expr, true, at)?
+                    self.inferred_local(token, expr, true, at)?
                 };
                 (ty, slot, nullable)
             }

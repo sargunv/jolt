@@ -29,6 +29,7 @@
 pub(super) mod access;
 pub(super) mod applicability;
 pub(super) mod cycles;
+mod initialization;
 pub(super) mod lint;
 mod modifier_lists;
 mod parse;
@@ -259,11 +260,7 @@ pub(super) fn ambiguous(
             "reference to {name} is ambiguous between {} in {} and {} in {}",
             first.symbol, first.owner, second.symbol, second.owner
         ),
-        detail: Some(Box::new(Detail::Ambiguous {
-            name: name.into(),
-            first,
-            second,
-        })),
+        detail: Some(Box::new(Detail::Ambiguous(name.into(), first, second))),
     }
 }
 
@@ -321,12 +318,9 @@ pub(super) enum Detail {
         required: Ty,
     },
     Problem(Fragment),
-    Ambiguous {
-        name: String,
-        first: AmbiguousSymbol,
-        second: AmbiguousSymbol,
-    },
+    Ambiguous(String, AmbiguousSymbol, AmbiguousSymbol),
     RecursiveConstructor,
+    MatchBinding,
     CyclicInheritance(String),
     CyclicAnnotation(String),
     Annotation(AnnotationIssue),
@@ -355,9 +349,11 @@ pub(super) enum Detail {
         left: String,
         right: String,
     },
-    DuplicateLocal {
+    Initialization(initialization::Issue),
+    Clash(crate::unique::Clash),
+    LocalInference {
         name: String,
-        method: String,
+        reason: &'static str,
     },
     InvalidSafeVarargs {
         method: String,
@@ -626,11 +622,9 @@ impl fmt::Display for Detail {
             Self::IncompatibleThrownTypes(types) => {
                 write!(f, "compiler.err.incompatible.thrown.types.in.mref: {types}")
             }
-            Self::Ambiguous {
-                name,
-                first,
-                second,
-            } => write!(f, "compiler.err.ref.ambiguous: {name}, {first}, {second}"),
+            Self::Ambiguous(name, first, second) => {
+                write!(f, "compiler.err.ref.ambiguous: {name}, {first}, {second}")
+            }
             Self::MissingImplementation {
                 class,
                 method,
@@ -648,6 +642,7 @@ impl fmt::Display for Detail {
                 write!(f, "argument {} requires {required}", index + 1)
             }
             Self::RecursiveConstructor => f.write_str("compiler.err.recursive.ctor.invocation"),
+            Self::MatchBinding => f.write_str("compiler.err.match.binding.exists"),
             Self::Annotation(issue) => issue.fmt(f),
             Self::CyclicAnnotation(name) => {
                 write!(f, "compiler.err.cyclic.annotation.element: {name}")
@@ -668,9 +663,11 @@ impl fmt::Display for Detail {
                 f,
                 "compiler.err.operator.cant.be.applied.1: {op}, {left}, {right}"
             ),
-            Self::DuplicateLocal { name, method } => write!(
+            Self::Initialization(issue) => issue.fmt(f),
+            Self::Clash(issue) => issue.fmt(f),
+            Self::LocalInference { name, reason } => write!(
                 f,
-                "compiler.err.already.defined: kindname.variable, {name}, kindname.method, {method}"
+                "compiler.err.cant.infer.local.var.type: {name}, (compiler.misc.local.{reason})"
             ),
             Self::Problem(fragment) => write!(f, "compiler.err.prob.found.req: {fragment}"),
             Self::InvalidSafeVarargs { method, variadic } => write_varargs(f, method, *variadic),

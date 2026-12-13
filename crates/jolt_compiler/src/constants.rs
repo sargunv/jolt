@@ -125,7 +125,6 @@ struct Eval<'a, 'p> {
 struct Scope<'a> {
     initializer: Option<bool>,
     class: &'a Declaration<'a>,
-    index: Option<usize>,
     is_static: bool,
 }
 
@@ -255,7 +254,6 @@ pub(super) fn annotation(
     let scope = Scope {
         initializer: None,
         class,
-        index: None,
         is_static: true,
     };
     let mut eval = Eval {
@@ -326,7 +324,6 @@ pub(super) fn immediate(body: &mut Body<'_, '_, '_>, expr: E<'_>) -> Result<Opti
     let scope = Scope {
         initializer: body.initializing,
         class: body.class,
-        index: None,
         // An instance constant still denotes a forbidden receiver when
         // read before the constructor invocation (JLS §8.8.7.1).
         is_static: body.is_static() || body.early_receiver(),
@@ -404,11 +401,11 @@ impl Eval<'_, '_> {
             )));
             return None;
         }
+        let is_static = self.symbols.source[owner].fields[index].access & access::STATIC != 0;
         let scope = Scope {
-            initializer: None,
+            initializer: Some(is_static),
             class,
-            index: Some(index),
-            is_static: self.symbols.source[owner].fields[index].access & access::STATIC != 0,
+            is_static,
         };
         // A recursive field dependency has a separate initializer and
         // never contributes its own dependencies to the caller.
@@ -441,11 +438,14 @@ impl Eval<'_, '_> {
                     let c = &scope.class.captures[index];
                     return Some((c.ty.clone(), c.constant.clone()?));
                 }
-                if scope
-                    .initializer
-                    .is_some_and(|mode| scope.class.forward_read(name, at, mode))
+                if let Some(mode) = scope.initializer
+                    && let Some(issue) = scope.class.initializer_read(name, at, mode)
                 {
-                    // The ordinary read path diagnoses this simple name.
+                    // Field completion only determines whether the initializer
+                    // folds. During Attr, a case label may have no later read.
+                    if self.pending.is_empty() {
+                        self.symbols.log.at(scope.class.unit.source, issue.at(at));
+                    }
                     return None;
                 }
                 self.simple_constant(scope, name, at, depth)
@@ -604,22 +604,9 @@ impl Eval<'_, '_> {
         depth: usize,
     ) -> Option<Value> {
         let owner = scope.class.name.as_str();
-        if let Some(index) = scope.index
-            && let Some(field) = self.pending.get(owner).and_then(|map| map.get(name))
-        {
+        if let Some(field) = self.pending.get(owner).and_then(|map| map.get(name)) {
             let fields = &self.symbols.source[&scope.class.name].fields;
             let target = &fields[field.index];
-            if (fields[index].access ^ target.access) & access::STATIC == 0 && field.index >= index
-            {
-                self.failure = Some(
-                    scope
-                        .class
-                        .unit
-                        .source
-                        .diagnostic(error(at, "illegal forward reference")),
-                );
-                return None;
-            }
             if target.access & access::STATIC == 0 && scope.is_static {
                 return None;
             }

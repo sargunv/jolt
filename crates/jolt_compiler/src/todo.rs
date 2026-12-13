@@ -98,8 +98,10 @@ fn emit(nests: &[Nest<'_, '_>], symbols: &mut Symbols<'_>, generate: bool) -> Ve
             if class.cyclic {
                 continue;
             }
-            if let Some(e) = &class.attr_error {
-                symbols.log.at(source, (**e).clone());
+            if !class.attr_errors.is_empty() {
+                for issue in &class.attr_errors {
+                    symbols.log.at(source, issue.clone());
+                }
                 continue;
             }
             match class.lower(symbols) {

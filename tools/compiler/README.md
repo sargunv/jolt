@@ -22,28 +22,30 @@ mise run compiler:parity --suite clients
 
 The default CI suite includes the `parity()` cases in `parity_cases.py` and the
 full `core` suite. It checks multiple errors, warning suppression, unchecked
-notes, diagnostic limits and partial output. The `modifiers-*` cases check
-parser errors, implicit member flags, the order of conflicting modifier pairs,
-method bodies and deferred `strictfp` warnings. The `assignment-*` cases check
-definite assignment of locals and fields, constructor exits, loops, and the
-order and positions of errors in lambdas, inner classes, guards and resources.
-The `receiver-*` cases check static and enclosing instances, constructor
-prologues, captured locals and the signatures of selected overloads. The
-`static-type-*` cases cover shadowing, inaccessible type parameters and member
-types. In the local suite, `flow-alive-*` checks unreachable statements,
-recovery at control-flow joins, resource finality and error ordering. The
-`checked-*` cases cover pending exceptions, unreachable catches, precise
-rethrow, implicit resource closes, constructor calls and generic method
-references. The `access-*` cases cover visibility through qualified names,
-overload selection with inaccessible varargs types and sealed class permits. The
-`constructor-delegation-*` cases check which call javac identifies when
-constructors form a cycle, including multiple cycles in the same class. The
-`ambiguity-*` cases check the order of competing declarations, the signatures
-and owners printed for them, and further errors after resolution. They include
-positive cases where a later candidate wins or two imports refer to the same
-member. The `apply-*` cases check rejected overloads, argument conversions,
-varargs, explicit type arguments, receiver and enclosing types, and the
-positions of deferred lambdas. Valid calls check which overload wins when
+notes, diagnostic limits and partial output. The `entry-*` cases cover duplicate
+declarations, generic constructors with reordered bounds, raw overrides, field
+initialization, local scope and recovery after a name clash. The `modifiers-*`
+cases check parser errors, implicit member flags, the order of conflicting
+modifier pairs, method bodies and deferred `strictfp` warnings. The
+`assignment-*` cases check definite assignment of locals and fields, constructor
+exits, loops, and the order and positions of errors in lambdas, inner classes,
+guards and resources. The `receiver-*` cases check static and enclosing
+instances, constructor prologues, captured locals and the signatures of selected
+overloads. The `static-type-*` cases cover shadowing, inaccessible type
+parameters and member types. In the local suite, `flow-alive-*` checks
+unreachable statements, recovery at control-flow joins, resource finality and
+error ordering. The `checked-*` cases cover pending exceptions, unreachable
+catches, precise rethrow, implicit resource closes, constructor calls and
+generic method references. The `access-*` cases cover visibility through
+qualified names, overload selection with inaccessible varargs types and sealed
+class permits. The `constructor-delegation-*` cases check which call javac
+identifies when constructors form a cycle, including multiple cycles in the same
+class. The `ambiguity-*` cases check the order of competing declarations, the
+signatures and owners printed for them, and further errors after resolution.
+They include positive cases where a later candidate wins or two imports refer to
+the same member. The `apply-*` cases check rejected overloads, argument
+conversions, varargs, explicit type arguments, receiver and enclosing types, and
+the positions of deferred lambdas. Valid calls check which overload wins when
 explicit type arguments rule out a candidate. The `conversion-*` cases cover
 casts, wildcard captures and lambda returns. The `diamond-*` cases check
 constructor overloads with inferred and explicit class arguments, wildcard

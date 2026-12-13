@@ -3812,7 +3812,158 @@ def declaration_modifiers():
         )
 
 
+def declaration_entry():
+    # Check.checkUnique reports the first declaration, including its original
+    # type parameter names. A method marked CLASH cannot hide that declaration.
+    for name, error, source in (
+        (
+            "namespaces",
+            None,
+            """class Entry {
+    int x;
+    class x {}
+    void x(int x) {}
+    void x(String x) {}
+    <T> T id(T x) { return x; }
+    int id(int x) { return x; }
+}""",
+        ),
+        (
+            "members",
+            "already.defined",
+            """package p;
+class Entry {
+    int a, a;
+    Entry(int i, Object i) {}
+    Entry(int i, Object j) {}
+    void test(String... args) {}
+    void test(String[] args) {}
+}""",
+        ),
+        (
+            "erasure",
+            "name.clash.same.erasure",
+            """class Entry<X, Y, Z> {
+    void f(X x) {}
+    void f(Y y) {}
+    void f(Z z) {}
+    <T> void g(T x) {}
+    <U> void g(U y) {}
+    void g(Object z) {}
+}""",
+        ),
+        (
+            "parameters",
+            "already.defined",
+            """class Entry<T, T> {
+    interface Nested<U, U> {}
+    <V, V> void method(int a, int a) {}
+    void test() { class Local<W, W> {} }
+}""",
+        ),
+        (
+            "nested",
+            "already.defined",
+            """package p;
+class Entry {
+    class A { class A {} }
+    interface B {}
+    record B(int i) {}
+    class C { class Entry {} }
+}""",
+        ),
+        (
+            "local",
+            "already.defined",
+            """class Entry {
+    void f(String... args) {
+        Runnable body = () -> { int args = 0; };
+    }
+}""",
+        ),
+        (
+            "self",
+            "cant.infer.local.var.type",
+            """class Entry {
+    int x;
+    void f() { var x = x; }
+}""",
+        ),
+        (
+            "fields",
+            "illegal.forward.ref",
+            """class Entry {
+    int x = y;
+    int y = y;
+    static int a = b;
+    static int b = b;
+}""",
+        ),
+        (
+            "constructor-bounds",
+            "already.defined",
+            """interface A {}
+interface B {}
+class Entry {
+    <T extends A & B> Entry(T x) {}
+    <U extends B & A> Entry(U y) {}
+}""",
+        ),
+        (
+            "override-raw",
+            "name.clash.same.erasure.no.override",
+            """import java.util.List;
+class Parent { void f(List x) {} }
+class Entry extends Parent { void f(List<String> y) {} }""",
+        ),
+        (
+            "override-migration",
+            None,
+            """import java.util.List;
+class Parent<T> { void f(List<T> x) {} }
+class Entry extends Parent<String> { @Override void f(List y) {} }""",
+        ),
+        (
+            "enum",
+            "already.defined",
+            """enum Entry {
+    A, B;
+    static int A;
+    static Entry[] values() { return null; }
+    static Entry valueOf(String s) { return A; }
+}""",
+        ),
+        (
+            "record",
+            "already.defined",
+            "record Entry(int x, String x) {}",
+        ),
+        (
+            "update",
+            "illegal.forward.ref",
+            """class Entry {
+    int x = (y)++;
+    int y = 1;
+    static int a = ++(a);
+    static int b = (b) *= 2;
+}""",
+        ),
+        (
+            "qualified",
+            None,
+            """class Entry {
+    int x = this.y;
+    int y = 3;
+    static int a = Entry.b;
+    static int b = 4;
+}""",
+        ),
+    ):
+        yield Case("entry-" + name, {"Entry.java": source + "\n"}, None, error)
+
+
 def parity(*, include_shared=True):
+    yield from declaration_entry()
     yield from declaration_modifiers()
     yield from pattern_dispatch()
     yield from static_types()

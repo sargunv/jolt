@@ -572,9 +572,9 @@ impl<'s> Body<'s, '_, '_> {
                 retest.then_some(next),
             )?;
         } else {
-            let id = self.class.unit.text(p.name().at(at)?);
+            let token = p.name().at(at)?;
             self.local_modifiers(p.modifiers())?;
-            self.check_local_name(id, at)?;
+            let id = self.check_local_name(token);
             if id != "_" && (multiple || binding == Binding::Forbidden) {
                 return Err(error(at, "cannot fall through into a pattern binding"));
             }

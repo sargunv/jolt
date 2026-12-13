@@ -115,10 +115,10 @@ impl<'s> Body<'s, '_, '_> {
 
     fn declare_pattern(&mut self, pattern: j::TypePattern<'s>, ty: Ty) -> Result<Option<u16>> {
         let at = pattern.syntax();
-        let id = self.class.unit.text(pattern.name().at(at)?);
+        let token = pattern.name().at(at)?;
         let is_final = self.local_modifiers(pattern.modifiers())?;
-        (id != "_")
-            .then(|| self.declare(id, ty, is_final, true, at))
+        (self.class.unit.text(token) != "_")
+            .then(|| self.declare(token, ty, is_final, true, at))
             .transpose()
     }
 

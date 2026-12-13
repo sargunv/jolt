@@ -207,13 +207,18 @@ readability and exports.
    each invalid field declarator at its name and keeps the permitted flags so
    attribution can check the body and issue deferred warnings. For a method,
    member entry checks type parameters, formal parameters, return type, receiver
-   and thrown types in that order. An inaccessible type parameter still hides a
-   class with the same name. After reporting the error, member entry can use
-   `Object` as a temporary erasure to check the remaining declarations. The
-   compiler merges the results in source order before checking bounds or
-   resolving meta-annotations. A cycle in the source hierarchy breaks the
-   invalid inheritance edges so the compiler can continue checking independent
-   types. Source and binary symbols share the same member representation.
+   and thrown types in that order. A per-class index checks erased parameter
+   lists and generic signatures with type variables renamed by position. This
+   also detects generic constructors whose bounds have different orders and
+   different first erasures. A method with a varargs or erasure clash stays
+   visible to overload resolution. Later declarations still compare against the
+   first method. An inaccessible type parameter still hides a class with the
+   same name. After reporting the error, member entry can use `Object` as a
+   temporary erasure to check the remaining declarations. The compiler merges
+   the results in source order before checking bounds or resolving
+   meta-annotations. A cycle in the source hierarchy breaks the invalid
+   inheritance edges so the compiler can continue checking independent types.
+   Source and binary symbols share the same member representation.
    `jolt_classpath` looks up platform types in the JDK runtime image or JMODs,
    then searches class directories and JARs in order. Workers share a loader
    that caches hits and misses. Each worker keeps local references to the binary
@@ -225,15 +230,20 @@ readability and exports.
    name, the compiler checks hiding, access and ambiguity along each inheritance
    path. Create a fresh classpath after changing a dependency.
 3. **Check declarations.** Workers use the completed signatures to check
-   inherited methods and overrides in parallel. Each declaration retains an
-   attribution failure until its top-level type reaches the compiler queue. The
-   compiler resolves declaration annotations after evaluating constant fields.
-   It groups repeated uses by annotation type, checks the container and reports
-   duplicate and missing element values. It checks initializer annotations when
-   the enclosing class reaches attribution. A failed constant-folding attempt
-   cannot publish errors from an annotated cast ahead of that class. Bridges and
-   the class writer share the resulting metadata. Type annotations on signatures
-   carry a target and a path to the annotated part of the type, such as an array
+   inherited methods and overrides in parallel. Migration overrides can erase
+   the entire inherited parameter list after substituting the receiver's type
+   arguments. Each declaration retains its attribution errors until its
+   top-level type reaches the compiler queue. The compiler resolves declaration
+   annotations after evaluating constant fields. It groups repeated uses by
+   annotation type, checks the container and reports duplicate and missing
+   element values. It checks initializer annotations when the enclosing class
+   reaches attribution. Constant folding and field reads use the same declarator
+   positions for self-references and forward references. A simple assignment can
+   write a later field. Updates and compound assignments read it, even when the
+   field name is parenthesized. A failed constant-folding attempt cannot publish
+   errors from an annotated cast ahead of that class. Bridges and the class
+   writer share the resulting metadata. Type annotations on signatures carry a
+   target and a path to the annotated part of the type, such as an array
    component or a wildcard bound. The compiler records annotations on the
    superclass and interfaces before those on type parameters and bounds. For a
    method, it visits the return type, type parameters, bounds and throws clause

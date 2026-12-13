@@ -587,6 +587,16 @@ impl<'s> Body<'s, '_, '_> {
                 continue;
             }
             if let Some(local) = self.locals.iter_mut().find(|l| l.name == name) {
+                if let Err(mut failure) = local.check_inferred() {
+                    // TreeInfo.positionFor falls back to the enclosing class
+                    // when the variable belongs to an outer declaration.
+                    if let Some(owner) = std::iter::successors(site.parent(), |n| n.parent())
+                        .find_map(j::ClassBody::cast)
+                    {
+                        failure.offset = owner.syntax().text_range().start();
+                    }
+                    return Err(failure);
+                }
                 direct.push((
                     site.text_range().start(),
                     Capture {

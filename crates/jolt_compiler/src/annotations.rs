@@ -277,11 +277,13 @@ pub(super) fn enter(d: &mut Declaration<'_>, symbols: &mut Symbols<'_>) -> Resul
         return Ok(());
     }
     let mut metadata = declaration_metadata(d, symbols)?;
-    if d.attr_error.is_none() {
-        d.attr_error = check_class(d, &metadata, symbols).err().map(Box::new);
+    if d.attr_errors.is_empty()
+        && let Err(error) = check_class(d, &metadata, symbols)
+    {
+        d.attr_errors.push(error);
     }
     for m in &d.methods {
-        if (j::AnnotationElementDeclaration::cast(m.node).is_some() && d.attr_error.is_none())
+        if (j::AnnotationElementDeclaration::cast(m.node).is_some() && d.attr_errors.is_empty())
             || ((annotated.contains(&m.node.id())
                 || doc && m.node.first_token().is_some_and(j::has_deprecated_tag))
                 && (j::MethodDeclaration::cast(m.node).is_some()
@@ -1063,7 +1065,7 @@ impl Uses<'_, '_, '_> {
 
 pub(super) fn defer_cycles(classes: &mut [Declaration<'_>]) {
     for (index, e) in cycles(classes) {
-        classes[index].attr_error.get_or_insert_with(|| Box::new(e));
+        classes[index].attr_errors.push(e);
     }
 }
 

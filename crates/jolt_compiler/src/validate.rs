@@ -53,17 +53,18 @@ pub(super) fn key(method: &Member) -> (&str, &str) {
     )
 }
 
-fn has_override(node: Node<'_>) -> bool {
+fn override_annotation(node: Node<'_>) -> Option<Node<'_>> {
     j::MethodDeclaration::cast(node)
         .and_then(j::MethodDeclaration::modifiers)
         .into_iter()
         .flat_map(j::ModifierList::items)
-        .any(|item| {
+        .find_map(|item| {
             let j::ModifierElement::Annotation(ann) = item else {
-                return false;
+                return None;
             };
             ann.name()
                 .is_some_and(|n| matches!(qualified(n).as_str(), "Override" | "java/lang/Override"))
+                .then(|| ann.syntax())
         })
 }
 
@@ -408,22 +409,115 @@ impl Inherited {
     }
 
     fn matches(&self, method: &crate::declarations::Method<'_>) -> bool {
-        if self.member.name != method.member.name || self.member.access & a::BRIDGE != 0 {
-            return false;
-        }
         // A reordering of interface bounds changes the JVM erasure
         // without changing the generic method signature (JLS §8.4.4).
-        if let (Some(parent), Some(child)) = (&self.generic_key, method.generic_key.as_deref()) {
-            return parent == child;
+        if let Some(child) = method.generic_key.as_deref() {
+            return self.generic_key.as_deref() == Some(child);
         }
+        // Types.isSubSignature (JLS §8.4.2) allows migration by erasing the
+        // entire inherited signature. A mix of exact and raw parameters
+        // cannot override, nor can a parameterized child replace a raw one.
         let Some((params, _)) = &self.specialized else {
-            return key(&self.member) == key(&method.member);
+            return key(&self.member) == key(&method.member)
+                && method.params.iter().all(|(_, ty, _)| erased_parameter(ty));
         };
+        let mut pairs = params.iter().zip(&method.params);
         params.len() == method.params.len()
-            && params.iter().zip(&method.params).all(|(a, (_, b, _))| {
-                same_parameter(a, b)
-                    || (b.signature() == b.descriptor() && a.descriptor() == b.descriptor())
-            })
+            && (pairs.clone().all(|(a, (_, b, _))| same_parameter(a, b))
+                || pairs.all(|(a, (_, b, _))| a.erasure().as_ref() == b))
+    }
+
+    /// For a non-generic implementation of a generic method, substitute
+    /// the receiver before erasing method variables. In `Parent<String>`,
+    /// `Parent<T>.<V>f(T, V)` erases to `f(String, Object)` at the subclass.
+    fn subsignature(
+        &self,
+        class: &str,
+        method: &crate::declarations::Method<'_>,
+        symbols: &mut Symbols<'_>,
+    ) -> Result<bool> {
+        if self.member.name != method.member.name || self.member.access & a::BRIDGE != 0 {
+            return Ok(false);
+        }
+        if self.generic_key.is_none() || method.generic_key.is_some() || method.params.is_empty() {
+            return Ok(self.matches(method));
+        }
+        let site = symbols.implicit_type(class);
+        let receiver = symbols
+            .supertype(&site, &self.owner, method.node)?
+            .at(method.node)?;
+        let (params, _) = symbols.member_signature(&receiver, &self.member, method.node)?;
+        Ok(params.len() == method.params.len()
+            && params
+                .iter()
+                .zip(&method.params)
+                .all(|(a, (_, b, _))| a.erasure().as_ref() == b))
+    }
+
+    /// Check.checkOverrideClashes reports parameters as seen by the subclass.
+    /// Check.checkHideClashes reports the two declared method symbols.
+    fn clash(
+        &self,
+        class: &str,
+        method: &crate::declarations::Method<'_>,
+        symbols: &mut Symbols<'_>,
+    ) -> crate::Error {
+        use crate::{
+            diagnostic::{Detail, symbol},
+            unique::Clash,
+        };
+
+        let at = method.node;
+        let issue = if method.member.access & a::STATIC != 0 {
+            let (name, owner) = symbol::source_member_symbol(class, &method.member, at, symbols);
+            let (inherited, parent) = symbol::member_symbol(&self.owner, &self.member, at, symbols);
+            Clash::NoHide(name, owner, inherited, parent)
+        } else {
+            let receiver = symbols.implicit_type(class);
+            let params = symbols
+                .diagnostic_member_parameters(
+                    class,
+                    generics::Inference {
+                        receiver: receiver.arguments(),
+                        enclosing: receiver.enclosing_type(),
+                        ..Default::default()
+                    },
+                    &crate::symbols::Resolved {
+                        recovered: false,
+                        owner: self.owner.clone(),
+                        member: self.member.clone(),
+                        interface: self.interface,
+                    },
+                    at,
+                )
+                .unwrap_or_default();
+            let mut printer = symbol::TypePrinter::default();
+            let mut render = |ty: &Ty| {
+                printer
+                    .ty(ty, at, symbols)
+                    .unwrap_or_else(|_| ty.to_string())
+            };
+            let child = method
+                .params
+                .iter()
+                .map(|(_, ty, _)| render(ty))
+                .collect::<Vec<_>>()
+                .join(",");
+            let parent = params.iter().map(render).collect::<Vec<_>>().join(",");
+            Clash::NoOverride(
+                method.member.name.clone(),
+                child,
+                symbol::class_name(class, at, symbols),
+                parent,
+                symbol::class_name(&self.owner, at, symbols),
+            )
+        };
+        let mut failure = error(at, "method clashes with an inherited method after erasure")
+            .with_detail(Detail::Clash(issue));
+        if let Some(name) = j::MethodDeclaration::cast(at).and_then(j::MethodDeclaration::name) {
+            failure.offset = name.text_range().start();
+        }
+        failure
     }
 }
 
@@ -588,13 +682,15 @@ pub(super) fn same_parameters(a: &[Ty], b: &[Ty]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_parameter(x, y))
 }
 
+fn erased_parameter(mut ty: &Ty) -> bool {
+    while let Ty::Array(component) = ty {
+        ty = component;
+    }
+    ty.kind() != Kind::Ref || matches!(ty, Ty::Class(_))
+}
+
 pub(super) fn erased_parameters(params: &[Ty]) -> bool {
-    params.iter().all(|mut t| {
-        while let Ty::Array(component) = t {
-            t = component;
-        }
-        t.kind() != Kind::Ref || matches!(t, Ty::Class(_))
-    })
+    params.iter().all(erased_parameter)
 }
 
 /// The erased descriptor alone cannot distinguish `List<String>` from
@@ -905,7 +1001,7 @@ impl Declaration<'_> {
             return Ok(());
         }
         let mut instantiated = HashMap::new();
-        for parent in parents
+        'parents: for parent in parents
             .iter()
             .filter(|p| !p.interface && p.member.access & a::BRIDGE == 0)
         {
@@ -920,13 +1016,15 @@ impl Declaration<'_> {
             let Some(other) = instantiated.insert((name, params), parent) else {
                 continue;
             };
-            if (name, desc) == key(&other.member)
-                || self
-                    .methods
-                    .iter()
-                    .any(|m| parent.matches(m) && other.matches(m))
-            {
+            if (name, desc) == key(&other.member) {
                 continue;
+            }
+            for m in &self.methods {
+                if parent.subsignature(&self.name, m, symbols)?
+                    && other.subsignature(&self.name, m, symbols)?
+                {
+                    continue 'parents;
+                }
             }
             if parent.owner != other.owner {
                 // The nearer declaration may already have overridden this
@@ -1045,6 +1143,34 @@ impl Declaration<'_> {
         Ok(())
     }
 
+    fn bridge_clash(
+        &self,
+        inherited: &Member,
+        method: &crate::declarations::Method<'_>,
+        parents: &[Inherited],
+        symbols: &mut Symbols<'_>,
+    ) -> Result<bool> {
+        if self
+            .methods
+            .iter()
+            .any(|other| key(&other.member) == key(inherited))
+        {
+            return Ok(true);
+        }
+        for parent in parents {
+            // A binary superclass may already forward the erased signature
+            // via a compiler-generated bridge.
+            if !parent.interface
+                && parent.member.access & a::BRIDGE == 0
+                && key(&parent.member) == key(inherited)
+                && !parent.subsignature(&self.name, method, symbols)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn check_overrides(
         &mut self,
         parents: &[Inherited],
@@ -1067,25 +1193,12 @@ impl Declaration<'_> {
                 .filter(|p| p.member.name == m.member.name && p.member.access & a::BRIDGE == 0)
             {
                 let inherited = &parent.member;
-                if !parent.matches(m) {
+                if !parent.subsignature(&self.name, m, symbols)? {
                     if key(inherited) == key(&m.member) {
-                        return Err(error(
-                            m.node,
-                            "method clashes with an inherited method after erasure",
-                        ));
+                        let clash = parent.clash(&self.name, m, symbols);
+                        self.attr_errors.push(clash);
                     }
                     continue;
-                }
-                if m.generic_key.is_some()
-                    && !inherited
-                        .signature
-                        .as_deref()
-                        .is_some_and(|sig| sig.starts_with('<'))
-                {
-                    return Err(error(
-                        m.node,
-                        "generic method cannot override a non-generic method",
-                    ));
                 }
                 check_override(inherited, &m.member, symbols, m.node)?;
                 // A direct declaration, even an abstract one, supersedes
@@ -1098,18 +1211,7 @@ impl Declaration<'_> {
                 if inherited.descriptor != m.member.descriptor
                     && inherited.access & a::STATIC == 0
                     && key(inherited) != key(&m.member)
-                    && (self
-                        .methods
-                        .iter()
-                        .any(|other| key(&other.member) == key(inherited))
-                        || parents.iter().any(|p| {
-                            // A binary superclass may already forward the
-                            // erased signature via a compiler-generated bridge.
-                            !p.interface
-                                && p.member.access & a::BRIDGE == 0
-                                && key(&p.member) == key(inherited)
-                                && !p.matches(m)
-                        }))
+                    && self.bridge_clash(inherited, m, parents, symbols)?
                 {
                     return Err(error(
                         m.node,
@@ -1128,7 +1230,6 @@ impl Declaration<'_> {
             // Anonymous diamond treats every non-private method as if
             // it carried @Override (JLS §15.9.5).
             if (!overrides || m.member.access & a::STATIC != 0)
-                && (has_override(m.node) || (diamond && m.member.access & a::PRIVATE == 0))
                 // An explicitly declared record accessor may carry @Override
                 // without a supertype declaring it (JLS §9.6.4.4).
                 && !(m.member.descriptor.starts_with("()")
@@ -1136,7 +1237,18 @@ impl Declaration<'_> {
                         components.iter().any(|c| c.name == m.member.name)
                     }))
             {
-                return Err(error(m.node, "method does not override a supertype method"));
+                if let Some(annotation) = override_annotation(m.node) {
+                    let issue = crate::unique::Clash::Override {
+                        order: crate::diagnostic::lint::use_position(m.node),
+                        is_static: m.member.access & a::STATIC != 0,
+                    };
+                    self.attr_errors.push(
+                        error(annotation, "method does not override a supertype method")
+                            .with_detail(crate::diagnostic::Detail::Clash(issue)),
+                    );
+                } else if diamond && m.member.access & a::PRIVATE == 0 {
+                    return Err(error(m.node, "method does not override a supertype method"));
+                }
             }
             if m.member.access & (a::ABSTRACT | a::STATIC) == 0 {
                 implemented.insert(key(&m.member));

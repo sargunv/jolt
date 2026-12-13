@@ -33,6 +33,8 @@ use crate::{
     types::Ty,
 };
 use jolt_classpath::Member;
+use jolt_java_syntax as j;
+use jolt_syntax::AstNode;
 use std::fmt::Write;
 
 pub(super) fn method_symbol(
@@ -43,10 +45,51 @@ pub(super) fn method_symbol(
     member_symbol(&method.owner, &method.member, at, symbols)
 }
 
-/// `RichPrinter.visitMethodSymbol` uses the qualified owner for constructors.
 pub(crate) fn member_symbol(
     owner: &str,
     member: &Member,
+    at: Node<'_>,
+    symbols: &mut Symbols<'_>,
+) -> (String, String) {
+    let params = member
+        .signature
+        .as_deref()
+        .and_then(Symbols::diagnostic_parameters)
+        .or_else(|| {
+            if !member.descriptor.starts_with('(') {
+                return None;
+            }
+            let (types, _) = symbols
+                .source_parameters(owner, &member.name, &member.descriptor, at)
+                .ok()?;
+            Some((Vec::new(), types))
+        });
+    render_member(owner, member, params, at, symbols)
+}
+
+/// Before lowering, a constructor descriptor contains only declared
+/// parameters. There are no enclosing or captured arguments to strip.
+pub(crate) fn source_member_symbol(
+    owner: &str,
+    member: &Member,
+    at: Node<'_>,
+    symbols: &mut Symbols<'_>,
+) -> (String, String) {
+    let signature = member.signature.as_deref().unwrap_or(&member.descriptor);
+    render_member(
+        owner,
+        member,
+        Symbols::diagnostic_parameters(signature),
+        at,
+        symbols,
+    )
+}
+
+/// `RichPrinter.visitMethodSymbol` uses the qualified owner for constructors.
+fn render_member(
+    owner: &str,
+    member: &Member,
+    params: Option<(Vec<&str>, Vec<Ty>)>,
     at: Node<'_>,
     symbols: &mut Symbols<'_>,
 ) -> (String, String) {
@@ -56,20 +99,7 @@ pub(crate) fn member_symbol(
     } else {
         &member.name
     };
-    if !member.descriptor.starts_with('(') {
-        return (name.to_owned(), location);
-    }
-    let (variables, parameters) = if let Some(signature) = member
-        .signature
-        .as_deref()
-        .and_then(Symbols::diagnostic_parameters)
-    {
-        signature
-    } else if let Ok((parameters, _)) =
-        symbols.source_parameters(owner, &member.name, &member.descriptor, at)
-    {
-        (Vec::new(), parameters)
-    } else {
+    let Some((variables, parameters)) = params else {
         return (name.to_owned(), location);
     };
     let mut symbol = String::new();
@@ -161,7 +191,7 @@ pub(crate) fn class_name(mut name: &str, at: Node<'_>, symbols: &mut Symbols<'_>
 
 /// `Kinds.kindName` treats annotation types as classes, even though they
 /// also carry the interface flag.
-pub(super) fn class_kind(flags: u16, record: bool) -> &'static str {
+pub(crate) fn class_kind(flags: u16, record: bool) -> &'static str {
     use jolt_classfile::access;
     if record {
         "record"
@@ -172,6 +202,73 @@ pub(super) fn class_kind(flags: u16, record: bool) -> &'static str {
     } else {
         "class"
     }
+}
+
+/// `Check.duplicateError` uses the source scope that owns a local. Lambdas
+/// share that scope, except in a field initializer where `Attr.lambdaEnv`
+/// creates a synthetic zero-argument constructor or class initializer.
+pub(crate) fn local_owner<'s>(
+    class: &crate::Declaration<'s>,
+    at: Node<'s>,
+    symbols: &mut Symbols<'_>,
+) -> (String, bool) {
+    use j::JavaSyntaxKind as K;
+    let mut lambda = false;
+    let mut static_init = false;
+    for scope in std::iter::successors(Some(at), |n| n.parent()) {
+        if scope == class.header.node {
+            break;
+        }
+        match K::from_raw(scope.kind()) {
+            K::LambdaExpression => lambda = true,
+            K::MethodDeclaration | K::ConstructorDeclaration | K::CompactConstructorDeclaration => {
+                if let Some(m) = class.methods.iter().find(|m| m.node == scope) {
+                    let kind = if m.member.name == "<init>" {
+                        "constructor"
+                    } else {
+                        "method"
+                    };
+                    let (name, _) = member_symbol(&class.name, &m.member, at, symbols);
+                    return (format!("kindname.{kind}, {name}"), false);
+                }
+            }
+            K::StaticInitializer => {
+                static_init = true;
+                break;
+            }
+            K::InstanceInitializer => break,
+            K::VariableDeclarator | K::EnumConstant => {
+                let token = j::VariableDeclarator::cast(scope)
+                    .and_then(j::VariableDeclarator::name)
+                    .or_else(|| j::EnumConstant::cast(scope)?.name());
+                if let Some(field) = token.map(|t| class.unit.text(t))
+                    && let Some(&(site, is_static)) = class.field_sites.get(field)
+                    && site == scope
+                {
+                    if !lambda {
+                        return (format!("kindname.variable, {field}"), false);
+                    }
+                    if !is_static {
+                        let name = class_name(&class.name, at, symbols);
+                        return (format!("kindname.constructor, {name}()"), false);
+                    }
+                    static_init = true;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let block = if static_init { "static" } else { "instance" };
+    let kind = class_kind(
+        class.header.flags,
+        j::RecordDeclaration::can_cast(class.header.node.kind()),
+    );
+    let name = class_name(&class.name, at, symbols);
+    (
+        format!("kindname.{block}.init, kindname.{kind}, {name}"),
+        true,
+    )
 }
 
 /// Resolve reports a single inapplicable symbol with its owner's declaration

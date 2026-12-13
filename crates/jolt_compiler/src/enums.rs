@@ -54,7 +54,8 @@ pub(super) fn descriptor(source: &str) -> String {
 pub(super) fn declare(
     decl: &mut Declaration<'_>,
     class: &mut Class,
-    symbols: &crate::symbols::Symbols<'_>,
+    scope: &mut crate::unique::MethodScope,
+    symbols: &mut crate::symbols::Symbols<'_>,
 ) -> Result<()> {
     let at = decl.header.node;
     let body = j::EnumDeclaration::cast(at)
@@ -62,7 +63,6 @@ pub(super) fn declare(
         .at(at)?;
     let ty = Ty::Class(decl.name.clone());
     let descriptor = ty.descriptor();
-    let declared = class.fields.len();
     for value in body
         .constants()
         .into_iter()
@@ -74,13 +74,10 @@ pub(super) fn declare(
                 .permitted_subclasses
                 .push(decl.anonymous_name(body, symbols));
         }
-        let name = decl.unit.text(value.name().at(at)?);
-        if decl
-            .field_sites
-            .insert(name, (value.syntax(), true))
-            .is_some()
-        {
-            return Err(error(value.syntax(), "duplicate enum constant"));
+        let token = value.name().at(at)?;
+        let name = decl.unit.text(token);
+        if !decl.enter_field(token, value.syntax(), true, symbols) {
+            continue;
         }
         class.fields.push(Member {
             deprecation: None,
@@ -91,19 +88,6 @@ pub(super) fn declare(
             signature: None,
             exceptions: vec![],
         });
-    }
-    class.fields.rotate_left(declared);
-    // Only an enum with constant-specific subclasses can leave an
-    // abstract method to its constants. Otherwise Check.checkAllDefined
-    // diagnoses the unimplemented declaration on the enum itself.
-    if !class.permitted_subclasses.is_empty()
-        && decl
-            .methods
-            .iter()
-            .any(|m| m.member.access & a::ABSTRACT != 0)
-    {
-        decl.header.flags |= a::ABSTRACT;
-        class.access |= a::ABSTRACT;
     }
     let public = a::PUBLIC | a::STATIC;
     for (name, access, ret, desc) in [
@@ -120,20 +104,26 @@ pub(super) fn declare(
             format!("(Ljava/lang/String;){descriptor}"),
         ),
     ] {
-        if decl.methods.iter().any(|m| {
-            m.member.name == name
-                && m.member.descriptor.split_once(')').map(|x| x.0)
-                    == desc.split_once(')').map(|x| x.0)
-        }) {
-            return Err(error(at, "duplicate enum method"));
-        }
         let mut method = Method::new(at, name, access, ret, Implementation::Enum);
         method.member.descriptor = desc;
-        decl.methods.push(method);
+        scope.enter(decl, method, symbols);
     }
-    // TypeEnter enters these before the default constructor and source methods.
-    decl.methods.rotate_right(2);
     Ok(())
+}
+
+pub(super) fn complete(decl: &mut Declaration<'_>, class: &mut Class) {
+    // Only an enum with constant-specific subclasses can leave an
+    // abstract method to its constants. Otherwise Check.checkAllDefined
+    // diagnoses the unimplemented declaration on the enum itself.
+    if !class.permitted_subclasses.is_empty()
+        && decl
+            .methods
+            .iter()
+            .any(|m| m.member.access & a::ABSTRACT != 0)
+    {
+        decl.header.flags |= a::ABSTRACT;
+        class.access |= a::ABSTRACT;
+    }
 }
 
 /// Lower.syntheticName checks all members, even those in a different

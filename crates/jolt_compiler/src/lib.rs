@@ -57,6 +57,7 @@ mod sealed;
 mod symbols;
 mod todo;
 mod types;
+mod unique;
 mod validate;
 
 use std::{collections::HashMap, path::PathBuf};
@@ -226,7 +227,15 @@ fn run(
     };
     let mut classes = Vec::new();
     for unit in &units {
-        for index in 0..unit.classes.len() {
+        let mut skip_until = TextSize::default();
+        for (index, header) in unit.classes.iter().enumerate() {
+            if header.node.text_range().start() < skip_until {
+                continue;
+            }
+            if !unit.unique_class(index, &mut symbols) {
+                skip_until = header.node.text_range().end();
+                continue;
+            }
             let class = Declaration::enter(unit, index, &mut symbols)
                 .map_err(|e| unit.source.diagnostic(e))?;
             classes.push(class);
@@ -253,8 +262,11 @@ fn run(
     // Check overrides in parallel, retaining each failure for the
     // corresponding attribution environment in the compiler queue.
     visit_classes(&mut classes, &mut symbols, |class, symbols| {
-        if !class.cyclic && class.attr_error.is_none() {
-            class.attr_error = class.validate(symbols).err().map(Box::new);
+        if !class.cyclic
+            && class.attr_errors.is_empty()
+            && let Err(error) = class.validate(symbols)
+        {
+            class.attr_errors.push(error);
         }
         Ok(())
     })?;
@@ -298,7 +310,7 @@ fn enter_members(
     pending.extend(visit_classes(classes, symbols, |class, symbols| {
         class.declare(symbols)?;
         if let Some(error) = symbols.pending_type_error.take() {
-            class.attr_error.get_or_insert_with(|| Box::new(error));
+            class.attr_errors.push(error);
         }
         if class.type_uses.is_empty() {
             class.type_uses = std::mem::take(&mut symbols.type_uses);
@@ -320,7 +332,7 @@ fn enter_members(
     sealed::validate(classes, symbols)?;
     for (index, checks) in pending {
         let class = &mut classes[index];
-        if class.cyclic || class.attr_error.is_some() {
+        if class.cyclic || !class.attr_errors.is_empty() {
             continue;
         }
         let mut declared = HashMap::new();
@@ -329,7 +341,7 @@ fn enter_members(
             if let Err(error) =
                 symbols.validate_source_arguments(class.unit, &ty, at, &mut declared)
             {
-                class.attr_error = Some(Box::new(error));
+                class.attr_errors.push(error);
                 break;
             }
         }
@@ -422,7 +434,7 @@ fn enter_headers(
                 _ => (),
             }
             result.map_err(|e| class.unit.source.diagnostic(e))?;
-            class.attr_error = symbols.pending_type_error.take().map(Box::new);
+            class.attr_errors.extend(symbols.pending_type_error.take());
             class.type_uses = std::mem::take(&mut symbols.type_uses);
             class.header_uses = class.type_uses.len();
             completed.push(index);

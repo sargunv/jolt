@@ -185,7 +185,7 @@ pub(super) fn validate(
         // Permission lists are completed for all classes by TypeEnter.
         // Attr checks a subtype against those lists when visiting it.
         if let Err(error) = check_child(child, symbols, &mut permits) {
-            child.attr_error.get_or_insert_with(|| Box::new(error));
+            child.attr_errors.push(error);
         }
     }
     Ok(())
@@ -252,7 +252,7 @@ pub(super) fn check_modifiers(d: &Declaration<'_>, symbols: &mut Symbols<'_>) {
     }
 }
 
-fn keyword(at: Node<'_>) -> Option<jolt_syntax::SyntaxToken<'_>> {
+pub(super) fn keyword(at: Node<'_>) -> Option<jolt_syntax::SyntaxToken<'_>> {
     j::ClassDeclaration::cast(at)
         .and_then(j::ClassDeclaration::class_keyword)
         .or_else(|| j::InterfaceDeclaration::cast(at)?.interface_keyword())

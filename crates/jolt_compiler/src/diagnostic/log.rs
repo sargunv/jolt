@@ -245,7 +245,10 @@ impl Diagnostics {
             // Attr checks anonymous supertypes before initializer bodies
             // and the type's own deprecation after its members.
             Some(
-                Detail::Annotation(super::AnnotationIssue::InvalidTypeTarget { order, .. })
+                // Check checks @Override after method clashes. The position
+                // printed for the annotation precedes the method name.
+                Detail::Clash(crate::unique::Clash::Override { order, .. })
+                | Detail::Annotation(super::AnnotationIssue::InvalidTypeTarget { order, .. })
                 | Detail::MissingDeprecatedAnnotation { order }
                 | Detail::Proprietary { order, .. }
                 | Detail::InexactNonVarargsCall { order, .. }

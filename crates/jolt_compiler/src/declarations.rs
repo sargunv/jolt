@@ -35,6 +35,7 @@ use crate::{
     sealed::Sealing,
     symbols::{Symbols, dimensions, qualified},
     types::Ty,
+    unique::MethodScope,
     unsupported,
 };
 use jolt_classfile::{Class as Writer, access as a};
@@ -64,7 +65,7 @@ pub(super) struct Unit<'s> {
     pub bindings: std::sync::OnceLock<crate::imports::Imports>,
     pub classes: Vec<Header<'s>>,
     /// Binary names parallel to headers, including every enclosing name.
-    names: Vec<String>,
+    pub(super) names: Vec<String>,
 }
 
 /// A lexical lookup also identifies the scope through which the type was
@@ -488,19 +489,13 @@ impl<'s> HeaderList<'s, '_> {
         if let Some(parent) = header.outer {
             // Bound recursive header entry, enclosing-instance paths and
             // nested generic signatures even on generated source.
-            for (depth, index) in
+            for (depth, _) in
                 std::iter::successors(Some(parent), |&i| self.classes[i].outer).enumerate()
             {
                 if depth >= 31 {
                     return Err(unsupported(
                         header.node,
                         "member type nesting exceeds 32 levels",
-                    ));
-                }
-                if self.classes[index].name == header.name {
-                    return Err(error(
-                        header.node,
-                        "member type has an enclosing type's name",
                     ));
                 }
             }
@@ -735,7 +730,9 @@ pub(super) struct Declaration<'s> {
     pub header_uses: usize,
     pub cyclic: bool,
     pub(super) annotations: Option<Box<crate::annotations::Metadata<'s>>>,
-    pub attr_error: Option<Box<crate::Error>>,
+    /// Attr diagnostics belong to this class's queue position, even when
+    /// declaration checks run ahead in another worker.
+    pub attr_errors: Vec<crate::Error>,
     pub constant_refs: Vec<crate::constants::References>,
     pub initializers: Vec<Initializer<'s>>,
     pub(super) field_sites: HashMap<&'s str, (Node<'s>, bool)>,
@@ -835,6 +832,30 @@ impl<'s> Declaration<'s> {
             .filter(|_| header.source_flags & a::STATIC == 0)
             .map(str::to_owned);
         let is_inner = enclosing_class.is_some();
+        let decl = Self {
+            unit,
+            name,
+            header,
+            parent: parent.into(),
+            methods: vec![],
+            bridges: vec![],
+            is_inner,
+            sites: std::sync::OnceLock::new(),
+            assertions: std::sync::OnceLock::new(),
+            anonymous: None,
+            captures: vec![],
+            type_uses: Vec::new(),
+            override_lints: Vec::new(),
+            header_uses: 0,
+            cyclic: false,
+            annotations: None,
+            attr_errors: vec![],
+            constant_refs: vec![],
+            initializers: vec![],
+            field_sites: HashMap::new(),
+            finals: vec![],
+        };
+        let name = &decl.name;
         let class = Class {
             proprietary: false,
             deprecation: None,
@@ -845,7 +866,12 @@ impl<'s> Declaration<'s> {
             record_components: None,
             annotation: None,
             signature: {
-                let prefix = crate::generics::prefix(header.node, None, None)?;
+                let prefix = crate::generics::prefix(
+                    header.node,
+                    &decl,
+                    symbols,
+                    crate::generics::Phase::Enter,
+                )?;
                 (!prefix.is_empty()).then(|| format!("{prefix}L{parent};"))
             },
             name: name.clone(),
@@ -867,42 +893,18 @@ impl<'s> Declaration<'s> {
                 .member_types
                 .push((header.name.to_owned(), name.clone()));
         }
-        if symbols.source.contains_key(&name) {
+        if symbols.source.contains_key(name) {
             return Err(error(header.node, format!("duplicate class {name}")));
         }
         symbols.source.insert(name.clone(), class);
-        Ok(Self {
-            unit,
-            name,
-            header,
-            parent: parent.into(),
-            methods: vec![],
-            bridges: vec![],
-            is_inner,
-            sites: std::sync::OnceLock::new(),
-            assertions: std::sync::OnceLock::new(),
-            anonymous: None,
-            captures: vec![],
-            type_uses: Vec::new(),
-            override_lints: Vec::new(),
-            header_uses: 0,
-            cyclic: false,
-            annotations: None,
-            attr_error: None,
-            constant_refs: vec![],
-            initializers: vec![],
-            field_sites: HashMap::new(),
-            finals: vec![],
-        })
+        Ok(decl)
     }
 
     pub(super) fn declare(&mut self, symbols: &mut Symbols<'_>) -> Result<()> {
         let h = self.header;
         let interface = h.flags & a::INTERFACE != 0;
         let mut class = symbols.source[&self.name].clone();
-        if j::EnumBody::cast(h.members).is_none() {
-            self.members(&mut class, symbols)?;
-        }
+        self.members(&mut class, symbols)?;
         if j::RecordDeclaration::cast(h.node).is_some() {
             crate::records::declare(self, &mut class, symbols)?;
         }
@@ -920,7 +922,8 @@ impl<'s> Declaration<'s> {
         }
         if !interface && !self.methods.iter().any(|m| m.member.name == "<init>") {
             self.methods.insert(
-                0,
+                self.methods
+                    .partition_point(|m| matches!(m.body, Implementation::Enum)),
                 Method::new(
                     h.node,
                     "<init>",
@@ -935,7 +938,7 @@ impl<'s> Declaration<'s> {
             );
         }
         if h.flags & a::ENUM != 0 {
-            crate::enums::declare(self, &mut class, symbols)?;
+            crate::enums::complete(self, &mut class);
         }
         self.declare_static_initializer();
         if self.is_inner {
@@ -1037,8 +1040,12 @@ impl<'s> Declaration<'s> {
                     .as_deref()
                     .is_some_and(|outer| !matches!(symbols.implicit_type(outer), Ty::Class(_))));
         let mut variables = Vec::new();
-        let mut signature =
-            crate::generics::prefix(h.node, Some((symbols, self.unit)), Some(&mut variables))?;
+        let mut signature = crate::generics::prefix(
+            h.node,
+            self,
+            symbols,
+            crate::generics::Phase::Class(&mut variables),
+        )?;
         if !variables.is_empty() {
             symbols.type_parameters.insert(self.name.clone(), variables);
         }
@@ -1075,6 +1082,7 @@ impl<'s> Declaration<'s> {
         &mut self,
         m: j::MethodDeclaration<'s>,
         interface: bool,
+        scope: &mut MethodScope,
         symbols: &mut Symbols<'_>,
     ) -> Result<()> {
         let node = m.syntax();
@@ -1096,9 +1104,9 @@ impl<'s> Declaration<'s> {
         };
         let name = self.unit.text(token);
         let method = Method::new(node, name, flags & !DEFAULT, Ty::Void, body);
-        self.add_method(method, m.parameters(), m.throws(), symbols)?;
-        if default {
-            let method = &self.methods.last().at(node)?.member;
+        self.add_method(method, m.parameters(), m.throws(), scope, symbols)?;
+        if default && let Some(entered) = self.methods.last().filter(|m| m.node == node) {
+            let method = &entered.member;
             if symbols
                 .get("java/lang/Object", node)?
                 .methods
@@ -1117,6 +1125,14 @@ impl<'s> Declaration<'s> {
     pub(super) fn members(&mut self, class: &mut Class, symbols: &mut Symbols<'_>) -> Result<()> {
         let h = self.header;
         let interface = h.flags & a::INTERFACE != 0;
+        let mut scope = MethodScope::default();
+        // TypeEnter.addEnumMembers runs before source member entry.
+        if h.flags & a::ENUM != 0 && j::EnumDeclaration::cast(h.node).is_some() {
+            crate::enums::declare(self, class, &mut scope, symbols)?;
+            if j::EnumBody::cast(h.members).is_some() {
+                return Ok(());
+            }
+        }
         for node in h
             .members
             .children()
@@ -1124,18 +1140,11 @@ impl<'s> Declaration<'s> {
         {
             if let Some(elem) = j::AnnotationElementDeclaration::cast(node) {
                 let method = crate::annotations::element(self, elem, symbols)?;
-                if self
-                    .methods
-                    .iter()
-                    .any(|m| m.member.name == method.member.name)
-                {
-                    return Err(error(node, "duplicate annotation element"));
-                }
-                self.methods.push(method);
+                scope.enter(self, method, symbols);
             } else if let Some(field) = j::FieldDeclaration::cast(node) {
                 self.fields(field, class, symbols)?;
             } else if let Some(m) = j::MethodDeclaration::cast(node) {
-                self.declare_method(m, interface, symbols)?;
+                self.declare_method(m, interface, &mut scope, symbols)?;
             } else if let Some(c) = j::ConstructorDeclaration::cast(node) {
                 if self.unit.text(c.name().at(node)?) != h.name {
                     return Err(error(node, "constructor name differs from class"));
@@ -1155,7 +1164,7 @@ impl<'s> Declaration<'s> {
                     Ty::Void,
                     Implementation::Constructor(Some(c.body().at(node)?)),
                 );
-                self.add_method(method, c.parameters(), c.throws(), symbols)?;
+                self.add_method(method, c.parameters(), c.throws(), &mut scope, symbols)?;
             } else if let Some(s) = j::StaticInitializer::cast(node) {
                 self.initializers
                     .push(Initializer::Block(s.body().at(node)?, true));
@@ -1176,17 +1185,6 @@ impl<'s> Declaration<'s> {
             }
         }
         Ok(())
-    }
-
-    /// JLS §8.3.3. Compare against each declarator, including comma-separated
-    /// ones, so both self references and reads of later fields are rejected.
-    pub(super) fn forward_read(&self, name: &str, site: Node<'_>, static_init: bool) -> bool {
-        self.field_sites
-            .get(name)
-            .is_some_and(|&(site_of_field, is_static)| {
-                static_init == is_static
-                    && site.text_range().start() < site_of_field.text_range().end()
-            })
     }
 
     fn fields(
@@ -1218,12 +1216,8 @@ impl<'s> Declaration<'s> {
             let flags = checked.at(token, self.unit.source, &mut symbols.log);
             let name = self.unit.text(token);
             let is_static = flags & a::STATIC != 0;
-            if self
-                .field_sites
-                .insert(name, (var.syntax(), is_static))
-                .is_some()
-            {
-                return Err(error(var.syntax(), format!("duplicate field {name}")));
+            if !self.enter_field(token, var.syntax(), is_static, symbols) {
+                continue;
             }
             let signature = ty.signature();
             let member = Member {
@@ -1410,7 +1404,12 @@ impl<'s> Declaration<'s> {
                 .iter()
                 .any(|(t, _, _)| self.unit.text(*t) == self.unit.text(name))
             {
-                return Err(error(p.syntax(), "duplicate parameter name"));
+                let issue = if p.ellipsis().is_some() {
+                    self.varargs_parameter(node, name, symbols)
+                } else {
+                    self.duplicate_parameter(node, name, "variable", symbols)
+                };
+                symbols.log.at(self.unit.source, issue);
             }
             method
                 .params
@@ -1425,11 +1424,13 @@ impl<'s> Declaration<'s> {
         mut method: Method<'s>,
         params: Option<j::FormalParameterList<'s>>,
         throws: Option<j::ThrowsClause<'s>>,
+        scope: &mut MethodScope,
         symbols: &mut Symbols<'_>,
     ) -> Result<()> {
         let node = method.node;
         // MemberEnter.signature attributes these in diagnostic order.
-        let mut signature = crate::generics::prefix(node, Some((symbols, self.unit)), None)?;
+        let mut signature =
+            crate::generics::prefix(node, self, symbols, crate::generics::Phase::Method)?;
         let (mut desc, receiver) = self.method_parameters(&mut method, params, symbols)?;
         if let Some(m) = j::MethodDeclaration::cast(node) {
             method.ret = symbols.ty(self.unit, m.return_type().at(node)?)?;
@@ -1454,16 +1455,6 @@ impl<'s> Declaration<'s> {
             method.member.exceptions.push(name.clone());
             exceptions.push(ty);
         }
-        if self
-            .methods
-            .iter()
-            .any(|m| m.member.name == method.member.name && m.member.descriptor.starts_with(&desc))
-        {
-            return Err(error(
-                node,
-                format!("duplicate method {}", method.member.name),
-            ));
-        }
         desc.push_str(&method.ret.descriptor());
         signature.push('(');
         for (_, ty, _) in &method.params {
@@ -1480,19 +1471,14 @@ impl<'s> Declaration<'s> {
         }
         // Check.checkUnique compares signatures during member entry. Two
         // equivalent lists of bounds need not have the same first erasure.
-        if signature.starts_with('<') && method.member.name != "<init>" {
+        if signature.starts_with('<') {
             let receiver = symbols.implicit_type(&self.name);
             let key = symbols.method_key(&receiver, &signature, node)?;
-            if self.methods.iter().any(|m| {
-                m.member.name == method.member.name && m.generic_key.as_deref() == Some(&key)
-            }) {
-                return Err(error(node, "duplicate generic method signature"));
-            }
             method.generic_key = Some(key.into_boxed_str());
         }
         method.member.signature = (signature != desc).then_some(signature);
         method.member.descriptor = desc;
-        self.methods.push(method);
+        scope.enter(self, method, symbols);
         Ok(())
     }
 

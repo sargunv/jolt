@@ -2803,12 +2803,19 @@ pub(super) fn parameters(node: Node<'_>) -> Option<jolt_java_syntax::TypeParamet
         })
 }
 
+pub(super) enum Phase<'a> {
+    Enter,
+    Class(&'a mut Vec<Ty>),
+    Method,
+}
+
 /// The enter pass needs arity before all referenced classes are in scope.
 /// Resolve bounds only during declaration, when every source name is known.
 pub(super) fn prefix(
     node: Node<'_>,
-    mut context: Option<(&mut Symbols<'_>, &Unit<'_>)>,
-    mut receiver: Option<&mut Vec<Ty>>,
+    decl: &crate::Declaration<'_>,
+    symbols: &mut Symbols<'_>,
+    mut phase: Phase<'_>,
 ) -> Result<String> {
     let Some(params) = parameters(node) else {
         return Ok(String::new());
@@ -2821,28 +2828,29 @@ pub(super) fn prefix(
         .flat_map(j::TypeParameterSeparatedList::elements)
         .filter_map(crate::item)
     {
-        let name = j::lexical_text(
-            parameter
-                .name()
-                .ok_or_else(|| error(node, "missing type parameter name"))?,
-        );
+        let token = parameter.name().at(node)?;
+        let name = j::lexical_text(token);
         if !seen.insert(name.clone()) {
-            return Err(error(node, "duplicate type parameter"));
+            if !matches!(phase, Phase::Class(_)) {
+                let issue = decl.duplicate_parameter(node, token, "type.variable", symbols);
+                symbols.log.at(decl.unit.source, issue);
+            }
+            continue;
         }
         signature.push_str(&name);
         signature.push(':');
         let mut erasure = None;
-        if let Some((symbols, unit)) = &mut context
+        if !matches!(phase, Phase::Enter)
             && let Some(list) = parameter.bounds()
         {
             let mut owners = std::collections::HashSet::new();
             let mut type_variable = false;
             for (index, bound) in bounds(list)?.into_iter().enumerate() {
-                let bound = symbols.ty(unit, bound)?;
+                let bound = symbols.ty(decl.unit, bound)?;
                 let owner = bound
                     .class_name()
                     .ok_or_else(|| error(node, "invalid type parameter bound"))?;
-                if index == 0 && receiver.is_some() {
+                if index == 0 && matches!(phase, Phase::Class(_)) {
                     erasure = Some(owner.to_owned());
                 }
                 if !owners.insert(owner.to_owned()) {
@@ -2862,7 +2870,7 @@ pub(super) fn prefix(
         } else {
             signature.push_str("Ljava/lang/Object;");
         }
-        if let Some(variables) = &mut receiver {
+        if let Phase::Class(variables) = &mut phase {
             variables.push(Ty::Variable(
                 name.into_owned(),
                 erasure.unwrap_or_else(|| "java/lang/Object".into()),

@@ -40,7 +40,7 @@ use crate::{
 };
 use jolt_classfile::{Code, Condition, Field, Invoke, Kind, Label, Op, PatternScope, access};
 use jolt_java_syntax as j;
-use jolt_syntax::AstNode;
+use jolt_syntax::{AstNode, SyntaxToken, TextSize};
 
 /// Javac records the token that introduced an expression tree. Lower
 /// reuses this position for implicit calls. Gen and diagnostics share it.
@@ -259,7 +259,41 @@ enum PatternUse {
 pub(super) enum LocalRole {
     Ordinary,
     Parameter,
-    InstanceofBinding,
+    Pattern { start: TextSize, instanceof: bool },
+    Inferring(TextSize),
+}
+
+/// Check.checkUnique distinguishes two bindings of one expression
+/// from shadowing a binding that flowed out into an enclosing statement.
+/// Only walk the syntax on a name collision.
+fn binding_clash(previous: LocalRole, at: Node<'_>) -> bool {
+    let LocalRole::Pattern { start, .. } = previous else {
+        return false;
+    };
+    if j::TypePattern::cast(at).is_none() {
+        return false;
+    }
+    for scope in std::iter::successors(at.parent(), |n| n.parent()) {
+        if j::ComponentPatternList::cast(scope).is_some() {
+            return scope.text_range().start() <= start;
+        }
+        if scope.text_range().start() <= start {
+            return j::Expression::cast(scope).is_some() || j::SwitchLabel::cast(scope).is_some();
+        }
+        if j::Statement::cast(scope).is_some() || j::LambdaExpression::cast(scope).is_some() {
+            break;
+        }
+    }
+    false
+}
+
+fn match_binding(offset: TextSize) -> crate::Error {
+    crate::Error {
+        offset,
+        kind: crate::DiagnosticKind::Error,
+        message: "duplicate match binding".into(),
+        detail: Some(Box::new(crate::diagnostic::Detail::MatchBinding)),
+    }
 }
 
 pub(super) struct Local<'s> {
@@ -298,20 +332,36 @@ impl<'s> Local<'s> {
         }
     }
 
-    pub(super) fn read(&self, at: Node<'_>) -> Result<()> {
-        if self.ty == Ty::Null {
-            return Err(error(
-                at,
-                format!(
-                    "cannot infer type of self-referencing variable {}",
-                    self.name
-                ),
-            ));
+    pub(super) fn check_inferred(&self) -> Result<()> {
+        if let LocalRole::Inferring(offset) = self.role {
+            return Err(inference_error(self.name, offset, "self.ref"));
         }
+        Ok(())
+    }
+
+    pub(super) fn read(&self, at: Node<'_>) -> Result<()> {
+        self.check_inferred()?;
         if !self.assigned.is_assigned() {
             return Err(AssignmentIssue::Uninitialized.error(self.name, variable_position(at)));
         }
         Ok(())
+    }
+}
+
+fn inference_error(name: &str, offset: TextSize, reason: &'static str) -> crate::Error {
+    let message = match reason {
+        "self.ref" => format!("cannot infer type of self-referencing variable {name}"),
+        "cant.infer.null" => format!("cannot infer type of {name} from null"),
+        _ => format!("cannot infer type of {name} from a void expression"),
+    };
+    crate::Error {
+        offset,
+        kind: crate::DiagnosticKind::Error,
+        message,
+        detail: Some(Box::new(crate::diagnostic::Detail::LocalInference {
+            name: name.into(),
+            reason,
+        })),
     }
 }
 
@@ -403,6 +453,9 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                     let outer = &context.enclosing[index];
                     let local = b.locals.last_mut().at(method.node)?;
                     local.assigned = outer.assigned;
+                    if let LocalRole::Inferring(_) = outer.role {
+                        local.role = outer.role;
+                    }
                     if let Finality::Captured(id) | Finality::Shared(id) = outer.finality {
                         local.finality = Finality::Captured(id);
                     }
@@ -410,13 +463,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             }
         }
         for (token, ty, is_final) in &method.params {
-            b.declare(
-                class.unit.text(*token),
-                ty.clone(),
-                *is_final,
-                true,
-                method.node,
-            )?;
+            b.declare(*token, ty.clone(), *is_final, true, method.node)?;
         }
         // A constant variable is a lexical binding, never a parameter of
         // the synthetic method. Keep the JVM parameters contiguous.
@@ -614,35 +661,54 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
 
     pub(super) fn declare(
         &mut self,
-        name: &'s str,
+        token: SyntaxToken<'s>,
         ty: Ty,
         is_final: bool,
         assigned: bool,
         at: Node<'_>,
     ) -> Result<u16> {
-        self.check_local_name(name, at)?;
+        let name = self.check_local_name(token);
         self.bind_local(name, ty, is_final, assigned, at)
     }
 
-    pub(super) fn check_local_name(&self, name: &str, at: Node<'_>) -> Result<()> {
+    pub(super) fn check_local_name(&mut self, token: SyntaxToken<'s>) -> &'s str {
+        let name = self.class.unit.text(token);
         // Lambdas share the enclosing method's local namespace (§6.4).
         // This includes unused variables with no runtime capture. Entering
         // a class body starts a new chain, even inside a lambda.
-        if name != "_"
-            && (self.locals.iter().any(|l| l.name == name)
-                || std::iter::successors(self.lambda_context.as_ref(), |scope| scope.parent)
-                    .any(|scope| scope.enclosing.iter().any(|l| l.name == name)))
+        if name == "_" {
+            return name;
+        }
+        let previous = self.locals.iter().rev().find(|l| l.name == name);
+        if previous.is_some_and(|l| binding_clash(l.role, token.parent())) {
+            self.symbols.log.at(
+                self.class.unit.source,
+                match_binding(token.text_range().start()),
+            );
+        } else if previous.is_some()
+            || std::iter::successors(self.lambda_context.as_ref(), |scope| scope.parent)
+                .any(|scope| scope.enclosing.iter().any(|l| l.name == name))
         {
-            return Err(
-                error(at, format!("duplicate local variable {name}")).with_detail(
-                    crate::diagnostic::Detail::DuplicateLocal {
-                        name: name.into(),
-                        method: crate::diagnostic::method_name(self.class, self.method),
-                    },
-                ),
+            let (location, initializer) =
+                crate::diagnostic::symbol::local_owner(self.class, token.parent(), self.symbols);
+            // Keep the new binding in scope for recovery. Later uses refer
+            // to its type, including when it shadows a formal parameter.
+            self.symbols.log.at(
+                self.class.unit.source,
+                crate::Error {
+                    offset: token.text_range().start(),
+                    kind: crate::DiagnosticKind::Error,
+                    message: format!("duplicate local variable {name}"),
+                    detail: Some(Box::new(crate::unique::local(
+                        "variable",
+                        name,
+                        location,
+                        initializer,
+                    ))),
+                },
             );
         }
-        Ok(())
+        name
     }
 
     fn bind_local(
@@ -666,6 +732,11 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         let mut local = Local::new(name, ty, slot, is_final, assigned);
         if at == self.method.node || j::CatchClause::cast(at).is_some() {
             local.role = LocalRole::Parameter;
+        } else if j::TypePattern::cast(at).is_some() {
+            local.role = LocalRole::Pattern {
+                start: at.text_range().start(),
+                instanceof: false,
+            };
         }
         self.locals.push(local);
         Ok(slot)
@@ -676,11 +747,11 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
     /// same name cannot turn an illegal self-reference into a constant.
     fn constant_local(
         &mut self,
-        name: &'s str,
+        token: SyntaxToken<'s>,
         declared: Option<&Ty>,
         expr: j::Expression<'s>,
-        at: Node<'_>,
     ) -> Result<bool> {
+        let name = self.class.unit.text(token);
         self.locals
             .push(Local::new(name, Ty::Null, self.next_slot, true, true));
         let value = crate::constants::expression(self, expr)?;
@@ -709,7 +780,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             return Err(error(expr.syntax(), "constant string too long")
                 .with_detail(crate::diagnostic::Detail::StringLimit));
         }
-        self.check_local_name(name, at)?;
+        self.check_local_name(token);
         let mut local = Local::new(name, ty, self.next_slot, true, true);
         local.constant = Some(value);
         self.locals.push(local);
@@ -721,20 +792,24 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
     /// so a same-named field or enclosing capture cannot supply its type.
     pub(super) fn inferred_local(
         &mut self,
-        name: &'s str,
+        token: SyntaxToken<'s>,
         expr: j::Expression<'s>,
         is_final: bool,
         at: Node<'_>,
     ) -> Result<(Ty, u16)> {
-        self.check_local_name(name, at)?;
+        let name = self.check_local_name(token);
         // The null type cannot be the inferred type of a local. Reserve
         // its name only until the initializer determines the slot width.
         let slot = self.next_slot;
-        self.locals
-            .push(Local::new(name, Ty::Null, slot, true, true));
+        let offset = token.text_range().start();
+        let mut pending = Local::new(name, Ty::Null, slot, true, true);
+        pending.role = LocalRole::Inferring(offset);
+        self.locals.push(pending);
         let (ty, mut init) = self.fragment(expr)?;
-        if matches!(ty, Ty::Void | Ty::Null) {
-            return Err(error(at, "cannot infer local type"));
+        match ty {
+            Ty::Void => return Err(inference_error(name, offset, "cant.infer.void")),
+            Ty::Null => return Err(inference_error(name, offset, "cant.infer.null")),
+            _ => {}
         }
         let ty = self.symbols.upward(ty, at)?;
         // Gen.visitVarDef allocates the variable before evaluating the
@@ -1123,7 +1198,6 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         }
         for v in variables.elements().filter_map(item) {
             let token = v.name().at(at)?;
-            let name = self.class.unit.text(token);
             if declared.is_none() && v.dimensions().is_some() {
                 return Err(error(at, "var cannot have array dimensions"));
             }
@@ -1144,7 +1218,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 .and_then(|i| j::Expression::cast(i.syntax()));
             if is_final
                 && let Some(expr) = expr
-                && self.constant_local(name, ty.as_ref(), expr, v.syntax())?
+                && self.constant_local(token, ty.as_ref(), expr)?
             {
                 // Type uses were checked above. Without a slot there is
                 // no local variable range to annotate in the classfile.
@@ -1155,7 +1229,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 self.line_at(token.text_range().start());
             }
             if let Some(ty) = ty {
-                let slot = self.declare(name, ty.clone(), is_final, false, v.syntax())?;
+                let slot = self.declare(token, ty.clone(), is_final, false, v.syntax())?;
                 if let Some(value) = v.initializer() {
                     self.locals.last_mut().at(at)?.blank = false;
                     let init = self.initializer(value, &ty);
@@ -1165,8 +1239,26 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 }
             } else {
                 let expr = expr.ok_or_else(|| error(at, "var needs an initializer"))?;
-                let (ty, slot) = self.inferred_local(name, expr, is_final, v.syntax())?;
-                self.code.store(ty.kind(), slot);
+                let depth = self.control.switch_depth();
+                let base = self.locals.len();
+                match self.inferred_local(token, expr, is_final, v.syntax()) {
+                    Ok((ty, slot)) => self.code.store(ty.kind(), slot),
+                    Err(failure)
+                        if failure.offset == token.text_range().start()
+                            && matches!(
+                                failure.detail.as_deref(),
+                                Some(crate::diagnostic::Detail::LocalInference { .. })
+                            )
+                            && depth == self.control.switch_depth() =>
+                    {
+                        // The discarded initializer fragment can leave pattern
+                        // bindings. Keep just the unreadable name so subsequent
+                        // uses cannot resolve a field with the same spelling.
+                        self.locals.truncate(base + 1);
+                        self.symbols.log.at(self.class.unit.source, failure);
+                    }
+                    Err(failure) => return Err(failure),
+                }
             }
         }
         Ok(())
@@ -1199,11 +1291,12 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 Some(
                     Detail::MissingVariable { .. }
                         | Detail::MissingMethod(_)
-                        | Detail::Ambiguous { .. }
+                        | Detail::Ambiguous(..)
                         | Detail::Application(_)
                         | Detail::Access(_)
                         | Detail::Problem(_)
                         | Detail::BinaryOperator { .. }
+                        | Detail::FinalVariable { .. }
                 )
             )
     }
@@ -1881,13 +1974,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         )?;
         self.code.annotate(annotations);
         let kind = ty.kind();
-        let slot = self.declare(
-            self.class.unit.text(var.name().at(at)?),
-            ty,
-            is_final,
-            true,
-            at,
-        )?;
+        let slot = self.declare(var.name().at(at)?, ty, is_final, true, at)?;
         self.code.store(kind, slot);
         self.control
             .enter(exit, Some(if index.is_some() { next } else { top }));
@@ -2123,31 +2210,110 @@ pub(super) fn null_arm(mut expr: j::Expression<'_>) -> bool {
 }
 
 impl Guard<'_> {
-    fn check_bindings(&self, other: &[Local<'_>], at: Node<'_>) -> Result<()> {
-        if !self.bindings.is_empty() && !other.is_empty() {
-            let names = self
-                .bindings
-                .iter()
-                .map(|local| local.name)
-                .collect::<std::collections::HashSet<_>>();
-            if other.iter().any(|local| names.contains(local.name)) {
-                return Err(error(at, "duplicate match binding"));
-            }
+    fn clashes(&self, other: &[Local<'_>]) -> bool {
+        if self.bindings.is_empty() || other.is_empty() {
+            return false;
         }
-        Ok(())
+        let names = self
+            .bindings
+            .iter()
+            .map(|local| local.name)
+            .collect::<hashbrown::HashSet<_>>();
+        other.iter().any(|local| names.contains(local.name))
     }
 
-    fn merge_short(&mut self, other: Self, at: Node<'_>) -> Result<()> {
-        self.check_bindings(&other.bindings, at)?;
+    fn merge_short(&mut self, other: Self) {
         for (flag, incoming) in self.assigned.iter_mut().zip(other.assigned) {
             flag.merge(incoming);
         }
         self.bindings.clear();
-        Ok(())
     }
 }
 
+/// MatchBindingsComputer.finishBindings. A conditional does not
+/// introduce names. Each arm can nevertheless introduce bindings that
+/// conflict on one outcome (§6.3.1.4). Visit only operators that can
+/// propagate bindings. Nested conditionals check their own arms.
+fn introduced<'s>(
+    unit: &crate::declarations::Unit<'s>,
+    expr: j::Expression<'s>,
+    outcome: bool,
+) -> Result<hashbrown::HashSet<&'s str>> {
+    use j::Expression as E;
+    let mut names = hashbrown::HashSet::new();
+    let mut pending = Vec::new();
+    let mut next = Some((expr, outcome));
+    while let Some((expr, sense)) = next {
+        let at = expr.syntax();
+        next = match expr {
+            E::ParenthesizedExpression(p) => Some((p.expression().at(at)?, sense)),
+            E::UnaryExpression(u) if j::lexical_text(u.operator().at(at)?) == "!" => {
+                Some((u.operand().at(at)?, !sense))
+            }
+            E::BinaryExpression(b)
+                if j::lexical_text(b.operator().at(at)?) == if sense { "&&" } else { "||" } =>
+            {
+                pending.push((b.right().at(at)?, sense));
+                Some((b.left().at(at)?, sense))
+            }
+            E::InstanceofExpression(i) if sense => {
+                let target = i.target().at(at)?.syntax();
+                if j::Pattern::cast(target).is_some() {
+                    for token in target
+                        .descendants()
+                        .filter_map(|n| j::TypePattern::cast(n.as_node()?)?.name())
+                    {
+                        let name = unit.text(token);
+                        if name != "_" {
+                            names.insert(name);
+                        }
+                    }
+                }
+                pending.pop()
+            }
+            _ => pending.pop(),
+        };
+    }
+    Ok(names)
+}
+
 impl<'s> Body<'s, '_, '_> {
+    /// Besides the in-scope duplicates checked at declaration, compare
+    /// bindings on mutually exclusive paths at the operator itself.
+    fn conditional_guard(
+        &mut self,
+        c: j::ConditionalExpression<'s>,
+        otherwise: Label,
+    ) -> Result<Guard<'s>> {
+        let at = c.syntax();
+        let positive = self.locals.len();
+        let negative = self.condition(c.condition().at(at)?, false, otherwise)?;
+        let yes_arm = c.then_expression().at(at)?;
+        let no_arm = c.else_expression().at(at)?;
+        for outcome in [true, false] {
+            let yes = introduced(self.class.unit, yes_arm, outcome)?;
+            let no = introduced(self.class.unit, no_arm, outcome)?;
+            if !yes.is_disjoint(&no)
+                || self.locals[positive..].iter().any(|l| no.contains(l.name))
+                || negative.bindings.iter().any(|l| yes.contains(l.name))
+            {
+                self.symbols.log.at(
+                    self.class.unit.source,
+                    match_binding(c.question().at(at)?.text_range().start()),
+                );
+                break;
+            }
+        }
+        Ok(negative)
+    }
+
+    fn report_binding_clash(&mut self, binary: j::BinaryExpression<'s>) {
+        let offset = expression_pos(j::Expression::BinaryExpression(binary));
+        self.symbols
+            .log
+            .at(self.class.unit.source, match_binding(offset));
+    }
+
     fn follow(&mut self, guard: Guard<'s>) {
         self.restore(&guard.assigned);
         self.locals.extend(guard.bindings);
@@ -2203,7 +2369,7 @@ impl<'s> Body<'s, '_, '_> {
         let condition = c.condition().at(at)?;
         let region = self.code.region();
         let parent = std::mem::replace(&mut self.code, region);
-        let mut negative = self.condition(condition, false, otherwise)?;
+        let mut negative = self.conditional_guard(c, otherwise)?;
         let guard = std::mem::replace(&mut self.code, parent);
         let positive = c.then_expression().at(at)?;
         let test = self.prune_choice(
@@ -2593,7 +2759,7 @@ impl<'s> Body<'s, '_, '_> {
         let otherwise = self.code.label();
         let done = self.code.label();
         let at = c.syntax();
-        let mut negative = self.condition(c.condition().at(at)?, false, otherwise)?;
+        let mut negative = self.conditional_guard(c, otherwise)?;
         let test = self.prune_choice(&mut negative, at, yes.syntax(), Some(no.syntax()));
         // Gen.genCond always branches on false for the first arm of
         // a surviving conditional. Its true edge is an unconditional
@@ -2631,7 +2797,7 @@ impl<'s> Body<'s, '_, '_> {
         self.locals.truncate(base);
         self.code.bind(done);
         self.merge(&fallthrough);
-        taken.merge_short(alternative, no.syntax())?;
+        taken.merge_short(alternative);
         Ok(taken)
     }
 
@@ -2715,7 +2881,10 @@ impl<'s> Body<'s, '_, '_> {
                 left.constant = next.constant;
                 left.owners = std::mem::take(&mut next.owners);
             }
-            left.merge_short(next, operand.syntax())?;
+            if left.clashes(&next.bindings) {
+                self.report_binding_clash(inner);
+            }
+            left.merge_short(next);
         }
         let in_scope = self.locals.len();
         let mut right = self.with_pruned_arm(left.constant == Some(short), |body| {
@@ -2725,12 +2894,19 @@ impl<'s> Body<'s, '_, '_> {
             left.constant = right.constant;
             left.owners = std::mem::take(&mut right.owners);
         }
+        let matching = if short == sense {
+            &right.bindings[..]
+        } else {
+            &self.locals[in_scope..]
+        };
+        if left.clashes(matching) {
+            self.report_binding_clash(b);
+        }
         if short == sense {
-            left.merge_short(right, at)?;
+            left.merge_short(right);
             return failure.map_or(Ok(left), Err);
         }
         right.constant = left.constant;
-        left.check_bindings(&self.locals[in_scope..], at)?;
         right.owners = left.owners;
         // A taken jump here requires evaluating both sides. It inherits
         // the left operand's bindings plus those established by the right.
@@ -2798,7 +2974,9 @@ impl<'s> Body<'s, '_, '_> {
             _ => return Err(feature(at)),
         };
         for local in &mut self.locals[base..] {
-            local.role = LocalRole::InstanceofBinding;
+            if let LocalRole::Pattern { instanceof, .. } = &mut local.role {
+                *instanceof = true;
+            }
         }
         // TransPatterns.visitTypeTest wraps a saved operand in a let
         // expression at the instanceof keyword.

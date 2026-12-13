@@ -216,7 +216,13 @@ impl<'s> Body<'s, '_, '_> {
             if info.site == at.id() {
                 return Ok(());
             }
-            return Err(error(at, format!("duplicate local class {}", root.name)));
+            let previous = &self.symbols.source[existing];
+            let kind = crate::diagnostic::symbol::class_kind(
+                previous.access,
+                previous.record_components.is_some(),
+            );
+            let location = crate::diagnostic::symbol::local_owner(self.class, at, self.symbols);
+            return Err(root.local_duplicate(kind, location));
         }
         let count = self.class.sites(self.symbols).local.get(&at.id()).at(at)?;
         let binary = format!("{owner}${count}{}", root.name);
@@ -234,10 +240,17 @@ impl<'s> Body<'s, '_, '_> {
             crate::annotations::validate(classes)?;
         }
         for decl in classes.iter_mut() {
-            if let Some(error) = decl.attr_error.take() {
-                return Err(*error);
+            if decl.attr_errors.is_empty()
+                && let Err(error) = decl.validate(self.symbols)
+            {
+                decl.attr_errors.push(error);
             }
-            decl.validate(self.symbols)?;
+            if let Some(last) = decl.attr_errors.pop() {
+                for issue in decl.attr_errors.drain(..) {
+                    self.symbols.log.at(decl.unit.source, issue);
+                }
+                return Err(last);
+            }
         }
         crate::validate::bridge_metadata(classes, Some(self.class), self.symbols)?;
         for i in start..classes.len() {
@@ -274,19 +287,13 @@ impl<'s> Body<'s, '_, '_> {
         let at = headers[0].node;
         let mut classes: Vec<Declaration<'s>> = Vec::with_capacity(headers.len());
         for &header in headers {
-            // Header entry checks names inside this family. JLS §8.1
-            // also prohibits matching an enclosing type outside it.
-            if !header.name.is_empty()
-                && std::iter::successors(at.parent(), |n| n.parent())
-                    .any(|n| unit.declared_name(n) == Some(header.name))
-            {
-                return Err(error(header.node, "type has an enclosing type's name"));
-            }
             let parent = header.outer.map(|i| classes[i].name.as_str());
             let name = match parent {
                 Some(outer) => format!("{outer}${}", header.name),
                 None => binary.to_owned(),
             };
+            self.class
+                .check_local_class(header, &name, &classes, self.symbols)?;
             let mut decl = Declaration::enter_as(unit, header, name.clone(), parent, self.symbols)?;
             if header.outer.is_none() {
                 self.symbols.enter_nest(

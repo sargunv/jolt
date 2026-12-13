@@ -62,6 +62,7 @@ pub(super) fn declare(
     let mut descriptor = String::from("(");
     let mut signature = String::from("(");
     let mut components = Vec::new();
+    let mut duplicate_accessors = Vec::new();
     for component in record
         .components()
         .into_iter()
@@ -71,21 +72,14 @@ pub(super) fn declare(
         let node = component.syntax();
         let name_token = component.name().at(node)?;
         let name = decl.unit.text(name_token);
-        if matches!(
-            name,
-            "clone"
-                | "finalize"
-                | "getClass"
-                | "hashCode"
-                | "notify"
-                | "notifyAll"
-                | "toString"
-                | "wait"
-        ) {
-            return Err(error(node, format!("illegal record component name {name}")));
-        }
-        if class.fields.iter().any(|f| f.name == name) {
-            return Err(error(node, format!("duplicate field {name}")));
+        if !enter_component(
+            decl,
+            component,
+            &constructor,
+            &mut duplicate_accessors,
+            symbols,
+        )? {
+            continue;
         }
         // javac 25 treats a Javadoc @deprecated tag here as a forbidden
         // field modifier. An @Deprecated annotation alone is legal.
@@ -134,6 +128,10 @@ pub(super) fn declare(
         components.push(component);
         add_method(decl, name, ty, false)?;
     }
+    for (offset, name) in duplicate_accessors {
+        let issue = decl.duplicate_component(offset, name, true, symbols);
+        symbols.log.at(decl.unit.source, issue);
+    }
     // Header fields precede the static fields declared in the body.
     class.fields.rotate_right(components.len());
     class.record_components = Some(components);
@@ -141,7 +139,58 @@ pub(super) fn declare(
     signature.push_str(")V");
     constructor.member.signature = (signature != descriptor).then_some(signature);
     constructor.member.descriptor = descriptor;
-    install_constructor(decl, constructor)
+    install_constructor(decl, constructor, symbols)
+}
+
+/// `TypeEnter` enters component fields before body fields. Accessors are
+/// entered after both and report collisions at the first component's type.
+fn enter_component<'s>(
+    decl: &Declaration<'s>,
+    component: j::RecordComponent<'s>,
+    constructor: &Method<'s>,
+    duplicates: &mut Vec<(jolt_syntax::TextSize, &'s str)>,
+    symbols: &mut Symbols<'_>,
+) -> Result<bool> {
+    let node = component.syntax();
+    let token = component.name().at(node)?;
+    let name = decl.unit.text(token);
+    if matches!(
+        name,
+        "clone"
+            | "finalize"
+            | "getClass"
+            | "hashCode"
+            | "notify"
+            | "notifyAll"
+            | "toString"
+            | "wait"
+    ) {
+        let mut issue = error(node, format!("illegal record component name {name}")).with_detail(
+            crate::diagnostic::Detail::Clash(crate::unique::Clash::Component(name.into())),
+        );
+        issue.offset = token.text_range().start();
+        return Err(issue);
+    }
+    if let Some((previous, _, _)) = constructor
+        .params
+        .iter()
+        .find(|(other, _, _)| decl.unit.text(*other) == name)
+    {
+        let offset = previous.parent().text_range().start();
+        duplicates.push((offset, name));
+        let issue = decl.duplicate_component(token.text_range().start(), name, false, symbols);
+        symbols.log.at(decl.unit.source, issue);
+        return Ok(false);
+    }
+    if let Some(&(site, _)) = decl.field_sites.get(name) {
+        let offset = j::VariableDeclarator::cast(site)
+            .and_then(j::VariableDeclarator::name)
+            .at(site)?
+            .text_range()
+            .start();
+        return Err(decl.duplicate_component(offset, name, false, symbols));
+    }
+    Ok(true)
 }
 
 fn constructor<'s>(
@@ -161,8 +210,8 @@ fn constructor<'s>(
             continue;
         };
         let at = ctor.syntax();
-        if compact.is_some() || decl.unit.text(ctor.name().at(at)?) != decl.header.name {
-            return Err(error(at, "invalid or duplicate compact constructor"));
+        if decl.unit.text(ctor.name().at(at)?) != decl.header.name {
+            return Err(error(at, "invalid compact constructor"));
         }
         let declared = crate::modifiers::Kind::Constructor { enumeration: false }.check(
             ctor.modifiers(),
@@ -173,7 +222,7 @@ fn constructor<'s>(
         if visibility(declared) < visibility(flags) {
             return Err(error(at, "record constructor reduces visibility"));
         }
-        compact = Some((at, declared));
+        compact.get_or_insert((at, declared));
     }
     let (node, access) = compact.unwrap_or((record.syntax(), flags));
     Ok(Method::new(
@@ -188,7 +237,24 @@ fn constructor<'s>(
 /// The derived canonical constructor is also the contract for an explicit
 /// declaration (JLS §8.10.4). Erasure identifies a colliding constructor,
 /// but its component names, source types and variable arity must match.
-fn install_constructor<'s>(decl: &mut Declaration<'s>, derived: Method<'s>) -> Result<()> {
+fn install_constructor<'s>(
+    decl: &mut Declaration<'s>,
+    derived: Method<'s>,
+    symbols: &mut Symbols<'_>,
+) -> Result<()> {
+    if j::CompactConstructorDeclaration::cast(derived.node).is_some() {
+        let mut duplicates = decl
+            .header
+            .members
+            .children()
+            .filter_map(|item| j::CompactConstructorDeclaration::cast(item.as_node()?))
+            .skip(1);
+        if let Some(second) = duplicates.next() {
+            let mut issue = decl.method_clash(&derived, &derived, symbols);
+            issue.offset = second.name().at(second.syntax())?.text_range().start();
+            return Err(issue);
+        }
+    }
     let mut explicit = false;
     for method in &decl.methods {
         let Implementation::Constructor(Some(body)) = method.body else {
@@ -216,7 +282,13 @@ fn install_constructor<'s>(decl: &mut Declaration<'s>, derived: Method<'s>) -> R
             continue;
         }
         if j::CompactConstructorDeclaration::cast(derived.node).is_some() {
-            return Err(error(at, "duplicate canonical record constructor"));
+            return Err(
+                if at.text_range().start() < derived.node.text_range().start() {
+                    decl.method_clash(&derived, method, symbols)
+                } else {
+                    decl.method_clash(method, &derived, symbols)
+                },
+            );
         }
         if invocation.is_some() {
             return Err(error(
