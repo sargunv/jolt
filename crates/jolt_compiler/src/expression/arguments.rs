@@ -192,6 +192,7 @@ impl<'s> Body<'s, '_, '_> {
             Invocation {
                 args: &[Ty::Null],
                 receiver,
+                diamond: false,
                 first: Phase::Strict,
             },
             at,
@@ -549,6 +550,7 @@ impl<'s> Body<'s, '_, '_> {
         let invocation = Invocation {
             args: &types,
             receiver: site.receiver,
+            diamond: site.diamond,
             first: phase,
         };
         let (call, thrown) = self.symbols.with_argument_bounds(

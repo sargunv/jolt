@@ -25,19 +25,22 @@ full `core` suite. It checks multiple errors, warning suppression, unchecked
 notes, diagnostic limits and partial output. The `assignment-*` cases check
 definite assignment of locals and fields, constructor exits, loops, and the
 order and positions of errors in lambdas, inner classes, guards and resources.
-`string-switch-lowering` and `switch-primitive-dispatch` cover collisions, label
-indices, empty switches and nullable selectors. The `slots-*` cases check slot
-reuse across nested blocks, loops and handlers, including stack maps and
-annotated locals. The `gen-finally-*` and `lower-resources-*` cases check
-cleanup instructions, handler ranges, line numbers and stack maps. Other cases
-cover inherited method qualifiers, enhanced loops, line numbers and warnings for
-deprecated and internal APIs. The `bridge-*` cases check synthetic method order,
-invocation targets, exceptions and annotations. The `signature-annotation-order`
-case uses numbered annotations to check their order and paths across class,
-field and method signatures, including arrays and varargs. The `retype-*` cases
-check cast placement after erasure, including secondary bounds and switch
-expressions. The `pattern-*` cases check local slots, side effects and erased
-operands. The `sam-*` cases check inferred and fixed functional descriptors.
+The `diamond-*` cases check constructor overloads with inferred and explicit
+class arguments, wildcard targets, local and member classes, anonymous
+subclasses and constructor references. `string-switch-lowering` and
+`switch-primitive-dispatch` cover collisions, label indices, empty switches and
+nullable selectors. The `slots-*` cases check slot reuse across nested blocks,
+loops and handlers, including stack maps and annotated locals. The
+`gen-finally-*` and `lower-resources-*` cases check cleanup instructions,
+handler ranges, line numbers and stack maps. Other cases cover inherited method
+qualifiers, enhanced loops, line numbers and warnings for deprecated and
+internal APIs. The `bridge-*` cases check synthetic method order, invocation
+targets, exceptions and annotations. The `signature-annotation-order` case uses
+numbered annotations to check their order and paths across class, field and
+method signatures, including arrays and varargs. The `retype-*` cases check cast
+placement after erasure, including secondary bounds and switch expressions. The
+`pattern-*` cases check local slots, side effects and erased operands. The
+`sam-*` cases check inferred and fixed functional descriptors.
 `method-reference-*` checks the choice of method handle and the code in
 adapters. `branch-*` checks jump resolution at loop, switch and handler
 boundaries. The position probes distinguish operand starts from operator tokens

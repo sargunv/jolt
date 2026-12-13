@@ -372,6 +372,13 @@ name encode the operation, including whether it uses a qualified `super`.
 Generation visits these helpers first in reverse order. The class file lists
 them in entry order after the source methods and bridges.
 
+For an overloaded constructor call with `<>`, the compiler checks applicability
+with the class type variables and the constructor's own type variables open. The
+target of the assignment constrains the selected call. An explicit type such as
+`new Box<Integer>(1)` fixes the class argument during overload resolution and
+can select a different constructor. The same distinction applies to `Box::new`
+and `Box<Integer>::new`.
+
 Overload resolution considers functional arguments together. It uses lambda
 arity, explicit parameter types, return expressions and the signatures of exact
 method references to select a target before emitting code. A candidate check

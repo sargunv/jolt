@@ -1570,6 +1570,90 @@ class Lambdas {
 
 def parity():
     yield Case(
+        "diamond-box",
+        {
+            "Box.java": """class Box<T> {
+    Box(T value) {}
+    <M> Box(T value, M metadata) {}
+
+    static void run() {
+        Box<? extends Number> upper = new Box<>(1, "x");
+        Box<? super Integer> lower = new Box<>(1, "x");
+        Box<?> unknown = new Box<>(1, "x");
+        Box<Integer> exact = new Box<>(1, "x");
+        Box<? extends Number> explicit = new Box<Integer>(1, "x");
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "diamond-local",
+        {
+            "Local.java": """class Local {
+    void run() {
+        class Pair<T> {
+            Pair(T value) {}
+            <Z> Pair(T value, Z tag) {}
+        }
+        Pair<? extends Integer> p = new Pair<>(1, "x");
+        Pair<? super Integer> q = new Pair<>(1, "x") {};
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "diamond-nested",
+        {
+            "Nested.java": """class Nested<T> {
+    class Pair<U> {
+        Pair(U value) {}
+        <M> Pair(U value, M metadata) {}
+    }
+    void run(Nested<T> other) {
+        Pair<? extends Integer> pair = other.new Pair<>(1, "x");
+        Pair<?> plain = new Nested<T>.Pair<>(1, "x");
+        Pair<? extends Integer> anon = new Pair<>(1, "x") {};
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "diamond-reference",
+        {
+            "Reference.java": """import java.util.function.BiFunction;
+class Reference<T> {
+    Reference(T value) {}
+    <M> Reference(T value, M metadata) {}
+
+    BiFunction<Integer, String, Reference<? extends Integer>> inferred = Reference::new;
+    BiFunction<Integer, String, Reference<? extends Integer>> explicit = Reference<Integer>::new;
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "diamond-selection",
+        {
+            "Selection.java": """class Selection<T> {
+    Selection(T value) {}
+    Selection(Number value) {}
+    static void run() {
+        Selection<Integer> inferred = new Selection<>(1);
+        Selection<Integer> explicit = new Selection<Integer>(1);
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
         "assignment-captures",
         {
             "Captures.java": """class Captures {

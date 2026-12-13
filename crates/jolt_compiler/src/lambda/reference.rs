@@ -103,8 +103,7 @@ impl ReferenceSite<'_> {
             sam,
         } = self;
         let owner = receiver.class_name().unwrap_or("java/lang/Object");
-        let mut call =
-            symbols.reference_call(caller, receiver, name, &sam.parameters, binding, at)?;
+        let mut call = symbols.reference_call(&self, at)?;
         if matches!(receiver, Ty::Variable(..)) && call.method.member.access & access::PRIVATE != 0
         {
             return Err(error(
@@ -148,15 +147,17 @@ impl ReferenceSite<'_> {
 impl Symbols<'_> {
     // Type::method has two independent searches. The second consumes the
     // first functional parameter as the receiver (JLS §15.13.1).
-    fn reference_call(
-        &mut self,
-        caller: &str,
-        receiver: &Ty,
-        name: &str,
-        args: &[Ty],
-        binding: Binding,
-        at: Node<'_>,
-    ) -> Result<Call> {
+    fn reference_call(&mut self, site: &ReferenceSite<'_>, at: Node<'_>) -> Result<Call> {
+        let ReferenceSite {
+            caller,
+            receiver,
+            name,
+            binding,
+            sam,
+            diamond,
+            ..
+        } = *site;
+        let args = &sam.parameters;
         let owner = receiver.class_name().unwrap_or("java/lang/Object");
         let lookup = |symbols: &mut Self, args: &[Ty]| {
             symbols.overload(
@@ -166,6 +167,7 @@ impl Symbols<'_> {
                 Invocation {
                     args,
                     receiver: receiver.arguments(),
+                    diamond,
                     first: Phase::Strict,
                 },
                 at,

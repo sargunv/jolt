@@ -1590,6 +1590,7 @@ impl Symbols<'_> {
             Invocation {
                 args,
                 receiver: &[],
+                diamond: false,
                 first: Phase::Strict,
             },
             at,
@@ -1679,16 +1680,13 @@ impl Symbols<'_> {
                 .member
                 .signature
                 .as_deref()
-                .is_some_and(|s| s.starts_with('<'))
+                .is_some_and(|s| invocation.diamond || s.starts_with('<'))
         {
             return Ok(true);
         }
         let site = crate::generics::Inference {
             receiver: invocation.receiver,
-            // In a constructor lookup wildcard receiver slots are
-            // unresolved diamond arguments, not captured value types.
-            diamond: call.method.member.name == "<init>"
-                && invocation.receiver.contains(&Ty::Wildcard),
+            diamond: invocation.diamond,
             ..Default::default()
         };
         match self.specialize_call(owner, &mut call.clone(), site, invocation.args, at) {
@@ -1706,15 +1704,27 @@ impl Symbols<'_> {
         invocation: Invocation<'_>,
         at: Node<'_>,
     ) -> Result<Call> {
-        let Invocation {
-            args,
-            receiver,
-            first,
-        } = invocation;
         let owner = lookup.owner(at)?;
         let imported = matches!(lookup, MethodLookup::Imported(_));
         let candidates = self.candidates(lookup, name, at)?;
         let overloaded = candidates.len() > 1;
+        // Resolve.findDiamond quantifies the class variables alongside
+        // each constructor's own variables. The assignment target only
+        // constrains the selected invocation (JLS §18.5.1–2).
+        let free;
+        let mut invocation = invocation;
+        if invocation.diamond && overloaded && !invocation.args.is_empty() {
+            if invocation.receiver.is_empty() {
+                // A raw constructor reference has no receiver slots yet.
+                free = self.diamond_arguments(owner, None, at)?;
+                invocation.receiver = &free;
+            } else if invocation.receiver.iter().any(|arg| *arg != Ty::Wildcard) {
+                free = vec![Ty::Wildcard; invocation.receiver.len()];
+                invocation.receiver = &free;
+            }
+        }
+        let args = invocation.args;
+        let receiver = invocation.receiver;
         let mut choices = vec![];
         for candidate in candidates {
             if !self.accessible(lookup.caller(caller), &candidate, at)? {
@@ -1745,7 +1755,7 @@ impl Symbols<'_> {
             choices.push(choice);
         }
         for phase in [Phase::Strict, Phase::Loose, Phase::Varargs] {
-            if phase < first {
+            if phase < invocation.first {
                 continue;
             }
             let mut competing = Vec::new();
@@ -1818,6 +1828,7 @@ pub(super) enum Phase {
 pub(super) struct Invocation<'a> {
     pub args: &'a [Ty],
     pub receiver: &'a [Ty],
+    pub diamond: bool,
     pub first: Phase,
 }
 
