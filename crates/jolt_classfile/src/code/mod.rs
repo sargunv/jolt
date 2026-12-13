@@ -313,7 +313,7 @@ enum Insn {
     CheckCast(String),
     InstanceOf(String),
     NewArray(String, u8),
-    Invoke(Invoke, Box<Member>),
+    Invoke(Invoke, Box<Member>, Option<u32>),
     Dynamic(Box<Dynamic>),
     Field(Field, Box<Member>),
     Jump(Option<Condition>, Label, Resolution),
@@ -832,6 +832,24 @@ impl Code {
         self.insns.push(Insn::Invoke(
             kind,
             Box::new(Member::new(owner, name, descriptor)),
+            None,
+        ));
+    }
+
+    /// Invoke a public Object method found by interface lookup. The
+    /// supplied identity is unique to the resolution within this class.
+    /// Copies of an instruction (e.g. in a finally block) share it.
+    pub fn invoke_interface_object(
+        &mut self,
+        owner: &str,
+        name: &str,
+        descriptor: &str,
+        site: u32,
+    ) {
+        self.insns.push(Insn::Invoke(
+            Invoke::Interface,
+            Box::new(Member::new(owner, name, descriptor)),
+            Some(site),
         ));
     }
 

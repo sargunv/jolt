@@ -448,7 +448,208 @@ def spring():
         )
 
 
+def lowering():
+    yield Case(
+        "interface-object-lookup",
+        {
+            "Calls.java": """interface Base {}
+interface Declared extends Base { boolean equals(Object o); }
+interface Child extends Declared {}
+interface Other {}
+interface Overload { boolean equals(String s); }
+
+class Calls implements Child, Other, Overload {
+    public boolean equals(String s) { return false; }
+    public int hashCode() { return 42; }
+
+    static boolean fallback(Base i) { return i.equals(i) && i.equals(i); }
+    static boolean declared(Declared i) { return i.equals(i) && i.equals(i); }
+    static boolean inherited(Child i) { return i.equals(i) && i.equals(i); }
+    static boolean overload(Overload i) { return i.equals(i) && !i.equals("x"); }
+    static <T extends Base> boolean single(T i) { return i.equals(i) && i.equals(i); }
+    static <T extends Base & Other> boolean compound(T i) { return i.equals(i) && i.equals(i); }
+    static <T extends Declared & Other> boolean override(T i) { return i.equals(i); }
+    static <T extends Child & Other> Class<?> type(T i) { return i.getClass(); }
+    static int id(Base i) {
+        try { return i.hashCode(); }
+        finally { i.hashCode(); }
+    }
+
+    public static void main(String[] args) {
+        Calls c = new Calls();
+        System.out.println(fallback(c) && declared(c) && inherited(c) && overload(c));
+        System.out.println(single(c) && compound(c) && override(c));
+        System.out.println(type(c));
+        System.out.println(id(c));
+    }
+}
+"""
+        },
+        "Calls",
+    )
+    yield Case(
+        "pattern-local-lifetimes",
+        {
+            "PatternSlots.java": """class PatternSlots {
+    static int width(Object value) {
+        int size = value instanceof String text ? text.length() : 0;
+        boolean empty = value instanceof String text && text.isEmpty();
+        int adjusted = size + 1;
+        return empty ? 0 : adjusted;
+    }
+
+    static long unpack(Object value) {
+        if (value instanceof String x) {
+            long parsed = x.length();
+            return parsed;
+        } else if (value instanceof Integer x) {
+            int scalar = x;
+            return scalar;
+        } else if (value instanceof Long x) {
+            return x;
+        }
+        return -1L;
+    }
+
+    public static void main(String[] args) {
+        System.out.println(width("ab") + width("") + width(null));
+        System.out.println(unpack("abc") + unpack(5) + unpack(7L) + unpack(null));
+    }
+}
+"""
+        },
+        "PatternSlots",
+    )
+    yield Case(
+        "pattern-local-guards",
+        {
+            "Guards.java": """class Guards {
+    Object value;
+
+    int run(boolean useFirst) {
+        if (useFirst) {
+            int fixed = 1;
+            return fixed;
+        } else if (value instanceof String x && !x.isEmpty()) {
+            int width = x.length();
+            return width;
+        } else if (value instanceof Integer x) {
+            return x;
+        }
+        if (!(value instanceof String empty)) {
+            return -1;
+        }
+        int length = empty.length();
+        return length;
+    }
+
+    public static void main(String[] args) {
+        Guards test = new Guards();
+        System.out.println(test.run(true));
+        System.out.println(test.run(false));
+        test.value = "";
+        System.out.println(test.run(false));
+        test.value = "abc";
+        System.out.println(test.run(false));
+        test.value = 8;
+        System.out.println(test.run(false));
+    }
+}
+"""
+        },
+        "Guards",
+    )
+    yield Case(
+        "pattern-local-inferred",
+        {
+            "Inferred.java": """class Inferred {
+    static long count(Object value) {
+        var size = value instanceof String text ? (long) text.length() : -1L;
+        var missing = !(value instanceof String text) || text.isEmpty();
+        int length = missing ? 1 : 2;
+        return size + length;
+    }
+
+    public static void main(String[] args) {
+        System.out.println(count("abc") + count("") + count(null));
+    }
+}
+"""
+        },
+        "Inferred",
+    )
+    yield Case(
+        "dependent-sam-results",
+        {
+            "Factory.java": """import java.util.function.*;
+
+class Factory {
+    interface Sink<T> extends Consumer<T> {}
+    static <T> void use(Supplier<T> create, Sink<T> consume) {
+        consume.accept(create.get());
+    }
+    static String text() { return "formatted"; }
+}
+""",
+            "Main.java": """import java.util.*;
+import java.util.stream.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Factory.use(() -> Factory.text(), s -> System.out.println(s.length()));
+        Factory.use(() -> new StringBuilder("abc"), s -> System.out.println(s.reverse()));
+        Map<String, String> inferred = Stream.of("x").collect(
+            LinkedHashMap::new, (m, s) -> m.put(s, s), Map::putAll);
+        Map<String, String> explicit = Stream.of("y").<Map<String, String>>collect(
+            LinkedHashMap::new, (m, s) -> m.put(s, s), Map::putAll);
+        System.out.println(inferred);
+        System.out.println(explicit);
+        Map<String, List<String>> lists = new HashMap<>();
+        lists.computeIfAbsent("k", k -> new ArrayList<>()).add("value");
+        System.out.println(lists);
+    }
+}
+""",
+        },
+    )
+    yield Case(
+        "constructor-reference-receivers",
+        {
+            "Factory.java": """import java.util.function.*;
+
+class Factory {
+    final int offset;
+    Factory(int offset) { this.offset = offset; }
+    class Product {
+        int value;
+        Product(int n) { value = offset + n; }
+    }
+    class Builder {
+        final IntFunction<Product> first;
+        Builder() { first = Product::new; }
+        IntFunction<Product> next() { return Product::new; }
+    }
+}
+""",
+            "Main.java": """import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Factory.Builder b = new Factory(40).new Builder();
+        System.out.println(b.first.apply(1).value);
+        System.out.println(b.next().apply(2).value);
+        List<String> words = List.of("a", "b");
+        System.out.println(words.toArray(String[]::new).getClass());
+        System.out.println(words.toArray(String[]::new).getClass());
+    }
+}
+""",
+        },
+    )
+
+
 def semantics():
+    yield from lowering()
     yield program(
         "boxed-casts",
         """

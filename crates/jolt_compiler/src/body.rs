@@ -70,6 +70,32 @@ pub(super) fn expression_pos(expr: j::Expression<'_>) -> jolt_syntax::TextSize {
     )
 }
 
+/// `TransPatterns` forwards bindings to the outermost expression or
+/// statement. A nested body owns its bindings. Record destructuring
+/// separately allocates the component slots.
+fn hoisted_patterns(expr: j::Expression<'_>) -> impl Iterator<Item = j::TypePattern<'_>> {
+    let mut stack = vec![expr.syntax()];
+    std::iter::from_fn(move || {
+        while let Some(node) = stack.pop() {
+            if let Some(pattern) = j::TypePattern::cast(node) {
+                return Some(pattern);
+            }
+            if j::LambdaExpression::cast(node).is_none()
+                && j::ClassBody::cast(node).is_none()
+                && j::SwitchBlock::cast(node).is_none()
+                && j::RecordPattern::cast(node).is_none()
+            {
+                stack.extend(
+                    node.children()
+                        .rev()
+                        .filter_map(jolt_syntax::SyntaxElement::as_node),
+                );
+            }
+        }
+        None
+    })
+}
+
 /// JLS §16. Reads require assignment on every incoming path. A final
 /// variable can be written only when no incoming path has assigned it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -205,6 +231,9 @@ pub(super) struct Body<'s, 'b, 'p> {
     pub(super) lambda_context: Option<LambdaContext<'b, 's>>,
     pub(super) next_slot: u16,
     pub(super) guard_start: Option<u16>,
+    /// `TransPatterns` hoists storage, but names still enter scope only
+    /// on the matching edge. Key by declaration, since arms may reuse names.
+    pattern_slots: std::collections::HashMap<jolt_syntax::NodeId, u16>,
     pub(super) capture_start: u16,
     pub(super) before_super: bool,
     /// Whether the enclosing field or block initializer is static. Lambda
@@ -234,6 +263,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             code: Code::new(),
             next_slot: u16::from(method.member.access & access::STATIC == 0),
             guard_start: None,
+            pattern_slots: std::collections::HashMap::new(),
             before_super: false,
             capture_start: 0,
             initializing,
@@ -487,7 +517,13 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         assigned: bool,
         at: Node<'_>,
     ) -> Result<u16> {
-        let slot = self.temp(&ty, at)?;
+        let slot = if !self.pattern_slots.is_empty()
+            && let Some(slot) = self.pattern_slots.remove(&at.id())
+        {
+            slot
+        } else {
+            self.temp(&ty, at)?
+        };
         if let Some(name) = verification_type(&ty) {
             self.code.reference_local(slot, name);
         }
@@ -556,12 +592,18 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         self.check_local_name(name, at)?;
         // The null type cannot be the inferred type of a local. Reserve
         // its name only until the initializer determines the slot width.
+        let slot = self.next_slot;
         self.locals
-            .push(Local::new(name, Ty::Null, self.next_slot, true, true));
-        let ty = self.expr(expr)?;
+            .push(Local::new(name, Ty::Null, slot, true, true));
+        let (ty, mut init) = self.fragment(expr)?;
         if matches!(ty, Ty::Void | Ty::Null) {
             return Err(error(at, "cannot infer local type"));
         }
+        // Gen.visitVarDef allocates the variable before evaluating the
+        // initializer. Move any pattern bindings above its inferred width.
+        init.insert_local(slot, 1 + u16::from(ty.wide()))
+            .map_err(|_| error(at, "too many local variables"))?;
+        self.code.append(init);
         self.locals.pop();
         let slot = self.bind_local(name, ty.clone(), is_final, true, at)?;
         Ok((ty, slot))
@@ -911,7 +953,15 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
     fn lower_statement(&mut self, s: j::Statement<'s>) -> Result<bool> {
         use j::Statement as S;
         let at = s.syntax();
-        self.line(at);
+        // Gen.internalVisitBlock clears pending statement positions at
+        // the end of the block. A trailing empty statement generates no
+        // instruction, unlike a standalone empty arm before an else.
+        if !(matches!(s, S::Block(_))
+            || matches!(s, S::EmptyStatement(_))
+                && at.parent().and_then(j::BlockStatement::cast).is_some())
+        {
+            self.line(at);
+        }
         match s {
             S::Block(b) => self.block(b),
             S::EmptyStatement(_) => Ok(true),
@@ -1133,10 +1183,33 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         Some(test)
     }
 
+    /// TransPatterns.BasicBindingContext forwards declarations to its
+    /// parent up to the enclosing block. All conditions in an else-if
+    /// ladder therefore reserve storage before the first arm's locals.
+    fn reserve_if_bindings(&mut self, mut branch: j::IfStatement<'s>) -> Result<()> {
+        if !matches!(branch.else_branch(), Some(j::Statement::IfStatement(_))) {
+            return Ok(());
+        }
+        loop {
+            for pattern in hoisted_patterns(branch.condition().at(branch.syntax())?) {
+                let node = pattern.syntax();
+                if self.class.unit.text(pattern.name().at(node)?) != "_" {
+                    let slot = self.temp(&Ty::Null, node)?;
+                    self.pattern_slots.insert(node.id(), slot);
+                }
+            }
+            let Some(j::Statement::IfStatement(next)) = branch.else_branch() else {
+                return Ok(());
+            };
+            branch = next;
+        }
+    }
+
     fn if_statement(&mut self, mut i: j::IfStatement<'s>) -> Result<bool> {
         // Like the parser, walk an arbitrarily long else-if ladder without
         // recursion. Every arm that completes flows to the same join.
         let first_slot = self.next_slot;
+        self.reserve_if_bindings(i)?;
         let base = self.locals.len();
         let end = self.code.label();
         let mut joined = None;
@@ -1204,9 +1277,12 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         }
         // TransPatterns.visitIf wraps non-escaping bindings in a block.
         // Retire its slots only after both branches have completed.
-        if self.locals.len() == base {
-            self.end_scopes(first_slot);
-        }
+        let limit = self.locals[base..]
+            .iter()
+            .map(|l| l.slot + 1 + u16::from(l.ty.wide()))
+            .max()
+            .unwrap_or(first_slot);
+        self.end_scopes(limit);
         Ok(falls || joined.is_some())
     }
 
@@ -1346,20 +1422,38 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         Ok(normal)
     }
 
+    /// Lower builds the synthetic loop at the start of the translated
+    /// expression. A cast inserted by `TransTypes` starts at the original
+    /// expression's preferred position, e.g. the opening '(' of a call.
+    fn iterable_source(&mut self, expr: j::Expression<'s>) -> Result<(Ty, jolt_syntax::TextSize)> {
+        let outer = std::mem::take(&mut self.code);
+        let value = self.operand(expr, None)?;
+        let mut start = expr.syntax().text_range().start();
+        if let Some(erased) = &value.erased
+            && let Some(name) = self.coercion(&value.ty, &erased.ty, &value.ty, expr.syntax())?
+        {
+            erased.checkcast(&mut self.code, &name);
+            start = expression_pos(expr);
+        }
+        let code = std::mem::replace(&mut self.code, outer);
+        self.line_at(start);
+        self.code.append(code);
+        Ok((value.ty, start))
+    }
+
     fn enhanced_for(&mut self, stmt: j::EnhancedForStatement<'s>) -> Result<bool> {
         let at = stmt.syntax();
         let j::EnhancedForVariableSyntax::EnhancedForVariable(var) = stmt.variable().at(at)? else {
             return Err(feature(at));
         };
         let iterable = stmt.iterable().at(at)?;
-        self.expression_line(iterable);
-        let source = self.expr(iterable)?;
+        let (source, start) = self.iterable_source(iterable)?;
         // Evaluate the sequence exactly once, before introducing the variable.
         let top = self.code.label();
         let next = self.code.label();
         let exit = self.code.label();
         let sequence = self.next_slot;
-        let (element, index) = self.next_element(source, top, exit, at)?;
+        let (element, index) = self.next_element(source, top, exit, start, iterable.syntax())?;
         let ty = match var.r#type().at(at)? {
             j::EnhancedForVariableType::Type(t) => self
                 .symbols
@@ -1426,7 +1520,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         if falls || state.continues.is_some() {
             self.end_loop(Some(&self.assigned()), at)?;
             if let Some(index) = index {
-                self.expression_line(iterable);
+                self.line_at(start);
                 self.code.iinc(index, 1);
             } else if let j::Statement::Block(block) = body
                 && let Some(close) = block.close_brace()
@@ -1451,6 +1545,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         source: Ty,
         top: jolt_classfile::Label,
         exit: jolt_classfile::Label,
+        start: jolt_syntax::TextSize,
         at: Node<'_>,
     ) -> Result<(Ty, Option<u16>)> {
         let sequence = self.temp(&source, at)?;
@@ -1459,6 +1554,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             // Lower.visitArrayForeachLoop caches both the array and its
             // length before the first condition, even for an empty loop.
             let length = self.temp(&Ty::Int, at)?;
+            self.line_at(start);
             self.code.load(Kind::Ref, sequence);
             self.code.emit(Op::ArrayLength);
             self.code.store(Kind::Int, length);
@@ -1490,6 +1586,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 .method
                 .member;
             let interface = self.symbols.get(owner, at)?.access & access::INTERFACE != 0;
+            self.line_at(start);
             self.code.invoke(
                 crate::expression::invocation(member.access, interface),
                 owner,
@@ -1715,6 +1812,7 @@ impl<'s> Body<'s, '_, '_> {
         if matches!(alternative, j::Expression::AssignmentExpression(_)) {
             return Err(error(at, "cannot assign to a conditional expression"));
         }
+        let first_slot = self.next_slot;
         let base = self.locals.len();
         let otherwise = self.code.label();
         let done = self.code.label();
@@ -1808,6 +1906,8 @@ impl<'s> Body<'s, '_, '_> {
         self.code.append(fragment);
         self.convert_arm(&right, no_item, &ty, alternative.syntax())?;
         self.bind_result(done, &ty);
+        // Gen.visitLetExpr releases the binding after loading the result.
+        self.end_scopes(first_slot);
         Ok((ty, phase))
     }
 
@@ -1839,7 +1939,36 @@ impl<'s> Body<'s, '_, '_> {
         Ok(())
     }
 
+    /// TransPatterns.BasicBindingContext decorates a boolean value with
+    /// synthetic local declarations at the outer binary operator. An if
+    /// condition hoists them to the statement instead. Negation and
+    /// parentheses do not introduce a context of their own.
+    fn binding_line(&mut self, mut expr: j::Expression<'s>) -> Result<()> {
+        loop {
+            expr = crate::operators::unparenthesized(expr)?;
+            match expr {
+                j::Expression::UnaryExpression(u) => expr = u.operand().at(u.syntax())?,
+                j::Expression::InstanceofExpression(i) => {
+                    if let Some(j::InstanceofTargetSyntax::TypePattern(p)) = i.target() {
+                        self.line(p.syntax());
+                    }
+                    break;
+                }
+                j::Expression::BinaryExpression(_) => {
+                    if hoisted_patterns(expr).next().is_some() {
+                        self.expression_line(expr);
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn boolean_value(&mut self, expr: j::Expression<'s>) -> Result<Ty> {
+        self.binding_line(expr)?;
+        let first_slot = self.next_slot;
         let base = self.locals.len();
         let no = self.code.label();
         let done = self.code.label();
@@ -1852,6 +1981,7 @@ impl<'s> Body<'s, '_, '_> {
         self.code.bind(no);
         self.code.int(0);
         self.code.bind(done);
+        self.end_scopes(first_slot);
         Ok(Ty::Boolean)
     }
 
@@ -1943,7 +2073,7 @@ impl<'s> Body<'s, '_, '_> {
             }
             E::InstanceofExpression(i) => {
                 if let Some(pattern) = j::Pattern::cast(i.target().at(at)?.syntax()) {
-                    return self.pattern(i.expression().at(at)?, pattern, sense, target);
+                    return self.pattern(i, pattern, sense, target);
                 }
             }
             _ => (),
@@ -2146,8 +2276,8 @@ impl<'s> Body<'s, '_, '_> {
     /// TransPatterns.visitTypeTest reuses local variables, including
     /// parameters and earlier pattern bindings. Fields and array elements
     /// must be evaluated once, even if their expressions are simple names.
-    fn pattern_value(&mut self, expr: j::Expression<'s>) -> Result<(Ty, PatternValue)> {
-        let expr = crate::operators::unparenthesized(expr)?;
+    fn pattern_value(&mut self, test: j::InstanceofExpression<'s>) -> Result<(Ty, PatternValue)> {
+        let expr = crate::operators::unparenthesized(test.expression().at(test.syntax())?)?;
         let at = expr.syntax();
         if let j::Expression::NameExpression(n) = expr
             && let name = self.class.unit.text(n.identifier().at(at)?)
@@ -2161,6 +2291,9 @@ impl<'s> Body<'s, '_, '_> {
                 PatternValue::Slot(slot),
             ));
         }
+        // TransPatterns.visitTypeTest puts the synthetic operand
+        // temporary at the instanceof keyword. Locals need no temporary.
+        self.expression_line(j::Expression::InstanceofExpression(test));
         let value = self.operand(expr, None)?;
         Ok((value.ty, PatternValue::Stack(value.erased.map(|e| e.ty))))
     }
@@ -2176,13 +2309,13 @@ impl<'s> Body<'s, '_, '_> {
 
     fn pattern(
         &mut self,
-        expr: j::Expression<'s>,
+        test: j::InstanceofExpression<'s>,
         pattern: j::Pattern<'s>,
         sense: bool,
         target: Label,
     ) -> Result<Guard<'s>> {
         let at = pattern.syntax();
-        let (source, value) = self.pattern_value(expr)?;
+        let (source, value) = self.pattern_value(test)?;
         if source.kind() != Kind::Ref {
             return Err(error(at, "instanceof requires a reference"));
         }
@@ -2244,6 +2377,15 @@ impl<'s> Body<'s, '_, '_> {
         self.code.instance_of(&name);
         self.code.jump(Condition::Eq, miss);
         if let Some(slot) = binding {
+            // TransPatterns.visitBindingPattern emits the assignment as
+            // an expression statement at the start of the pattern.
+            if at
+                .parent()
+                .and_then(j::InstanceofExpression::cast)
+                .is_some()
+            {
+                self.line(at);
+            }
             self.code.load(Kind::Ref, temp);
             // TransPatterns.convert compares erased types. A generic call
             // returning String at the source can still require checkcast.

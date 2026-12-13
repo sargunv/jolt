@@ -82,6 +82,9 @@ enum Item {
     Utf8(Name),
     Named(u8, Name),
     Member(Member),
+    // Resolve.findMethod synthesizes a method symbol for each Object
+    // lookup on an interface. Its poolKey is the symbol itself.
+    SiteMember(Member, u32),
     Handle(u8, Member),
     NameAndType(Name, Name),
     Dynamic(u16, Name, Name),
@@ -220,7 +223,7 @@ impl Pool {
                 self.bytes.push(tag);
                 self.reference(Item::Utf8(name));
             }
-            Item::Member(member) => {
+            Item::Member(member) | Item::SiteMember(member, _) => {
                 self.bytes.push(member.tag);
                 self.reference(Item::Named(7, member.owner));
                 self.reference(Item::NameAndType(member.name, member.descriptor));
@@ -341,9 +344,19 @@ impl Pool {
         }
     }
 
-    pub(super) fn member(&mut self, tag: u8, owner: &str, name: &str, descriptor: &str) -> u16 {
+    pub(super) fn member(
+        &mut self,
+        tag: u8,
+        owner: &str,
+        name: &str,
+        descriptor: &str,
+        site: Option<u32>,
+    ) -> u16 {
         let member = self.member_key(tag, owner, name, descriptor);
-        self.intern(Item::Member(member))
+        self.intern(match site {
+            Some(id) => Item::SiteMember(member, id),
+            None => Item::Member(member),
+        })
     }
 
     pub(super) fn name_and_type(&mut self, name: &str, descriptor: &str) -> u16 {

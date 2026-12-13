@@ -366,9 +366,18 @@ interface. This class can also hold enum switch tables.
 Method resolution keeps the declaration for substitution and access checks.
 Generation selects the binary qualifier and invocation opcode separately. For
 example, a call through a subinterface can name that interface even if its
-parent declares the method. An enhanced `for` loop calls `iterator()` on the
-erased sequence type and uses its return descriptor. An array loop saves the
-array and its length before the first iteration.
+parent declares the method. When interface lookup finds no applicable
+declaration, javac searches the public methods of `Object`. Each successful
+fallback creates a distinct symbol. The constant pool preserves the identity of
+each lookup, including when a `finally` block emits several copies of one call.
+An intersection bound has a superclass, so a call to `Object.equals` through
+`T extends I & J` can use `invokevirtual` even when `I` is an interface.
+
+An enhanced `for` loop calls `iterator()` on the erased sequence type and uses
+its return descriptor. An array loop saves the array and its length before the
+first iteration. The synthetic loop takes its line number from the start of the
+translated sequence expression. A cast inserted during erasure can move this
+position to the opening parenthesis of a method call.
 
 A call to `super.method()` generally names the direct superclass in its
 `invokespecial` instruction. Methods declared by `Object` keep that owner on
@@ -441,8 +450,11 @@ When a single functional argument determines a method's result variable, its
 inferred result contributes to both the lambda implementation signature and the
 instantiated descriptor passed to the JVM. For example, mapping `String::length`
 over a stream of strings can supply `Integer` as the result type. A fixed target
-such as `Stream<Number>` constrains that choice. A variable shared by several
-operands can still produce a broader descriptor than javac.
+such as `Stream<Number>` constrains that choice. If a later functional argument
+takes the earlier result as input, the compiler can use the inferred type when
+checking that argument. For example, a supplier of `StringBuilder` allows a
+following consumer to call `reverse()`. Inference across several producers of
+the same variable remains incomplete.
 
 An intersection such as `(Runnable & Serializable)` combines the abstract
 methods and defaults of all its bounds. The compiler checks the combined
@@ -584,7 +596,11 @@ Sealed types, type and record patterns, guards and switch exhaustiveness work
 for common cases. An `instanceof` pattern can reuse a local variable's slot for
 its input. The compiler saves a field read, call or array access in a temporary
 so that the test and the binding use the same value. Only a successful match
-stores the binding.
+stores the binding. For an `if` and its `else if` arms, the compiler reserves
+slots for type patterns in the conditions before allocating the first arm's
+locals. The slots are keyed by declaration so that disjoint arms can reuse a
+name. Boolean and conditional expressions release their temporary bindings when
+the result is on the stack.
 
 In an assignment, each arm of a switch expression receives the target type, so
 it can yield a lambda or a method reference. A standalone switch expression

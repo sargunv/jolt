@@ -37,7 +37,7 @@ use crate::{
     constants::{self, Immediate},
     control::SwitchResult,
     error, feature,
-    generics::{FunctionalContext, Inference},
+    generics::{FunctionalContext, Inference, MethodBound},
     inner::Access,
     item, literals,
     symbols::{MethodLookup, Phase, Resolved, dimensions},
@@ -189,10 +189,11 @@ impl Receiver {
     fn invocation<'a>(
         &self,
         method: &'a Resolved,
-        owner: &'a str,
+        lookup: MethodLookup<'a>,
         symbols: &mut crate::symbols::Symbols<'_>,
         at: Node<'_>,
     ) -> Result<(Invoke, &'a str)> {
+        let owner = lookup.owner(at)?;
         let flags = method.member.access;
         let (link, interface) = if method.owner == owner
             || matches!(self, Self::Imported(_))
@@ -204,7 +205,8 @@ impl Receiver {
             // Resolve.findMethod treats Object's public methods as members
             // of an interface. On a class they retain Object as the owner.
             let object = method.owner == "java/lang/Object";
-            let interface = (object || method.interface)
+            let interface = (object && !matches!(lookup, MethodLookup::Intersection(_))
+                || method.interface)
                 && symbols.get(owner, at)?.access & access::INTERFACE != 0;
             if object && !interface {
                 (method.owner.as_str(), false)
@@ -1885,22 +1887,6 @@ impl<'s> Body<'s, '_, '_> {
         }
     }
 
-    fn secondary_receiver(
-        &mut self,
-        receiver: &Receiver,
-        method: &str,
-        at: Node<'s>,
-    ) -> Result<Option<Receiver>> {
-        if let Receiver::Value(Ty::Variable(name, erasure)) = receiver
-            && let Some(bound) =
-                self.symbols
-                    .secondary_method_bound(self.class.unit, name, erasure, method, at)?
-        {
-            return Ok(Some(Receiver::Value(bound)));
-        }
-        Ok(None)
-    }
-
     fn invoke_method(
         &mut self,
         receiver: &Receiver,
@@ -1930,11 +1916,36 @@ impl<'s> Body<'s, '_, '_> {
             {
                 method.qualify(self.symbols, lookup.caller(&self.class.name), owner, at)?;
             }
-            let (kind, link) = receiver.invocation(method, owner, self.symbols, at)?;
-            self.code
-                .invoke(kind, link, &method.member.name, &method.member.descriptor);
+            let (kind, link) = receiver.invocation(method, lookup, self.symbols, at)?;
+            let member = &method.member;
+            if kind == Invoke::Interface && method.owner == "java/lang/Object" {
+                // Resolve.findMethod creates a fresh symbol only when lookup
+                // on the interface failed. A declaration on an interface
+                // (including an inherited one) still has its usual identity.
+                let site = u32::try_from(at.id().index()).ok().at(at)?;
+                self.code
+                    .invoke_interface_object(link, &member.name, &member.descriptor, site);
+            } else {
+                self.code
+                    .invoke(kind, link, &member.name, &member.descriptor);
+            }
         }
         Ok(())
+    }
+
+    fn method_bound(
+        &mut self,
+        receiver: &Receiver,
+        name: &str,
+        at: Node<'_>,
+    ) -> Result<MethodBound> {
+        match receiver {
+            Receiver::Value(Ty::Variable(var, erasure)) => {
+                self.symbols
+                    .method_bound(self.class.unit, var, erasure, name, at)
+            }
+            _ => Ok(MethodBound::Single),
+        }
     }
 
     fn method_call(
@@ -1962,7 +1973,12 @@ impl<'s> Body<'s, '_, '_> {
                 .invoke(Invoke::Virtual, &owner, "clone", "()Ljava/lang/Object;");
             return Operand::member(ty.clone(), "Ljava/lang/Object;", at);
         }
-        let secondary = self.secondary_receiver(receiver, name, at)?;
+        let bound = self.method_bound(receiver, name, at)?;
+        let (secondary, compound) = match bound {
+            MethodBound::Single => (None, false),
+            MethodBound::Primary => (None, true),
+            MethodBound::Secondary(ty) => (Some(Receiver::Value(ty)), false),
+        };
         let receiver = secondary.as_ref().unwrap_or(receiver);
         let owner = self.owner(receiver, at)?.to_owned();
         // A super call can specialize both the member's own arguments
@@ -2027,6 +2043,7 @@ impl<'s> Body<'s, '_, '_> {
                 owner: &owner,
                 caller,
             },
+            _ if compound => MethodLookup::Intersection(&owner),
             _ => MethodLookup::Type(&owner),
         };
         let resolved = self.arguments(lookup, name, args, site, at)?;

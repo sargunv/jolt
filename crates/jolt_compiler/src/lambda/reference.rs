@@ -283,7 +283,18 @@ impl<'s> Body<'s, '_, '_> {
                 format!("method reference returns {result}, expected {}", sam.result),
             ));
         }
-        let mut refinement = if sam.result.infer_lambda_result(target) {
+        // A provisional array or parameterized target guides constructor
+        // inference. Narrow it only for an open invocation variable, never
+        // for a declaration's fixed wildcard such as ? extends List<T>.
+        let mut refinement = if let Some(index) = result_slot
+            && matches!(sam.result, Ty::Array(_) | Ty::Applied(..))
+            && let Ty::Applied(owner, args) = target
+            && matches!(args.get(index), Some(Ty::Extends(_)))
+        {
+            let mut args = args.clone();
+            args[index] = result.clone();
+            Some(Ty::Applied(owner.clone(), args))
+        } else if sam.result.infer_lambda_result(target) {
             let result = result
                 .wrapper()
                 .map_or_else(|| result.clone(), |name| Ty::Class(name.into()));
@@ -322,9 +333,9 @@ impl<'s> Body<'s, '_, '_> {
         at: Node<'_>,
     ) -> Result<()> {
         if let Ty::Variable(var, erasure) = &*ty
-            && let Some(bound) =
+            && let crate::generics::MethodBound::Secondary(bound) =
                 self.symbols
-                    .secondary_method_bound(self.class.unit, var, erasure, name, at)?
+                    .method_bound(self.class.unit, var, erasure, name, at)?
         {
             if *binding == Binding::Type {
                 let first = sam
@@ -462,6 +473,17 @@ impl<'s> Body<'s, '_, '_> {
             .any(|t| matches!(t, Ty::Wildcard | Ty::Extends(_) | Ty::Super(_)))
         {
             return Err(error(at, "wildcard in constructor type"));
+        }
+        // MemberReferenceToLambda creates a new-expression inside the
+        // adapter. Capture the lexical receiver, even for a sibling type.
+        // A constructor instead has the hidden enclosing parameter.
+        let constructor = self.method.member.name == "<init>" && self.initializing.is_none();
+        if !constructor
+            && !self.early_receiver()
+            && self.symbols.get(owner, at)?.enclosing_class.is_some()
+        {
+            self.load_this(at)?;
+            return Ok(format!("L{};", self.class.name));
         }
         Ok(self
             .implicit_outer(owner, false, at)?
@@ -739,7 +761,18 @@ impl<'s> Body<'s, '_, '_> {
         let mut slot = 0;
         if !captures.is_empty() || (!constructor && target.access & access::STATIC == 0) {
             code.load(Kind::Ref, slot);
-            if binding == Binding::Secondary {
+            if constructor && instance {
+                let outer = self
+                    .symbols
+                    .get(owner, at)?
+                    .enclosing_class
+                    .clone()
+                    .at(at)?;
+                if let Some(receiver) = self.outer_receiver(owner, &outer, false, at)? {
+                    self.symbols
+                        .outer_fields(&mut code, &self.class.name, false, &receiver, at)?;
+                }
+            } else if binding == Binding::Secondary {
                 // The erased SAM receiver can be unrelated to the bound
                 // that declares the method. Adapt before invokeinterface.
                 descriptor.push_str(&sam.parameters[0].descriptor());

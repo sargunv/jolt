@@ -492,6 +492,41 @@ pub(super) fn discard_qualifier(code: &mut Code) {
 }
 
 impl Symbols<'_> {
+    /// Walk from the receiver on the stack to the selected enclosing
+    /// instance. Synthetic constructor-reference bodies use the same path.
+    pub(super) fn outer_fields<'a>(
+        &'a mut self,
+        code: &mut Code,
+        mut current: &'a str,
+        enclosing: bool,
+        owner: &str,
+        at: Node<'_>,
+    ) -> Result<()> {
+        if enclosing {
+            current = self.source[current]
+                .enclosing_class
+                .as_deref()
+                .ok_or_else(|| error(at, "no enclosing instance"))?;
+        }
+        while current != owner {
+            let capture = self
+                .nests
+                .get_mut(current)
+                .and_then(|n| n.capture.as_mut())
+                .ok_or_else(|| error(at, "no enclosing instance"))?;
+            let parent = self.source[current].enclosing_class.as_deref().at(at)?;
+            capture.retained = true;
+            code.field(
+                Field::GetField,
+                current,
+                &capture.field,
+                &format!("L{parent};"),
+            );
+            current = parent;
+        }
+        Ok(())
+    }
+
     pub(super) fn source_parameters(
         &mut self,
         owner: &str,
@@ -587,39 +622,16 @@ impl<'s> Body<'s, '_, '_> {
         if self.is_static() {
             return Err(error(at, "instance member in static context"));
         }
-        let mut current = self.class.name.as_str();
         let constructor = self.method.member.name == "<init>" && self.initializing.is_none();
-        if constructor || self.early_receiver() {
+        let enclosing = constructor || self.early_receiver();
+        if enclosing {
             // Slot 1 in a constructor, slot 0 in its static lambda body.
             self.code.load(Kind::Ref, u16::from(constructor));
-            current = self.symbols.source[current]
-                .enclosing_class
-                .as_deref()
-                .ok_or_else(|| error(at, "no enclosing instance"))?;
         } else {
             self.load_this(at)?;
         }
-        while current != owner {
-            let capture = self
-                .symbols
-                .nests
-                .get_mut(current)
-                .and_then(|n| n.capture.as_mut())
-                .ok_or_else(|| error(at, "no enclosing instance"))?;
-            let parent = self.symbols.source[current]
-                .enclosing_class
-                .as_deref()
-                .at(at)?;
-            capture.retained = true;
-            self.code.field(
-                Field::GetField,
-                current,
-                &capture.field,
-                &format!("L{parent};"),
-            );
-            current = parent;
-        }
-        Ok(())
+        self.symbols
+            .outer_fields(&mut self.code, &self.class.name, enclosing, owner, at)
     }
 
     /// An explicit `this()` or `super()` invocation passes a surrounding
@@ -634,6 +646,22 @@ impl<'s> Body<'s, '_, '_> {
         let Some(outer) = self.symbols.get(owner, at)?.enclosing_class.clone() else {
             return Ok(None);
         };
+        if let Some(receiver) = self.outer_receiver(owner, &outer, constructor_chain, at)? {
+            self.load_outer(&receiver, at)?;
+        } else {
+            self.load_this(at)?;
+        }
+        Ok(Some(outer))
+    }
+
+    /// None selects the current receiver, Some names a lexical ancestor.
+    pub(super) fn outer_receiver(
+        &mut self,
+        owner: &str,
+        outer: &str,
+        constructor_chain: bool,
+        at: Node<'_>,
+    ) -> Result<Option<String>> {
         // A local class always captures the lexical instance at its
         // declaration, even inside another subclass of that same type.
         let local = self
@@ -648,16 +676,14 @@ impl<'s> Body<'s, '_, '_> {
                         .symbols
                         .hierarchy(&self.class.name, at, |c| c.name == outer)?)
         {
-            self.load_this(at)?;
-            return Ok(Some(outer));
+            return Ok(None);
         }
         let mut next = self.symbols.source[&self.class.name]
             .enclosing_class
             .clone();
         while let Some(name) = next.take() {
             if name == outer || !local && self.symbols.hierarchy(&name, at, |c| c.name == outer)? {
-                self.load_outer(&name, at)?;
-                return Ok(Some(outer));
+                return Ok(Some(name));
             }
             next.clone_from(&self.symbols.source[&name].enclosing_class);
         }

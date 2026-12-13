@@ -902,6 +902,14 @@ impl Functional {
 }
 
 impl Symbols<'_> {
+    /// A later parameter may be an ordinary type or another functional
+    /// interface. Only the latter can force an input variable to resolve.
+    /// Use the instantiated descriptor so inherited methods participate.
+    pub(super) fn functional_input(&mut self, target: &Ty, variable: &Ty, at: Node<'_>) -> bool {
+        self.functional(target, at)
+            .is_ok_and(|sam| sam.parameters.contains(variable))
+    }
+
     fn functional(&mut self, target: &Ty, at: Node<'_>) -> Result<Functional> {
         if let Some(bounds) = self.intersection_bounds(target) {
             let mut grounded = None;

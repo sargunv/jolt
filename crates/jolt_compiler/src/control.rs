@@ -106,6 +106,16 @@ struct Cases<'s> {
     enums: HashMap<String, enums::EnumLabels>,
 }
 
+impl Cases<'_> {
+    fn requires_pattern_dispatch(&self) -> bool {
+        self.enhanced
+            || self
+                .tests
+                .iter()
+                .any(|(_, test)| !matches!(test, LabelTest::Variant { .. }))
+    }
+}
+
 /// The target of a switch result expression (§15.28). Invocation
 /// conversion excludes the narrowing of integer constant expressions.
 pub(super) enum SwitchResult {
@@ -414,6 +424,10 @@ impl<'s> Body<'s, '_, '_> {
                     self.release(&resource);
                 }
             }
+        }
+        // Gen.visitReturn restores the statement position only after the
+        // result has been saved and all intervening finalizers have run.
+        if transfer == Transfer::Return || resume.is_some() {
             self.line(at);
         }
         match transfer {
@@ -483,7 +497,6 @@ impl<'s> Body<'s, '_, '_> {
                 self.check_value(value)?;
             }
         }
-        self.line(at);
         // A finally block may still initialize blank final fields, or
         // discard the return. Check only paths that reach the actual exit.
         self.transfer(Transfer::Return, self.finals.assigned.clone(), at)?;
@@ -646,11 +659,12 @@ impl<'s> Body<'s, '_, '_> {
         let (selector_ty, selector_code) = self.fragment(selector)?;
         let exit = self.code.label();
         let (mut entries, cases) = self.switch_labels(block, &selector_ty)?;
-        let typed = cases.enhanced
-            || cases
-                .tests
-                .iter()
-                .any(|(_, test)| !matches!(test, LabelTest::Variant { .. }));
+        let typed = cases.requires_pattern_dispatch();
+        // Lower replaces enum and string switches with new trees that
+        // have the position of the switch keyword and no closing position.
+        let replaced = !typed
+            && cases.null.is_none()
+            && (cases.enum_selector || selector_ty.class_name() == Some("java/lang/String"));
         let exhaustive = expression || cases.null.is_some() || typed;
         let unmatched = (exhaustive && cases.default.is_none()).then(|| self.code.label());
         let default = cases.default.or(unmatched);
@@ -705,6 +719,12 @@ impl<'s> Body<'s, '_, '_> {
             }
             let ty = self.finish_switch_value(at, exit, outcomes, switch_slot)?;
             self.end_scopes(switch_slot);
+            // Gen.handleSwitch leaves TreeInfo.endPos pending at the join.
+            if replaced {
+                self.line(at.parent().at(at)?);
+            } else {
+                self.line_at(block.close_brace().at(at)?.text_range().start());
+            }
             return Ok((true, Some(ty)));
         }
         let mut state = self.leave(at, falls)?;
@@ -1147,7 +1167,15 @@ impl<'s> Body<'s, '_, '_> {
                             self.line(t.syntax());
                             self.throw_stmt(t)?
                         }
-                        j::SwitchRuleBody::Block(b) => self.block(b)?,
+                        j::SwitchRuleBody::Block(b) => {
+                            let completes = self.block(b)?;
+                            // Lower.handleSwitch synthesizes a break at
+                            // TreeInfo.endPos of a normally completing rule.
+                            if completes {
+                                self.line_at(b.close_brace().at(at)?.text_range().start());
+                            }
+                            completes
+                        }
                     };
                     if completes {
                         if expression {

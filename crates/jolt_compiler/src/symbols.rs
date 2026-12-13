@@ -239,14 +239,21 @@ impl Symbols<'_> {
 #[derive(Clone, Copy)]
 pub(super) enum MethodLookup<'a> {
     Type(&'a str),
-    Enclosing { owner: &'a str, caller: &'a str },
+    /// An intersection has a class superclass even when it erases to an interface.
+    Intersection(&'a str),
+    Enclosing {
+        owner: &'a str,
+        caller: &'a str,
+    },
     Imported(&'a [Resolved]),
 }
 
 impl<'a> MethodLookup<'a> {
     pub(super) fn owner(self, at: Node<'_>) -> Result<&'a str> {
         match self {
-            Self::Type(owner) | Self::Enclosing { owner, .. } => Ok(owner),
+            Self::Type(owner) | Self::Intersection(owner) | Self::Enclosing { owner, .. } => {
+                Ok(owner)
+            }
             Self::Imported(methods) => Ok(&methods.first().at(at)?.owner),
         }
     }
@@ -1765,7 +1772,9 @@ impl Symbols<'_> {
         at: Node<'_>,
     ) -> Result<Vec<Resolved>> {
         let owner = match lookup {
-            MethodLookup::Type(owner) | MethodLookup::Enclosing { owner, .. } => owner,
+            MethodLookup::Type(owner)
+            | MethodLookup::Intersection(owner)
+            | MethodLookup::Enclosing { owner, .. } => owner,
             MethodLookup::Imported(methods) => return Ok(methods.to_vec()),
         };
         let mut candidates = Vec::new();
@@ -1931,7 +1940,6 @@ impl Symbols<'_> {
         at: Node<'_>,
     ) -> Result<Call> {
         let owner = lookup.owner(at)?;
-        let imported = matches!(lookup, MethodLookup::Imported(_));
         let candidates = self.candidates(lookup, name, at)?;
         let overloaded = candidates.len() > 1;
         // Resolve.findDiamond quantifies the class variables alongside
@@ -1995,7 +2003,7 @@ impl Symbols<'_> {
                     self.declaration_parameters(owner, &mut choices[i].call, at)?;
                 }
             }
-            return self.select_method(owner, imported, choices, competing, invocation.source, at);
+            return self.select_method(lookup, choices, competing, invocation.source, at);
         }
         if !choices.is_empty()
             && invocation.source.is_some()
@@ -2053,13 +2061,35 @@ impl Symbols<'_> {
 
     fn select_method(
         &mut self,
-        owner: &str,
-        imported: bool,
+        lookup: MethodLookup<'_>,
         mut choices: Vec<MethodCandidate>,
         mut competing: Vec<usize>,
         source: Option<&crate::Source>,
         at: Node<'_>,
     ) -> Result<Call> {
+        let owner = lookup.owner(at)?;
+        let imported = matches!(lookup, MethodLookup::Imported(_));
+        // Resolve.findMethod searches Object only if interface lookup failed.
+        // A compound type searches its superclass first and keeps concrete
+        // implementations of override-equivalent interface methods.
+        let method = |i: usize| &choices[i].call.method;
+        if competing.len() > 1
+            && !imported
+            && let Some(&object) = competing
+                .iter()
+                .find(|&&i| method(i).owner == "java/lang/Object")
+        {
+            if matches!(lookup, MethodLookup::Intersection(_)) {
+                let key = crate::validate::key(&method(object).member);
+                competing.retain(|&i| {
+                    !method(i).interface || crate::validate::key(&method(i).member) != key
+                });
+            } else if competing.iter().any(|&i| method(i).interface)
+                && self.get(owner, at)?.access & access::INTERFACE != 0
+            {
+                competing.retain(|&i| method(i).interface);
+            }
+        }
         let mixed_dispatch = competing.iter().any(|&i| {
             (choices[i].call.method.member.access ^ choices[competing[0]].call.method.member.access)
                 & access::STATIC

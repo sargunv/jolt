@@ -188,7 +188,7 @@ impl<'a> Frame<'a> {
                     self.push(ty);
                 }
             }
-            Insn::Invoke(kind, member) => {
+            Insn::Invoke(kind, member, _) => {
                 let receiver = !matches!(kind, Invoke::Static | Invoke::StaticInterface);
                 let signature = types::signature(&member.descriptor, receiver)?;
                 for arg in signature.args.iter().rev() {
@@ -841,7 +841,7 @@ fn exception_edges(
                     Insn::Store(..)
                         | Insn::Spill
                         | Insn::Restore(..)
-                        | Insn::Invoke(Invoke::Special, _)
+                        | Insn::Invoke(Invoke::Special, ..)
                 )
             {
                 edges[pc].push(index);

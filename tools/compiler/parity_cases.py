@@ -1,6 +1,6 @@
 """Small compile-only inputs for javac byte and diagnostic parity."""
 
-from cases import ROOT, Case
+from cases import ROOT, Case, lowering
 
 
 def slots(name, body):
@@ -871,6 +871,125 @@ class Last {}
 
 
 def line_numbers():
+    yield Case(
+        "line-hoisted-bindings",
+        {
+            "Bindings.java": """class Bindings {
+    Object value;
+    Object get() { return value; }
+
+    boolean test(Object key) {
+        return (key instanceof String text &&
+                text.length() > 1 &&
+                text.length() < 100);
+    }
+
+    boolean conditional(Object key) {
+        if (key != null &&
+                key instanceof String name &&
+                get()
+                    instanceof String actual) {
+            return name.equals(actual);
+        }
+        return false;
+    }
+
+    boolean nested(Object key) {
+        return key != null
+                && java.util.stream.Stream.of(key).anyMatch(x -> x instanceof String s);
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "line-switch-joins",
+        {
+            "Joins.java": """class Joins {
+    enum Color { RED, BLUE }
+    int n;
+    int choose(int i, String s, Color c) {
+        switch (i) {
+            case 0 -> {
+                n++;
+            }
+            case 1 -> {
+            }
+            default -> n--;
+        }
+        int a = switch (i) {
+            case 0 -> n;
+            default -> 1;
+        };
+        int b = switch (s) {
+            case "yes" -> 1;
+            default -> 2;
+        };
+        int d = switch (c) {
+            case RED -> 1;
+            case BLUE -> 2;
+        };
+        return a + b + d;
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "line-return-finally",
+        {
+            "Finish.java": """class Finish {
+    int count;
+    int read() { return count; }
+
+    int choose(boolean ready) {
+        try {
+            return ready
+                    ? 5
+                    : read();
+        } finally {
+            count++;
+        }
+    }
+
+    void skip(boolean done) {
+        if (done) {
+            ;
+        } else {
+            count++;
+        }
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "line-enhanced-for-receiver",
+        {
+            "Scan.java": """class Scan {
+    int[] values() { return null; }
+    Iterable<String> words() { return null; }
+
+    int count() {
+        int n = 0;
+        for (int v : this
+                .values()) {
+            n += v;
+        }
+        for (String s : this
+                .words()) {
+            n += s.length();
+        }
+        return n;
+    }
+}
+"""
+        },
+        None,
+    )
     yield Case(
         "implicit-invocation-positions",
         {
@@ -4024,6 +4143,7 @@ abstract class More<T> {
     yield from type_tests()
     yield from functional_results()
     yield from line_numbers()
+    yield from lowering()
     yield from bridges()
     yield from loops()
     yield from warnings()

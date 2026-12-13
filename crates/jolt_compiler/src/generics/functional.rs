@@ -24,8 +24,8 @@ impl Signature<'_> {
 pub(super) struct OpenResult {
     pub index: usize,
     pub provisional: Ty,
-    /// Only an independent result can be bound before all operands are known.
-    pub independent: bool,
+    /// A unique producer, or one whose result must be resolved for a later SAM.
+    pub instantiate: bool,
 }
 
 /// Information about a functional parameter before inference replaces
@@ -34,7 +34,7 @@ pub(super) struct OpenResult {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct FunctionalContext<'a> {
     pub formal: Option<&'a Ty>,
-    /// Index of the result argument supplied by this operand alone.
+    /// Index of the result argument fixed by the time we lower this operand.
     pub result: Option<usize>,
 }
 
@@ -45,7 +45,9 @@ pub(crate) struct FunctionalTargets {
     params: Vec<Ty>,
     results: Vec<Option<usize>>,
     formals: Vec<Ty>,
-    bindings: HashMap<String, Ty>,
+    /// Inferred value and the operand that supplied it. Keep the latter
+    /// to distinguish a result target from a later operand's equality.
+    bindings: HashMap<String, (Ty, usize)>,
 }
 
 impl FunctionalTargets {
@@ -96,6 +98,14 @@ impl FunctionalTargets {
         )
     }
 
+    fn result_upper(&self, producer: usize) -> Option<&Ty> {
+        let slot = self.results.get(producer).copied().flatten()?;
+        match self.params[producer].arguments().get(slot)? {
+            Ty::Extends(upper) => Some(upper),
+            _ => None,
+        }
+    }
+
     fn apply(&self, i: usize, target: &mut Ty) {
         if self.bindings.is_empty() {
             return;
@@ -103,8 +113,9 @@ impl FunctionalTargets {
         if let (Some(formal), Ty::Applied(_, args)) = (self.formals.get(i), target) {
             for (arg, pattern) in args.iter_mut().zip(formal.arguments()) {
                 if let Ty::Variable(name, bound) = pattern
-                    && matches!(arg, Ty::Class(owner) if owner == bound)
-                    && let Some(ty) = self.bindings.get(name)
+                    && let Some((ty, producer)) = self.bindings.get(name)
+                    && (matches!(arg, Ty::Class(owner) if owner == bound)
+                        || self.result_upper(*producer) == Some(arg))
                 {
                     arg.clone_from(ty);
                 }
@@ -130,14 +141,14 @@ impl FunctionalTargets {
                 Ty::Variable(name, _) => {
                     self.bindings
                         .entry(name.clone())
-                        .or_insert_with(|| value.clone());
+                        .or_insert_with(|| (value.clone(), i));
                 }
                 Ty::Applied(owner, nested) if value.class_name() == Some(owner) => {
                     for (key, val) in nested.iter().zip(value.arguments()) {
                         if let Ty::Variable(name, _) = key {
                             self.bindings
                                 .entry(name.clone())
-                                .or_insert_with(|| val.clone());
+                                .or_insert_with(|| (val.clone(), i));
                             correlated = true;
                         }
                     }
@@ -195,6 +206,24 @@ impl Symbols<'_> {
         (matches!(result, Ty::Variable(..)) && formal.arguments() == [result]).then_some(formal)
     }
 
+    /// A SAM input depending on an earlier output forces resolution of
+    /// that output before attributing the later operand (§18.5.2.2).
+    /// Two independent suppliers of the same variable can still widen it.
+    fn consumes_result(
+        &mut self,
+        reader: &mut Signature<'_>,
+        result: &Ty,
+        at: Node<'_>,
+    ) -> Result<bool> {
+        while !reader.eat(')') {
+            let param = reader.read(None, 0).at(at)?;
+            if param.arguments().contains(result) {
+                return Ok(self.functional_input(&param, result, at));
+            }
+        }
+        Ok(false)
+    }
+
     /// Open the SAM result alone. For `Function<A, Supplier<R>>`, the
     /// result has type Supplier<? extends Object> until a return
     /// expression supplies R. Its input A keeps its exact binding.
@@ -204,13 +233,30 @@ impl Symbols<'_> {
         inputs: &str,
         variables: &Variables<'_>,
         bindings: &HashMap<String, Ty>,
+        initial: bool,
         at: Node<'_>,
     ) -> Result<Option<OpenResult>> {
         if !parameter.starts_with('L') {
             return Ok(None);
         }
         let mut reader = Signature::new(parameter);
-        reader.open_variables(variables, |name| !bindings.contains_key(name));
+        // A direct invocation result R gives R <: target. The target
+        // guides diamond inference, but a supplier can still narrow R.
+        let upper = inputs
+            .split_once(")T")
+            .and_then(|(_, result)| result.split_once(';'))
+            .filter(|(name, _)| initial && matches!(bindings.get(*name), Some(Ty::Applied(..))))
+            .map(|(name, _)| name);
+        if upper.is_none()
+            && variables
+                .iter()
+                .all(|(name, _)| bindings.contains_key(*name))
+        {
+            return Ok(None);
+        }
+        reader.open_variables(variables, |name| {
+            !bindings.contains_key(name) || upper == Some(name)
+        });
         let Ty::Applied(owner, args) = reader.read(None, 0).at(at)? else {
             return Ok(None);
         };
@@ -237,16 +283,37 @@ impl Symbols<'_> {
             Ty::Extends(inner) => inner.as_ref(),
             other => other,
         };
+        let operands = inputs.split_once(')').at(at)?.0;
+        // In IntFunction<T[]> the descriptor depends on the inferred
+        // component type. Preserve its array rank during attribution.
+        if let Ty::Array(component) = nested_result
+            && let Ty::Variable(name, bound) = &**component
+            && let Some(var) = name.strip_prefix("#inv:")
+            && !bindings.contains_key(var)
+            && operands.matches(&format!("T{var};")).nth(1).is_none()
+        {
+            let array = Ty::Array(Box::new(Ty::Class(bound.clone())));
+            return Ok(Some(OpenResult {
+                index,
+                provisional: Ty::Extends(Box::new(array)),
+                instantiate: true,
+            }));
+        }
         if let Ty::Variable(name, bound) = nested_result
             && let Some(var) = name.strip_prefix("#inv:")
             && (bound == "java/lang/Object" || result == nested_result && shared(var))
             && args.iter().filter(|arg| *arg == result).count() == 1
         {
-            let operands = inputs.split_once(')').at(at)?.0;
+            let consumed = shared(var) && self.consumes_result(&mut reader, nested_result, at)?;
+            let provisional = match bindings.get(var) {
+                Some(ty @ Ty::Applied(..)) if consumed => ty.clone(),
+                Some(_) => return Ok(None),
+                None => Ty::Class(bound.clone()),
+            };
             return Ok(Some(OpenResult {
                 index,
-                provisional: Ty::Extends(Box::new(Ty::Class(bound.clone()))),
-                independent: operands.matches(&format!("T{var};")).nth(1).is_none(),
+                provisional: Ty::Extends(Box::new(provisional)),
+                instantiate: consumed || operands.matches(&format!("T{var};")).nth(1).is_none(),
             }));
         }
         // An invariant nested result may fix its own implicit input.
@@ -255,14 +322,16 @@ impl Symbols<'_> {
         if let Ty::Applied(container, nested) = nested_result
             && let [Ty::Variable(name, bound)] = &nested[..]
             && bound == "java/lang/Object"
-            && name.strip_prefix("#inv:").is_some_and(|n| !shared(n))
+            && name
+                .strip_prefix("#inv:")
+                .is_some_and(|n| !bindings.contains_key(n) && !shared(n))
         {
             let slot = Ty::Extends(Box::new(Ty::Class(bound.clone())));
             let open = Ty::Applied(container.clone(), vec![slot]);
             return Ok(Some(OpenResult {
                 index,
                 provisional: Ty::Extends(Box::new(open)),
-                independent: false,
+                instantiate: false,
             }));
         }
         Ok(None)

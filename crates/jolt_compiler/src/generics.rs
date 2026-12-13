@@ -47,6 +47,14 @@ mod lub;
 
 pub(super) use functional::{FunctionalContext, FunctionalTargets};
 
+/// A compound bound has a class superclass even if the first bound
+/// used for erasure is an interface.
+pub(super) enum MethodBound {
+    Single,
+    Primary,
+    Secondary(Ty),
+}
+
 impl Ty {
     pub(super) fn signature(&self) -> String {
         match self {
@@ -1840,12 +1848,15 @@ impl Symbols<'_> {
         } else {
             variables
         };
-        let result = if site.functional
-            && variables
-                .iter()
-                .any(|(name, _)| !reader.bindings.contains_key(*name))
-        {
-            self.functional_result(reader.rest, inputs, &variables, &reader.bindings, at)?
+        let result = if site.functional && !variables.is_empty() && site.explicit.is_empty() {
+            self.functional_result(
+                reader.rest,
+                inputs,
+                &variables,
+                &reader.bindings,
+                known.is_empty(),
+                at,
+            )?
         } else {
             None
         };
@@ -1889,7 +1900,7 @@ impl Symbols<'_> {
             && let Some(slot) = args.get_mut(result.index)
         {
             *slot = result.provisional;
-            return Ok((target, result.independent.then_some(result.index)));
+            return Ok((target, result.instantiate.then_some(result.index)));
         }
         Ok((target, None))
     }
@@ -3051,17 +3062,17 @@ impl Symbols<'_> {
 
     /// Type variables erase to their first bound. A method available only
     /// through a secondary bound needs that interface as the receiver.
-    pub(super) fn secondary_method_bound(
+    pub(super) fn method_bound(
         &mut self,
         unit: &Unit<'_>,
         variable_name: &str,
         erasure: &str,
         method: &str,
         at: Node<'_>,
-    ) -> Result<Option<Ty>> {
+    ) -> Result<MethodBound> {
         let secondary = self.secondary_bounds(unit, variable_name, at)?;
         if secondary.is_empty() {
-            return Ok(None);
+            return Ok(MethodBound::Single);
         }
         let declares = |class: &jolt_classpath::Class| {
             class.methods.iter().any(|m| {
@@ -3071,7 +3082,7 @@ impl Symbols<'_> {
             })
         };
         if self.hierarchy(erasure, at, declares)? {
-            return Ok(None);
+            return Ok(MethodBound::Primary);
         }
         let mut receiver = None;
         for ty in secondary {
@@ -3089,7 +3100,7 @@ impl Symbols<'_> {
             }
             receiver = Some(ty);
         }
-        Ok(receiver)
+        Ok(receiver.map_or(MethodBound::Primary, MethodBound::Secondary))
     }
 
     pub(super) fn invocation_types(

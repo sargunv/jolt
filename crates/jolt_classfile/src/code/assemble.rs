@@ -337,7 +337,7 @@ fn encode(insn: &Insn, pool: &mut Pool, out: &mut Vec<u8>) -> Result<()> {
             );
             u2(out, 0);
         }
-        Insn::Invoke(kind, member) => {
+        Insn::Invoke(kind, member, site) => {
             let (opcode, tag) = match kind {
                 Invoke::Virtual => (0xb6, 10),
                 Invoke::Special => (0xb7, 10),
@@ -349,7 +349,7 @@ fn encode(insn: &Insn, pool: &mut Pool, out: &mut Vec<u8>) -> Result<()> {
             out.push(opcode);
             u2(
                 out,
-                pool.member(tag, &member.owner, &member.name, &member.descriptor),
+                pool.member(tag, &member.owner, &member.name, &member.descriptor, *site),
             );
             if *kind == Invoke::Interface {
                 out.extend([types::signature(&member.descriptor, true)?.slots, 0]);
@@ -359,7 +359,7 @@ fn encode(insn: &Insn, pool: &mut Pool, out: &mut Vec<u8>) -> Result<()> {
             out.push(*kind as u8);
             u2(
                 out,
-                pool.member(9, &member.owner, &member.name, &member.descriptor),
+                pool.member(9, &member.owner, &member.name, &member.descriptor, None),
             );
         }
         Insn::Return(kind) => out.push(0xac + *kind as u8),
