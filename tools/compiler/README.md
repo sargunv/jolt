@@ -22,7 +22,9 @@ mise run compiler:parity --suite clients
 
 The default CI suite includes the `parity()` cases in `parity_cases.py` and the
 full `core` suite. It checks multiple errors, warning suppression, unchecked
-notes, diagnostic limits and partial output. The `assignment-*` cases check
+notes, diagnostic limits and partial output. The `modifiers-*` cases check
+parser errors, implicit member flags, the order of conflicting modifier pairs,
+method bodies and deferred `strictfp` warnings. The `assignment-*` cases check
 definite assignment of locals and fields, constructor exits, loops, and the
 order and positions of errors in lambdas, inner classes, guards and resources.
 The `receiver-*` cases check static and enclosing instances, constructor

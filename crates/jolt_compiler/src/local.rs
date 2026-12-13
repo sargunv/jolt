@@ -197,7 +197,7 @@ impl<'s> Body<'s, '_, '_> {
 
     pub(super) fn local_type(&mut self, local: j::LocalTypeDeclaration<'s>) -> Result<()> {
         let unit = self.class.unit;
-        let headers = unit.local_headers(local)?;
+        let headers = unit.local_headers(local, &mut self.symbols.log)?;
         let root = headers[0];
         let at = root.node;
         let scope = std::iter::successors(at.parent(), |n| n.parent())
@@ -250,6 +250,9 @@ impl<'s> Body<'s, '_, '_> {
         let mut lowered = Vec::with_capacity(classes.len());
         for decl in classes {
             lowered.push(decl.lower(self.symbols)?);
+        }
+        if self.symbols.log.has_errors() {
+            return Ok(());
         }
         for class in lowered {
             let file = class.local(self.symbols)?;

@@ -37,7 +37,7 @@ use jolt_syntax::AstNode;
 use crate::{
     Required, Result,
     body::{Body, Liveness},
-    declarations::{Declaration, Implementation, Initializer, Method, modifiers},
+    declarations::{Declaration, Implementation, Method},
     error, item,
     symbols::Symbols,
     types::Ty,
@@ -53,9 +53,8 @@ pub(super) fn declare(
 ) -> Result<()> {
     let at = decl.header.node;
     let record = j::RecordDeclaration::cast(at).at(at)?;
-    check_body(decl, class)?;
     let flags = decl.header.source_flags & (access::PUBLIC | access::PROTECTED | access::PRIVATE);
-    let mut constructor = constructor(decl, record, flags)?;
+    let mut constructor = constructor(decl, record, flags, symbols)?;
     // TypeEnter enters the implicit Object methods before the accessors.
     add_method(decl, "toString", Ty::string(), true)?;
     add_method(decl, "hashCode", Ty::Int, true)?;
@@ -101,9 +100,6 @@ pub(super) fn declare(
                     .is_some_and(|mods| mods.items().next().is_some()),
             }));
         }
-        if crate::declarations::final_modifier(component.modifiers())? {
-            return Err(error(node, "record component cannot be final"));
-        }
         if constructor.member.access & access::VARARGS != 0 {
             return Err(error(node, "variable arity component must be last"));
         }
@@ -148,36 +144,11 @@ pub(super) fn declare(
     install_constructor(decl, constructor)
 }
 
-fn check_body(decl: &Declaration<'_>, class: &Class) -> Result<()> {
-    let at = decl.header.node;
-    if class
-        .fields
-        .iter()
-        .any(|field| field.access & access::STATIC == 0)
-        || decl
-            .initializers
-            .iter()
-            .any(|init| matches!(init, Initializer::Block(_, false)))
-    {
-        return Err(error(
-            at,
-            "record cannot declare instance fields or initializers",
-        ));
-    }
-    if decl
-        .methods
-        .iter()
-        .any(|m| m.member.access & access::NATIVE != 0)
-    {
-        return Err(error(at, "record cannot declare native methods"));
-    }
-    Ok(())
-}
-
 fn constructor<'s>(
     decl: &Declaration<'s>,
     record: j::RecordDeclaration<'s>,
     flags: u16,
+    symbols: &mut Symbols<'_>,
 ) -> Result<Method<'s>> {
     let mut compact = None;
     for entry in record
@@ -193,10 +164,12 @@ fn constructor<'s>(
         if compact.is_some() || decl.unit.text(ctor.name().at(at)?) != decl.header.name {
             return Err(error(at, "invalid or duplicate compact constructor"));
         }
-        let declared = modifiers(
+        let declared = crate::modifiers::Kind::Constructor { enumeration: false }.check(
             ctor.modifiers(),
-            access::PUBLIC | access::PROTECTED | access::PRIVATE,
-        )?;
+            ctor.name().at(at)?,
+            decl.unit.source,
+            &mut symbols.log,
+        );
         if visibility(declared) < visibility(flags) {
             return Err(error(at, "record constructor reduces visibility"));
         }

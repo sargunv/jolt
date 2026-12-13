@@ -3,6 +3,23 @@
 
 use super::model::*;
 
+fn modifier_keywords() -> Matcher {
+    tokens(&[
+        "AbstractKw",
+        "DefaultKw",
+        "FinalKw",
+        "NativeKw",
+        "PrivateKw",
+        "ProtectedKw",
+        "PublicKw",
+        "StaticKw",
+        "StrictfpKw",
+        "SynchronizedKw",
+        "TransientKw",
+        "VolatileKw",
+    ])
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "the whole Java schema, one entry per node kind"
@@ -517,20 +534,7 @@ pub(crate) fn java() -> Schema {
                 choice(vec![
                     n("Annotation"),
                     n("Bogus"),
-                    tokens(&[
-                        "AbstractKw",
-                        "FinalKw",
-                        "NativeKw",
-                        "PrivateKw",
-                        "ProtectedKw",
-                        "PublicKw",
-                        "StaticKw",
-                        "StrictfpKw",
-                        "SynchronizedKw",
-                        "TransientKw",
-                        "VolatileKw",
-                    ]),
-                    t("DefaultKw"),
+                    modifier_keywords(),
                     kw("sealed"),
                     n("NonSealedModifier"),
                 ]),
@@ -847,11 +851,17 @@ pub(crate) fn java() -> Schema {
             node(
                 "StaticInitializer",
                 vec![
-                    req("static_keyword", t("StaticKw")),
+                    // Compiler mode retains extended modifiers as a list
+                    // in place of the ordinary single static keyword.
+                    opt("static_keyword", t("StaticKw")),
+                    opt("modifiers", n("ModifierList")),
                     req("body", n("Block")),
                 ],
             ),
-            node("InstanceInitializer", vec![req("body", n("Block"))]),
+            node(
+                "InstanceInitializer",
+                vec![opt("modifiers", n("ModifierList")), req("body", n("Block"))],
+            ),
             list("FormalParameterList", 1, cat("FormalParameterSyntax"))
                 .separated("Comma", Trailing::Forbidden),
             node(
@@ -869,6 +879,7 @@ pub(crate) fn java() -> Schema {
                 "ReceiverParameter",
                 vec![
                     req("annotations", n("AnnotationList")),
+                    opt("modifiers", n("ParameterModifierList")),
                     req("type", cat("Type")),
                     opt("qualifier", t("Identifier")),
                     opt("dot", t("Dot")),
@@ -1710,7 +1721,7 @@ pub(crate) fn java() -> Schema {
             list(
                 "ParameterModifierList",
                 0,
-                elements(&["Annotation", "Bogus", "FinalKw"]),
+                choice(vec![n("Annotation"), n("Bogus"), modifier_keywords()]),
             )
             .role("ParameterModifier"),
             list("ConstructorBodyEntryList", 0, cat("ConstructorBodyEntry")),

@@ -225,17 +225,18 @@ fn strictfp(
     }
 }
 
-fn method_name(at: Node<'_>) -> Option<SyntaxToken<'_>> {
+fn method_declaration(at: Node<'_>) -> Option<(Option<j::ModifierList<'_>>, SyntaxToken<'_>)> {
     use j::ClassBodyMember as M;
     if let Some(a) = j::AnnotationElementDeclaration::cast(at) {
-        return a.name();
+        return Some((a.modifiers(), a.name()?));
     }
-    match M::cast(at)? {
-        M::MethodDeclaration(m) => m.name(),
-        M::ConstructorDeclaration(c) => c.name(),
-        M::CompactConstructorDeclaration(c) => c.name(),
-        _ => None,
-    }
+    let (mods, name) = match M::cast(at)? {
+        M::MethodDeclaration(m) => (m.modifiers(), m.name()),
+        M::ConstructorDeclaration(c) => (c.modifiers(), c.name()),
+        M::CompactConstructorDeclaration(c) => (c.modifiers(), c.name()),
+        _ => return None,
+    };
+    Some((mods, name?))
 }
 
 pub(crate) fn method(
@@ -245,16 +246,15 @@ pub(crate) fn method(
     symbols: &mut Symbols<'_>,
 ) {
     let at = method.node;
-    if let Some(m) = j::MethodDeclaration::cast(at)
-        && explicit(m.modifiers())
-        && let Some(name) = m.name()
-    {
-        strictfp(class, symbols, at, name);
-    }
-    if missing_deprecated(annotations)
-        && let Some(name) = method_name(at)
-    {
-        dep_ann(class, symbols, at, name, name.text_range().start());
+    if let Some((modifiers, name)) = method_declaration(at) {
+        // Check.checkFlags defers this warning before checking legality,
+        // including on constructors and annotation elements.
+        if explicit(modifiers) {
+            strictfp(class, symbols, at, name);
+        }
+        if missing_deprecated(annotations) {
+            dep_ann(class, symbols, at, name, name.text_range().start());
+        }
     }
     varargs(class, method, annotations, symbols);
 }
@@ -286,7 +286,7 @@ fn varargs(
                 variadic,
             },
         );
-        if let Some(name) = method_name(at) {
+        if let Some((_, name)) = method_declaration(at) {
             failure.offset = name.text_range().start();
         }
         symbols.log.at(class.unit.source, failure);
@@ -581,7 +581,7 @@ fn check_deprecated(
         return;
     }
     let (symbol, location, order) = if let Some(m) = member {
-        let order = if let Some(name) = method_name(at) {
+        let order = if let Some((_, name)) = method_declaration(at) {
             if m.access & jolt_classfile::access::ABSTRACT != 0 {
                 class.header.node.text_range().start()
             } else {
@@ -658,7 +658,7 @@ fn type_order(at: Node<'_>) -> TextSize {
 // javac positions a qualified selection on its final dot and an object
 // creation on the `new` keyword, including after an enclosing instance.
 pub(crate) fn use_position(at: Node<'_>) -> jolt_syntax::TextSize {
-    if let Some(name) = method_name(at) {
+    if let Some((_, name)) = method_declaration(at) {
         return name.text_range().start();
     }
     if let Some(keyword) =

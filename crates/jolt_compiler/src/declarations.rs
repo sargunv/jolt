@@ -31,6 +31,7 @@ use crate::{
     body::{Assignment, Body},
     diagnostic::{AssignmentIssue, variable_position},
     error, feature, item, literals,
+    modifiers::{DEFAULT, Form, Issue, Kind, NON_SEALED, Owner, SEALED, VIS},
     sealed::Sealing,
     symbols::{Symbols, dimensions, qualified},
     types::Ty,
@@ -115,7 +116,10 @@ impl Lexical {
 
     // Retain only changed spellings. Ordinary names continue to borrow source
     // text, while all references and declarations can borrow for the parse lifetime.
-    pub(super) fn new(source: &Source, parse: &j::JavaParse<'_>) -> Result<Self> {
+    pub(super) fn new<'s>(
+        source: &Source,
+        tokens: impl Iterator<Item = SyntaxToken<'s>>,
+    ) -> Result<Self> {
         let mut lexical = Self {
             lines: LineIndex::new(&source.text),
             may_need_cache: false,
@@ -125,7 +129,7 @@ impl Lexical {
             checks: crate::annotations::Checks::default(),
             doc_deprecation: source.text.contains("@deprecated") || source.text.contains(r"\u"),
         };
-        for token in parse.syntax().tokens() {
+        for token in tokens {
             if token.kind() == j::JavaSyntaxKind::Identifier.to_raw()
                 && let std::borrow::Cow::Owned(name) = j::lexical_text(token)
             {
@@ -213,6 +217,7 @@ impl<'s> Unit<'s> {
         source: &'s Source,
         root: j::CompilationUnit<'s>,
         lexical: &'s Lexical,
+        log: &mut crate::Diagnostics,
     ) -> Result<Self> {
         use j::CompilationUnitItem as I;
         let mut unit = Self {
@@ -227,6 +232,9 @@ impl<'s> Unit<'s> {
             names: vec![],
         };
         let mut headers = HeaderList {
+            source,
+            log,
+            local: false,
             lexical,
             classes: vec![],
         };
@@ -357,8 +365,15 @@ impl<'s> Unit<'s> {
         Some(self.text(name))
     }
 
-    pub(super) fn anonymous_headers(&self, header: Header<'s>) -> Result<Vec<Header<'s>>> {
+    pub(super) fn anonymous_headers(
+        &self,
+        header: Header<'s>,
+        log: &mut crate::Diagnostics,
+    ) -> Result<Vec<Header<'s>>> {
         let mut headers = HeaderList {
+            source: self.source,
+            log,
+            local: true,
             lexical: self.lexical,
             classes: vec![],
         };
@@ -369,9 +384,13 @@ impl<'s> Unit<'s> {
     pub(super) fn local_headers(
         &self,
         local: j::LocalTypeDeclaration<'s>,
+        log: &mut crate::Diagnostics,
     ) -> Result<Vec<Header<'s>>> {
         use j::LocalTypeDeclaration as L;
         let mut headers = HeaderList {
+            source: self.source,
+            log,
+            local: true,
             lexical: self.lexical,
             classes: vec![],
         };
@@ -380,20 +399,8 @@ impl<'s> Unit<'s> {
             L::EnumDeclaration(e) => headers.add_enum(e, None)?,
             L::RecordDeclaration(r) => headers.add_record(r, None)?,
             L::InterfaceDeclaration(i) => headers.add_interface(i, None)?,
-            L::AnnotationInterfaceDeclaration(a) => {
-                return Err(error(
-                    a.syntax(),
-                    "a local interface cannot be an annotation interface",
-                ));
-            }
+            L::AnnotationInterfaceDeclaration(a) => headers.add_annotation(a, None)?,
             L::Bogus(b) => return Err(feature(b.syntax())),
-        }
-        let root = &mut headers.classes[0];
-        if root.source_flags & VIS != 0 || !matches!(root.sealing, Sealing::Ordinary) {
-            return Err(error(root.node, "invalid local type modifier"));
-        }
-        if !matches!(local, L::ClassDeclaration(_)) {
-            root.source_flags |= a::STATIC;
         }
         Ok(headers.classes)
     }
@@ -445,16 +452,38 @@ impl<'s> Unit<'s> {
     }
 }
 
-struct HeaderList<'s> {
+struct HeaderList<'s, 'log> {
+    source: &'s Source,
+    log: &'log mut crate::Diagnostics,
+    local: bool,
     lexical: &'s Lexical,
     classes: Vec<Header<'s>>,
 }
 
-impl<'s> HeaderList<'s> {
-    /// Enter member types before resolving any declarations. Members of an
-    /// interface (including an annotation interface) are implicitly public
-    /// and static, regardless of the member's own declaration kind.
-    fn add_header(&mut self, mut header: Header<'s>) -> Result<()> {
+impl<'s> HeaderList<'s, '_> {
+    fn type_flags(
+        &mut self,
+        outer: Option<usize>,
+        form: Form,
+        mods: Option<j::ModifierList<'s>>,
+        keyword: SyntaxToken<'s>,
+    ) -> u16 {
+        let owner = match outer {
+            Some(parent) => {
+                let header = self.classes[parent];
+                Owner::Member {
+                    interface: header.flags & a::INTERFACE != 0,
+                    inner: header.outer.is_some() && header.source_flags & a::STATIC == 0,
+                }
+            }
+            None if self.local => Owner::Local,
+            None => Owner::Package,
+        };
+        Kind::Type(owner, form).check(mods, keyword, self.source, self.log)
+    }
+
+    /// Enter member types before resolving any declarations.
+    fn add_header(&mut self, header: Header<'s>) -> Result<()> {
         use j::ClassBodyMember as M;
         if let Some(parent) = header.outer {
             // Bound recursive header entry, enclosing-instance paths and
@@ -475,14 +504,6 @@ impl<'s> HeaderList<'s> {
                     ));
                 }
             }
-            let parent = self.classes[parent];
-            if parent.flags & a::INTERFACE != 0 {
-                if header.source_flags & (a::PRIVATE | a::PROTECTED) != 0 {
-                    return Err(error(header.node, "interface members are public"));
-                }
-                header.flags |= a::PUBLIC;
-                header.source_flags |= a::PUBLIC | a::STATIC;
-            }
         }
         let nested = Some(self.classes.len());
         self.classes.push(header);
@@ -492,7 +513,13 @@ impl<'s> HeaderList<'s> {
             .filter_map(|e| M::cast(e.as_node()?))
         {
             let at = member.syntax();
-            if header.flags & a::ANNOTATION != 0 && matches!(member, M::MethodDeclaration(_)) {
+            if header.flags & a::ANNOTATION != 0
+                && let M::MethodDeclaration(m) = member
+                && (m.parameters().is_some()
+                    || m.throws().is_some()
+                    || m.type_parameters().is_some()
+                    || !matches!(m.body(), Some(j::MethodBody::Block(_))))
+            {
                 return Err(error(
                     at,
                     "annotation elements cannot declare parameters, throws or a body",
@@ -516,12 +543,13 @@ impl<'s> HeaderList<'s> {
         outer: Option<usize>,
     ) -> Result<()> {
         let at = i.syntax();
-        let allowed = if outer.is_some() {
-            VIS | a::STATIC
-        } else {
-            a::PUBLIC
-        };
-        let (flags, sealing) = class_modifiers(i.modifiers(), allowed | a::ABSTRACT, i.permits())?;
+        let flags = self.type_flags(
+            outer,
+            Form::Interface,
+            i.modifiers(),
+            i.interface_keyword().at(at)?,
+        );
+        let (flags, sealing) = class_modifiers(flags, i.permits());
         let body = i.body().and_then(j::InterfaceBody::members).at(at)?;
         let name = self.lexical.text(i.name().at(at)?);
         self.add_header(Header {
@@ -529,10 +557,7 @@ impl<'s> HeaderList<'s> {
             sealing,
             name,
             flags: class_visibility(flags) | a::INTERFACE | a::ABSTRACT,
-            source_flags: flags
-                | a::INTERFACE
-                | a::ABSTRACT
-                | if outer.is_some() { a::STATIC } else { 0 },
+            source_flags: flags,
             outer,
             parent: None,
             interfaces: i.extends().and_then(j::ExtendsClause::types),
@@ -542,13 +567,8 @@ impl<'s> HeaderList<'s> {
 
     fn add_class(&mut self, c: j::ClassDeclaration<'s>, outer: Option<usize>) -> Result<()> {
         let at = c.syntax();
-        let allowed = if outer.is_some() {
-            VIS | a::STATIC
-        } else {
-            a::PUBLIC
-        };
-        let (flags, sealing) =
-            class_modifiers(c.modifiers(), allowed | a::ABSTRACT | a::FINAL, c.permits())?;
+        let flags = self.type_flags(outer, Form::Class, c.modifiers(), c.class_keyword().at(at)?);
+        let (flags, sealing) = class_modifiers(flags, c.permits());
         let name = self.lexical.text(c.name().at(at)?);
         let members = c.body().and_then(j::ClassBody::members).at(at)?;
         self.add_header(Header {
@@ -570,16 +590,12 @@ impl<'s> HeaderList<'s> {
         outer: Option<usize>,
     ) -> Result<()> {
         let at = decl.syntax();
-        let allowed = if outer.is_some() {
-            VIS | a::STATIC
-        } else {
-            a::PUBLIC
-        };
-        let source_flags = type_modifiers(decl.modifiers(), allowed | a::ABSTRACT)?
-            | a::ANNOTATION
-            | a::INTERFACE
-            | a::ABSTRACT
-            | if outer.is_some() { a::STATIC } else { 0 };
+        let keyword = decl.interface_keyword().at(at)?;
+        if self.local {
+            return Err(Issue::LocalAnnotation.error(keyword));
+        }
+        let flags = self.type_flags(outer, Form::Annotation, decl.modifiers(), keyword);
+        let (source_flags, sealing) = class_modifiers(flags, None);
         let body = decl
             .body()
             .and_then(j::AnnotationInterfaceBody::members)
@@ -587,7 +603,7 @@ impl<'s> HeaderList<'s> {
         let name = self.lexical.text(decl.name().at(at)?);
         self.add_header(Header {
             node: at,
-            sealing: Sealing::Ordinary,
+            sealing,
             name,
             flags: class_visibility(source_flags) | a::ANNOTATION | a::INTERFACE | a::ABSTRACT,
             source_flags,
@@ -600,11 +616,6 @@ impl<'s> HeaderList<'s> {
 
     fn add_enum(&mut self, e: j::EnumDeclaration<'s>, outer: Option<usize>) -> Result<()> {
         let at = e.syntax();
-        let allowed = if outer.is_some() {
-            VIS | a::STATIC
-        } else {
-            a::PUBLIC
-        };
         let body = e.body().at(at)?;
         // An enum with a constant-specific body is implicitly sealed (JLS §8.9).
         let subclassed = body
@@ -618,9 +629,8 @@ impl<'s> HeaderList<'s> {
         } else {
             a::ENUM | a::FINAL
         };
-        let source_flags = type_modifiers(e.modifiers(), allowed)?
-            | kind
-            | if outer.is_some() { a::STATIC } else { 0 };
+        let source_flags =
+            self.type_flags(outer, Form::Enum, e.modifiers(), e.enum_keyword().at(at)?) | kind;
         let flags = kind | a::SUPER | class_visibility(source_flags);
         self.add_header(Header {
             node: at,
@@ -639,19 +649,18 @@ impl<'s> HeaderList<'s> {
 
     fn add_record(&mut self, r: j::RecordDeclaration<'s>, outer: Option<usize>) -> Result<()> {
         let at = r.syntax();
-        let visibility = if outer.is_some() {
-            VIS | a::STATIC
-        } else {
-            a::PUBLIC
-        };
-        let source_flags = type_modifiers(r.modifiers(), visibility | a::FINAL)?
-            | a::FINAL
-            | if outer.is_some() { a::STATIC } else { 0 };
+        let source_flags = self.type_flags(
+            outer,
+            Form::Record,
+            r.modifiers(),
+            r.record_keyword().at(at)?,
+        );
+        let (source_flags, sealing) = class_modifiers(source_flags, None);
         let flags = a::FINAL | a::SUPER | class_visibility(source_flags);
         let members = r.body().and_then(j::RecordBody::members).at(at)?;
         self.add_header(Header {
             node: at,
-            sealing: Sealing::Ordinary,
+            sealing,
             name: self.lexical.text(r.name().at(at)?),
             flags,
             source_flags,
@@ -673,96 +682,15 @@ fn class_visibility(flags: u16) -> u16 {
     }
 }
 
-// Source-only flag. As with strictfp on Java 25, never emit this bit.
-const DEFAULT: u16 = 0x8000;
-const VIS: u16 = a::PUBLIC | a::PRIVATE | a::PROTECTED;
-pub(super) fn modifiers(mods: Option<j::ModifierList<'_>>, allowed: u16) -> Result<u16> {
-    let Some(list) = mods else {
-        return Ok(0);
-    };
-    let (flags, sealing) = read_modifiers(list, allowed, None)?;
-    if !matches!(sealing, Sealing::Ordinary) {
-        return Err(error(
-            list.syntax(),
-            "sealed and non-sealed require a class or interface",
-        ));
-    }
-    Ok(flags)
-}
-
-fn class_modifiers<'s>(
-    mods: Option<j::ModifierList<'s>>,
-    allowed: u16,
-    permits: Option<j::PermitsClause<'s>>,
-) -> Result<(u16, Sealing<'s>)> {
-    let (flags, sealing) = if let Some(list) = mods {
-        read_modifiers(list, allowed | a::STRICT, permits)?
+fn class_modifiers(flags: u16, permits: Option<j::PermitsClause<'_>>) -> (u16, Sealing<'_>) {
+    let sealing = if flags & SEALED != 0 {
+        Sealing::Sealed(permits)
+    } else if flags & NON_SEALED != 0 {
+        Sealing::NonSealed
     } else {
-        (0, Sealing::Ordinary)
+        Sealing::Ordinary
     };
-    if let Some(clause) = permits
-        && !matches!(sealing, Sealing::Sealed(_))
-    {
-        return Err(error(
-            clause.syntax(),
-            "permits requires a sealed class or interface",
-        ));
-    }
-    Ok((flags & !a::STRICT, sealing))
-}
-
-fn read_modifiers<'s>(
-    list: j::ModifierList<'s>,
-    allowed: u16,
-    permits: Option<j::PermitsClause<'s>>,
-) -> Result<(u16, Sealing<'s>)> {
-    let mut sealing = Sealing::Ordinary;
-    let mut flags = 0;
-    let at = list.syntax();
-    for m in list.items() {
-        let flag = match m {
-            j::ModifierElement::Token(t) => match j::lexical_text(t).as_ref() {
-                "sealed" => {
-                    sealing.set(Sealing::Sealed(permits), at)?;
-                    continue;
-                }
-                "public" => a::PUBLIC,
-                "private" => a::PRIVATE,
-                "protected" => a::PROTECTED,
-                "static" => a::STATIC,
-                "abstract" => a::ABSTRACT,
-                "final" => a::FINAL,
-                "native" => a::NATIVE,
-                "synchronized" => a::SYNCHRONIZED,
-                "volatile" => a::VOLATILE,
-                "transient" => a::TRANSIENT,
-                "default" => DEFAULT,
-                "strictfp" => a::STRICT,
-                _ => return Err(unsupported(at, format!("modifier {}", t.text()))),
-            },
-            j::ModifierElement::Annotation(_) => continue,
-            j::ModifierElement::NonSealedModifier(_) => {
-                sealing.set(Sealing::NonSealed, at)?;
-                continue;
-            }
-            j::ModifierElement::Bogus(_) => return Err(feature(at)),
-        };
-        if flag & allowed == 0 || flags & flag != 0 || (flag & VIS != 0 && flags & VIS != 0) {
-            return Err(error(at, "invalid or duplicate modifier"));
-        }
-        flags |= flag;
-        if flags & a::ABSTRACT != 0 && flags & a::FINAL != 0 {
-            return Err(error(at, "invalid abstract declaration"));
-        }
-    }
-    if flags & a::FINAL != 0 && !matches!(sealing, Sealing::Ordinary) {
-        return Err(error(at, "final conflicts with sealed or non-sealed"));
-    }
-    Ok((flags, sealing))
-}
-
-fn type_modifiers(mods: Option<j::ModifierList<'_>>, allowed: u16) -> Result<u16> {
-    Ok(modifiers(mods, allowed | a::STRICT)? & !a::STRICT)
+    (flags & !(SEALED | NON_SEALED), sealing)
 }
 
 pub(super) fn final_modifier(mods: Option<j::ParameterModifierList<'_>>) -> Result<bool> {
@@ -1150,46 +1078,24 @@ impl<'s> Declaration<'s> {
         symbols: &mut Symbols<'_>,
     ) -> Result<()> {
         let node = m.syntax();
-        let common = a::PUBLIC | a::PRIVATE | a::STATIC | a::ABSTRACT | a::STRICT;
-        let allowed = if interface {
-            common | DEFAULT
+        let kind = if self.header.flags & a::ANNOTATION != 0 {
+            Kind::AnnotationElement
+        } else if interface {
+            Kind::InterfaceMethod
         } else {
-            common | a::PROTECTED | a::FINAL | a::SYNCHRONIZED | a::NATIVE
+            Kind::Method {
+                record: j::RecordDeclaration::cast(self.header.node).is_some(),
+            }
         };
-        let mut flags = modifiers(m.modifiers(), allowed)?;
+        let token = m.name().at(node)?;
+        let flags = kind.check(m.modifiers(), token, self.unit.source, &mut symbols.log);
         let default = flags & DEFAULT != 0;
-        if interface {
-            if flags & a::PRIVATE == 0 {
-                flags |= a::PUBLIC;
-            }
-            if flags & (a::PRIVATE | a::STATIC | DEFAULT) == 0 {
-                flags |= a::ABSTRACT;
-            }
-        }
-        if flags & a::ABSTRACT != 0 && j::EnumConstant::cast(self.header.node).is_some() {
-            return Err(error(
-                self.header.node,
-                "an enum constant cannot declare an abstract method",
-            ));
-        }
-        if default && flags & (a::ABSTRACT | a::STATIC | a::PRIVATE) != 0
-            || flags & a::ABSTRACT != 0
-                && (self.header.flags & (a::ABSTRACT | a::ENUM) == 0
-                    || flags & (a::PRIVATE | a::STATIC | a::NATIVE | a::STRICT | a::SYNCHRONIZED)
-                        != 0)
-            || flags & a::NATIVE != 0 && flags & a::STRICT != 0
-        {
-            return Err(error(node, "incompatible method modifiers"));
-        }
         let body = match m.body().at(node)? {
             j::MethodBody::Block(b) => Implementation::Block(b),
             j::MethodBody::Token(_) => Implementation::Abstract,
         };
-        if matches!(body, Implementation::Abstract) != (flags & (a::ABSTRACT | a::NATIVE) != 0) {
-            return Err(error(node, "invalid method body or modifiers"));
-        }
-        let name = self.unit.text(m.name().at(node)?);
-        let method = Method::new(node, name, flags & !(DEFAULT | a::STRICT), Ty::Void, body);
+        let name = self.unit.text(token);
+        let method = Method::new(node, name, flags & !DEFAULT, Ty::Void, body);
         self.add_method(method, m.parameters(), m.throws(), symbols)?;
         if default {
             let method = &self.methods.last().at(node)?.member;
@@ -1237,11 +1143,15 @@ impl<'s> Declaration<'s> {
                 let method = Method::new(
                     node,
                     "<init>",
-                    if h.flags & a::ENUM != 0 {
-                        modifiers(c.modifiers(), a::PRIVATE)? | a::PRIVATE
-                    } else {
-                        modifiers(c.modifiers(), VIS)?
-                    },
+                    Kind::Constructor {
+                        enumeration: h.flags & a::ENUM != 0,
+                    }
+                    .check(
+                        c.modifiers(),
+                        c.name().at(node)?,
+                        self.unit.source,
+                        &mut symbols.log,
+                    ),
                     Ty::Void,
                     Implementation::Constructor(Some(c.body().at(node)?)),
                 );
@@ -1286,19 +1196,10 @@ impl<'s> Declaration<'s> {
         symbols: &mut Symbols<'_>,
     ) -> Result<()> {
         let at = field.syntax();
-        let mut flags = modifiers(
-            field.modifiers(),
-            VIS | a::STATIC | a::FINAL | a::TRANSIENT | a::VOLATILE,
-        )?;
-        if class.access & a::INTERFACE != 0 {
-            if flags & !(a::PUBLIC | a::STATIC | a::FINAL) != 0 {
-                return Err(error(at, "invalid interface field modifiers"));
-            }
-            flags |= a::PUBLIC | a::STATIC | a::FINAL;
+        let checked = Kind::Field {
+            interface: class.access & a::INTERFACE != 0,
         }
-        if flags & a::FINAL != 0 && flags & a::VOLATILE != 0 {
-            return Err(error(at, "final volatile field"));
-        }
+        .flags(field.modifiers());
         let base = match symbols.ty(self.unit, field.r#type().at(at)?) {
             Err(e)
                 if matches!(
@@ -1314,6 +1215,7 @@ impl<'s> Declaration<'s> {
         for var in field.declarators().at(at)?.elements().filter_map(item) {
             let ty = base.clone().array(dimensions(var.dimensions()), at)?;
             let token = var.name().at(at)?;
+            let flags = checked.at(token, self.unit.source, &mut symbols.log);
             let name = self.unit.text(token);
             let is_static = flags & a::STATIC != 0;
             if self
@@ -1367,6 +1269,16 @@ impl<'s> Declaration<'s> {
         symbols: &mut Symbols<'_>,
     ) -> Result<()> {
         let at = receiver.syntax();
+        if final_modifier(receiver.modifiers())? {
+            // ReceiverVarDef.pos is the start of the entire qualified name.
+            let position = receiver
+                .qualifier()
+                .or_else(|| receiver.this_keyword())
+                .at(at)?;
+            symbols
+                .log
+                .at(self.unit.source, Issue::Forbidden(a::FINAL).error(position));
+        }
         if method.member.access & a::STATIC != 0 {
             symbols.log.at(
                 self.unit.source,
@@ -1708,7 +1620,9 @@ impl<'s> Declaration<'s> {
     fn lower_class(&self, symbols: &mut Symbols<'_>) -> Result<Lowered<'_, 's>> {
         let at = self.header.node;
         let metadata = crate::annotations::prepare(self, symbols)?;
+        crate::sealed::check_modifiers(self, symbols);
         crate::diagnostic::lint::class(self, &metadata, symbols);
+        self.check_abstract_members(symbols);
         let mut out = self.class_writer(symbols, &metadata)?;
         let first_generated = symbols.generated.len();
         let mut lambdas = crate::lambda::Lambdas::default();
@@ -1741,6 +1655,9 @@ impl<'s> Declaration<'s> {
             }
             let mut attributes = crate::annotations::method(self, m, symbols)?;
             crate::diagnostic::lint::method(self, m, &attributes.annotations, symbols);
+            if let Some(issue) = crate::modifiers::method_body(m, self.header.flags) {
+                symbols.log.at(self.unit.source, issue);
+            }
             let code = match Body::compile(self, m, symbols, &mut lambdas, None, None) {
                 Ok((code, _)) => code,
                 Err(e) if symbols.body_depth == 0 => {

@@ -429,7 +429,10 @@ impl<'s> Body<'s, '_, '_> {
             interfaces: None,
             members: members.syntax(),
         };
-        let headers = self.class.unit.anonymous_headers(header)?;
+        let headers = self
+            .class
+            .unit
+            .anonymous_headers(header, &mut self.symbols.log)?;
         let mut classes = self.enter_local_family(&headers, None, name)?;
         let decl = &mut classes[0];
         let mut class = self.symbols.source[&decl.name].clone();

@@ -18,6 +18,7 @@ pub(super) struct Parser<'source> {
     pub(super) inner: jolt_syntax::Parser<'source, JavaLanguage>,
     pub(super) table: LookaheadTable,
     pub(super) generic_depth: usize,
+    pub(super) defer_modifiers: bool,
 }
 
 impl<'source> Parser<'source> {
@@ -28,6 +29,7 @@ impl<'source> Parser<'source> {
             inner,
             table,
             generic_depth: 0,
+            defer_modifiers: false,
         }
     }
 

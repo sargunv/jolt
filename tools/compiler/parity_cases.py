@@ -3707,7 +3707,113 @@ class A<T> {
     )
 
 
+def declaration_modifiers():
+    # Enter adds public and static to member types of interfaces before
+    # checking conflicts. MemberEnter checks every field declarator.
+    for name, error, source in (
+        (
+            "member-types",
+            "illegal.combination.of.modifiers",
+            """interface Flags {
+    protected class Member {}
+    private record Entry(int n) {}
+    private interface Nested {}
+}""",
+        ),
+        (
+            "disjoint",
+            "illegal.combination.of.modifiers",
+            """abstract class Flags {
+    protected public private int a, b;
+    volatile final int c = 0, d = 1;
+    static private abstract void f();
+    synchronized native abstract void g();
+}""",
+        ),
+        (
+            "forbidden",
+            "mod.not.allowed.here",
+            """class Flags {
+    native volatile transient synchronized void f() {}
+    transient strictfp abstract Flags() {}
+    private static final synchronized abstract int x = 0;
+}""",
+        ),
+        (
+            "deferred-lint",
+            "mod.not.allowed.here",
+            """strictfp class Flags {
+    @SuppressWarnings("strictfp") strictfp Flags() {}
+    strictfp native double f();
+    strictfp int x;
+}""",
+        ),
+        (
+            "repeat",
+            "repeated.modifier",
+            """abstract final class Flags {
+    public @Deprecated public static static void f(final final int n) {}
+    transient transient transient int x;
+}""",
+        ),
+        (
+            "repeat-sealed",
+            "repeated.modifier",
+            "non-sealed non-sealed class Flags {}",
+        ),
+        (
+            "interface-methods",
+            "illegal.combination.of.modifiers",
+            """interface Flags {
+    static default void first() {}
+    abstract private void second() {}
+    static void missing();
+    int last() { return 1; }
+}""",
+        ),
+        (
+            "annotation-method",
+            "mod.not.allowed.here",
+            "@interface Flags { default int value() { return 1; } }",
+        ),
+        (
+            "local-annotation",
+            "annotation.decl.not.allowed.here",
+            "class Flags { void f() { class L { @interface Tag {} } } }",
+        ),
+        (
+            "inner-annotation",
+            "mod.not.allowed.here",
+            "class Flags { class Inner { static @interface Tag {} } }",
+        ),
+        (
+            "record-method",
+            "mod.not.allowed.here",
+            "record Flags(int x) { public native int read(); }",
+        ),
+        (
+            "concrete",
+            "does.not.override.abstract",
+            "class Flags { public abstract int read(); }",
+        ),
+        (
+            "legal",
+            None,
+            """interface Flags {
+    private static int value() { return 1; }
+    default int get() { return value(); }
+    abstract class Nested { private static class Detail {} }
+    record Entry(int n) implements Flags {}
+}""",
+        ),
+    ):
+        yield Case(
+            "modifiers-" + name, {"Flags.java": source + "\n"}, None, error
+        )
+
+
 def parity(*, include_shared=True):
+    yield from declaration_modifiers()
     yield from pattern_dispatch()
     yield from static_types()
     yield from receiver_lookup()

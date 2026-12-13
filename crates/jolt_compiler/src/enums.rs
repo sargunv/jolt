@@ -93,14 +93,15 @@ pub(super) fn declare(
         });
     }
     class.fields.rotate_left(declared);
-    if let Some(m) = decl
-        .methods
-        .iter()
-        .find(|m| m.member.access & a::ABSTRACT != 0)
+    // Only an enum with constant-specific subclasses can leave an
+    // abstract method to its constants. Otherwise Check.checkAllDefined
+    // diagnoses the unimplemented declaration on the enum itself.
+    if !class.permitted_subclasses.is_empty()
+        && decl
+            .methods
+            .iter()
+            .any(|m| m.member.access & a::ABSTRACT != 0)
     {
-        if class.permitted_subclasses.is_empty() {
-            return Err(error(at, format!("enum must implement {}", m.member.name)));
-        }
         decl.header.flags |= a::ABSTRACT;
         class.access |= a::ABSTRACT;
     }

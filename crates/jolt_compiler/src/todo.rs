@@ -40,13 +40,16 @@ pub(super) fn generate(
     let nests: Vec<_> = classes
         .chunk_by(|_, next| next.header.outer.is_some())
         .collect();
+    // After errors in Enter, Attr still visits the bodies for diagnostics.
+    // ClassWriter must never see the incomplete symbols used for recovery.
+    let generate = !result.diagnostics.has_errors();
     let mut outputs = match batch::partition(&nests, 1024, |nest| nest_cost(nest)) {
         Some(chunks) => batch::run(chunks, |chunk| {
             let mut path = symbols.path.worker();
             let mut worker = symbols.worker(&mut path);
-            Ok(emit(chunk, &mut worker))
+            Ok(emit(chunk, &mut worker, generate))
         })?,
-        None => emit(&nests, symbols),
+        None => emit(&nests, symbols, generate),
     };
 
     if result.diagnostics.messages.len() < 2
@@ -84,7 +87,7 @@ pub(super) fn generate(
     Ok(())
 }
 
-fn emit(nests: &[Nest<'_, '_>], symbols: &mut Symbols<'_>) -> Vec<Compilation> {
+fn emit(nests: &[Nest<'_, '_>], symbols: &mut Symbols<'_>, generate: bool) -> Vec<Compilation> {
     let mut pending = Vec::new();
     let mut outputs = Vec::with_capacity(nests.len());
     for &nest in nests {
@@ -106,7 +109,7 @@ fn emit(nests: &[Nest<'_, '_>], symbols: &mut Symbols<'_>) -> Vec<Compilation> {
         }
         symbols.capture_flow.finish(&mut symbols.log, source);
         let mut files = Vec::with_capacity(nest.len());
-        if symbols.log.has_errors() {
+        if !generate || symbols.log.has_errors() {
             pending.clear();
         } else {
             symbols.emit_cache(host);

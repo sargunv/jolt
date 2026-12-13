@@ -30,8 +30,10 @@ pub(super) mod access;
 pub(super) mod applicability;
 pub(super) mod cycles;
 pub(super) mod lint;
+mod modifier_lists;
 mod parse;
 mod receiver;
+pub(super) use modifier_lists::ModifierLists;
 pub(super) use parse::syntax;
 pub(super) use receiver::{ReceiverError, ReceiverUse, missing_method, static_reference};
 mod log;
@@ -307,10 +309,10 @@ pub(super) fn incompatible(
 pub(super) enum Detail {
     Access(access::AccessError),
     Receiver(ReceiverError),
+    Modifier(crate::modifiers::Issue),
     Unreachable,
     TypeVarCantBeDeref,
     MissingMethod(receiver::MissingMethod),
-    CantInheritFromSealed(String),
     IncompatibleThrownTypes(String),
     Application(applicability::Application),
     // A failed specialization contributes its offending parameter to Resolve.
@@ -619,12 +621,10 @@ impl fmt::Display for Detail {
             Self::MissingMethod(issue) => issue.fmt(f),
             Self::Receiver(issue) => issue.fmt(f),
             Self::TypeVarCantBeDeref => f.write_str("compiler.err.type.var.cant.be.deref"),
+            Self::Modifier(issue) => issue.fmt(f),
             Self::Unreachable => f.write_str("compiler.err.unreachable.stmt"),
             Self::IncompatibleThrownTypes(types) => {
                 write!(f, "compiler.err.incompatible.thrown.types.in.mref: {types}")
-            }
-            Self::CantInheritFromSealed(name) => {
-                write!(f, "compiler.err.cant.inherit.from.sealed: {name}")
             }
             Self::Ambiguous {
                 name,

@@ -175,18 +175,37 @@ fn missing_implementation(
 ) -> crate::Error {
     let at = class.header.node;
     let name = crate::diagnostic::append_parameters(method.name.clone(), method, params.iter());
+    let display = class
+        .unit
+        .source_name(at)
+        .unwrap_or_else(|| class.name.replace('/', "."));
+    missing_method(class, display, name, owner.replace('/', "."))
+}
+
+fn missing_method(
+    class: &Declaration<'_>,
+    display: String,
+    name: String,
+    owner: String,
+) -> crate::Error {
+    let at = class.header.node;
     let mut failure = error(at, format!("missing implementation of {name}")).with_detail(
         crate::diagnostic::Detail::MissingImplementation {
-            class: class
-                .unit
-                .source_name(at)
-                .unwrap_or_else(|| class.name.replace('/', ".")),
+            class: display,
             method: name,
-            owner: owner.replace('/', "."),
+            owner,
         },
     );
-    if let Some(keyword) =
-        j::ClassDeclaration::cast(at).and_then(j::ClassDeclaration::class_keyword)
+    if let Some(keyword) = j::ClassDeclaration::cast(at)
+        .and_then(j::ClassDeclaration::class_keyword)
+        .or_else(|| j::RecordDeclaration::cast(at)?.record_keyword())
+        .or_else(|| j::EnumDeclaration::cast(at)?.enum_keyword())
+        .or_else(|| {
+            j::ObjectCreationExpression::cast(at)?
+                .body()?
+                .syntax()
+                .first_token()
+        })
     {
         failure.offset = keyword.text_range().start();
     }
@@ -960,6 +979,30 @@ impl Declaration<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Types.firstUnimplementedAbstract starts with the class's own
+    /// scope, in reverse entry order, before visiting its supertypes.
+    pub(super) fn check_abstract_members(&self, symbols: &mut Symbols<'_>) {
+        if self.header.flags & a::ABSTRACT != 0 {
+            return;
+        }
+        let Some(method) = self
+            .methods
+            .iter()
+            .rev()
+            .find(|m| m.member.access & (a::ABSTRACT | a::PRIVATE) == a::ABSTRACT)
+        else {
+            return;
+        };
+        let (name, owner) = crate::diagnostic::symbol::member_symbol(
+            &self.name,
+            &method.member,
+            self.header.node,
+            symbols,
+        );
+        let error = missing_method(self, owner.clone(), name, owner);
+        symbols.log.at(self.unit.source, error);
     }
 
     pub(super) fn validate(&mut self, symbols: &mut Symbols<'_>) -> Result<()> {

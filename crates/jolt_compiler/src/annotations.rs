@@ -34,7 +34,7 @@ mod signature;
 
 use crate::{
     ClassFile, Node, Required, Result, constants,
-    declarations::{Declaration, Header, Implementation, Method, Unit, modifiers},
+    declarations::{Declaration, Header, Implementation, Method, Unit},
     diagnostic::{AnnotationIssue, Detail, symbol::class_name},
     error, feature, item, literals,
     symbols::{Symbols, dimensions, qualified},
@@ -128,17 +128,16 @@ pub(super) fn element<'s>(
 ) -> Result<Method<'s>> {
     let at = elem.syntax();
     let name = d.unit.text(elem.name().at(at)?);
-    modifiers(elem.modifiers(), a::PUBLIC | a::ABSTRACT)?;
+    let access = crate::modifiers::Kind::AnnotationElement.check(
+        elem.modifiers(),
+        elem.name().at(at)?,
+        d.unit.source,
+        &mut symbols.log,
+    );
     let ret = symbols
         .ty(d.unit, elem.r#type().at(at)?)?
         .array(dimensions(elem.dimensions()), at)?;
-    let mut method = Method::new(
-        at,
-        name,
-        a::PUBLIC | a::ABSTRACT,
-        ret,
-        Implementation::Abstract,
-    );
+    let mut method = Method::new(at, name, access, ret, Implementation::Abstract);
     let signature = format!("(){}", method.ret.signature());
     method.member.signature = (signature != method.member.descriptor).then_some(signature);
     Ok(method)

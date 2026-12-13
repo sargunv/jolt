@@ -1,6 +1,6 @@
 //! Statements and blocks.
 
-use jolt_syntax::{CompletedMarker, TokenSet};
+use jolt_syntax::{CompletedMarker, Expected, TokenSet};
 
 use super::declarations::Unnamed;
 use super::{BODY_STOPS, JavaSyntaxKind, Parser};
@@ -71,6 +71,23 @@ impl Parser<'_> {
 
     pub(super) fn parse_local_class_or_interface_declaration(&mut self) {
         let declaration = self.start();
+        // Only the first token determines whether a block statement can
+        // start a local declaration. javac rejects `static class C {}` here
+        // but accepts `final static class C {}` after entering the modifier
+        // list. Keep the declaration intact for recovery in either case.
+        if self.defer_modifiers
+            && self.at_any(token_set![
+                PublicKw,
+                ProtectedKw,
+                PrivateKw,
+                StaticKw,
+                NativeKw,
+                VolatileKw,
+                TransientKw,
+            ])
+        {
+            self.missing(Expected::Expression, "illegal start of expression");
+        }
         self.parse_type_declaration();
         self.complete(
             declaration,

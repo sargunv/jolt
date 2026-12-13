@@ -190,31 +190,40 @@ readability and exports.
    indexes alongside the syntax trees. The compiler collects parser diagnostics
    from all inputs in order before deciding whether to enter declarations. Names
    borrow their source spelling unless Unicode translation or Java's identifier
-   comparison rules change it.
+   comparison rules change it. The compiler asks the shared parser to retain
+   declaration modifiers for symbol entry. During the lexical walk it reports
+   repeated modifiers, checks parameter and record component modifiers, and
+   rejects instance fields and instance initializers in records.
 2. **Enter declarations.** Register every source type before resolving member
    types. Resolve imports and establish the superclass and interface graph for
    the batch before resolving fields and methods. This lets the first file refer
    to a member type inherited from the last. In a large batch, workers resolve
    field and method signatures in parallel. Each worker handles whole top-level
    types with their nested declarations so inner constructors can use the
-   enclosing instance depth. For a method, member entry checks type parameters,
-   formal parameters, return type, receiver and thrown types in that order. An
-   inaccessible type parameter still hides a class with the same name. After
-   reporting the error, member entry can use `Object` as a temporary erasure to
-   check the remaining declarations. The compiler merges the results in source
-   order before checking bounds or resolving meta-annotations. A cycle in the
-   source hierarchy breaks the invalid inheritance edges so the compiler can
-   continue checking independent types. Source and binary symbols share the same
-   member representation. `jolt_classpath` looks up platform types in the JDK
-   runtime image or JMODs, then searches class directories and JARs in order.
-   Workers share a loader that caches hits and misses. Each worker keeps local
-   references to the binary classes it uses so repeated lookups need no lock. A
-   breadth-first search for inherited members can borrow up to 16 names from
-   these declarations on the stack. A cache miss or a larger hierarchy moves the
-   pending names to a growable queue and preserves the set of visited types.
-   Once headers are complete, this walk can rule out an inherited member type.
-   If it finds the name, the compiler checks hiding, access and ambiguity along
-   each inheritance path. Create a fresh classpath after changing a dependency.
+   enclosing instance depth. Type and member entry select the permitted flags
+   from the declaration kind and its owner. For example, a type declared in an
+   interface gains `public static` before conflict checks. A field declared in
+   an interface gains `public static final` after those checks. Entry reports
+   each invalid field declarator at its name and keeps the permitted flags so
+   attribution can check the body and issue deferred warnings. For a method,
+   member entry checks type parameters, formal parameters, return type, receiver
+   and thrown types in that order. An inaccessible type parameter still hides a
+   class with the same name. After reporting the error, member entry can use
+   `Object` as a temporary erasure to check the remaining declarations. The
+   compiler merges the results in source order before checking bounds or
+   resolving meta-annotations. A cycle in the source hierarchy breaks the
+   invalid inheritance edges so the compiler can continue checking independent
+   types. Source and binary symbols share the same member representation.
+   `jolt_classpath` looks up platform types in the JDK runtime image or JMODs,
+   then searches class directories and JARs in order. Workers share a loader
+   that caches hits and misses. Each worker keeps local references to the binary
+   classes it uses so repeated lookups need no lock. A breadth-first search for
+   inherited members can borrow up to 16 names from these declarations on the
+   stack. A cache miss or a larger hierarchy moves the pending names to a
+   growable queue and preserves the set of visited types. Once headers are
+   complete, this walk can rule out an inherited member type. If it finds the
+   name, the compiler checks hiding, access and ambiguity along each inheritance
+   path. Create a fresh classpath after changing a dependency.
 3. **Check declarations.** Workers use the completed signatures to check
    inherited methods and overrides in parallel. Each declaration retains an
    attribution failure until its top-level type reaches the compiler queue. The

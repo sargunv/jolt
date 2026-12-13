@@ -87,8 +87,7 @@ impl Parser<'_> {
         }
     }
 
-    /// The modifiers of a declaration; a modifier `context` does not allow is
-    /// a `Bogus`.
+    /// Unless deferred to symbol entry, a disallowed modifier is `Bogus`.
     fn parse_modifier_list(&mut self, context: ModifierContext) {
         let modifiers = self.start();
         let start = self.position();
@@ -98,7 +97,7 @@ impl Parser<'_> {
             if self.lookahead().at_annotation_start() {
                 self.parse_annotation();
             } else if self.lookahead().at_type_modifier() {
-                if context.allows(self.current()) {
+                if self.defer_modifiers || context.allows(self.current()) {
                     self.bump_type_modifier();
                 } else {
                     let error = self.start();
@@ -148,7 +147,7 @@ impl Parser<'_> {
             if self.lookahead().at_annotation_start() {
                 self.parse_annotation();
             } else if self.lookahead().at_type_modifier() {
-                self.parse_bogus_parameter_modifier();
+                self.parse_disallowed_parameter_modifier();
             } else {
                 break;
             }
@@ -156,7 +155,13 @@ impl Parser<'_> {
         self.complete(modifiers, JavaSyntaxKind::ParameterModifierList);
     }
 
-    fn parse_bogus_parameter_modifier(&mut self) {
+    fn parse_disallowed_parameter_modifier(&mut self) {
+        // Keep the complete list for the compiler. A parameter may
+        // have repeated keywords and a separate legality error.
+        if self.defer_modifiers && !self.at(JavaSyntaxKind::Identifier) {
+            self.bump();
+            return;
+        }
         let bogus = self.start();
         self.error_unexpected("invalid parameter modifier");
         self.bump_type_modifier();
@@ -384,11 +389,59 @@ impl Parser<'_> {
             return;
         }
 
-        if body_kind == JavaSyntaxKind::RecordBody && self.starts_compact_constructor(type_name) {
+        if self.defer_modifiers
+            && let Some(kind) = self.modified_initializer()
+        {
+            let initializer = self.start();
+            let modifiers = self.start();
+            while !self.at(JavaSyntaxKind::LBrace) {
+                self.bump_type_modifier();
+            }
+            self.complete(modifiers, JavaSyntaxKind::ModifierList);
+            self.parse_block();
+            self.complete(initializer, kind);
+        } else if body_kind == JavaSyntaxKind::RecordBody
+            && self.starts_compact_constructor(type_name)
+        {
             self.parse_compact_constructor_declaration();
         } else {
             self.parse_member_declaration(type_name, false);
         }
+    }
+
+    // javac tests only standard modifier bits on a block, ignoring
+    // default, sealed and non-sealed. Preserve the list for diagnostics.
+    fn modified_initializer(&self) -> Option<JavaSyntaxKind> {
+        use JavaSyntaxKind as K;
+        let mut i = self.position();
+        let end = self.table.modifiers_end(i);
+        if i == end || self.kind_at(end) != K::LBrace {
+            return None;
+        }
+        let mut kind = K::InstanceInitializer;
+        while i < end {
+            match self.kind_at(i) {
+                K::StaticKw => kind = K::StaticInitializer,
+                K::DefaultKw => {}
+                // The only identifiers in a modifier run outside an
+                // annotation are sealed and non-sealed. On a block they
+                // are contextual keywords only in a run ending in static.
+                K::Identifier => {
+                    if self.text_at(i) == "non" {
+                        if !self.tokens_touch(i) || !self.tokens_touch(i + 1) {
+                            return None;
+                        }
+                        i += 2;
+                    }
+                    if !matches!(self.kind_at(i + 1), K::StaticKw | K::Identifier) {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+            i += 1;
+        }
+        Some(kind)
     }
 
     pub(super) fn parse_member_declaration(
@@ -631,6 +684,9 @@ impl Parser<'_> {
             valid = false;
         }
         self.parse_annotations();
+        if self.defer_modifiers && self.lookahead().at_type_modifier() {
+            self.parse_variable_modifiers();
+        }
         while self.lookahead().at_type_modifier() {
             self.error_unexpected("invalid receiver parameter modifier");
             valid = false;
@@ -689,7 +745,7 @@ impl Parser<'_> {
             } else if self.at(JavaSyntaxKind::FinalKw) {
                 self.bump();
             } else if self.lookahead().at_type_modifier() {
-                self.parse_bogus_parameter_modifier();
+                self.parse_disallowed_parameter_modifier();
             } else {
                 break;
             }

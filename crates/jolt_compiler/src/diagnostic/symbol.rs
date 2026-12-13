@@ -44,7 +44,7 @@ pub(super) fn method_symbol(
 }
 
 /// `RichPrinter.visitMethodSymbol` uses the qualified owner for constructors.
-pub(super) fn member_symbol(
+pub(crate) fn member_symbol(
     owner: &str,
     member: &Member,
     at: Node<'_>,

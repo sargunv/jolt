@@ -31,6 +31,7 @@ use crate::{
     Diagnostic, Node, Required, Result,
     declarations::Declaration,
     error, item,
+    modifiers::Issue,
     symbols::{Symbols, package, qualified},
     unsupported,
 };
@@ -44,16 +45,6 @@ pub(super) enum Sealing<'s> {
     Ordinary,
     Sealed(Option<j::PermitsClause<'s>>),
     NonSealed,
-}
-
-impl Sealing<'_> {
-    pub(super) fn set(&mut self, modifier: Self, at: Node<'_>) -> Result<()> {
-        if !matches!(self, Self::Ordinary) {
-            return Err(error(at, "duplicate or conflicting sealing modifiers"));
-        }
-        *self = modifier;
-        Ok(())
-    }
 }
 
 fn explicit(
@@ -176,12 +167,6 @@ pub(super) fn validate(
                 .map(|child| child.name.clone())
                 .collect()
         };
-        if names.is_empty() && clause.is_none() {
-            return Err(decl.unit.source.diagnostic(error(
-                decl.header.node,
-                "sealed type has no permitted direct subtypes",
-            )));
-        }
         permits.insert(decl.name.clone(), names.iter().cloned().collect());
         symbols
             .source
@@ -254,6 +239,28 @@ pub(super) fn can_overlap(
     Ok(false)
 }
 
+/// Attr.attribClass checks implicit permits and the non-sealed requirement
+/// before flushing the declaration's deferred lint warnings.
+pub(super) fn check_modifiers(d: &Declaration<'_>, symbols: &mut Symbols<'_>) {
+    if matches!(d.header.sealing, Sealing::Sealed(None))
+        && symbols.source[&d.name].permitted_subclasses.is_empty()
+    {
+        let issue = crate::modifiers::Issue::NoSubclasses;
+        if let Some(pos) = keyword(d.header.node) {
+            symbols.log.at(d.unit.source, issue.error(pos));
+        }
+    }
+}
+
+fn keyword(at: Node<'_>) -> Option<jolt_syntax::SyntaxToken<'_>> {
+    j::ClassDeclaration::cast(at)
+        .and_then(j::ClassDeclaration::class_keyword)
+        .or_else(|| j::InterfaceDeclaration::cast(at)?.interface_keyword())
+        .or_else(|| j::RecordDeclaration::cast(at)?.record_keyword())
+        .or_else(|| j::EnumDeclaration::cast(at)?.enum_keyword())
+        .or_else(|| j::AnnotationInterfaceDeclaration::cast(at)?.interface_keyword())
+}
+
 fn check_child(
     child: &Declaration<'_>,
     symbols: &mut Symbols<'_>,
@@ -288,42 +295,21 @@ fn check_child(
             {
                 let parent = parent.clone();
                 let owner = crate::diagnostic::symbol::class_name(&parent, at, symbols);
-                let mut failure = error(
-                    at,
-                    format!(
-                        "{} is not permitted to extend or implement {owner}",
-                        child.name
-                    ),
-                )
-                .with_detail(crate::diagnostic::Detail::CantInheritFromSealed(owner));
-                if let Some(keyword) = j::ClassDeclaration::cast(at)
-                    .and_then(j::ClassDeclaration::class_keyword)
-                    .or_else(|| {
-                        j::InterfaceDeclaration::cast(at)
-                            .and_then(j::InterfaceDeclaration::interface_keyword)
-                    })
-                    .or_else(|| {
-                        j::RecordDeclaration::cast(at)
-                            .and_then(j::RecordDeclaration::record_keyword)
-                    })
-                    .or_else(|| {
-                        j::EnumDeclaration::cast(at).and_then(j::EnumDeclaration::enum_keyword)
-                    })
-                {
-                    failure.offset = keyword.text_range().start();
-                }
-                return Err(failure);
+                return Err(Issue::CantInheritFromSealed(owner).error(keyword(at).at(at)?));
             }
         }
     }
     match child.header.sealing {
-        Sealing::NonSealed if !restricted => Err(error(
-            at,
-            "non-sealed declaration requires a direct sealed supertype",
-        )),
-        Sealing::Ordinary if restricted && c.access & (access::FINAL | access::ENUM) == 0 => Err(
-            error(at, "direct subtype must be final, sealed or non-sealed"),
-        ),
+        Sealing::NonSealed if !restricted => {
+            let name = crate::diagnostic::symbol::class_name(&child.name, at, symbols);
+            Err(Issue::NoSealedSupertype(name).error(keyword(at).at(at)?))
+        }
+        Sealing::Ordinary if restricted && c.access & (access::FINAL | access::ENUM) == 0 => {
+            Err(Issue::MissingSealing {
+                interface: c.access & access::INTERFACE != 0,
+            }
+            .error(keyword(at).at(at)?))
+        }
         _ => Ok(()),
     }
 }

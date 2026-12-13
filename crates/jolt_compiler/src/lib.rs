@@ -47,6 +47,7 @@ mod inner;
 mod lambda;
 mod literals;
 mod local;
+mod modifiers;
 mod modules;
 mod operators;
 mod outer_cache;
@@ -133,23 +134,40 @@ fn item<T>(element: ListElement<'_, T>) -> Option<T> {
 fn parse(
     source: &Source,
 ) -> std::result::Result<(java::JavaParse<'_>, declarations::Lexical), Diagnostics> {
-    let parse = java::parse(&source.text);
+    let parse = java::parse_for_compiler(&source.text);
     let mut log = Diagnostics::default();
-    if let Some(first) = parse.diagnostics().first()
-        && let Some(earlier) = annotations::syntax_error(parse.syntax(), first.range.start())
-    {
-        log.at(source, earlier);
-    }
-    for d in parse.diagnostics() {
-        log.at(source, diagnostic::syntax(parse.syntax(), d));
-    }
-    if !log.has_errors() && !parse.syntax().is_recovery_free() {
-        log.at(source, error(parse.syntax(), "malformed Java source"));
+    let root = parse.syntax();
+    let errors = parse.diagnostics();
+    let earlier = errors
+        .first()
+        .and_then(|first| annotations::syntax_error(root, first.range.start()));
+    let mut syntax = earlier
+        .into_iter()
+        .chain(errors.iter().map(|d| diagnostic::syntax(root, d)))
+        .peekable();
+    // Merge diagnostics from the lexical walk with parser recovery.
+    let mut modifiers = diagnostic::ModifierLists::default();
+    let mut tokens = root.tokens().inspect(|&token| {
+        modifiers.check(token, |error| {
+            while let Some(d) = syntax.next_if(|d| d.offset <= error.offset) {
+                log.at(source, d);
+            }
+            log.at(source, error);
+        });
+    });
+    let lexical = if errors.is_empty() && root.is_recovery_free() {
+        declarations::Lexical::new(source, tokens.by_ref())
+    } else {
+        Err(error(root, "malformed Java source"))
+    };
+    tokens.for_each(drop);
+    for d in syntax {
+        log.at(source, d);
     }
     if log.has_errors() {
         return Err(log);
     }
-    match declarations::Lexical::new(source, &parse) {
+    match lexical {
         Ok(lexical) => Ok((parse, lexical)),
         Err(e) => {
             log.at(source, e);
@@ -196,7 +214,10 @@ fn run(
     }
     let mut units = Vec::with_capacity(sources.len());
     for (source, (parse, lexical)) in sources.iter().zip(&parses) {
-        units.push(Unit::new(source, parse.root(), lexical).map_err(|e| source.diagnostic(e))?);
+        units.push(
+            Unit::new(source, parse.root(), lexical, &mut result.diagnostics)
+                .map_err(|e| source.diagnostic(e))?,
+        );
     }
     let (module, mut environment) = modules::enter(&units, path)?.unzip();
     let mut symbols = match &mut environment {
