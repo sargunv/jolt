@@ -44,6 +44,7 @@ use std::{collections::HashMap, sync::Arc};
 mod functional;
 mod inference;
 mod lub;
+mod projection;
 
 pub(super) use functional::{FunctionalContext, FunctionalTargets};
 
@@ -102,6 +103,10 @@ impl Ty {
             Self::Super(_) | Self::Wildcard => Self::Class("java/lang/Object".into()),
             other => other,
         }
+    }
+
+    pub(super) fn is_wildcard(&self) -> bool {
+        matches!(self, Self::Wildcard | Self::Extends(_) | Self::Super(_))
     }
 
     pub(super) fn arguments(&self) -> &[Self] {
@@ -1049,6 +1054,10 @@ impl Symbols<'_> {
         let member = &field.member;
         // Read a field through its parameterized bound before substituting
         // the member's signature. Erasure alone loses e.g. Holder<String>.
+        // Attr.selectSym follows a captured variable to its upper bound
+        // before capturing the site for a subsequent field selection.
+        let upper = receiver.and_then(|ty| self.capture_upper(ty));
+        let receiver = upper.as_ref().or(receiver);
         let bounds = receiver.and_then(|ty| self.read_bounds(ty));
         let declared = if bounds.is_none()
             && member.signature.is_some()
@@ -1066,10 +1075,8 @@ impl Symbols<'_> {
         let mut captured;
         let receiver = if let Some(ty) = receiver
             && member.signature.is_some()
-            && ty
-                .arguments()
-                .iter()
-                .any(|t| matches!(t, Ty::Wildcard | Ty::Extends(_) | Ty::Super(_)))
+            && std::iter::successors(Some(ty), |t| t.enclosing_type())
+                .any(|t| t.arguments().iter().any(Ty::is_wildcard))
         {
             captured = ty.clone();
             self.capture_arguments(std::slice::from_mut(&mut captured), at)?;
@@ -1252,7 +1259,7 @@ impl Symbols<'_> {
             .collect())
     }
 
-    pub(super) fn functional_bounds(&mut self, owner: &str, at: Node<'_>) -> Result<Vec<Vec<Ty>>> {
+    pub(super) fn independent_bounds(&mut self, owner: &str, at: Node<'_>) -> Result<Vec<Vec<Ty>>> {
         let mut sig = Signature::new(self.get(owner, at)?.signature.as_deref().at(at)?);
         sig.mode = ReadMode::Ground { dependent: false };
         Ok(sig
@@ -2033,10 +2040,7 @@ impl Symbols<'_> {
         let mut captured;
         let receiver = if !site.diamond
             && method.member.access & jolt_classfile::access::STATIC == 0
-            && site
-                .receiver
-                .iter()
-                .any(|arg| matches!(arg, Ty::Wildcard | Ty::Extends(_) | Ty::Super(_)))
+            && site.receiver.iter().any(Ty::is_wildcard)
         {
             captured = site.receiver.to_vec();
             self.capture_parameters(owner, &mut captured, at)?;
@@ -2119,11 +2123,17 @@ impl Symbols<'_> {
     /// Capture only the top level, never the contents of nested arguments.
     pub(super) fn capture_arguments(&mut self, args: &mut [Ty], at: Node<'_>) -> Result<()> {
         for arg in args {
-            if let Ty::Applied(owner, arguments) = arg
-                && arguments
-                    .iter()
-                    .any(|a| matches!(a, Ty::Wildcard | Ty::Extends(_) | Ty::Super(_)))
-            {
+            // Types.capture visits enclosing instances before the member
+            // class. Wildcards nested inside an argument remain untouched.
+            let (owner, arguments) = match arg {
+                Ty::Applied(owner, arguments) => (owner, arguments),
+                Ty::Inner(owner, inner) => {
+                    self.capture_arguments(std::slice::from_mut(&mut inner.owner), at)?;
+                    (owner, &mut inner.arguments)
+                }
+                _ => continue,
+            };
+            if arguments.iter().any(Ty::is_wildcard) {
                 self.capture_parameters(owner, arguments, at)?;
             }
         }
@@ -2154,6 +2164,7 @@ impl Symbols<'_> {
         }
         let mut projected = vec![];
         for (i, (argument, mut bounds)) in args.iter_mut().zip(params).enumerate() {
+            let substitute = bounds.iter().any(|b| !b.arguments().is_empty());
             // ? extends U has upper bound glb(U, declared bounds). Retain
             // the extra interfaces without making the capture writable.
             match argument {
@@ -2174,6 +2185,14 @@ impl Symbols<'_> {
             if bounds.len() > 1 {
                 self.order_capture_bounds(&mut bounds, at)?;
             }
+            // Types.capture substitutes the bound itself when the lower and
+            // upper limits coincide. There is no unknown type in that slot.
+            if let Ty::Super(lower) = argument
+                && bounds.as_slice() == std::slice::from_ref(lower.as_ref())
+            {
+                *argument = *lower.clone();
+                continue;
+            }
             let erasure = bounds
                 .first()
                 .and_then(Ty::class_name)
@@ -2182,9 +2201,10 @@ impl Symbols<'_> {
             let name = self.captures.fresh();
             // A capture of ? extends T must still widen to T itself.
             // T's erasure alone does not prove this relationship.
-            if matches!(bounds.as_slice(), [t] if !t.arguments().is_empty()) {
-                projected.push((i, name.clone(), bounds));
-            } else if (bounds.len() > 1 || matches!(bounds.first(), Some(Ty::Variable(..))))
+            if substitute {
+                projected.push((i, name.clone()));
+            } else if !matches!(bounds.as_slice(), [Ty::Class(_)])
+                && !bounds.is_empty()
                 && bounds.iter().all(|b| b.class_name().is_some())
             {
                 self.captures
@@ -2202,13 +2222,14 @@ impl Symbols<'_> {
                 .into_iter()
                 .map(|(_, bounds)| bounds)
                 .collect();
-            for (i, name, fallback) in projected {
-                let bounds = if matches!(declarations[i].as_slice(), [t] if !t.arguments().is_empty())
-                {
-                    std::mem::take(&mut declarations[i])
-                } else {
-                    fallback
-                };
+            for (i, name) in projected {
+                let mut bounds = std::mem::take(&mut declarations[i]);
+                if let Some(Ty::Extends(upper)) = self.captures.wildcard(&name) {
+                    bounds.push(upper.as_ref().clone());
+                }
+                if bounds.len() > 1 {
+                    self.order_capture_bounds(&mut bounds, at)?;
+                }
                 self.captures.wildcard_bounds.insert(name, bounds.into());
             }
         }

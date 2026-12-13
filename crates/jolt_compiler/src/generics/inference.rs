@@ -429,7 +429,7 @@ impl Symbols<'_> {
     ) -> Result<bool> {
         Ok(matches!(source, Ty::Class(_) | Ty::Array(_))
             && !target.reifiable()
-            && !self.widening(source, target, at, false)?)
+            && !self.is_subtype(source, target, at)?)
     }
 
     /// A raw subsignature can satisfy a generic method only after
@@ -448,7 +448,7 @@ impl Symbols<'_> {
         reader.positional_parameters(at)?;
         reader.rest = reader.rest.split_once(')').at(at)?.1;
         let expected = reader.read(None, 0).at(at)?;
-        Ok(!expected.reifiable() && !self.widening(result, &expected, at, false)?)
+        Ok(!expected.reifiable() && !self.is_subtype(result, &expected, at)?)
     }
 
     fn require_argument(

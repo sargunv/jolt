@@ -67,8 +67,135 @@ def cleanup_matrix():
     return program("flow-cleanup-matrix", "".join(calls), "".join(methods))
 
 
+def projections():
+    # The capture of Box<?> is bounded by Number. A local inferred from
+    # List<CAP> needs a wildcard, so each read gets a fresh capture.
+    box = """
+        static class Box<T extends Number> {
+            T value;
+            java.util.List<T> values;
+            java.util.List<java.util.List<T>> rows;
+            T get() { return value; }
+            java.util.List<T> all() { return values; }
+        }
+    """
+    yield program(
+        "projection-var-scalar",
+        """
+        Box<?> box = new Box<Integer>();
+        var field = box.value;
+        var result = box.get();
+        field = 2.5;
+        result = field;
+        System.out.println(result.doubleValue());
+        """,
+        box,
+    )
+    yield program(
+        "projection-var-list",
+        """
+        Box<Integer> source = new Box<Integer>();
+        source.values = new java.util.ArrayList<Integer>();
+        source.values.add(7);
+        source.rows = java.util.List.of(source.values);
+        Box<? super Integer> box = source;
+        var values = box.all();
+        Number first = values.get(0);
+        System.out.println(first.intValue());
+        for (var row : box.rows) {
+            System.out.println(row.get(0).intValue());
+            row.set(0, null);
+        }
+        System.out.println(values.get(0));
+        """,
+        box,
+    )
+    # Both bounds of the capture are Number, so even an invariant
+    # List<Number> can be assigned directly from the field and method.
+    yield program(
+        "projection-var-equal-bounds",
+        """
+        Box<? super Number> box = new Box<Number>();
+        box.values = new java.util.ArrayList<Number>();
+        java.util.List<Number> field = box.values;
+        java.util.List<Number> result = box.all();
+        field.add(5);
+        result.add(0.5);
+        System.out.println(box.all());
+        """,
+        box,
+    )
+    yield program(
+        "projection-var-recursive",
+        """
+        Ordered<? super Integer> box = new Ordered<Integer>();
+        var value = box.number;
+        value = 3.5;
+        Comparable<?> c = value;
+        System.out.println(c);
+        """,
+        "static class Ordered<T extends Number & Comparable<T>> { T number; }",
+    )
+    yield program(
+        "projection-var-inner",
+        """
+        Outer<Integer> outer = new Outer<Integer>();
+        Outer<Integer>.Inner source = outer.new Inner();
+        source.field = 17;
+        Outer<?>.Inner inner = source;
+        var n = inner.field;
+        System.out.println(n.intValue());
+        """,
+        "static class Outer<T extends Number> { class Inner { T field; } }",
+    )
+    for name, bound, code, body in (
+        (
+            "field",
+            "?",
+            "cant.apply.symbol",
+            "var n = b.values; n.set(0, n.get(0));",
+        ),
+        (
+            "method",
+            "? super Integer",
+            "cant.apply.symbols",
+            "var n = b.all(); n.add(2);",
+        ),
+        (
+            "loop",
+            "?",
+            "cant.apply.symbol",
+            "for (var n : b.rows) n.set(0, n.get(0));",
+        ),
+        (
+            "loop-write",
+            "? super Integer",
+            "cant.apply.symbols",
+            "for (var n : b.rows) n.add(2);",
+        ),
+        (
+            "equal-bounds-narrow",
+            "? super Number",
+            "prob.found.req",
+            "java.util.List<Integer> n = b.all();",
+        ),
+        (
+            "distinct-bounds",
+            "? super Integer",
+            "prob.found.req",
+            "java.util.List<Number> n = b.values;",
+        ),
+    ):
+        yield invalid(
+            f"projection-var-{name}",
+            code,
+            box + f"void f(Box<{bound}> b) {{ {body} }}",
+        )
+
+
 def flow():
     yield cleanup_matrix()
+    yield from projections()
     yield from protected_switches()
     yield from unnamed_variables()
     yield from definite_assignment()

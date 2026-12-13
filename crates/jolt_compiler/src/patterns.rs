@@ -294,7 +294,11 @@ impl<'s> Body<'s, '_, '_> {
         pattern: j::RecordPattern<'s>,
     ) -> Result<Vec<Component>> {
         let at = pattern.syntax();
-        let ty = steps[receiver].ty.clone();
+        let mut ty = steps[receiver].ty.clone();
+        // Attr.visitRecordPattern captures once for all components. Each
+        // inferred binding projects its own substituted type out of that site.
+        self.symbols
+            .capture_arguments(std::slice::from_mut(&mut ty), at)?;
         let owner = ty.class_name().at(at)?;
         let components = checked_components(self.symbols.get(owner, at)?, at)?.to_vec();
         let mut patterns = pattern.components().at(at)?.elements().filter_map(item);
@@ -313,6 +317,7 @@ impl<'s> Body<'s, '_, '_> {
                     at,
                 )?
                 .read_type();
+            let value = self.symbols.upward(value, at)?;
             let (target, restriction) = self.component_type(&value, p)?;
             let test = restriction != Restriction::Any
                 || (value.kind() != Kind::Ref && matches!(p, j::Pattern::TypePattern(_)));

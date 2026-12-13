@@ -1003,7 +1003,7 @@ impl Symbols<'_> {
         {
             return Ok(None);
         }
-        let bounds = self.functional_bounds(name, at)?;
+        let bounds = self.independent_bounds(name, at)?;
         let mut args = args.clone();
         for (arg, bounds) in args.iter_mut().zip(bounds) {
             if !matches!(arg, Ty::Wildcard | Ty::Extends(_) | Ty::Super(_)) {
@@ -1020,9 +1020,9 @@ impl Symbols<'_> {
             if upper {
                 let mut extra = Vec::new();
                 for bound in bounds {
-                    if self.widening(&bound, arg, at, false)? {
+                    if self.is_subtype(&bound, arg, at)? {
                         *arg = bound;
-                    } else if !self.widening(arg, &bound, at, false)?
+                    } else if !self.is_subtype(arg, &bound, at)?
                         && self.check_cast(arg, &bound, at).is_ok()
                     {
                         extra.push(bound);
@@ -1063,7 +1063,7 @@ impl Symbols<'_> {
                     continue;
                 }
                 for bound in bounds {
-                    if !self.widening(arg, &bound, at, false)? {
+                    if !self.is_subtype(arg, &bound, at)? {
                         return Err(crate::diagnostic::invalid_functional(components, at));
                     }
                 }

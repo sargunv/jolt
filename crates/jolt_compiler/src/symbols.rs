@@ -125,6 +125,29 @@ pub(super) struct Symbols<'a> {
     pub path: &'a mut ClassPath,
 }
 
+/// Capture conversion applies at the use of a parameterized type.
+/// Unchecked conversion is an independent permission for raw types.
+#[derive(Clone, Copy)]
+struct Subtyping {
+    capture: bool,
+    unchecked: bool,
+}
+
+impl Subtyping {
+    const STRICT: Self = Self {
+        capture: true,
+        unchecked: false,
+    };
+    const NO_CAPTURE: Self = Self {
+        capture: false,
+        ..Self::STRICT
+    };
+    const ASSIGNMENT: Self = Self {
+        unchecked: true,
+        ..Self::STRICT
+    };
+}
+
 /// Only populated during supertype resolution. Member types are entered
 /// immediately, but looking past them requires the owner's inheritance edges.
 #[derive(Default)]
@@ -1332,43 +1355,48 @@ impl Symbols<'_> {
         match required {
             Ty::Wildcard => Ok(true),
             Ty::Extends(upper) => match actual {
-                Ty::Extends(inner) => self.widening(inner, upper, at, false),
+                Ty::Extends(inner) => self.subtype(inner, upper, at, Subtyping::NO_CAPTURE),
                 Ty::Wildcard | Ty::Super(_) => Ok(upper.class_name() == Some("java/lang/Object")),
-                _ => self.widening(actual, upper, at, false),
+                _ => self.subtype(actual, upper, at, Subtyping::NO_CAPTURE),
             },
             Ty::Super(lower) => match actual {
-                Ty::Super(inner) => self.widening(lower, inner, at, false),
-                _ => self.widening(lower, actual, at, false),
+                Ty::Super(inner) => self.subtype(lower, inner, at, Subtyping::NO_CAPTURE),
+                _ => self.subtype(lower, actual, at, Subtyping::NO_CAPTURE),
             },
             _ => Ok(crate::validate::same_parameter(actual, required)),
         }
     }
 
     pub(super) fn assignable(&mut self, from: &Ty, to: &Ty, at: Node<'_>) -> Result<bool> {
-        self.widening(from, to, at, true)
+        self.subtype(from, to, at, Subtyping::ASSIGNMENT)
     }
 
     /// Unchecked conversion from a raw class to a parameterized class is
     /// allowed in an assignment. Wildcard containment requires a genuine
     /// subtype, even for the erased receiver of Object.getClass (§4.5.1).
-    pub(super) fn widening(
-        &mut self,
-        from: &Ty,
-        to: &Ty,
-        at: Node<'_>,
-        unchecked: bool,
-    ) -> Result<bool> {
+    pub(super) fn is_subtype(&mut self, from: &Ty, to: &Ty, at: Node<'_>) -> Result<bool> {
+        self.subtype(from, to, at, Subtyping::STRICT)
+    }
+
+    // Types.containsType compares wildcard limits with isSubtypeNoCapture.
+    // A new capture here would change the identity of an argument inside
+    // a recursive bound. Intersections propagate the caller's choice.
+    fn subtype(&mut self, from: &Ty, to: &Ty, at: Node<'_>, mode: Subtyping) -> Result<bool> {
         if from.widens_to(to) {
             return Ok(true);
         }
         if let Some(bounds) = self.intersection_bounds(to) {
             for bound in bounds.iter() {
-                if !self.widening(from, bound, at, unchecked)? {
+                if !self.subtype(from, bound, at, mode)? {
                     return Ok(false);
                 }
             }
             return Ok(true);
         }
+        let no_capture = Subtyping {
+            capture: false,
+            ..mode
+        };
         // Preserve the exact variable in ? super T before widening a
         // captured T to its own upper bound (JLS §5.1.10).
         if let Ty::Variable(name, _) = to
@@ -1378,7 +1406,7 @@ impl Symbols<'_> {
         }
         if let Some(bounds) = self.read_bounds(from) {
             for bound in bounds.iter() {
-                if self.widening(bound, to, at, unchecked)? {
+                if self.subtype(bound, to, at, no_capture)? {
                     return Ok(true);
                 }
             }
@@ -1387,7 +1415,7 @@ impl Symbols<'_> {
         if let Ty::Variable(name, _) = to
             && let Some(lower) = self.captures.lower_bound(name).cloned()
         {
-            return self.widening(from, &lower, at, unchecked);
+            return self.subtype(from, &lower, at, mode);
         }
         match (from, to) {
             (Ty::Null, _) => Ok(to.kind() == Kind::Ref),
@@ -1404,7 +1432,7 @@ impl Symbols<'_> {
                 }
                 if let (Ty::Inner(_, a), Ty::Inner(_, b)) = (from, to)
                     && f == t
-                    && !self.widening(&a.owner, &b.owner, at, false)?
+                    && !self.subtype(&a.owner, &b.owner, at, Subtyping::NO_CAPTURE)?
                 {
                     return Ok(false);
                 }
@@ -1420,16 +1448,12 @@ impl Symbols<'_> {
                         .as_deref()
                         .is_some_and(|sig| sig.starts_with('<'))
                 {
-                    return Ok(unchecked);
+                    return Ok(mode.unchecked);
                 }
                 // Capture before substituting in a direct supertype (§4.10.2).
                 // If C<T> extends B<List<T>>, C<?> is a B<List<CAP>>, which
                 // cannot be used as a B<List<?>> to store arbitrary lists.
-                let args = if f != t
-                    && from
-                        .arguments()
-                        .iter()
-                        .any(|arg| matches!(arg, Ty::Wildcard | Ty::Extends(_) | Ty::Super(_)))
+                let args = if mode.capture && f != t && from.arguments().iter().any(Ty::is_wildcard)
                 {
                     let mut captured = from.clone();
                     self.capture_arguments(std::slice::from_mut(&mut captured), at)?;
@@ -1438,17 +1462,17 @@ impl Symbols<'_> {
                     self.supertype_arguments(from, t, at)?
                 };
                 if args.is_empty() {
-                    return Ok(unchecked);
+                    return Ok(mode.unchecked);
                 }
                 if args.len() != to.arguments().len() {
                     return Ok(false);
                 }
                 self.arguments_contained(from, &args, to, at)
             }
-            (Ty::Extends(upper), _) => self.widening(upper, to, at, unchecked),
-            (_, Ty::Super(lower)) => self.widening(from, lower, at, unchecked),
+            (Ty::Extends(upper), _) => self.subtype(upper, to, at, mode),
+            (_, Ty::Super(lower)) => self.subtype(from, lower, at, mode),
             (Ty::Array(f), Ty::Array(t)) if f.kind() == Kind::Ref => {
-                self.widening(f, t, at, unchecked)
+                self.subtype(f, t, at, no_capture)
             }
             (Ty::Array(_), Ty::Class(t)) => Ok(matches!(
                 t.as_str(),
@@ -1486,7 +1510,7 @@ impl Symbols<'_> {
                 .into_iter()
                 .flatten()
             {
-                if self.widening(bound, upper, at, false)? {
+                if self.subtype(bound, upper, at, Subtyping::NO_CAPTURE)? {
                     fits = true;
                     break;
                 }
@@ -1655,6 +1679,16 @@ impl Symbols<'_> {
         Ok(self.check_arguments(actual, formal, phase, at)?.is_none())
     }
 
+    /// Resolve.MethodResultInfo.U uses the upper bound for a captured
+    /// actual, except when the formal is that very same capture.
+    pub(super) fn method_check_upper(&mut self, found: &Ty, required: &Ty) -> Option<Ty> {
+        if matches!(found, Ty::Variable(..)) && found != required {
+            self.capture_upper(found)
+        } else {
+            None
+        }
+    }
+
     fn check_arguments(
         &mut self,
         actual: &[Ty],
@@ -1666,6 +1700,8 @@ impl Symbols<'_> {
             return Ok(Some(Rejection::Arity));
         }
         for (index, (a, f)) in actual.iter().zip(formal).enumerate() {
+            let upper = self.method_check_upper(a, f);
+            let a = upper.as_ref().unwrap_or(a);
             let ok = if phase == Phase::Strict {
                 self.assignable(a, f, at)?
             } else {

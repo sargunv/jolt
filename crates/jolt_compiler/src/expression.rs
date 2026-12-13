@@ -34,7 +34,7 @@ use crate::capture::{Context, Finality};
 use crate::diagnostic::{AssignmentIssue, ReceiverError, ReceiverUse, variable_position};
 use crate::{
     Node, Required, Result,
-    body::{Assignment, Body, ConditionalContext},
+    body::{Assignment, Body, ConditionalContext, LocalRole},
     constants::{self, Immediate},
     control::SwitchResult,
     error, feature,
@@ -532,7 +532,7 @@ impl<'s> Body<'s, '_, '_> {
                     if from != target
                         && !target.reifiable()
                         && !(matches!(target, Ty::Variable(..))
-                            && self.symbols.widening(&from, &target, at, false)?)
+                            && self.symbols.is_subtype(&from, &target, at)?)
                     {
                         let source = self.cast_bound(&from, at)?;
                         if !self.symbols.checked_test(&source, &target, at)? {
@@ -1268,6 +1268,12 @@ impl<'s> Body<'s, '_, '_> {
             j::Expression::NameExpression(n) => {
                 let name = self.class.unit.text(n.identifier().at(at)?);
                 if let Some(i) = self.locals.iter().rposition(|l| l.name == name) {
+                    // TransPatterns.visitIdent replaces a reference to a
+                    // binding with an identifier at the original use. A
+                    // preserved binding can be used after its statement.
+                    if self.locals[i].role == LocalRole::InstanceofBinding {
+                        self.pattern_position(at.text_range().start());
+                    }
                     return Ok(Place::Local(i));
                 }
                 if let Some(i) = self.class.lexical_capture(name) {
@@ -1736,7 +1742,7 @@ impl<'s> Body<'s, '_, '_> {
             return Ok(l.slot);
         }
         if l.is_final && (!l.blank || !l.assigned.is_unassigned()) {
-            let issue = if l.parameter {
+            let issue = if l.role == LocalRole::Parameter {
                 AssignmentIssue::Parameter
             } else if !l.blank {
                 return Err(final_variable(at, l.name, false));
@@ -2097,10 +2103,7 @@ impl<'s> Body<'s, '_, '_> {
         };
         // Target typing and final applicability must share one capture
         // for this receiver, including uses of it inside a SAM signature.
-        if type_args
-            .iter()
-            .any(|arg| matches!(arg, Ty::Wildcard | Ty::Extends(_) | Ty::Super(_)))
-        {
+        if type_args.iter().any(Ty::is_wildcard) {
             self.symbols
                 .capture_parameters(&owner, type_args.to_mut(), at)?;
         }

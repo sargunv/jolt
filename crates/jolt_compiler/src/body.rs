@@ -73,17 +73,16 @@ pub(super) fn expression_pos(expr: j::Expression<'_>) -> jolt_syntax::TextSize {
 /// `TransPatterns` forwards bindings to the outermost expression or
 /// statement. A nested body owns its bindings. Record destructuring
 /// separately allocates the component slots.
-fn hoisted_patterns(expr: j::Expression<'_>) -> impl Iterator<Item = j::TypePattern<'_>> {
+fn hoisted_patterns(expr: j::Expression<'_>) -> impl Iterator<Item = j::Pattern<'_>> {
     let mut stack = vec![expr.syntax()];
     std::iter::from_fn(move || {
         while let Some(node) = stack.pop() {
-            if let Some(pattern) = j::TypePattern::cast(node) {
+            if let Some(pattern) = j::Pattern::cast(node) {
                 return Some(pattern);
             }
             if j::LambdaExpression::cast(node).is_none()
                 && j::ClassBody::cast(node).is_none()
                 && j::SwitchBlock::cast(node).is_none()
-                && j::RecordPattern::cast(node).is_none()
             {
                 stack.extend(
                     node.children()
@@ -256,6 +255,13 @@ enum PatternUse {
     Branch(bool),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LocalRole {
+    Ordinary,
+    Parameter,
+    InstanceofBinding,
+}
+
 pub(super) struct Local<'s> {
     pub name: &'s str,
     /// First free JVM slot at declaration. A constant consumes no slot.
@@ -264,7 +270,7 @@ pub(super) struct Local<'s> {
     pub assigned: Assignment,
     pub is_final: bool,
     pub(super) blank: bool,
-    pub(super) parameter: bool,
+    pub(super) role: LocalRole,
     pub(super) finality: Finality,
     pub constant: Option<jolt_classpath::Constant>,
 }
@@ -281,7 +287,7 @@ impl<'s> Local<'s> {
             ty,
             is_final,
             blank: !assigned,
-            parameter: false,
+            role: LocalRole::Ordinary,
             finality: Finality::Unchanged,
             assigned: if assigned {
                 Assignment::Always
@@ -658,8 +664,9 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             self.code.reference_local(slot, name);
         }
         let mut local = Local::new(name, ty, slot, is_final, assigned);
-        local.parameter =
-            is_final && (at == self.method.node || j::CatchClause::cast(at).is_some());
+        if at == self.method.node || j::CatchClause::cast(at).is_some() {
+            local.role = LocalRole::Parameter;
+        }
         self.locals.push(local);
         Ok(slot)
     }
@@ -729,6 +736,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         if matches!(ty, Ty::Void | Ty::Null) {
             return Err(error(at, "cannot infer local type"));
         }
+        let ty = self.symbols.upward(ty, at)?;
         // Gen.visitVarDef allocates the variable before evaluating the
         // initializer. Move any pattern bindings above its inferred width.
         init.insert_local(slot, 1 + u16::from(ty.wide()))
@@ -1456,6 +1464,9 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
 
     pub(super) fn reserve_guard_bindings(&mut self, expr: j::Expression<'s>) -> Result<()> {
         for pattern in hoisted_patterns(expr) {
+            let j::Pattern::TypePattern(pattern) = pattern else {
+                continue;
+            };
             let node = pattern.syntax();
             if self.class.unit.text(pattern.name().at(node)?) != "_" {
                 let slot = self.temp(&Ty::Null, node)?;
@@ -1828,7 +1839,9 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 .symbols
                 .ty(self.class.unit, t)?
                 .array(dimensions(var.dimensions()), at)?,
-            j::EnhancedForVariableType::Token(_) if var.dimensions().is_none() => element.clone(),
+            j::EnhancedForVariableType::Token(_) if var.dimensions().is_none() => {
+                self.symbols.upward(element.clone(), at)?
+            }
             j::EnhancedForVariableType::Token(_) => {
                 return Err(error(at, "var cannot have array dimensions"));
             }
@@ -2200,7 +2213,7 @@ impl<'s> Body<'s, '_, '_> {
             Some(alternative.syntax()),
         );
         if test.is_none() {
-            self.expression_line(condition);
+            self.conditional_line(condition, first_slot);
         }
         self.code.append(guard);
         if test.is_none() {
@@ -2276,8 +2289,22 @@ impl<'s> Body<'s, '_, '_> {
         self.convert_arm(&right, no_item, &ty, alternative.syntax())?;
         self.bind_conditional(done, &ty, &left, &right, at)?;
         // Gen.visitLetExpr releases the binding after loading the result.
-        self.end_scopes(first_slot);
+        self.end_expression_bindings(first_slot, j::Expression::ConditionalExpression(c));
         Ok((ty, phase))
+    }
+
+    // Gen.visitConditional starts at the translated condition. A local
+    // operand needs no synthetic declaration, so its test starts at the
+    // binding. A saved operand uses the instanceof keyword instead.
+    fn conditional_line(&mut self, condition: j::Expression<'s>, first_slot: u16) {
+        if matches!(condition, j::Expression::InstanceofExpression(_))
+            && self.next_slot > first_slot
+            && let Some(position) = self.pattern_position
+        {
+            self.line_at(position);
+        } else {
+            self.expression_line(condition);
+        }
     }
 
     // Attr.visitConditional attributes both arms in their own scope
@@ -2345,8 +2372,8 @@ impl<'s> Body<'s, '_, '_> {
             match expr {
                 j::Expression::UnaryExpression(u) => expr = u.operand().at(u.syntax())?,
                 j::Expression::InstanceofExpression(i) => {
-                    if let Some(j::InstanceofTargetSyntax::TypePattern(p)) = i.target() {
-                        self.line(p.syntax());
+                    if let Some(pattern) = i.target().and_then(|t| j::Pattern::cast(t.syntax())) {
+                        self.line(pattern.syntax());
                     }
                     break;
                 }
@@ -2358,6 +2385,9 @@ impl<'s> Body<'s, '_, '_> {
                     // BasicBindingContext.decorateExpression wraps each
                     // declaration around the previous LetExpr.
                     for pattern in patterns.into_iter().rev() {
+                        let j::Pattern::TypePattern(pattern) = pattern else {
+                            continue;
+                        };
                         let node = pattern.syntax();
                         if self.class.unit.text(pattern.name().at(node)?) != "_"
                             && !self.pattern_slots.contains_key(&node.id())
@@ -2397,10 +2427,22 @@ impl<'s> Body<'s, '_, '_> {
         self.code.bind(no);
         self.code.int(0);
         self.code.bind(done);
-        // The let expression closes before the pending true edge joins
-        // its result. A following goto can absorb that edge (Code.branch).
-        self.end_scope_ranges(first_slot, false);
+        self.end_expression_bindings(first_slot, expr);
         Ok(Ty::Boolean)
+    }
+
+    fn end_expression_bindings(&mut self, first: u16, expr: j::Expression<'s>) {
+        let conditional = matches!(expr, j::Expression::ConditionalExpression(_));
+        // TransPatterns.BasicBindingContext.decorateExpression places
+        // the outer declaration at the operator after visiting both arms.
+        if self.next_slot > first
+            && (conditional || matches!(expr, j::Expression::BinaryExpression(_)))
+        {
+            self.pattern_position(expression_pos(expr));
+        }
+        // A boolean let expression closes before the pending true edge
+        // joins its result. A following goto can absorb that edge.
+        self.end_scope_ranges(first, conditional);
     }
 
     pub(super) fn condition(
@@ -2755,6 +2797,16 @@ impl<'s> Body<'s, '_, '_> {
             j::Pattern::RecordPattern(p) => self.test_record(&source, &value, p, miss)?,
             _ => return Err(feature(at)),
         };
+        for local in &mut self.locals[base..] {
+            local.role = LocalRole::InstanceofBinding;
+        }
+        // TransPatterns.visitTypeTest wraps a saved operand in a let
+        // expression at the instanceof keyword.
+        self.pattern_position(if matches!(value, PatternValue::Stack(_)) {
+            expression_pos(j::Expression::InstanceofExpression(test))
+        } else {
+            at.text_range().start()
+        });
         // Gen.genCond undefines the operand on both outgoing edges.
         // Gen.visitLetExpr keeps it until the boolean value is loaded.
         if let PatternUse::Branch(_) = usage

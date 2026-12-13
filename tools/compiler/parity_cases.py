@@ -3,6 +3,8 @@
 from itertools import product
 
 from cases import ROOT, Case, lower_bound_case, lowering
+from flow_cases import projections
+from integration_cases import bounded_record_patterns
 from serialization_cases import serialization_cases
 
 
@@ -4354,6 +4356,8 @@ abstract class More<T> {
     if include_shared:
         yield from lowering()
         yield from serialization_cases()
+        yield from projections()
+        yield from bounded_record_patterns()
     yield from bridges()
     yield from loops()
     yield from warnings()

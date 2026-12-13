@@ -546,6 +546,22 @@ branches in one join. Conditional expressions in an assignment or invocation
 context can pass the target type to both branches. A generic call returning a
 boxed number can then keep a null result without an implicit unboxing step.
 
+A wildcard stands for one unknown type at each use of a receiver. For
+`Box<T extends Number>`, both `Box<?>` and `Box<? super Integer>` give `T` an
+upper bound of `Number`. If the lower bound is also `Number`, the compiler
+substitutes `Number` directly. It captures the arguments of an enclosing
+instance before those of its member class.
+
+An inferred local, enhanced `for` variable or record component binding uses
+upward projection (JLS §4.10.5). For example, reading a field of type `T` from
+`Box<?>` into a `var` gives the local type `Number`. A field of type `List<T>`
+gives `List<? extends Number>`. Each use of that list captures its wildcard
+separately, so `list.set(0, list.get(0))` fails type checking. Projection
+reverses direction inside a `? super` bound. When a recursive bound revisits a
+capture, the upward projection uses `Object` and the downward projection is
+undefined. The compiler limits each projection to 64 levels and 65,536 visits,
+including the search for captured variables.
+
 For `<T> T choose(T a, T b)`, assigning the result to an interface type gives
 `T` an upper bound. The arguments can imply a more precise type. If both extend
 the same base class and implement the interface, the inferred intersection can

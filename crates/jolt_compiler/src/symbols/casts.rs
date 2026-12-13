@@ -224,7 +224,7 @@ impl Symbols<'_> {
         if matches!(target, Ty::Variable(..)) {
             return Ok(false);
         }
-        if self.widening(source, target, at, false)? {
+        if self.is_subtype(source, target, at)? {
             // A raw receiver can lack the entire enclosing instantiation.
             return Ok(target.enclosing_type().is_none_or(Ty::reifiable)
                 || self
@@ -234,7 +234,7 @@ impl Symbols<'_> {
         let Some(projected) = self.supertype(target, a, at)? else {
             return Ok(false);
         };
-        if projected.reifiable() || !self.widening(source, &projected, at, false)? {
+        if projected.reifiable() || !self.is_subtype(source, &projected, at)? {
             return Ok(false);
         }
 

@@ -1013,6 +1013,7 @@ def integration():
 
 
 def deconstruction():
+    yield from bounded_record_patterns()
     yield program(
         "deconstruct-nested",
         """
@@ -1386,3 +1387,93 @@ def deconstruction():
             "record P(int x, int y) {} record Box<T>(T t) {}\n"
             f"    boolean f(Object v) {{ return v instanceof {pattern}; }}",
         )
+
+
+def bounded_record_patterns():
+    # The component pattern for Base also matches null (JLS §14.30.1),
+    # even after the two narrower patterns share an accessor read.
+    yield Case(
+        "deconstruct-bounds-dispatch",
+        {
+            "DispatchBounds.java": """public class DispatchBounds {
+    static class Base {}
+    static class Left extends Base {}
+    static class Right extends Base {}
+    record Box<T extends Base>(T value) {}
+
+    static String pick(Box<?> box) {
+        return switch (box) {
+            case Box(Left left) -> "left";
+            case Box(Right right) -> "right";
+            case Box(Base value) -> value == null ? "null" : "base";
+            default -> "miss";
+        };
+    }
+    public static void main(String[] args) {
+        System.out.println(pick(new Box<Left>(new Left())));
+        System.out.println(pick(new Box<Base>(new Right())));
+        System.out.println(pick(new Box<Base>(new Base())));
+        System.out.println(pick(new Box<Base>(null)));
+    }
+}
+"""
+        },
+        "DispatchBounds",
+    )
+    # Overloads expose the inferred static types even though all three
+    # selectors refer to one record (JLS §§14.4.1, 14.30.1).
+    yield Case(
+        "deconstruct-bounds-locals",
+        {
+            "LocalBounds.java": """public class LocalBounds {
+    record Sample<T extends CharSequence>(T text) {}
+    static String kind(Object x) { return "object"; }
+    static String kind(CharSequence x) { return "sequence"; }
+    static String kind(String x) { return "string"; }
+
+    public static void main(String[] args) {
+        Sample<String> sample = new Sample<>("text");
+        Sample<?> any = sample;
+        Sample<? extends String> upper = sample;
+        Sample<? super String> lower = sample;
+        var a = any.text();
+        var b = upper.text();
+        var c = lower.text();
+        if (any instanceof Sample(var text))
+            System.out.println(kind(a) + ":" + kind(text));
+        if (upper instanceof Sample(var text))
+            System.out.println(kind(b) + ":" + kind(text));
+        if (lower instanceof Sample(var text))
+            System.out.println(kind(c) + ":" + kind(text));
+    }
+}
+"""
+        },
+        "LocalBounds",
+    )
+    yield Case(
+        "deconstruct-bounds-nested",
+        {
+            "ProjectedBounds.java": """import java.util.List;
+public class ProjectedBounds {
+    record Cell<T>(T item) {}
+    record Pack<T extends Number>(Cell<T> cell, List<T> items) {}
+    static String kind(Object x) { return "object"; }
+    static String kind(Number x) { return "number"; }
+    static String kind(Integer x) { return "integer"; }
+
+    static String read(Pack<? super Integer> pack) {
+        return switch (pack) {
+            case Pack(Cell(var item), var items) -> kind(item) + ":" + kind(items.get(0));
+            default -> "miss";
+        };
+    }
+    public static void main(String[] args) {
+        System.out.println(read(new Pack<Integer>(new Cell<>(1), List.of(2))));
+        System.out.println(read(new Pack<Number>(new Cell<>(2.5), List.of(3))));
+    }
+}
+"""
+        },
+        "ProjectedBounds",
+    )

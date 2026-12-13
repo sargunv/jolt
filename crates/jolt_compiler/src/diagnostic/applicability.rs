@@ -349,8 +349,14 @@ impl Printer<'_, '_, '_> {
                 } else {
                     failure.params.get(index).unwrap_or(required)
                 };
+                // The argument list prints the original capture. The
+                // conversion error prints the type Resolve checked.
+                let upper = self.symbols.method_check_upper(found, required);
                 Fragment::Incompatible {
-                    found: actuals[index].clone(),
+                    found: match upper {
+                        Some(ty) => self.ty(&ty)?,
+                        None => actuals[index].clone(),
+                    },
                     required: self.ty(required)?,
                     lossy: found.numeric() && required.numeric(),
                     context: Conversion::Assignment,

@@ -51,10 +51,10 @@ impl Symbols<'_> {
         depth: u8,
         budget: Option<&mut u8>,
     ) -> Result<Ty> {
-        if self.widening(left, right, at, false)? {
+        if self.is_subtype(left, right, at)? {
             return Ok(right.clone());
         }
-        if self.widening(right, left, at, false)? {
+        if self.is_subtype(right, left, at)? {
             return Ok(left.clone());
         }
         if let (Ty::Array(x), Ty::Array(y)) = (left, right)

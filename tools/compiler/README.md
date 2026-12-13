@@ -57,33 +57,36 @@ method order, invocation targets, exceptions and annotations. The
 `signature-annotation-order` case uses numbered annotations to check their order
 and paths across class, field and method signatures, including arrays and
 varargs. The `retype-*` cases check cast placement after erasure, including
-secondary bounds and switch expressions. The `pattern-*` cases check local
-slots, side effects and erased operands. The `pattern-dispatch-*` cases check
-the switch bootstrap, qualified enum constants, guard restarts, fallthrough and
-the default target for a group of alternatives. The `pattern-record-*` cases
-check how adjacent cases share component reads. The semantic oracle executes
-`deconstruct-*` programs to observe accessor order, guard retries, primitive
-components and exception handling across constructors and copied finalizers.
-`interface-object-lookup` checks constant pool identity across repeated calls,
-generic bounds and copies of a `finally` block. The semantic oracle also
-executes that case, the pattern lifetime cases, `dependent-sam-results` and
-`constructor-reference-receivers`. The `sam-*` cases check inferred and fixed
-functional descriptors, including constructor references with dependent bounds.
-The semantic oracle executes the `sam-result-*` programs. The
-`constant-selector-chain` case checks constant pool references, receiver side
-effects and null checks. `method-reference-*` checks the choice of method handle
-and the code in adapters. `branch-*` checks jump resolution at loop, switch and
-handler boundaries. The `switch-empty-targets` and `switch-break-chain` cases
-check which jumps survive when the last case has no instructions.
-`conditional-operand-frames` and `conditional-interface-rank` check the stack
-map at a conditional join. `resource-return-frames` checks the return value
-saved across cleanup. The `annotation-error-*` cases compare the order and
-positions of errors for repeated annotations, receivers, initializers and
-package and module descriptors. The position probes distinguish operand starts
-from operator tokens in synthetic calls. The warning cases include inherited
-deprecations, unchecked overrides and ambiguous uses of an array in a varargs
-call. Run the `cast-polluted-*` semantic cases to observe the corresponding
-reads, writes and exceptions on the JVM.
+secondary bounds and switch expressions. The `projection-var-*` and
+`deconstruct-bounds-*` cases check the types inferred for bounded wildcards,
+including recursive bounds, enclosing instances, overloads and writes through
+projected lists. The semantic oracle also runs these cases. The `pattern-*`
+cases check local slots, side effects and erased operands. The
+`pattern-dispatch-*` cases check the switch bootstrap, qualified enum constants,
+guard restarts, fallthrough and the default target for a group of alternatives.
+The `pattern-record-*` cases check how adjacent cases share component reads. The
+semantic oracle executes `deconstruct-*` programs to observe accessor order,
+guard retries, primitive components and exception handling across constructors
+and copied finalizers. `interface-object-lookup` checks constant pool identity
+across repeated calls, generic bounds and copies of a `finally` block. The
+semantic oracle also executes that case, the pattern lifetime cases,
+`dependent-sam-results` and `constructor-reference-receivers`. The `sam-*` cases
+check inferred and fixed functional descriptors, including constructor
+references with dependent bounds. The semantic oracle executes the
+`sam-result-*` programs. The `constant-selector-chain` case checks constant pool
+references, receiver side effects and null checks. `method-reference-*` checks
+the choice of method handle and the code in adapters. `branch-*` checks jump
+resolution at loop, switch and handler boundaries. The `switch-empty-targets`
+and `switch-break-chain` cases check which jumps survive when the last case has
+no instructions. `conditional-operand-frames` and `conditional-interface-rank`
+check the stack map at a conditional join. `resource-return-frames` checks the
+return value saved across cleanup. The `annotation-error-*` cases compare the
+order and positions of errors for repeated annotations, receivers, initializers
+and package and module descriptors. The position probes distinguish operand
+starts from operator tokens in synthetic calls. The warning cases include
+inherited deprecations, unchecked overrides and ambiguous uses of an array in a
+varargs call. Run the `cast-polluted-*` semantic cases to observe the
+corresponding reads, writes and exceptions on the JVM.
 
 CI generates 512 methods per family. A separate CI step downloads the pinned
 SLF4J API sources and checks the complete library with the same byte comparison.

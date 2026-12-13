@@ -30,7 +30,7 @@
 //! or parameter forwards the declaration's identity without adding a use.
 use crate::{
     Diagnostics, Node, Source,
-    body::Local,
+    body::{Local, LocalRole},
     diagnostic::{AssignmentIssue, variable_position},
 };
 use jolt_syntax::TextSize;
@@ -86,7 +86,7 @@ impl Local<'_> {
             reassigned: matches!(self.finality, Finality::Reassigned),
             write: if !self.is_final {
                 Write::Mutable
-            } else if self.parameter {
+            } else if self.role == LocalRole::Parameter {
                 Write::Assignment(AssignmentIssue::Parameter)
             } else if self.blank {
                 Write::Assignment(AssignmentIssue::Reassigned)

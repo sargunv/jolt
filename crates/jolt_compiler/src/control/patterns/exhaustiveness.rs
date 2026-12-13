@@ -73,7 +73,7 @@ fn dominates(
         let covered = match (&left.restriction, &right.restriction) {
             (Any, _) => true,
             (Type(outer), Type(inner) | Record(inner, _)) => {
-                symbols.widening(inner, outer, at, false)?
+                symbols.is_subtype(inner, outer, at)?
             }
             (Record(a, xs), Record(b, ys)) if a == b => {
                 dominates(symbols, xs, ys, at, comparisons)?
