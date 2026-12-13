@@ -1587,20 +1587,30 @@ impl Symbols<'_> {
         phase: Phase,
         at: Node<'_>,
     ) -> Result<bool> {
-        if actual.len() != formal.len() {
-            return Ok(false);
+        Ok(self.check_arguments(actual, formal, phase, at)?.is_none())
+    }
+
+    fn check_arguments(
+        &mut self,
+        actual: &[Ty],
+        formal: &[Ty],
+        phase: Phase,
+        at: Node<'_>,
+    ) -> Result<Option<Rejection>> {
+        if actual.len() != formal.len() && phase != Phase::Varargs {
+            return Ok(Some(Rejection::Arity));
         }
-        for (a, f) in actual.iter().zip(formal) {
+        for (index, (a, f)) in actual.iter().zip(formal).enumerate() {
             let ok = if phase == Phase::Strict {
                 self.assignable(a, f, at)?
             } else {
                 self.convertible(a, f, at)?
             };
             if !ok {
-                return Ok(false);
+                return Ok(Some(Rejection::Argument(index)));
             }
         }
-        Ok(true)
+        Ok((actual.len() != formal.len()).then_some(Rejection::Arity))
     }
 
     pub(super) fn contextual_parameter(
@@ -1730,6 +1740,8 @@ impl Symbols<'_> {
             name,
             Invocation {
                 args,
+                explicit: &[],
+                enclosing: None,
                 receiver: &[],
                 source: None,
                 diamond: false,
@@ -1812,12 +1824,12 @@ impl Symbols<'_> {
         phase: Phase,
         overloaded: bool,
         at: Node<'_>,
-    ) -> Result<bool> {
-        if !self.applicable(invocation.args, &call.params, phase, at)? {
-            return Ok(false);
+    ) -> Result<Option<Rejection>> {
+        if let Some(mismatch) = self.check_arguments(invocation.args, &call.params, phase, at)? {
+            return Ok(Some(mismatch));
         }
         if !overloaded
-            || invocation.args.is_empty()
+            || (invocation.args.is_empty() && invocation.explicit.is_empty())
             || !call
                 .method
                 .member
@@ -1825,18 +1837,89 @@ impl Symbols<'_> {
                 .as_deref()
                 .is_some_and(|s| invocation.diamond || s.starts_with('<'))
         {
-            return Ok(true);
+            return Ok(None);
         }
         let site = crate::generics::Inference {
             receiver: invocation.receiver,
+            explicit: invocation.explicit,
+            enclosing: invocation.enclosing,
             diamond: invocation.diamond,
             ..Default::default()
         };
         match self.specialize_call(owner, &mut call.clone(), site, invocation.args, at) {
-            Ok(_) => Ok(true),
-            Err(d) if d.kind == crate::DiagnosticKind::Error => Ok(false),
+            Ok(_) => Ok(None),
+            Err(d) if d.kind == crate::DiagnosticKind::Error => {
+                Ok(Some(Rejection::Specialization(Box::new(d))))
+            }
             Err(d) => Err(d),
         }
+    }
+
+    fn overload_choices(
+        &mut self,
+        caller: &str,
+        lookup: MethodLookup<'_>,
+        name: &str,
+        candidates: Vec<Resolved>,
+        invocation: Invocation<'_>,
+        at: Node<'_>,
+    ) -> Result<Vec<MethodCandidate>> {
+        let owner = lookup.owner(at)?;
+        let overloaded = candidates.len() > 1;
+        let receiver = invocation.receiver;
+        let mut choices = vec![];
+        for candidate in candidates {
+            if !self.accessible(lookup.caller(caller), &candidate, at)? {
+                continue;
+            }
+            let (mut params, ret) =
+                self.source_parameters(owner, name, &candidate.member.descriptor, at)?;
+            // A type variable may satisfy the erased parameter only via
+            // a secondary bound. Check the substituted source formal even
+            // for a unique candidate in that case.
+            let rejection = if !invocation.explicit.is_empty()
+                && candidate
+                    .member
+                    .signature
+                    .as_deref()
+                    .is_some_and(|sig| sig.starts_with('<'))
+            {
+                self.explicit_parameters(
+                    owner,
+                    crate::generics::Inference {
+                        receiver,
+                        enclosing: invocation.enclosing,
+                        explicit: invocation.explicit,
+                        diamond: invocation.diamond,
+                        ..Default::default()
+                    },
+                    &candidate,
+                    &mut params,
+                    at,
+                )?
+            } else {
+                if !params.is_empty()
+                    && candidate.member.signature.is_some()
+                    && (overloaded || receiver.iter().any(|t| matches!(t, Ty::Variable(..))))
+                {
+                    self.closed_parameters(owner, receiver, &candidate, &mut params, at)?;
+                }
+                None
+            };
+            let choice = Call {
+                mixed_dispatch: false,
+                unchecked: false,
+                method: candidate,
+                params,
+                ret,
+                spread: None,
+            };
+            choices.push(MethodCandidate {
+                call: choice,
+                rejection,
+            });
+        }
+        Ok(choices)
     }
 
     pub(super) fn overload(
@@ -1867,48 +1950,39 @@ impl Symbols<'_> {
             }
         }
         let args = invocation.args;
-        let receiver = invocation.receiver;
-        let mut choices = vec![];
-        for candidate in candidates {
-            if !self.accessible(lookup.caller(caller), &candidate, at)? {
-                continue;
-            }
-            let (mut params, ret) =
-                self.source_parameters(owner, name, &candidate.member.descriptor, at)?;
-            // A type variable may satisfy the erased parameter only via
-            // a secondary bound. Check the substituted source formal even
-            // for a unique candidate in that case.
-            if !params.is_empty()
-                && candidate.member.signature.is_some()
-                && (overloaded || receiver.iter().any(|t| matches!(t, Ty::Variable(..))))
-            {
-                self.closed_parameters(owner, receiver, &candidate, &mut params, at)?;
-            }
-            let choice = Call {
-                mixed_dispatch: false,
-                unchecked: false,
-                method: candidate,
-                params,
-                ret,
-                spread: None,
-            };
-            if !overloaded && choice.params == args {
-                return Ok(choice);
-            }
-            choices.push(choice);
+        let mut choices =
+            self.overload_choices(caller, lookup, name, candidates, invocation, at)?;
+        if !overloaded
+            && choices
+                .first()
+                .is_some_and(|c| c.rejection.is_none() && c.call.params == args)
+        {
+            return Ok(choices.swap_remove(0).call);
         }
         for phase in [Phase::Strict, Phase::Loose, Phase::Varargs] {
             if phase < invocation.first {
                 continue;
             }
             let mut competing = Vec::new();
-            for (index, choice) in choices.iter_mut().enumerate() {
-                if phase == Phase::Varargs && !choice.expand(args.len()) {
+            for (index, candidate) in choices.iter_mut().enumerate() {
+                // Wrong explicit arguments exclude a declaration in every phase.
+                if matches!(candidate.rejection, Some(Rejection::TypeArguments(_))) {
                     continue;
                 }
-                if self.applicable_overload(owner, choice, invocation, phase, overloaded, at)? {
+                if phase == Phase::Varargs && !candidate.call.expand(args.len()) {
+                    continue;
+                }
+                candidate.rejection = self.applicable_overload(
+                    owner,
+                    &candidate.call,
+                    invocation,
+                    phase,
+                    overloaded,
+                    at,
+                )?;
+                if candidate.rejection.is_none() {
                     if !overloaded {
-                        return Ok(choices.swap_remove(index));
+                        return Ok(choices.swap_remove(index).call);
                     }
                     competing.push(index);
                 }
@@ -1916,7 +1990,31 @@ impl Symbols<'_> {
             if competing.is_empty() {
                 continue;
             }
+            if competing.len() > 1 && !invocation.explicit.is_empty() {
+                for &i in &competing {
+                    self.declaration_parameters(owner, &mut choices[i].call, at)?;
+                }
+            }
             return self.select_method(owner, imported, choices, competing, invocation.source, at);
+        }
+        if !choices.is_empty()
+            && invocation.source.is_some()
+            && let Some(failure) = crate::diagnostic::applicability::rejected(
+                at,
+                owner,
+                rejected_methods(
+                    (0..choices.len()).collect(),
+                    |i| &choices[i].call.method,
+                    at,
+                    self,
+                )?
+                .into_iter()
+                .map(|i| &choices[i]),
+                invocation,
+                self,
+            )?
+        {
+            return Err(failure);
         }
         Err(crate::diagnostic::invocation(
             at,
@@ -1928,23 +2026,48 @@ impl Symbols<'_> {
         ))
     }
 
+    // Explicit arguments determine applicability. Resolve.signatureMoreSpecific
+    // compares the declaration signatures with the same varargs expansion.
+    fn declaration_parameters(
+        &mut self,
+        owner: &str,
+        choice: &mut Call,
+        at: Node<'_>,
+    ) -> Result<()> {
+        let member = &choice.method.member;
+        if member
+            .signature
+            .as_deref()
+            .is_some_and(|sig| sig.starts_with('<'))
+        {
+            let count = choice.params.len();
+            choice.params = self
+                .source_parameters(owner, &member.name, &member.descriptor, at)?
+                .0;
+            if choice.spread.is_some() {
+                choice.expand(count);
+            }
+        }
+        Ok(())
+    }
+
     fn select_method(
         &mut self,
         owner: &str,
         imported: bool,
-        mut choices: Vec<Call>,
+        mut choices: Vec<MethodCandidate>,
         mut competing: Vec<usize>,
         source: Option<&crate::Source>,
         at: Node<'_>,
     ) -> Result<Call> {
         let mixed_dispatch = competing.iter().any(|&i| {
-            (choices[i].method.member.access ^ choices[competing[0]].method.member.access)
+            (choices[i].call.method.member.access ^ choices[competing[0]].call.method.member.access)
                 & access::STATIC
                 != 0
         });
-        resolution_order(&mut competing, |i| &choices[i].method);
+        resolution_order(&mut competing, |i| &choices[i].call.method);
         let selected = most_specific(&competing, at, |i, j| {
-            let (a, b) = (&choices[i], &choices[j]);
+            let (a, b) = (&choices[i].call, &choices[j].call);
             let left = self.more_specific(owner, a, b, at)?;
             let right = self.more_specific(owner, b, a, at)?;
             // Override-equivalent declarations can denote the same
@@ -1960,8 +2083,8 @@ impl Symbols<'_> {
             Selection::Ambiguous(i, j) => {
                 let error = crate::diagnostic::ambiguous_method(
                     at,
-                    &choices[i].method,
-                    &choices[j].method,
+                    &choices[i].call.method,
+                    &choices[j].call.method,
                     self,
                 );
                 let Some(source) = source else {
@@ -1970,14 +2093,54 @@ impl Symbols<'_> {
                 // AmbiguityError.access returns the first reported
                 // method so Attr can continue checking the invocation.
                 self.log.at(source, error);
-                choices[i].method.recovered = true;
+                choices[i].call.method.recovered = true;
                 i
             }
         };
-        let mut selected = choices.swap_remove(best);
+        let mut selected = choices.swap_remove(best).call;
         selected.mixed_dispatch = mixed_dispatch;
         Ok(selected)
     }
+}
+
+/// Resolve.InapplicableSymbolsError.MostSpecificMap removes overridden
+/// declarations. Keep unrelated inherited methods even with equal arity.
+/// Prepending each detail reverses the resolution order of declaring scopes.
+pub(super) fn rejected_methods<'a>(
+    mut indices: Vec<usize>,
+    declaration: impl Fn(usize) -> &'a Resolved,
+    at: Node<'_>,
+    symbols: &mut Symbols<'_>,
+) -> Result<Vec<usize>> {
+    resolution_order(&mut indices, &declaration);
+    let mut kept: Vec<usize> = Vec::new();
+    let mut remaining = 65_536_usize;
+    'candidate: for index in indices {
+        let method = declaration(index);
+        let mut i = 0;
+        while i < kept.len() {
+            remaining = remaining
+                .checked_sub(1)
+                .ok_or_else(|| crate::unsupported(at, "too many override comparisons"))?;
+            let old = declaration(kept[i]);
+            if method.owner != old.owner
+                && (method.member.access | old.member.access) & access::STATIC == 0
+                && crate::validate::key(&method.member) == crate::validate::key(&old.member)
+            {
+                if symbols.hierarchy(&old.owner, at, |c| c.name == method.owner)? {
+                    continue 'candidate;
+                }
+                if symbols.hierarchy(&method.owner, at, |c| c.name == old.owner)? {
+                    kept.remove(i);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        kept.push(index);
+    }
+    kept.reverse();
+    Ok(kept)
 }
 
 /// A javac scope chains members in reverse declaration order. The
@@ -1986,6 +2149,25 @@ pub(super) fn resolution_order<'a>(indices: &mut [usize], method: impl Fn(usize)
     for scope in indices.chunk_by_mut(|a, b| method(*a).owner == method(*b).owner) {
         scope.reverse();
     }
+}
+
+/// The last attempted phase supplies the diagnostic for this declaration.
+/// An inapplicable method never reaches instruction selection.
+pub(super) struct MethodCandidate {
+    pub call: Call,
+    pub rejection: Option<Rejection>,
+}
+
+pub(super) enum TypeArgumentError {
+    Count(usize),
+    Bound(Ty, Ty),
+}
+
+pub(super) enum Rejection {
+    TypeArguments(Box<TypeArgumentError>),
+    Arity,
+    Argument(usize),
+    Specialization(Box<crate::Error>),
 }
 
 pub(super) enum Selection {
@@ -2046,6 +2228,8 @@ pub(super) enum Phase {
 #[derive(Clone, Copy)]
 pub(super) struct Invocation<'a> {
     pub args: &'a [Ty],
+    pub explicit: &'a [Ty],
+    pub enclosing: Option<&'a Ty>,
     pub receiver: &'a [Ty],
     pub diamond: bool,
     /// Only attribution can report a failed resolution and continue
@@ -2074,11 +2258,9 @@ impl Call {
         let Some(Ty::Array(component)) = self.params.pop() else {
             return false;
         };
-        if self.params.len() > count {
-            return false;
-        }
         self.spread = Some((self.params.len(), (*component).clone()));
-        self.params.resize(count, *component);
+        // Check available fixed arguments before reporting too few actuals.
+        self.params.resize(count.max(self.params.len()), *component);
         true
     }
 }

@@ -36,9 +36,11 @@ use crate::{
     Node, Required, Result,
     body::Body,
     constants::{self, Immediate},
+    diagnostic::applicability::{self, Actual, Context},
     error,
     generics::Inference,
     item,
+    lambda::FunctionalSelection,
     symbols::{Invocation, MethodLookup, Phase, Resolved, Symbols},
     types::Ty,
 };
@@ -113,6 +115,16 @@ struct Arguments<'s> {
     fragments: Vec<Fragment<'s>>,
     phase: Phase,
     unchecked: bool,
+    rejected: Option<Box<RejectedLambda>>,
+}
+
+/// Delay rendering until the trailing arguments have types. Keep only
+/// indices for the failed candidates until the diagnostic needs their types.
+struct RejectedLambda {
+    method: usize,
+    wrong_arity: Vec<usize>,
+    deferred: bool,
+    failure: crate::Error,
 }
 
 struct Implicit<'s> {
@@ -192,6 +204,8 @@ impl<'s> Body<'s, '_, '_> {
             Invocation {
                 args: &[Ty::Null],
                 receiver,
+                enclosing: None,
+                explicit: &[],
                 diamond: false,
                 source: None,
                 first: Phase::Strict,
@@ -430,6 +444,43 @@ impl<'s> Body<'s, '_, '_> {
         Ok(())
     }
 
+    fn functional_value(
+        &mut self,
+        arg: j::Expression<'s>,
+        index: usize,
+        selection: &mut FunctionalSelection,
+        rejected: &mut Option<Box<RejectedLambda>>,
+    ) -> Result<(Ty, bool)> {
+        let selected = &mut selection.targets;
+        let (target, context) = selected.target(index);
+        // DeferredAttr leaves subsequent functional operands unexamined
+        // once the candidate has failed. Their positions still appear in
+        // the argument list, but their bodies have no target to check.
+        if rejected.is_some() {
+            return Ok((target, false));
+        }
+        match self.functional_argument(arg, target, context, selection.recovered) {
+            Ok((mut actual, raw)) => {
+                selected.refine(index, arg, &mut actual);
+                Ok((actual, raw))
+            }
+            Err(failure) => {
+                let Some(deferred) =
+                    crate::lambda::argument_failure(arg, &failure, selection.inferred_inputs)
+                else {
+                    return Err(failure);
+                };
+                *rejected = Some(Box::new(RejectedLambda {
+                    method: selection.method,
+                    wrong_arity: std::mem::take(&mut selection.wrong_arity),
+                    deferred,
+                    failure,
+                }));
+                Ok((selected.target(index).0, false))
+            }
+        }
+    }
+
     fn evaluate_arguments(
         &mut self,
         lookup: MethodLookup<'_>,
@@ -448,6 +499,7 @@ impl<'s> Body<'s, '_, '_> {
         let mut types = Vec::with_capacity(expressions.len());
         let mut fragments = Vec::with_capacity(expressions.len());
         let mut targets = None;
+        let mut rejected = None;
         let mut phase = Phase::Strict;
         let mut tail = None;
         let mut unchecked = false;
@@ -477,10 +529,9 @@ impl<'s> Body<'s, '_, '_> {
                         at,
                     )?),
                 };
-                let (target, context) = selected.target(types.len());
-                let (mut actual, raw) = self.functional_argument(arg, target, context)?;
+                let (actual, raw) =
+                    self.functional_value(arg, types.len(), selected, &mut rejected)?;
                 unchecked |= raw;
-                selected.refine(types.len(), arg, &mut actual);
                 super::Operand::plain(actual)
             } else if let j::Expression::MethodInvocationExpression(call) = arg
                 && let Some(j::MethodInvocationFormSyntax::QualifiedMethodInvocation(q)) =
@@ -528,43 +579,127 @@ impl<'s> Body<'s, '_, '_> {
                 fragments,
                 phase,
                 unchecked,
+                rejected,
             },
             tail,
         ))
+    }
+
+    #[cold]
+    fn rejected_lambda(
+        &mut self,
+        lookup: MethodLookup<'_>,
+        name: &str,
+        arguments: &Arguments<'s>,
+        rejected: RejectedLambda,
+        site: Inference<'_>,
+        at: Node<'s>,
+    ) -> Result<crate::Error> {
+        let owner = lookup.owner(at)?;
+        let methods = self.symbols.candidates(lookup, name, at)?;
+        let mut indices = rejected.wrong_arity;
+        if rejected.deferred {
+            indices.clear();
+        }
+        let position = indices.partition_point(|&i| i < rejected.method);
+        indices.insert(position, rejected.method);
+        methods.get(*indices.last().at(at)?).at(at)?;
+        let indices = crate::symbols::rejected_methods(indices, |i| &methods[i], at, self.symbols)?;
+        let mut candidates = Vec::with_capacity(indices.len());
+        for i in indices {
+            let method = &methods[i];
+            let formals = self
+                .symbols
+                .diagnostic_member_parameters(owner, site, method, at)?;
+            candidates.push(applicability::FunctionalCandidate {
+                method,
+                formals,
+                wrong_arity: i != rejected.method,
+            });
+        }
+        let actuals: Vec<_> = arguments
+            .fragments
+            .iter()
+            .zip(&arguments.types)
+            .map(|(fragment, ty)| {
+                let node = fragment.site();
+                if j::Expression::cast(node).is_some_and(functional_operand) {
+                    Actual::Deferred(node.text_range().start())
+                } else {
+                    Actual::Typed(ty)
+                }
+            })
+            .collect();
+        Ok(applicability::functional(
+            rejected.failure,
+            at,
+            candidates,
+            &actuals,
+            self.symbols,
+            Context {
+                source: self.class.unit.source,
+                deferred: rejected.deferred,
+            },
+        ))
+    }
+
+    fn resolve_arguments(
+        &mut self,
+        lookup: MethodLookup<'_>,
+        name: &str,
+        arguments: &mut Arguments<'s>,
+        site: Inference<'_>,
+        at: Node<'s>,
+    ) -> Result<(crate::symbols::Call, Vec<Ty>)> {
+        let owner = lookup.owner(at)?;
+        if let Some(rejected) = arguments.rejected.take() {
+            return Err(self.rejected_lambda(lookup, name, arguments, *rejected, site, at)?);
+        }
+        let types = &arguments.types;
+        let site = Inference {
+            unchecked: arguments.unchecked,
+            ..site
+        };
+        let invocation = Invocation {
+            args: types,
+            receiver: site.receiver,
+            enclosing: site.enclosing,
+            explicit: site.explicit,
+            diamond: site.diamond,
+            source: Some(self.class.unit.source),
+            first: arguments.phase,
+        };
+        self.symbols.with_argument_bounds(
+            self.class.unit,
+            types.iter().chain(site.target),
+            at,
+            |symbols| {
+                let mut call = symbols.overload(&self.class.name, lookup, name, invocation, at)?;
+                let thrown = symbols
+                    .specialize_call(owner, &mut call, site, types, at)
+                    .map_err(|e| {
+                        applicability::specialization(e, at, &call, types, site, symbols, owner)
+                    })?;
+                Ok((call, thrown))
+            },
+        )
     }
 
     fn finish_arguments(
         &mut self,
         lookup: MethodLookup<'_>,
         name: &str,
-        Arguments {
-            types,
-            mut fragments,
-            phase,
-            unchecked,
-        }: Arguments<'s>,
+        mut arguments: Arguments<'s>,
         site: Inference<'_>,
         at: Node<'s>,
     ) -> Result<(Resolved, Code, Ty)> {
         let owner = lookup.owner(at)?;
-        let site = Inference { unchecked, ..site };
-        let invocation = Invocation {
-            args: &types,
-            receiver: site.receiver,
-            diamond: site.diamond,
-            source: Some(self.class.unit.source),
-            first: phase,
-        };
-        let (call, thrown) = self.symbols.with_argument_bounds(
-            self.class.unit,
-            types.iter().chain(site.target),
-            at,
-            |symbols| {
-                let mut call = symbols.overload(&self.class.name, lookup, name, invocation, at)?;
-                let thrown = symbols.specialize_call(owner, &mut call, site, &types, at)?;
-                Ok((call, thrown))
-            },
-        )?;
+        let (call, thrown) = self.resolve_arguments(lookup, name, &mut arguments, site, at)?;
+        let Arguments {
+            types,
+            mut fragments,
+            ..
+        } = arguments;
         // Candidate applicability also specializes signatures. Only
         // the selected invocation contributes an unchecked operation.
         if call.unchecked {

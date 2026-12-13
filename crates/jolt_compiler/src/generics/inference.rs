@@ -353,11 +353,24 @@ impl Symbols<'_> {
         Ok(!expected.reifiable() && !self.widening(result, &expected, at, false)?)
     }
 
-    fn require_argument(&mut self, actual: &Ty, required: &Ty, at: Node<'_>) -> Result<bool> {
+    fn require_argument(
+        &mut self,
+        index: usize,
+        actual: &Ty,
+        required: &Ty,
+        at: Node<'_>,
+    ) -> Result<bool> {
         // The erased overload may already have required loose invocation
         // conversion, e.g. List.get(Integer) unboxes its index (JLS §5.3).
         if !self.convertible(actual, required, at)? {
-            return Err(error(at, format!("expected {required}, got {actual}")));
+            return Err(
+                error(at, format!("expected {required}, got {actual}")).with_detail(
+                    crate::diagnostic::Detail::ArgumentMismatch {
+                        index,
+                        required: required.clone(),
+                    },
+                ),
+            );
         }
         self.unchecked_conversion(actual, required, at)
     }
@@ -628,28 +641,38 @@ impl Symbols<'_> {
         if !free.is_empty() {
             self.close_parameterized_bounds(sig, &mut reader.bindings, &free, at)?;
         }
-        if has_variables {
-            // Final argument bindings resolve recursive and dependent bounds
-            // that could only be approximated during target inference.
-            let result = std::mem::replace(&mut reader.rest, sig);
-            for (name, bounds) in reader
-                .declarations()
-                .ok_or_else(|| unsupported(at, "method bounds"))?
-            {
-                if let Some(actual) = reader.bindings.get(name) {
-                    for bound in bounds {
-                        if !self.assignable(actual, &bound, at)? {
-                            return Err(error(
-                                at,
-                                format!("type argument {actual} violates bound {bound}"),
-                            ));
-                        }
+        if has_variables && let Some((actual, bound)) = self.unsatisfied_bound(reader, sig, at)? {
+            return Err(error(
+                at,
+                format!("type argument {actual} violates bound {bound}"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Explicit and inferred arguments both need the final substitution
+    /// in recursive and dependent bounds (JLS §15.12.2.2, §18.4).
+    pub(super) fn unsatisfied_bound<'m>(
+        &mut self,
+        reader: &mut Signature<'m>,
+        sig: &'m str,
+        at: Node<'_>,
+    ) -> Result<Option<(Ty, Ty)>> {
+        let rest = std::mem::replace(&mut reader.rest, sig);
+        let variables = reader
+            .declarations()
+            .ok_or_else(|| unsupported(at, "method bounds"))?;
+        reader.rest = rest;
+        for (name, bounds) in variables {
+            if let Some(actual) = reader.bindings.get(name) {
+                for bound in bounds {
+                    if !self.assignable(actual, &bound, at)? {
+                        return Ok(Some((actual.clone(), bound)));
                     }
                 }
             }
-            reader.rest = result;
         }
-        Ok(())
+        Ok(None)
     }
 
     fn spread_hint(&mut self, tail: &[Ty], component: &Ty, at: Node<'_>) -> Result<Ty> {
@@ -685,7 +708,7 @@ impl Symbols<'_> {
             let required = reader
                 .read(Some(arg), 0)
                 .ok_or_else(|| unsupported(at, "wildcard method signature"))?;
-            unchecked |= self.require_argument(arg, &required, at)?;
+            unchecked |= self.require_argument(index, arg, &required, at)?;
             if let Some(formal) = types.get_mut(index) {
                 *formal = required;
             }
@@ -694,8 +717,9 @@ impl Symbols<'_> {
             let Some(Ty::Array(required)) = reader.read(hint, 0) else {
                 return Err(error(at, "invalid generic variable-arity parameter"));
             };
-            for arg in tail {
-                unchecked |= self.require_argument(arg, &required, at)?;
+            for (offset, arg) in tail.iter().enumerate() {
+                unchecked |=
+                    self.require_argument(fixed_args.len() + offset, arg, &required, at)?;
             }
             *component = required.read_type();
             if let Some(varargs) = types.get_mut(fixed_args.len()..) {

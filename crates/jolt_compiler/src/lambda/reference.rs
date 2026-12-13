@@ -166,6 +166,8 @@ impl Symbols<'_> {
                 name,
                 Invocation {
                     args,
+                    explicit: &[],
+                    enclosing: receiver.enclosing_type(),
                     receiver: receiver.arguments(),
                     diamond,
                     source: None,

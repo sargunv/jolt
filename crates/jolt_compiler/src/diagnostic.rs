@@ -26,6 +26,7 @@
 // See licenses/openjdk for source files and additional notices.
 
 //! Source positions and the boundary between invalid and unsupported input.
+pub(super) mod applicability;
 pub(super) mod cycles;
 pub(super) mod lint;
 mod parse;
@@ -182,16 +183,7 @@ pub(super) struct AmbiguousSymbol {
 
 impl AmbiguousSymbol {
     pub(super) fn member_type(owner: String, name: &str, flags: u16, record: bool) -> Self {
-        use jolt_classfile::access;
-        let kind = if record {
-            "record"
-        } else if flags & access::ENUM != 0 {
-            "enum"
-        } else if flags & (access::ANNOTATION | access::INTERFACE) == access::INTERFACE {
-            "interface"
-        } else {
-            "class"
-        };
+        let kind = symbol::class_kind(flags, record);
         Self {
             kind,
             symbol: format!("{owner}.{name}"),
@@ -297,18 +289,25 @@ pub(super) fn incompatible(
     let Some([found, required]) = symbol::conversion_types(&found, required, at, symbols) else {
         return crate::unsupported(at, "too many captures in conversion diagnostic");
     };
-    failure.with_detail(Detail::Incompatible {
+    failure.with_detail(Detail::Problem(Fragment::Incompatible {
         found,
         required,
         lossy,
         context,
-    })
+    }))
 }
 
 /// Arguments to javac's diagnostic resources, captured where resolution or
 /// attribution fails. The CLI never has to parse a human-readable message.
 #[derive(Debug, Clone)]
 pub(super) enum Detail {
+    Application(applicability::Application),
+    // A failed specialization contributes its offending parameter to Resolve.
+    ArgumentMismatch {
+        index: usize,
+        required: Ty,
+    },
+    Problem(Fragment),
     Ambiguous {
         name: String,
         first: AmbiguousSymbol,
@@ -316,7 +315,6 @@ pub(super) enum Detail {
     },
     CyclicInheritance(String),
     CyclicAnnotation(String),
-    NoSuitableFunctionalInstantiation(String),
     StaticFromParameterized,
     MissingInnerArguments,
     RawEnclosingType,
@@ -345,12 +343,6 @@ pub(super) enum Detail {
     DuplicateLocal {
         name: String,
         method: String,
-    },
-    Incompatible {
-        found: String,
-        required: String,
-        lossy: bool,
-        context: Conversion,
     },
     InvalidSafeVarargs {
         method: String,
@@ -396,7 +388,7 @@ pub(super) enum Detail {
     PrematureEof,
 }
 
-fn write_conversion(
+fn write_conversion_fragment(
     f: &mut fmt::Formatter<'_>,
     found: &str,
     required: &str,
@@ -408,7 +400,6 @@ fn write_conversion(
     } else {
         "inconvertible.types"
     };
-    f.write_str("compiler.err.prob.found.req: ")?;
     if matches!(context, Conversion::LambdaReturn) {
         f.write_str("(compiler.misc.incompatible.ret.type.in.lambda: ")?;
     }
@@ -431,6 +422,45 @@ fn write_varargs(f: &mut fmt::Formatter<'_>, method: &str, variadic: bool) -> fm
     )
 }
 
+#[derive(Debug, Clone)]
+pub(super) enum Fragment {
+    Incompatible {
+        found: String,
+        required: String,
+        lossy: bool,
+        context: Conversion,
+    },
+    LambdaParameters,
+    LambdaStatement,
+    LambdaMissingReturn(String),
+    NoSuitableFunctionalInstantiation(String),
+}
+
+impl fmt::Display for Fragment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Incompatible {
+                found,
+                required,
+                lossy,
+                context,
+            } => write_conversion_fragment(f, found, required, *lossy, *context),
+            Self::LambdaParameters => {
+                f.write_str("(compiler.misc.incompatible.arg.types.in.lambda)")
+            }
+            Self::LambdaStatement => f.write_str("(compiler.misc.stat.expr.expected)"),
+            Self::LambdaMissingReturn(ty) => write!(
+                f,
+                "(compiler.misc.incompatible.ret.type.in.lambda: (compiler.misc.missing.ret.val: {ty}))"
+            ),
+            Self::NoSuitableFunctionalInstantiation(target) => write!(
+                f,
+                "(compiler.misc.no.suitable.functional.intf.inst: {target})"
+            ),
+        }
+    }
+}
+
 impl fmt::Display for Detail {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -451,10 +481,10 @@ impl fmt::Display for Detail {
                 argument,
                 parameter,
             } => write!(f, "compiler.err.not.within.bounds: {argument}, {parameter}"),
-            Self::NoSuitableFunctionalInstantiation(target) => write!(
-                f,
-                "compiler.err.prob.found.req: (compiler.misc.no.suitable.functional.intf.inst: {target})"
-            ),
+            Self::Application(app) => app.fmt(f),
+            Self::ArgumentMismatch { index, required } => {
+                write!(f, "argument {} requires {required}", index + 1)
+            }
             Self::CyclicAnnotation(name) => {
                 write!(f, "compiler.err.cyclic.annotation.element: {name}")
             }
@@ -484,12 +514,7 @@ impl fmt::Display for Detail {
                 f,
                 "compiler.err.already.defined: kindname.variable, {name}, kindname.method, {method}"
             ),
-            Self::Incompatible {
-                found,
-                required,
-                lossy,
-                context,
-            } => write_conversion(f, found, required, *lossy, *context),
+            Self::Problem(fragment) => write!(f, "compiler.err.prob.found.req: {fragment}"),
             Self::InvalidSafeVarargs { method, variadic } => write_varargs(f, method, *variadic),
             Self::MissingDeprecatedAnnotation { .. } => {
                 f.write_str("compiler.warn.missing.deprecated.annotation")
@@ -545,7 +570,9 @@ pub(super) fn invalid_functional(components: &[Ty], at: Node<'_>) -> Error {
         at,
         format!("no suitable functional interface instantiation for {target}"),
     )
-    .with_detail(Detail::NoSuitableFunctionalInstantiation(target))
+    .with_detail(Detail::Problem(
+        Fragment::NoSuitableFunctionalInstantiation(target),
+    ))
 }
 
 impl Error {
@@ -563,6 +590,9 @@ impl Diagnostic {
         let Some(detail) = &self.detail else {
             return self.to_string();
         };
+        if matches!(**detail, Detail::ArgumentMismatch { .. }) {
+            return self.to_string();
+        }
         if matches!(**detail, Detail::RecordModifiers { positioned: false }) {
             return format!("- {detail}");
         }
@@ -651,8 +681,8 @@ pub(super) fn encoding(at: super::Node<'_>, failure: jolt_classfile::Error) -> E
 }
 
 impl Source {
-    pub(super) fn diagnostic(&self, e: Error) -> Diagnostic {
-        let before = &self.text[..e.offset.get()];
+    fn position(&self, offset: jolt_syntax::TextSize) -> (usize, &str) {
+        let before = &self.text[..offset.get()];
         let bytes = before.as_bytes();
         let line = 1 + bytes
             .iter()
@@ -660,6 +690,11 @@ impl Source {
             .filter(|&(i, &b)| b == b'\n' || (b == b'\r' && bytes.get(i + 1) != Some(&b'\n')))
             .count();
         let prefix = before.rsplit(['\r', '\n']).next().unwrap_or_default();
+        (line, prefix)
+    }
+
+    pub(super) fn diagnostic(&self, e: Error) -> Diagnostic {
+        let (line, prefix) = self.position(e.offset);
         let suffix = self.text[e.offset.get()..]
             .split(['\r', '\n'])
             .next()

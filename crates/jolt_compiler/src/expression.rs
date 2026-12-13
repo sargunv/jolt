@@ -1817,7 +1817,7 @@ impl<'s> Body<'s, '_, '_> {
             }
             (E::LambdaExpression(lambda), Some(target)) => {
                 self.nested_expression(at, |body| {
-                    body.lambda(lambda, target, FunctionalContext::default())
+                    body.lambda(lambda, target, FunctionalContext::default(), false)
                 })?;
                 target.clone()
             }
@@ -2171,11 +2171,12 @@ impl<'s> Body<'s, '_, '_> {
         arg: j::Expression<'s>,
         target: Ty,
         context: FunctionalContext<'_>,
+        recovered: bool,
     ) -> Result<(Ty, bool)> {
         use j::Expression as E;
         let (refined, unchecked) = match arg {
             E::LambdaExpression(lambda) => self.nested_expression(lambda.syntax(), |body| {
-                body.lambda(lambda, &target, context)
+                body.lambda(lambda, &target, context, recovered)
             })?,
             E::MethodReferenceExpression(reference) => (
                 self.method_reference(reference, &target, context.result)?,

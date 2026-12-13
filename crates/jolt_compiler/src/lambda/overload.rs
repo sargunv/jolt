@@ -55,10 +55,21 @@ use shape::Shape;
 struct Choices {
     methods: Vec<Resolved>,
     potential: Vec<Choice>,
+    wrong_arity: Vec<usize>,
+}
+
+/// Result of overload resolution before lambda bodies are attributed.
+pub(crate) struct FunctionalSelection {
+    pub method: usize,
+    pub wrong_arity: Vec<usize>,
+    pub recovered: bool,
+    pub inferred_inputs: bool,
+    pub targets: FunctionalTargets,
 }
 
 struct Choice {
     method: usize,
+    recovered: bool,
     arity: usize,
     params: Vec<Ty>,
     results: Vec<Option<usize>>,
@@ -72,18 +83,22 @@ struct Choice {
 impl Choice {
     /// Exact inputs constrain every occurrence of a method variable, including
     /// a supplier or implicitly typed lambda elsewhere in the same invocation.
-    fn targets(mut self) -> FunctionalTargets {
+    fn select(mut self) -> FunctionalSelection {
         self.params.truncate(self.arity);
-        let Some(sig) = self.generic.as_deref().filter(|_| !self.inputs.is_empty()) else {
-            return FunctionalTargets::new(self.params, self.generic, self.results);
-        };
-        for (i, param) in self.params.iter_mut().enumerate() {
-            let Some(formal) = Symbols::functional_formal(sig, i) else {
-                continue;
-            };
-            param.substitute_functional(&formal, Some(&self.inputs));
+        if let Some(sig) = self.generic.as_deref().filter(|_| !self.inputs.is_empty()) {
+            for (i, param) in self.params.iter_mut().enumerate() {
+                if let Some(formal) = Symbols::functional_formal(sig, i) {
+                    param.substitute_functional(&formal, Some(&self.inputs));
+                }
+            }
         }
-        FunctionalTargets::new(self.params, self.generic, self.results)
+        FunctionalSelection {
+            method: self.method,
+            wrong_arity: Vec::new(),
+            recovered: self.recovered,
+            inferred_inputs: !self.inputs.is_empty(),
+            targets: FunctionalTargets::new(self.params, self.generic, self.results),
+        }
     }
 }
 
@@ -117,36 +132,35 @@ impl Symbols<'_> {
         let owner = lookup.owner(at)?;
         let arity = expressions.len();
         let mut potential = vec![];
+        let mut wrong_arity = vec![];
         let mut methods = self.candidates(lookup, name, at)?;
         let overloaded = methods.len() > 1;
         for (index, method) in methods.iter_mut().enumerate() {
-            if !site.explicit.is_empty()
-                && let Some((n, _)) = method
-                    .member
-                    .signature
-                    .as_deref()
-                    .and_then(crate::generics::parameter_shape)
-                && n != 0
-                && n != site.explicit.len()
-            {
-                continue;
-            }
             if !self.accessible(lookup.caller(caller), method, at)? {
                 continue;
             }
             let (mut params, result) =
                 self.source_parameters(&method.owner, name, &method.member.descriptor, at)?;
+            if !site.explicit.is_empty()
+                && self
+                    .explicit_parameters(owner, site, method, &mut params, at)?
+                    .is_some()
+            {
+                continue;
+            }
             let varargs = method.member.access & access::VARARGS != 0;
             // A lambda cannot itself be the array argument of a fixed
             // arity call. Each trailing operand targets the component.
             let spread = varargs
                 && (params.len() != arity
                     || expressions.last().is_some_and(|&e| functional_operand(e)));
-            if spread {
-                if params.len() > arity + 1 {
-                    continue;
-                }
-            } else if params.len() != arity {
+            let matches_arity = if spread {
+                params.len() <= arity + 1
+            } else {
+                params.len() == arity
+            };
+            if !matches_arity {
+                wrong_arity.push(index);
                 continue;
             }
             let mut results = Vec::new();
@@ -197,6 +211,7 @@ impl Symbols<'_> {
             };
             potential.push(Choice {
                 method: index,
+                recovered: false,
                 arity,
                 params,
                 results,
@@ -207,7 +222,11 @@ impl Symbols<'_> {
                 generic: self.functional_signature(owner, signature, site, at)?,
             });
         }
-        Ok(Choices { methods, potential })
+        Ok(Choices {
+            methods,
+            potential,
+            wrong_arity,
+        })
     }
 }
 
@@ -220,7 +239,7 @@ impl<'s> Body<'s, '_, '_> {
         expressions: &[j::Expression<'s>],
         first: usize,
         at: Node<'_>,
-    ) -> Result<FunctionalTargets> {
+    ) -> Result<FunctionalSelection> {
         if let Some(sig) = &choice.generic {
             let mut lower = HashMap::new();
             for (i, (ty, &expr)) in choice.params.iter_mut().zip(expressions).enumerate() {
@@ -285,7 +304,7 @@ impl<'s> Body<'s, '_, '_> {
                 self.later_inputs(&mut choice, expressions, lower, at)?;
             }
         }
-        Ok(choice.targets())
+        Ok(choice.select())
     }
 
     /// Resolve input variables in source order (§18.5.2.2). A variable
@@ -334,7 +353,7 @@ impl<'s> Body<'s, '_, '_> {
         prior: &[Ty],
         site: Inference<'_>,
         at: Node<'_>,
-    ) -> Result<FunctionalTargets> {
+    ) -> Result<FunctionalSelection> {
         let mut choices = self.symbols.potential_targets(
             &self.class.name,
             lookup,
@@ -344,12 +363,14 @@ impl<'s> Body<'s, '_, '_> {
             at,
         )?;
         if choices.potential.len() == 1 {
-            return self.unique_target(
+            let mut selected = self.unique_target(
                 choices.potential.pop().at(at)?,
                 expressions,
                 prior.len(),
                 at,
-            );
+            )?;
+            selected.wrong_arity = choices.wrong_arity;
+            return Ok(selected);
         }
         let mut shapes = vec![];
         for (i, &expr) in expressions.iter().enumerate() {
@@ -359,21 +380,19 @@ impl<'s> Body<'s, '_, '_> {
                 self.argument_shape(expr, &[])?
             });
         }
-        Ok(self
-            .symbols
-            .select_functional(
-                name,
-                choices,
-                &shapes,
-                expressions[prior.len()].syntax(),
-                Some(Recovery {
-                    source: self.class.unit.source,
-                    owner: lookup.owner(at)?,
-                    site: Inference { prior, ..site },
-                }),
-                at,
-            )?
-            .targets())
+        let choice = self.symbols.select_functional(
+            name,
+            choices,
+            &shapes,
+            expressions[prior.len()].syntax(),
+            Some(Recovery {
+                source: self.class.unit.source,
+                owner: lookup.owner(at)?,
+                site: Inference { prior, ..site },
+            }),
+            at,
+        )?;
+        Ok(choice.select())
     }
 }
 
@@ -381,7 +400,9 @@ impl Symbols<'_> {
     fn select_functional(
         &mut self,
         name: &str,
-        Choices { methods, potential }: Choices,
+        Choices {
+            methods, potential, ..
+        }: Choices,
         shapes: &[Shape],
         operand: Node<'_>,
         recovery: Option<Recovery<'_>>,
@@ -448,6 +469,7 @@ impl Symbols<'_> {
                 };
                 self.log.at(recovery.source, error);
                 let mut chosen = applicable.swap_remove(a).choice;
+                chosen.recovered = true;
                 self.recover_inputs(&methods[chosen.method], &mut chosen, shapes, recovery, at)?;
                 Ok(chosen)
             }

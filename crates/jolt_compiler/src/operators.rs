@@ -611,9 +611,11 @@ impl<'s> Body<'s, '_, '_> {
 impl crate::Error {
     pub(super) fn boolean_mismatch(&self) -> Option<&str> {
         match self.detail.as_deref() {
-            Some(crate::diagnostic::Detail::Incompatible {
-                found, required, ..
-            }) if required == "boolean" => Some(found),
+            Some(crate::diagnostic::Detail::Problem(
+                crate::diagnostic::Fragment::Incompatible {
+                    found, required, ..
+                },
+            )) if required == "boolean" => Some(found),
             _ => None,
         }
     }

@@ -66,10 +66,12 @@ errors. A failed conversion points to the expression's preferred position, such
 as the opening parenthesis of a method call. For casts the position belongs to
 the operand. The diagnostic printer uses declaration metadata to distinguish
 nested classes from identifiers containing `$`. It numbers wildcard captures by
-first use across the found and required types of a single diagnostic. A lambda
-return adds the enclosing return constraint to the conversion error. Warning
-coverage and recovery after errors are incomplete, especially during generic
-inference.
+first use across the types in a diagnostic, including the signatures of
+competing overloads. A lambda return adds the enclosing return constraint to the
+conversion error. For a deferred argument, the raw diagnostic can refer to the
+expression by its UTF-16 column, with a line number if the argument starts on
+another line. Warning coverage and recovery after errors are incomplete,
+especially during generic inference.
 
 ## Compile a library and its client
 
@@ -385,6 +387,23 @@ target of the assignment constrains the selected call. An explicit type such as
 `new Box<Integer>(1)` fixes the class argument during overload resolution and
 can select a different constructor. The same distinction applies to `Box::new`
 and `Box<Integer>::new`.
+
+Overload resolution tries strict invocation, loose invocation and variable arity
+in order. It stops at the first phase with applicable methods. The receiver
+determines the member type. For example, a raw receiver erases an instance
+method's type parameters, so explicit type arguments on the call have no effect.
+For a generic member, the resolver checks the explicit type arguments against
+the bounds, checks the call against the substituted parameters and compares the
+original declarations for specificity.
+
+Each rejected candidate retains the reason from its last attempted check,
+including the index of a failed argument conversion. A variable-arity check
+tests the available fixed arguments before reporting a missing argument. If
+every candidate fails, the resolver removes overridden declarations. The
+diagnostic lists the remaining signatures and explains why each failed. A lambda
+return error can appear inside the reason for rejecting a method or, when
+inference defers the check, as a failure of the enclosing call's type
+constraint.
 
 Within each declaring class, overload resolution visits candidates in reverse
 declaration order. A method more specific than every competing method becomes

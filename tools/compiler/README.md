@@ -28,30 +28,33 @@ order and positions of errors in lambdas, inner classes, guards and resources.
 The `ambiguity-*` cases check the order of competing declarations, the
 signatures and owners printed for them, and further errors after resolution.
 They include positive cases where a later candidate wins or two imports refer to
-the same member. The `conversion-*` cases cover casts, wildcard captures and
-lambda returns. The `diamond-*` cases check constructor overloads with inferred
-and explicit class arguments, wildcard targets, local and member classes,
-anonymous subclasses and constructor references. `string-switch-lowering` and
-`switch-primitive-dispatch` cover collisions, label indices, empty switches and
-nullable selectors. The `slots-*` cases check slot reuse across nested blocks,
-loops and handlers, including stack maps and annotated locals. The
-`gen-finally-*` and `lower-resources-*` cases check cleanup instructions,
-handler ranges, line numbers and stack maps. Other cases cover inherited method
-qualifiers, enhanced loops, line numbers and warnings for deprecated and
-internal APIs. The `bridge-*` cases check synthetic method order, invocation
-targets, exceptions and annotations. The `signature-annotation-order` case uses
-numbered annotations to check their order and paths across class, field and
-method signatures, including arrays and varargs. The `retype-*` cases check cast
-placement after erasure, including secondary bounds and switch expressions. The
-`pattern-*` cases check local slots, side effects and erased operands. The
-`sam-*` cases check inferred and fixed functional descriptors.
-`method-reference-*` checks the choice of method handle and the code in
-adapters. `branch-*` checks jump resolution at loop, switch and handler
-boundaries. The position probes distinguish operand starts from operator tokens
-in synthetic calls. The warning cases include inherited deprecations, unchecked
-overrides and ambiguous uses of an array in a varargs call. Run the
-`cast-polluted-*` semantic cases to observe the corresponding reads, writes and
-exceptions on the JVM.
+the same member. The `apply-*` cases check rejected overloads, argument
+conversions, varargs, explicit type arguments, receiver and enclosing types, and
+the positions of deferred lambdas. Valid calls check which overload wins when
+explicit type arguments rule out a candidate. The `conversion-*` cases cover
+casts, wildcard captures and lambda returns. The `diamond-*` cases check
+constructor overloads with inferred and explicit class arguments, wildcard
+targets, local and member classes, anonymous subclasses and constructor
+references. `string-switch-lowering` and `switch-primitive-dispatch` cover
+collisions, label indices, empty switches and nullable selectors. The `slots-*`
+cases check slot reuse across nested blocks, loops and handlers, including stack
+maps and annotated locals. The `gen-finally-*` and `lower-resources-*` cases
+check cleanup instructions, handler ranges, line numbers and stack maps. Other
+cases cover inherited method qualifiers, enhanced loops, line numbers and
+warnings for deprecated and internal APIs. The `bridge-*` cases check synthetic
+method order, invocation targets, exceptions and annotations. The
+`signature-annotation-order` case uses numbered annotations to check their order
+and paths across class, field and method signatures, including arrays and
+varargs. The `retype-*` cases check cast placement after erasure, including
+secondary bounds and switch expressions. The `pattern-*` cases check local
+slots, side effects and erased operands. The `sam-*` cases check inferred and
+fixed functional descriptors. `method-reference-*` checks the choice of method
+handle and the code in adapters. `branch-*` checks jump resolution at loop,
+switch and handler boundaries. The position probes distinguish operand starts
+from operator tokens in synthetic calls. The warning cases include inherited
+deprecations, unchecked overrides and ambiguous uses of an array in a varargs
+call. Run the `cast-polluted-*` semantic cases to observe the corresponding
+reads, writes and exceptions on the JVM.
 
 CI generates 512 methods per family. A separate CI step downloads the pinned
 SLF4J API sources and checks the complete library with the same byte comparison.

@@ -2317,7 +2317,1053 @@ class Child extends Parent implements Branch { Key key; }
     )
 
 
+def applicability():
+    yield Case(
+        "apply-method-checks",
+        {
+            "Demo.java": """class Test<T> {
+  static void n(byte x) {}
+  void f(String a, int... b) {}
+  void foo(int a) {}
+  void foo(double a, String b) {}
+  void foo(String... b) {}
+  <X> void g(String a, X b) {}
+  void test() {
+    n(123);
+    f(12, "foo");
+    f("", "foo");
+    f();
+    g(1, null);
+    g("");
+    foo(true);
+    foo(1, "ok");
+  }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-type-argument-checks",
+        {
+            "Demo.java": """class TypeBounds {
+    <X extends Number> void set(X input) {}
+    <X> void f(X value, int b) {}
+    <X extends Number> void f(X n) {}
+    <X extends Number> TypeBounds(X val) {}
+    void test() {
+        this.<String>set("s");
+        this.<String,Integer>set("s");
+        this.<String>f("s");
+        new <String> TypeBounds("s");
+    }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol.noargs",
+    )
+    yield Case(
+        "apply-overrides",
+        {
+            "Demo.java": """class Base {
+    void f(String text) {}
+    void f(Number number) {}
+}
+class Derived extends Base {
+    @Override void f(Number n) {}
+    void f(boolean b) {}
+    void run() { f(new Object()); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbols",
+    )
+    yield Case(
+        "apply-varargs-fixed-prefix",
+        {
+            "Demo.java": """class Demo {
+    void check(String text, int size, int... rest) {}
+    void run() {
+        check(1);
+        check("ok");
+        check("ok", 1, false);
+    }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-hidden-varargs",
+        {
+            "Demo.java": """class Parent { void set(int... a) {} }
+class Child extends Parent {
+    @Override void set(int[] a) {}
+    void run() { set(1); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-recovery",
+        {
+            "Demo.java": """class Demo {
+    void f(int x) {}
+    void f(int x, String s) {}
+    void g(long y) {}
+    void run() {
+        g(1.0);
+        f(false);
+        g();
+    }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-explicit-varargs-empty",
+        {
+            "Demo.java": """class Ledger {
+    @SafeVarargs final <V extends Number> int rank(V... keys) { return 1; }
+    int rank(Object... keys) { return 2; }
+    int test() { return this.<String>rank(); }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "apply-explicit-varargs-type",
+        {
+            "Demo.java": """class Ledger {
+    @SafeVarargs final <V extends Number> int rank(V... keys) { return keys.length; }
+    int test() { return this.<Integer>rank(); }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "apply-explicit-shadowing-bound",
+        {
+            "Demo.java": """class Ledger<V> {
+    <V extends Comparable<V>> void put(V key) {}
+    static void use(Ledger<Integer> e) { e.<String>put(3); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-explicit-enclosing",
+        {
+            "Demo.java": """class Ledger<X> {
+    class Entry {
+        <K> void put(X key, K value) {}
+    }
+}
+class Client {
+    void use(Ledger<Long>.Entry e) { e.<String>put(null, 3); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-explicit-shadowing",
+        {
+            "Demo.java": """class Ledger<X> {
+    <X> void put(X key) {}
+    static void use(Ledger<Integer> e) { e.<String>put(3); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-explicit-dependent",
+        {
+            "Demo.java": """class Ledger {
+    <V extends Number, K extends V> void put(V key, K value) {}
+    void test() { this.<Number, Long>put(1, 3); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-explicit-receiver",
+        {
+            "Demo.java": """class Ledger<X> {
+    <K> void put(X key, K value) {}
+    static void use(Ledger<Long> e) { e.<String>put(3, null); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-explicit-nongeneric",
+        {
+            "Demo.java": """class Ledger<X> {
+    void put(X key) {}
+    static void use(Ledger<String> e) { e.<Long>put("entry"); }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "apply-explicit-method",
+        {
+            "Demo.java": """class Ledger<X> {
+    <K> void put(K key) {}
+    void test() { this.<Integer>put("entry"); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-explicit-nested",
+        {
+            "Demo.java": """class Ledger<X> {
+    class Entry<N> { <V> Entry(V value) {} }
+    void test() { new <Long>Entry<String>("entry"); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-explicit-inner",
+        {
+            "Demo.java": """class Ledger {
+    class Entry<N> { <V> Entry(V value) {} }
+    void test() { new Ledger().new <Long>Entry<String>("entry"); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-explicit-overload",
+        {
+            "Demo.java": """class Ledger<X> {
+    <V> Ledger(V value) {}
+    Ledger(long key) { <Integer>this("entry"); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbols",
+    )
+    yield Case(
+        "apply-explicit-super",
+        {
+            "Demo.java": """class Parent<X> {
+    <V> Parent(V value) {}
+}
+class Child extends Parent<String> {
+    Child() { <Long>super("entry"); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-explicit-inherited",
+        {
+            "Demo.java": """class Parent<X> {
+    <V extends X> void put(X key, V value) {}
+}
+class Child extends Parent<Number> {
+    void run() { this.<Long>put(null, "entry"); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-explicit-nested-input",
+        {
+            "Demo.java": """import java.util.List;
+class Ledger {
+    <V> void put(List<V> value) {}
+    void test(List<String> keys) { this.<Integer>put(keys); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-explicit-primitive",
+        {
+            "Demo.java": """class Ledger {
+    <V> void put(V value) {}
+    void test() { this.<String>put(3); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-explicit-varargs",
+        {
+            "Demo.java": """class Ledger {
+    @SafeVarargs final <V> void put(int index, V... value) {}
+    void test() { this.<String>put(1, "entry", 3); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-explicit-capture",
+        {
+            "Demo.java": """interface Ledger<V> {
+    void put(V value);
+    static void test(Ledger<?> x, Object value) { x.put(value); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-explicit-capture-array",
+        {
+            "Demo.java": """class Ledger<V> {
+    void put(V[] values) {}
+    static void test(Ledger<?> x, String[] values) { x.put(values); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-explicit-raw",
+        {
+            "Demo.java": """class Ledger<A> {
+    <V extends Number> void add(V value) {}
+    <V extends Number> void run(Runnable action) {}
+    static void test(Ledger raw) {
+        raw.<String, Integer>add(1);
+        raw.<String>add(1);
+        raw.<String, Integer>run(() -> {});
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "apply-explicit-fallback",
+        {
+            "Demo.java": """class Ledger {
+    <V extends CharSequence> int rank(V value) { return 1; }
+    int rank(Object value) { return 2; }
+    int test() { return this.<StringBuilder>rank("entry"); }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "apply-explicit-arity-fallback",
+        {
+            "Demo.java": """class Ledger {
+    <V extends CharSequence> int rank(V value) { return 1; }
+    int rank(Object value) { return 2; }
+    int test() { return this.<String, String>rank("entry"); }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "apply-explicit-bound-fallback",
+        {
+            "Demo.java": """class Ledger {
+    <V extends Number, K extends V> int rank(K value) { return 1; }
+    int rank(Object value) { return 2; }
+    int test() { return this.<Double, Integer>rank(4); }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "apply-explicit-specificity",
+        {
+            "Demo.java": """class Ledger {
+    <V> int rank(V value) { return 1; }
+    int rank(CharSequence value) { return 2; }
+    int test() { return this.<String>rank("entry"); }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "apply-explicit-bound",
+        {
+            "Demo.java": """class Parent<X> {
+    <V extends X> V put(X key, V value) { return value; }
+}
+class Child extends Parent<Number> {
+    Long run() { return this.<Long>put(null, 3L); }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "apply-lambda-arguments",
+        {
+            "Arguments.java": """class Arguments {
+    interface Read { String read(int n); }
+    void use(int count, Read read, String key) {}
+    void run() {
+        use(1, n -> n, "a");
+        use(2, (int n) -> { return n; }, "b");
+        use(3,
+            (var n) -> false,
+            "c");
+    }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-lambda-arity",
+        {
+            "Mapper.java": """import java.util.function.*;
+class Mapper {
+    <T> void map(Function<String, T> f) {}
+    <T> void map(Function<String, T> f, BinaryOperator<T> combine) {}
+    <T> void map(Function<String, T> f, BinaryOperator<T> combine, int limit) {}
+    void test() {
+        map((s, i) -> s,
+            (x, y) -> x.append(y));
+    }
+}
+"""
+        },
+        None,
+        "cant.apply.symbols",
+    )
+    yield Case(
+        "apply-lambda-block",
+        {
+            "Block.java": """class Block {
+    interface Fetch { int get(); }
+    void send(Fetch getter) {}
+    void run() {
+        send(() -> {
+            try { return "text"; }
+            finally {}
+        });
+        send(() -> { while (true) return false; });
+        send(() -> { switch (1) { default: return 1.5; } });
+    }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-lambda-choice",
+        {
+            "Choice.java": """class Choice {
+    interface Decode { String read(int x); }
+    interface Verify { boolean read(int x); }
+    void test(Decode read) {}
+    void test(Verify read) {}
+    void f() {
+        test(x -> false);
+        test(x -> "");
+        test(x -> 3);
+    }
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "apply-lambda-exceptionrecovery",
+        {
+            "ExceptionRecovery.java": """class ExceptionRecovery {
+    interface Left { String get(int index); }
+    interface Right { Integer get(int index); }
+    void take(Left left) {}
+    void take(Right right) {}
+    void test() {
+        take(i -> { throw new Exception(); });
+        take(i -> 0);
+        take(i -> "");
+    }
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "apply-lambda-generic",
+        {
+            "Generic.java": """class Generic {
+    interface Read { String read(int n); }
+    <A, B> void use(Read read) {}
+    void run() {
+        use(x -> 1);
+        use((int x) -> 2);
+    }
+}
+"""
+        },
+        None,
+        "prob.found.req",
+    )
+    yield Case(
+        "apply-lambda-inherited",
+        {
+            "Inherited.java": """class Base<T> {
+    interface Read<A> { A next(int index); }
+    void call(Read<T> read) {}
+}
+class Inherited extends Base<String> {
+    void run() {
+        call(i -> 1);
+        call((int i) -> false);
+    }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-lambda-nested",
+        {
+            "Nested.java": """class Nested<T> {
+    interface Step<A> { A run(int i); }
+    void step(Step<T> s) {}
+    void run(Nested<String> text) {
+        text.step(i -> { text.step(j -> 42); return ""; });
+        text.step(i -> ((Step<String>)(j -> 42)).run(i));
+        text.step(i -> { String s = 1; return s; });
+        text.step(i -> (String) 2);
+    }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-lambda-parameters",
+        {
+            "Parameters.java": """class Parameters {
+    interface Text { String read(int n); }
+    void check(Text text) {}
+    void run() {
+        check((long n) -> "x");
+        check((a, b) -> "y");
+        check(() -> "z");
+        check(n -> {});
+    }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-lambda-position",
+        {
+            "Position.java": """class Position {
+    interface A { String get(int n); }
+    interface B { int get(); }
+    void use(A a, B b) {}
+    void run() {
+        use(n -> "", () -> false);
+        use(((n -> 1)), () -> 3);
+    }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-owner-annotation",
+        {
+            "Demo.java": """package samples;
+
+@interface Key { String value(); }
+class Client {
+    void test(Key k) { k.value(1); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-owner-anon",
+        {
+            "Demo.java": """package samples;
+
+class Outer<T> {
+    void test() {
+        new Runnable() {
+            public void run() {}
+            void send(String text) {}
+        }.send();
+    }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-owner-anon-generic",
+        {
+            "Demo.java": """package samples;
+
+class Outer<T> {
+    void test() {
+        new java.util.ArrayList<T>() {
+            void send(String text) {}
+        }.send();
+    }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-owner-anonymous-member",
+        {
+            "Demo.java": """package samples;
+
+class Outer<T> {
+    void test() {
+        new Object() {
+            class Member<W> { void send(String text) {} }
+            void invoke() { new Member<T>().send(); }
+        }.invoke();
+    }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-owner-arg-annotated",
+        {
+            "Demo.java": """package samples;
+
+import java.lang.annotation.*;
+@Target(ElementType.TYPE_USE)
+@interface Arg {}
+
+class Outer<T> {
+    void send(@Arg String s) {}
+    void test() { send(); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-owner-capture",
+        {
+            "Demo.java": """package samples;
+
+interface Sink<T> {
+    void send(T count);
+}
+class Client {
+    void test(Sink<? extends Integer> c) { c.send(1); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-owner-capture-args",
+        {
+            "Demo.java": """package samples;
+
+import java.util.List;
+
+class Client<T> {
+    void send() {}
+    void test(List<? extends Number> input, List<? super String> output) {
+        send(input, output);
+    }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-owner-capture-combination",
+        {
+            "Demo.java": """package samples;
+
+import java.util.List;
+
+interface Channel<T> {
+    void send(T n, String s);
+}
+class Client {
+    void test(Channel<? extends Number> c, List<? super String> b) {
+        c.send(b);
+    }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-owner-captured-receiver",
+        {
+            "Demo.java": """package samples;
+
+import java.util.List;
+
+interface Channel<T> {
+    void send(List<T> v);
+}
+class Client {
+    void test(Channel<?> c, List<?> b) { c.send(b); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-owner-ctor",
+        {
+            "Demo.java": """package samples;
+
+class Envelope<T> {
+    Envelope(String text) {}
+    void test() { new Envelope<Integer>(); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-owner-ctor-inner",
+        {
+            "Demo.java": """package samples;
+
+class Outer<T> {
+    class Envelope<V> { Envelope(String text) {} }
+    void test() { new Envelope<Integer>(); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-owner-deep",
+        {
+            "Demo.java": """package samples;
+
+class Outer<T> {
+    class Middle {
+        class Leaf<U> {
+            void send(U v) {}
+            void test() { send(); }
+        }
+    }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-owner-enum",
+        {
+            "Demo.java": """package samples;
+
+enum Color {
+    RED;
+    void tint(int shade) {}
+    void test() { tint(); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-owner-interface",
+        {
+            "Demo.java": """package samples;
+
+interface Channel<T> {
+    void send(T item);
+}
+class Client {
+    void test(Channel<Integer> channel) { channel.send("x"); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-owner-intersection",
+        {
+            "Demo.java": """package samples;
+
+class Client {
+    void send() {}
+    void test(Object o) { send((Runnable & java.io.Serializable) o); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-owner-local",
+        {
+            "Demo.java": """package samples;
+
+class Outer<T> {
+    void test() {
+        class Local<V> { void send(String text) {} }
+        new Local<Integer>().send();
+    }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-owner-local-member",
+        {
+            "Demo.java": """package samples;
+
+class Outer<T> {
+    void test() {
+        class Local<V> {
+            class Member<W> { void send(String text) {} }
+        }
+        new Local<Integer>().new Member<T>().send();
+    }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-owner-null",
+        {
+            "Demo.java": """package samples;
+
+class Client<T> {
+    void send() {}
+    void test() { send(null); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-owner-record",
+        {
+            "Demo.java": """package samples;
+
+record Pair<K,V>(K k, V v) {
+    void move(K key) {}
+    void test() { move(); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-owner-binary",
+        {
+            "Demo.java": """package samples;
+
+import java.util.Map;
+
+class Client {
+    void test(Map.Entry<String, Boolean> entry) { entry.setValue(); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-owner-binary-multi",
+        {
+            "Demo.java": """package samples;
+
+import java.util.List;
+
+class Client {
+    void test(List<String> values) { values.add(); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbols",
+    )
+    yield Case(
+        "apply-owner-capture-multi",
+        {
+            "Demo.java": """package samples;
+
+import java.util.List;
+
+class Client {
+    void test(List<?> from, List<?> into) { into.addAll(from); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbols",
+    )
+    yield Case(
+        "apply-owner-class",
+        {
+            "Demo.java": """package samples;
+
+class Table<K, V extends Number> {
+    void store(K key, V value) {}
+}
+class Client {
+    void test(Table<String, Long> table) { table.store(); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-owner-generic-method",
+        {
+            "Demo.java": """package samples;
+
+class Channel<T> {
+    <U> void send(T t, U u) {}
+}
+class Client {
+    void test(Channel<String> c) { c.send(); }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-owner-nested",
+        {
+            "Demo.java": """package samples;
+
+class Outer<T> {
+    class Leaf<U> {
+        void emit(T a, U b) {}
+        void test() { emit(); }
+    }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+    yield Case(
+        "apply-owner-nested-multi",
+        {
+            "Demo.java": """package samples;
+
+class Outer<T> {
+    class Leaf<U> {
+        void emit(T a, U b) {}
+        void emit(int a) {}
+        void test() { emit(); }
+    }
+}
+"""
+        },
+        None,
+        "cant.apply.symbols",
+    )
+    yield Case(
+        "apply-owner-nested-static",
+        {
+            "Demo.java": """package samples;
+
+class Outer<T> {
+    static class Middle<V> {
+        class Leaf<U> {
+            void emit(V a, U b) {}
+            void test() { emit(); }
+        }
+    }
+}
+"""
+        },
+        None,
+        "cant.apply.symbol",
+    )
+
+
 def parity():
+    yield from applicability()
     yield from resolution()
     yield Case(
         "diamond-box",

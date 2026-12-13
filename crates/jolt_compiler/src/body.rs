@@ -897,7 +897,8 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 Some(
                     Detail::MissingVariable { .. }
                         | Detail::Ambiguous { .. }
-                        | Detail::Incompatible { .. }
+                        | Detail::Application(_)
+                        | Detail::Problem(_)
                         | Detail::BinaryOperator { .. }
                 )
             )

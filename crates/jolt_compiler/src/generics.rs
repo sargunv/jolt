@@ -449,6 +449,29 @@ impl<'a> Signature<'a> {
         )
     }
 
+    fn bind_explicit(
+        &mut self,
+        variables: &Variables<'_>,
+        actuals: &[Ty],
+    ) -> std::result::Result<(), usize> {
+        if variables.len() != actuals.len() {
+            return Err(variables.len());
+        }
+        for ((name, _), ty) in variables.iter().zip(actuals) {
+            self.bindings.insert((*name).to_owned(), ty.clone());
+        }
+        Ok(())
+    }
+
+    fn inputs(&mut self, mode: ReadMode) -> Option<Vec<Ty>> {
+        self.mode = mode;
+        let mut inputs = Vec::new();
+        while !self.eat(')') {
+            inputs.push(self.read(None, 0)?);
+        }
+        Some(inputs)
+    }
+
     /// The interface parameter returned directly by a SAM, e.g. slot
     /// one in Function<A, R>. A method variable may shadow that name.
     fn result_slot(mut self, method: &Member) -> Option<usize> {
@@ -687,11 +710,11 @@ impl<'a> Signature<'a> {
         }
         let (var, rest) = self.rest.split_once(';')?;
         self.rest = rest;
-        if self.mode == ReadMode::Preserve {
-            return Some(Ty::Variable(var.into(), "java/lang/Object".into()));
-        }
-        if self.mode == ReadMode::Closed {
-            return self.bindings.get(var).cloned();
+        if matches!(self.mode, ReadMode::Preserve | ReadMode::Closed) {
+            return self.bindings.get(var).cloned().or_else(|| {
+                (self.mode == ReadMode::Preserve)
+                    .then(|| Ty::Variable(var.into(), "java/lang/Object".into()))
+            });
         }
         if let ReadMode::References { names, dependent } = &mut self.mode {
             *dependent = true;
@@ -745,9 +768,92 @@ impl Symbols<'_> {
             .collect()
     }
 
+    /// Resolve.rawInstantiate starts with the method as a member of its
+    /// receiver. A raw member uses the erased descriptor instead (§4.8).
+    fn invocation_reader<'m>(
+        &mut self,
+        owner: &str,
+        candidate: &'m crate::symbols::Resolved,
+        site: Inference<'_>,
+        at: Node<'_>,
+    ) -> Result<Option<(Signature<'m>, Variables<'m>)>> {
+        let Some(sig) = candidate.member.signature.as_deref() else {
+            return Ok(None);
+        };
+        let inherited;
+        let static_method = candidate.member.access & jolt_classfile::access::STATIC != 0;
+        let site = if !static_method && owner != candidate.owner {
+            inherited = self
+                .supertype(&site.receiver_type(owner), &candidate.owner, at)?
+                .at(at)?;
+            Inference {
+                receiver: inherited.arguments(),
+                enclosing: inherited.enclosing_type(),
+                ..site
+            }
+        } else {
+            site
+        };
+        if !static_method
+            && !site.diamond
+            && self.raw_member(&candidate.owner, site.receiver, site.enclosing, at)?
+        {
+            return Ok(None);
+        }
+        self.method_signature(
+            &candidate.owner,
+            sig,
+            Inference {
+                receiver: site.receiver,
+                enclosing: site.enclosing,
+                diamond: site.diamond,
+                ..Inference::default()
+            },
+            at,
+        )
+        .map(Some)
+    }
+
+    /// Check applicability after substituting explicit arguments (§15.12.2.2).
+    pub(super) fn explicit_parameters(
+        &mut self,
+        owner: &str,
+        site: Inference<'_>,
+        candidate: &crate::symbols::Resolved,
+        params: &mut [Ty],
+        at: Node<'_>,
+    ) -> Result<Option<crate::symbols::Rejection>> {
+        use crate::symbols::{Rejection, TypeArgumentError};
+        // Resolve.rawInstantiate checks type arguments only if the member
+        // type at this site is still polymorphic. A raw receiver erases it.
+        let Some((mut reader, variables)) = self.invocation_reader(owner, candidate, site, at)?
+        else {
+            return Ok(None);
+        };
+        if variables.is_empty() {
+            return Ok(None);
+        }
+        if let Err(count) = reader.bind_explicit(&variables, site.explicit) {
+            return Ok(Some(Rejection::TypeArguments(Box::new(
+                TypeArgumentError::Count(count),
+            ))));
+        }
+        let sig = candidate.member.signature.as_deref().at(at)?;
+        if let Some((actual, bound)) = self.unsatisfied_bound(&mut reader, sig, at)? {
+            return Ok(Some(Rejection::TypeArguments(Box::new(
+                TypeArgumentError::Bound(actual, bound),
+            ))));
+        }
+        if let Some(mut formals) = reader.inputs(ReadMode::Closed)
+            && formals.len() == params.len()
+        {
+            params.swap_with_slice(&mut formals);
+        }
+        Ok(None)
+    }
+
     /// Overload selection sees the class's actual type arguments before
-    /// erasure (§15.12.2). Method variables still need inference and are
-    /// handled when specializing the chosen method.
+    /// erasure (§15.12.2). Unbound method variables need inference.
     pub(super) fn closed_parameters(
         &mut self,
         owner: &str,
@@ -1504,12 +1610,9 @@ impl Symbols<'_> {
             reader.bindings.remove(*name);
         }
         if !site.explicit.is_empty() && !variables.is_empty() {
-            if variables.len() != site.explicit.len() {
-                return Err(error(at, "wrong number of method type arguments"));
-            }
-            for ((name, _), ty) in variables.iter().zip(site.explicit) {
-                reader.bindings.insert((*name).to_owned(), ty.clone());
-            }
+            reader
+                .bind_explicit(&variables, site.explicit)
+                .map_err(|_| error(at, "wrong number of method type arguments"))?;
         } else if !variables.is_empty()
             && let Some(target) = site.target
             && target.kind() == Kind::Ref
@@ -1627,11 +1730,25 @@ impl Symbols<'_> {
         if !reader.eat('(') {
             return None;
         }
-        let mut parameters = Vec::new();
-        while !reader.eat(')') {
-            parameters.push(reader.read(None, 0)?);
+        Some((names, reader.inputs(ReadMode::Preserve)?))
+    }
+
+    /// A failed invocation shows the receiver's class arguments but keeps
+    /// method variables in declaration form, even with explicit arguments.
+    pub(super) fn diagnostic_member_parameters(
+        &mut self,
+        owner: &str,
+        site: Inference<'_>,
+        method: &crate::symbols::Resolved,
+        at: Node<'_>,
+    ) -> Result<Vec<Ty>> {
+        if let Some((mut reader, _)) = self.invocation_reader(owner, method, site, at)? {
+            reader.inputs(ReadMode::Preserve).at(at)
+        } else {
+            Ok(self
+                .source_parameters(owner, &method.member.name, &method.member.descriptor, at)?
+                .0)
         }
-        Some((names, parameters))
     }
 
     /// Invariant type arguments in later parameters can supply equality
@@ -1878,14 +1995,9 @@ impl Symbols<'_> {
             },
             at,
         )?;
-        reader.mode = ReadMode::Closed;
-        let mut inputs = vec![];
-        while !reader.eat(')') {
-            let Some(input) = reader.read(None, 0) else {
-                return Ok(None);
-            };
-            inputs.push(input);
-        }
+        let Some(inputs) = reader.inputs(ReadMode::Closed) else {
+            return Ok(None);
+        };
         Ok(reader.read(None, 0).map(|result| (inputs, result)))
     }
 

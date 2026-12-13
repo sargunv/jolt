@@ -32,6 +32,7 @@
 mod chain;
 mod intersection;
 mod overload;
+pub(super) use overload::FunctionalSelection;
 mod reference;
 mod serialization;
 
@@ -49,6 +50,7 @@ use crate::{
     Node, Required, Result,
     body::{Body, LambdaContext},
     declarations::{Implementation, Method},
+    diagnostic::{Conversion, Detail, Fragment},
     error,
     expression::invocation,
     item,
@@ -58,6 +60,58 @@ use crate::{
 };
 
 const MAX_LAMBDA_DEPTH: usize = 32;
+
+/// Attr.FunctionalReturnContext forwards return conversions to the
+/// enclosing check. An assignment or cast inside the body, including
+/// one that supplies its own lambda target, has a separate context.
+pub(super) fn argument_failure(
+    arg: j::Expression<'_>,
+    failure: &crate::Error,
+    inferred_inputs: bool,
+) -> Option<bool> {
+    let j::Expression::LambdaExpression(lambda) = arg else {
+        return None;
+    };
+    let Detail::Problem(fragment) = failure.detail.as_deref()? else {
+        return None;
+    };
+    let result = match fragment {
+        Fragment::Incompatible {
+            context: Conversion::LambdaReturn,
+            ..
+        }
+        | Fragment::LambdaStatement => true,
+        // Attr.setFunctionalInfo validates the grounded descriptor again
+        // after inference. This check reports at the lambda itself.
+        Fragment::NoSuitableFunctionalInstantiation(_) if !inferred_inputs => false,
+        Fragment::LambdaParameters | Fragment::LambdaMissingReturn(_) => false,
+        _ => return None,
+    };
+    let mut node = lambda.syntax();
+    while let Some(child) = node
+        .children()
+        .filter_map(jolt_syntax::SyntaxElement::as_node)
+        .find(|child| {
+            let range = child.text_range();
+            range.start() <= failure.offset && failure.offset < range.end()
+        })
+    {
+        if j::LambdaExpression::cast(child).is_some() || j::ClassBody::cast(child).is_some() {
+            return None;
+        }
+        node = child;
+    }
+    // Arity and structural checks apply even to a stuck expression.
+    // Only an implicit lambda's body is checked after method selection.
+    Some(
+        result
+            && lambda
+                .parameters()?
+                .elements()
+                .filter_map(item)
+                .any(|p| p.r#type().is_none()),
+    )
+}
 
 // LambdaToMethod.KlassInfo prepends each method after translating its
 // children. Recover that postorder from source ends (inner first for a
@@ -319,6 +373,7 @@ impl<'s> Body<'s, '_, '_> {
         expr: j::LambdaExpression<'s>,
         target: &Ty,
         context: crate::generics::FunctionalContext<'_>,
+        recovered: bool,
     ) -> Result<(Option<Ty>, bool)> {
         let at = expr.syntax();
         // Each nested body needs its own capture walk over the references
@@ -346,7 +401,7 @@ impl<'s> Body<'s, '_, '_> {
             sam
         };
         let name = self.synthetic_name(at, sam.serializable)?;
-        let mut method = sam.implementation(expr, &name);
+        let mut method = sam.implementation(expr, &name, recovered);
         if self.is_static() {
             method.member.access |= access::STATIC;
         }
@@ -636,9 +691,10 @@ impl<'s> Body<'s, '_, '_> {
         let at = expr.syntax();
         let mut params = expr.parameters().at(at)?.elements().filter_map(item);
         for (index, ty) in types.iter().enumerate() {
-            let param = params
-                .next()
-                .ok_or_else(|| error(at, "too few lambda parameters"))?;
+            let param = params.next().ok_or_else(|| {
+                error(at, "too few lambda parameters")
+                    .with_detail(Detail::Problem(Fragment::LambdaParameters))
+            })?;
             let node = param.syntax();
             let name = param.name().at(node)?;
             let mut is_final = false;
@@ -664,7 +720,8 @@ impl<'s> Body<'s, '_, '_> {
                     .ty(self.class.unit, explicit)?
                     .array(dims, node)?;
                 if &declared != ty {
-                    return Err(error(node, "incompatible lambda parameter type"));
+                    return Err(error(at, "incompatible lambda parameter type")
+                        .with_detail(Detail::Problem(Fragment::LambdaParameters)));
                 }
             } else if dimensions(param.dimensions()) != 0 {
                 return Err(error(node, "unexpected lambda parameter dimensions"));
@@ -672,7 +729,8 @@ impl<'s> Body<'s, '_, '_> {
             method.params.push((name, ty.clone(), is_final));
         }
         if params.next().is_some() {
-            return Err(error(at, "too many lambda parameters"));
+            return Err(error(at, "too many lambda parameters")
+                .with_detail(Detail::Problem(Fragment::LambdaParameters)));
         }
         Ok(annotations)
     }
@@ -680,14 +738,25 @@ impl<'s> Body<'s, '_, '_> {
     pub(super) fn lambda_body(&mut self, expr: j::LambdaExpression<'s>) -> Result<bool> {
         let body = expr.body().at(expr.syntax())?;
         if let j::LambdaBodySyntax::Block(block) = body {
-            return self.block(block);
+            let falls = self.block(block)?;
+            if falls && self.method.ret != Ty::Void {
+                let expected = crate::diagnostic::symbol::TypePrinter::default().ty(
+                    &self.method.ret,
+                    expr.syntax(),
+                    self.symbols,
+                )?;
+                return Err(error(expr.syntax(), "missing lambda return value")
+                    .with_detail(Detail::Problem(Fragment::LambdaMissingReturn(expected))));
+            }
+            return Ok(falls);
         }
         let at = body.syntax();
         let value = j::Expression::cast(at).at(at)?;
         self.line(at);
         if self.method.ret == Ty::Void {
             if !statement_expression(value) {
-                return Err(error(at, "void lambda requires a statement expression"));
+                return Err(error(at, "void lambda requires a statement expression")
+                    .with_detail(Detail::Problem(Fragment::LambdaStatement)));
             }
             self.discard(value)?;
         } else {
@@ -721,9 +790,12 @@ impl<'s> Body<'s, '_, '_> {
                 self.expr(value)?
             };
             if !self.symbols.convertible(&ty, &self.method.ret, at)? {
-                return Err(error(
+                return Err(crate::diagnostic::incompatible(
                     at,
-                    format!("lambda returns {ty}, expected {}", self.method.ret),
+                    ty,
+                    &self.method.ret,
+                    Conversion::LambdaReturn,
+                    self.symbols,
                 ));
             }
             ty.adapt(&self.method.ret, &mut self.code);
@@ -733,7 +805,7 @@ impl<'s> Body<'s, '_, '_> {
                 value,
                 &self.method.ret,
                 &self.method.ret,
-                crate::diagnostic::Conversion::LambdaReturn,
+                Conversion::LambdaReturn,
             )?
         };
         // An unchecked conversion of a lambda result affects the invocation
@@ -798,7 +870,12 @@ impl Functional {
         false
     }
 
-    fn implementation<'s>(&self, expr: j::LambdaExpression<'s>, name: &str) -> Method<'s> {
+    fn implementation<'s>(
+        &self,
+        expr: j::LambdaExpression<'s>,
+        name: &str,
+        recovered: bool,
+    ) -> Method<'s> {
         let mut method = Method::new(
             expr.syntax(),
             name,
@@ -806,6 +883,13 @@ impl Functional {
             self.result.clone(),
             Implementation::Lambda(expr),
         );
+        // Attr.fallbackDescriptorType accepts any exception during
+        // recovery. The reported candidate supplies the lambda's types,
+        // but an ambiguous invocation has no selected throws clause.
+        if recovered {
+            method.member.exceptions.push("java/lang/Throwable".into());
+            return method;
+        }
         method.member.exceptions = self
             .throws
             .iter()

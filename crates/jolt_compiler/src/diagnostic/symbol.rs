@@ -79,8 +79,13 @@ pub(super) fn member_symbol(
         symbol.push('>');
     }
     symbol.push_str(name);
+    let mut printer = TypePrinter::default();
     let symbol = append_parameters(symbol, member, parameters.iter(), |text, ty| {
-        print_type(text, ty, at, symbols);
+        let start = text.len();
+        if printer.render(text, ty, at, symbols).is_err() {
+            text.truncate(start);
+            write!(text, "{ty}").unwrap();
+        }
     });
     (symbol, location)
 }
@@ -154,88 +159,184 @@ pub(crate) fn class_name(mut name: &str, at: Node<'_>, symbols: &mut Symbols<'_>
     display
 }
 
-pub(super) fn print_type(text: &mut String, ty: &Ty, at: Node<'_>, symbols: &mut Symbols<'_>) {
-    render(text, ty, at, symbols, &mut None);
+/// `Kinds.kindName` treats annotation types as classes, even though they
+/// also carry the interface flag.
+pub(super) fn class_kind(flags: u16, record: bool) -> &'static str {
+    use jolt_classfile::access;
+    if record {
+        "record"
+    } else if flags & access::ENUM != 0 {
+        "enum"
+    } else if flags & (access::ANNOTATION | access::INTERFACE) == access::INTERFACE {
+        "interface"
+    } else {
+        "class"
+    }
 }
 
-/// Every expansion can expose earlier captures. Bound the total number
-/// expanded across both types, including repeated occurrences.
-struct CaptureIds {
-    ids: std::collections::HashMap<String, usize>,
-    remaining: usize,
+/// Resolve reports a single inapplicable symbol with its owner's declaration
+/// type. Non-static members retain their enclosing type's formal parameters.
+pub(super) fn method_location(
+    method: &Resolved,
+    at: Node<'_>,
+    symbols: &mut Symbols<'_>,
+) -> crate::Result<(&'static str, String)> {
+    let class = symbols.get(&method.owner, at)?;
+    let kind = class_kind(class.access, class.record_components.is_some());
+    let mut name = method.owner.clone();
+    let mut members = Vec::new();
+    // Match the bound for walks over enclosing classes in raw_member.
+    for _ in 0..64 {
+        let class = symbols.get(&name, at)?;
+        let outer = class.member_of.as_ref().and(class.enclosing_class.clone());
+        let ty = if class
+            .signature
+            .as_deref()
+            .is_some_and(|s| s.starts_with('<'))
+        {
+            symbols.generic_declaration(&name, at)?
+        } else {
+            Ty::Class(name)
+        };
+        let Some(outer) = outer else {
+            let owner = members
+                .into_iter()
+                .rev()
+                .fold(ty, |outer, inner: Ty| inner.with_owner(outer));
+            return Ok((kind, TypePrinter::default().ty(&owner, at, symbols)?));
+        };
+        members.push(ty);
+        name = outer;
+    }
+    Err(crate::unsupported(at, "enclosing type chain exceeds 64"))
 }
 
 /// `RichDiagnosticFormatter` numbers captures by first use in a diagnostic.
+/// Expanding a capture or an intersection can expose more of either, so
+/// bound the total expansions across every argument and nested diagnostic.
+#[derive(Default)]
+pub(crate) struct TypePrinter {
+    ids: std::collections::HashMap<String, usize>,
+    expansions: usize,
+}
+
 pub(super) fn conversion_types(
     found: &Ty,
     required: &Ty,
     at: Node<'_>,
     symbols: &mut Symbols<'_>,
 ) -> Option<[String; 2]> {
-    let mut captures = Some(CaptureIds {
-        ids: std::collections::HashMap::new(),
-        remaining: 256,
-    });
-    let types = [found, required].map(|ty| {
-        let mut text = String::new();
-        render(&mut text, ty, at, symbols, &mut captures);
-        text
-    });
-    captures.map(|_| types)
+    let mut printer = TypePrinter::default();
+    Some([
+        printer.ty(found, at, symbols).ok()?,
+        printer.ty(required, at, symbols).ok()?,
+    ])
 }
 
-/// `Printer.visitClassType` preserves a parameterized enclosing type and
-/// separates type arguments with commas, without interstitial spaces.
-fn render(
-    text: &mut String,
-    ty: &Ty,
-    at: Node<'_>,
-    symbols: &mut Symbols<'_>,
-    captures: &mut Option<CaptureIds>,
-) {
-    match ty {
-        Ty::Class(name) | Ty::Applied(name, _) => text.push_str(&class_name(name, at, symbols)),
-        Ty::Inner(name, inner) => {
-            render(text, &inner.owner, at, symbols, captures);
-            text.push('.');
-            text.push_str(inner.simple_name(name));
-        }
-        Ty::Array(element) => {
-            render(text, element, at, symbols, captures);
-            text.push_str("[]");
-        }
-        Ty::Extends(bound) | Ty::Super(bound) => {
-            text.push_str(if matches!(ty, Ty::Extends(_)) {
-                "? extends "
-            } else {
-                "? super "
-            });
-            render(text, bound, at, symbols, captures);
-        }
-        Ty::Variable(name, _)
-            if let Some(ids) = captures
-                && let Some(wildcard) = symbols.captures.wildcard(name).cloned() =>
-        {
-            if ids.remaining == 0 {
-                *captures = None;
-                return;
-            }
-            ids.remaining -= 1;
-            let next = ids.ids.len() + 1;
-            let index = ids.ids.entry(name.clone()).or_insert(next);
-            write!(text, "compiler.misc.type.captureof: {index}, ").unwrap();
-            render(text, &wildcard, at, symbols, captures);
-        }
-        _ => write!(text, "{ty}").unwrap(),
+impl TypePrinter {
+    pub(crate) fn ty(
+        &mut self,
+        ty: &Ty,
+        at: Node<'_>,
+        symbols: &mut Symbols<'_>,
+    ) -> crate::Result<String> {
+        let mut text = String::new();
+        self.render(&mut text, ty, at, symbols)?;
+        Ok(text)
     }
-    if !ty.arguments().is_empty() {
-        text.push('<');
-        for (index, arg) in ty.arguments().iter().enumerate() {
-            if index != 0 {
-                text.push(',');
-            }
-            render(text, arg, at, symbols, captures);
+
+    fn expand(&mut self, at: Node<'_>) -> crate::Result<()> {
+        if self.expansions == 256 {
+            return Err(crate::unsupported(
+                at,
+                "too many type expansions in diagnostic",
+            ));
         }
-        text.push('>');
+        self.expansions += 1;
+        Ok(())
+    }
+
+    /// `Printer.visitClassType` preserves a parameterized enclosing type and
+    /// separates type arguments with commas, without interstitial spaces.
+    fn render(
+        &mut self,
+        text: &mut String,
+        ty: &Ty,
+        at: Node<'_>,
+        symbols: &mut Symbols<'_>,
+    ) -> crate::Result<()> {
+        match ty {
+            Ty::Null => text.push_str("compiler.misc.type.null"),
+            Ty::Class(name) | Ty::Applied(name, _)
+                if symbols
+                    .local_types
+                    .get(name)
+                    .is_some_and(|l| l.simple.is_empty()) =>
+            {
+                self.expand(at)?;
+                // An anonymous class symbol uses its binary name, but the
+                // corresponding type uses the base at its allocation site.
+                let mut bases = Vec::new();
+                symbols.direct_supertypes(ty, &mut bases, &mut 4096, at)?;
+                let base = bases
+                    .last()
+                    .ok_or_else(|| crate::unsupported(at, "anonymous class without a base"))?;
+                text.push_str("compiler.misc.anonymous.class: ");
+                return self.render(text, base, at, symbols);
+            }
+            Ty::Class(name) | Ty::Applied(name, _) => text.push_str(&class_name(name, at, symbols)),
+            Ty::Inner(name, inner) => {
+                self.render(text, &inner.owner, at, symbols)?;
+                text.push('.');
+                text.push_str(inner.simple_name(name));
+            }
+            Ty::Array(element) => {
+                self.render(text, element, at, symbols)?;
+                text.push_str("[]");
+            }
+            Ty::Extends(bound) | Ty::Super(bound) => {
+                text.push_str(if matches!(ty, Ty::Extends(_)) {
+                    "? extends "
+                } else {
+                    "? super "
+                });
+                self.render(text, bound, at, symbols)?;
+            }
+            Ty::Variable(name, _)
+                if let Some(wildcard) = symbols.captures.wildcard(name).cloned() =>
+            {
+                self.expand(at)?;
+                let next = self.ids.len() + 1;
+                let index = self.ids.entry(name.clone()).or_insert(next);
+                write!(text, "compiler.misc.type.captureof: {index}, ").unwrap();
+                self.render(text, &wildcard, at, symbols)?;
+            }
+            Ty::Variable(..) if let Some(bounds) = symbols.intersection_bounds(ty) => {
+                self.expand(at)?;
+                if let Some(first) = bounds.first().and_then(Ty::class_name)
+                    && symbols.get(first, at)?.access & jolt_classfile::access::INTERFACE != 0
+                {
+                    text.push_str("java.lang.Object&");
+                }
+                for (index, bound) in bounds.iter().enumerate() {
+                    if index != 0 {
+                        text.push('&');
+                    }
+                    self.render(text, bound, at, symbols)?;
+                }
+            }
+            _ => write!(text, "{ty}").unwrap(),
+        }
+        if !ty.arguments().is_empty() {
+            text.push('<');
+            for (index, arg) in ty.arguments().iter().enumerate() {
+                if index != 0 {
+                    text.push(',');
+                }
+                self.render(text, arg, at, symbols)?;
+            }
+            text.push('>');
+        }
+        Ok(())
     }
 }
