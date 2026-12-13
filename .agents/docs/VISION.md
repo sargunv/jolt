@@ -38,12 +38,13 @@ without starting a JVM or delegating to another compiler.
    errors, warnings and partial output on invalid programs. Keep every
    difference visible in the [parity ledger](../../tools/compiler/PARITY.md).
    Record conflicts with the Java specifications separately.
-2. **Port the decision that differs.** Trace the earliest divergence in javac.
-   Preserve the responsibilities of parsing, symbol entry, attribution, flow
-   analysis, lowering, generation and class writing. Share declarations, types
-   and bindings across phases. Resolve conversions, captures and effects before
-   emission. The [compiler design](../../docs/internals/compiler.md) describes
-   the current implementation and its limits.
+2. **Port one compiler responsibility at a time.** Follow the
+   [method body migration plan](COMPILER.md). Separate attribution and flow from
+   lowering and generation. Share declarations, types and bindings across
+   phases. Resolve conversions, captures and effects before emission. Remove the
+   competing implementation as each responsibility moves. The
+   [compiler design](../../docs/internals/compiler.md) describes the current
+   implementation and its limits.
 3. **Check behavior independently.** Verify and execute programs on the JVM.
    Exercise binary replacement and all four compiler pairings for libraries and
    clients. Expand coverage across generated inputs, OpenJDK tests, modules and
