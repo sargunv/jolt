@@ -38,7 +38,7 @@ use crate::{
     Node, Required, Result,
     body::{Body, PatternValue, verification_type},
     error, feature, item,
-    patterns::{Component, Record, Restriction},
+    patterns::{BindingContext, Component, Record, Restriction},
     symbols::Symbols,
     types::Ty,
 };
@@ -210,6 +210,7 @@ impl Check<'_> {
 pub(super) struct Dispatch<'a> {
     selector: &'a Ty,
     position: jolt_syntax::TextSize,
+    context: Option<BindingContext>,
     state: State,
     coverage: Coverage,
     retries: bool,
@@ -341,6 +342,12 @@ impl<'s> Body<'s, '_, '_> {
             })
             .unwrap_or(at.text_range().start());
         table.group_records(entries, expression)?;
+        let start = self.next_slot;
+        let context = BindingContext::enclosing(at);
+        if let Some(context) = context {
+            self.reserve_case_bindings(entries, context)?;
+        }
+        let context = context.filter(|_| self.next_slot > start);
         let mut coverage = Coverage::default();
         for (owner, labels) in cases.enums {
             if labels.complete() {
@@ -359,10 +366,54 @@ impl<'s> Body<'s, '_, '_> {
         Ok(Dispatch {
             selector,
             position,
+            context,
             state,
             coverage,
             retries: false,
         })
+    }
+
+    /// TransPatterns.handleSwitch declares pattern variables in the
+    /// enclosing binding context, ahead of both synthetic dispatch locals.
+    fn reserve_case_bindings(
+        &mut self,
+        entries: &[Arm<'s>],
+        context: BindingContext,
+    ) -> Result<()> {
+        let mut bindings = Vec::new();
+        for arm in entries {
+            for check in &arm.checks {
+                let Check::Pattern { patterns, .. } = check else {
+                    continue;
+                };
+                for pattern in patterns {
+                    if let Some(record) = &pattern.record {
+                        bindings.extend(record.steps.iter().map(|s| (s.pattern, &s.ty)));
+                    } else {
+                        bindings.push((pattern.syntax, &pattern.ty));
+                    }
+                }
+            }
+        }
+        if matches!(context, BindingContext::Expression(_)) {
+            bindings.reverse();
+        }
+        for (pattern, ty) in bindings {
+            let at = pattern.syntax();
+            match pattern {
+                j::Pattern::TypePattern(p)
+                    if context == BindingContext::Statement
+                        && self.class.unit.text(p.name().at(at)?) == "_" =>
+                {
+                    continue;
+                }
+                j::Pattern::TypePattern(_) | j::Pattern::RecordPattern(_) => (),
+                _ => continue,
+            }
+            let slot = self.temp(ty, at)?;
+            self.pattern_slots.insert(at.id(), slot);
+        }
+        Ok(())
     }
 
     fn start_dispatch(
@@ -485,6 +536,11 @@ impl<'s> Body<'s, '_, '_> {
         // Gen.handleSwitch resolves continues before the pending breaks.
         if plan.retries {
             self.code.resolve_pending();
+        }
+        // decorateExpression sets TreeMaker's position after translating
+        // the switch, before the enclosing record handler is synthesized.
+        if let Some(BindingContext::Expression(position)) = plan.context {
+            self.pattern_position(position);
         }
         if plan.coverage.covers(self.symbols, plan.selector, at)? {
             if default {

@@ -1205,6 +1205,8 @@ pub(super) struct Inference<'a> {
     /// Null supplies no constraint for an unknown expression.
     pub hints: &'a [Ty],
     pub diamond: bool,
+    /// The operand being targeted is itself a poly constructor call.
+    pub nested_diamond: bool,
     pub functional: FunctionalOperand,
     pub unchecked: bool,
 }
@@ -1859,7 +1861,12 @@ impl Symbols<'_> {
             && site.explicit.is_empty()
             && !variables.is_empty()
         {
-            self.constrain_arguments(&mut reader, &variables, known.iter(), sig, Vec::new(), at)?;
+            let context = if site.nested_diamond {
+                inference::ArgumentContext::NestedDiamond
+            } else {
+                inference::ArgumentContext::Invocation
+            };
+            self.constrain_arguments(&mut reader, &variables, known.iter(), sig, context, at)?;
         }
         // As in final invocation inference, read the actual operands after
         // collecting constraints. A lower bound from ? extends T supplies
@@ -1900,7 +1907,10 @@ impl Symbols<'_> {
             if let Some(first) = bounds.into_iter().next() {
                 // A functional argument can supply result and checked
                 // exception constraints (JLS §§18.2.1 and 18.2.5).
-                let bound = if first.exception_bound() {
+                let bound = if site.nested_diamond && first.class_name() == Some("java/lang/Object")
+                {
+                    Ty::Wildcard
+                } else if first.exception_bound() {
                     let variable = format!("T{name};");
                     let parameters = inputs.split_once(')').at(at)?.0;
                     if parameters.matches(&variable).take(2).count() > 1 {

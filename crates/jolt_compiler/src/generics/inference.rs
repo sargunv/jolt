@@ -39,6 +39,14 @@ pub(super) struct Parameters<'a> {
     pub spread: &'a mut Option<(usize, Ty)>,
 }
 
+/// A nested diamond shares the enclosing invocation's inference variables.
+/// Preserve lower bounds until the constructor constraints are available.
+pub(super) enum ArgumentContext {
+    Invocation,
+    NestedDiamond,
+    Constructor(Vec<(String, Ty)>),
+}
+
 fn charge_substitution(budget: &mut usize, value: &Ty, at: Node<'_>) -> Result<()> {
     *budget = budget
         .checked_sub(value.signature().len())
@@ -101,36 +109,14 @@ impl Symbols<'_> {
         }
     }
 
-    // Class<T> fixes T by equality and Class<? super T> can narrow
-    // its upper bound. Class<? extends T> contributes only a lower bound,
-    // which can determine a more precise result than the assignment target.
-    pub(super) fn constrain_arguments<'a>(
+    /// Read the formals once. Keep direct lower bounds separate from
+    /// equalities contributed by invariant type arguments.
+    fn collect_arguments<'sig, 'arg>(
         &mut self,
-        reader: &mut Signature<'_>,
-        variables: &Variables<'_>,
-        args: impl Iterator<Item = &'a Ty>,
-        signature: &str,
-        mut lower: Vec<(String, Ty)>,
+        input: &mut Signature<'sig>,
+        args: impl Iterator<Item = &'arg Ty>,
         at: Node<'_>,
-    ) -> Result<()> {
-        if let ReadMode::ResultLower(result) = &mut reader.mode {
-            lower.append(result);
-            reader.mode = ReadMode::Infer;
-        }
-        if lower.is_empty()
-            && !reader.rest.split_once(')').is_some_and(|(params, _)| {
-                params.contains('<')
-                    || (args.size_hint().0 > 1 && params.matches('T').nth(1).is_some())
-                    || (params.starts_with('T') && !reader.bindings.is_empty())
-            })
-        {
-            return Ok(());
-        }
-        let mut input = Signature::new(reader.rest);
-        input.mode = ReadMode::Constraints {
-            upper: Vec::new(),
-            lower,
-        };
+    ) -> Result<Vec<(&'sig str, &'arg Ty)>> {
         let mut direct = Vec::new();
         for arg in args {
             let mut formal = input.rest;
@@ -152,6 +138,45 @@ impl Symbols<'_> {
                 .or_else(|| formal.starts_with('L').then_some(arg));
             input.read(hint, 0).at(at)?;
         }
+        Ok(direct)
+    }
+
+    // Class<T> fixes T by equality and Class<? super T> can narrow
+    // its upper bound. Class<? extends T> contributes only a lower bound,
+    // which can determine a more precise result than the assignment target.
+    pub(super) fn constrain_arguments<'a>(
+        &mut self,
+        reader: &mut Signature<'_>,
+        variables: &Variables<'_>,
+        args: impl Iterator<Item = &'a Ty>,
+        signature: &str,
+        context: ArgumentContext,
+        at: Node<'_>,
+    ) -> Result<()> {
+        let nested = matches!(context, ArgumentContext::NestedDiamond);
+        let mut lower = match context {
+            ArgumentContext::Constructor(lower) => lower,
+            _ => Vec::new(),
+        };
+        if let ReadMode::ResultLower(result) = &mut reader.mode {
+            lower.append(result);
+            reader.mode = ReadMode::Infer;
+        }
+        if lower.is_empty()
+            && !reader.rest.split_once(')').is_some_and(|(params, _)| {
+                params.contains('<')
+                    || (args.size_hint().0 > 1 && params.matches('T').nth(1).is_some())
+                    || (params.starts_with('T') && !reader.bindings.is_empty())
+            })
+        {
+            return Ok(());
+        }
+        let mut input = Signature::new(reader.rest);
+        input.mode = ReadMode::Constraints {
+            upper: Vec::new(),
+            lower,
+        };
+        let direct = self.collect_arguments(&mut input, args, at)?;
         // Equality M = TreeMap<K,V> also fixes the invariant arguments
         // of a bound M extends Map<A,B>, before solving lower bounds.
         let header = signature.split_once('(').map_or(signature, |(h, _)| h);
@@ -209,7 +234,17 @@ impl Symbols<'_> {
         // lower bounds, including those introduced by S extends T.
         inferred
             .retain(|name, _| result == Some(name.as_str()) || !reader.bindings.contains_key(name));
-        input.bindings.extend(inferred);
+        // Infer.instantiateMethod propagates the constructor's variables
+        // into the outer context. Here ? super L carries L <: T through
+        // projection onto the constructor, where L joins its other bounds.
+        for (name, ty) in inferred {
+            let ty = if nested && !reader.bindings.contains_key(&name) {
+                Ty::Super(Box::new(ty))
+            } else {
+                ty
+            };
+            input.bindings.insert(name, ty);
+        }
         self.constrain_upper(reader, variables, upper, &mut input.bindings, at)?;
         for (name, _) in variables {
             if let Some(actual) = input.bindings.remove(*name) {
@@ -880,7 +915,7 @@ impl Symbols<'_> {
                 &variables,
                 operands.clone(),
                 sig,
-                Vec::new(),
+                ArgumentContext::Invocation,
                 at,
             )?;
         }
@@ -914,7 +949,14 @@ impl Symbols<'_> {
             class_vars.retain(|(name, _)| {
                 !reader.bindings.contains_key(*name) && !variables.iter().any(|(n, _)| n == name)
             });
-            self.constrain_arguments(&mut reader, &class_vars, operands, &class_sig, lower, at)?;
+            self.constrain_arguments(
+                &mut reader,
+                &class_vars,
+                operands,
+                &class_sig,
+                ArgumentContext::Constructor(lower),
+                at,
+            )?;
         }
         unchecked |= self.instantiate_parameters(
             &mut reader,

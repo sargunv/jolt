@@ -56,6 +56,40 @@ pub(super) struct Component {
     pub restriction: Restriction,
 }
 
+/// TransPatterns.BasicBindingContext passes bindings up until the
+/// enclosing block or lambda. Statement declarations keep their order,
+/// whereas each expression declaration wraps the preceding let.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BindingContext {
+    Statement,
+    Expression(jolt_syntax::TextSize),
+}
+
+impl BindingContext {
+    pub(super) fn enclosing(at: Node<'_>) -> Option<Self> {
+        use j::JavaSyntaxKind as K;
+        let mut context = None;
+        for node in std::iter::successors(at.parent(), |n| n.parent()) {
+            match K::from_raw(node.kind()) {
+                K::Block | K::ClassBody | K::LambdaExpression => break,
+                K::IfStatement
+                | K::WhileStatement
+                | K::DoStatement
+                | K::BasicForStatement
+                | K::Guard => {
+                    context = Some(Self::Statement);
+                }
+                K::BinaryExpression | K::ConditionalExpression | K::InstanceofExpression => {
+                    context = j::Expression::cast(node)
+                        .map(|expr| Self::Expression(crate::body::expression_pos(expr)));
+                }
+                _ => (),
+            }
+        }
+        context
+    }
+}
+
 impl<'s> Body<'s, '_, '_> {
     /// Attribute a label before collecting the bootstrap arguments. No
     /// label variables enter scope until dispatch reaches this label.
@@ -392,6 +426,44 @@ impl<'s> Body<'s, '_, '_> {
         }
     }
 
+    /// TransPatterns.unrollRecordPattern visits all siblings before
+    /// their nested checks. A later guard's bindings precede even the
+    /// first guard's temporaries. Their widths are known from the record
+    /// descriptors before the selector supplies any type arguments.
+    pub(super) fn reserve_guard_record(&mut self, root: j::RecordPattern<'s>) -> Result<()> {
+        let slot = self.reserve_slot(false, root.syntax())?;
+        self.pattern_slots.insert(root.syntax().id(), slot);
+        let mut pending = vec![root];
+        while let Some(record) = pending.pop() {
+            let at = record.syntax();
+            let syntax = j::Type::cast(record.r#type().at(at)?.syntax()).at(at)?;
+            let ty = self.symbols.ty(self.class.unit, syntax)?;
+            let class = self.symbols.get(ty.class_name().at(at)?, at)?;
+            let wide: Vec<_> = class
+                .record_components
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(|component| matches!(component.descriptor.as_str(), "J" | "D"))
+                .collect();
+            let start = pending.len();
+            let components = record.components().at(at)?.elements().filter_map(item);
+            for (component, wide) in components.zip(wide) {
+                let pattern = component.pattern().at(at)?;
+                match pattern {
+                    j::Pattern::RecordPattern(nested) => pending.push(nested),
+                    j::Pattern::TypePattern(p) if self.class.unit.text(p.name().at(at)?) != "_" => {
+                    }
+                    _ => continue,
+                }
+                let slot = self.reserve_slot(wide, pattern.syntax())?;
+                self.pattern_slots.insert(pattern.syntax().id(), slot);
+            }
+            pending[start..].reverse();
+        }
+        Ok(())
+    }
+
     /// `BasicBindingContext` reserves every binding before evaluating the
     /// first component. Grouped rows refer to the same prefix slots.
     pub(super) fn reserve_record(
@@ -417,10 +489,12 @@ impl<'s> Body<'s, '_, '_> {
                     }
                     dest
                 }
-                j::Pattern::RecordPattern(_) => Some(match common {
-                    Some(slot) => slot,
-                    None => self.temp(&step.ty, at)?,
-                }),
+                j::Pattern::RecordPattern(_) => Some(
+                    match common.or_else(|| self.pattern_slots.remove(&at.id())) {
+                        Some(slot) => slot,
+                        None => self.temp(&step.ty, at)?,
+                    },
+                ),
                 _ => None,
             };
         }
@@ -507,20 +581,7 @@ impl<'s> Body<'s, '_, '_> {
         let at = pattern.syntax();
         let ty = self.record_pattern_type(source, pattern)?;
         let mut record = self.unroll_record(&ty, pattern)?;
-        // Statement contexts hoist declarations in binding order.
-        // Expression contexts nest let expressions, outermost last.
-        let reverse = !std::iter::successors(at.parent(), |n| n.parent())
-            .take_while(|&n| j::Block::cast(n).is_none() && j::LambdaExpression::cast(n).is_none())
-            .any(|n| {
-                matches!(
-                    j::JavaSyntaxKind::from_raw(n.kind()),
-                    j::JavaSyntaxKind::IfStatement
-                        | j::JavaSyntaxKind::WhileStatement
-                        | j::JavaSyntaxKind::DoStatement
-                        | j::JavaSyntaxKind::ForStatement
-                        | j::JavaSyntaxKind::Guard
-                )
-            });
+        let reverse = BindingContext::enclosing(at) != Some(BindingContext::Statement);
         self.reserve_record(&mut record, &[], reverse)?;
         let slot = self.pattern_slot(value, source, at)?;
         self.code.load(Kind::Ref, slot);

@@ -650,9 +650,13 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
     }
 
     pub(super) fn temp(&mut self, ty: &Ty, at: Node<'_>) -> Result<u16> {
+        self.reserve_slot(ty.wide(), at)
+    }
+
+    pub(super) fn reserve_slot(&mut self, wide: bool, at: Node<'_>) -> Result<u16> {
         let slot = self.next_slot;
         self.next_slot = slot
-            .checked_add(1 + u16::from(ty.wide()))
+            .checked_add(1 + u16::from(wide))
             .ok_or_else(|| error(at, "too many local variables"))?;
         self.code.reserve_locals(self.next_slot);
         Ok(slot)
@@ -1359,8 +1363,12 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             S::DoStatement(d) => return self.do_loop(d, live),
             S::IfStatement(i) => return self.if_statement(i, live),
             S::WhileStatement(w) => {
+                let first = self.next_slot;
+                let base = self.locals.len();
                 self.line_at(w.open_paren().at(at)?.text_range().start());
-                self.repeat(w.condition(), w.body().at(at)?, None)
+                let falls = self.repeat(w.condition(), w.body().at(at)?, None)?;
+                self.end_pattern_scope(first, base, true);
+                Ok(falls)
             }
             S::ForStatement(f) => {
                 let form = match f.form().at(at)? {
@@ -1372,6 +1380,11 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 };
                 let start = self.locals.len();
                 let first = self.next_slot;
+                // TransPatterns.visitForLoop places the declarations
+                // outside the loop, ahead of even its initializer.
+                if let Some(cond) = form.condition() {
+                    self.reserve_guard_bindings(cond)?;
+                }
                 if let Some(init) = form.initializer().and_then(j::ForInitializer::value) {
                     match init {
                         j::ForInitializerValue::LocalVariableDeclaration(d) => {
@@ -1394,11 +1407,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 // A pattern from the condition can stay in scope after
                 // the loop. Its storage outlives the initializer.
                 self.locals.drain(start..init_end);
-                if self.locals.len() == start {
-                    self.end_scopes(first);
-                } else {
-                    self.code.end_locals(first..self.locals[start].slot, true);
-                }
+                self.end_pattern_scope(first, start, true);
                 Ok(falls)
             }
             S::LabeledStatement(l) => return self.labeled(l, live),
@@ -1567,6 +1576,10 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
 
     pub(super) fn reserve_guard_bindings(&mut self, expr: j::Expression<'s>) -> Result<()> {
         for pattern in hoisted_patterns(expr) {
+            if let j::Pattern::RecordPattern(record) = pattern {
+                self.reserve_guard_record(record)?;
+                continue;
+            }
             let j::Pattern::TypePattern(pattern) = pattern else {
                 continue;
             };
@@ -1739,14 +1752,19 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             self.pattern_position(statement.text_range().start());
         }
         let limit = preserved.prepend(reserved, falls, &mut self.code, &mut self.locals[base..]);
-        // TransPatterns.visitIf wraps non-escaping bindings in a block.
-        // Retire its slots only after both branches have completed.
+        self.end_pattern_scope(limit, base, initialized);
+        Ok(completion.or(otherwise))
+    }
+
+    /// TransPatterns.decorateStatement wraps a loop or if statement in
+    /// a block for non-escaping bindings. Preserved bindings belong to
+    /// the enclosing block and remain live after the statement.
+    fn end_pattern_scope(&mut self, first: u16, base: usize, initialized: bool) {
         let limit = self.locals[base..]
             .iter()
-            .map(|l| l.slot + 1 + u16::from(l.ty.wide()))
-            .fold(limit, u16::max);
+            .map(|local| local.slots().end)
+            .fold(first, u16::max);
         self.end_scope_ranges(limit, initialized);
-        Ok(completion.or(otherwise))
     }
 
     fn scoped_statement(
@@ -1831,10 +1849,10 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         } else {
             None
         };
-        // With no update expressions Gen.genLoop merges pending
-        // continues directly into the branch back to the condition.
-        self.control
-            .enter(exit, Some(if update.is_some() { next } else { top }));
+        // Gen.genLoop resolves continues at the update step. Keep that
+        // label even when the step is empty so Code.branch can merge
+        // the pending chain when it resolves the back edge.
+        self.control.enter(exit, Some(next));
         let falls = self.scoped_statement(body, live)?.completes();
         let state = self.leave(body.syntax(), falls)?;
         self.code.bind(next);
@@ -1866,6 +1884,9 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
     fn do_loop(&mut self, stmt: j::DoStatement<'s>, live: Liveness) -> Result<Liveness> {
         let at = stmt.syntax();
         let base = self.locals.len();
+        let first = self.next_slot;
+        let cond = stmt.condition().at(at)?;
+        self.reserve_guard_bindings(cond)?;
         self.begin_loop();
         let top = self.code.label();
         let exit = self.code.label();
@@ -1875,7 +1896,6 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         let mut completion = self.scoped_statement(stmt.body().at(at)?, live)?;
         let state = self.leave(at, completion.completes())?;
         self.code.bind(next);
-        let cond = stmt.condition().at(at)?;
         if state.continues.is_some() {
             completion = Liveness::Alive;
         }
@@ -1900,8 +1920,9 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         if let Some(breaks) = state.breaks {
             self.locals.truncate(base);
             self.merge_assignments(&breaks, completion.completes());
-            return Ok(Liveness::Alive);
+            completion = Liveness::Alive;
         }
+        self.end_pattern_scope(first, base, true);
         Ok(completion)
     }
 
@@ -1986,8 +2007,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         let kind = ty.kind();
         let slot = self.declare(var.name().at(at)?, ty, is_final, true, at)?;
         self.code.store(kind, slot);
-        self.control
-            .enter(exit, Some(if index.is_some() { next } else { top }));
+        self.control.enter(exit, Some(next));
         let body = stmt.body().at(at)?;
         let falls = self.scoped_statement(body, Liveness::Alive)?.completes();
         let state = self.leave(at, falls)?;
@@ -2201,14 +2221,6 @@ pub(super) struct Guard<'s> {
     bindings: Vec<Local<'s>>,
 }
 
-/// §15.25 classifies a conditional with one boolean and one numeric
-/// operand as a reference expression. Both operands can require boxing.
-fn reference_conditional(yes: &Ty, no: &Ty) -> bool {
-    let numeric = |t: &Ty| t.numeric() || t.primitive().is_some_and(|p| p.numeric());
-    let boolean = |t: &Ty| *t == Ty::Boolean || t.primitive() == Some(Ty::Boolean);
-    !(numeric(yes) && numeric(no) || boolean(yes) && boolean(no))
-}
-
 pub(super) fn null_arm(mut expr: j::Expression<'_>) -> bool {
     while let j::Expression::ParenthesizedExpression(p) = expr {
         let Some(inner) = p.expression() else {
@@ -2418,8 +2430,8 @@ impl<'s> Body<'s, '_, '_> {
         // When both arms qualify, javac reports a failed assignment on
         // the joined type. A generic invocation may depend on the target.
         let scalar = |t: &Ty| *t == Ty::Null || t.kind() != Kind::Ref || t.primitive().is_some();
-        let check_arms = matches!(context, ConditionalContext::Assignment(_))
-            && (generic || !scalar(yes) || !scalar(no));
+        let poly = generic || !scalar(yes) || !scalar(no);
+        let check_arms = matches!(context, ConditionalContext::Assignment(_)) && poly;
         let mut phase = Phase::Strict;
         let ty = if generic && primitive_arm && !matches!(context, ConditionalContext::Standalone) {
             // One arm must box or unbox for every possible target. Strict
@@ -2432,7 +2444,7 @@ impl<'s> Body<'s, '_, '_> {
             self.join_reference(&boxed(yes), &boxed(no), at)?
         } else if let Some(target) = target
             && target.kind() == Kind::Ref
-            && (generic || reference_conditional(yes, no))
+            && poly
             && self.compatible_arm(positive, yes, target, check_arms)?
             && self.compatible_arm(alternative, no, target, check_arms)?
         {

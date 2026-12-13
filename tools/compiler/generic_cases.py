@@ -3,6 +3,35 @@
 from cases import Case, invalid, program
 
 
+def nested_diamonds():
+    yield program(
+        "infer-diamond-sibling-bounds",
+        """
+        System.out.println(pick(get(new Empty<>(), null)));
+        System.out.println(pick(reverse(null, new Empty<>())));
+        System.out.println(pick(get(new Text<>(), null)));
+        System.out.println(pick(reverse(null, new Fixed<>())));
+        System.out.println(pick(get(new Empty<>(), "a")));
+        System.out.println(pick(get(new Full<>("b"), "c")));
+        System.out.println(pick(get(new Full<>(42), "d")));
+        System.out.println(pick(reverse("a", new Empty<>())));
+        System.out.println(pick(reverse("a", new Full<>(new StringBuilder()))));
+        """,
+        """
+        interface Box<T> {}
+        record Full<T>(T value) implements Box<T> {}
+        record Empty<T>() implements Box<T> {}
+        static class Text<T extends CharSequence> implements Box<T> {}
+        static class Fixed<T> implements Box<Object> {}
+        static <T> T get(Box<T> box, T fallback) { return fallback; }
+        static <T> T reverse(T fallback, Box<T> box) { return fallback; }
+        static String pick(String s) { return "String"; }
+        static String pick(CharSequence s) { return "CharSequence"; }
+        static String pick(Object s) { return "Object"; }
+        """,
+    )
+
+
 def invocation_targets():
     yield program(
         "infer-bounded-method-reference",
@@ -343,6 +372,7 @@ def generic_cases():
     yield from invocation_constraints()
     yield from nested_inference()
     yield from invocation_targets()
+    yield from nested_diamonds()
     yield program(
         "infer-collection-constructor",
         """

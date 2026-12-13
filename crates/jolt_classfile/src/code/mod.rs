@@ -362,7 +362,11 @@ impl Insn {
 #[derive(Clone, Copy, Debug)]
 enum Resolution {
     Pending,
-    Immediate,
+    BackEdge,
+    /// A pending branch threaded through the loop's implicit goto.
+    /// Keep the original label until reachability determines whether
+    /// Gen.genLoop has a chain to resolve there.
+    ThroughBackEdge(Label),
     /// A new case entered before the chain was resolved.
     Fixed,
 }
@@ -682,7 +686,7 @@ impl Code {
         let mut boundary = self.insns.len();
         let mut next_pc = self.insns.len();
         for i in (0..self.insns.len()).rev() {
-            let Insn::Jump(condition, label, timing) = self.insns[i] else {
+            let Insn::Jump(condition, label, mut timing) = self.insns[i] else {
                 if matches!(self.insns[i], Insn::Resolve) {
                     if fixed.get(i).copied().unwrap_or(false) {
                         boundary = i;
@@ -701,8 +705,13 @@ impl Code {
                 continue;
             }
             let label = if !fixed.get(target).copied().unwrap_or(false)
-                && let Some(&Insn::Jump(None, destination, _)) = self.insns.get(target)
+                && let Some(&Insn::Jump(None, destination, resolution)) = self.insns.get(target)
             {
+                timing = match resolution {
+                    Resolution::BackEdge => Resolution::ThroughBackEdge(label),
+                    Resolution::ThroughBackEdge(_) => resolution,
+                    _ => timing,
+                };
                 destination
             } else if condition.is_none() && target <= next {
                 if i > 0
@@ -1016,8 +1025,7 @@ impl Code {
     /// Resolve the pending branches to an already-bound loop header.
     /// A continue is pending until this point, even with no update step.
     pub fn loop_back(&mut self, top: Label) {
-        self.insns
-            .push(Insn::Jump(None, top, Resolution::Immediate));
+        self.insns.push(Insn::Jump(None, top, Resolution::BackEdge));
     }
 
     /// Dispatch an int to a case target, falling back to `default`.

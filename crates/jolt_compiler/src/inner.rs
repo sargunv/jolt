@@ -723,6 +723,17 @@ impl<'s> Body<'s, '_, '_> {
         Ok(())
     }
 
+    /// Lower makes the synthetic constructor parameter visible across
+    /// the constructor body. Initializers use the enclosing field instead.
+    pub(super) fn enclosing_parameter(&self) -> Option<u16> {
+        // Slot 1 in a constructor, slot 0 in its static lambda body.
+        if self.method.member.name == "<init>" && self.initializing.is_none() {
+            Some(1)
+        } else {
+            self.early_receiver().then_some(0)
+        }
+    }
+
     pub(super) fn load_receiver(
         &mut self,
         owner: Option<&str>,
@@ -736,16 +747,15 @@ impl<'s> Body<'s, '_, '_> {
         };
         // Only the first hop can use a constructor's hidden parameter.
         // Every further hop needs a field, including before super().
-        let constructor = self.method.member.name == "<init>" && self.initializing.is_none();
-        let enclosing = constructor || self.early_receiver();
-        if enclosing {
-            // Slot 1 in a constructor, slot 0 in its static lambda body.
-            self.code.load(Kind::Ref, u16::from(constructor));
-        } else {
-            self.code.load(Kind::Ref, 0);
-        }
-        self.symbols
-            .outer_fields(&mut self.code, &self.class.name, enclosing, owner, at)
+        let parameter = self.enclosing_parameter();
+        self.code.load(Kind::Ref, parameter.unwrap_or(0));
+        self.symbols.outer_fields(
+            &mut self.code,
+            &self.class.name,
+            parameter.is_some(),
+            owner,
+            at,
+        )
     }
 
     /// An explicit `this()` or `super()` invocation passes a surrounding
@@ -863,14 +873,27 @@ impl<'s> Body<'s, '_, '_> {
                 self.load_receiver(None, ReceiverUse::Super, at)?;
                 return Ok(Receiver::InterfaceSuper(owner));
             }
-            if self.class.name != owner {
+            // Lower.visitSelect needs an accessor for C.super even when
+            // C is the current class. In a converted method reference
+            // the lambda body performs the enclosing field selection.
+            if self.class.name == owner {
+                self.load_receiver(None, ReceiverUse::Super, at)?;
+            } else if at
+                .parent()
+                .and_then(j::MethodReferenceExpression::cast)
+                .is_some()
+            {
+                self.check_receiver(Some(&owner), ReceiverUse::Super, at)?;
+                self.code
+                    .load(Kind::Ref, self.enclosing_parameter().unwrap_or(0));
+            } else {
                 self.load_receiver(Some(&owner), ReceiverUse::Super, at)?;
-                let parent = self.symbols.source[&owner].super_name.clone().at(at)?;
-                return Ok(Receiver::OuterSuper {
-                    outer: owner,
-                    parent,
-                });
             }
+            let parent = self.symbols.source[&owner].super_name.clone().at(at)?;
+            return Ok(Receiver::OuterSuper {
+                outer: owner,
+                parent,
+            });
         } else if self.class.header.flags & access::INTERFACE != 0 {
             return Err(error(at, "interface requires a qualified super invocation"));
         }

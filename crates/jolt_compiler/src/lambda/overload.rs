@@ -245,6 +245,7 @@ impl<'s> Body<'s, '_, '_> {
     ) -> Result<Choice> {
         if let Some(sig) = &choice.generic {
             let mut lower = HashMap::new();
+            let mut upper = Vec::new();
             for (i, (ty, &expr)) in choice.params.iter_mut().zip(expressions).enumerate() {
                 let formal = if first > 0
                     && matches!(expr, j::Expression::MethodReferenceExpression(_))
@@ -283,31 +284,55 @@ impl<'s> Body<'s, '_, '_> {
                 } else if functional_operand(expr)
                     && let Some(inputs) = self.exact_inputs(expr, &open, &mut choice.inputs)?
                 {
-                    let inferred =
-                        self.symbols
-                            .infer_inputs(inputs, &open, ty, &mut choice.inputs, at)?;
-                    if let Some(sam) = inferred
-                        && self.symbols.unchecked_input_bounds(
-                            sig,
-                            &sam.parameters,
-                            &choice.inputs,
-                            at,
-                        )?
+                    // Infer.InferenceStep resolves equalities and lower
+                    // bounds before upper bounds. A reference parameter
+                    // gives an upper bound, while a typed lambda parameter
+                    // or an unboxed primitive gives an equality (§18.2.2).
+                    if i + 1 < expressions.len()
+                        && matches!(expr, j::Expression::MethodReferenceExpression(_))
+                        && inputs.iter().all(|ty| ty.wrapper().is_none())
                     {
-                        crate::diagnostic::lint::unchecked(
-                            self.class,
-                            self.symbols,
-                            at,
-                            &self.locals,
-                        );
+                        upper.push((i, open, inputs));
+                    } else {
+                        self.bind_inputs(sig, inputs, &open, ty, &mut choice.inputs, at)?;
                     }
                 }
             }
             if !lower.is_empty() {
                 self.later_inputs(&mut choice, expressions, lower, at)?;
             }
+            for (i, open, inputs) in upper {
+                self.bind_inputs(
+                    choice.generic.as_deref().at(at)?,
+                    inputs,
+                    &open,
+                    &mut choice.params[i],
+                    &mut choice.inputs,
+                    at,
+                )?;
+            }
         }
         Ok(choice)
+    }
+
+    fn bind_inputs(
+        &mut self,
+        sig: &str,
+        inputs: Vec<Ty>,
+        open: &Ty,
+        ty: &mut Ty,
+        bindings: &mut HashMap<String, Ty>,
+        at: Node<'_>,
+    ) -> Result<()> {
+        let inferred = self.symbols.infer_inputs(inputs, open, ty, bindings, at)?;
+        if let Some(sam) = inferred
+            && self
+                .symbols
+                .unchecked_input_bounds(sig, &sam.parameters, bindings, at)?
+        {
+            crate::diagnostic::lint::unchecked(self.class, self.symbols, at, &self.locals);
+        }
+        Ok(())
     }
 
     /// Resolve input variables in source order (§18.5.2.2). A variable
@@ -331,6 +356,14 @@ impl<'s> Body<'s, '_, '_> {
                 continue;
             };
             let sam = self.symbols.functional(&formal, at)?;
+            // A method reference can itself contribute a lower bound
+            // to its input, e.g. BiFunction<U,T,T>. Let shared_results
+            // join both producers before fixing the descriptor.
+            if matches!(expr, j::Expression::MethodReferenceExpression(_))
+                && let Ty::Variable(name, _) = &sam.result
+            {
+                lower.remove(name);
+            }
             for input in sam.parameters {
                 if let Ty::Variable(name, _) = input
                     && let Some(actual) = lower.remove(&name)

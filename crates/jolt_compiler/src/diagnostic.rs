@@ -334,6 +334,7 @@ pub(super) enum Detail {
     TypeVarCantBeDeref,
     MissingMethod(receiver::MissingMethod),
     IncompatibleThrownTypes(String),
+    FunctionalOverrideThrows(FunctionalOverrideThrows),
     Application(applicability::Application),
     // A failed specialization contributes its offending parameter to Resolve.
     ArgumentMismatch {
@@ -639,6 +640,31 @@ fn write_missing(f: &mut fmt::Formatter<'_>, kind: &str, name: &str, owner: &str
     )
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct FunctionalOverrideThrows {
+    pub implementation: String,
+    pub host: String,
+    pub method: String,
+    pub owner: String,
+    pub exception: String,
+}
+
+impl fmt::Display for FunctionalOverrideThrows {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            implementation,
+            host,
+            method,
+            owner,
+            exception,
+        } = self;
+        write!(
+            f,
+            "compiler.err.override.meth.doesnt.throw: (compiler.misc.cant.implement: {implementation}, compiler.misc.anonymous.class: {host}$, {method}, {owner}), {exception}"
+        )
+    }
+}
+
 impl fmt::Display for Detail {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -651,6 +677,7 @@ impl fmt::Display for Detail {
             Self::IncompatibleThrownTypes(types) => {
                 write!(f, "compiler.err.incompatible.thrown.types.in.mref: {types}")
             }
+            Self::FunctionalOverrideThrows(issue) => issue.fmt(f),
             Self::Ambiguous(name, first, second) => {
                 write!(f, "compiler.err.ref.ambiguous: {name}, {first}, {second}")
             }

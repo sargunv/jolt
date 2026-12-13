@@ -176,16 +176,17 @@ fn check_chain_type(ty: &Ty, at: Node<'_>) -> Result<()> {
 }
 
 impl<'s> Body<'s, '_, '_> {
-    /// For a nested call whose only constraints come from implicit
-    /// lambdas, the outer overload is selected before the lambda bodies
-    /// are checked. The null type is the lower bound of every reference
-    /// type. The real result still has to check against the selected target.
+    /// For a nested call with a free result variable, select the outer
+    /// overload before instantiating the result. The null type is the
+    /// lower bound of every reference type. Check the selected target
+    /// against the upper bounds propagated from nested constructors.
     pub(super) fn deferred_target(
         &mut self,
         lookup: MethodLookup<'_>,
         name: &str,
         receiver: &[Ty],
         candidates: &[Resolved],
+        upper: &[Ty],
         at: Node<'_>,
     ) -> Result<Option<Ty>> {
         // Primitive arguments depend on the inferred wrapper and can
@@ -213,6 +214,13 @@ impl<'s> Body<'s, '_, '_> {
             },
             at,
         )?;
+        if let Some(target) = call.params.last() {
+            for bound in upper {
+                if !self.symbols.assignable(target, bound, at)? {
+                    return Ok(None);
+                }
+            }
+        }
         Ok(call.params.pop())
     }
 
@@ -249,16 +257,26 @@ impl<'s> Body<'s, '_, '_> {
     /// Later invariant arguments may fix the target of the first poly
     /// operand. Probe each sibling once without evaluating an expression
     /// or speculatively lowering an invocation. Unknowns supply no bound.
-    pub(super) fn parameterized_operands(
+    pub(super) fn sibling_bounds(
         &mut self,
-        sig: &str,
+        candidate: &Resolved,
         expressions: &[j::Expression<'s>],
-    ) -> Vec<Ty> {
+        nested_diamond: bool,
+    ) -> Option<Vec<Ty>> {
+        let sig = candidate.member.signature.as_deref()?;
+        if candidate.member.access & access::VARARGS != 0 || !sig.starts_with('<') {
+            return None;
+        }
+        let parameters = Symbols::invariant_parameters(sig)?;
         let mut hints = Vec::new();
-        let Some(parameters) = Symbols::invariant_parameters(sig) else {
-            return hints;
-        };
         for ((i, &expr), formal) in expressions.iter().enumerate().skip(1).zip(parameters) {
+            if nested_diamond && matches!(formal, Ty::Variable(..)) {
+                if let Ok(Some(ty)) = self.ordinary_bound(expr) {
+                    hints.resize(i, Ty::Null);
+                    hints.push(ty);
+                }
+                continue;
+            }
             if (matches!(expr, j::Expression::MethodReferenceExpression(_))
                 || formal
                     .arguments()
@@ -275,7 +293,7 @@ impl<'s> Body<'s, '_, '_> {
                 hints.push(ty);
             }
         }
-        hints
+        Some(hints)
     }
 
     /// A unary method with the same parameter and result shape, e.g.

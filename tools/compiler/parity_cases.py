@@ -4,7 +4,7 @@ from itertools import product
 
 from cases import ROOT, Case, lower_bound_case, lowering
 from flow_cases import projections, protected_switches
-from generic_cases import supplier_exception_cases
+from generic_cases import nested_diamonds, supplier_exception_cases
 from integration_cases import bounded_record_patterns
 from serialization_cases import serialization_cases
 
@@ -1483,6 +1483,123 @@ class Erased {
         },
         None,
     )
+
+
+def trans_types_and_flow():
+    yield Case(
+        "conditional-standalone-boxing",
+        {
+            "Boxes.java": """class Boxes {
+    Object mixed(boolean b) { return b ? true : 1; }
+    Comparable<?> boxed(boolean b) { return b ? Boolean.TRUE : Integer.valueOf(1); }
+    Comparable<?> nullable(boolean b) { return b ? null : 1; }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "loop-back-edge-chains",
+        {
+            "Loops.java": """class Loops {
+    int dead(int n) {
+        while (n > 0 && false) { if (n-- > 0) break; }
+        return n;
+    }
+    int pending(int n) {
+        while (n > 0) { if (n-- > 0) continue; break; }
+        return n;
+    }
+    void bindings(Object x) {
+        while (x instanceof String s) { System.out.println(s); x = null; }
+        for (int i = 0; !(x instanceof String s); i++) x = "after";
+        System.out.println(s);
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "reference-super-constructor",
+        {
+            "Outer.java": """import java.util.function.IntSupplier;
+class Parent { int id() { return 42; } }
+class Outer extends Parent {
+    class Inner {
+        Inner() {
+            IntSupplier before = Outer.super::id;
+            super();
+            IntSupplier after = Outer.super::id;
+            System.out.println(before.getAsInt() + after.getAsInt());
+        }
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "reference-secondary-inherited",
+        {
+            "Read.java": """import java.util.function.*;
+class Read {
+    interface Left {}
+    interface Base<T> { T read(); }
+    interface Right extends Base<String> { String join(String... args); }
+    static <T extends Left & Right> Supplier<String> inherited(T t) { return t::read; }
+    static <T extends Left & Right> BinaryOperator<String> adapted(T t) { return t::join; }
+    static BinaryOperator<String> cast(Object t) { return ((Left & Right) t)::join; }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "functional-throws-correlated-inputs",
+        {
+            "Entry.java": """import java.io.IOException;
+class Entry {
+    interface Task<E extends Exception> { void run() throws E; }
+    interface Handler<E> { void accept(E e); }
+    static void checked() throws IOException {}
+    static void handle(Throwable e) {}
+    static <E extends Exception> void both(Task<E> t, Handler<E> h) {}
+    static <E extends Exception> void reverse(Handler<E> h, Task<E> t) {}
+    static void test() {
+        both(() -> { throw new IOException(); }, e -> System.out.println(e.getMessage()));
+        both(Entry::checked, Entry::handle);
+        reverse(e -> System.out.println(e.getMessage()), Entry::checked);
+    }
+}
+"""
+        },
+        None,
+    )
+    for name, target, expression, error in (
+        ("unchecked", "E", "Entry::get", None),
+        (
+            "override",
+            "java.io.IOException",
+            "() -> null",
+            "override.meth.doesnt.throw",
+        ),
+    ):
+        yield Case(
+            f"functional-throws-{name}",
+            {
+                "Entry.java": f"""class Entry {{
+    interface Wide {{ Integer get() throws Throwable; }}
+    interface Narrow<E extends Throwable> {{ Object get() throws E; }}
+    interface Both<E extends Throwable> extends Wide, Narrow<E> {{}}
+    static Integer get() {{ return 1; }}
+    <E extends Throwable> void f() {{ Both<{target}> callback = {expression}; }}
+}}
+"""
+            },
+            None,
+            error,
+        )
 
 
 def capture_order():
@@ -4873,6 +4990,7 @@ abstract class More<T> {
     yield from functional_results()
     yield from deferred_inputs()
     yield from capture_order()
+    yield from trans_types_and_flow()
     yield from line_numbers()
     yield pattern_ladders()
     if include_shared:
@@ -4880,6 +4998,7 @@ abstract class More<T> {
         yield from serialization_cases()
         yield from projections()
         yield from supplier_exception_cases()
+        yield from nested_diamonds()
         yield from (case for case in protected_switches() if case.error is None)
         yield from bounded_record_patterns()
     yield from bridges()

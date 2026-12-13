@@ -50,10 +50,10 @@ use jolt_syntax::AstNode;
 use std::borrow::{Borrow, Cow};
 
 /// A nested invocation can supply a type, require a target before its
-/// lambda arguments are checked, or offer no information to the caller.
+/// remaining arguments are checked, or offer no information to the caller.
 pub(crate) enum CallResult {
     Known(Ty),
-    Deferred,
+    Deferred(Vec<Ty>),
     Unknown,
 }
 
@@ -61,7 +61,7 @@ impl CallResult {
     pub(crate) fn known(self) -> Option<Ty> {
         match self {
             Self::Known(ty) => Some(ty),
-            Self::Deferred | Self::Unknown => None,
+            Self::Deferred(_) | Self::Unknown => None,
         }
     }
 }
@@ -2379,14 +2379,21 @@ impl<'s> Body<'s, '_, '_> {
             // parameter even while its type arguments are unresolved.
             j::Expression::MethodInvocationExpression(call) if candidates.len() > 1 => {
                 let result = self.argument_result(call, receiver)?;
-                if matches!(result, CallResult::Deferred)
+                if let CallResult::Deferred(upper) = &result
                     && arity == 1
                     && name != "<init>"
                     && candidates.iter().all(|c| {
                         c.member.signature.is_none() && c.member.access & access::VARARGS == 0
                     })
                 {
-                    return self.deferred_target(lookup, name, site.receiver, &candidates, at);
+                    return self.deferred_target(
+                        lookup,
+                        name,
+                        site.receiver,
+                        &candidates,
+                        upper,
+                        at,
+                    );
                 }
                 result.known()
             }
@@ -2436,25 +2443,15 @@ impl<'s> Body<'s, '_, '_> {
                 }
                 continue;
             }
-            let hints;
-            let site = if unique
-                && index == 0
-                && arity > 1
-                && site.explicit.is_empty()
-                && candidate.member.access & access::VARARGS == 0
-                && let Some(sig) = candidate
-                    .member
-                    .signature
-                    .as_deref()
-                    .filter(|sig| sig.starts_with('<'))
-            {
-                hints = self.parameterized_operands(sig, expressions);
-                Inference {
-                    hints: &hints,
-                    ..site
-                }
-            } else {
-                site
+            let nested_diamond = unique
+                && matches!(arg, j::Expression::ObjectCreationExpression(o) if uses_diamond(o));
+            let hints = (unique && index == 0 && arity > 1 && site.explicit.is_empty())
+                .then(|| self.sibling_bounds(&candidate, expressions, nested_diamond))
+                .flatten();
+            let site = Inference {
+                hints: hints.as_deref().unwrap_or(site.hints),
+                nested_diamond,
+                ..site
             };
             let (mut param, _) = self
                 .symbols

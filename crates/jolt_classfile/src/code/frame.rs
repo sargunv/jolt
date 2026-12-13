@@ -691,17 +691,23 @@ impl Code {
     /// it and its destination. Keep the instruction indices stable for the
     /// assembler's offset table, including source and annotation positions.
     fn resolve(&self, flow: &mut Flow<'_>, starts: &mut [bool]) -> Result<()> {
+        // Only a live branch can contribute to a pending chain. Use the
+        // block bitmap as scratch until we rebuild the final frame starts.
         starts.fill(false);
-        for handler in &flow.handlers {
-            starts[handler.target] = true;
+        for (pc, op) in self.insns.iter().enumerate() {
+            if flow.live[pc]
+                && let Insn::Jump(_, _, super::Resolution::ThroughBackEdge(label)) = op
+            {
+                starts[self.target(*label)?] = true;
+            }
         }
         let mut next = self.insns.len();
         let mut fixed_pc = false;
         for (pc, op) in self.insns.iter().enumerate().rev() {
             if !flow.live[pc] {
-                // Code.resolve fixes the offset even when the back edge
-                // itself vanished into the loop body's pending branches.
-                fixed_pc |= matches!(op, Insn::Jump(_, _, super::Resolution::Immediate));
+                // Code.resolve fixes the offset only for a nonempty
+                // chain. A dead loop with no pending jumps has none.
+                fixed_pc |= starts[pc];
                 continue;
             }
             // Adjacent jumps survived compact_jumps only if curCP fixed
@@ -715,6 +721,12 @@ impl Code {
             }
             fixed_pc = false;
             next = pc;
+        }
+        // The handler code still needs an entry frame even when its
+        // protected range vanishes with the last jump (JVMS §4.10.1.6).
+        starts.fill(false);
+        for handler in &flow.handlers {
+            starts[handler.target] = true;
         }
         // A protected range may have contained only a goto. Dropping
         // empty ranges here also avoids interning unused catch types.

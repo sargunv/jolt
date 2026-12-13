@@ -398,9 +398,7 @@ impl<'s> Body<'s, '_, '_> {
         self.symbols
             .check_reference_access(self.class.unit, target, at)?;
         let explicit = self.explicit_lambda_target(expr, target)?;
-        let sam = self
-            .symbols
-            .functional(explicit.as_ref().unwrap_or(target), at)?;
+        let sam = self.functional_descriptor(explicit.as_ref().unwrap_or(target), at)?;
         let (locals, constants) = self.captures(expr)?;
         // A nested lambda plus its result invocation consumes six of the
         // 96 body-depth units. Switch to iteration before half are spent.
@@ -846,6 +844,7 @@ struct Functional {
     markers: Vec<String>,
     bridges: Vec<String>,
     throws: Vec<Ty>,
+    merged: Option<Box<intersection::MergedThrows>>,
     interface: String,
     method: Member,
     parameters: Vec<Ty>,
@@ -989,6 +988,7 @@ impl Symbols<'_> {
             markers: vec![],
             bridges: vec![],
             throws,
+            merged: None,
             interface: interface.to_string(),
             method,
             bounds: ty.bounds,

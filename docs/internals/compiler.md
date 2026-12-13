@@ -318,9 +318,14 @@ readability and exports.
    even when the most recent store had a more specific type. A stack map keeps a
    value only if the defining store and the branch target belong to the same
    lifetime of that slot. Local type annotations use those same boundaries. The
-   loop variable of an enhanced `for` ends before the step and back edge. When
-   branches meet, identical reference types on the stack retain their type, even
-   if the expression has a wider assignment target. For different reference
+   loop variable of an enhanced `for` ends before the step and back edge. A
+   `continue` targets the update step even if that step is empty. When a jump
+   goes through the loop's final branch, the assembler retains the original
+   label until it knows which branches are live. A pending live jump fixes the
+   bytecode offset where the chain resolves.
+
+   When branches meet, identical reference types on the stack retain their type,
+   even if the expression has a wider assignment target. For different reference
    types in the two arms of a conditional, the stack map can use the erasure of
    their least upper bound. For example, choosing between an `ArrayList` and a
    `LinkedList` can leave `AbstractList` on the stack even when the result goes
@@ -472,6 +477,16 @@ For a generic member, the resolver checks the explicit type arguments against
 the bounds, checks the call against the substituted parameters and compares the
 original declarations for specificity.
 
+A nested constructor with inferred type arguments can share constraints with its
+enclosing invocation. For example, given `<T> T get(Box<T> b, T fallback)`, the
+string in `get(new Empty<>(), "a")` supplies a lower bound on `T`. If `Empty<K>`
+implements `Box<K>`, that bound also applies to `K`. Arguments of the
+constructor can add other lower bounds. In `get(new Empty<>(), null)` neither
+argument supplies a lower bound. An enclosing overload can then supply the
+target. The compiler checks the projected declaration bounds before using that
+target. A class implementing `Box<Object>` fixes the argument to `Object`
+regardless of the class's own type parameters.
+
 Each rejected candidate retains the reason from its last attempted check,
 including the index of a failed argument conversion. A variable-arity check
 tests the available fixed arguments before reporting a missing argument. If
@@ -506,7 +521,11 @@ reference to an enclosing instance can still need the check after lowering to a
 field read. A method reference can link directly to a JVM method handle. When it
 needs an adapter, for example to pack varargs or allocate an array, the
 generated body performs the argument and result conversions required by the
-functional interface. A void target discards a returned value.
+functional interface. A void target discards a returned value. A reference to a
+method inherited through a secondary bound can require a receiver cast. Adapter
+selection compares the erased receiver and parameter types. A qualified `super`
+reference in a constructor prologue can capture the enclosing instance from a
+constructor parameter before the field is initialized.
 
 When a single functional argument determines a method's result variable, its
 inferred result contributes to both the lambda implementation signature and the
@@ -717,8 +736,17 @@ constant before loading it at its yield site.
 A multi-catch variable retains the interfaces shared by all alternatives along
 with their common superclass.
 
-Inference for generic throws clauses is incomplete when several functional
-arguments constrain the same type variables.
+A checked exception thrown by a lambda or exact method reference can constrain
+the parameter of another functional argument. For example, a task that throws
+`IOException` can fix the input of a following handler to `IOException`. An
+exact reference supplies its throws clause in either argument order. When the
+handler comes first and the task is a lambda, the handler's descriptor can be
+fixed before the compiler analyzes the task body. This can change the classfile.
+
+When several inherited methods supply one functional descriptor, the compiler
+intersects their declared throws clauses. It checks the synthetic implementation
+against each substituted method after choosing the target. An override that
+requires an unchecked conversion can produce notes at that point.
 
 Records support implicit, compact and explicit canonical constructors. Other
 constructors must delegate. A component type can refer to a nested type declared
@@ -754,7 +782,11 @@ the first arm's locals. The slots are keyed by declaration so that disjoint arms
 can reuse a name. A binding that survives the statement takes a slot outside the
 other bindings. A boolean expression wraps declarations around each other, so
 the last binding takes the first slot. Boolean and conditional expressions
-release their temporary bindings when the result is on the stack.
+release their temporary bindings when the result is on the stack. The same
+binding context determines the order of slots for patterns in loops and nested
+switches. A switch in an enclosing expression can reserve bindings before its
+selector and restart index. In a record pattern, sibling component bindings
+precede the nested tests.
 
 In an assignment, each arm of a switch expression receives the target type, so
 it can yield a lambda or a method reference. A standalone switch expression

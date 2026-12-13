@@ -31,6 +31,7 @@ use super::Functional;
 use crate::{
     Node, Required, Result,
     body::Body,
+    diagnostic::{self, Detail},
     error,
     expression::functional_operand,
     item,
@@ -40,22 +41,127 @@ use crate::{
     validate::{erased_parameters, same_parameters},
 };
 use jolt_classfile::{Kind, TypeTarget, access};
+use jolt_classpath::Member;
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
 use std::collections::HashSet;
 
+/// A generic descriptor can merge several inherited throws clauses.
+/// Retain the declarations through overload resolution, once per target.
+pub(super) struct MergedThrows {
+    declaration: Ty,
+    contracts: Vec<(String, Member)>,
+}
+
+impl MergedThrows {
+    /// Types.mergeDescriptors substitutes the target in the parameters
+    /// and result, but retains the throws intersection of the declaration.
+    fn declared(
+        &self,
+        symbols: &mut Symbols<'_>,
+        budget: &mut usize,
+        at: Node<'_>,
+    ) -> Result<Vec<Ty>> {
+        let mut contracts = self.contracts.iter();
+        let (owner, method) = contracts.next().at(at)?;
+        let mut thrown = symbols.member_exceptions(&self.declaration, owner, method, at)?;
+        for (owner, method) in contracts {
+            if thrown.is_empty() {
+                break;
+            }
+            let allowed = symbols.member_exceptions(&self.declaration, owner, method, at)?;
+            thrown = symbols.intersect_throws(&thrown, &allowed, budget, at)?;
+        }
+        Ok(thrown)
+    }
+}
+
+/// The final coercions depend on the expected type, which a method
+/// reference obtains only after selecting the declaration to invoke.
+pub(super) struct IntersectionCast<'s> {
+    pub(super) target: Ty,
+    erased: Ty,
+    syntax: Vec<j::Type<'s>>,
+    at: Node<'s>,
+}
+
 impl<'s> Body<'s, '_, '_> {
-    pub(crate) fn intersection_cast(
+    /// Attr.setFunctionalInfo checks the synthetic implementation only
+    /// after overload selection. Probing a candidate cannot issue lints.
+    pub(super) fn functional_descriptor(
         &mut self,
-        types: j::IntersectionType<'s>,
-        mut operand: j::Expression<'s>,
-        at: Node<'s>,
-    ) -> Result<Ty> {
-        let mut syntax = vec![types.first_type().at(at)?];
-        syntax.extend(types.remaining_types().at(at)?.elements().filter_map(item));
+        target: &Ty,
+        at: Node<'_>,
+    ) -> Result<Functional> {
+        let mut sam = self.symbols.functional(target, at)?;
+        let Some(merged) = sam.merged.take() else {
+            return Ok(sam);
+        };
+        let mut budget = 4096;
+        sam.throws = merged.declared(self.symbols, &mut budget, at)?;
+        if !sam.throws.iter().any(|ty| matches!(ty, Ty::Variable(..))) {
+            return Ok(sam);
+        }
+        for (owner, method) in merged.contracts {
+            let allowed = self
+                .symbols
+                .member_exceptions(target, &owner, &method, at)?;
+            budget = budget
+                .checked_sub(sam.throws.len().saturating_mul(allowed.len()))
+                .ok_or_else(|| unsupported(at, "complex inherited throws clause"))?;
+            for exception in &sam.throws {
+                let Ty::Variable(name, _) = exception else {
+                    continue;
+                };
+                if self.unchecked(exception, at)? {
+                    continue;
+                }
+                // Check.checkOverride tests the erased inherited clause
+                // first. A target's type variable is distinct from the
+                // interface declaration's variable even if named alike.
+                let mut erased = false;
+                let mut proper = false;
+                for ty in &allowed {
+                    let upper = Ty::Class(ty.class_name().at(at)?.to_owned());
+                    if self.symbols.assignable(exception, &upper, at)? {
+                        erased = true;
+                        proper |= !matches!(ty, Ty::Variable(..));
+                    }
+                }
+                if !erased {
+                    let implementation = diagnostic::append_parameters(
+                        sam.method.name.clone(),
+                        &sam.method,
+                        sam.parameters.iter(),
+                    );
+                    let (method, owner) =
+                        diagnostic::symbol::member_symbol(&owner, &method, at, self.symbols);
+                    return Err(error(
+                        at,
+                        format!("functional implementation cannot throw {name}"),
+                    )
+                    .with_detail(Detail::FunctionalOverrideThrows(
+                        diagnostic::FunctionalOverrideThrows {
+                            implementation,
+                            host: self.symbols.nest_host(&self.class.name).replace('/', "."),
+                            method,
+                            owner,
+                            exception: name.clone(),
+                        },
+                    )));
+                }
+                if !proper {
+                    diagnostic::lint::unchecked(self.class, self.symbols, at, &self.locals);
+                }
+            }
+        }
+        Ok(sam)
+    }
+
+    fn cast_bounds(&mut self, syntax: &[j::Type<'s>]) -> Result<Vec<Ty>> {
         let mut bounds = Vec::with_capacity(syntax.len());
         let mut seen = HashSet::new();
-        for &ty in &syntax {
+        for &ty in syntax {
             let bound = self.symbols.ty(self.class.unit, ty)?;
             let site = ty.syntax();
             let Some(name) = bound.class_name() else {
@@ -72,12 +178,32 @@ impl<'s> Body<'s, '_, '_> {
             }
             bounds.push(bound);
         }
+        Ok(bounds)
+    }
+
+    pub(crate) fn intersection_cast(
+        &mut self,
+        types: j::IntersectionType<'s>,
+        operand: j::Expression<'s>,
+        at: Node<'s>,
+    ) -> Result<Ty> {
+        let cast = self.prepare_intersection_cast(types, operand, at)?;
+        self.finish_intersection_cast(cast, None)
+    }
+
+    pub(super) fn prepare_intersection_cast(
+        &mut self,
+        types: j::IntersectionType<'s>,
+        operand: j::Expression<'s>,
+        at: Node<'s>,
+    ) -> Result<IntersectionCast<'s>> {
+        let mut syntax = vec![types.first_type().at(at)?];
+        syntax.extend(types.remaining_types().at(at)?.elements().filter_map(item));
+        let bounds = self.cast_bounds(&syntax)?;
         let target = self.symbols.intersection(bounds.clone());
-        while let j::Expression::ParenthesizedExpression(p) = operand {
-            operand = p.expression().at(at)?;
-        }
+        let operand = crate::operators::unparenthesized(operand)?;
         let functional = functional_operand(operand);
-        let mut erased = if functional {
+        let erased = if functional {
             if matches!(
                 operand,
                 j::Expression::ConditionalExpression(_) | j::Expression::SwitchExpression(_)
@@ -102,6 +228,17 @@ impl<'s> Body<'s, '_, '_> {
                 self.check_catch_cast(operand, bound, at)?;
                 if source.kind() == Kind::Ref {
                     self.symbols.check_cast(&source, bound, at)?;
+                    if from != Ty::Null
+                        && !bound.reifiable()
+                        && !self.symbols.checked_test(&source, bound, at)?
+                    {
+                        crate::diagnostic::lint::unchecked(
+                            self.class,
+                            self.symbols,
+                            at,
+                            &self.locals,
+                        );
+                    }
                 } else if !self.symbols.convertible(&source, bound, at)? {
                     return Err(error(at, format!("invalid cast from {from} to {bound}")));
                 }
@@ -111,10 +248,33 @@ impl<'s> Body<'s, '_, '_> {
             // tests the reference casts against that class.
             from.wrapper().map_or(from, |name| Ty::Class(name.into()))
         };
-        // TransTypes.visitTypeCast coerces successive components, starting
-        // with the erased descriptor owner for a functional expression.
+        Ok(IntersectionCast {
+            target,
+            erased,
+            syntax,
+            at,
+        })
+    }
+
+    pub(super) fn finish_intersection_cast(
+        &mut self,
+        cast: IntersectionCast<'s>,
+        expected: Option<&str>,
+    ) -> Result<Ty> {
+        let IntersectionCast {
+            target,
+            mut erased,
+            syntax,
+            at,
+        } = cast;
+        // TransTypes.visitTypeCast leaves the target component to the
+        // final coercion, after checking the first bound.
+        let bounds = self.symbols.intersection_bounds(&target).at(at)?;
         for bound in &bounds[1..] {
             let name = bound.class_name().at(at)?;
+            if expected == Some(name) {
+                continue;
+            }
             let next = Ty::Class(name.to_owned());
             if !self.symbols.assignable(&erased, &next, at)? {
                 self.code.checkcast(name);
@@ -167,12 +327,27 @@ impl Symbols<'_> {
         // The notional interface must be functional before its own
         // parameters are instantiated (JLS §9.8). Two unrelated methods
         // cannot become one solely through the written type arguments.
+        let mut merged = None;
         if bounds.iter().any(|t| !t.arguments().is_empty()) {
             let declarations = bounds
                 .iter()
                 .map(|ty| Ok(self.implicit_type(ty.class_name().at(at)?)))
                 .collect::<Result<Vec<_>>>()?;
-            self.intersection_contracts(declarations, true, at)?;
+            let contracts = self.intersection_contracts(declarations, true, at)?;
+            if let [target] = bounds
+                && contracts.len() > 1
+                && contracts
+                    .iter()
+                    .any(|(_, m)| m.signature.as_deref().is_some_and(|s| s.contains("^T")))
+            {
+                let declaration = self.implicit_type(target.class_name().at(at)?);
+                if !declaration.arguments().is_empty() {
+                    merged = Some(Box::new(MergedThrows {
+                        declaration,
+                        contracts,
+                    }));
+                }
+            }
         }
         let methods = self.intersection_contracts(bounds.to_vec(), true, at)?;
         let mut selected: Option<Functional> = None;
@@ -221,6 +396,7 @@ impl Symbols<'_> {
         }
         interfaces.retain(|name| *name != sam.interface);
         sam.markers = interfaces;
+        sam.merged = merged;
         let mut seen = HashSet::new();
         seen.insert(sam.method.descriptor.clone());
         sam.bridges = descriptors

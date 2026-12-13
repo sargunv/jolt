@@ -28,7 +28,7 @@
 //! Method and constructor references (JLS §15.13). Resolve against the
 //! source-level functional type before choosing a JVM method handle.
 //! Capture bound receivers once, including the eager null check.
-use super::Functional;
+use super::{Functional, intersection::IntersectionCast};
 use crate::{
     Node, Required, Result,
     body::Body,
@@ -52,7 +52,17 @@ enum Binding {
     Secondary,
     Bound,
     Super,
+    QualifiedSuper,
     InterfaceSuper,
+}
+
+impl Binding {
+    fn super_dispatch(self) -> bool {
+        matches!(
+            self,
+            Self::Super | Self::QualifiedSuper | Self::InterfaceSuper
+        )
+    }
 }
 
 // Direct handles need no method. Converted references have a lambda
@@ -72,6 +82,10 @@ struct Reference {
     captures: String,
     result: Ty,
     thrown: Vec<Ty>,
+}
+
+fn captured_owner(captures: &str) -> Option<&str> {
+    captures.strip_prefix('L')?.strip_suffix(';')
 }
 
 struct ReferenceSite<'a> {
@@ -118,7 +132,7 @@ impl ReferenceSite<'_> {
             Some(symbols.bound_arguments(unit, name, at)?)
         } else if unbound && symbols.raw_receiver(owner, receiver.arguments(), at)? {
             Some(symbols.supertype_arguments(&sam.parameters[0], owner, at)?)
-        } else if matches!(binding, Binding::Super | Binding::InterfaceSuper) {
+        } else if binding.super_dispatch() {
             Some(symbols.supertype_arguments(&symbols.implicit_type(caller), owner, at)?)
         } else {
             None
@@ -245,7 +259,7 @@ impl<'s> Body<'s, '_, '_> {
         let at = expr.syntax();
         self.symbols
             .check_reference_access(self.class.unit, target, at)?;
-        let mut sam = self.symbols.functional(target, at)?;
+        let mut sam = self.functional_descriptor(target, at)?;
         let token = expr.target().at(at)?;
         let new = token.kind() == K::NewKw.to_raw();
         let name = if new {
@@ -263,13 +277,8 @@ impl<'s> Body<'s, '_, '_> {
         if !annotated_type {
             self.annotate_invocation(expr.target_type_arguments())?;
         }
-        let (mut ty, mut binding) = self.reference_receiver(expr, new)?;
-        let constant = if binding == Binding::Bound {
-            let value = j::Expression::cast(expr.receiver().at(at)?.syntax()).at(at)?;
-            self.bound_receiver(value, &ty)?
-        } else {
-            None
-        };
+        let mut cast = None;
+        let (ty, binding) = self.reference_receiver(expr, new, &mut cast)?;
         if annotated_type {
             let owner = if binding == Binding::Type {
                 ty.class_name()
@@ -279,13 +288,18 @@ impl<'s> Body<'s, '_, '_> {
             self.annotate_reference(expr, new, owner)?;
             self.annotate_invocation(expr.target_type_arguments())?;
         }
-        self.reference_bounds(&mut ty, &mut binding, &sam, name, at)?;
-        let reference = if let Ty::Array(component) = &ty
+        let mut reference = if let Ty::Array(component) = &ty
             && (new || name == "clone")
         {
             self.array_reference(&ty, component, binding, name, &sam, at)?
         } else {
             self.reference_target(&ty, binding, name, &explicit, &sam, at)?
+        };
+        let constant = if binding == Binding::Bound {
+            let value = j::Expression::cast(expr.receiver().at(at)?.syntax()).at(at)?;
+            self.bound_receiver(value, &ty, cast, &mut reference)?
+        } else {
+            None
         };
         let Reference {
             implementation,
@@ -351,13 +365,13 @@ impl<'s> Body<'s, '_, '_> {
     /// element captured from `? extends T` where `T extends Base & I`.
     fn reference_bounds(
         &mut self,
-        ty: &mut Ty,
+        ty: &Ty,
         binding: &mut Binding,
         sam: &Functional,
         name: &str,
         at: Node<'_>,
-    ) -> Result<()> {
-        if let Ty::Variable(var, erasure) = &*ty
+    ) -> Result<Option<Ty>> {
+        if let Ty::Variable(var, erasure) = ty
             && let crate::generics::MethodBound::Secondary(bound) =
                 self.symbols
                     .method_bound(self.class.unit, var, erasure, name, at)?
@@ -371,21 +385,36 @@ impl<'s> Body<'s, '_, '_> {
                     return Err(error(at, "incompatible method reference receiver"));
                 }
                 *binding = Binding::Secondary;
-            } else {
-                self.code.checkcast(bound.class_name().at(at)?);
             }
-            *ty = bound;
+            return Ok(Some(bound));
         } else if *binding == Binding::Type
             && name != "<init>"
             && let Some(first @ Ty::Variable(..)) = sam.parameters.first()
         {
+            // The first descriptor parameter is the receiver for an
+            // unbound invocation. Capture, inferred intersection and
+            // dependent variable bounds all participate in that lookup.
             let bounds = self.symbols.read_bounds(first);
             let source = bounds.as_deref().and_then(|b| b.first()).unwrap_or(first);
-            if self.secondary_assignment(source, ty, at)? {
-                *binding = Binding::Secondary;
+            // TransTypes.visitSelect tests erased receiver types.
+            // T::method on its own primary bound needs no adapter.
+            if !self
+                .symbols
+                .assignable(&first.erasure(), &ty.erasure(), at)?
+            {
+                if self.symbols.assignable(first, ty, at)? {
+                    *binding = Binding::Secondary;
+                } else if let Ty::Variable(var, _) = source {
+                    for bound in self.symbols.secondary_bounds(self.class.unit, var, at)? {
+                        if self.symbols.assignable(&bound, ty, at)? {
+                            *binding = Binding::Secondary;
+                            break;
+                        }
+                    }
+                }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     pub(super) fn reference_variable(&mut self, node: Node<'s>) -> Result<Option<Ty>> {
@@ -410,7 +439,32 @@ impl<'s> Body<'s, '_, '_> {
         &mut self,
         value: j::Expression<'s>,
         ty: &Ty,
+        cast: Option<IntersectionCast<'s>>,
+        reference: &mut Reference,
     ) -> Result<Option<jolt_classfile::Constant>> {
+        let at = value.syntax();
+        // TransTypes.visitReference uses the declaring class for a
+        // compound receiver. A converted reference captures the original
+        // erasure in a local and selects the method inside its adapter.
+        let owner = match &reference.implementation {
+            Link::Direct(handle)
+                if matches!(ty, Ty::Variable(..))
+                    && !self
+                        .symbols
+                        .hierarchy(ty.class_name().at(at)?, at, |c| c.name == handle.owner)? =>
+            {
+                reference.captures = format!("L{};", handle.owner);
+                Some(handle.owner.as_str())
+            }
+            Link::Adapter { .. } if matches!(ty, Ty::Variable(..)) => ty.class_name(),
+            _ => None,
+        };
+        if let Some(cast) = cast {
+            self.finish_intersection_cast(cast, owner)?;
+        }
+        if let Some(owner) = owner {
+            self.code.checkcast(owner);
+        }
         if !crate::inner::needs_null_check(value, ty, &self.class.name) {
             return Ok(None);
         }
@@ -431,6 +485,7 @@ impl<'s> Body<'s, '_, '_> {
         &mut self,
         expr: j::MethodReferenceExpression<'s>,
         new: bool,
+        pending: &mut Option<IntersectionCast<'s>>,
     ) -> Result<(Ty, Binding)> {
         let at = expr.syntax();
         let node = expr.receiver().at(at)?.syntax();
@@ -438,6 +493,16 @@ impl<'s> Body<'s, '_, '_> {
             return Ok((self.symbols.ty(self.class.unit, ty)?, Binding::Type));
         }
         let value = j::Expression::cast(node).at(at)?;
+        if !new
+            && let j::Expression::CastExpression(cast) = crate::operators::unparenthesized(value)?
+            && let Some(j::Type::IntersectionType(bounds)) = cast.r#type()
+        {
+            let cast =
+                self.prepare_intersection_cast(bounds, cast.expression().at(at)?, cast.syntax())?;
+            let ty = cast.target.clone();
+            *pending = Some(cast);
+            return Ok((ty, Binding::Bound));
+        }
         if let Some(ty) = self.reference_variable(node)? {
             if new {
                 return Err(error(at, "cannot instantiate a type variable"));
@@ -482,7 +547,9 @@ impl<'s> Body<'s, '_, '_> {
                 self.load_this(at)?;
                 Ok((self.this_type(&self.class.name), Binding::Super))
             }
-            Receiver::OuterSuper { outer, .. } => Ok((self.this_type(&outer), Binding::Super)),
+            Receiver::OuterSuper { outer, .. } => {
+                Ok((self.this_type(&outer), Binding::QualifiedSuper))
+            }
             Receiver::InterfaceSuper(owner) => Ok((Ty::Class(owner), Binding::InterfaceSuper)),
             _ => Err(unsupported(at, "method reference receiver")),
         }
@@ -514,9 +581,7 @@ impl<'s> Body<'s, '_, '_> {
         // MemberReferenceToLambda creates a new-expression inside the
         // adapter. Capture the lexical receiver, even for a sibling type.
         // A constructor instead has the hidden enclosing parameter.
-        let constructor = self.method.member.name == "<init>" && self.initializing.is_none();
-        if !constructor
-            && !self.early_receiver()
+        if self.enclosing_parameter().is_none()
             && self.symbols.get(owner, at)?.enclosing_class.is_some()
         {
             self.load_this(at)?;
@@ -536,8 +601,12 @@ impl<'s> Body<'s, '_, '_> {
         sam: &Functional,
         at: Node<'_>,
     ) -> Result<Reference> {
+        let mut binding = binding;
+        let original = receiver;
+        let bound = self.reference_bounds(receiver, &mut binding, sam, name, at)?;
+        let receiver = bound.as_ref().unwrap_or(receiver);
         let parent;
-        let (caller, receiver) = if binding == Binding::Super {
+        let (caller, receiver) = if matches!(binding, Binding::Super | Binding::QualifiedSuper) {
             let caller = receiver.class_name().at(at)?;
             parent = Ty::Class(self.symbols.source[caller].super_name.clone().at(at)?);
             (caller, &parent)
@@ -557,8 +626,10 @@ impl<'s> Body<'s, '_, '_> {
         } else {
             match binding {
                 Binding::Type | Binding::Secondary => String::new(),
-                Binding::Bound => receiver.descriptor(),
-                Binding::Super | Binding::InterfaceSuper => format!("L{caller};"),
+                Binding::Bound => original.descriptor(),
+                Binding::Super | Binding::QualifiedSuper | Binding::InterfaceSuper => {
+                    format!("L{caller};")
+                }
             }
         };
         let site = ReferenceSite {
@@ -587,6 +658,11 @@ impl<'s> Body<'s, '_, '_> {
             );
         }
         self.deprecated_member(&call.method, at);
+        // Attr.checkMethod issues unchecked invocation diagnostics only
+        // for the selected referent, after its receiver is specialized.
+        if call.unchecked {
+            crate::diagnostic::lint::unchecked(self.class, self.symbols, at, &self.locals);
+        }
         let thrown = self.symbols.effective_throws(
             receiver,
             &call.method.owner,
@@ -596,6 +672,10 @@ impl<'s> Body<'s, '_, '_> {
         )?;
         let result = call.ret.clone();
         let implementation = self.link_reference(owner, binding, call, &captures, sam, at)?;
+        if binding == Binding::QualifiedSuper {
+            let instance = matches!(implementation, Link::Adapter { instance: true, .. });
+            captures = format!("L{};", self.super_capture(instance, at)?);
+        }
         if new && self.symbols.local_types.is_capturing(owner) {
             self.pass_captures(owner, at)?;
             for capture in &*self.symbols.local_types.get(owner).at(at)?.captures {
@@ -643,7 +723,7 @@ impl<'s> Body<'s, '_, '_> {
         }
         let kind = if resolved.member.name == "<init>" {
             Invoke::Special
-        } else if matches!(binding, Binding::Super | Binding::InterfaceSuper) {
+        } else if binding.super_dispatch() {
             if resolved.member.access & access::ABSTRACT != 0 {
                 return Err(error(at, "cannot invoke abstract method through super"));
             }
@@ -663,10 +743,8 @@ impl<'s> Body<'s, '_, '_> {
                 && (!captures.is_empty() || self.symbols.local_types.get(owner).is_some())
             || self.intersection_parameter(sam, at)?
             || call.spread.is_some()
-            || matches!(
-                binding,
-                Binding::Super | Binding::InterfaceSuper | Binding::Secondary
-            )
+            || binding.super_dispatch()
+            || binding == Binding::Secondary
         {
             return self.reference_adapter(&call, kind, captures, sam, binding, at);
         }
@@ -766,6 +844,94 @@ impl<'s> Body<'s, '_, '_> {
         })
     }
 
+    fn constructor_outer(&mut self, code: &mut Code, owner: &str, at: Node<'_>) -> Result<()> {
+        let outer = self
+            .symbols
+            .get(owner, at)?
+            .enclosing_class
+            .clone()
+            .at(at)?;
+        if let Some(receiver) = self.outer_receiver(owner, &outer, false, at)? {
+            self.symbols
+                .outer_fields(code, &self.class.name, false, &receiver, at)?;
+        }
+        Ok(())
+    }
+
+    fn super_capture(&self, instance: bool, at: Node<'_>) -> Result<&str> {
+        if instance {
+            Ok(&self.class.name)
+        } else {
+            self.symbols.source[&self.class.name]
+                .enclosing_class
+                .as_deref()
+                .at(at)
+        }
+    }
+
+    fn adapter_instance(&self, binding: Binding, constructor: bool, captures: &str) -> bool {
+        let this = captured_owner(captures) == Some(&self.class.name);
+        match binding {
+            Binding::Super | Binding::InterfaceSuper => true,
+            Binding::QualifiedSuper => this || self.enclosing_parameter().is_none(),
+            _ => constructor && this,
+        }
+    }
+
+    fn adapter_receiver(
+        &mut self,
+        code: &mut Code,
+        binding: Binding,
+        captures: &str,
+        call: &Call,
+        sam: &Functional,
+        at: Node<'_>,
+    ) -> Result<(String, bool, u16)> {
+        let target = &call.method.member;
+        let owner = &call.method.owner;
+        let constructor = target.name == "<init>";
+        let mut descriptor = String::from("(");
+        let instance = self.adapter_instance(binding, constructor, captures);
+        let mut slot = 0;
+        if !captures.is_empty() || (!constructor && target.access & access::STATIC == 0) {
+            code.load(Kind::Ref, slot);
+            if binding == Binding::QualifiedSuper {
+                if !instance {
+                    descriptor.push('L');
+                    descriptor.push_str(self.super_capture(instance, at)?);
+                    descriptor.push(';');
+                }
+                self.symbols.outer_fields(
+                    code,
+                    &self.class.name,
+                    !instance,
+                    captured_owner(captures).at(at)?,
+                    at,
+                )?;
+            } else if constructor && instance {
+                self.constructor_outer(code, owner, at)?;
+            } else if binding == Binding::Secondary {
+                // The erased SAM receiver can be unrelated to the bound
+                // that declares the method. Adapt before invokeinterface.
+                descriptor.push_str(&sam.parameters[0].descriptor());
+                code.checkcast(owner);
+            } else if captures.is_empty() {
+                descriptor.push_str(&sam.parameters.first().at(at)?.descriptor());
+            } else if !instance {
+                descriptor.push_str(captures);
+                if binding == Binding::Bound
+                    && let Some(receiver) = captured_owner(captures)
+                    && receiver != owner
+                    && !self.symbols.hierarchy(receiver, at, |c| c.name == *owner)?
+                {
+                    code.checkcast(owner);
+                }
+            }
+            slot += 1;
+        }
+        Ok((descriptor, instance, slot))
+    }
+
     // LambdaMetafactory needs direct access to the declaring class even when
     // ordinary bytecode can invoke the method via its public subclass.
     fn reference_adapter(
@@ -787,36 +953,8 @@ impl<'s> Body<'s, '_, '_> {
         }
         // The metafactory adapts SAM arguments to this flattened signature.
         // The adapter supplies the receiver and packs the trailing array.
-        let mut descriptor = String::from("(");
-        let instance = (constructor || matches!(binding, Binding::Super | Binding::InterfaceSuper))
-            && captures.strip_prefix('L').and_then(|s| s.strip_suffix(';'))
-                == Some(&self.class.name);
-        let mut slot = 0;
-        if !captures.is_empty() || (!constructor && target.access & access::STATIC == 0) {
-            code.load(Kind::Ref, slot);
-            if constructor && instance {
-                let outer = self
-                    .symbols
-                    .get(owner, at)?
-                    .enclosing_class
-                    .clone()
-                    .at(at)?;
-                if let Some(receiver) = self.outer_receiver(owner, &outer, false, at)? {
-                    self.symbols
-                        .outer_fields(&mut code, &self.class.name, false, &receiver, at)?;
-                }
-            } else if binding == Binding::Secondary {
-                // The erased SAM receiver can be unrelated to the bound
-                // that declares the method. Adapt before invokeinterface.
-                descriptor.push_str(&sam.parameters[0].descriptor());
-                code.checkcast(owner);
-            } else if captures.is_empty() {
-                descriptor.push_str(&sam.parameters.first().at(at)?.descriptor());
-            } else if !instance {
-                descriptor.push_str(captures);
-            }
-            slot += 1;
-        }
+        let (mut descriptor, instance, mut slot) =
+            self.adapter_receiver(&mut code, binding, captures, call, sam, at)?;
         // The metafactory binds a prefix, but constructors take captured
         // locals *after* source arguments. Reserve their slots here and
         // load them only after packing the arguments, including varargs.
@@ -849,9 +987,17 @@ impl<'s> Body<'s, '_, '_> {
             let source = sam.parameters.get(i + offset).at(at)?;
             let dest = erased.get(i).at(at)?;
             load(source, &mut code);
+            // MemberReferenceToLambda.expressionNew sets the erased
+            // constructor type. For calls, visitApply instead translates
+            // against the instantiated referent's parameter types.
+            let parameter = if constructor {
+                dest
+            } else {
+                call.params.get(i).at(at)?
+            };
             if matches!(source, Ty::Variable(..))
                 && dest.kind() == Kind::Ref
-                && let Some(name) = self.coercion(source, &source.erasure(), dest, at)?
+                && let Some(name) = self.coercion(source, &source.erasure(), parameter, at)?
             {
                 code.checkcast(&name);
             }
@@ -894,9 +1040,8 @@ impl<'s> Body<'s, '_, '_> {
     ) -> Result<()> {
         let target = &call.method.member;
         let owner = &call.method.owner;
-        if binding == Binding::Super
-            && let Some(outer) = captures.strip_prefix('L').and_then(|s| s.strip_suffix(';'))
-            && outer != self.class.name
+        if binding == Binding::QualifiedSuper
+            && let Some(outer) = captured_owner(captures)
         {
             self.symbols.access_outer(
                 outer,

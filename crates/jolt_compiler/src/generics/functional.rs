@@ -375,18 +375,56 @@ impl Symbols<'_> {
         Some(params)
     }
 
-    /// A method type variable with only Object as an upper bound
-    /// can take any reference target during applicability checking.
-    pub(crate) fn free_result(sig: &str) -> bool {
-        let Some((_, result)) = sig.split_once(')') else {
-            return false;
+    /// Keep a single free result variable open when examining the
+    /// arguments of a nested invocation (JLS §18.5.2.1).
+    pub(crate) fn free_inputs(sig: &str) -> Option<Vec<Ty>> {
+        let mut reader = Signature::new(sig);
+        let vars = reader.declarations()?;
+        let [(name, bounds)] = vars.as_slice() else {
+            return None;
         };
-        let Some((var, _)) = result.strip_prefix('T').and_then(|s| s.split_once(';')) else {
-            return false;
+        if !matches!(bounds.as_slice(), [Ty::Class(n)] if n == "java/lang/Object")
+            || !reader.eat('(')
+        {
+            return None;
+        }
+        reader.open_variables(&vars, |_| true);
+        let inputs = reader.inputs(ReadMode::Infer)?;
+        let result = reader.rest.strip_prefix('T')?.split_once(';')?.0;
+        (result == *name).then_some(inputs)
+    }
+
+    /// A diamond with no constructor constraints can propagate its
+    /// declaration bounds to the enclosing inference context. Only do
+    /// this for a variable projected unchanged through the supertype.
+    pub(crate) fn projected_bounds(
+        &mut self,
+        owner: &str,
+        formal: &Ty,
+        at: Node<'_>,
+    ) -> Result<Option<Vec<Ty>>> {
+        let [Ty::Variable(..)] = formal.arguments() else {
+            return Ok(None);
         };
-        Signature::new(sig).declarations().is_some_and(|vars| {
-            matches!(vars.as_slice(), [(name, bounds)] if *name == var && matches!(bounds.as_slice(), [Ty::Class(n)] if n == "java/lang/Object"))
-        })
+        let declaration = self.generic_declaration(owner, at)?;
+        let projected = self.supertype_arguments(&declaration, formal.class_name().at(at)?, at)?;
+        let [arg] = projected.as_slice() else {
+            return Ok(None);
+        };
+        let Some(index) = declaration.arguments().iter().position(|v| v == arg) else {
+            return Ok(None);
+        };
+        let sig = self.get(owner, at)?.signature.as_deref().at(at)?;
+        let mut bounds = Signature::new(sig)
+            .declarations()
+            .at(at)?
+            .swap_remove(index)
+            .1;
+        if !bounds.iter().all(|b| matches!(b, Ty::Class(_))) {
+            return Ok(None);
+        }
+        bounds.retain(|b| b.class_name() != Some("java/lang/Object"));
+        Ok(Some(bounds))
     }
 
     /// A single method variable occurs as the sole invariant type argument

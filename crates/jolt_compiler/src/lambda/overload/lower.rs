@@ -52,6 +52,7 @@ struct Bounds {
     ordinary: Vec<usize>,
     projected: Vec<(usize, usize)>,
     producers: Vec<Producer>,
+    thrown: Vec<(usize, usize)>,
     inputs: Vec<(usize, usize)>,
     dependent: bool,
     dependencies: Vec<String>,
@@ -131,8 +132,13 @@ impl<'s> Body<'s, '_, '_> {
         let groups = self.symbols.result_groups(&formals, expressions, at);
         'group: for (name, group) in &groups {
             let count = group.ordinary.len() + group.producers.len() + group.projected.len();
-            if count == 0
-                || group.dependent && group.cyclic(name, &groups)
+            if count == 0 {
+                if !equalities.contains_key(name) {
+                    self.shared_throws(choice, name, group, expressions, shapes, at)?;
+                }
+                continue;
+            }
+            if group.dependent && group.cyclic(name, &groups)
                 || !group.dependent
                     && (group.producers.is_empty()
                         || count < 2 && !alternatives(&expressions[group.producers[0].index]))
@@ -209,6 +215,75 @@ impl<'s> Body<'s, '_, '_> {
                 continue;
             }
             choice.bind_producers(&group.producers, &formals, name.clone(), ty);
+        }
+        Ok(())
+    }
+
+    /// Attr.checkExConstraints contributes checked exceptions as lower
+    /// bounds before Infer.InferenceStep.THROWS defaults a free variable.
+    fn shared_throws(
+        &mut self,
+        choice: &mut Choice,
+        name: &str,
+        group: &Bounds,
+        expressions: &[E<'s>],
+        shapes: &[Shape],
+        at: Node<'_>,
+    ) -> Result<()> {
+        let &[(index, slot)] = group.thrown.as_slice() else {
+            return Ok(());
+        };
+        if group.inputs.is_empty() || group.inputs.iter().any(|&(i, _)| i == index) {
+            return Ok(());
+        }
+        let Some(upper @ Ty::Class(_)) = choice.params[index].arguments().get(slot) else {
+            return Ok(());
+        };
+        if !upper.exception_bound() {
+            return Ok(());
+        }
+        // A reference contributes an upper bound, while an explicitly
+        // typed lambda parameter fixes the variable by equality.
+        if let Some(binding) = choice.inputs.get(name)
+            && (binding != upper
+                || group
+                    .inputs
+                    .iter()
+                    .any(|&(i, _)| !matches!(expressions[i], E::MethodReferenceExpression(_))))
+        {
+            return Ok(());
+        }
+        let provisional = Ty::Extends(Box::new(upper.clone()));
+        if group.inputs.iter().all(|&(i, _)| i > index) {
+            // The ordered solver can attribute the producer first.
+            choice.inputs.remove(name);
+            if let Ty::Applied(_, args) = &mut choice.params[index] {
+                args[slot] = provisional;
+            }
+        } else if let E::MethodReferenceExpression(_) = expressions[index] {
+            // An earlier input is stuck. Reduce an exact reference's
+            // throws constraint without evaluating its receiver.
+            let probed;
+            let shape = if let Some(shape) = shapes.get(index) {
+                shape
+            } else {
+                probed = self.argument_shape(expressions[index], &[])?;
+                &probed
+            };
+            let mut target = choice.params[index].clone();
+            if let Some(thrown) = shape.reference_throws()
+                && let Ty::Applied(_, args) = &mut target
+            {
+                args[slot] = provisional;
+                let sam = self.symbols.functional(&target, at)?;
+                let mut refined = None;
+                if let Some((_, _, ty)) =
+                    self.refine_throws(&target, &sam, &thrown, &mut refined, at)?
+                    && self.symbols.assignable(ty, upper, at)?
+                {
+                    choice.inputs.insert(name.to_owned(), ty.clone());
+                }
+            }
         }
         Ok(())
     }
@@ -427,6 +502,18 @@ impl Symbols<'_> {
                 let Ok(sam) = self.functional(formal, at) else {
                     continue;
                 };
+                for thrown in &sam.throws {
+                    if let Ty::Variable(name, _) = thrown
+                        && thrown.exception_bound()
+                        && let Some(slot) = formal.arguments().iter().position(|arg| arg == thrown)
+                    {
+                        groups
+                            .entry(name.clone())
+                            .or_default()
+                            .thrown
+                            .push((i, slot));
+                    }
+                }
                 for (slot, input) in sam.parameters.iter().enumerate() {
                     if let Ty::Variable(name, _) = input {
                         let group = groups.entry(name.clone()).or_default();

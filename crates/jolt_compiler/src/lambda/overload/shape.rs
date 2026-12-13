@@ -52,37 +52,6 @@ enum CallMode<'a> {
     LambdaResult,
 }
 
-/// Implicitly typed lambdas are not pertinent to applicability
-/// (JLS §15.12.2.2). An explicit type witness fixes the result.
-fn implicit_operands(
-    call: j::MethodInvocationExpression<'_>,
-    args: Option<j::ArgumentList<'_>>,
-) -> bool {
-    let inferred = match call.form() {
-        Some(j::MethodInvocationFormSyntax::QualifiedMethodInvocation(q)) => {
-            q.type_arguments().is_none()
-        }
-        Some(j::MethodInvocationFormSyntax::UnqualifiedMethodInvocation(u)) => {
-            u.type_arguments().is_none()
-        }
-        _ => false,
-    };
-    inferred
-        && args
-            .and_then(j::ArgumentList::arguments)
-            .is_some_and(|list| {
-                list.elements().filter_map(item).all(|e| {
-                    let E::LambdaExpression(l) = e else {
-                        return false;
-                    };
-                    l.parameters().is_some_and(|params| {
-                        let mut params = params.elements().filter_map(item).peekable();
-                        params.peek().is_some() && params.all(|p| p.r#type().is_none())
-                    })
-                })
-            })
-}
-
 pub(super) enum Shape {
     Argument(Option<Ty>),
     Lambda {
@@ -104,6 +73,7 @@ pub(super) struct Prototype {
     result: Ty,
     varargs: bool,
     inexact: bool,
+    throws: Option<Vec<String>>,
 }
 
 impl Shape {
@@ -163,6 +133,19 @@ impl Shape {
             }
             _ => None,
         }
+    }
+
+    /// Exact references can contribute exception constraints before
+    /// their target is instantiated (§18.2.5).
+    pub(super) fn reference_throws(&self) -> Option<Vec<Ty>> {
+        let Self::Reference(methods) = self else {
+            return None;
+        };
+        if !self.exact() {
+            return None;
+        }
+        let types = methods[0].throws.as_ref()?;
+        Some(types.iter().cloned().map(Ty::Class).collect())
     }
 
     pub(super) fn exact(&self) -> bool {
@@ -342,7 +325,7 @@ impl Shape {
 }
 
 impl<'s> Body<'s, '_, '_> {
-    pub(in crate::lambda) fn ordinary_bound(&mut self, expr: E<'s>) -> Result<Option<Ty>> {
+    pub(crate) fn ordinary_bound(&mut self, expr: E<'s>) -> Result<Option<Ty>> {
         Ok(match self.standalone(expr, &[])? {
             None | Some(Ty::Null | Ty::Void) => None,
             Some(ty) => Some(match ty.wrapper() {
@@ -798,6 +781,7 @@ impl<'s> Body<'s, '_, '_> {
                 result: ty,
                 varargs: false,
                 inexact: false,
+                throws: Some(vec![]),
             }]));
         }
         let owner = ty.class_name().at(at)?.to_owned();
@@ -846,6 +830,15 @@ impl<'s> Body<'s, '_, '_> {
                 result,
                 varargs: m.member.access & access::VARARGS != 0,
                 inexact,
+                // An abstract member may require intersecting inherited
+                // throws clauses. A generic throws clause needs substitution.
+                throws: (m.member.access & access::ABSTRACT == 0
+                    && !m
+                        .member
+                        .signature
+                        .as_deref()
+                        .is_some_and(|s| s.contains("^T")))
+                .then_some(m.member.exceptions),
             });
         }
         if methods.is_empty() {
@@ -1050,6 +1043,60 @@ impl<'s> Body<'s, '_, '_> {
         })
     }
 
+    /// Collect upper bounds when applicability leaves the result open.
+    /// Implicit lambda bodies are checked later (§15.12.2.2), null adds
+    /// no bound, and nested constructor variables can remain free.
+    fn open_result_bounds(
+        &mut self,
+        sig: &str,
+        args: Option<j::ArgumentList<'s>>,
+    ) -> Result<Option<Vec<Ty>>> {
+        let Some(inputs) = Symbols::free_inputs(sig) else {
+            return Ok(None);
+        };
+        let Some(list) = args.and_then(j::ArgumentList::arguments) else {
+            return Ok(None);
+        };
+        let mut args = list.elements().filter_map(item);
+        let mut upper = Vec::new();
+        for formal in inputs {
+            let Some(mut arg) = args.next() else {
+                return Ok(None);
+            };
+            while let E::ParenthesizedExpression(p) = arg {
+                arg = p.expression().at(p.syntax())?;
+            }
+            match arg {
+                E::LambdaExpression(l)
+                    if l.parameters().is_some_and(|params| {
+                        let mut params = params.elements().filter_map(item).peekable();
+                        params.peek().is_some() && params.all(|p| p.r#type().is_none())
+                    }) => {}
+                E::LiteralExpression(l) if literals::literal(l, false)?.0 == Ty::Null => {}
+                E::ObjectCreationExpression(o)
+                    if crate::expression::uses_diamond(o)
+                        && o.qualifier().is_none()
+                        && o.arguments()
+                            .and_then(j::ArgumentList::arguments)
+                            .is_none_or(|list| list.elements().find_map(item).is_none()) =>
+                {
+                    let at = o.syntax();
+                    let ty = j::Type::cast(o.r#type().at(at)?.syntax()).at(at)?;
+                    let owner = self.symbols.ty(self.class.unit, ty)?;
+                    let Some(bounds) =
+                        self.symbols
+                            .projected_bounds(owner.class_name().at(at)?, &formal, at)?
+                    else {
+                        return Ok(None);
+                    };
+                    upper.extend(bounds);
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(args.next().is_none().then_some(upper))
+    }
+
     /// A nested invocation may have a fixed result class, or it may
     /// need the enclosing overload's target before its result is known.
     pub(crate) fn argument_result(
@@ -1071,7 +1118,7 @@ impl<'s> Body<'s, '_, '_> {
         mode: CallMode<'_>,
     ) -> Result<CallResult> {
         let at = m.syntax();
-        let (owner, name, args) = match m.form().at(at)? {
+        let (owner, name, args, inferred) = match m.form().at(at)? {
             j::MethodInvocationFormSyntax::QualifiedMethodInvocation(q) => {
                 let owner = if let CallMode::Argument(Some(ty)) = mode {
                     ty.clone()
@@ -1082,12 +1129,18 @@ impl<'s> Body<'s, '_, '_> {
                 } else {
                     return Ok(CallResult::Unknown);
                 };
-                (owner, q.name().at(at)?.element(), q.arguments())
+                (
+                    owner,
+                    q.name().at(at)?.element(),
+                    q.arguments(),
+                    q.type_arguments().is_none(),
+                )
             }
             j::MethodInvocationFormSyntax::UnqualifiedMethodInvocation(u) => (
                 Ty::Class(self.class.name.clone()),
                 u.name().at(at)?.element(),
                 u.arguments(),
+                u.type_arguments().is_none(),
             ),
             j::MethodInvocationFormSyntax::Bogus(_) => return Ok(CallResult::Unknown),
         };
@@ -1129,10 +1182,10 @@ impl<'s> Body<'s, '_, '_> {
                 if unique
                     && output.starts_with('T')
                     && matches!(mode, CallMode::Argument(_))
-                    && implicit_operands(m, args)
-                    && Symbols::free_result(sig)
+                    && inferred
+                    && let Some(upper) = self.open_result_bounds(sig, args)?
                 {
-                    return Ok(CallResult::Deferred);
+                    return Ok(CallResult::Deferred(upper));
                 }
                 if !(matches!(mode, CallMode::Argument(_)) && output.starts_with('L'))
                     && output.split('^').next()
