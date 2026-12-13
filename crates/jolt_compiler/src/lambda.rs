@@ -543,7 +543,7 @@ impl<'s> Body<'s, '_, '_> {
                 .enclosing_class
                 .clone()
                 .ok_or_else(|| error(at, "no enclosing instance"))?;
-            self.load_outer(&outer, at)?;
+            self.load_receiver(Some(&outer), crate::diagnostic::ReceiverUse::This, at)?;
             let descriptor = format!("L{outer};");
             method.member.access |= access::STATIC;
             method.member.descriptor.insert_str(1, &descriptor);

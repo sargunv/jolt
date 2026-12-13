@@ -33,7 +33,7 @@ use std::rc::Rc;
 use super::{Cleanup, Finalizer};
 use crate::{
     Node, Required, Result,
-    body::{Assignment, Body},
+    body::{Assignment, Body, Liveness},
     error, feature, item,
     operators::unparenthesized,
     types::Ty,
@@ -78,7 +78,8 @@ impl<'s> Body<'s, '_, '_> {
         &mut self,
         spec: j::ResourceSpecification<'s>,
         body: j::Block<'s>,
-    ) -> Result<bool> {
+        live: Liveness,
+    ) -> Result<Liveness> {
         let at = spec.syntax();
         let statement = at.parent().at(at)?;
         let exit = body.close_brace().at(at)?.text_range().start();
@@ -107,7 +108,7 @@ impl<'s> Body<'s, '_, '_> {
         for (ty, site) in close {
             self.check_close(ty, site)?;
         }
-        let falls = self.block(body)?;
+        let completion = self.block_flow(body, live)?;
         for parent in parents.into_iter().rev() {
             let Cleanup { start, kind, .. } = self.control.cleanups.pop().at(at)?;
             let Finalizer::Resource(resource) = kind else {
@@ -117,7 +118,7 @@ impl<'s> Body<'s, '_, '_> {
             let done = self.code.label();
             self.code.bind(end);
             let ranges = self.code.protected_ranges(start, end);
-            if falls {
+            if completion.completes() {
                 self.release(&resource);
                 if !ranges.is_empty() {
                     self.code.goto(done);
@@ -134,7 +135,7 @@ impl<'s> Body<'s, '_, '_> {
             self.end_region(*parent);
         }
         self.locals.truncate(keep);
-        Ok(falls)
+        Ok(completion)
     }
 
     fn open_resource(

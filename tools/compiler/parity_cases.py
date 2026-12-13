@@ -3646,7 +3646,68 @@ def pattern_ladders():
     )
 
 
+def static_types():
+    # Resolve.findType checks the first name even in a qualified selection.
+    # An inaccessible type variable still shadows a global type.
+    for name, source in (
+        ("global", "class T {} class A<T> { static T value; }"),
+        (
+            "literal",
+            "class T {} class A<T> { static Class<?> value = T.class; }",
+        ),
+        ("bound", "class A<T> { static <U extends T> U f(U x) { return x; } }"),
+        ("interface", "interface A<T> { T VALUE = null; }"),
+        ("annotation", "class A<T> { @interface Marker { T value(); } }"),
+        ("record", "class A { <T> void run() { record Item(T value) {} } }"),
+        (
+            "inherited",
+            "class Base { static class T {} } class A<T> extends Base { static T value; }",
+        ),
+        (
+            "local",
+            "class A { void run() { class B<T> { class C {} static C c; } } }",
+        ),
+        (
+            "prefix",
+            """class A<T> {
+    class Inner { static class Leaf {} }
+    static Inner.Leaf value;
+}""",
+        ),
+        (
+            "inherited-inner",
+            """class Base<T> { class Inner {} }
+class A<U> extends Base<String> { static Inner value; }""",
+        ),
+    ):
+        yield Case(
+            "static-type-" + name,
+            {"A.java": source + "\n"},
+            None,
+            "non-static.cant.be.ref",
+        )
+    # A fixed superclass supplies the enclosing arguments. A member type
+    # declared directly on A also shadows the class's type parameter.
+    yield Case(
+        "static-type-legal",
+        {
+            "A.java": """class Base<T> { class Inner {} }
+class Fixed extends Base<String> { static Inner value; }
+class A<T> {
+    static class T {}
+    static T value;
+    static Base<Integer>.Inner other;
+    static void test() { class T {} T local; }
+}
+"""
+        },
+        None,
+    )
+
+
 def parity(*, include_shared=True):
+    yield from static_types()
+    yield from receiver_lookup()
     yield from annotation_errors()
     yield from checked_exceptions()
     yield from access_errors()
@@ -6202,6 +6263,346 @@ class Flow {{
 }}
 """
         yield Case("checked-" + name, {"Flow.java": source}, None, key)
+
+
+def receiver_lookup():
+    static = "non-static.cant.be.ref"
+    early = "cant.ref.before.ctor.called"
+    for name, key, source in (
+        # A local record cannot capture its enclosing method's parameter.
+        # The inaccessible parameter still shadows the enclosing field.
+        (
+            "capture-record-shadow",
+            static,
+            """class Receiver {
+    static final int value = 7;
+    void test(int value) {
+        record Local() {
+            int read() { return value; }
+            int again() { return value; }
+        }
+    }
+}""",
+        ),
+        (
+            "capture-static-write",
+            static,
+            """class Receiver {
+    void test(int value) {
+        class Local { static void write() { value = 3; } }
+    }
+}""",
+        ),
+        (
+            "capture-static-nested",
+            static,
+            """class Receiver {
+    void test(int value) {
+        class Local {
+            static int run() {
+                class Nested { int read() { return value; } }
+                return new Nested().read();
+            }
+        }
+    }
+}""",
+        ),
+        (
+            "capture-record-component",
+            None,
+            """class Receiver {
+    void test(int value) {
+        record Local(int value) { int read() { return value; } }
+    }
+}""",
+        ),
+        (
+            "capture-static-parameter",
+            None,
+            """class Receiver {
+    void test(int value) {
+        class Local {
+            static int run(int value) {
+                class Nested { int read() { return value; } }
+                return new Nested().read();
+            }
+        }
+    }
+}""",
+        ),
+        (
+            "static-explicit",
+            static,
+            """class Receiver {
+    static Object self() { return this; }
+    static String text() { return super.toString(); }
+}""",
+        ),
+        (
+            "static-implicit",
+            static,
+            """class Receiver {
+    int value;
+    int read() { return value; }
+    static int copy = value;
+    static int sum() { return value + read(); }
+}""",
+        ),
+        (
+            "type-qualified",
+            static,
+            """class Receiver {
+    int value;
+    int add(int n) { return value + n; }
+    void update() {
+        Receiver.value = 2;
+        int copy = Receiver.value;
+        Receiver.add(copy);
+    }
+}""",
+        ),
+        # Applicability and specificity precede the static context check.
+        (
+            "static-overload",
+            static,
+            """class Receiver {
+    int pick(String value) { return 1; }
+    static int pick(Object value) { return 2; }
+    static int first() { return pick("text"); }
+    static int second() { return Receiver.pick("text"); }
+}""",
+        ),
+        (
+            "static-generic",
+            static,
+            """class Receiver {
+    @SafeVarargs final <T extends Number> T first(T... values) { return values[0]; }
+    static Long explicit() { return Receiver.<Long>first(1L); }
+    static Integer inferred() { return first(2); }
+}""",
+        ),
+        (
+            "static-type-parameter",
+            static,
+            """class Receiver<T> {
+    static T value;
+    static T copy(T source) { return source; }
+    static class Nested { T item; }
+}""",
+        ),
+        (
+            "static-enclosing",
+            static,
+            """class Receiver {
+    int value;
+    class Inner {
+        static Receiver outer() { return Receiver.this; }
+    }
+    static class Nested {
+        int read() { return value; }
+        Inner create() { return new Inner(); }
+    }
+}""",
+        ),
+        (
+            "static-lambda",
+            static,
+            """import java.util.function.IntSupplier;
+class Receiver {
+    int read() { return 1; }
+    static IntSupplier implicit() { return () -> read(); }
+    static IntSupplier explicit() { return this::read; }
+}""",
+        ),
+        (
+            "static-recovery",
+            static,
+            """class Receiver {
+    int value;
+    void read() {}
+    static void run() {
+        read();
+        missing();
+        Receiver.value = 1;
+        this.read();
+    }
+}""",
+        ),
+        (
+            "early-explicit",
+            early,
+            """class Receiver {
+    int value;
+    Receiver() {
+        Object self = this;
+        int copy = this.value;
+        super.hashCode();
+        super();
+    }
+}""",
+        ),
+        (
+            "early-implicit",
+            early,
+            """class Receiver {
+    int value;
+    int add(int n) { return value + n; }
+    Receiver() {
+        int copy = value;
+        add(1);
+        super();
+    }
+}""",
+        ),
+        (
+            "early-delegation",
+            early,
+            """class Receiver {
+    int value;
+    int read() { return value; }
+    Receiver() { this(value); }
+    Receiver(int n) { this(n, read()); }
+    Receiver(int a, int b) {}
+}""",
+        ),
+        (
+            "early-updates",
+            "cant.assign.initialized.before.ctor.called",
+            """class Receiver {
+    static class Parent { int inherited; }
+    static class Child extends Parent {
+        int initialized = 1;
+        int value;
+        Child() {
+            this.initialized = 2;
+            inherited = 3;
+            value++;
+            this.value += 4;
+            super();
+        }
+    }
+}""",
+        ),
+        (
+            "early-lambda",
+            early,
+            """class Receiver {
+    int value;
+    void run() {}
+    Receiver() {
+        Runnable write = () -> value = 1;
+        Runnable call = () -> run();
+        super();
+    }
+}""",
+        ),
+        (
+            "early-inner",
+            early,
+            """class Receiver {
+    class Inner {}
+    Receiver() {
+        Inner nested = new Inner();
+        class Local {
+            Receiver owner() { return Receiver.this; }
+        }
+        super();
+    }
+}""",
+        ),
+        (
+            "early-qualified-invocation",
+            early,
+            """class Receiver {
+    class Parent {}
+    class Child extends Parent {
+        Child() { this.super(); }
+    }
+}""",
+        ),
+        (
+            "early-inherited-writes",
+            early,
+            """class Parent { int x; }
+class Receiver extends Parent {
+    final int y = 0;
+    Receiver() {
+        this.x = 1;
+        super.x = 2;
+        Receiver.this.x = 3;
+        y = 4;
+        super();
+    }
+}""",
+        ),
+        (
+            "static-lambda-block",
+            static,
+            """class Receiver {
+    int x;
+    static Runnable f() {
+        return () -> {
+            Object self = this;
+            x++;
+        };
+    }
+}""",
+        ),
+        (
+            "interface-field",
+            "not.encl.class",
+            """interface Parent { int x = 1; }
+class Receiver implements Parent {
+    int y = Parent.super.x;
+}""",
+        ),
+        # A constructor prologue may initialize fields declared by this
+        # class, read its enclosing instance, or use a different receiver.
+        (
+            "early-assignments",
+            None,
+            """class Receiver {
+    final int value;
+    long total;
+    Receiver(int n) {
+        this.value = n;
+        total = n + 1L;
+        super();
+    }
+}""",
+        ),
+        (
+            "early-enclosing",
+            None,
+            """class Receiver {
+    int value;
+    int read() { return value; }
+    class Inner {
+        final int copy;
+        Inner(Receiver other) {
+            this.copy = Receiver.this.read() + other.value;
+            super();
+        }
+    }
+}""",
+        ),
+        (
+            "static-shadow",
+            None,
+            """class Receiver<T> {
+    T value;
+    int pick(String text) { return 1; }
+    static int pick(Object item) { return 2; }
+    static <T> int run(Receiver<T> other, T value) {
+        other.value = value;
+        return pick(value) + other.pick("text");
+    }
+}""",
+        ),
+    ):
+        yield Case(
+            "receiver-" + name, {"Receiver.java": source + "\n"}, None, key
+        )
 
 
 def extended(*, include_shared=True):

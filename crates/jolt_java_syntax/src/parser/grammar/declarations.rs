@@ -775,11 +775,13 @@ impl Parser<'_> {
         let invocation = self.start();
         let mut kind = JavaSyntaxKind::ConstructorInvocation;
 
+        // In `this.field.super()` the first keyword starts a primary.
+        // Only a keyword followed by arguments invokes the constructor.
         if self.at(JavaSyntaxKind::Lt)
             || matches!(
                 self.current(),
                 JavaSyntaxKind::ThisKw | JavaSyntaxKind::SuperKw
-            )
+            ) && self.nth(1) == JavaSyntaxKind::LParen
         {
             self.parse_optional_type_argument_list();
             if self.at(JavaSyntaxKind::ThisKw) || self.at(JavaSyntaxKind::SuperKw) {

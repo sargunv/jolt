@@ -31,7 +31,9 @@ pub(super) mod applicability;
 pub(super) mod cycles;
 pub(super) mod lint;
 mod parse;
+mod receiver;
 pub(super) use parse::syntax;
+pub(super) use receiver::{ReceiverError, ReceiverUse, missing_method, static_reference};
 mod log;
 pub(super) mod symbol;
 use super::{Error, Node, Source, capture::Context, error, item, types::Ty};
@@ -304,6 +306,10 @@ pub(super) fn incompatible(
 #[derive(Debug, Clone)]
 pub(super) enum Detail {
     Access(access::AccessError),
+    Receiver(ReceiverError),
+    Unreachable,
+    TypeVarCantBeDeref,
+    MissingMethod(receiver::MissingMethod),
     CantInheritFromSealed(String),
     IncompatibleThrownTypes(String),
     Application(applicability::Application),
@@ -610,6 +616,10 @@ impl fmt::Display for Detail {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Access(access) => access.fmt(f),
+            Self::MissingMethod(issue) => issue.fmt(f),
+            Self::Receiver(issue) => issue.fmt(f),
+            Self::TypeVarCantBeDeref => f.write_str("compiler.err.type.var.cant.be.deref"),
+            Self::Unreachable => f.write_str("compiler.err.unreachable.stmt"),
             Self::IncompatibleThrownTypes(types) => {
                 write!(f, "compiler.err.incompatible.thrown.types.in.mref: {types}")
             }

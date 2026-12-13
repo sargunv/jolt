@@ -796,14 +796,22 @@ impl Symbols<'_> {
                     name.push_str(&j::lexical_text(token));
                 }
             }
-            let binary = self
-                .resolve(unit, &name, at)?
-                .ok_or_else(|| error(at, format!("cannot resolve type {name}")))?;
-            self.record_type_use(&binary, node)?;
-            Ty::Class(binary)
+            if let Some(ty) = self.variable_type(unit, &name, node)? {
+                ty
+            } else {
+                let binary = self
+                    .resolve(unit, &name, at)?
+                    .ok_or_else(|| error(at, format!("cannot resolve type {name}")))?;
+                self.record_type_use(&binary, node)?;
+                Ty::Class(binary)
+            }
         };
         if matches!(ty, Ty::Variable(..)) {
-            return Err(error(at, "type variables have no class literal"));
+            // Attr.visitSelect rejects the leaf type of T[].class too.
+            let mut e = error(at, "type variables have no class literal")
+                .with_detail(crate::diagnostic::Detail::TypeVarCantBeDeref);
+            e.offset = literal.dot().at(at)?.text_range().start();
+            return Err(e);
         }
         if let Some(dims) = literal.dimensions() {
             ty = ty.array(dims.elements().count(), at)?;
@@ -843,7 +851,26 @@ impl Symbols<'_> {
                 "char" => Ty::Char,
                 _ => return Err(feature(at)),
             }),
-            j::Type::ClassType(c) => self.class_type(unit, c),
+            j::Type::ClassType(c) => match self.class_type(unit, c) {
+                // MemberEnter keeps attributing the remaining signature
+                // after Resolve reports an inaccessible type. A reference
+                // erasure keeps the declaration available for later lookup.
+                Err(e)
+                    if self.pending_bounds.is_some()
+                        && matches!(
+                            e.detail.as_deref(),
+                            Some(
+                                crate::diagnostic::Detail::Receiver(
+                                    crate::diagnostic::ReceiverError::Static(..)
+                                ) | crate::diagnostic::Detail::TypeVarCantBeDeref
+                            )
+                        ) =>
+                {
+                    self.log.at(unit.source, e);
+                    Ok(Ty::Class("java/lang/Object".into()))
+                }
+                result => result,
+            },
             j::Type::ArrayType(a) => {
                 let component = j::Type::cast(a.element_type().at(at)?.syntax()).at(at)?;
                 self.ty(unit, component)?
@@ -903,8 +930,8 @@ impl Symbols<'_> {
             let member = tail.split('/').next().at(at)?;
             self.variable_qualifier(unit, head, member, segments.syntax())?
         } else {
-            if args.is_none()
-                && let Some(ty) = self.variable_type(unit, &name, at)?
+            if let Some(ty) = self.variable_type(unit, &name, at)?
+                && args.is_none()
             {
                 return Ok(ty);
             }
@@ -1007,10 +1034,19 @@ impl Symbols<'_> {
                             .parent()
                             .and_then(j::TypeParameterSeparatedList::cast)
                 {
-                    return Err(error(
+                    let mut e = error(
                         at,
                         "cannot select a member of this type variable in a supertype",
-                    ));
+                    )
+                    .with_detail(crate::diagnostic::Detail::TypeVarCantBeDeref);
+                    if let Some(j::NameSyntax::QualifiedName(q)) = j::ClassTypeSegmentList::cast(at)
+                        .and_then(|parts| parts.elements().find_map(item))
+                        .and_then(j::ClassTypeSegmentNode::name)
+                        && let Some(dot) = q.first_dot()
+                    {
+                        e.offset = dot.text_range().start();
+                    }
+                    return Err(e);
                 }
                 break;
             }
@@ -1146,18 +1182,7 @@ impl Symbols<'_> {
             && !name.contains('/')
             && let Some(nested) = unit.nested(self, name, at)?
         {
-            let implicit = self.implicit_type(nested.scope);
-            if !matches!(implicit, Ty::Class(_))
-                && std::iter::successors(at.parent(), |n| n.parent())
-                    .take_while(|n| n.text_range() != nested.body)
-                    .any(crate::generics::static_boundary)
-            {
-                return Err(error(
-                    at,
-                    "inner type requires a parameterized enclosing type",
-                ));
-            }
-            qualifier = Some(implicit);
+            qualifier = Some(self.implicit_type(nested.scope));
         }
         if raw {
             return Ok(ty);
@@ -2054,6 +2079,11 @@ impl Symbols<'_> {
         invocation: Invocation<'_>,
         at: Node<'_>,
     ) -> Result<Call> {
+        if choices.is_empty() && invocation.source.is_some() && name != "<init>" {
+            return Err(crate::diagnostic::missing_method(
+                at, owner, name, invocation, self,
+            )?);
+        }
         if let [candidate] = choices
             && matches!(candidate.rejection, Some(Rejection::Access))
         {

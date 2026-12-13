@@ -46,7 +46,7 @@ use jolt_syntax::AstNode;
 
 use crate::{
     Node, Required, Result,
-    body::{Assignment, Body, Local},
+    body::{Assignment, Body, Liveness, Local},
     constants, error,
     expression::Operand,
     feature, item,
@@ -310,7 +310,11 @@ impl<'s> Body<'s, '_, '_> {
         Ok(target)
     }
 
-    pub(super) fn labeled(&mut self, stmt: j::LabeledStatement<'s>) -> Result<bool> {
+    pub(super) fn labeled(
+        &mut self,
+        stmt: j::LabeledStatement<'s>,
+        live: Liveness,
+    ) -> Result<Liveness> {
         use j::Statement as S;
         let at = stmt.syntax();
         let name = self.class.unit.text(stmt.label().at(at)?);
@@ -326,18 +330,14 @@ impl<'s> Body<'s, '_, '_> {
             body,
             S::ForStatement(_) | S::WhileStatement(_) | S::DoStatement(_)
         );
-        let falls = self.statement(body)?;
-        let state = self.leave(at, falls)?;
+        let completion = self.statement(body, live)?;
+        let state = self.leave(at, completion.completes())?;
         self.code.bind(exit);
         if let Some(breaks) = state.breaks {
-            if falls {
-                self.merge(&breaks);
-            } else {
-                self.restore(&breaks);
-            }
-            return Ok(true);
+            self.merge_assignments(&breaks, completion.completes());
+            return Ok(Liveness::Alive);
         }
-        Ok(falls)
+        Ok(completion)
     }
 
     pub(super) fn branch(
@@ -588,7 +588,7 @@ impl<'s> Body<'s, '_, '_> {
         .at(at)
     }
 
-    pub(super) fn switch_stmt(&mut self, stmt: j::SwitchStatement<'s>) -> Result<bool> {
+    pub(super) fn switch_stmt(&mut self, stmt: j::SwitchStatement<'s>) -> Result<Liveness> {
         let at = stmt.syntax();
         Ok(self
             .switch(stmt.selector().at(at)?, stmt.body().at(at)?, None, None)?
@@ -710,7 +710,7 @@ impl<'s> Body<'s, '_, '_> {
         block: j::SwitchBlock<'s>,
         result: Option<SwitchResult>,
         outcomes: Option<&mut Outcomes>,
-    ) -> Result<(bool, Option<Ty>)> {
+    ) -> Result<(Liveness, Option<Ty>)> {
         let at = block.syntax();
         let expression = result.is_some();
         let protected = expression && has_handlers(at);
@@ -785,7 +785,7 @@ impl<'s> Body<'s, '_, '_> {
         let result_slot = self.next_slot;
         let selector_locals = result_slot > switch_slot;
         let empty = entries.is_empty();
-        let falls = self.switch_entries(entries, expression, &before, exit)?;
+        let live = self.switch_entries(entries, expression, &before, exit)?;
         // Each case starts with the selector's state. Only variables with
         // open ranges in the last case can resolve a pending break here.
         let initialized = selector_locals
@@ -794,7 +794,7 @@ impl<'s> Body<'s, '_, '_> {
                 .any(|local| local.constant.is_none() && local.assigned.is_assigned());
         self.locals.truncate(locals);
         if expression {
-            if falls {
+            if live == Liveness::Alive {
                 return Err(error(at, "switch expression may complete without a value"));
             }
             let ty = self.finish_switch_value(at, exit, outcomes, result_slot)?;
@@ -805,28 +805,23 @@ impl<'s> Body<'s, '_, '_> {
             } else {
                 self.line_at(block.close_brace().at(at)?.text_range().start());
             }
-            return Ok((true, Some(ty)));
+            return Ok((Liveness::Alive, Some(ty)));
         }
         let unmatched = default.is_none().then_some(before);
-        let exits = self.switch_exits(at, exit, falls, unmatched, empty)?;
+        let completion = self.switch_exits(at, exit, live, unmatched, empty)?;
         self.end_scope_ranges(switch_slot, initialized);
-        if let Some(assigned) = exits {
-            self.restore(&assigned);
-            Ok((true, None))
-        } else {
-            Ok((false, None))
-        }
+        Ok((completion, None))
     }
 
     fn switch_exits(
         &mut self,
         at: Node<'_>,
         exit: Label,
-        falls: bool,
+        live: Liveness,
         unmatched: Option<Vec<Assignment>>,
         empty: bool,
-    ) -> Result<Option<Vec<Assignment>>> {
-        let mut state = self.leave(at, falls)?;
+    ) -> Result<Liveness> {
+        let mut state = self.leave(at, live.completes())?;
         self.code.bind(exit);
         if let Some(before) = unmatched {
             intersect(&mut state.breaks, before);
@@ -836,10 +831,11 @@ impl<'s> Body<'s, '_, '_> {
                 self.code.resolve_pending();
             }
         }
-        if falls {
-            intersect(&mut state.breaks, self.assigned());
+        if let Some(breaks) = state.breaks {
+            self.merge_assignments(&breaks, live.completes());
+            return Ok(Liveness::Alive);
         }
-        Ok(state.breaks)
+        Ok(live)
     }
 
     fn unmatched_switch(&mut self, label: Label) {
@@ -1135,8 +1131,8 @@ impl<'s> Body<'s, '_, '_> {
         expression: bool,
         before: &[Assignment],
         exit: Label,
-    ) -> Result<bool> {
-        let mut falls = false;
+    ) -> Result<Liveness> {
+        let mut live = Liveness::Dead;
         for Arm {
             entry,
             label,
@@ -1149,6 +1145,7 @@ impl<'s> Body<'s, '_, '_> {
             self.code.entry_point();
             self.code.resolve_pending();
             self.code.bind(label);
+            let falls = live.completes();
             if falls && !bindings.is_empty() {
                 return Err(error(at, "cannot fall through into a pattern binding"));
             }
@@ -1177,14 +1174,14 @@ impl<'s> Body<'s, '_, '_> {
             self.locals.extend(bindings);
             match entry {
                 j::SwitchEntrySyntax::SwitchBlockStatementGroup(g) => {
-                    falls = true;
+                    live = Liveness::Alive;
                     for stmt in g
                         .statements()
                         .into_iter()
                         .flat_map(j::BlockStatementList::elements)
                         .filter_map(item)
                     {
-                        falls = self.block_statement(stmt, falls)?;
+                        live = self.block_statement(stmt, live)?;
                     }
                 }
                 j::SwitchEntrySyntax::SwitchRule(rule) => {
@@ -1203,7 +1200,14 @@ impl<'s> Body<'s, '_, '_> {
                             self.throw_stmt(t)?
                         }
                         j::SwitchRuleBody::Block(b) => {
-                            let completes = self.block(b)?;
+                            let end = self.block_flow(b, Liveness::Alive)?;
+                            // Recovery takes a statement's implicit break
+                            // without producing a missing-yield error.
+                            let completes = if expression {
+                                end == Liveness::Alive
+                            } else {
+                                end.completes()
+                            };
                             // Lower.handleSwitch synthesizes a break at
                             // TreeInfo.endPos of a normally completing rule.
                             if completes {
@@ -1223,12 +1227,13 @@ impl<'s> Body<'s, '_, '_> {
                         );
                         self.code.goto(exit);
                     }
+                    live = Liveness::Dead;
                 }
                 j::SwitchEntrySyntax::Bogus(_) => return Err(feature(at)),
             }
             self.locals.drain(start..end);
         }
-        Ok(falls)
+        Ok(live)
     }
 
     fn finish_switch_value(
@@ -1380,7 +1385,7 @@ impl<'s> Body<'s, '_, '_> {
         alternatives: &[Handler],
         ty: Ty,
         ranges: &[(Label, Label)],
-    ) -> Result<bool> {
+    ) -> Result<Liveness> {
         let node = clause.syntax();
         let target = self.code.label();
         self.annotate_catch(clause.parameter().at(node)?)?;
@@ -1407,16 +1412,16 @@ impl<'s> Body<'s, '_, '_> {
         let body = clause.body().at(node)?;
         let name = self.class.unit.text(param.name().at(node)?);
         self.enter_catch(name, alternatives, is_final, body);
-        let completes = self.block(body)?;
+        let completion = self.block_flow(body, Liveness::Alive)?;
         self.control.catches.pop();
         self.end_scopes(slot);
         // Gen.genCatchBlock leaves the close brace as the pending
         // position for a following branch, including a loop back edge.
-        if completes {
+        if completion.completes() {
             self.line_at(body.close_brace().at(node)?.text_range().start());
         }
         self.locals.pop();
-        Ok(completes)
+        Ok(completion)
     }
 
     pub(super) fn try_stmt(
@@ -1425,14 +1430,15 @@ impl<'s> Body<'s, '_, '_> {
         catches: Option<j::CatchClauseList<'s>>,
         finally: Option<j::FinallyClause<'s>>,
         resources: Option<j::ResourceSpecification<'s>>,
-    ) -> Result<bool> {
+        live: Liveness,
+    ) -> Result<Liveness> {
         // Lower.visitTry drops the enclosing try when only the body
         // remains. A resource still has its own synthetic handlers.
         if !has_cleanup(catches, finally) {
             return if let Some(spec) = resources {
-                self.resources(spec, body)
+                self.resources(spec, body, live)
             } else {
-                self.block(body)
+                self.block_flow(body, live)
             };
         }
         let mut groups = Vec::new();
@@ -1445,7 +1451,7 @@ impl<'s> Body<'s, '_, '_> {
             let (count, ty) = self.catch_types(clause, &mut declared)?;
             groups.push((clause, count, ty));
         }
-        self.gen_try(body, groups, &mut declared, finally, resources)
+        self.gen_try(body, groups, &mut declared, finally, resources, live)
     }
 
     fn gen_try(
@@ -1455,7 +1461,8 @@ impl<'s> Body<'s, '_, '_> {
         declared: &mut [Handler],
         finally: Option<j::FinallyClause<'s>>,
         resources: Option<j::ResourceSpecification<'s>>,
-    ) -> Result<bool> {
+        live: Liveness,
+    ) -> Result<Liveness> {
         let at = body.syntax();
         let limit = self.next_slot;
         // Gen.genTry attributes branches past the handlers to the end of
@@ -1485,15 +1492,15 @@ impl<'s> Body<'s, '_, '_> {
             },
             pending: Vec::new(),
         });
-        let falls = if let Some(spec) = resources {
-            self.resources(spec, body)?
+        let mut completion = if let Some(spec) = resources {
+            self.resources(spec, body, live)?
         } else {
-            self.block(body)?
+            self.block_flow(body, live)?
         };
         self.code.bind(end);
         let ranges = self.code.protected_ranges(start, end);
         let has_body = !ranges.is_empty();
-        if falls {
+        if completion.completes() {
             intersect(&mut success, self.assigned());
             // Gen.genTry emits the finalizer even for an empty body,
             // but there are no handlers to jump over in that case.
@@ -1521,7 +1528,9 @@ impl<'s> Body<'s, '_, '_> {
         for (catch, count, ty) in groups {
             self.restore(&before);
             let (group, rest) = handlers.split_at(count);
-            if self.catch_body(catch, group, ty, &ranges)? {
+            let caught = self.catch_body(catch, group, ty, &ranges)?;
+            completion = completion.or(caught);
+            if caught.completes() {
                 intersect(&mut success, self.assigned());
                 if !rest.is_empty() || finally.is_some() {
                     self.normal_exit(start, Some(done), exit);
@@ -1553,14 +1562,13 @@ impl<'s> Body<'s, '_, '_> {
         self.end_scopes(limit);
         self.end_region(*parent);
         if !completes {
-            return Ok(false);
+            return Ok(Liveness::Dead);
         }
         self.propagate(escaping)?;
         if let Some(flags) = success {
             self.restore(&flags);
-            return Ok(true);
         }
-        Ok(false)
+        Ok(completion)
     }
 
     /// Attribute the finalizer once. A local class or a lambda declared
@@ -1688,7 +1696,11 @@ impl<'s> Body<'s, '_, '_> {
 
     /// Gen.visitSynchronized protects the monitor release itself, but
     /// only after monitorenter has succeeded.
-    pub(super) fn synchronized(&mut self, stmt: j::SynchronizedStatement<'s>) -> Result<bool> {
+    pub(super) fn synchronized(
+        &mut self,
+        stmt: j::SynchronizedStatement<'s>,
+        live: Liveness,
+    ) -> Result<Liveness> {
         let at = stmt.syntax();
         // Gen.visitSynchronized reserves an Object before evaluating
         // the expression, even when the lock has a more specific type.
@@ -1711,9 +1723,9 @@ impl<'s> Body<'s, '_, '_> {
             pending: Vec::new(),
         });
         let block = stmt.body().at(at)?;
-        let normal = self.block(block)?;
+        let normal = self.block_flow(block, live)?;
         self.control.cleanups.pop();
-        if normal {
+        if normal.completes() {
             let exit = block.close_brace().at(at)?.text_range().start();
             self.line_at(exit);
             self.code.load(Kind::Ref, slot);

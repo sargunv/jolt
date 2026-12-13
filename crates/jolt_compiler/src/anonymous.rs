@@ -331,10 +331,7 @@ impl<'s> Body<'s, '_, '_> {
                 .symbols
                 .hierarchy(&self.class.name, at, |c| c.name == outer)?
         {
-            return Err(error(
-                at,
-                "cannot reference this before superclass constructor",
-            ));
+            return Err(crate::diagnostic::ReceiverError::Early("this".into()).at(at));
         }
         if flags & a::FINAL != 0 {
             return Err(error(at, "cannot extend final class"));
@@ -601,6 +598,16 @@ impl<'s> Body<'s, '_, '_> {
                     },
                 ));
             } else if let Some(index) = self.class.lexical_capture(name) {
+                if self.is_static() {
+                    self.symbols
+                        .local_types
+                        .entries
+                        .get_mut(&decl.name)
+                        .at(site)?
+                        .inaccessible
+                        .insert(name.into());
+                    continue;
+                }
                 direct.push((
                     site.text_range().start(),
                     self.class.captures[index].clone(),

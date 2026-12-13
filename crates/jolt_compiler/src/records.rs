@@ -36,7 +36,7 @@ use jolt_syntax::AstNode;
 
 use crate::{
     Required, Result,
-    body::Body,
+    body::{Body, Liveness},
     declarations::{Declaration, Implementation, Initializer, Method, modifiers},
     error, item,
     symbols::Symbols,
@@ -368,7 +368,7 @@ pub(super) fn compile(body: &mut Body<'_, '_, '_>) -> Result<()> {
             body.code.load(Kind::Ref, 0);
             body.code.invoke(Invoke::Special, RECORD, "<init>", "()V");
             if let Some(compact) = compact {
-                let mut falls = true;
+                let mut live = Liveness::Alive;
                 for entry in block
                     .and_then(j::ConstructorBody::entries)
                     .into_iter()
@@ -380,9 +380,9 @@ pub(super) fn compile(body: &mut Body<'_, '_, '_>) -> Result<()> {
                             "constructor invocation inside compact constructor",
                         ));
                     };
-                    falls = body.block_statement(stmt, falls)?;
+                    live = body.block_statement(stmt, live)?;
                 }
-                if !falls {
+                if live == Liveness::Dead {
                     return Ok(());
                 }
                 // Lower assigns each implicit field store the position of

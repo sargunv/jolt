@@ -676,6 +676,11 @@ pub(crate) fn use_position(at: Node<'_>) -> jolt_syntax::TextSize {
     let dot = call
         .and_then(j::QualifiedMethodInvocation::dot)
         .or_else(|| j::FieldAccessExpression::cast(at)?.dot())
+        .or_else(|| j::ThisExpression::cast(at)?.dot())
+        .or_else(|| j::SuperExpression::cast(at)?.dot())
+        .or_else(|| {
+            j::ReceiverParameter::cast(at).and_then(|r| r.dot().or_else(|| r.this_keyword()))
+        })
         .or_else(|| {
             let first = j::ClassType::cast(at)?
                 .segments()?

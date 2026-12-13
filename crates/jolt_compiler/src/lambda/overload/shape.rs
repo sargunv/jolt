@@ -949,8 +949,12 @@ impl<'s> Body<'s, '_, '_> {
         }
         let at = expr.syntax();
         Ok(match expr {
-            E::ThisExpression(t) if t.qualifier().is_none() => {
-                Some(Ty::Class(self.class.name.clone()))
+            E::ThisExpression(t) => {
+                let owner = t
+                    .qualifier()
+                    .map(|q| self.qualifier_type(q, at))
+                    .transpose()?;
+                Some(self.this_type(owner.as_deref().unwrap_or(&self.class.name)))
             }
             E::NameExpression(n) => {
                 let name = self.class.unit.text(n.identifier().at(at)?);

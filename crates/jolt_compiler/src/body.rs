@@ -171,6 +171,30 @@ impl PreservedBindings {
     }
 }
 
+/// `AliveAnalyzer` continues checking after an unreachable statement.
+/// Recovery admits the next statement without establishing a normal
+/// exit for a method or switch expression.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Liveness {
+    Alive,
+    Dead,
+    Recovery,
+}
+
+impl Liveness {
+    pub(super) fn completes(self) -> bool {
+        self != Self::Dead
+    }
+
+    pub(super) fn or(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Alive, _) | (_, Self::Alive) => Self::Alive,
+            (Self::Dead, Self::Dead) => Self::Dead,
+            _ => Self::Recovery,
+        }
+    }
+}
+
 /// JLS §16. Reads require assignment on every incoming path. A final
 /// variable can be written only when no incoming path has assigned it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -394,7 +418,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 b.initialize(true)?;
                 true
             }
-            Implementation::Block(block) => b.block(block)?,
+            Implementation::Block(body) => b.block_flow(body, Liveness::Alive)? == Liveness::Alive,
             Implementation::Lambda(expr) => b.lambda_body(expr)?,
             Implementation::Abstract => return Ok((None, inferred)),
             Implementation::Anonymous => {
@@ -722,17 +746,17 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             .is_some_and(|t| j::lexical_text(t) == "this");
         self.constructor_line(block);
         self.reserve_captures()?;
-        if invocation.is_some() {
+        if let Some(invocation) = invocation {
             self.before_super = true;
+            let mut live = Liveness::Alive;
             while let Some(j::ConstructorBodyEntry::BlockStatement(stmt)) = entries.peek().copied()
             {
                 entries.next();
-                if !self.block_statement(stmt, true)? {
-                    return Err(error(
-                        stmt.syntax(),
-                        "constructor invocation is unreachable",
-                    ));
-                }
+                live = self.block_statement(stmt, live)?;
+            }
+            if live == Liveness::Dead {
+                self.unreachable(invocation.syntax());
+                self.impossible();
             }
         }
         if !delegates && (self.class.is_inner || !self.class.captures.is_empty()) {
@@ -794,14 +818,14 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         } else {
             self.initialize(false)?;
         }
-        let mut falls = true;
+        let mut live = Liveness::Alive;
         for e in entries {
             let j::ConstructorBodyEntry::BlockStatement(stmt) = e else {
                 return Err(feature(e.syntax()));
             };
-            falls = self.block_statement(stmt, falls)?;
+            live = self.block_statement(stmt, live)?;
         }
-        Ok(falls)
+        Ok(live.completes())
     }
 
     /// Flow.visitApply assigns every blank final at this(...) after
@@ -868,16 +892,23 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
     }
 
     pub(super) fn block(&mut self, block: j::Block<'s>) -> Result<bool> {
+        Ok(self.block_flow(block, Liveness::Alive)?.completes())
+    }
+
+    pub(super) fn block_flow(
+        &mut self,
+        block: j::Block<'s>,
+        mut live: Liveness,
+    ) -> Result<Liveness> {
         let start = self.locals.len();
         let first = self.next_slot;
-        let mut falls = true;
         for s in block
             .statements()
             .into_iter()
             .flat_map(j::BlockStatementList::elements)
             .filter_map(item)
         {
-            falls = self.block_statement(s, falls)?;
+            live = self.block_statement(s, live)?;
         }
         // Top-level locals also cover an implicit return emitted by compile().
         if !block
@@ -888,7 +919,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             // Gen.internalVisitBlock sets the closing brace position.
             // Code.endScope commits it only when an initialized local
             // has a range to close. The next statement may replace it.
-            if falls
+            if live.completes()
                 && self.locals[start..]
                     .iter()
                     .any(|l| l.constant.is_none() && l.assigned == Assignment::Always)
@@ -899,28 +930,64 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             self.end_scopes(first);
         }
         self.locals.truncate(start);
-        Ok(falls)
+        Ok(live)
+    }
+
+    fn unreachable(&mut self, at: Node<'s>) {
+        use j::LocalTypeDeclaration as T;
+        let mut failure =
+            error(at, "unreachable statement").with_detail(crate::diagnostic::Detail::Unreachable);
+        // JCVariableDecl.pos is the name of the first declarator.
+        // JCClassDecl.pos is the declaration keyword after modifiers.
+        let token = if let Some(d) = j::LocalVariableDeclaration::cast(at) {
+            d.declarators()
+                .and_then(|list| list.elements().find_map(item))
+                .and_then(j::VariableDeclarator::name)
+        } else {
+            match j::LocalClassOrInterfaceDeclaration::cast(at)
+                .and_then(j::LocalClassOrInterfaceDeclaration::declaration)
+            {
+                Some(T::ClassDeclaration(c)) => c.class_keyword(),
+                Some(T::InterfaceDeclaration(c)) => c.interface_keyword(),
+                Some(T::RecordDeclaration(c)) => c.record_keyword(),
+                Some(T::EnumDeclaration(c)) => c.enum_keyword(),
+                _ => None,
+            }
+        };
+        if let Some(token) = token {
+            failure.offset = token.text_range().start();
+        }
+        self.symbols.log.at(self.class.unit.source, failure);
     }
 
     pub(super) fn block_statement(
         &mut self,
         stmt: j::BlockStatement<'s>,
-        reachable: bool,
-    ) -> Result<bool> {
+        mut live: Liveness,
+    ) -> Result<Liveness> {
+        use j::BlockItem as B;
         let at = stmt.syntax();
-        if !reachable {
-            return Err(error(at, "unreachable statement"));
-        }
         let entry = stmt.item().at(at)?;
-        if let j::BlockItem::LocalVariableDeclaration(decl) = entry {
-            self.local(decl)?;
-            return Ok(true);
+        if live == Liveness::Dead {
+            self.unreachable(entry.syntax());
+            // AliveAnalyzer.scanStat keeps a SKIP dead.
+            if matches!(entry, B::EmptyStatement(_)) {
+                return Ok(Liveness::Dead);
+            }
+            self.impossible();
+            live = Liveness::Recovery;
         }
-        if let j::BlockItem::LocalClassOrInterfaceDeclaration(decl) = entry {
-            self.nested(6, at, |body| body.local_type(decl.declaration().at(at)?))?;
-            return Ok(true);
+        match entry {
+            B::LocalVariableDeclaration(decl) => self.local(decl)?,
+            B::LocalClassOrInterfaceDeclaration(decl) => {
+                self.nested(6, at, |body| body.local_type(decl.declaration().at(at)?))?;
+            }
+            _ => {
+                let statement = j::Statement::cast(entry.syntax()).ok_or_else(|| feature(at))?;
+                return self.statement(statement, live);
+            }
         }
-        self.statement(j::Statement::cast(entry.syntax()).ok_or_else(|| feature(at))?)
+        Ok(live)
     }
 
     pub(super) fn line(&mut self, at: Node<'_>) {
@@ -1001,7 +1068,8 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
     /// An erroneous value in a known assignment context does not
     /// invalidate the declared type or the enclosing statement. Continue
     /// attribution with that type. The environment cannot reach Gen.
-    /// Lambda and local-class probes must instead propagate the failure.
+    /// A receiver error is independent of the functional target. Propagate
+    /// target-dependent failures back to the enclosing resolution instead.
     pub(super) fn check_value(&mut self, value: Result<()>) -> Result<()> {
         match value {
             Err(e) if self.can_recover(&e) => {
@@ -1014,12 +1082,16 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
 
     fn can_recover(&self, failure: &crate::Error) -> bool {
         use crate::diagnostic::Detail;
+        if matches!(failure.detail.as_deref(), Some(Detail::Receiver(_))) {
+            return true;
+        }
         self.lambda_context.is_none()
             && self.symbols.local_types.get(&self.class.name).is_none()
             && matches!(
                 failure.detail.as_deref(),
                 Some(
                     Detail::MissingVariable { .. }
+                        | Detail::MissingMethod(_)
                         | Detail::Ambiguous { .. }
                         | Detail::Application(_)
                         | Detail::Access(_)
@@ -1029,11 +1101,11 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             )
     }
 
-    pub(super) fn statement(&mut self, s: j::Statement<'s>) -> Result<bool> {
-        self.nested(1, s.syntax(), |body| body.lower_statement(s))
+    pub(super) fn statement(&mut self, s: j::Statement<'s>, live: Liveness) -> Result<Liveness> {
+        self.nested(1, s.syntax(), |body| body.lower_statement(s, live))
     }
 
-    fn lower_statement(&mut self, s: j::Statement<'s>) -> Result<bool> {
+    fn lower_statement(&mut self, s: j::Statement<'s>, live: Liveness) -> Result<Liveness> {
         use j::Statement as S;
         let at = s.syntax();
         // Gen.internalVisitBlock clears pending statement positions at
@@ -1045,26 +1117,37 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         {
             self.line(at);
         }
-        match s {
-            S::Block(b) => self.block(b),
-            S::EmptyStatement(_) => Ok(true),
-            S::AssertStatement(a) => self.assert_statement(a),
+        let falls = match s {
+            S::Block(b) => return self.block_flow(b, live),
+            S::EmptyStatement(_) => return Ok(live),
+            S::AssertStatement(a) => {
+                self.assert_statement(a)?;
+                return Ok(live);
+            }
             S::ExpressionStatement(stmt) => {
                 let value = self.discard(stmt.expression().at(at)?);
                 self.check_value(value)?;
-                Ok(true)
+                return Ok(live);
             }
             S::ReturnStatement(r) => self.return_stmt(r),
             S::ThrowStatement(t) => self.throw_stmt(t),
-            S::SynchronizedStatement(stmt) => self.synchronized(stmt),
-            S::TryStatement(t) => self.try_stmt(t.body().at(at)?, t.catches(), t.finally(), None),
-            S::TryWithResourcesStatement(t) => {
-                self.try_stmt(t.body().at(at)?, t.catches(), t.finally(), t.resources())
+            S::SynchronizedStatement(stmt) => return self.synchronized(stmt, live),
+            S::TryStatement(t) => {
+                return self.try_stmt(t.body().at(at)?, t.catches(), t.finally(), None, live);
             }
-            S::SwitchStatement(t) => self.switch_stmt(t),
+            S::TryWithResourcesStatement(t) => {
+                return self.try_stmt(
+                    t.body().at(at)?,
+                    t.catches(),
+                    t.finally(),
+                    t.resources(),
+                    live,
+                );
+            }
+            S::SwitchStatement(t) => return self.switch_stmt(t),
             S::YieldStatement(y) => self.yield_value(y.expression().at(at)?),
-            S::DoStatement(d) => self.do_loop(d),
-            S::IfStatement(i) => self.if_statement(i),
+            S::DoStatement(d) => return self.do_loop(d, live),
+            S::IfStatement(i) => return self.if_statement(i, live),
             S::WhileStatement(w) => {
                 self.line_at(w.open_paren().at(at)?.text_range().start());
                 self.repeat(w.condition(), w.body().at(at)?, None)
@@ -1073,7 +1156,8 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 let form = match f.form().at(at)? {
                     j::ForStatementForm::BasicForStatement(form) => form,
                     j::ForStatementForm::EnhancedForStatement(form) => {
-                        return self.enhanced_for(form);
+                        self.enhanced_for(form)?;
+                        return Ok(Liveness::Alive);
                     }
                 };
                 let start = self.locals.len();
@@ -1107,7 +1191,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 }
                 Ok(falls)
             }
-            S::LabeledStatement(l) => self.labeled(l),
+            S::LabeledStatement(l) => return self.labeled(l, live),
             S::BreakStatement(b) => {
                 self.branch(false, b.label().map(|t| self.class.unit.text(t)), at)
             }
@@ -1115,12 +1199,17 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 self.branch(true, c.label().map(|t| self.class.unit.text(t)), at)
             }
             S::Bogus(_) => Err(feature(at)),
-        }
+        }?;
+        Ok(if falls {
+            Liveness::Alive
+        } else {
+            Liveness::Dead
+        })
     }
 
     /// JLS §§14.10 and 16.2.8. Disabled assertions evaluate neither
     /// expression. Only the false branch sees the message and throws.
-    fn assert_statement(&mut self, statement: j::AssertStatement<'s>) -> Result<bool> {
+    fn assert_statement(&mut self, statement: j::AssertStatement<'s>) -> Result<()> {
         let at = statement.syntax();
         let test = statement.condition().at(at)?;
         let always = matches!(
@@ -1184,7 +1273,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         self.locals.truncate(base);
         self.restore(&before);
         self.merge(&success.assigned);
-        Ok(true)
+        Ok(())
     }
 
     fn expressions(&mut self, list: j::StatementExpressionList<'s>) -> Result<()> {
@@ -1211,7 +1300,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         self.merge_assignments(after, true);
     }
 
-    fn merge_assignments(&mut self, other: &[Assignment], intersect: bool) {
+    pub(super) fn merge_assignments(&mut self, other: &[Assignment], intersect: bool) {
         let flags = self
             .finals
             .assigned
@@ -1301,18 +1390,18 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         }
     }
 
-    fn if_statement(&mut self, i: j::IfStatement<'s>) -> Result<bool> {
+    fn if_statement(&mut self, i: j::IfStatement<'s>, live: Liveness) -> Result<Liveness> {
         let first_slot = self.next_slot;
         self.reserve_if_bindings(i)?;
         let reserved = first_slot..self.next_slot;
         if reserved.len() < 2 {
-            return self.if_ladder(i, reserved);
+            return self.if_ladder(i, reserved, live);
         }
         // Only the ladder can refer to these slots. Reorder them once
         // the completion of every arm is known, before appending it.
         let region = self.code.region();
         let parent = std::mem::replace(&mut self.code, region);
-        let result = self.if_ladder(i, reserved);
+        let result = self.if_ladder(i, reserved, live);
         let ladder = std::mem::replace(&mut self.code, parent);
         self.code.append(ladder);
         result
@@ -1322,7 +1411,8 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         &mut self,
         mut i: j::IfStatement<'s>,
         reserved: std::ops::Range<u16>,
-    ) -> Result<bool> {
+        mut live: Liveness,
+    ) -> Result<Liveness> {
         // Like the parser, walk an arbitrarily long else-if ladder without
         // recursion. Every arm that completes flows to the same join.
         let statement = i.syntax();
@@ -1330,12 +1420,13 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         let base = self.locals.len();
         let end = self.code.label();
         let mut joined = None;
+        let mut completion = Liveness::Dead;
         let mut bindings = Vec::new();
         let mut scope = base;
         let mut first = true;
         let initialized;
         let enclosing = self.symbols.outer_cache.pruned;
-        let falls = loop {
+        let otherwise = loop {
             let at = i.syntax();
             let start = self.locals.len();
             let otherwise = self.code.label();
@@ -1348,9 +1439,12 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 positive.syntax(),
                 branch.map(AstNode::syntax),
             );
-            let yes = self.with_pruned_arm(choice == Some(false), |body| {
-                body.scoped_statement(positive)
+            let then = self.with_pruned_arm(choice == Some(false), |body| {
+                body.scoped_statement(positive, live)
             })?;
+            completion = completion.or(then);
+            let yes = then.completes();
+            live = Liveness::Alive;
             if choice == Some(true) {
                 self.symbols.outer_cache.pruned = true;
             }
@@ -1387,20 +1481,21 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                     // Resolving the false edge closes the ranges of bindings
                     // introduced only by the preceding true branches.
                     initialized = self.locals.len() > base;
-                    break self.statement(other)?;
+                    break self.statement(other, live)?;
                 }
                 None => {
                     // Without an else, Code.endScope sees the ranges left
                     // open by the then arm. A binding introduced only on
                     // the false edge has no open range there.
                     initialized = !bindings.is_empty() || self.locals.len() == base;
-                    break true;
+                    break live;
                 }
             }
         };
         self.symbols.outer_cache.pruned = enclosing;
         self.code.bind(end);
         self.locals.truncate(scope);
+        let falls = otherwise.completes();
         if let Some(assigned) = &joined {
             self.merge_assignments(assigned, falls);
             if !falls {
@@ -1418,12 +1513,16 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             .map(|l| l.slot + 1 + u16::from(l.ty.wide()))
             .fold(limit, u16::max);
         self.end_scope_ranges(limit, initialized);
-        Ok(falls || joined.is_some())
+        Ok(completion.or(otherwise))
     }
 
-    fn scoped_statement(&mut self, statement: j::Statement<'s>) -> Result<bool> {
+    fn scoped_statement(
+        &mut self,
+        statement: j::Statement<'s>,
+        live: Liveness,
+    ) -> Result<Liveness> {
         let start = self.locals.len();
-        let falls = self.statement(statement)?;
+        let falls = self.statement(statement, live)?;
         self.locals.truncate(start);
         Ok(falls)
     }
@@ -1485,9 +1584,14 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         let exit = self.code.label();
         let next = self.code.label();
         self.loop_header(top);
+        let mut live = Liveness::Alive;
         let negative = if let Some(cond) = condition {
             match self.constant_boolean(cond)? {
-                Some(false) => return Err(error(body.syntax(), "unreachable loop body")),
+                Some(false) => {
+                    self.unreachable(body.syntax());
+                    live = Liveness::Recovery;
+                    Some(self.condition(cond, false, exit)?)
+                }
                 Some(true) => None,
                 None => Some(self.condition(cond, false, exit)?),
             }
@@ -1498,7 +1602,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         // continues directly into the branch back to the condition.
         self.control
             .enter(exit, Some(if update.is_some() { next } else { top }));
-        let falls = self.scoped_statement(body)?;
+        let falls = self.scoped_statement(body, live)?.completes();
         let state = self.leave(body.syntax(), falls)?;
         self.code.bind(next);
         if falls || state.continues.is_some() {
@@ -1526,7 +1630,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         Ok(false)
     }
 
-    fn do_loop(&mut self, stmt: j::DoStatement<'s>) -> Result<bool> {
+    fn do_loop(&mut self, stmt: j::DoStatement<'s>, live: Liveness) -> Result<Liveness> {
         let at = stmt.syntax();
         let base = self.locals.len();
         self.begin_loop();
@@ -1535,17 +1639,21 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         let next = self.code.label();
         self.loop_header(top);
         self.control.enter(exit, Some(next));
-        let falls = self.scoped_statement(stmt.body().at(at)?)?;
-        let state = self.leave(at, falls)?;
+        let mut completion = self.scoped_statement(stmt.body().at(at)?, live)?;
+        let state = self.leave(at, completion.completes())?;
         self.code.bind(next);
         let cond = stmt.condition().at(at)?;
-        let repeats = falls || state.continues.is_some();
-        let normal = if repeats {
+        if state.continues.is_some() {
+            completion = Liveness::Alive;
+        }
+        if completion.completes() {
             self.line_at(stmt.open_paren().at(at)?.text_range().start());
             let constant = self.constant_boolean(cond)?;
             let edge = self.condition(cond, true, top)?;
             self.end_loop(Some(&edge.assigned), at)?;
-            constant != Some(true)
+            if constant == Some(true) {
+                completion = Liveness::Dead;
+            }
         } else {
             // Gen.genLoop emits no condition after an abrupt body with
             // no continue edge. Attr and Flow still check the expression.
@@ -1554,15 +1662,14 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             self.code_fragment(|body| body.condition(cond, true, top))?;
             self.next_slot = slots;
             self.end_loop(None, at)?;
-            false
-        };
+        }
         self.code.bind(exit);
         if let Some(breaks) = state.breaks {
             self.locals.truncate(base);
-            self.merge_assignments(&breaks, normal);
-            return Ok(true);
+            self.merge_assignments(&breaks, completion.completes());
+            return Ok(Liveness::Alive);
         }
-        Ok(normal)
+        Ok(completion)
     }
 
     /// Lower builds the synthetic loop at the start of the translated
@@ -1584,7 +1691,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         Ok((value.ty, start))
     }
 
-    fn enhanced_for(&mut self, stmt: j::EnhancedForStatement<'s>) -> Result<bool> {
+    fn enhanced_for(&mut self, stmt: j::EnhancedForStatement<'s>) -> Result<()> {
         let at = stmt.syntax();
         let j::EnhancedForVariableSyntax::EnhancedForVariable(var) = stmt.variable().at(at)? else {
             return Err(feature(at));
@@ -1653,7 +1760,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         self.control
             .enter(exit, Some(if index.is_some() { next } else { top }));
         let body = stmt.body().at(at)?;
-        let falls = self.scoped_statement(body)?;
+        let falls = self.scoped_statement(body, Liveness::Alive)?.completes();
         let state = self.leave(at, falls)?;
         // Lower declares the element inside a synthetic block wrapping
         // the body. Its range ends before the step and the back edge.
@@ -1680,7 +1787,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         if let Some(breaks) = state.breaks {
             self.merge(&breaks);
         }
-        Ok(true)
+        Ok(())
     }
 
     fn next_element(

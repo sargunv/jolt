@@ -31,6 +31,7 @@ use crate::{
     Node, Required, Result,
     body::Body,
     declarations::{Declaration, Method},
+    diagnostic::{ReceiverError, ReceiverUse},
     error, feature, item,
     symbols::{Resolved, Symbols, qualified},
     types::Ty,
@@ -275,6 +276,9 @@ pub(super) struct Nest {
     pub owner: String,
     /// An unqualified inner superclass uses the lexical enclosing type.
     pub lexical_super: bool,
+    /// A local declaration in its owner's constructor prologue skips
+    /// that owner when capturing the physical enclosing instance.
+    prologue: bool,
     capture: Option<Capture>,
 }
 
@@ -290,13 +294,14 @@ impl Symbols<'_> {
         self.nests.get(name).map_or(name, |n| &n.host)
     }
 
-    pub(super) fn enter_nest(&mut self, name: &str, owner: &str) {
+    pub(super) fn enter_nest(&mut self, name: &str, owner: &str, prologue: bool) {
         self.nests.insert(
             name.into(),
             Nest {
                 owner: owner.into(),
                 host: self.nest_host(owner).into(),
                 lexical_super: false,
+                prologue,
                 capture: None,
             },
         );
@@ -616,19 +621,54 @@ impl<'s> Body<'s, '_, '_> {
         Ok((allocated, (value, code)))
     }
 
-    /// Only the first hop can use a constructor's hidden parameter.
-    /// Every further hop needs a field, including before `super()`.
-    pub(super) fn load_outer(&mut self, owner: &str, at: Node<'_>) -> Result<()> {
-        if self.is_static() {
-            return Err(error(at, "instance member in static context"));
+    /// Resolve.resolveSelf walks lexical scopes. The synthetic field path
+    /// used by Lower skips uninitialized receivers and ends at static scopes.
+    fn check_receiver(
+        &mut self,
+        owner: Option<&str>,
+        usage: ReceiverUse<'_>,
+        at: Node<'_>,
+    ) -> Result<()> {
+        let mut static_only = self.is_static();
+        let mut early = self.early_receiver();
+        if let Some(owner) = owner {
+            let mut current = self.class.name.as_str();
+            while current != owner {
+                let Some(nest) = self.symbols.nests.get(current) else {
+                    let name = crate::diagnostic::symbol::class_name(owner, at, self.symbols);
+                    return Err(ReceiverError::NotEnclosing(name).at(at));
+                };
+                early = nest.prologue;
+                static_only |= !early && self.symbols.source[current].enclosing_class.is_none();
+                current = &nest.owner;
+            }
         }
+        if static_only || early {
+            return Err(usage.invalid(at, self.symbols, !static_only));
+        }
+        Ok(())
+    }
+
+    pub(super) fn load_receiver(
+        &mut self,
+        owner: Option<&str>,
+        usage: ReceiverUse<'_>,
+        at: Node<'_>,
+    ) -> Result<()> {
+        self.check_receiver(owner, usage, at)?;
+        let Some(owner) = owner else {
+            self.code.load(Kind::Ref, 0);
+            return Ok(());
+        };
+        // Only the first hop can use a constructor's hidden parameter.
+        // Every further hop needs a field, including before super().
         let constructor = self.method.member.name == "<init>" && self.initializing.is_none();
         let enclosing = constructor || self.early_receiver();
         if enclosing {
             // Slot 1 in a constructor, slot 0 in its static lambda body.
             self.code.load(Kind::Ref, u16::from(constructor));
         } else {
-            self.load_this(at)?;
+            self.code.load(Kind::Ref, 0);
         }
         self.symbols
             .outer_fields(&mut self.code, &self.class.name, enclosing, owner, at)
@@ -646,11 +686,8 @@ impl<'s> Body<'s, '_, '_> {
         let Some(outer) = self.symbols.get(owner, at)?.enclosing_class.clone() else {
             return Ok(None);
         };
-        if let Some(receiver) = self.outer_receiver(owner, &outer, constructor_chain, at)? {
-            self.load_outer(&receiver, at)?;
-        } else {
-            self.load_this(at)?;
-        }
+        let receiver = self.outer_receiver(owner, &outer, constructor_chain, at)?;
+        self.load_receiver(receiver.as_deref(), ReceiverUse::This, at)?;
         Ok(Some(outer))
     }
 
@@ -678,14 +715,16 @@ impl<'s> Body<'s, '_, '_> {
         {
             return Ok(None);
         }
-        let mut next = self.symbols.source[&self.class.name]
-            .enclosing_class
-            .clone();
+        let mut next = self
+            .symbols
+            .nests
+            .get(&self.class.name)
+            .map(|n| n.owner.clone());
         while let Some(name) = next.take() {
             if name == outer || !local && self.symbols.hierarchy(&name, at, |c| c.name == outer)? {
                 return Ok(Some(name));
             }
-            next.clone_from(&self.symbols.source[&name].enclosing_class);
+            next = self.symbols.nests.get(&name).map(|n| n.owner.clone());
         }
         Err(error(at, format!("no enclosing instance of {outer}")))
     }
@@ -716,7 +755,7 @@ impl<'s> Body<'s, '_, '_> {
         if self.class.name == name {
             self.load_this(at)?;
         } else {
-            self.load_outer(&name, at)?;
+            self.load_receiver(Some(&name), ReceiverUse::This, at)?;
         }
         Ok(self.this_type(&name))
     }
@@ -733,17 +772,25 @@ impl<'s> Body<'s, '_, '_> {
         if let Some(qualifier) = expr.qualifier() {
             let owner = self.qualifier_type(qualifier, at)?;
             if self.symbols.get(&owner, at)?.access & access::INTERFACE != 0 {
-                if !self.symbols.source[&self.class.name]
-                    .interfaces
-                    .contains(&owner)
+                // A direct superinterface qualifies a method invocation
+                // or reference only. It never supplies a field receiver.
+                if self.is_static()
+                    || at
+                        .parent()
+                        .and_then(j::FieldAccessExpression::cast)
+                        .is_some()
+                    || !self.symbols.source[&self.class.name]
+                        .interfaces
+                        .contains(&owner)
                 {
-                    return Err(error(at, "expected a direct superinterface"));
+                    let name = crate::diagnostic::symbol::class_name(&owner, at, self.symbols);
+                    return Err(ReceiverError::NotEnclosing(name).at(at));
                 }
-                self.load_this(at)?;
+                self.load_receiver(None, ReceiverUse::Super, at)?;
                 return Ok(Receiver::InterfaceSuper(owner));
             }
             if self.class.name != owner {
-                self.load_outer(&owner, at)?;
+                self.load_receiver(Some(&owner), ReceiverUse::Super, at)?;
                 let parent = self.symbols.source[&owner].super_name.clone().at(at)?;
                 return Ok(Receiver::OuterSuper {
                     outer: owner,
@@ -754,7 +801,7 @@ impl<'s> Body<'s, '_, '_> {
             return Err(error(at, "interface requires a qualified super invocation"));
         }
         // Gen selects a super item without loading this for static members.
-        self.check_this(at)?;
+        self.check_receiver(None, ReceiverUse::Super, at)?;
         Ok(Receiver::Super)
     }
 

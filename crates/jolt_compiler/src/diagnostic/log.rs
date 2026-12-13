@@ -72,10 +72,24 @@ struct Notes {
 #[derive(Debug, PartialEq, Eq, Hash)]
 enum Report {
     Error,
+    FlowError,
     Removal(Box<str>),
     Proprietary,
     InexactCall,
     UnreachableCatch,
+}
+
+fn flow(detail: Option<&Detail>) -> bool {
+    matches!(
+        detail,
+        Some(
+            Detail::MissingReturn
+                | Detail::Unreachable
+                | Detail::Assignment { .. }
+                | Detail::Exception { .. }
+                | Detail::Capture { .. }
+        )
+    )
 }
 
 /// Source diagnostics, deferred mandatory notes and javac's summary counts.
@@ -84,6 +98,7 @@ pub struct Diagnostics {
     pub messages: Vec<Diagnostic>,
     notes: Option<Box<Notes>>,
     errors: usize,
+    flow_errors: usize,
     warnings: usize,
     reported: HashSet<(PathBuf, TextSize, Report)>,
 }
@@ -91,21 +106,31 @@ pub struct Diagnostics {
 impl Diagnostics {
     #[must_use]
     pub fn has_errors(&self) -> bool {
-        self.errors != 0
+        self.errors != 0 || self.flow_errors != 0
     }
 
-    fn accept(&mut self, path: &Path, offset: TextSize, kind: DiagnosticKind) -> bool {
+    fn accept(
+        &mut self,
+        path: &Path,
+        offset: TextSize,
+        kind: DiagnosticKind,
+        pending: bool,
+    ) -> bool {
         let count = if kind == DiagnosticKind::Warning {
             &mut self.warnings
         } else {
             // Log.shouldReport allows one error per file and position.
-            if !self
-                .reported
-                .insert((path.to_owned(), offset, Report::Error))
-            {
+            // Until attribution succeeds, Flow cannot consume a position
+            // or one of the 100 errors available to Attr.
+            let (report, count) = if pending {
+                (Report::FlowError, &mut self.flow_errors)
+            } else {
+                (Report::Error, &mut self.errors)
+            };
+            if !self.reported.insert((path.to_owned(), offset, report)) {
                 return false;
             }
-            &mut self.errors
+            count
         };
         *count += 1;
         *count <= LIMIT
@@ -134,13 +159,18 @@ impl Diagnostics {
         {
             return;
         }
-        if self.accept(&source.path, error.offset, error.kind) {
+        if self.accept(
+            &source.path,
+            error.offset,
+            error.kind,
+            flow(error.detail.as_deref()),
+        ) {
             self.messages.push(source.diagnostic(error));
         }
     }
 
     pub(crate) fn report(&mut self, d: Diagnostic) {
-        if self.accept(&d.path, d.offset, d.kind) {
+        if self.accept(&d.path, d.offset, d.kind, false) {
             self.messages.push(d);
         }
     }
@@ -169,9 +199,13 @@ impl Diagnostics {
             Files::merge(&mut notes.unchecked, from.unchecked);
         }
         for d in other.messages {
-            self.report(d);
+            let pending = other.flow_errors != 0 && flow(d.detail.as_deref());
+            if self.accept(&d.path, d.offset, d.kind, pending) {
+                self.messages.push(d);
+            }
         }
         self.errors += other.errors.saturating_sub(LIMIT);
+        self.flow_errors += other.flow_errors.saturating_sub(LIMIT);
         self.warnings += other.warnings.saturating_sub(LIMIT);
     }
 
@@ -194,7 +228,19 @@ impl Diagnostics {
     pub(crate) fn finish_attr(&mut self, stopped: bool) {
         // Attr walks a nest in declaration order. The workers collect
         // member-class diagnostics separately from their enclosing bodies.
-        // Merge those streams before publication (at most two LIMITs).
+        // Merge those streams before publication.
+        let pending = std::mem::take(&mut self.flow_errors);
+        if stopped || self.errors != 0 {
+            self.messages.retain(|d| {
+                if flow(d.detail.as_deref()) {
+                    self.warnings -= usize::from(d.kind == DiagnosticKind::Warning);
+                    return false;
+                }
+                true
+            });
+        } else {
+            self.errors = pending;
+        }
         self.messages.sort_by_key(|d| match d.detail.as_deref() {
             // Attr checks anonymous supertypes before initializer bodies
             // and the type's own deprecation after its members.
@@ -206,7 +252,7 @@ impl Diagnostics {
                 | Detail::DeprecatedForRemoval { order, .. },
             ) => (0, *order, false),
             // Flow.analyzeTree runs Alive, Assign, Flow and Capture in order.
-            Some(Detail::MissingReturn) => (1, d.offset, false),
+            Some(Detail::MissingReturn | Detail::Unreachable) => (1, d.offset, false),
             Some(Detail::Assignment { order, .. }) => (2, *order, false),
             // FlowAnalyzer scans member classes in postorder, then static
             // initializers, then methods. Preserve pending exit order within
@@ -219,35 +265,6 @@ impl Diagnostics {
             Some(Detail::Capture { .. }) => (4, d.offset, false),
             _ => (0, d.offset, false),
         });
-        if self.has_errors() {
-            let flow = |d: &Diagnostic| {
-                matches!(
-                    d.detail.as_deref(),
-                    Some(
-                        Detail::MissingReturn
-                            | Detail::Assignment { .. }
-                            | Detail::Exception { .. }
-                            | Detail::Capture { .. }
-                    )
-                )
-            };
-            if stopped
-                || self
-                    .messages
-                    .iter()
-                    .any(|d| d.kind != DiagnosticKind::Warning && !flow(d))
-            {
-                let before = self.messages.len();
-                let mut warnings = 0;
-                self.messages.retain(|d| {
-                    let remove = flow(d);
-                    warnings += usize::from(remove && d.kind == DiagnosticKind::Warning);
-                    !remove
-                });
-                self.warnings -= warnings;
-                self.errors -= before - self.messages.len() - warnings;
-            }
-        }
     }
 
     /// Default mandatory warnings aggregate uses in one or several files.

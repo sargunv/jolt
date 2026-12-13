@@ -197,13 +197,17 @@ readability and exports.
    to a member type inherited from the last. In a large batch, workers resolve
    field and method signatures in parallel. Each worker handles whole top-level
    types with their nested declarations so inner constructors can use the
-   enclosing instance depth. The compiler merges the results in source order
-   before checking bounds or resolving meta-annotations. A cycle in the source
-   hierarchy breaks the invalid inheritance edges so the compiler can continue
-   checking independent types. Source and binary symbols share the same member
-   representation. `jolt_classpath` looks up platform types in the JDK runtime
-   image or JMODs, then searches class directories and JARs in order. Workers
-   share a loader that caches hits and misses. Each worker keeps local
+   enclosing instance depth. For a method, member entry checks type parameters,
+   formal parameters, return type, receiver and thrown types in that order. An
+   inaccessible type parameter still hides a class with the same name. After
+   reporting the error, member entry can use `Object` as a temporary erasure to
+   check the remaining declarations. The compiler merges the results in source
+   order before checking bounds or resolving meta-annotations. A cycle in the
+   source hierarchy breaks the invalid inheritance edges so the compiler can
+   continue checking independent types. Source and binary symbols share the same
+   member representation. `jolt_classpath` looks up platform types in the JDK
+   runtime image or JMODs, then searches class directories and JARs in order.
+   Workers share a loader that caches hits and misses. Each worker keeps local
    references to the binary classes it uses so repeated lookups need no lock. A
    breadth-first search for inherited members can borrow up to 16 names from
    these declarations on the stack. A cache miss or a larger hierarchy moves the
@@ -256,22 +260,25 @@ readability and exports.
    the identity of the original local through synthetic parameters and fields.
    Once all writes are known, `CaptureAnalyzer` checks each source use. A
    synthetic constructor argument does not count as a read. For a type that
-   completes attribution, Flow checks missing returns, definite assignment,
-   checked exceptions and captures in that order. Argument fragments preserve
-   evaluation order while overload resolution chooses conversions. Each fragment
-   retains its source argument. Boxing and unboxing calls take the start of that
-   operand as their line position. A qualifier's null check uses the position of
-   the expression tree, which may point to a dot or opening parenthesis on a
-   different line. A folded primitive retains its value until the target type
-   determines which constant to load. For a boxed update such as
-   `values[i++] += n`, lowering evaluates the array and index from left to
-   right, saving unstable operands in temporaries. It can then repeat the
-   address for the read and the write without repeating the increment. A postfix
-   update saves the old wrapper so the expression returns the original object.
-   Constant locals retain their lexical bindings without consuming JVM slots.
-   Named transfers to an enclosing statement run intervening cleanup code.
-   Generic signatures describe source types. Descriptors describe the types used
-   at JVM linkage.
+   completes attribution, Flow checks reachability and missing returns, then
+   definite assignment, checked exceptions and captures. After an unreachable
+   statement, the compiler resumes checking the following statements. This
+   recovery path cannot establish normal completion of a method. Pending Flow
+   errors reserve neither a source position nor a place in the error limit until
+   attribution succeeds. Argument fragments preserve evaluation order while
+   overload resolution chooses conversions. Each fragment retains its source
+   argument. Boxing and unboxing calls take the start of that operand as their
+   line position. A qualifier's null check uses the position of the expression
+   tree, which may point to a dot or opening parenthesis on a different line. A
+   folded primitive retains its value until the target type determines which
+   constant to load. For a boxed update such as `values[i++] += n`, lowering
+   evaluates the array and index from left to right, saving unstable operands in
+   temporaries. It can then repeat the address for the read and the write
+   without repeating the increment. A postfix update saves the old wrapper so
+   the expression returns the original object. Constant locals retain their
+   lexical bindings without consuming JVM slots. Named transfers to an enclosing
+   statement run intervening cleanup code. Generic signatures describe source
+   types. Descriptors describe the types used at JVM linkage.
 5. **Generate method code.** The compiler records references from static
    constant initializers in declaration order and from conditions removed by
    lowering in reverse translation order. Other folded expressions contribute
@@ -369,12 +376,22 @@ handle first. The local constructor expects its captured variables after its
 explicit arguments. A generated method puts those arguments in constructor order
 and packs any variable arguments into an array.
 
+Receiver resolution follows lexical owners. A static boundary can make a
+declaration unavailable even when lookup finds it. Overload resolution selects
+the method before this check, so a less specific static overload cannot hide an
+illegal instance call. A local class declared before `super()` can refer to the
+surrounding class by name, but cannot capture its uninitialized receiver. The
+synthetic enclosing-instance chain skips that receiver.
+
 A Java 25 constructor can check arguments, declare locals and assign fields of
-its own class before calling the superclass constructor. The early assignment
-rules forbid reading the uninitialized instance. Jolt follows delegating
-constructors in declaration order. When a chain revisits a constructor, the
-diagnostic points to the first `this` call that targets that constructor. Each
-call participates in at most one traversal.
+its own class before calling the superclass constructor. An instance field
+assigned this way must have no initializer. A simple assignment such as
+`this.x = 1` checks the declaration of `x`. A compound assignment such as
+`this.x += 1` requires a read of the uninitialized receiver, so javac reports
+the error at `this`. Jolt follows delegating constructors in declaration order.
+When a chain revisits a constructor, the diagnostic points to the first `this`
+call that targets that constructor. Each call participates in at most one
+traversal.
 
 An enum with constant-specific class bodies is implicitly sealed. Each body
 supplies a final anonymous subclass. The class initializer calls a private

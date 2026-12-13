@@ -31,7 +31,7 @@ mod arguments;
 mod update;
 
 use crate::capture::{Context, Finality};
-use crate::diagnostic::{AssignmentIssue, variable_position};
+use crate::diagnostic::{AssignmentIssue, ReceiverError, ReceiverUse, variable_position};
 use crate::{
     Node, Required, Result,
     body::{Assignment, Body, ConditionalContext},
@@ -880,23 +880,8 @@ impl<'s> Body<'s, '_, '_> {
         }
     }
 
-    pub(super) fn check_this(&self, at: Node<'_>) -> Result<()> {
-        if self.early_receiver() {
-            return Err(error(
-                at,
-                "cannot reference this before superclass constructor",
-            ));
-        }
-        if self.is_static() {
-            return Err(error(at, "instance member in static context"));
-        }
-        Ok(())
-    }
-
     pub(super) fn load_this(&mut self, at: Node<'_>) -> Result<()> {
-        self.check_this(at)?;
-        self.code.load(Kind::Ref, 0);
-        Ok(())
+        self.load_receiver(None, ReceiverUse::This, at)
     }
 
     /// Postfix chains have no parser depth limit. Collect their selectors
@@ -1097,10 +1082,16 @@ impl<'s> Body<'s, '_, '_> {
             return Err(self.symbols.member_access_error(member, at));
         }
         match (receiver, member.member.access & access::STATIC != 0) {
-            (Receiver::Implicit | Receiver::Super, false) => self.load_this(at)?,
-            (Receiver::Enclosing(owner), false) => self.load_outer(owner, at)?,
+            (Receiver::Implicit, false) => {
+                self.load_receiver(None, ReceiverUse::Member(member), at)?;
+            }
+            (Receiver::Enclosing(owner), false) => {
+                self.load_receiver(Some(owner), ReceiverUse::Member(member), at)?;
+            }
+            // The explicit super expression was resolved before selection.
+            (Receiver::Super, false) => self.code.load(Kind::Ref, 0),
             (Receiver::Type(_) | Receiver::TypeVariable(..), false) => {
-                return Err(error(at, "instance member requires an object"));
+                return Err(ReceiverUse::Member(member).invalid(at, self.symbols, false));
             }
             (Receiver::Value(_) | Receiver::OuterSuper { .. }, true) => {
                 self.code.emit(Op::Pop);
@@ -1165,9 +1156,26 @@ impl<'s> Body<'s, '_, '_> {
                 let id = self.locals[*i].binding(flow);
                 flow.reference(id, at, Context::Resource);
             }
-            Place::Capture(_) => (),
-            Place::Field(r, ..) if r.member.access & access::FINAL != 0 => (),
-            _ => return Err(error(at, "resource must be final or effectively final")),
+            // CaptureAnalyzer.visitTry checks the resource before scanning
+            // its expression as a lambda or inner-class capture.
+            Place::Capture(i) => self.symbols.capture_flow.reference(
+                self.class.captures[*i].binding,
+                at,
+                Context::Resource,
+            ),
+            Place::Field(r, ..) => {
+                // Only locals can become effectively final. A field's
+                // declaration already determines the result.
+                if r.member.access & access::FINAL == 0 {
+                    self.symbols.log.at(
+                        self.class.unit.source,
+                        Context::Resource.error(&r.member.name, variable_position(at)),
+                    );
+                }
+            }
+            Place::Length | Place::Element(_) => {
+                return Err(error(at, "resource must be final or effectively final"));
+            }
         }
         self.read(&place, at, false)
     }
@@ -1182,7 +1190,7 @@ impl<'s> Body<'s, '_, '_> {
             lhs = p.expression().at(p.syntax())?;
         }
         let at = lhs.syntax();
-        let (name, qualified) = match lhs {
+        let (name, qualified, parent) = match lhs {
             E::NameExpression(n) => {
                 let name = self.class.unit.text(n.identifier().at(at)?);
                 if self.locals.iter().any(|l| l.name == name)
@@ -1190,45 +1198,57 @@ impl<'s> Body<'s, '_, '_> {
                 {
                     return self.place(lhs);
                 }
-                (name, false)
+                (name, false, false)
             }
             E::FieldAccessExpression(f) => {
                 let mut receiver = f.receiver().at(at)?;
                 while let E::ParenthesizedExpression(p) = receiver {
                     receiver = p.expression().at(p.syntax())?;
                 }
-                let E::ThisExpression(this) = receiver else {
-                    return self.place(lhs);
+                let (qualifier, parent) = match receiver {
+                    E::ThisExpression(t) => (t.qualifier(), false),
+                    E::SuperExpression(s) => (s.qualifier(), true),
+                    _ => return self.place(lhs),
                 };
-                if let Some(q) = this.qualifier()
+                if let Some(q) = qualifier
                     && self.qualifier_type(q, at)? != self.class.name
                 {
                     return self.place(lhs);
                 }
                 (
                     self.class.unit.text(f.name().at(at)?),
-                    this.qualifier().is_some(),
+                    qualifier.is_some(),
+                    parent,
                 )
             }
             _ => return self.place(lhs),
         };
-        let Some(&(site, is_static)) = self.class.field_sites.get(name) else {
+        let owner = &self.class.name;
+        let site = if parent { &self.class.parent } else { owner };
+        let Some(member) = self.symbols.field(owner, site, name, false, at)? else {
             return self.place(lhs);
         };
-        if !is_static
-            && j::VariableDeclarator::cast(site)
+        // Attr.checkAssignable checks a final field first, then tests
+        // ownership and initialization for an early instance assignment.
+        let is_static = member.member.access & access::STATIC != 0;
+        let initialized = member.owner == *owner
+            && self
+                .class
+                .field_sites
+                .get(name)
+                .and_then(|&(site, _)| j::VariableDeclarator::cast(site))
                 .and_then(j::VariableDeclarator::initializer)
-                .is_some()
+                .is_some();
+        if member.member.access & access::FINAL != 0
+            && (qualified || initialized || member.owner != *owner)
         {
-            return Err(error(
-                at,
-                format!("cannot assign initialized field {name} before constructor invocation"),
-            ));
+            return Err(final_variable(at, name, is_static));
         }
-        let owner = &self.class.name;
-        let member = self.symbols.field(owner, owner, name, false, at)?.at(at)?;
-        if qualified && member.member.access & access::FINAL != 0 {
-            return Err(error(at, "cannot assign to qualified final field"));
+        if !is_static && member.owner != *owner {
+            return Err(ReceiverError::Early(name.into()).at(at));
+        }
+        if !is_static && initialized {
+            return Err(ReceiverError::Initialized(name.into()).at(at));
         }
         if !is_static {
             self.code.load(Kind::Ref, 0);
@@ -1251,6 +1271,13 @@ impl<'s> Body<'s, '_, '_> {
                     return Ok(Place::Local(i));
                 }
                 if let Some(i) = self.class.lexical_capture(name) {
+                    if self.is_static() {
+                        return Err(crate::diagnostic::static_reference(
+                            at,
+                            "variable",
+                            name.into(),
+                        ));
+                    }
                     return Ok(Place::Capture(i));
                 }
                 (Receiver::Implicit, name)

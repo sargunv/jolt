@@ -72,6 +72,7 @@ def flow():
     yield from protected_switches()
     yield from unnamed_variables()
     yield from definite_assignment()
+    yield from reachability()
     yield program(
         "flow-super-concrete-ancestor",
         """
@@ -1338,6 +1339,65 @@ def flow():
         "flow-type-switch-missing-subtype",
         "not.exhaustive",
         "sealed interface S permits A, B {} record A() implements S {} record B() implements S {} int f(S s) { return switch(s) { case A a -> 1; }; }",
+    )
+
+
+def reachability():
+    yield invalid(
+        "flow-alive-recovery",
+        "unreachable.stmt",
+        """int f() {
+            return 1;
+            ; ;
+            final int x = 2, y = 3;
+            return x + y;
+            final class Local {}
+        }
+        Bad() { throw new Error(); super(); }
+        void loop() { for (; false;) System.out.println(1); }""",
+    )
+    yield invalid(
+        "flow-alive-joins",
+        "unreachable.stmt",
+        """int f(boolean b) {
+            if (b) {
+                do { return 1; int x = 0; } while (false);
+            } else {
+                try { synchronized (this) { return 2; int y = 1; } }
+                finally { System.out.println(b); }
+            }
+        }
+        int g(int n) {
+            return switch (n) { default -> { yield n; int z = 2; } };
+        }
+        int h(int n) {
+            switch (n) { default: return n; int z = 2; }
+            return 3;
+        }
+        int i(int n) {
+            switch (n) { default -> { return n; int z = 2; } }
+        }""",
+    )
+    yield invalid(
+        "flow-alive-attr-first",
+        "cant.resolve.location",
+        """void f() { return; unknown++; }
+        void g() { while (false) missing = 1; }""",
+    )
+    yield invalid(
+        "flow-alive-attr-limit",
+        "cant.resolve.location",
+        "void f() { return; " + ";" * 101 + " unknown++; }",
+    )
+    yield invalid(
+        "flow-alive-resource-uses",
+        "try.with.resources.expr.effectively.final.var",
+        """AutoCloseable r, s;
+        void f(AutoCloseable t) throws Exception {
+            try (r; this.s; t) {}
+            class Local { void run() throws Exception { try (t) {} } }
+            t = null;
+        }""",
     )
 
 

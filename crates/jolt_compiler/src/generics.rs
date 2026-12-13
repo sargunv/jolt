@@ -2877,6 +2877,7 @@ pub(super) fn static_boundary(current: Node<'_>) -> bool {
         .or_else(|| field.and_then(j::FieldDeclaration::modifiers))
         .or_else(|| class.and_then(j::ClassDeclaration::modifiers));
     j::InterfaceDeclaration::cast(current).is_some()
+        || j::AnnotationInterfaceDeclaration::cast(current).is_some()
         || j::EnumDeclaration::cast(current).is_some()
         || j::RecordDeclaration::cast(current).is_some()
         || j::StaticInitializer::cast(current).is_some()
@@ -2885,9 +2886,11 @@ pub(super) fn static_boundary(current: Node<'_>) -> bool {
         }))
 }
 
-pub(super) fn variable<'a>(name: &str, site: Node<'a>) -> Option<j::TypeParameter<'a>> {
-    let mut node = site.parent();
-    while let Some(current) = node {
+/// `Resolve.findTypeVar` searches past static declarations. An inaccessible
+/// type variable still shadows a same-named top-level class or import.
+fn find_variable<'a>(name: &str, site: Node<'a>) -> Option<(j::TypeParameter<'a>, bool)> {
+    let mut static_only = false;
+    for current in std::iter::successors(site.parent(), |n| n.parent()) {
         if let Some(list) = parameters(current)
             && let Some(parameter) = list
                 .parameters()
@@ -2896,14 +2899,17 @@ pub(super) fn variable<'a>(name: &str, site: Node<'a>) -> Option<j::TypeParamete
                 .filter_map(crate::item)
                 .find(|p| p.name().is_some_and(|t| j::lexical_text(t) == name))
         {
-            return Some(parameter);
+            return Some((parameter, static_only));
         }
-        if static_boundary(current) {
-            break;
-        }
-        node = current.parent();
+        // A static declaration can still refer to its own parameters.
+        static_only = static_only || static_boundary(current);
     }
     None
+}
+
+pub(super) fn variable<'a>(name: &str, site: Node<'a>) -> Option<j::TypeParameter<'a>> {
+    find_variable(name, site)
+        .and_then(|(parameter, static_only)| (!static_only).then_some(parameter))
 }
 
 pub(super) fn bounds(list: j::TypeBoundList<'_>) -> Result<Vec<j::Type<'_>>> {
@@ -2985,15 +2991,40 @@ impl Symbols<'_> {
         name: &str,
         at: Node<'_>,
     ) -> Result<Option<Ty>> {
-        let Some(parameter) = variable(name, at) else {
+        let Some((parameter, static_only)) = find_variable(name, at) else {
             return Ok(None);
         };
-        // A class member shadows a type parameter introduced outside its
-        // body, but a method's own type parameter shadows that member.
+        // Resolve.findType gives immediate members precedence over the
+        // class's own parameter. Inherited members only shadow parameters
+        // declared in an outer scope. Method parameters win in either case.
         if let Some(nested) = unit.nested(self, name, at)?
             && parameter.syntax().text_range().start() < nested.body.start()
         {
-            return Ok(None);
+            let immediate = self
+                .get(&nested.binary, at)?
+                .member_of
+                .as_ref()
+                .is_some_and(|(owner, _)| owner == nested.scope);
+            let own_parameter = std::iter::successors(at.parent(), |n| n.parent())
+                .find(|n| {
+                    n.text_range().start() < nested.body.start() && unit.declared_name(*n).is_some()
+                })
+                .and_then(parameters)
+                .and_then(j::TypeParameterList::parameters)
+                .is_some_and(|list| Some(list.syntax()) == parameter.syntax().parent());
+            if immediate || !own_parameter {
+                return Ok(None);
+            }
+        }
+        if static_only {
+            if self.local_type_name(name, at)?.is_some() {
+                return Ok(None);
+            }
+            return Err(crate::diagnostic::static_reference(
+                at,
+                "type.variable",
+                name.into(),
+            ));
         }
         if at
             .parent()
@@ -3002,9 +3033,19 @@ impl Symbols<'_> {
         {
             return Err(error(at, "cannot instantiate a type variable"));
         }
-        let erasure = if let Some((_, owner)) = declared_bounds(parameter)? {
-            self.resolve(unit, &owner, at)?
-                .ok_or_else(|| error(at, format!("cannot resolve type {owner}")))?
+        let erasure = if let Some((list, owner)) = declared_bounds(parameter)? {
+            let bound = list.bounds().at(at)?.syntax();
+            let Some(erasure) = self.resolve(unit, &owner, bound)? else {
+                if matches!(find_variable(&owner, bound), Some((_, true))) {
+                    return Err(crate::diagnostic::static_reference(
+                        bound,
+                        "type.variable",
+                        owner,
+                    ));
+                }
+                return Err(error(bound, format!("cannot resolve type {owner}")));
+            };
+            erasure
         } else {
             "java/lang/Object".into()
         };

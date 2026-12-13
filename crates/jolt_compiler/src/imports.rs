@@ -354,6 +354,32 @@ impl Symbols<'_> {
         )
     }
 
+    // Resolve.findType rejects an unqualified inner type in a static
+    // context only when both the lookup class and the declaring outer
+    // class are parameterized.
+    fn check_static_type(
+        &mut self,
+        member: &str,
+        scope: &str,
+        at: Node<'_>,
+        in_scope: impl Fn(&Node<'_>) -> bool,
+    ) -> Result<()> {
+        if let Some(outer) = self.get(member, at)?.enclosing_class.clone()
+            && self.raw_member(scope, &[], None, at)?
+            && (scope == outer || self.raw_member(&outer, &[], None, at)?)
+            && std::iter::successors(at.parent(), |n| n.parent())
+                .take_while(in_scope)
+                .any(crate::generics::static_boundary)
+        {
+            let symbol = crate::diagnostic::symbol::class_name(member, at, self);
+            let head = j::ClassType::cast(at)
+                .and_then(j::ClassType::segments)
+                .map_or(at, AstNode::syntax);
+            return Err(crate::diagnostic::static_reference(head, "class", symbol));
+        }
+        Ok(())
+    }
+
     pub(super) fn simple_type(
         &mut self,
         unit: &Unit<'_>,
@@ -362,9 +388,20 @@ impl Symbols<'_> {
     ) -> Result<Option<String>> {
         let imports = unit.bindings.get().at(at)?;
         if let Some(local) = self.local_type_name(name, at)? {
+            if let Some(entry) = self.local_types.get(&local)
+                && entry.member
+                && let Some(parent) = self.local_types.get(&entry.owner)
+            {
+                let site = parent.site;
+                self.check_static_type(&local, &entry.owner.clone(), at, |n| n.id() != site)?;
+            }
             return Ok(Some(local));
         }
         if let Some(nested) = unit.nested(self, name, at)? {
+            self.check_static_type(&nested.binary, nested.scope, at, |n| {
+                nested.body.start() <= n.text_range().start()
+                    && n.text_range().end() <= nested.body.end()
+            })?;
             return Ok(Some(nested.binary));
         }
         let mut found = imports.types.get(name).map(|(ty, _)| ty.clone());
@@ -486,6 +523,7 @@ impl Symbols<'_> {
         if let Some(r) = self.field(caller, caller, name, false, at)? {
             return Ok(Some((r, Receiver::Implicit)));
         }
+        self.local_types.check_static_reference(caller, name, at)?;
         let mut outer = self.lexical_owner(caller);
         while let Some(owner) = outer {
             // A protected field inherited by the enclosing subclass is
@@ -493,6 +531,7 @@ impl Symbols<'_> {
             if let Some(r) = self.field(&owner, &owner, name, false, at)? {
                 return Ok(Some((r, Receiver::Enclosing(owner))));
             }
+            self.local_types.check_static_reference(&owner, name, at)?;
             outer = self.lexical_owner(&owner);
         }
         let imports = unit.bindings.get().at(at)?;

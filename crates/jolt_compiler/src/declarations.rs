@@ -879,7 +879,7 @@ impl<'s> Declaration<'s> {
         symbols: &mut Symbols<'_>,
     ) -> Result<Self> {
         if let Some(outer) = member_of {
-            symbols.enter_nest(&name, outer);
+            symbols.enter_nest(&name, outer, false);
         }
         if header.outer.is_none()
             && header.flags & a::PUBLIC != 0
@@ -1188,12 +1188,8 @@ impl<'s> Declaration<'s> {
         if matches!(body, Implementation::Abstract) != (flags & (a::ABSTRACT | a::NATIVE) != 0) {
             return Err(error(node, "invalid method body or modifiers"));
         }
-        let mut ret = symbols.ty(self.unit, m.return_type().at(node)?)?;
-        if m.dimensions().is_some() {
-            ret = ret.array(dimensions(m.dimensions()), node)?;
-        }
         let name = self.unit.text(m.name().at(node)?);
-        let method = Method::new(node, name, flags & !(DEFAULT | a::STRICT), ret, body);
+        let method = Method::new(node, name, flags & !(DEFAULT | a::STRICT), Ty::Void, body);
         self.add_method(method, m.parameters(), m.throws(), symbols)?;
         if default {
             let method = &self.methods.last().at(node)?.member;
@@ -1367,13 +1363,16 @@ impl<'s> Declaration<'s> {
     fn receiver_parameter(
         &self,
         receiver: j::ReceiverParameter<'s>,
-        index: usize,
         method: &Method<'s>,
         symbols: &mut Symbols<'_>,
     ) -> Result<()> {
         let at = receiver.syntax();
-        if index != 0 || method.member.access & a::STATIC != 0 {
-            return Err(error(at, "invalid receiver parameter"));
+        if method.member.access & a::STATIC != 0 {
+            symbols.log.at(
+                self.unit.source,
+                crate::diagnostic::static_reference(at, "variable", "this".into()),
+            );
+            return Ok(());
         }
         let qualifier = receiver.qualifier().map(|token| self.unit.text(token));
         let ty = symbols.ty(self.unit, receiver.r#type().at(at)?)?;
@@ -1398,7 +1397,9 @@ impl<'s> Declaration<'s> {
                 symbols.source[&self.name]
                     .enclosing_class
                     .as_deref()
-                    .ok_or_else(|| error(at, "expected enclosing instance receiver"))?
+                    .ok_or_else(|| {
+                        crate::diagnostic::static_reference(at, "variable", "this".into())
+                    })?
             }
         } else {
             if qualifier.is_some() {
@@ -1449,37 +1450,26 @@ impl<'s> Declaration<'s> {
         Ok(())
     }
 
-    fn add_method(
-        &mut self,
-        mut method: Method<'s>,
+    fn method_parameters(
+        &self,
+        method: &mut Method<'s>,
         params: Option<j::FormalParameterList<'s>>,
-        throws: Option<j::ThrowsClause<'s>>,
         symbols: &mut Symbols<'_>,
-    ) -> Result<()> {
+    ) -> Result<(String, Option<j::ReceiverParameter<'s>>)> {
         let node = method.node;
-        let mut exceptions = vec![];
-        for ty in throws
-            .and_then(j::ThrowsClause::exceptions)
-            .into_iter()
-            .flat_map(j::TypeList::elements)
-            .filter_map(item)
-        {
-            let ty = symbols.ty(self.unit, ty)?;
-            let (Ty::Class(name) | Ty::Variable(_, name)) = &ty else {
-                return Err(error(node, "expected exception type"));
-            };
-            method.member.exceptions.push(name.clone());
-            exceptions.push(ty);
-        }
         let mut desc = String::from("(");
+        let mut receiver = None;
         for (index, param) in params
             .into_iter()
             .flat_map(j::FormalParameterList::elements)
             .filter_map(item)
             .enumerate()
         {
-            if let j::FormalParameterSyntax::ReceiverParameter(receiver) = param {
-                self.receiver_parameter(receiver, index, &method, symbols)?;
+            if let j::FormalParameterSyntax::ReceiverParameter(r) = param {
+                if index != 0 {
+                    return Err(error(r.syntax(), "invalid receiver parameter"));
+                }
+                receiver = Some(r);
                 continue;
             }
             let j::FormalParameterSyntax::FormalParameter(p) = param else {
@@ -1515,6 +1505,43 @@ impl<'s> Declaration<'s> {
                 .push((name, ty, final_modifier(p.modifiers())?));
         }
         desc.push(')');
+        Ok((desc, receiver))
+    }
+
+    fn add_method(
+        &mut self,
+        mut method: Method<'s>,
+        params: Option<j::FormalParameterList<'s>>,
+        throws: Option<j::ThrowsClause<'s>>,
+        symbols: &mut Symbols<'_>,
+    ) -> Result<()> {
+        let node = method.node;
+        // MemberEnter.signature attributes these in diagnostic order.
+        let mut signature = crate::generics::prefix(node, Some((symbols, self.unit)), None)?;
+        let (mut desc, receiver) = self.method_parameters(&mut method, params, symbols)?;
+        if let Some(m) = j::MethodDeclaration::cast(node) {
+            method.ret = symbols.ty(self.unit, m.return_type().at(node)?)?;
+            if m.dimensions().is_some() {
+                method.ret = method.ret.array(dimensions(m.dimensions()), node)?;
+            }
+        }
+        if let Some(receiver) = receiver {
+            self.receiver_parameter(receiver, &method, symbols)?;
+        }
+        let mut exceptions = vec![];
+        for ty in throws
+            .and_then(j::ThrowsClause::exceptions)
+            .into_iter()
+            .flat_map(j::TypeList::elements)
+            .filter_map(item)
+        {
+            let ty = symbols.ty(self.unit, ty)?;
+            let (Ty::Class(name) | Ty::Variable(_, name)) = &ty else {
+                return Err(error(node, "expected exception type"));
+            };
+            method.member.exceptions.push(name.clone());
+            exceptions.push(ty);
+        }
         if self
             .methods
             .iter()
@@ -1526,7 +1553,6 @@ impl<'s> Declaration<'s> {
             ));
         }
         desc.push_str(&method.ret.descriptor());
-        let mut signature = crate::generics::prefix(node, Some((symbols, self.unit)), None)?;
         signature.push('(');
         for (_, ty, _) in &method.params {
             signature.push_str(&ty.signature());

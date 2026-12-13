@@ -40,7 +40,10 @@ use crate::{
 use jolt_classfile::{Field, Kind, access as a};
 use jolt_java_syntax as j;
 use jolt_syntax::{AstNode, NodeId, TextSize};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 #[derive(Default)]
 pub(super) struct LocalTypes {
@@ -65,6 +68,9 @@ pub(super) struct LocalClass {
     pub member: bool,
     pub method: Option<(String, String)>,
     pub captures: Arc<[Capture]>,
+    /// Enclosing variables hidden behind a static boundary. They still
+    /// shadow fields of the enclosing class, but need no constructor slot.
+    pub inaccessible: HashSet<String>,
 }
 
 impl LocalTypes {
@@ -74,6 +80,25 @@ impl LocalTypes {
 
     pub(super) fn get(&self, owner: &str) -> Option<&LocalClass> {
         self.entries.get(owner)
+    }
+
+    pub(super) fn check_static_reference(
+        &self,
+        owner: &str,
+        name: &str,
+        at: Node<'_>,
+    ) -> Result<()> {
+        if self
+            .get(owner)
+            .is_some_and(|c| c.inaccessible.contains(name))
+        {
+            return Err(crate::diagnostic::static_reference(
+                at,
+                "variable",
+                name.into(),
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn register_captures(&mut self, decl: &Declaration<'_>) -> Result<()> {
@@ -216,10 +241,8 @@ impl<'s> Body<'s, '_, '_> {
         }
         crate::validate::bridge_metadata(classes, Some(self.class), self.symbols)?;
         for i in start..classes.len() {
-            if classes[i].header.source_flags & a::STATIC == 0 {
-                let (parents, current) = classes.split_at_mut(i);
-                self.prepare_captures(&mut current[0], parents)?;
-            }
+            let (parents, current) = classes.split_at_mut(i);
+            self.prepare_captures(&mut current[0], parents)?;
         }
         // A local class's own constant fields can depend on constant
         // variables from the enclosing method, including a lambda body.
@@ -263,7 +286,11 @@ impl<'s> Body<'s, '_, '_> {
             };
             let mut decl = Declaration::enter_as(unit, header, name.clone(), parent, self.symbols)?;
             if header.outer.is_none() {
-                self.symbols.enter_nest(&name, owner);
+                self.symbols.enter_nest(
+                    &name,
+                    owner,
+                    header.source_flags & a::STATIC == 0 && self.early_receiver(),
+                );
                 if header.source_flags & a::STATIC == 0
                     && let Some(outer) = self.local_enclosing_instance()
                 {
@@ -321,6 +348,7 @@ impl<'s> Body<'s, '_, '_> {
                     member: parent.is_some(),
                     method,
                     captures: Arc::default(),
+                    inaccessible: HashSet::new(),
                 },
             );
             if (header.outer.is_some() || scope.is_some()) && header.source_flags & a::STATIC == 0 {
@@ -338,6 +366,38 @@ impl<'s> Body<'s, '_, '_> {
         parents: &[Declaration<'s>],
     ) -> Result<()> {
         let at = decl.header.node;
+        if decl.header.source_flags & a::STATIC != 0 {
+            // A static member only sees names captured by its enclosing
+            // class. Local records, enums and interfaces start at the
+            // enclosing method's scope instead (JLS §6.5.6.1).
+            let mut names = HashSet::new();
+            let captures = if let Some(parent) = decl.header.outer {
+                &parents[parent].captures
+            } else {
+                names.extend(self.locals.iter().map(|l| l.name));
+                &self.class.captures
+            };
+            names.extend(
+                captures
+                    .iter()
+                    .filter(|c| c.lexical)
+                    .map(|c| c.name.as_str()),
+            );
+            if !names.is_empty() {
+                let class = self
+                    .symbols
+                    .local_types
+                    .entries
+                    .get_mut(&decl.name)
+                    .at(at)?;
+                class.inaccessible.extend(
+                    crate::anonymous::free_references(self.class.unit, decl.header.members)
+                        .filter(|(name, _)| names.remove(*name))
+                        .map(|(name, _)| name.to_owned()),
+                );
+            }
+            return Ok(());
+        }
         if self.is_static()
             && self
                 .symbols
@@ -426,9 +486,10 @@ impl<'s> Body<'s, '_, '_> {
     pub(super) fn load_capture(&mut self, index: usize, at: Node<'_>) -> Result<()> {
         let c = &self.class.captures[index];
         if self.is_static() {
-            return Err(error(
+            return Err(crate::diagnostic::static_reference(
                 at,
-                format!("cannot reference {} from a static context", c.name),
+                "variable",
+                c.name.clone(),
             ));
         }
         if let Some(value) = &c.constant {
@@ -483,6 +544,19 @@ impl<'s> Body<'s, '_, '_> {
 
     pub(super) fn pass_captures(&mut self, owner: &str, at: Node<'_>) -> Result<()> {
         if let Some(local) = self.symbols.local_types.get(owner) {
+            // A static method can instantiate a class capturing its own
+            // locals, but cannot supply values from an enclosing method.
+            if self.is_static()
+                && local
+                    .captures
+                    .iter()
+                    .any(|c| c.origin != self.class.header.node.id())
+            {
+                return Err(crate::diagnostic::ReceiverError::LocalInstantiation(
+                    local.simple.clone(),
+                )
+                .at(at));
+            }
             let captures = Arc::clone(&local.captures);
             for capture in captures.iter() {
                 self.pass_capture(capture, at)?;
