@@ -10,7 +10,7 @@ verification and execution are independent checks.
 
 These are separate, overlapping selections. The generated inputs use seed 2501
 and 512 methods per family. The measurements used native debug builds on macOS
-arm64. The runner checked `e291f6ae` with `--reference` against verified pairs
+arm64. The runner checked `23ac4840` with `--reference` against verified pairs
 of javac builds. The combined and client selections each have two fresh javac
 builds per input. The default, extended, core and library rows select their case
 names from the combined run. No reference changed between repeats. There were no
@@ -18,13 +18,13 @@ extra output paths or harness failures.
 
 | Selection                          | Exact cases | Javac classes | Identical | Changed | Missing |
 | ---------------------------------- | ----------: | ------------: | --------: | ------: | ------: |
-| Default parity                     |     589/589 |         1,023 |     1,023 |       0 |       0 |
-| Extended parity                    |     569/574 |           629 |       628 |       1 |       0 |
-| Combined `all` selection           | 1,740/2,166 |        11,455 |    11,428 |      27 |       0 |
+| Default parity                     |     622/622 |         1,055 |     1,055 |       0 |       0 |
+| Extended parity                    |     602/607 |           661 |       660 |       1 |       0 |
+| Combined `all` selection           | 1,787/2,199 |        11,487 |    11,474 |      13 |       0 |
 | Core                               |       20/20 |           395 |       395 |       0 |       0 |
 | Local `flow-cleanup-*`             |         6/6 |             7 |         7 |       0 |       0 |
-| OpenJDK compile actions            | 1,008/1,517 |         2,231 |     2,203 |      24 |       4 |
-| OpenJDK main actions, compile only |     433/508 |         1,701 |     1,639 |      62 |       0 |
+| OpenJDK compile actions            | 1,010/1,517 |         2,231 |     2,205 |      22 |       4 |
+| OpenJDK main actions, compile only |     445/508 |         1,701 |     1,654 |      47 |       0 |
 | OpenJDK multi-file compile actions |       20/30 |            80 |        80 |       0 |       0 |
 | All library builds                 |       46/46 |         8,638 |     8,638 |       0 |       0 |
 | SLF4J API 2.0.17, 47 sources       |         1/1 |            53 |        53 |       0 |       0 |
@@ -37,8 +37,8 @@ The library suite includes six Spring modules individually and together in
 classfiles out of 6,880. All 46 builds agree on acceptance, output paths and
 diagnostic streams, including 100 warnings and 34 notes.
 
-The default selection includes all of core and 261 rejected programs. The
-diagnostic streams match on 607 displayed errors, 75 warnings and 66 notes. One
+The default selection includes all of core and 274 rejected programs. The
+diagnostic streams match on 620 displayed errors, 75 warnings and 68 notes. One
 program triggers 103 errors and checks javac's summary at the display limit. CI
 also runs the independent semantic oracle. Neither selection establishes Java
 language conformance. The compiler checkpoint for comparison is `38f7f50c`.
@@ -48,22 +48,22 @@ language conformance. The compiler checkpoint for comparison is `38f7f50c`.
 The `all` selection takes the union of the extended cases, the local semantic
 cases, standalone Spring inputs and the library suite. It counts each case name
 once. It excludes the separate OpenJDK actions and cross-compiler clients. Both
-compilers agree on acceptance and output paths for all 2,166 cases.
+compilers agree on acceptance and output paths for all 2,199 cases.
 
 | Javac outcome | Cases | Exact | Classfile differences | Diagnostic differences |
 | ------------- | ----: | ----: | --------------------: | ---------------------: |
-| Accepted      |   984 |   958 |                    26 |                      1 |
-| Rejected      | 1,182 |   782 |                     0 |                    400 |
+| Accepted      | 1,004 |   991 |                    13 |                      1 |
+| Rejected      | 1,195 |   796 |                     0 |                    399 |
 
 The one successful case with different diagnostics also has a different
 classfile. In `reference-secondary-receiver`, javac emits two unchecked
 operation notes for a program that casts an `Object` to an intersection
 containing `Right<String>`. Jolt emits neither note.
 
-Of the 400 nonmatching rejections, 331 lack a decoded Jolt error. The first
-decoded error differs in key for 19, position for six and arguments for 39. Five
+Of the 399 nonmatching rejections, 331 lack a decoded Jolt error. The first
+decoded error differs in key for 19, position for six and arguments for 38. Five
 have matching first errors and other differences in stderr. The largest groups
-of nonmatching rejections start with `prob.found.req` (59), `cant.apply.symbol`
+of nonmatching rejections start with `prob.found.req` (58), `cant.apply.symbol`
 (32) and `cant.resolve.location` (13).
 
 The `receiver-*` and `static-type-*` cases check 38 programs, including
@@ -91,12 +91,12 @@ upstream expectation. The `main` row measures compilation only.
 
 | Selection  | Excluded paths | Isolated disagreements | Exact javac successes | Exact javac rejections |
 | ---------- | -------------: | ---------------------: | --------------------: | ---------------------: |
-| Compile    |          4,037 |                     25 |               598/625 |                410/892 |
-| Main       |          5,046 |                     25 |               432/483 |                   1/25 |
+| Compile    |          4,037 |                     25 |               600/625 |                410/892 |
+| Main       |          5,046 |                     25 |               444/483 |                   1/25 |
 | Multi-file |          5,524 |                      0 |                 16/16 |                   4/14 |
 
-All three selections agree on acceptance. Of the 27 nonmatching successful
-compile actions, 24 have classfile differences and three have different warnings
+All three selections agree on acceptance. Of the 25 nonmatching successful
+compile actions, 22 have classfile differences and three have different warnings
 or notes. Of the 482 nonmatching rejections, 330 have no decoded Jolt error. The
 first decoded error differs in key for 60, in position for 11 and in arguments
 for 35. The other 46 have matching first errors and differences elsewhere in
@@ -143,25 +143,41 @@ function of one parameter and receives a lambda with two. The diagnostic
 includes all three lambda positions, even though checking stops at the first
 lambda.
 
-In the main selection, the 51 nonmatching successful builds differ only in
+In the main selection, the 39 nonmatching successful builds differ only in
 classfile contents. All 25 isolated rejections in that selection correspond to
 tests that expect to compile in their upstream environment.
 
 ## Independent checks
 
+On `23ac4840`, the independent oracle agrees on 186 accepted and 172 rejected
+cases across `infer-lambda-chain-*`, `infer-supplier-*`, `functional-*`,
+`intersection-*`, `inner-*`, `local-*`, `flow-protected-*`, `flow-type-switch-*`
+and `lower-*`. One execution of `inner-deep-private-inheritance` timed out after
+five seconds. The saved classfiles were identical. Both direct runs under
+`-Xverify:all` printed `42` and the isolated oracle rerun passed. The enum
+replacement check agrees on the original, reordered, shortened and extended enum
+definitions.
+
+All 62 separate probes of generic receivers, functional arguments and exception
+suppliers match on exit status, stderr and classfiles. Given
+`<T> Supplier<T> pick(Function<T, Supplier<T>> fn)` and a
+`Supplier<String> src`, both compilers reject `var actual = pick(s -> src)` and
+two block variants. The implicit input resolves to `Object` before the body is
+checked, so the required return is `Supplier<Object>`. The explicit parameter
+`(String s) -> src` is valid. The default suite checks 29 `deferred-input-*`
+cases, including cyclic dependencies and both orders of sibling operands.
+
+A separate 220-case probe of lambda inputs and method references compares
+acceptance and diagnostics only. All decisions agree and 196 diagnostic streams
+match. The 24 differences include conflicting equality bounds, nested invocation
+positions and inexact references. For example, with
+`<T extends CharSequence, U extends T>` the diagnostic can show `Object` where
+javac uses `CharSequence`.
+
 On `e291f6ae`, the independent oracle agrees on 76 accepted and 94 rejected
 cases across `flow-protected-*`, `switch-*`, `infer-supplier-*`,
 `infer-lambda-chain-*`, `functional-conditional-*`, `functional-input-*`,
 `annotation-*`, `inner-deep-*` and `infer-common-*`.
-
-A separate set of 62 probes of generic receivers, functional arguments and
-exception suppliers matches on 59 programs. Jolt accepts three that javac
-rejects. Given `<T> Supplier<T> pick(Function<T, Supplier<T>> fn)` and a
-`Supplier<String> src`, javac infers the implicit parameter of
-`var actual = pick(s -> src)` as `Object`. The required result is then
-`Supplier<Object>`. Jolt lets the return value refine the parameter to `String`.
-The other two cases use block lambdas with one and two returns. The explicit
-parameter `(String s) -> src` is valid and matches.
 
 On `b6819b97`, the independent oracle agrees on 60 accepted and 231 rejected
 cases across `adversarial-*`, `binding-*`, `local-*` and `record-*`. The oracle
@@ -228,6 +244,11 @@ reviewed set. These counts measure behavior separately from byte equality.
 
 ## What the differences mean
 
+- `qualified-super-assignment` checks synthetic accessors for promoted
+  arithmetic and updates in the right operand. Javac checks whether both updates
+  refer to the same field symbol. Jolt compares selected names before
+  attributing the right operand. Distinct fields with the same name can cause
+  Jolt to split a read and write that javac combines.
 - All 11 successful `flow-protected-*` cases match. In
   `flow-protected-constructor`, Gen saves two arguments, two references to the
   same uninitialized allocation and the output stream before generating the
