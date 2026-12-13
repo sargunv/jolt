@@ -367,6 +367,7 @@ pub(super) fn compile(body: &mut Body<'_, '_, '_>) -> Result<()> {
             body.constructor_line(block);
             body.code.load(Kind::Ref, 0);
             body.code.invoke(Invoke::Special, RECORD, "<init>", "()V");
+            let patterns = body.code.pattern_scope();
             if let Some(compact) = compact {
                 let mut live = Liveness::Alive;
                 for entry in block
@@ -383,6 +384,7 @@ pub(super) fn compile(body: &mut Body<'_, '_, '_>) -> Result<()> {
                     live = body.block_statement(stmt, live)?;
                 }
                 if live == Liveness::Dead {
+                    body.finish_patterns(patterns, false)?;
                     return Ok(());
                 }
                 // Lower assigns each implicit field store the position of
@@ -399,6 +401,7 @@ pub(super) fn compile(body: &mut Body<'_, '_, '_>) -> Result<()> {
                     &ty.descriptor(),
                 );
             }
+            body.finish_patterns(patterns, true)?;
             if let Some(brace) = block.and_then(j::ConstructorBody::close_brace) {
                 body.line_at(brace.text_range().start());
             }

@@ -235,44 +235,52 @@ def inputs(root, cp, mp):
 
 
 def saved_references(path, summary, cases):
-    """Accept only original reports from the same isolated OpenJDK suite."""
+    """Accept only original reports from the same suite and toolchain."""
     original = json.loads(path.read_bytes())
     for key in ("jdk", "cwd", "platform", "environment"):
         if original[key] != summary[key]:
             raise ValueError(f"reference {key} changed")
+    suite = summary["options"]["suite"]
     if (
-        original["options"]["suite"] != summary["options"]["suite"]
+        original["options"]["suite"] != suite
         or original["options"].get("reference")
         or "failure" in original
-        or original["langtools"]["sha256"] != SHA256
-    ):
-        raise ValueError(
-            "expected a fresh reference for the same OpenJDK suite"
+        or original["counts"]["cases"]["failure"]
+        or (
+            suite.startswith("langtools-")
+            and original["langtools"]["sha256"] != SHA256
         )
+    ):
+        raise ValueError("expected a fresh reference for the same suite")
     roots = {}
     for case in cases:
-        entry = original["cases"].get(case.name)
+        name = f"client/{case.name}" if suite == "clients" else case.name
+        entry = original["cases"].get(name)
         if not entry or entry["status"] not in ("identical", "different"):
             raise ValueError(f"missing or failed reference for {case.name}")
         roots[case.name] = path.parent / str(int(entry["directory"]))
     return roots
 
 
-def reuse_pair(case, saved, root, report):
+def reuse_pair(case, saved, root, report, *, library):
     # Regenerate every command from the current selector. Never execute a
     # command from a report. Use the original source paths for both compilers.
-    old = json.loads((saved / "case.json").read_bytes())
+    directory = saved.parent if library else saved
+    old = json.loads((directory / "case.json").read_bytes())
+    if library:
+        old = old["library"]
     files = [saved / "src" / name for name in case.sources]
-    cp = saved / "empty"
-    expected = {
-        "sources": manifest(root / "src"),
-        "classpath": [{"path": str(cp), "sha256": {}}],
-        "module_path": [],
-    }
+    # Derive external paths from the selector, including their order. Build
+    # local dependencies again and check the bytes at the original path.
+    cp, mp, _ = oracle.dependency_paths(case, root)
+    expected = inputs(root, cp, mp)
+    if not case.classpath:
+        cp = saved / Path(cp).relative_to(root)
+        expected["classpath"][0]["path"] = str(cp)
     if (
         old["name"] != case.name
         or old["inputs"] != expected
-        or inputs(saved, cp, "") != expected
+        or inputs(saved, cp, mp) != expected
     ):
         raise ValueError("reference inputs changed")
     report["reference_root"] = str(saved)
@@ -280,7 +288,7 @@ def reuse_pair(case, saved, root, report):
     for side in ("javac", "repeat"):
         run = old["runs"][side]
         src, dst = saved / side, root / side
-        command = oracle.compile_command(None, src / "out", cp, files)
+        command = oracle.compile_command(None, src / "out", cp, files, mp)
         if (
             run["command"] != list(map(str, command))
             or run["path"] != os.environ["PATH"]
@@ -298,14 +306,16 @@ def reuse_pair(case, saved, root, report):
             raise ValueError(f"{side} outputs changed during copy")
         run["diagnostics"] = list(diagnostics((dst / "stderr").read_bytes()))
         report["runs"][side] = run
-    return files, cp, ""
+    return files, cp, mp
 
 
-def reference(case, root, report, upstream_test=None, saved=None):
+def reference(
+    case, root, report, upstream_test=None, saved=None, *, library=False
+):
     files = oracle.write_sources(root / "src", case.sources)
     runs = report["runs"] = {}
     if saved:
-        files, cp, mp = reuse_pair(case, saved, root, report)
+        files, cp, mp = reuse_pair(case, saved, root, report, library=library)
     else:
         cp, mp, _ = oracle.dependency_paths(case, root)
         report["inputs"] = inputs(root, cp, mp)
@@ -360,15 +370,18 @@ def check(case, root, jolt, *, client=False, upstream_test=None, saved=None):
             report["name"] = f"client/{case.name}"
             library = report["library"] = {"name": case.name}
             build = root / "library"
-            _, cp, mp = reference(case, build, library)
-            if inputs(build, cp, mp) != library["inputs"]:
+            original = saved / "library" if saved else None
+            _, cp, mp = reference(
+                case, build, library, saved=original, library=True
+            )
+            if inputs(original or build, cp, mp) != library["inputs"]:
                 raise ValueError("library inputs changed")
             case = Case(
                 report["name"],
                 {"Client.java": case.client},
                 main=None,
                 classpath=(
-                    build / "javac/out",
+                    (original or build) / "javac/out",
                     *case.classpath,
                     *case.module_path,
                 ),
@@ -386,6 +399,7 @@ def check(case, root, jolt, *, client=False, upstream_test=None, saved=None):
         report["status"] = "different" if report["differences"] else "identical"
     except (
         OSError,
+        KeyError,
         RuntimeError,
         ValueError,
         subprocess.TimeoutExpired,
@@ -551,7 +565,7 @@ def main():
     parser.add_argument(
         "--reference",
         type=Path,
-        help="reuse a verified pair of javac runs from a fresh langtools summary.json",
+        help="reuse a verified pair of javac runs from a fresh summary.json",
     )
     parser.add_argument("--case", default="*", help="case name or glob")
     parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 1, 4))
@@ -562,12 +576,8 @@ def main():
     args = parser.parse_args()
     if args.jobs < 1 or not 1 <= args.count <= 512:
         parser.error("jobs must be positive and count must be in 1..512")
-    if args.reference and (
-        args.self_test or not args.suite.startswith("langtools-")
-    ):
-        parser.error(
-            "--reference requires a native candidate and a langtools suite"
-        )
+    if args.reference and args.self_test:
+        parser.error("--reference requires a native candidate")
     jolt = None if args.self_test else args.jolt.resolve()
     base = ROOT / "target/compiler-parity"
     base.mkdir(parents=True, exist_ok=True)

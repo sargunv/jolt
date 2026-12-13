@@ -38,7 +38,7 @@ use crate::{
     types::Ty,
     unsupported,
 };
-use jolt_classfile::{Code, Condition, Field, Invoke, Kind, Label, Op, access};
+use jolt_classfile::{Code, Condition, Field, Invoke, Kind, Label, Op, PatternScope, access};
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
 
@@ -112,16 +112,16 @@ impl PreservedBindings {
         if falls {
             self.before_last_then = self.when_false.len();
             self.when_true.clear();
-            self.when_true.extend(yes.iter().map(|l| l.slot));
+            self.when_true.extend(yes.iter().flat_map(Local::slots));
         } else {
-            self.when_false.extend(no.iter().map(|l| l.slot));
+            self.when_false.extend(no.iter().flat_map(Local::slots));
         }
     }
 
     /// `TransPatterns.visitBlock` prepends the preserved declarations
     /// outside the synthetic block for the other bindings. An inner
     /// if's slot can outlive its name. Keep the declaration order
-    /// within both groups and leave record component slots alone.
+    /// within both groups, including two-slot record components.
     fn prepend(
         mut self,
         reserved: std::ops::Range<u16>,
@@ -137,12 +137,12 @@ impl PreservedBindings {
             return reserved.start;
         }
         // Mark the preserved slots, then assign the two contiguous
-        // ranges in declaration order. Each reserved pattern is a reference.
+        // ranges in declaration order. Wide locals move as a unit.
         let mut order = vec![0; reserved.len()];
         for slot in self
             .when_false
             .into_iter()
-            .chain(visible.iter().map(|l| l.slot))
+            .chain(visible.iter().flat_map(Local::slots))
         {
             if reserved.contains(&slot) {
                 order[usize::from(slot - reserved.start)] = 1;
@@ -250,6 +250,12 @@ pub(super) enum PatternValue {
     Stack(Option<Ty>),
 }
 
+#[derive(Clone, Copy)]
+enum PatternUse {
+    Value,
+    Branch(bool),
+}
+
 pub(super) struct Local<'s> {
     pub name: &'s str,
     /// First free JVM slot at declaration. A constant consumes no slot.
@@ -264,6 +270,10 @@ pub(super) struct Local<'s> {
 }
 
 impl<'s> Local<'s> {
+    fn slots(&self) -> std::ops::Range<u16> {
+        self.slot..self.slot + 1 + u16::from(self.ty.wide())
+    }
+
     fn new(name: &'s str, ty: Ty, slot: u16, is_final: bool, assigned: bool) -> Self {
         Self {
             name,
@@ -331,9 +341,11 @@ pub(super) struct Body<'s, 'b, 'p> {
     pub(super) lambda_context: Option<LambdaContext<'b, 's>>,
     pub(super) next_slot: u16,
     pub(super) guard_start: Option<u16>,
+    pattern_position: Option<jolt_syntax::TextSize>,
+    pub(super) prologue_handler: Option<Label>,
     /// `TransPatterns` hoists storage, but names still enter scope only
     /// on the matching edge. Key by declaration, since arms may reuse names.
-    pattern_slots: std::collections::HashMap<jolt_syntax::NodeId, u16>,
+    pub(super) pattern_slots: std::collections::HashMap<jolt_syntax::NodeId, u16>,
     pub(super) capture_start: u16,
     pub(super) before_super: bool,
     /// Whether the enclosing field or block initializer is static. Lambda
@@ -363,6 +375,8 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             code: Code::new(),
             next_slot: u16::from(method.member.access & access::STATIC == 0),
             guard_start: None,
+            pattern_position: None,
+            prologue_handler: None,
             pattern_slots: std::collections::HashMap::new(),
             before_super: false,
             capture_start: 0,
@@ -432,28 +446,39 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 return Ok((Some(b.code), inferred));
             }
         };
+        if matches!(
+            method.body,
+            Implementation::Block(_) | Implementation::Lambda(_)
+        ) {
+            b.finish_patterns(PatternScope::default(), falls)?;
+        }
         b.error_uncaught()?;
         if falls {
-            let end = b.end_position();
-            if method.ret != Ty::Void {
-                let mut failure = error(method.node, "missing return statement")
-                    .with_detail(crate::diagnostic::Detail::MissingReturn);
-                if let Some(offset) = end {
-                    failure.offset = offset;
-                }
-                return Err(failure);
-            }
-            b.check_finals(None, end);
-            // Lower may synthesize fields in subsequent methods. Gen
-            // normalizes a generated constructor only after all of them.
-            if !method.body.generated_constructor() {
-                if let Some(offset) = end {
-                    b.line_at(offset);
-                }
-                b.code.return_value(Kind::Void);
-            }
+            b.implicit_return()?;
         }
         Ok((Some(b.code), b.control.lambda))
+    }
+
+    fn implicit_return(&mut self) -> Result<()> {
+        let end = self.end_position();
+        if self.method.ret != Ty::Void {
+            let mut failure = error(self.method.node, "missing return statement")
+                .with_detail(crate::diagnostic::Detail::MissingReturn);
+            if let Some(offset) = end {
+                failure.offset = offset;
+            }
+            return Err(failure);
+        }
+        self.check_finals(None, end);
+        // Lower may synthesize fields in subsequent methods. Gen
+        // normalizes a generated constructor only after all of them.
+        if !self.method.body.generated_constructor() {
+            if let Some(offset) = end {
+                self.line_at(offset);
+            }
+            self.code.return_value(Kind::Void);
+        }
+        Ok(())
     }
 
     /// An implicit constructor reports each missing field at its declaration.
@@ -818,12 +843,28 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         } else {
             self.initialize(false)?;
         }
+        self.constructor_epilogue(entries)
+    }
+
+    fn constructor_epilogue(
+        &mut self,
+        entries: impl Iterator<Item = j::ConstructorBodyEntry<'s>>,
+    ) -> Result<bool> {
+        let patterns = self.code.pattern_scope();
         let mut live = Liveness::Alive;
         for e in entries {
             let j::ConstructorBodyEntry::BlockStatement(stmt) = e else {
                 return Err(feature(e.syntax()));
             };
             live = self.block_statement(stmt, live)?;
+        }
+        self.finish_patterns(patterns, live.completes())?;
+        if let Some(handler) = self.prologue_handler
+            && let Some(line) = self
+                .pattern_position
+                .and_then(|p| self.class.unit.lexical.line(p))
+        {
+            self.code.prologue_handler_line(handler, line);
         }
         Ok(live.completes())
     }
@@ -875,7 +916,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                         .field(op, &self.class.name, name, &ty.descriptor());
                 }
                 Initializer::Block(block, is_static) if *is_static == static_init => {
-                    if !self.block(*block)? {
+                    if !self.try_body(*block, Liveness::Alive)?.completes() {
                         return Err(error(
                             block.syntax(),
                             "initializer cannot complete normally",
@@ -893,6 +934,64 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
 
     pub(super) fn block(&mut self, block: j::Block<'s>) -> Result<bool> {
         Ok(self.block_flow(block, Liveness::Alive)?.completes())
+    }
+
+    /// `TransPatterns` attaches a handler to the try body and each
+    /// initializer block. Ordinary blocks, catches and finally clauses
+    /// contribute their accessor calls to the enclosing handler.
+    pub(super) fn try_body(&mut self, block: j::Block<'s>, live: Liveness) -> Result<Liveness> {
+        let scope = self.code.pattern_scope();
+        let completion = self.block_flow(block, live)?;
+        self.finish_patterns(scope, completion.completes())?;
+        Ok(completion)
+    }
+
+    pub(super) fn invoke_component(&mut self, owner: &str, name: &str, desc: &str, at: Node<'s>) {
+        self.line(at);
+        self.pattern_position(at.text_range().start());
+        self.code.invoke_component(owner, name, desc);
+    }
+
+    /// `TransPatterns.preparePatternMatchingCatchIfNeeded` uses the
+    /// maker's position when translation of the block ends.
+    pub(super) fn pattern_position(&mut self, offset: jolt_syntax::TextSize) {
+        self.pattern_position = Some(offset);
+    }
+
+    pub(super) fn finish_patterns(
+        &mut self,
+        scope: PatternScope,
+        falls: bool,
+    ) -> Result<Option<Label>> {
+        let Some(position) = self.pattern_position else {
+            return Ok(None);
+        };
+        let Some((handler, done)) = self.code.gen_pattern_catch(scope, falls) else {
+            return Ok(None);
+        };
+        let cause = self.temp(&Ty::Null, self.method.node)?;
+        self.line_at(position);
+        self.code.store(Kind::Ref, cause);
+        self.code.new_object("java/lang/MatchException");
+        self.code.emit(Op::Dup);
+        self.code.load(Kind::Ref, cause);
+        self.code.invoke(
+            Invoke::Virtual,
+            "java/lang/Throwable",
+            "toString",
+            "()Ljava/lang/String;",
+        );
+        self.code.load(Kind::Ref, cause);
+        self.code.invoke(
+            Invoke::Special,
+            "java/lang/MatchException",
+            "<init>",
+            "(Ljava/lang/String;Ljava/lang/Throwable;)V",
+        );
+        self.code.emit(Op::AThrow);
+        self.end_scopes(cause);
+        self.code.bind(done);
+        Ok(Some(handler))
     }
 
     pub(super) fn block_flow(
@@ -1355,10 +1454,21 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         Some(test)
     }
 
+    pub(super) fn reserve_guard_bindings(&mut self, expr: j::Expression<'s>) -> Result<()> {
+        for pattern in hoisted_patterns(expr) {
+            let node = pattern.syntax();
+            if self.class.unit.text(pattern.name().at(node)?) != "_" {
+                let slot = self.temp(&Ty::Null, node)?;
+                self.pattern_slots.insert(node.id(), slot);
+            }
+        }
+        Ok(())
+    }
+
     /// TransPatterns.BasicBindingContext forwards declarations to its
     /// parent up to the enclosing block. All conditions in an else-if
     /// ladder therefore reserve storage before the first arm's locals.
-    fn reserve_if_bindings(&mut self, mut branch: j::IfStatement<'s>) -> Result<()> {
+    fn reserve_if_bindings(&mut self, mut branch: j::IfStatement<'s>) -> Result<bool> {
         if !matches!(branch.else_branch(), Some(j::Statement::IfStatement(_))) {
             // A single short-circuit condition can contain a mix of
             // preserved bindings and bindings local to a subexpression.
@@ -1368,23 +1478,23 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                     j::Expression::ParenthesizedExpression(p) => p.expression().at(p.syntax())?,
                     j::Expression::UnaryExpression(u) => u.operand().at(u.syntax())?,
                     j::Expression::BinaryExpression(b) => break b.operator().at(b.syntax())?,
-                    _ => return Ok(()),
+                    j::Expression::InstanceofExpression(test) => {
+                        return Ok(matches!(
+                            test.target(),
+                            Some(j::InstanceofTargetSyntax::RecordPattern(_))
+                        ));
+                    }
+                    _ => return Ok(false),
                 };
             };
             if !matches!(j::lexical_text(op).as_ref(), "&&" | "||") {
-                return Ok(());
+                return Ok(false);
             }
         }
         loop {
-            for pattern in hoisted_patterns(branch.condition().at(branch.syntax())?) {
-                let node = pattern.syntax();
-                if self.class.unit.text(pattern.name().at(node)?) != "_" {
-                    let slot = self.temp(&Ty::Null, node)?;
-                    self.pattern_slots.insert(node.id(), slot);
-                }
-            }
+            self.reserve_guard_bindings(branch.condition().at(branch.syntax())?)?;
             let Some(j::Statement::IfStatement(next)) = branch.else_branch() else {
-                return Ok(());
+                return Ok(false);
             };
             branch = next;
         }
@@ -1392,16 +1502,16 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
 
     fn if_statement(&mut self, i: j::IfStatement<'s>, live: Liveness) -> Result<Liveness> {
         let first_slot = self.next_slot;
-        self.reserve_if_bindings(i)?;
+        let record = self.reserve_if_bindings(i)?;
         let reserved = first_slot..self.next_slot;
-        if reserved.len() < 2 {
-            return self.if_ladder(i, reserved, live);
+        if reserved.len() < 2 && !record {
+            return self.if_ladder(i, reserved, false, live);
         }
         // Only the ladder can refer to these slots. Reorder them once
         // the completion of every arm is known, before appending it.
         let region = self.code.region();
         let parent = std::mem::replace(&mut self.code, region);
-        let result = self.if_ladder(i, reserved, live);
+        let result = self.if_ladder(i, reserved, record, live);
         let ladder = std::mem::replace(&mut self.code, parent);
         self.code.append(ladder);
         result
@@ -1410,7 +1520,8 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
     fn if_ladder(
         &mut self,
         mut i: j::IfStatement<'s>,
-        reserved: std::ops::Range<u16>,
+        mut reserved: std::ops::Range<u16>,
+        record: bool,
         mut live: Liveness,
     ) -> Result<Liveness> {
         // Like the parser, walk an arbitrarily long else-if ladder without
@@ -1431,6 +1542,11 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             let start = self.locals.len();
             let otherwise = self.code.label();
             let mut negative = self.condition(i.condition().at(at)?, false, otherwise)?;
+            // The operand determines the component types. Once the
+            // test has retired its temporaries only bindings remain.
+            if record {
+                reserved.end = self.next_slot;
+            }
             let positive = i.then_branch().at(at)?;
             let branch = i.else_branch();
             let choice = self.prune_choice(
@@ -1504,6 +1620,9 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         }
         if self.locals.len() > base && self.control.breaks_enclosing_label(statement) {
             self.locals.truncate(base);
+        }
+        if self.pattern_position.is_some() && self.next_slot > reserved.start {
+            self.pattern_position(statement.text_range().start());
         }
         let limit = preserved.prepend(reserved, falls, &mut self.code, &mut self.locals[base..]);
         // TransPatterns.visitIf wraps non-escaping bindings in a block.
@@ -2261,7 +2380,15 @@ impl<'s> Body<'s, '_, '_> {
         let base = self.locals.len();
         let no = self.code.label();
         let done = self.code.label();
-        let negative = self.test_operand(expr, false, no);
+        let negative = if let j::Expression::InstanceofExpression(test) = expr {
+            let at = test.syntax();
+            let pattern = j::Pattern::cast(test.target().at(at)?.syntax()).at(at)?;
+            self.nested(1, at, |body| {
+                body.pattern(test, pattern, PatternUse::Value, no)
+            })
+        } else {
+            self.test_operand(expr, false, no)
+        };
         self.locals.truncate(base);
         let negative = negative?;
         self.merge(&negative.assigned);
@@ -2270,7 +2397,9 @@ impl<'s> Body<'s, '_, '_> {
         self.code.bind(no);
         self.code.int(0);
         self.code.bind(done);
-        self.end_scopes(first_slot);
+        // The let expression closes before the pending true edge joins
+        // its result. A following goto can absorb that edge (Code.branch).
+        self.end_scope_ranges(first_slot, false);
         Ok(Ty::Boolean)
     }
 
@@ -2362,7 +2491,7 @@ impl<'s> Body<'s, '_, '_> {
             }
             E::InstanceofExpression(i) => {
                 if let Some(pattern) = j::Pattern::cast(i.target().at(at)?.syntax()) {
-                    return self.pattern(i, pattern, sense, target);
+                    return self.pattern(i, pattern, PatternUse::Branch(sense), target);
                 }
             }
             _ => (),
@@ -2609,7 +2738,7 @@ impl<'s> Body<'s, '_, '_> {
         &mut self,
         test: j::InstanceofExpression<'s>,
         pattern: j::Pattern<'s>,
-        sense: bool,
+        usage: PatternUse,
         target: Label,
     ) -> Result<Guard<'s>> {
         let at = pattern.syntax();
@@ -2617,18 +2746,21 @@ impl<'s> Body<'s, '_, '_> {
         if source.kind() != Kind::Ref {
             return Err(error(at, "instanceof requires a reference"));
         }
+        let sense = matches!(usage, PatternUse::Branch(true));
         let miss = if sense { self.code.label() } else { target };
         let base = self.locals.len();
         let assigned = self.assigned();
-        match pattern {
-            j::Pattern::TypePattern(p) => {
-                self.test_pattern(&source, &value, p, miss)?;
-            }
-            j::Pattern::RecordPattern(p) => {
-                let temp = self.pattern_slot(&value, &source, at)?;
-                self.test_record(&source, temp, p, miss)?;
-            }
+        let operand = match pattern {
+            j::Pattern::TypePattern(p) => self.test_pattern(&source, &value, p, miss)?,
+            j::Pattern::RecordPattern(p) => self.test_record(&source, &value, p, miss)?,
             _ => return Err(feature(at)),
+        };
+        // Gen.genCond undefines the operand on both outgoing edges.
+        // Gen.visitLetExpr keeps it until the boolean value is loaded.
+        if let PatternUse::Branch(_) = usage
+            && let Some(slot) = operand
+        {
+            self.end_scopes(slot);
         }
         let bindings = if sense {
             self.code.goto(target);

@@ -29,7 +29,7 @@
 //! the caller keep their identities. Only labels and locals introduced
 //! by the finalizer get a fresh identity at each copy.
 
-use super::{Catch, Code, FrameHint, Insn, Kind, Label, Op};
+use super::{Catch, Code, FrameHint, Insn, Invoke, Kind, Label, Op, PatternScope};
 use crate::Result;
 
 impl Code {
@@ -122,7 +122,7 @@ impl Code {
                             segments.pop();
                         }
                     }
-                    FrameHint::Entry(_) | FrameHint::Operand(..) => (),
+                    FrameHint::Entry(_) | FrameHint::Accessor(_) | FrameHint::Operand(..) => (),
                 }
             }
             while let Some((_, slot)) = sites.next_if(|&(i, _)| i == pc) {
@@ -148,7 +148,22 @@ impl Code {
             scope,
             resume,
             first,
+            enclosing_patterns: true,
         });
+    }
+
+    // Gen.unwind emits each copy under the exit's current pattern
+    // configuration. A nested configuration only recognizes its own
+    // accessor trees, excluding any from the enclosing finalizer.
+    fn shadow_pattern_handler(&mut self, from: usize) {
+        for op in &mut self.insns[from..] {
+            if let Insn::Unwind {
+                enclosing_patterns, ..
+            } = op
+            {
+                *enclosing_patterns = false;
+            }
+        }
     }
 
     /// Record a handler from Gen.genTry. Its entry frame exists even
@@ -161,6 +176,92 @@ impl Code {
             target,
             exception: exception.map(str::to_owned),
         });
+    }
+
+    /// Remember the verifier state at entry to a pattern-owning block.
+    #[must_use]
+    pub fn pattern_scope(&self) -> PatternScope {
+        PatternScope {
+            pc: self.insns.len(),
+            hints: self.hints.len(),
+            catches: self.catches.len(),
+        }
+    }
+
+    /// `Gen.visitApply` protects just this synthetic accessor. Like local
+    /// lifetimes, the mark follows fragment rebasing and finalizer copies.
+    pub fn invoke_component(&mut self, owner: &str, name: &str, descriptor: &str) {
+        self.hints.push(FrameHint::Accessor(self.insns.len()));
+        self.invoke(Invoke::Virtual, owner, name, descriptor);
+    }
+
+    fn label_at(&mut self, pc: usize) -> Label {
+        let label = Label(self.label_base + self.labels.len());
+        self.labels.push(Some(pc));
+        label
+    }
+
+    /// `Gen.generatePatternMatchingCatch` starts one handler for the
+    /// block's surviving calls. Nested scopes have consumed their marks.
+    /// Returns the handler's entry and the continuation to bind after it.
+    #[must_use]
+    pub fn gen_pattern_catch(
+        &mut self,
+        scope: PatternScope,
+        falls: bool,
+    ) -> Option<(Label, Label)> {
+        if scope.pc > self.insns.len()
+            || scope.hints > self.hints.len()
+            || scope.catches > self.catches.len()
+        {
+            self.invalid = true;
+            return None;
+        }
+        let mut calls: Vec<_> = self
+            .hints
+            .extract_if(scope.hints.., |hint| matches!(hint, FrameHint::Accessor(_)))
+            .map(|mut hint| *hint.pc())
+            .collect();
+        if calls.is_empty() {
+            return None;
+        }
+        self.shadow_pattern_handler(scope.pc);
+        let live = self.reachable(&scope);
+        calls.retain(|&pc| pc >= scope.pc && live.get(pc - scope.pc) == Some(&true));
+        if calls.is_empty() {
+            return None;
+        }
+        let done = self.label();
+        if falls {
+            self.goto(done);
+        }
+        let handler = self.label_at(self.insns.len());
+        // A frame-only edge supplies Code.entryPoint(startState, Throwable).
+        // The exception table and type annotations omit empty intervals.
+        let start = self.label_at(scope.pc);
+        let caught = Some("java/lang/Throwable");
+        self.gen_catch(start, start, handler, caught);
+        for pc in calls {
+            let from = self.label_at(pc);
+            let to = self.label_at(pc + 1);
+            self.gen_catch(from, to, handler, caught);
+        }
+        Some((handler, done))
+    }
+
+    /// The two copies of a constructor's pattern handler share a source
+    /// position, known only after lowering the statements after `super()`.
+    pub fn prologue_handler_line(&mut self, handler: Label, line: u16) {
+        let Some(pc) = self.position(handler) else {
+            self.invalid = true;
+            return;
+        };
+        let i = self.lines.partition_point(|&(at, _)| at < pc);
+        if let Some((_, old)) = self.lines.get_mut(i).filter(|(at, _)| *at == pc) {
+            *old = line;
+        } else {
+            self.lines.insert(i, (pc, line));
+        }
     }
 
     /// Gen.genCatch and the catch-all handler use the same gaps, with
@@ -213,20 +314,22 @@ impl Code {
     /// discard the copy would still allocate its nested register segments.
     /// The region has one entry. Branches to enclosing labels leave it,
     /// and Gen.genTry enters each handler from its protected start.
-    fn reachable(&self) -> Vec<bool> {
+    /// Index from the start of the region so sequential initializer
+    /// blocks need no additional work for earlier blocks in this method.
+    fn reachable(&self, scope: &PatternScope) -> Vec<bool> {
         let mut handlers = hashbrown::HashMap::<_, Vec<_>>::new();
-        for catch in &self.catches {
+        for catch in &self.catches[scope.catches..] {
             if let (Some(start), Some(target)) =
                 (self.position(catch.start), self.position(catch.target))
             {
                 handlers.entry(start).or_default().push(target);
             }
         }
-        let mut live = vec![false; self.insns.len()];
-        let mut work = vec![0];
+        let mut live = vec![false; self.insns.len() - scope.pc];
+        let mut work = vec![scope.pc];
         while let Some(mut pc) = work.pop() {
             while let Some(op) = self.insns.get(pc) {
-                if std::mem::replace(&mut live[pc], true) {
+                if pc < scope.pc || std::mem::replace(&mut live[pc - scope.pc], true) {
                     break;
                 }
                 if let Some(targets) = handlers.remove(&pc) {
@@ -267,7 +370,7 @@ impl Code {
         completes: bool,
     ) -> Result<()> {
         let mut rewritten = self.region();
-        let live = (!body.insns.is_empty()).then(|| self.reachable());
+        let live = (!body.insns.is_empty()).then(|| self.reachable(&PatternScope::default()));
         let mut resume_at = 0;
         // Empty statements can have many scope boundaries but emit
         // no bytecode. Bound copied metadata separately from code size.
@@ -285,6 +388,9 @@ impl Code {
             }
             while hints.peek_mut().is_some_and(|h| *h.pc() == pc) {
                 let mut hint = hints.next().ok_or("missing frame hint")?;
+                if pc < resume_at && matches!(hint, FrameHint::Accessor(_)) {
+                    continue;
+                }
                 *hint.pc() = rewritten.insns.len();
                 rewritten.hints.push(hint);
             }
@@ -295,6 +401,7 @@ impl Code {
                 scope,
                 first: at,
                 resume,
+                enclosing_patterns,
             } = op
                 && scope == start
             {
@@ -322,6 +429,10 @@ impl Code {
                     .checked_sub(metadata)
                     .ok_or("finalizer expansion limit exceeded")?;
                 let mut copy = body.clone();
+                if !enclosing_patterns {
+                    copy.hints.retain(|h| !matches!(h, FrameHint::Accessor(_)));
+                    copy.shadow_pattern_handler(0);
+                }
                 if at > first {
                     copy.insert_local(first, at - first)?;
                 }

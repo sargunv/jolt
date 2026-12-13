@@ -2251,6 +2251,10 @@ impl<'s> Body<'s, '_, '_> {
         self.pass_captures(owner, at)?;
         if j::ConstructorInvocation::cast(at).is_some() {
             self.invocation_line(args);
+            // The arguments may contain patterns. Their handler must
+            // precede invokespecial, while this is still uninitialized.
+            self.prologue_handler =
+                self.finish_patterns(jolt_classfile::PatternScope::default(), true)?;
         }
         let descriptor = if owner == self.class.name && self.class.header.flags & access::ENUM != 0
         {

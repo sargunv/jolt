@@ -697,6 +697,33 @@ is evaluated only once. A final unconditional type pattern supplies the default
 branch and keeps its bootstrap argument. Falling through from another case
 enters the statements without repeating the label tests.
 
+A record pattern in an `instanceof` expression or switch expands into a sequence
+of component reads and tests. Each read names the earlier step that supplies its
+receiver. Jolt checks the direct components in declaration order before
+descending into nested records. It reserves slots for the bindings before it
+allocates temporaries for the tests.
+
+Adjacent record cases can share a component read. For example,
+`case Box(String s)` and `case Box(Integer i)` can use one nested switch on
+`Box.value()`. A failed guard retries that switch with the same value. If no
+label matches, the outer switch resumes after the group. An unrelated case or a
+test that accepts a null reference ends the group. A nested switch on a
+primitive uses a dynamic constant linked to `ConstantBootstraps.primitiveClass`
+for the type. Its final unconditional label also handles the null index.
+
+Grouping depends on whether each arm can complete normally. Jolt examines the
+ends of statements to a depth of 64. For loops it recognizes literal `true` and
+omitted conditions and treats any nested `break` as a possible exit. Unresolved
+cases can prevent sharing and cause extra accessor calls.
+
+During code generation Jolt marks each synthetic accessor invocation. A method,
+lambda, initializer block or `try` body can own a shared handler that wraps a
+thrown exception in `MatchException`. Each protected range covers just one call.
+Constructor code before and after the constructor invocation needs separate
+handlers because the verifier tracks the initialization of `this`. When a
+`finally` block is copied, the active handler scope at the exit determines which
+calls it protects.
+
 For an ordinary string switch, `Lower` saves the selector and initializes a
 label index to −1. The first switch groups labels by the Java hash of their
 UTF-16 code units. It checks colliding strings for equality in reverse source

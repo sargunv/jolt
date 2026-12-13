@@ -88,6 +88,7 @@ enum Item {
     Handle(u8, Member),
     NameAndType(Name, Name),
     InvokeDynamic(u16, Name, Name),
+    PrimitiveClass(Name),
     // A ClassDesc for the binary name, or an EnumDesc for its constant.
     Descriptor(Name, Option<Name>),
     Bits32(u8, [u8; 4]),
@@ -241,16 +242,31 @@ impl Pool {
                 self.reference(Item::Utf8(descriptor));
             }
             Item::InvokeDynamic(bootstrap, name, descriptor) => {
-                self.bytes.push(18);
-                u2(&mut self.bytes, bootstrap);
-                self.reference(Item::NameAndType(name, descriptor));
+                self.write_dynamic(18, bootstrap, name, descriptor);
+            }
+            Item::PrimitiveClass(name) => {
+                // TransPatterns.makePrimitive uses the primitive signature
+                // as the dynamic constant's name. All share one bootstrap.
+                let method = self.member_key(
+                    10,
+                    "java/lang/invoke/ConstantBootstraps",
+                    "primitiveClass",
+                    concat!(
+                        "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;",
+                        "Ljava/lang/Class;)Ljava/lang/Class;"
+                    ),
+                );
+                let bootstrap = self.bootstrap_index(BootstrapKey {
+                    method,
+                    arguments: Vec::new(),
+                });
+                let descriptor = self.name("Ljava/lang/Class;");
+                self.write_dynamic(17, bootstrap, name, descriptor);
             }
             Item::Descriptor(owner, constant) => {
                 let (bootstrap, descriptor) = self.descriptor_bootstrap(owner, constant);
                 let name = self.spelling("invoke");
-                self.bytes.push(17);
-                u2(&mut self.bytes, bootstrap);
-                self.reference(Item::NameAndType(name, descriptor));
+                self.write_dynamic(17, bootstrap, name, descriptor);
             }
             Item::Bits32(tag, bits) => {
                 self.bytes.push(tag);
@@ -261,6 +277,12 @@ impl Pool {
                 self.bytes.extend(bits);
             }
         }
+    }
+
+    fn write_dynamic(&mut self, tag: u8, bootstrap: u16, name: Name, descriptor: Name) {
+        self.bytes.push(tag);
+        u2(&mut self.bytes, bootstrap);
+        self.reference(Item::NameAndType(name, descriptor));
     }
 
     pub(super) fn constant(&mut self, value: &Constant) -> u16 {
@@ -391,6 +413,9 @@ impl Pool {
         Ok(match arg {
             BootstrapArg::Int(value) => Item::Bits32(3, value.to_be_bytes()),
             BootstrapArg::Class(name) => Item::Named(7, self.name(name)),
+            BootstrapArg::PrimitiveClass(signature) => {
+                Item::PrimitiveClass(self.spelling(signature))
+            }
             BootstrapArg::String(text) => Item::Named(8, self.spelling(text)),
             BootstrapArg::EnumDesc { owner, name } => Item::Descriptor(
                 self.spelling(&owner.replace('/', ".")),

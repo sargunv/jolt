@@ -238,6 +238,15 @@ pub enum Op {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Label(usize);
 
+/// Start of a block owning a synthetic record-pattern handler. No label
+/// or stack-map entry is needed unless the block emits accessor calls.
+#[derive(Clone, Copy, Default)]
+pub struct PatternScope {
+    pc: usize,
+    hints: usize,
+    catches: usize,
+}
+
 /// A static bootstrap method and its constant arguments (JVMS §4.7.23).
 #[derive(Clone, Debug)]
 pub struct Bootstrap {
@@ -252,6 +261,8 @@ pub struct Bootstrap {
 pub enum BootstrapArg {
     Int(i32),
     Class(String),
+    /// A primitive class literal, named by its JVM descriptor (e.g. `I`).
+    PrimitiveClass(String),
     String(String),
     /// A qualified enum label for a type switch. The owner is the
     /// declaring enum's JVM internal name, even for a constant with a body.
@@ -307,6 +318,8 @@ enum Insn {
         scope: Label,
         resume: Label,
         first: u16,
+        /// Whether the finalizer's enclosing pattern handler is active.
+        enclosing_patterns: bool,
     },
     Conversion(usize),
     Plain(Op),
@@ -387,6 +400,8 @@ struct Catch {
 #[derive(Clone, Debug)]
 enum FrameHint {
     Entry(usize),
+    /// The invocation alone is protected, excluding any result cast.
+    Accessor(usize),
     /// Code.newRegSegment at the catch-all's exception store.
     Segment(usize),
     Local(usize, u16, String),
@@ -399,6 +414,7 @@ impl FrameHint {
         match self {
             Self::Local(pc, ..)
             | Self::Entry(pc)
+            | Self::Accessor(pc)
             | Self::Segment(pc)
             | Self::Operand(pc, _)
             | Self::LocalEnd(pc, _) => pc,
@@ -851,7 +867,10 @@ impl Code {
         let insns = self.insns.iter_mut().filter_map(Insn::local_slot);
         let frames = self.hints.iter_mut().filter_map(|r| match r {
             FrameHint::Local(_, slot, _) | FrameHint::LocalEnd(_, slot) => Some(slot),
-            FrameHint::Entry(_) | FrameHint::Segment(_) | FrameHint::Operand(_, _) => None,
+            FrameHint::Entry(_)
+            | FrameHint::Accessor(_)
+            | FrameHint::Segment(_)
+            | FrameHint::Operand(_, _) => None,
         });
         let annotations = self
             .sites

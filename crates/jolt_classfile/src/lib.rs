@@ -45,6 +45,7 @@ pub use annotations::{
 };
 pub use code::{
     Bootstrap, BootstrapArg, Code, Condition, Field, Invoke, Kind, Label, MethodHandle, Op,
+    PatternScope,
 };
 pub use module::{Exports, Module, Provides, Requires};
 use pool::Pool;

@@ -36,7 +36,7 @@ use crate::{
     types::Ty,
     unsupported,
 };
-use jolt_classfile::{Condition, Invoke, Kind, Label, Op, access};
+use jolt_classfile::{Condition, Kind, Label, access};
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
 use std::collections::HashSet;
@@ -56,17 +56,6 @@ pub(super) struct Component {
     pub restriction: Restriction,
 }
 
-/// A switch has already tested the primary type unless a label
-/// combines several alternatives with distinct primary classes.
-#[derive(Clone, Copy)]
-enum Primary<'a> {
-    InstanceOf,
-    Switch {
-        selector: &'a Ty,
-        test_primary: bool,
-    },
-}
-
 impl<'s> Body<'s, '_, '_> {
     /// Attribute a label before collecting the bootstrap arguments. No
     /// label variables enter scope until dispatch reaches this label.
@@ -78,39 +67,6 @@ impl<'s> Body<'s, '_, '_> {
         match pattern {
             j::Pattern::TypePattern(p) => self.binding_type(selector, p),
             j::Pattern::RecordPattern(p) => self.record_pattern_type(selector, p),
-            _ => Err(feature(pattern.syntax())),
-        }
-    }
-
-    /// Emit the assignment and any component conditions for a selected
-    /// label. A failed condition resumes the enclosing switch at `miss`.
-    pub(super) fn bind_switch_pattern(
-        &mut self,
-        selector: &Ty,
-        slot: u16,
-        pattern: j::Pattern<'s>,
-        ty: &Ty,
-        miss: Label,
-        test_primary: bool,
-    ) -> Result<Option<Vec<Component>>> {
-        match pattern {
-            j::Pattern::TypePattern(p) => {
-                self.bind_type_pattern(
-                    selector,
-                    &PatternValue::Slot(slot),
-                    p,
-                    ty,
-                    test_primary.then_some(miss),
-                )?;
-                Ok(None)
-            }
-            j::Pattern::RecordPattern(p) => self.nested_expression(p.syntax(), |body| {
-                let primary = Primary::Switch {
-                    selector,
-                    test_primary,
-                };
-                body.deconstruct(slot, p, ty, miss, primary).map(Some)
-            }),
             _ => Err(feature(pattern.syntax())),
         }
     }
@@ -152,7 +108,7 @@ impl<'s> Body<'s, '_, '_> {
         value: &PatternValue,
         pattern: j::TypePattern<'s>,
         miss: Label,
-    ) -> Result<()> {
+    ) -> Result<Option<u16>> {
         let ty = self.binding_type(source, pattern)?;
         self.bind_type_pattern(source, value, pattern, &ty, Some(miss))
     }
@@ -166,20 +122,20 @@ impl<'s> Body<'s, '_, '_> {
             .transpose()
     }
 
-    fn bind_type_pattern(
+    pub(super) fn bind_type_pattern(
         &mut self,
         source: &Ty,
         value: &PatternValue,
         pattern: j::TypePattern<'s>,
         ty: &Ty,
         test: Option<Label>,
-    ) -> Result<()> {
+    ) -> Result<Option<u16>> {
         let at = pattern.syntax();
         // BasicBindingContext hoists the binding outside the temporary
         // for the operand. The store still runs only on the matching edge.
         let binding = self.declare_pattern(pattern, ty.clone())?;
         if binding.is_none() && test.is_none() {
-            return Ok(());
+            return Ok(None);
         }
         let name = verification_type(ty).at(at)?;
         let temp = if let PatternValue::Captured(i) = value {
@@ -219,11 +175,7 @@ impl<'s> Body<'s, '_, '_> {
             }
             self.code.store(Kind::Ref, slot);
         }
-        // Gen.genCond closes the operand's let-expression on both edges.
-        if matches!(value, PatternValue::Stack(_)) {
-            self.end_scopes(temp.at(at)?);
-        }
-        Ok(())
+        Ok(temp.filter(|_| matches!(value, PatternValue::Stack(_))))
     }
 
     /// Infer omitted record arguments from the selector's parameterization
@@ -251,205 +203,331 @@ impl<'s> Body<'s, '_, '_> {
         self.check_type_test(source, &ty, at)?;
         Ok(ty)
     }
+}
 
-    pub(super) fn test_record(
-        &mut self,
-        source: &Ty,
-        slot: u16,
-        pattern: j::RecordPattern<'s>,
-        miss: Label,
-    ) -> Result<(Ty, Vec<Component>)> {
-        self.nested_expression(pattern.syntax(), |body| {
-            let ty = body.record_pattern_type(source, pattern)?;
-            let fields = body.deconstruct(slot, pattern, &ty, miss, Primary::InstanceOf)?;
-            Ok((ty, fields))
-        })
+/// TransPatterns.unrollRecordPattern makes a primary binding and a
+/// conjunction of component tests. Each accessor reads an earlier binding.
+/// The order here is the order of evaluation, including throwing reads.
+pub(super) struct Record<'s> {
+    pub steps: Vec<Step<'s>>,
+    pub fields: Vec<Component>,
+}
+
+pub(super) struct Step<'s> {
+    pub pattern: j::Pattern<'s>,
+    pub ty: Ty,
+    pub read: Option<Read>,
+    slot: Option<u16>,
+}
+
+pub(super) struct Read {
+    receiver: usize,
+    method: String,
+    descriptor: String,
+    pub value: Ty,
+    test: bool,
+}
+
+impl Step<'_> {
+    fn unnamed(&self) -> bool {
+        matches!(self.pattern,j::Pattern::TypePattern(p) if p.name().is_some_and(|name|j::lexical_text(name)=="_"))
+    }
+}
+
+impl Record<'_> {
+    /// The final exact primitive label is joined with null. A label
+    /// with two alternatives cannot be combined in processCases.
+    pub(super) fn common_prefix(&self, other: &Self, following: Option<&Self>) -> usize {
+        let mut length = 0;
+        let mut adjacent = following.is_some();
+        while self.shares(other, length) {
+            if other.steps[length].ty.kind() != Kind::Ref && !adjacent {
+                break;
+            }
+            adjacent &= following.is_some_and(|r| other.shares(r, length));
+            length += 1;
+        }
+        length
     }
 
-    fn deconstruct(
+    /// processCases compares the component expression after substituting
+    /// the common binding. An unconditional reference check accepts null
+    /// and cannot be peeled into a nested switch.
+    pub(super) fn shares(&self, other: &Self, depth: usize) -> bool {
+        let (Some(left), Some(right)) = (self.steps.get(depth + 1), other.steps.get(depth + 1))
+        else {
+            return false;
+        };
+        let (Some(a), Some(b)) = (&left.read, &right.read) else {
+            return false;
+        };
+        a.test
+            && b.test
+            && self.steps[depth].unnamed() == other.steps[depth].unnamed()
+            && a.receiver == b.receiver
+            && a.method == b.method
+            && a.value.erasure() == b.value.erasure()
+            && self.steps[depth].ty.erasure() == other.steps[depth].ty.erasure()
+    }
+}
+
+impl<'s> Body<'s, '_, '_> {
+    pub(super) fn unroll_record(
         &mut self,
-        slot: u16,
-        pattern: j::RecordPattern<'s>,
         ty: &Ty,
-        miss: Label,
-        primary: Primary<'_>,
+        pattern: j::RecordPattern<'s>,
+    ) -> Result<Record<'s>> {
+        let mut steps = vec![Step {
+            pattern: j::Pattern::RecordPattern(pattern),
+            ty: ty.clone(),
+            read: None,
+            slot: None,
+        }];
+        let fields = self.unroll_components(&mut steps, 0, pattern)?;
+        Ok(Record { steps, fields })
+    }
+
+    fn unroll_components(
+        &mut self,
+        steps: &mut Vec<Step<'s>>,
+        receiver: usize,
+        pattern: j::RecordPattern<'s>,
     ) -> Result<Vec<Component>> {
         let at = pattern.syntax();
+        let ty = steps[receiver].ty.clone();
         let owner = ty.class_name().at(at)?;
-        let class = self.symbols.get(owner, at)?;
-        let components = checked_components(class, at)?;
-        let patterns: Vec<_> = pattern
-            .components()
-            .at(at)?
-            .elements()
-            .filter_map(item)
-            .collect();
-        if components.len() != patterns.len() {
-            return Err(error(
-                at,
-                "record pattern has the wrong number of components",
-            ));
-        }
-        if !matches!(
-            primary,
-            Primary::Switch {
-                test_primary: false,
-                ..
-            }
-        ) {
-            self.code.load(Kind::Ref, slot);
-            self.code.instance_of(owner);
-            self.code.jump(Condition::Eq, miss);
-        }
-        if components.is_empty() && matches!(primary, Primary::InstanceOf) {
-            return Ok(Vec::new());
-        }
-        let components = components.to_vec();
-        // TransPatterns.unrollRecordPattern introduces a synthetic binding
-        // even for a record with no accessors.
-        let receiver = self.temp(ty, at)?;
-        if matches!(primary, Primary::Switch { .. }) {
-            self.line(at);
-        }
-        self.code.load(Kind::Ref, slot);
-        let cast = match primary {
-            Primary::InstanceOf => true,
-            Primary::Switch { selector, .. } => {
-                !self
-                    .symbols
-                    .assignable(&selector.erasure(), &ty.erasure(), at)?
-            }
-        };
-        if cast {
-            self.code.checkcast(owner);
-        }
-        self.code.store(Kind::Ref, receiver);
-        if components.is_empty() {
-            return Ok(Vec::new());
-        }
-        // Only the invocation is protected. A failing generic checkcast or
-        // an exception from a later guard must propagate unchanged.
-        let handler = self.code.label();
+        let components = checked_components(self.symbols.get(owner, at)?, at)?.to_vec();
+        let mut patterns = pattern.components().at(at)?.elements().filter_map(item);
+        let arity = || error(at, "record pattern has the wrong number of components");
+        let first = steps.len();
         let mut fields = Vec::with_capacity(components.len());
-        for (component, entry) in components.into_iter().zip(patterns) {
-            let p = entry.pattern().at(at)?;
-            let desc = format!("(){}", component.descriptor);
+        for component in components {
+            let p = patterns.next().ok_or_else(arity)?.pattern().at(at)?;
             let value = self
                 .symbols
                 .member_type(
                     owner,
                     &component.descriptor,
                     component.signature.as_deref(),
-                    Some(ty),
+                    Some(&ty),
                     at,
                 )?
                 .read_type();
-            self.code.load(Kind::Ref, receiver);
-            let start = self.code.label();
-            let end = self.code.label();
-            self.code.bind(start);
-            self.code
-                .invoke(Invoke::Virtual, owner, &component.name, &desc);
-            self.code.bind(end);
-            self.code
-                .catch(start, end, handler, Some("java/lang/Throwable"));
-            if value.descriptor() != component.descriptor {
-                self.code
-                    .checkcast(value.class_name().unwrap_or(&value.descriptor()));
-            }
-            let restriction = self.component_pattern(&value, p, miss)?;
+            let (target, restriction) = self.component_type(&value, p)?;
+            let test = restriction != Restriction::Any
+                || (value.kind() != Kind::Ref && matches!(p, j::Pattern::TypePattern(_)));
+            let read = Read {
+                receiver,
+                method: component.name,
+                descriptor: format!("(){}", component.descriptor),
+                value: value.clone(),
+                test,
+            };
+            steps.push(Step {
+                pattern: p,
+                ty: target,
+                read: Some(read),
+                slot: None,
+            });
             fields.push(Component {
                 ty: value,
                 restriction,
             });
         }
-        self.match_handler(handler, at)?;
+        if patterns.next().is_some() {
+            return Err(arity());
+        }
+        // All sibling checks precede any descendant checks.
+        for (i, field) in fields.iter_mut().enumerate() {
+            if let j::Pattern::RecordPattern(nested) = steps[first + i].pattern {
+                let children = self.nested_expression(nested.syntax(), |body| {
+                    body.unroll_components(steps, first + i, nested)
+                })?;
+                field.restriction = Restriction::Record(steps[first + i].ty.clone(), children);
+            }
+        }
         Ok(fields)
     }
 
-    fn component_pattern(
-        &mut self,
-        value: &Ty,
-        pattern: j::Pattern<'s>,
-        miss: Label,
-    ) -> Result<Restriction> {
+    fn component_type(&mut self, value: &Ty, pattern: j::Pattern<'s>) -> Result<(Ty, Restriction)> {
         let at = pattern.syntax();
-        match pattern {
-            j::Pattern::MatchAllPattern(_) => {
-                self.code
-                    .emit(if value.wide() { Op::Pop2 } else { Op::Pop });
-                Ok(Restriction::Any)
-            }
-            j::Pattern::RecordPattern(nested) => {
-                let slot = self.temp(value, at)?;
-                self.code.store(value.kind(), slot);
-                let (ty, fields) = self.test_record(value, slot, nested, miss)?;
-                Ok(Restriction::Record(ty, fields))
-            }
-            j::Pattern::TypePattern(p) => {
-                let syntax = j::Type::cast(p.r#type().at(at)?.syntax()).at(at)?;
-                let dims = dimensions(p.dimensions());
-                let mut tokens = syntax.syntax().tokens();
-                let inferred = tokens
-                    .next()
-                    .is_some_and(|t| self.class.unit.text(t) == "var")
-                    && tokens.next().is_none();
-                let ty = if inferred {
-                    if dims > 0 {
-                        return Err(error(at, "array dimensions on var pattern"));
-                    }
-                    value.clone()
-                } else {
-                    self.symbols.ty(self.class.unit, syntax)?.array(dims, at)?
-                };
-                if ty != *value && (ty.kind() != Kind::Ref || value.kind() != Kind::Ref) {
-                    return Err(error(at, "incompatible primitive component pattern"));
+        let j::Pattern::TypePattern(p) = pattern else {
+            return match pattern {
+                j::Pattern::MatchAllPattern(_) => Ok((value.clone(), Restriction::Any)),
+                j::Pattern::RecordPattern(r) => {
+                    let ty = self.record_pattern_type(value, r)?;
+                    Ok((ty.clone(), Restriction::Record(ty, Vec::new())))
                 }
-                // Unlike a top-level instanceof, an unconditional component
-                // pattern also binds a null reference.
-                if self.symbols.assignable(value, &ty, at)? {
-                    if let Some(dest) = self.declare_pattern(p, ty)? {
-                        self.code.store(value.kind(), dest);
-                    } else {
-                        self.code
-                            .emit(if value.wide() { Op::Pop2 } else { Op::Pop });
-                    }
-                    Ok(Restriction::Any)
-                } else {
-                    self.check_type_test(value, &ty, at)?;
-                    self.bind_type_pattern(value, &PatternValue::Stack(None), p, &ty, Some(miss))?;
-                    Ok(Restriction::Type(ty))
-                }
+                _ => Err(feature(at)),
+            };
+        };
+        let syntax = j::Type::cast(p.r#type().at(at)?.syntax()).at(at)?;
+        let dims = dimensions(p.dimensions());
+        let mut tokens = syntax.syntax().tokens();
+        let inferred = tokens
+            .next()
+            .is_some_and(|t| self.class.unit.text(t) == "var")
+            && tokens.next().is_none();
+        let ty = if inferred {
+            if dims > 0 {
+                return Err(error(at, "array dimensions on var pattern"));
             }
-            j::Pattern::Bogus(_) => Err(feature(at)),
+            value.clone()
+        } else {
+            self.symbols.ty(self.class.unit, syntax)?.array(dims, at)?
+        };
+        if ty != *value && (ty.kind() != Kind::Ref || value.kind() != Kind::Ref) {
+            return Err(error(at, "incompatible primitive component pattern"));
+        }
+        if self.symbols.assignable(value, &ty, at)? {
+            Ok((ty, Restriction::Any))
+        } else {
+            self.check_type_test(value, &ty, at)?;
+            Ok((ty.clone(), Restriction::Type(ty)))
         }
     }
 
-    fn match_handler(&mut self, handler: Label, at: Node<'_>) -> Result<()> {
-        let done = self.code.label();
-        self.code.goto(done);
-        self.code.bind(handler);
-        let cause = self.temp(&Ty::Class("java/lang/Throwable".into()), at)?;
-        self.code.store(Kind::Ref, cause);
-        self.code.new_object("java/lang/MatchException");
-        self.code.emit(Op::Dup);
-        self.code.load(Kind::Ref, cause);
-        self.code.invoke(
-            Invoke::Virtual,
-            "java/lang/Throwable",
-            "toString",
-            "()Ljava/lang/String;",
-        );
-        self.code.load(Kind::Ref, cause);
-        self.code.invoke(
-            Invoke::Special,
-            "java/lang/MatchException",
-            "<init>",
-            "(Ljava/lang/String;Ljava/lang/Throwable;)V",
-        );
-        self.code.emit(Op::AThrow);
-        self.code.bind(done);
+    /// `BasicBindingContext` reserves every binding before evaluating the
+    /// first component. Grouped rows refer to the same prefix slots.
+    pub(super) fn reserve_record(
+        &mut self,
+        record: &mut Record<'s>,
+        shared: &[Step<'s>],
+        reverse: bool,
+    ) -> Result<()> {
+        let count = record.steps.len();
+        for i in 0..count {
+            let i = if reverse { count - 1 - i } else { i };
+            let step = &mut record.steps[i];
+            let at = step.pattern.syntax();
+            let common = shared.get(i).and_then(|s| s.slot);
+            step.slot = match step.pattern {
+                j::Pattern::TypePattern(p) => {
+                    if let Some(slot) = common {
+                        self.pattern_slots.insert(at.id(), slot);
+                    }
+                    let dest = self.declare_pattern(p, step.ty.clone())?;
+                    if reverse && dest.is_none() {
+                        self.temp(&step.ty, at)?;
+                    }
+                    dest
+                }
+                j::Pattern::RecordPattern(_) => Some(match common {
+                    Some(slot) => slot,
+                    None => self.temp(&step.ty, at)?,
+                }),
+                _ => None,
+            };
+        }
         Ok(())
+    }
+
+    pub(super) fn read_component(&mut self, record: &Record<'s>, index: usize) -> Result<()> {
+        let step = &record.steps[index];
+        let read = step.read.as_ref().at(step.pattern.syntax())?;
+        let receiver = &record.steps[read.receiver];
+        let at = receiver.pattern.syntax();
+        self.code.load(Kind::Ref, receiver.slot.at(at)?);
+        self.invoke_component(
+            receiver.ty.class_name().at(at)?,
+            &read.method,
+            &read.descriptor,
+            at,
+        );
+        if read.descriptor[2..] != read.value.descriptor() {
+            self.code.checkcast(&verification_type(&read.value).at(at)?);
+        }
+        Ok(())
+    }
+
+    pub(super) fn assign_step(&mut self, step: &Step<'s>, source: &Ty, slot: u16) -> Result<()> {
+        let Some(dest) = step.slot else { return Ok(()) };
+        let at = step.pattern.syntax();
+        self.line(at);
+        self.code.load(source.kind(), slot);
+        if !self
+            .symbols
+            .assignable(&source.erasure(), &step.ty.erasure(), at)?
+        {
+            self.code.checkcast(&verification_type(&step.ty).at(at)?);
+        }
+        self.code.store(step.ty.kind(), dest);
+        Ok(())
+    }
+
+    pub(super) fn component_checks(
+        &mut self,
+        record: &Record<'s>,
+        first: usize,
+        miss: Label,
+    ) -> Result<bool> {
+        let mut can_fail = false;
+        for (i, step) in record.steps.iter().enumerate().skip(first) {
+            let at = step.pattern.syntax();
+            let read = step.read.as_ref().at(at)?;
+            // The synthetic instanceof starts its let expression at
+            // the record, including the load of the accessor receiver.
+            self.line(record.steps[read.receiver].pattern.syntax());
+            self.read_component(record, i)?;
+            let slot = self.temp(&read.value, at)?;
+            let kind = read.value.kind();
+            self.code.store(kind, slot);
+            if read.test {
+                self.code.load(kind, slot);
+                if kind == Kind::Ref {
+                    self.code.instance_of(&verification_type(&step.ty).at(at)?);
+                } else {
+                    // Gen's exact primitive test evaluates its operand
+                    // into a second temporary and yields true.
+                    let check = self.temp(&read.value, at)?;
+                    self.code.store(kind, check);
+                    self.code.int(1);
+                }
+                self.code.jump(Condition::Eq, miss);
+                can_fail = true;
+            }
+            self.assign_step(step, &read.value, slot)?;
+            self.end_scopes(slot);
+        }
+        Ok(can_fail)
+    }
+
+    pub(super) fn test_record(
+        &mut self,
+        source: &Ty,
+        value: &PatternValue,
+        pattern: j::RecordPattern<'s>,
+        miss: Label,
+    ) -> Result<Option<u16>> {
+        let at = pattern.syntax();
+        let ty = self.record_pattern_type(source, pattern)?;
+        let mut record = self.unroll_record(&ty, pattern)?;
+        // Statement contexts hoist declarations in binding order.
+        // Expression contexts nest let expressions, outermost last.
+        let reverse = !std::iter::successors(at.parent(), |n| n.parent())
+            .take_while(|&n| j::Block::cast(n).is_none() && j::LambdaExpression::cast(n).is_none())
+            .any(|n| {
+                matches!(
+                    j::JavaSyntaxKind::from_raw(n.kind()),
+                    j::JavaSyntaxKind::IfStatement
+                        | j::JavaSyntaxKind::WhileStatement
+                        | j::JavaSyntaxKind::DoStatement
+                        | j::JavaSyntaxKind::ForStatement
+                        | j::JavaSyntaxKind::Guard
+                )
+            });
+        self.reserve_record(&mut record, &[], reverse)?;
+        let slot = self.pattern_slot(value, source, at)?;
+        self.code.load(Kind::Ref, slot);
+        self.code.instance_of(ty.class_name().at(at)?);
+        self.code.jump(Condition::Eq, miss);
+        let erased = match value {
+            PatternValue::Stack(Some(ty)) => ty,
+            _ => source,
+        };
+        self.assign_step(&record.steps[0], erased, slot)?;
+        self.component_checks(&record, 1, miss)?;
+        Ok((!matches!(value, PatternValue::Slot(_))).then_some(slot))
     }
 }
 

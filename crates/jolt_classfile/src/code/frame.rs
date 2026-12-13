@@ -529,7 +529,7 @@ impl<'a> Flow<'a> {
         }
         for hint in &code.hints {
             match *hint {
-                FrameHint::Entry(_) | FrameHint::Segment(_) => (),
+                FrameHint::Entry(_) | FrameHint::Accessor(_) | FrameHint::Segment(_) => (),
                 FrameHint::Operand(pc, ref name) => {
                     if self.results.len() <= pc {
                         self.results.resize(pc + 1, None);

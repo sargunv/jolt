@@ -108,7 +108,7 @@ impl<'s> Body<'s, '_, '_> {
         for (ty, site) in close {
             self.check_close(ty, site)?;
         }
-        let completion = self.block_flow(body, live)?;
+        let completion = self.try_body(body, live)?;
         for parent in parents.into_iter().rev() {
             let Cleanup { start, kind, .. } = self.control.cleanups.pop().at(at)?;
             let Finalizer::Resource(resource) = kind else {

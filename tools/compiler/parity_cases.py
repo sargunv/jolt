@@ -6712,10 +6712,38 @@ def pattern_dispatch():
         },
         None,
     )
-
-
-def extended(*, include_shared=True):
-    yield from parity(include_shared=include_shared)
+    for name, components, arms in (
+        (
+            "shared",
+            "Object value",
+            """case Box(String s) -> s.length();
+            case Box(Integer i) -> i;""",
+        ),
+        (
+            "guard",
+            "Object value",
+            """case Box(String s) when s.isEmpty() -> 0;
+            case Box(String s) -> s.length();
+            case Box(var x) -> 1;""",
+        ),
+        (
+            "tail",
+            "Object key, Object value",
+            """case Box(String s, Integer i) -> i;
+            case Box(String s, Long n) -> n.intValue();""",
+        ),
+    ):
+        source = f"""class Dispatch {{
+    static int pick(Object value) {{
+        return switch (value) {{
+            {arms}
+            default -> -1;
+        }};
+    }}
+}}
+record Box({components}) {{}}
+"""
+        yield Case("pattern-record-" + name, {"Dispatch.java": source}, None)
     yield Case(
         "pattern-dispatch-record",
         {
@@ -6732,6 +6760,10 @@ record Pair(int x, int y) {}
         },
         None,
     )
+
+
+def extended(*, include_shared=True):
+    yield from parity(include_shared=include_shared)
     yield lower_bound_case(
         "invariant",
         """

@@ -1063,6 +1063,53 @@ def deconstruction():
         }
         """,
     )
+    # JLS §14.30.2 requires MatchException for a throwing accessor.
+    # javac 25.0.3 propagates the cause directly from the copy of finally
+    # emitted at a return inside a try with its own pattern handler.
+    # The copies after the try and catch run under the outer handler.
+    yield program(
+        "deconstruct-handler-regions",
+        """
+        Object ok = new Item(4);
+        Object bad = new Item(-1);
+        check(() -> new Main(bad, ok));
+        check(() -> new Main(ok, bad));
+        check(() -> finish(ok, bad));
+        check(() -> finish(bad, ok));
+        check(() -> finish(null, bad));
+        check(() -> { if (bad instanceof Item(int n)) System.out.println(n); });
+        """,
+        """
+        record Item(int n) {
+            public int n() {
+                if (n < 0) throw new IllegalStateException("negative");
+                return n;
+            }
+        }
+        Main(boolean matched) { System.out.println(matched); }
+        Main(Object before, Object after) {
+            this(before instanceof Item(int n));
+            if (after instanceof Item(int m)) System.out.println(m);
+        }
+        static void finish(Object first, Object last) {
+            try {
+                if (first instanceof Item(int n)) {
+                    System.out.println(n);
+                    return;
+                }
+            } catch (MatchException e) {
+                System.out.println("inner " + e.getCause());
+            } finally {
+                if (last instanceof Item(int m)) System.out.println(m);
+            }
+        }
+        static void check(Runnable action) {
+            try { action.run(); }
+            catch (MatchException e) { System.out.println("outer " + e.getCause()); }
+            catch (IllegalStateException e) { System.out.println("direct " + e); }
+        }
+        """,
+    )
     yield program(
         "deconstruct-generic",
         """
@@ -1095,6 +1142,131 @@ def deconstruction():
                 case Data(Object o) -> o == null ? 1 : 0;
                 default -> 2;
             };
+        }
+        """,
+    )
+    # javac shares a read across adjacent non-null component tests. A guard
+    # can restart that inner switch. A nullable or unrelated case ends it.
+    yield program(
+        "deconstruct-switch-sharing",
+        """
+        System.out.println(adjacent(new Box("first")));
+        System.out.println(adjacent(new Box(1)));
+        System.out.println(adjacent(new Box(-1)));
+        System.out.println(adjacent(new Box(null)));
+        System.out.println(adjacent(0));
+        System.out.println(separated(new Box(1)));
+        """,
+        """
+        record Box(Object value) {
+            public Object value() { System.out.print("v"); return value; }
+        }
+        static int adjacent(Object x) {
+            return switch (x) {
+                case Box(String s) -> 1;
+                case Box(Integer i) when i > 0 -> 2;
+                case Box(Number n) -> 3;
+                case Box(var any) -> 4;
+                default -> 5;
+            };
+        }
+        static int separated(Object x) {
+            return switch (x) {
+                case Box(String s) -> 1;
+                case Long _ -> 2;
+                case Box(Integer i) -> 3;
+                default -> 4;
+            };
+        }
+        """,
+    )
+    # The last exact primitive binding joins the null label, ending a
+    # second level of sharing. Exercise all primitive bootstrap descriptors.
+    probes, records = [], []
+    for kind, value in (
+        ("boolean", "true"),
+        ("byte", "(byte) 1"),
+        ("short", "(short) 2"),
+        ("char", "'a'"),
+        ("int", "3"),
+        ("long", "4L"),
+        ("float", "5f"),
+        ("double", "6d"),
+    ):
+        name = kind.title() + "Box"
+        probes.append(
+            f'for (Object x : new Object[] {{"text", 1, 2L, null}}) '
+            f"System.out.println(pick{name}(new {name}({value}, x)));"
+        )
+        records.append(f"""
+        record {name}({kind} key, Object value) {{
+            public {kind} key() {{ System.out.print("k"); return key; }}
+            public Object value() {{ System.out.print("v"); return value; }}
+        }}
+        static int pick{name}(Object o) {{
+            return switch (o) {{
+                case {name}({kind} n, String s) -> 1;
+                case {name}({kind} n, Integer i) -> 2;
+                case {name}({kind} n, Number d) -> 3;
+                default -> 0;
+            }};
+        }}
+        """)
+    yield program(
+        "deconstruct-switch-primitives", "\n".join(probes), "".join(records)
+    )
+    yield program(
+        "deconstruct-switch-order",
+        """
+        System.out.println(read(new Row(new Box("abc"), 2)));
+        System.out.println(read(new Row(new Box(1), 2)));
+        System.out.println(read(new Row(new Box("abc"), null)));
+        System.out.println(read(new Row(null, 2)));
+        """,
+        """
+        record Box(Object value) {
+            public Object value() { System.out.print("v"); return value; }
+        }
+        record Row(Box box, Object tag) {
+            public Box box() { System.out.print("b"); return box; }
+            public Object tag() { System.out.print("t"); return tag; }
+        }
+        static int read(Object row) {
+            return switch (row) {
+                case Row(Box(String s), Integer tag) -> s.length() + tag;
+                default -> -1;
+            };
+        }
+        """,
+    )
+    yield program(
+        "deconstruct-switch-failures",
+        """
+        check(new Box(null));
+        check(new Box("guard"));
+        check(new Box(3));
+        """,
+        """
+        record Box(Object value) {
+            public Object value() {
+                if (value == null) throw new IllegalStateException("accessor");
+                return value;
+            }
+        }
+        static boolean fail(String s) { throw new IllegalStateException(s); }
+        static void check(Object x) {
+            try {
+                int result = switch (x) {
+                    case Box(String s) when fail(s) -> 0;
+                    case Box(Integer n) -> n;
+                    default -> -1;
+                };
+                System.out.println(result);
+            } catch (MatchException e) {
+                System.out.println("wrapped " + e.getCause());
+            } catch (IllegalStateException e) {
+                System.out.println("direct " + e);
+            }
         }
         """,
     )

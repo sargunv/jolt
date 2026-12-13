@@ -36,14 +36,15 @@ use jolt_syntax::AstNode;
 use super::{Arm, Cases, LabelTest};
 use crate::{
     Node, Required, Result,
-    body::{Body, verification_type},
+    body::{Body, PatternValue, verification_type},
     error, feature, item,
-    patterns::{Component, Restriction},
+    patterns::{Component, Record, Restriction},
     symbols::Symbols,
     types::Ty,
 };
 
 mod exhaustiveness;
+mod shared;
 
 /// A binding on a trailing label has no uses. `TransPatterns` skips its
 /// assignment when the preceding colon label can complete normally.
@@ -173,12 +174,18 @@ impl Coverage {
     }
 }
 
+pub(super) struct Pattern<'s> {
+    syntax: j::Pattern<'s>,
+    ty: Ty,
+    record: Option<Box<Record<'s>>>,
+}
+
 /// A switch bootstrap tests the primary type or constant. The selected
 /// arm then binds variables, tests record components and evaluates guards.
 pub(super) enum Check<'s> {
     Constant(Option<String>, Node<'s>),
     Pattern {
-        patterns: Vec<(j::Pattern<'s>, Ty)>,
+        patterns: Vec<Pattern<'s>>,
         guard: Option<j::Expression<'s>>,
         next: i32,
     },
@@ -186,18 +193,34 @@ pub(super) enum Check<'s> {
 
 impl Check<'_> {
     pub(super) fn has_guard(&self) -> bool {
-        matches!(self, Self::Pattern { patterns, guard, .. } if guard.is_some() ||
-            patterns.iter().any(|(pattern, _)| matches!(pattern, j::Pattern::RecordPattern(_))))
+        match self {
+            Self::Constant(..) => false,
+            Self::Pattern {
+                patterns, guard, ..
+            } => {
+                guard.is_some()
+                    || patterns
+                        .iter()
+                        .any(|p| p.record.as_ref().is_some_and(|r| !r.fields.is_empty()))
+            }
+        }
     }
 }
 
 pub(super) struct Dispatch<'a> {
     selector: &'a Ty,
+    position: jolt_syntax::TextSize,
+    state: State,
+    coverage: Coverage,
+    retries: bool,
+}
+
+#[derive(Clone, Copy)]
+struct State {
+    position: Option<jolt_syntax::TextSize>,
     slot: u16,
     index: u16,
     top: Label,
-    coverage: Coverage,
-    retries: bool,
 }
 
 #[derive(Default)]
@@ -258,6 +281,7 @@ impl<'s> Body<'s, '_, '_> {
         cases: Cases<'s>,
         entries: &mut [Arm<'s>],
         at: Node<'_>,
+        expression: bool,
     ) -> Result<Dispatch<'a>> {
         let mut table = Table {
             default: cases.default,
@@ -298,6 +322,22 @@ impl<'s> Body<'s, '_, '_> {
                 }
             }
         }
+        // appendBreakIfNeeded leaves the maker at the last rule's
+        // end. For an abrupt colon group it retains the last unrolling.
+        let position = entries
+            .iter()
+            .rev()
+            .find_map(|arm| match arm.entry {
+                j::SwitchEntrySyntax::SwitchRule(r) => Some(match r.body()? {
+                    j::SwitchRuleBody::Block(b) => b.close_brace()?.text_range().start(),
+                    body => body.syntax().text_range().start(),
+                }),
+                _ => arm
+                    .record()
+                    .map(|r| r.steps[0].pattern.syntax().text_range().start()),
+            })
+            .unwrap_or(at.text_range().start());
+        table.group_records(entries, expression)?;
         let mut coverage = Coverage::default();
         for (owner, labels) in cases.enums {
             if labels.complete() {
@@ -305,36 +345,65 @@ impl<'s> Body<'s, '_, '_> {
             }
         }
 
+        let state = self.start_dispatch(
+            selector,
+            table,
+            cases.enum_selector,
+            cases.null.is_none(),
+            None,
+            at,
+        )?;
+        Ok(Dispatch {
+            selector,
+            position,
+            state,
+            coverage,
+            retries: false,
+        })
+    }
+
+    fn start_dispatch(
+        &mut self,
+        selector: &Ty,
+        table: Table,
+        enum_selector: bool,
+        null_check: bool,
+        position: Option<jolt_syntax::TextSize>,
+        at: Node<'_>,
+    ) -> Result<State> {
         let slot = self.temp(selector, at)?;
         let index = self.temp(&Ty::Int, at)?;
-        if cases.null.is_none() {
+        if null_check {
             crate::inner::check_qualifier(&mut self.code, None);
         }
-        self.code.reference_local(
-            slot,
-            verification_type(selector).unwrap_or_else(|| "java/lang/Object".into()),
-        );
-        self.code.store(Kind::Ref, slot);
+        if selector.kind() == Kind::Ref {
+            self.code.reference_local(
+                slot,
+                verification_type(selector).unwrap_or_else(|| "java/lang/Object".into()),
+            );
+        }
+        self.code.store(selector.kind(), slot);
+        if let Some(pos) = position {
+            self.line_at(pos);
+        }
         self.code.int(0);
         self.code.store(Kind::Int, index);
         let top = self.code.label();
         self.code.bind(top);
         self.code.entry_point();
-        self.code.load(Kind::Ref, slot);
+        self.code.load(selector.kind(), slot);
         self.code.load(Kind::Int, index);
         let unmatched = table.default.is_none().then(|| self.code.label());
         let fallback = table.default.or(unmatched).at(at)?;
-        table.emit(&mut self.code, selector, cases.enum_selector, fallback);
+        table.emit(&mut self.code, selector, enum_selector, fallback);
         if let Some(label) = unmatched {
             self.unmatched_switch(label);
         }
-        Ok(Dispatch {
-            selector,
+        Ok(State {
+            position,
             slot,
             index,
             top,
-            coverage,
-            retries: false,
         })
     }
 
@@ -369,7 +438,16 @@ impl<'s> Body<'s, '_, '_> {
             table.add(BootstrapArg::Class(name), arm.label, at)?;
             total = matches!(pattern, j::Pattern::TypePattern(_))
                 && (supertype || *selector == Ty::Null);
-            patterns.push((pattern, ty));
+            let record = if let j::Pattern::RecordPattern(r) = pattern {
+                Some(Box::new(self.unroll_record(&ty, r)?))
+            } else {
+                None
+            };
+            patterns.push(Pattern {
+                syntax: pattern,
+                ty,
+                record,
+            });
         }
         // The last unconditional pattern supplies the default offset,
         // but remains in the static bootstrap argument list.
@@ -463,17 +541,58 @@ impl<'s> Body<'s, '_, '_> {
         Ok(())
     }
 
+    fn emit_alternative(
+        &mut self,
+        plan: &Dispatch<'_>,
+        pat: &Pattern<'s>,
+        binding: Binding,
+        multiple: bool,
+        retest: bool,
+        next: Label,
+    ) -> Result<bool> {
+        let at = pat.syntax.syntax();
+        if let Some(record) = &pat.record {
+            if retest {
+                self.code.load(Kind::Ref, plan.state.slot);
+                self.code.instance_of(pat.ty.class_name().at(at)?);
+                self.code.jump(jolt_classfile::Condition::Eq, next);
+            }
+            self.assign_step(&record.steps[0], plan.selector, plan.state.slot)?;
+            return self.component_checks(record, 1, next);
+        }
+        let j::Pattern::TypePattern(p) = pat.syntax else {
+            return Err(feature(at));
+        };
+        if binding == Binding::Emit {
+            self.bind_type_pattern(
+                plan.selector,
+                &PatternValue::Slot(plan.state.slot),
+                p,
+                &pat.ty,
+                retest.then_some(next),
+            )?;
+        } else {
+            let id = self.class.unit.text(p.name().at(at)?);
+            self.local_modifiers(p.modifiers())?;
+            self.check_local_name(id, at)?;
+            if id != "_" && (multiple || binding == Binding::Forbidden) {
+                return Err(error(at, "cannot fall through into a pattern binding"));
+            }
+        }
+        Ok(false)
+    }
+
     fn pattern_label(
         &mut self,
         plan: &mut Dispatch<'_>,
-        patterns: Vec<(j::Pattern<'s>, Ty)>,
+        mut patterns: Vec<Pattern<'s>>,
         guard: Option<j::Expression<'s>>,
         next_index: i32,
         binding: Binding,
         site: Node<'_>,
     ) -> Result<()> {
-        let (first, primary) = patterns.first().at(site)?;
-        let at = first.syntax();
+        let first = patterns.first().at(site)?;
+        let at = first.syntax.syntax();
         let base = self.locals.len();
         let miss = self.code.label();
         let matched = self.code.label();
@@ -482,31 +601,38 @@ impl<'s> Body<'s, '_, '_> {
             && patterns
                 .iter()
                 .skip(1)
-                .any(|(_, ty)| ty.erasure() != primary.erasure());
+                .any(|p| p.ty.erasure() != first.ty.erasure());
         if retest {
             self.line(at);
         }
         let mut failed_test = retest;
         let mut alternatives = Coverage::default();
-        let coverage = &mut plan.coverage;
-        let mut comparisons = coverage.comparisons;
+        let mut comparisons = plan.coverage.comparisons;
         let mut unconditional = guard.is_none();
         let count = patterns.len();
-        for (i, (pattern, ty)) in patterns.into_iter().enumerate() {
+        // All alternatives and the source guard share one binding
+        // context. Reserve their slots before the first accessor temporary.
+        for pattern in &mut patterns {
+            if let Some(record) = &mut pattern.record {
+                self.reserve_record(record, &[], false)?;
+            }
+        }
+        if let Some(expr) = guard
+            && patterns.iter().any(|p| p.record.is_some())
+        {
+            self.reserve_guard_bindings(expr)?;
+        }
+        for (i, pat) in patterns.into_iter().enumerate() {
             let more = i + 1 < count;
             let next = if more { self.code.label() } else { miss };
-            let record = if skip && let j::Pattern::TypePattern(p) = pattern {
-                let id = self.class.unit.text(p.name().at(at)?);
-                self.local_modifiers(p.modifiers())?;
-                self.check_local_name(id, pattern.syntax())?;
-                if id != "_" && (count > 1 || binding == Binding::Forbidden) {
-                    return Err(error(at, "cannot fall through into a pattern binding"));
-                }
-                None
-            } else {
-                self.bind_switch_pattern(plan.selector, plan.slot, pattern, &ty, next, retest)?
-            };
-            failed_test |= record.is_some();
+            failed_test |= self.emit_alternative(plan, &pat, binding, count > 1, retest, next)?;
+            let Pattern {
+                syntax: pattern,
+                ty,
+                record,
+            } = pat;
+            let record = record.map(|r| r.fields);
+            let coverage = &mut plan.coverage;
             if count > 1 && self.locals.len() != base {
                 return Err(error(
                     at,
@@ -547,23 +673,43 @@ impl<'s> Body<'s, '_, '_> {
                 self.code.bind(next);
             }
         }
-        coverage.comparisons = comparisons;
+        plan.coverage.comparisons = comparisons;
         self.code.bind(matched);
+        self.pattern_position(at.text_range().start());
         if !unconditional || failed_test {
-            let success = self.code.label();
-            if let Some(expr) = guard.filter(|_| !unconditional) {
-                self.guard_condition(expr, success)?;
-            } else {
-                self.code.goto(success);
-            }
-            self.code.bind(miss);
-            self.line(at);
-            self.code.int(next_index);
-            self.code.store(Kind::Int, plan.index);
-            self.code.loop_back(plan.top);
-            self.code.bind(success);
+            self.retry(
+                plan.state,
+                guard.filter(|_| !unconditional),
+                miss,
+                next_index,
+                at,
+            )?;
             plan.retries = true;
         }
+        Ok(())
+    }
+
+    fn retry(
+        &mut self,
+        state: State,
+        guard: Option<j::Expression<'s>>,
+        miss: Label,
+        next_index: i32,
+        at: Node<'_>,
+    ) -> Result<()> {
+        let success = self.code.label();
+        if let Some(expr) = guard {
+            self.guard_condition(expr, success)?;
+        } else {
+            self.code.goto(success);
+        }
+        self.code.bind(miss);
+        self.line_at(state.position.unwrap_or(at.text_range().start()));
+        self.code.int(next_index);
+        self.code.store(Kind::Int, state.index);
+        self.code.loop_back(state.top);
+        self.code.bind(success);
+
         Ok(())
     }
 }

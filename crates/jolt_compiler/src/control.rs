@@ -29,6 +29,7 @@
 //! lexical destinations so a switch nested in a loop intercepts break but
 //! leaves continue targeting the loop.
 
+mod completion;
 mod enums;
 mod exceptions;
 mod patterns;
@@ -83,6 +84,7 @@ struct Arm<'s> {
     entry: j::SwitchEntrySyntax<'s>,
     label: Label,
     empty_label: bool,
+    span: usize,
     checks: Vec<patterns::Check<'s>>,
 }
 
@@ -737,7 +739,7 @@ impl<'s> Body<'s, '_, '_> {
         let default = cases.default;
         let mut dispatch = if typed {
             self.code.append(selector_code);
-            Some(self.pattern_dispatch(&selector_ty, cases, &mut entries, at)?)
+            Some(self.pattern_dispatch(&selector_ty, cases, &mut entries, at, expression)?)
         } else {
             let unmatched = (expression && default.is_none()).then(|| self.code.label());
             if unmatched.is_some()
@@ -900,6 +902,7 @@ impl<'s> Body<'s, '_, '_> {
                     entry,
                     label,
                     empty_label,
+                    span: 1,
                     checks: Vec::new(),
                 });
                 Ok(())
@@ -1100,12 +1103,30 @@ impl<'s> Body<'s, '_, '_> {
         mut dispatch: Option<&mut patterns::Dispatch<'_>>,
     ) -> Result<Liveness> {
         let mut live = Liveness::Dead;
-        for arm in entries {
+        let mut entries = entries.into_iter();
+        while let Some(arm) = entries.next() {
             let entry = arm.entry;
             let at = entry.syntax();
             let empty_label = arm.empty_label;
             let falls = live.completes();
             let skip = self.enter_case(&arm, before, falls);
+            if arm.span > 1 {
+                let span = arm.span;
+                let arms = std::iter::once(arm).chain(entries.by_ref().take(span - 1));
+                live = if self.shared_cases(
+                    dispatch.as_deref_mut().at(at)?,
+                    arms,
+                    expression,
+                    exit,
+                    before,
+                    skip,
+                )? {
+                    Liveness::Alive
+                } else {
+                    Liveness::Dead
+                };
+                continue;
+            }
             let start = self.locals.len();
             if let Some(plan) = &mut dispatch {
                 self.case_checks(plan, arm, falls && skip.is_none())?;
@@ -1121,66 +1142,78 @@ impl<'s> Body<'s, '_, '_> {
                 live = Liveness::Alive;
                 continue;
             }
-            match entry {
-                j::SwitchEntrySyntax::SwitchBlockStatementGroup(g) => {
-                    live = Liveness::Alive;
-                    for stmt in g
-                        .statements()
-                        .into_iter()
-                        .flat_map(j::BlockStatementList::elements)
-                        .filter_map(item)
-                    {
-                        live = self.block_statement(stmt, live)?;
-                    }
-                }
-                j::SwitchEntrySyntax::SwitchRule(rule) => {
-                    let completes = match rule.body().at(at)? {
-                        j::SwitchRuleBody::Expression(e) => {
-                            self.line(e.syntax());
-                            if expression {
-                                self.yield_value(e)?
-                            } else {
-                                self.discard(e)?;
-                                true
-                            }
-                        }
-                        j::SwitchRuleBody::ThrowStatement(t) => {
-                            self.line(t.syntax());
-                            self.throw_stmt(t)?
-                        }
-                        j::SwitchRuleBody::Block(b) => {
-                            let end = self.block_flow(b, Liveness::Alive)?;
-                            // Recovery takes a statement's implicit break
-                            // without producing a missing-yield error.
-                            let completes = if expression {
-                                end == Liveness::Alive
-                            } else {
-                                end.completes()
-                            };
-                            // Lower.handleSwitch synthesizes a break at
-                            // TreeInfo.endPos of a normally completing rule.
-                            if completes {
-                                self.line_at(b.close_brace().at(at)?.text_range().start());
-                            }
-                            completes
-                        }
-                    };
-                    if completes {
-                        if expression {
-                            return Err(error(at, "switch rule must yield or throw"));
-                        }
-                        let assigned = self.assigned();
-                        intersect(
-                            &mut self.control.targets.last_mut().at(at)?.breaks,
-                            assigned,
-                        );
-                        self.code.goto(exit);
-                    }
-                    live = Liveness::Dead;
-                }
-                j::SwitchEntrySyntax::Bogus(_) => return Err(feature(at)),
-            }
+            live = self.switch_body(entry, expression, exit)?;
             self.locals.drain(start..end);
+        }
+        Ok(live)
+    }
+
+    fn switch_body(
+        &mut self,
+        entry: j::SwitchEntrySyntax<'s>,
+        expression: bool,
+        exit: Label,
+    ) -> Result<Liveness> {
+        let at = entry.syntax();
+        let mut live;
+        match entry {
+            j::SwitchEntrySyntax::SwitchBlockStatementGroup(g) => {
+                live = Liveness::Alive;
+                for stmt in g
+                    .statements()
+                    .into_iter()
+                    .flat_map(j::BlockStatementList::elements)
+                    .filter_map(item)
+                {
+                    live = self.block_statement(stmt, live)?;
+                }
+            }
+            j::SwitchEntrySyntax::SwitchRule(rule) => {
+                let completes = match rule.body().at(at)? {
+                    j::SwitchRuleBody::Expression(e) => {
+                        self.line(e.syntax());
+                        if expression {
+                            self.yield_value(e)?
+                        } else {
+                            self.discard(e)?;
+                            true
+                        }
+                    }
+                    j::SwitchRuleBody::ThrowStatement(t) => {
+                        self.line(t.syntax());
+                        self.throw_stmt(t)?
+                    }
+                    j::SwitchRuleBody::Block(b) => {
+                        let end = self.block_flow(b, Liveness::Alive)?;
+                        // Recovery takes a statement's implicit break
+                        // without producing a missing-yield error.
+                        let completes = if expression {
+                            end == Liveness::Alive
+                        } else {
+                            end.completes()
+                        };
+                        // Lower.handleSwitch synthesizes a break at
+                        // TreeInfo.endPos of a normally completing rule.
+                        if completes {
+                            self.line_at(b.close_brace().at(at)?.text_range().start());
+                        }
+                        completes
+                    }
+                };
+                if completes {
+                    if expression {
+                        return Err(error(at, "switch rule must yield or throw"));
+                    }
+                    let assigned = self.assigned();
+                    intersect(
+                        &mut self.control.targets.last_mut().at(at)?.breaks,
+                        assigned,
+                    );
+                    self.code.goto(exit);
+                }
+                live = Liveness::Dead;
+            }
+            j::SwitchEntrySyntax::Bogus(_) => return Err(feature(at)),
         }
         Ok(live)
     }
@@ -1387,7 +1420,7 @@ impl<'s> Body<'s, '_, '_> {
             return if let Some(spec) = resources {
                 self.resources(spec, body, live)
             } else {
-                self.block_flow(body, live)
+                self.try_body(body, live)
             };
         }
         let mut groups = Vec::new();
@@ -1444,7 +1477,7 @@ impl<'s> Body<'s, '_, '_> {
         let mut completion = if let Some(spec) = resources {
             self.resources(spec, body, live)?
         } else {
-            self.block_flow(body, live)?
+            self.try_body(body, live)?
         };
         self.code.bind(end);
         let ranges = self.code.protected_ranges(start, end);
