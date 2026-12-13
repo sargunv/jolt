@@ -10,21 +10,22 @@ verification and execution are independent checks.
 
 These are separate, overlapping selections. The generated inputs use seed 2501
 and 512 methods per family. The measurements used native debug builds on macOS
-arm64. The runner checked `a9d7a667` with `--reference` against verified pairs
-of javac builds. The combined and client selections each have two fresh javac
-builds per input. The default, extended, core and library rows select their case
-names from the combined run. No reference changed between repeats. There were no
-extra output paths or harness failures.
+arm64. The runner checked `3470cd61` with `--reference` against verified pairs
+of javac builds. The combined row includes 2,207 replayed inputs and two
+`infer-incorporation-*` inputs measured separately with fresh javac pairs. The
+default, extended, core and library rows select their case names from the
+combined selection. No reference changed between repeats. There were no extra
+output paths or harness failures in the parity runs.
 
 | Selection                          | Exact cases | Javac classes | Identical | Changed | Missing |
 | ---------------------------------- | ----------: | ------------: | --------: | ------: | ------: |
 | Default parity                     |     630/630 |         1,077 |     1,077 |       0 |       0 |
 | Extended parity                    |     610/615 |           683 |       682 |       1 |       0 |
-| Combined `all` selection           | 1,808/2,207 |        11,509 |    11,508 |       1 |       0 |
+| Combined `all` selection           | 1,810/2,209 |        11,511 |    11,510 |       1 |       0 |
 | Core                               |       20/20 |           395 |       395 |       0 |       0 |
 | Local `flow-cleanup-*`             |         6/6 |             7 |         7 |       0 |       0 |
 | OpenJDK compile actions            | 1,017/1,517 |         2,231 |     2,210 |      17 |       4 |
-| OpenJDK main actions, compile only |     454/508 |         1,701 |     1,668 |      33 |       0 |
+| OpenJDK main actions, compile only |     455/508 |         1,701 |     1,669 |      32 |       0 |
 | OpenJDK multi-file compile actions |       20/30 |            80 |        80 |       0 |       0 |
 | All library builds                 |       46/46 |         8,638 |     8,638 |       0 |       0 |
 | SLF4J API 2.0.17, 47 sources       |         1/1 |            53 |        53 |       0 |       0 |
@@ -48,11 +49,11 @@ language conformance. The compiler checkpoint for comparison is `38f7f50c`.
 The `all` selection takes the union of the extended cases, the local semantic
 cases, standalone Spring inputs and the library suite. It counts each case name
 once. It excludes the separate OpenJDK actions and cross-compiler clients. Both
-compilers agree on acceptance and output paths for all 2,207 cases.
+compilers agree on acceptance and output paths for all 2,209 cases.
 
 | Javac outcome | Cases | Exact | Classfile differences | Diagnostic differences |
 | ------------- | ----: | ----: | --------------------: | ---------------------: |
-| Accepted      | 1,011 | 1,010 |                     1 |                      0 |
+| Accepted      | 1,013 | 1,012 |                     1 |                      0 |
 | Rejected      | 1,196 |   798 |                     0 |                    398 |
 
 The one differing classfile is `Main.class` in `pattern-constant-local`. The
@@ -61,7 +62,7 @@ pinned javac's output fails JVM verification. The
 This case counts against exact parity.
 
 Of the 398 nonmatching rejections, 331 lack a decoded Jolt error. The first
-decoded error differs in key for 19, position for six and arguments for 38. Four
+decoded error differs in key for 16, position for six and arguments for 41. Four
 have matching first errors and other differences in stderr. The largest groups
 of nonmatching rejections start with `prob.found.req` (58), `cant.apply.symbol`
 (32) and `cant.resolve.location` (13).
@@ -91,14 +92,14 @@ upstream expectation. The `main` row measures compilation only.
 | Selection  | Excluded paths | Isolated disagreements | Exact javac successes | Exact javac rejections |
 | ---------- | -------------: | ---------------------: | --------------------: | ---------------------: |
 | Compile    |          4,037 |                     25 |               606/625 |                411/892 |
-| Main       |          5,046 |                     25 |               453/483 |                   1/25 |
+| Main       |          5,046 |                     25 |               454/483 |                   1/25 |
 | Multi-file |          5,524 |                      0 |                 16/16 |                   4/14 |
 
 All three selections agree on acceptance. Of the 19 nonmatching successful
 compile actions, 17 have classfile differences and two have different warnings
-or notes. Of the 481 nonmatching rejections, 330 have no decoded Jolt error. The
+or notes. Of the 481 nonmatching rejections, 329 have no decoded Jolt error. The
 first decoded error differs in key for 60, in position for 11 and in arguments
-for 35. The other 45 have matching first errors and differences elsewhere in
+for 36. The other 45 have matching first errors and differences elsewhere in
 stderr. Four rejections also lack a classfile.
 
 One source of different errors is the scope of switch labels. `T4704365.java`
@@ -114,7 +115,7 @@ javac's first key, even if the compilers disagree on that key.
 
 | First javac error                          | Cases | Exact | First error matches | No decoded Jolt error | Multiple javac errors |
 | ------------------------------------------ | ----: | ----: | ------------------: | --------------------: | --------------------: |
-| `compiler.err.prob.found.req`              |   105 |    40 |                  43 |                    41 |                    44 |
+| `compiler.err.prob.found.req`              |   105 |    40 |                  43 |                    40 |                    44 |
 | `compiler.err.ref.ambiguous`               |    56 |    52 |                  55 |                     1 |                    20 |
 | `compiler.err.cant.resolve.location`       |    50 |    18 |                  30 |                    14 |                    33 |
 | `compiler.err.cant.apply.symbol`           |    48 |    22 |                  24 |                     9 |                    17 |
@@ -142,21 +143,47 @@ function of one parameter and receives a lambda with two. The diagnostic
 includes all three lambda positions, even though checking stops at the first
 lambda.
 
-In the main selection, the 30 nonmatching successful builds differ only in
+In the main selection, the 29 nonmatching successful builds differ only in
 classfile contents. All 25 isolated rejections in that selection correspond to
 tests that expect to compile in their upstream environment.
 
 ## Independent checks
 
-On `a9d7a667`, the semantic oracle agrees on 76 accepted and 79 rejected cases
-across `infer-diamond-*`, `reference-*`, `flow-exception-*`, `flow-pattern-*`,
-`flow-constant-*`, `intersection-*`, `functional-input-*`, `deconstruct-*`,
-`conformance-conditional-*` and `conformance-super-*`. The 151 reviewed OpenJDK
-main programs pass verification and execution. The runtime selector excludes the
-other 5,403 paths. The enum replacement check agrees on the original, reordered,
-shortened and extended definitions. One run of the shortened enum timed out
-after five seconds. The two saved clients printed the same output under
-`-Xverify:all` and a full rerun passed.
+On `3470cd61`, the semantic oracle agrees on 78 accepted and 79 rejected cases
+across `infer-diamond-*`, `infer-incorporation-*`, `reference-*`,
+`flow-exception-*`, `flow-pattern-*`, `flow-constant-*`, `intersection-*`,
+`functional-input-*`, `deconstruct-*`, `conformance-conditional-*` and
+`conformance-super-*`. The 151 reviewed OpenJDK main programs pass verification
+and execution. The runtime selector excludes the other 5,403 paths. Four OpenJDK
+method reference programs and two functional input probes exceeded the
+five-second JVM timeout during concurrent testing. The entire OpenJDK runtime
+selection and functional input family passed separately with the same timeout.
+The enum replacement check agrees on the original, reordered, shortened and
+extended definitions.
+
+The two `infer-incorporation-*` programs check all 24 declaration orders of a
+four-variable dependency graph and the runtime array types of homogeneous, mixed
+and empty varargs calls. Both match javac on all classfile bytes and execution.
+Comparing the five replay selections with `548a3085` shows no loss of a matching
+exit status, output file or diagnostic stream. The main action
+`8005931/CheckACC_STRICTFlagOnPkgAccessClassTest.java` also matches on its
+remaining classfile.
+
+Two independent, uncommitted probe sets measured invocation inference. The suite
+totals exclude these probes. All 376 ran.
+
+| Probe set                                       | Exact programs | False rejections | False acceptances | First error key matches |
+| ----------------------------------------------- | -------------: | ---------------: | ----------------: | ----------------------: |
+| Bounds, inheritance, arrays and wildcards       |        122/256 |                5 |                 0 |                 125/157 |
+| Recursive bounds, variable renaming and varargs |         71/120 |                0 |                 0 |                   53/57 |
+
+Seven programs gained an exact match over `548a3085` and none lost one. One
+rejection lost a matching first error key. With `A extends Base<A>`,
+`C extends Base<A>` and `<T extends Base<? super T>> T pick(T v)`, assigning
+`pick(c)` to `A` fails when `c` has type `C`. Javac reports `cant.apply.symbol`
+with incompatible bounds. Jolt reports the violated declaration bound without a
+diagnostic key. The solver needs to retain conflicting bounds through diagnostic
+rendering.
 
 Separate probes outside the selections above check the following decisions.
 
@@ -421,6 +448,24 @@ numbers. Smaller cases exercise specific decisions independently.
   references.
 
 ## Clean build timings
+
+The release build of `3470cd61` used the same inputs, options and iteration
+counts as the reference measurements below. All 53 SLF4J and 1,914 Guava
+classfiles matched javac. Median times are milliseconds per build.
+
+| Input | javac CLI | Jolt CLI | javac warm | Jolt warm |
+| ----- | --------: | -------: | ---------: | --------: |
+| SLF4J |   394.691 |   10.721 |     40.644 |     5.122 |
+| Guava |  2456.664 |  194.205 |   1595.516 |   182.623 |
+
+The first Guava run measured 174.016 ms warm at `548a3085` and 182.623 ms at
+`3470cd61`. A second comparison alternated the two native builds, reversing the
+order after each pair. Each of four batches per build used two warmups and five
+timed builds. All 56 outputs matched the pinned javac classfiles. The medians
+were 181.998 ms and 179.922 ms respectively. The timing differences change
+direction across runs.
+
+### Reference workloads
 
 The [benchmark](README.md#measuring-clean-builds) used the release CLI and warm
 example at `42fc4029` on macOS 27.0.1 arm64 with 12 logical CPUs. The timings
