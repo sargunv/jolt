@@ -49,10 +49,12 @@ tree copy per pass.
 
 1. **Scope inference to one instantiation attempt.** `MethodSearch` retains
    ordered declarations for an invocation. Each worker shares immutable
-   `MethodType` values by full signature. `contextual_parameters` projects
-   sibling functional operands together. `specialize_to` checks the completed
-   argument types. The remaining work is to keep constraints alive as deferred
-   expressions are attributed.
+   `MethodType` values by full signature. `PartialInvocation` collects bounds
+   from sibling arguments and nested calls before lowering. `ArgumentPlan`
+   projects provisional targets for a single generic declaration.
+   `specialize_to` checks the completed argument types in a fresh context. The
+   remaining work is to keep constraints alive as deferred expressions are
+   attributed.
 
    Follow `Resolve.selectBest`, `rawInstantiate` and `checkMethod`.
    Applicability, specificity and checking the selected method can all
@@ -85,9 +87,12 @@ tree copy per pass.
    which variables an argument needs and which it can constrain. Resume it as
    those inputs become available. Solve dependency cycles using javac's
    inference steps. Bound work by the constraint graph and explicit expansion
-   limits. Replace the parallel prediction logic in `sibling_bounds`,
-   `open_result_bounds`, `later_inputs` and `shared_throws`. Avoid a second
-   implementation for a particular arity, operand order or syntax shape.
+   limits. Move partial invocation analysis into the instantiation attempt for
+   each candidate. Retain links to open variables across nested calls as in
+   `InferenceContext.min` and `dupTo`. Use the resulting dependencies to retire
+   prefix-based projection, `open_result_bounds`, `later_inputs` and
+   `shared_throws`. Avoid a second implementation for a particular arity,
+   operand order or syntax shape.
 
 3. **Commit one attributed body.** Key source facts by syntax identity within
    the body. Preserve declaration identity for each use, including shadowed

@@ -41,11 +41,13 @@ use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
 use std::{collections::HashMap, sync::Arc};
 
+mod arguments;
 mod context;
 mod functional;
 mod inference;
 mod lub;
 mod projection;
+pub(super) use arguments::{ArgumentPlan, ArgumentWork, PartialInvocation};
 pub(super) use context::MethodType;
 use context::{Bounds, InferenceContext, Operands, Unbound};
 
@@ -1122,9 +1124,8 @@ pub(super) struct Inference<'a> {
     pub explicit: &'a [Ty],
     /// Already attributed operands constrain the target of a later poly expression.
     pub prior: &'a [Ty],
-    /// Parameterized operands known before lowering the first argument.
-    /// Null supplies no constraint for an unknown expression.
-    pub hints: &'a [Ty],
+    /// Applicability constraints collected before checking a poly operand.
+    pub plan: Option<&'a ArgumentPlan>,
     pub diamond: bool,
     /// The operand being targeted is itself a poly constructor call.
     pub nested_diamond: bool,
@@ -1579,6 +1580,27 @@ impl MethodType {
     }
 }
 
+/// A direct target receives the provisional solution. A type argument
+/// projected through diamond keeps lower and unbounded slots open until
+/// constructor arguments have contributed their own bounds.
+struct ProvisionalBindings {
+    direct: HashMap<String, Ty>,
+    diamond: Option<HashMap<String, Ty>>,
+}
+
+impl ProvisionalBindings {
+    fn instantiate(&self, formal: &Ty, diamond: bool) -> Ty {
+        let mut ty = formal.clone();
+        let bindings = if diamond && !ty.arguments().is_empty() {
+            self.diamond.as_ref().unwrap_or(&self.direct)
+        } else {
+            &self.direct
+        };
+        ty.instantiate(bindings, None);
+        ty
+    }
+}
+
 impl Symbols<'_> {
     fn constrain_result(
         &mut self,
@@ -1744,17 +1766,8 @@ impl Symbols<'_> {
             boxed = Self::boxed_arguments(site.prior, params);
             site.prior = &boxed;
         }
-        let known = if site.hints.is_empty() {
-            site.prior
-        } else {
-            site.hints
-        };
         let mut context =
-            self.infer_candidate(owner, method, site, Operands::Deferred(known), at)?;
-        // For U extends T, equality for T supplies an upper bound for U.
-        if !site.hints.is_empty() && context.variables.len() > 1 {
-            context.variables = method.bounds(&context.bindings);
-        }
+            self.infer_candidate(owner, method, site, Operands::Deferred(site.prior), at)?;
         let mut open = Vec::new();
         for (index, functional) in slots.clone() {
             if index >= method.params.len() {
@@ -1769,12 +1782,39 @@ impl Symbols<'_> {
         if !context.variables.is_empty() {
             context.nested_upper(first, site);
         }
+        let bindings = self.provisional_bindings(context, site, at)?;
+        for (index, _) in slots {
+            params[index] = bindings.instantiate(&method.params[index], site.nested_diamond);
+        }
+        let mut results = Vec::new();
+        for (index, result) in open {
+            if let Ty::Applied(_, args) = &mut params[index]
+                && let Some(slot) = args.get_mut(result.index)
+            {
+                *slot = result.provisional;
+                if result.instantiate {
+                    results.resize(index + 1, None);
+                    results[index] = Some(result.index);
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    fn provisional_bindings(
+        &mut self,
+        context: InferenceContext<'_>,
+        site: Inference<'_>,
+        at: Node<'_>,
+    ) -> Result<ProvisionalBindings> {
         let InferenceContext {
             mut bindings,
             variables,
             method,
+            from_lower,
             ..
         } = context;
+        let mut unbound = Vec::new();
         for (name, bounds) in variables {
             let bounds_len = bounds.len();
             if bounds_len > 1 {
@@ -1789,10 +1829,13 @@ impl Symbols<'_> {
             if let Some(first) = bounds.into_iter().next() {
                 // A functional argument can supply result and checked
                 // exception constraints (JLS §§18.2.1 and 18.2.5).
-                let bound = if site.nested_diamond && first.class_name() == Some("java/lang/Object")
+                if site.nested_diamond
+                    && !bindings.contains_key(name)
+                    && first.class_name() == Some("java/lang/Object")
                 {
-                    Ty::Wildcard
-                } else if first.exception_bound() {
+                    unbound.push(name);
+                }
+                let bound = if first.exception_bound() {
                     if method.repeated(name) {
                         // Correlated operands need a single binding. Keep
                         // the shared bound until all of them are checked.
@@ -1810,23 +1853,24 @@ impl Symbols<'_> {
                 bindings.entry(name.to_owned()).or_insert(bound);
             }
         }
-        for (index, _) in slots {
-            params[index].clone_from(&method.params[index]);
-            params[index].instantiate(&bindings, None);
-        }
-        let mut results = Vec::new();
-        for (index, result) in open {
-            if let Ty::Applied(_, args) = &mut params[index]
-                && let Some(slot) = args.get_mut(result.index)
-            {
-                *slot = result.provisional;
-                if result.instantiate {
-                    results.resize(index + 1, None);
-                    results[index] = Some(result.index);
+        let diamond = if from_lower.is_empty() && unbound.is_empty() {
+            None
+        } else {
+            let mut view = bindings.clone();
+            for name in from_lower {
+                if let Some(ty) = view.get_mut(&name) {
+                    *ty = Ty::Super(Box::new(ty.clone()));
                 }
             }
-        }
-        Ok(results)
+            for name in unbound {
+                view.insert(name.to_owned(), Ty::Wildcard);
+            }
+            Some(view)
+        };
+        Ok(ProvisionalBindings {
+            direct: bindings,
+            diamond,
+        })
     }
 
     /// Read types fixed by the receiver and explicit method arguments.

@@ -2374,6 +2374,9 @@ impl<'s> Body<'s, '_, '_> {
         let index = prior.len();
         let candidates = &search.methods;
         let arg = expressions[index];
+        if let Some(plan) = site.plan {
+            return Ok(plan.target(index, diamond_operand(arg)));
+        }
         let result = match arg {
             // The return type of a nested invocation can rule out a
             // parameter even while its type arguments are unresolved.
@@ -2436,17 +2439,10 @@ impl<'s> Body<'s, '_, '_> {
                 }
                 continue;
             }
-            let nested_diamond = unique
-                && matches!(arg, j::Expression::ObjectCreationExpression(o) if uses_diamond(o));
-            let scope = search.scope(candidate_index);
-            let hints = (unique && index == 0 && arity > 1 && site.explicit.is_empty())
-                .then(|| self.sibling_bounds(candidate, expressions, nested_diamond, scope, at))
-                .flatten();
             let site = Inference {
-                hints: hints.as_deref().unwrap_or(site.hints),
-                nested_diamond,
+                nested_diamond: unique && diamond_operand(arg),
                 prior: &prior[..slot],
-                deferred_scope: Some(scope),
+                deferred_scope: Some(search.scope(candidate_index)),
                 ..site
             };
             self.symbols.contextual_parameters(
@@ -2501,6 +2497,10 @@ impl<'s> Body<'s, '_, '_> {
         };
         Ok((Operand::plain(ty), phase))
     }
+}
+
+fn diamond_operand(arg: j::Expression<'_>) -> bool {
+    matches!(arg, j::Expression::ObjectCreationExpression(o) if uses_diamond(o))
 }
 
 pub(super) fn uses_diamond(o: j::ObjectCreationExpression<'_>) -> bool {

@@ -2029,6 +2029,33 @@ impl Symbols<'_> {
         self.resolve_overload(caller, search, invocation, at)
     }
 
+    /// Potential compatibility can leave a unique declaration before any
+    /// poly operand has a target. An expanded tail admits every larger arity.
+    pub(super) fn unique_arity(
+        &mut self,
+        search: &MethodSearch<'_>,
+        arity: usize,
+        at: Node<'_>,
+    ) -> Result<Option<usize>> {
+        if search.methods.len() == 1 {
+            return Ok(Some(0));
+        }
+        let mut unique = None;
+        for (index, method) in search.methods.iter().enumerate() {
+            let (params, _) =
+                self.source_parameters(&method.owner, search.name, &method.member.descriptor, at)?;
+            if params.len() == arity
+                || method.member.access & access::VARARGS != 0 && arity + 1 >= params.len()
+            {
+                if unique.is_some() {
+                    return Ok(None);
+                }
+                unique = Some(index);
+            }
+        }
+        Ok(unique)
+    }
+
     pub(super) fn search<'a>(
         &mut self,
         lookup: MethodLookup<'a>,

@@ -33,7 +33,7 @@ use crate::{
     body::Body,
     error,
     expression::{CallResult, Receiver, functional_operand, switch_results},
-    generics::{FunctionalOperand, Inference},
+    generics::{FunctionalOperand, Inference, PartialInvocation},
     item,
     lambda::statement_expression,
     literals,
@@ -495,28 +495,24 @@ impl<'s> Body<'s, '_, '_> {
             .collect()
     }
 
-    /// When only one method is in play, the result of a later lambda
-    /// can constrain an earlier inexact method reference (§18.5.2).
-    /// Probe an expression body only if its type is independent of the
-    /// unknown inputs. Null slots leave the remaining constraints open.
-    pub(crate) fn lambda_hint(
+    /// A standalone result supplies a lower bound once its expression
+    /// is independent of the descriptor inputs (JLS §18.2.1).
+    pub(crate) fn lambda_result_bound(
         &mut self,
         lambda: j::LambdaExpression<'s>,
         formal: &Ty,
-    ) -> Result<Option<Ty>> {
+    ) -> Result<Option<(InferenceVar, Ty)>> {
         let at = lambda.syntax();
         let Some(expr) = lambda.body().and_then(|b| E::cast(b.syntax())) else {
             return Ok(None);
         };
         let sam = self.symbols.functional(formal, at)?;
-        if !matches!(sam.result, Ty::Variable(TypeVar::Inference(_), _))
-            || sam.parameters.contains(&sam.result)
-        {
-            return Ok(None);
-        }
-        let Some(slot) = formal.arguments().iter().position(|arg| *arg == sam.result) else {
+        let Ty::Variable(TypeVar::Inference(var), _) = sam.result else {
             return Ok(None);
         };
+        if sam.parameters.contains(&sam.result) {
+            return Ok(None);
+        }
         let bindings = self.lambda_bindings(lambda)?;
         let Some(value) = self.standalone(expr, &bindings)? else {
             return Ok(None);
@@ -524,47 +520,35 @@ impl<'s> Body<'s, '_, '_> {
         if matches!(value, Ty::Void | Ty::Null) {
             return Ok(None);
         }
-        let mut args = vec![Ty::Null; formal.arguments().len()];
-        args[slot] = value.wrapper().map_or(value, |w| Ty::Class(w.into()));
-        Ok(Some(Ty::Applied(formal.class_name().at(at)?.into(), args)))
+        Ok(Some((
+            var,
+            value.wrapper().map_or(value, |w| Ty::Class(w.into())),
+        )))
     }
 
-    // A later exact reference can constrain a preceding poly expression,
-    // e.g. map(List.of("a"), String::length). Preserve the formal variance
-    // when the invocation solver reads the resulting input constraints.
-    pub(crate) fn reference_hint(
+    /// An exact method reference constrains its descriptor inputs from
+    /// above. An inexact reference must wait for a target (JLS §18.2.1).
+    pub(crate) fn reference_inputs(
         &mut self,
         reference: j::MethodReferenceExpression<'s>,
-        formal: &Ty,
-    ) -> Result<Option<Ty>> {
+        index: usize,
+        partial: &mut PartialInvocation,
+    ) -> Result<()> {
         let at = reference.syntax();
-        let shape = self.reference_shape(reference, &[])?;
-        let Some(inputs) = shape.inputs() else {
-            return Ok(None);
+        let Some(inputs) = self.reference_shape(reference, &[])?.inputs() else {
+            return Ok(());
         };
-        let sam = self.symbols.functional(formal, at)?;
-        if inputs.len() != sam.parameters.len() {
-            return Ok(None);
-        }
-        let mut slots = vec![Ty::Null; formal.arguments().len()];
-        for (parameter, actual) in sam.parameters.iter().zip(inputs) {
-            if !matches!(parameter, Ty::Variable(TypeVar::Inference(_), _)) {
-                continue;
-            }
-            for (slot, arg) in slots.iter_mut().zip(formal.arguments()) {
-                let bound = if let Ty::Super(t) = arg {
-                    t.as_ref()
-                } else {
-                    arg
-                };
-                if parameter == bound {
-                    *slot = actual
-                        .wrapper()
-                        .map_or_else(|| actual.clone(), |w| Ty::Class(w.into()));
+        let sam = self
+            .symbols
+            .functional(&partial.open_parameter(index), at)?;
+        if inputs.len() == sam.parameters.len() {
+            for (parameter, actual) in sam.parameters.iter().zip(inputs) {
+                if let Ty::Variable(TypeVar::Inference(id), _) = parameter {
+                    partial.reference_input(*id, actual);
                 }
             }
         }
-        Ok(Some(Ty::Applied(formal.class_name().at(at)?.into(), slots)))
+        Ok(())
     }
 
     fn lambda_result(&mut self, expr: E<'s>, bindings: &[(&'s str, Option<Ty>)]) -> Result<Shape> {
@@ -907,7 +891,7 @@ impl<'s> Body<'s, '_, '_> {
         Ok((ty, is_type))
     }
 
-    fn probe_receiver(
+    pub(crate) fn probe_receiver(
         &mut self,
         at: Node<'s>,
         bindings: &[(&'s str, Option<Ty>)],
@@ -976,7 +960,7 @@ impl<'s> Body<'s, '_, '_> {
             .map(|ty| (ty, false)))
     }
 
-    fn standalone(
+    pub(crate) fn standalone(
         &mut self,
         mut expr: E<'s>,
         bindings: &[(&'s str, Option<Ty>)],
@@ -1018,6 +1002,13 @@ impl<'s> Body<'s, '_, '_> {
                 }
             }
             E::LiteralExpression(l) => Some(literals::literal(l, false)?.0),
+            E::ClassLiteralExpression(literal) => {
+                let arg = self
+                    .symbols
+                    .class_literal(self.class.unit, literal)?
+                    .class_literal_argument();
+                Some(Ty::Applied("java/lang/Class".into(), vec![arg]))
+            }
             E::CastExpression(c) => Some(self.symbols.ty(self.class.unit, c.r#type().at(at)?)?),
             E::ObjectCreationExpression(o) if o.qualifier().is_none() => {
                 let ty = j::Type::cast(o.r#type().at(at)?.syntax()).at(at)?;
@@ -1163,7 +1154,7 @@ impl<'s> Body<'s, '_, '_> {
         let candidates = self.symbols.candidates(lookup, name, at)?;
         let unique = candidates.len() == 1;
         for method in candidates {
-            let (params, ret) = Ty::method(&method.member.descriptor, at)?;
+            let (params, mut ret) = Ty::method(&method.member.descriptor, at)?;
             if params.len() != arity
                 && !(method.member.access & access::VARARGS != 0 && arity + 1 >= params.len())
             {
@@ -1174,6 +1165,9 @@ impl<'s> Body<'s, '_, '_> {
             {
                 let declaration = self.symbols.method_type(sig, at)?;
                 let output = &declaration.result;
+                if matches!(mode, CallMode::Standalone) && !output.any_variable(|_| true) {
+                    ret.clone_from(output);
+                }
                 // A supplier chain must have the same lexical bindings at
                 // its leaf as at the call. Leave other lambda inputs open.
                 if bindings.is_empty()

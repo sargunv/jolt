@@ -38,11 +38,11 @@ use crate::{
     constants::{self, Immediate},
     diagnostic::applicability::{self, Actual, Context},
     error,
-    generics::{FunctionalOperand, Inference},
+    generics::{ArgumentPlan, ArgumentWork, FunctionalOperand, Inference, PartialInvocation},
     item,
     lambda::FunctionalSelection,
     symbols::{Invocation, MethodLookup, MethodSearch, Phase, Resolved},
-    types::{InferenceScope, Ty},
+    types::Ty,
 };
 use jolt_classfile::{Code, Op, access};
 use jolt_java_syntax as j;
@@ -135,6 +135,15 @@ struct Implicit<'s> {
 }
 
 type Tail<'s> = Option<(Implicit<'s>, Option<Ty>)>;
+
+fn expressions(args: Option<j::ArgumentList<'_>>) -> Result<Vec<j::Expression<'_>>> {
+    args.and_then(j::ArgumentList::arguments)
+        .into_iter()
+        .flat_map(j::ExpressionList::elements)
+        .filter_map(item)
+        .map(crate::operators::unparenthesized)
+        .collect()
+}
 
 /// Substitution can double the size of a type at each call, e.g. when
 /// T becomes Pair<T, T>. Bound each type passed to the next step in
@@ -251,159 +260,214 @@ impl<'s> Body<'s, '_, '_> {
         }))
     }
 
-    /// Later invariant arguments may fix the target of the first poly
-    /// operand. Probe each sibling once without evaluating an expression
-    /// or speculatively lowering an invocation. Unknowns supply no bound.
-    pub(super) fn sibling_bounds(
+    /// Collect applicability constraints once. No receiver, argument or
+    /// lambda body is emitted while an enclosing method is still open.
+    fn partial_arguments(
         &mut self,
-        candidate: &Resolved,
+        search: &MethodSearch<'_>,
         expressions: &[j::Expression<'s>],
-        nested_diamond: bool,
-        scope: InferenceScope,
-        at: Node<'_>,
-    ) -> Option<Vec<Ty>> {
-        let sig = candidate.member.signature.as_deref()?;
-        if candidate.member.access & access::VARARGS != 0 || !sig.starts_with('<') {
+        site: Inference<'_>,
+        at: Node<'s>,
+    ) -> Option<ArgumentPlan> {
+        let [method] = search.methods.as_slice() else {
+            return None;
+        };
+        if search.name == "<init>"
+            || !site.explicit.is_empty()
+            || expressions.len() < 2
+            || !expressions.iter().any(|arg| {
+                matches!(
+                    arg,
+                    j::Expression::MethodInvocationExpression(_)
+                        | j::Expression::ObjectCreationExpression(_)
+                        | j::Expression::ConditionalExpression(_)
+                        | j::Expression::SwitchExpression(_)
+                )
+            })
+        {
             return None;
         }
-        let parameters = self
+        let mut partial = self
             .symbols
-            .method_type(sig, at)
-            .ok()?
-            .invariant_parameters(scope)?;
-        let mut hints = Vec::new();
-        for ((i, &expr), formal) in expressions.iter().enumerate().skip(1).zip(parameters) {
-            if nested_diamond && matches!(formal, Ty::Variable(..)) {
-                if let Ok(Some(ty)) = self.ordinary_bound(expr) {
-                    hints.resize(i, Ty::Null);
-                    hints.push(ty);
-                }
-                continue;
-            }
-            if (matches!(expr, j::Expression::MethodReferenceExpression(_))
-                || formal
-                    .arguments()
-                    .iter()
-                    .any(|arg| matches!(arg, Ty::Variable(..))))
-                && let Ok(Some(ty)) = self.invariant_operand(expr, &formal)
-                && !ty.arguments().is_empty()
-                && ty
-                    .arguments()
-                    .iter()
-                    .all(|t| !matches!(t, Ty::Wildcard | Ty::Super(_) | Ty::Extends(_)))
-            {
-                hints.resize(i, Ty::Null);
-                hints.push(ty);
-            }
+            .partial_invocation(method, expressions.len(), search.scope(0), at)
+            .ok()??;
+        let mut work = ArgumentWork::new();
+        for (i, &expr) in expressions.iter().enumerate() {
+            self.collect_argument(&mut partial, i, expr, &mut work)
+                .ok()?;
         }
-        Some(hints)
+        let diamond = expressions.iter().copied().any(super::diamond_operand);
+        let plan = partial
+            .prepare(
+                self.symbols,
+                search.lookup.owner(at).ok()?,
+                method,
+                Inference {
+                    nested_diamond: diamond,
+                    ..site
+                },
+                at,
+            )
+            .ok()??;
+        self.argument_captures.extend(work.captures);
+        Some(plan)
     }
 
-    /// A unary method with the same parameter and result shape, e.g.
-    /// `Set<T> copy(Set<T>)`, propagates invariant arguments from the leaf.
-    /// Stop on a branch, diamond or competing overload. No argument of
-    /// such a chain is itself a later sibling, so probes never recurse.
-    fn invariant_operand(
+    fn collect_argument(
         &mut self,
-        mut expr: j::Expression<'s>,
-        formal: &Ty,
-    ) -> Result<Option<Ty>> {
+        partial: &mut PartialInvocation,
+        index: usize,
+        expr: j::Expression<'s>,
+        work: &mut ArgumentWork,
+    ) -> Result<()> {
         use j::Expression as E;
-        let mut projections = Vec::new();
-        let mut actual = loop {
-            let at = expr.syntax();
-            match expr {
-                E::ParenthesizedExpression(p) => expr = p.expression().at(at)?,
-                E::ClassLiteralExpression(literal) => {
-                    let arg = self
-                        .symbols
-                        .class_literal(self.class.unit, literal)?
-                        .class_literal_argument();
-                    break Ty::Applied("java/lang/Class".into(), vec![arg]);
-                }
-                E::MethodReferenceExpression(r) if projections.is_empty() => {
-                    return self.reference_hint(r, formal);
-                }
-                E::LambdaExpression(l) if projections.is_empty() => {
-                    return self.lambda_hint(l, formal);
-                }
-                E::NameExpression(n) => {
-                    let name = self.class.unit.text(n.identifier().at(at)?);
-                    let Some(local) = self.locals.iter().rev().find(|l| l.name == name) else {
-                        return Ok(None);
-                    };
-                    break local.ty.clone();
-                }
-                E::ObjectCreationExpression(o)
-                    if o.qualifier().is_none() && o.body().is_none() && !super::uses_diamond(o) =>
+        let at = expr.syntax();
+        if !partial.depends_on_input(index) {
+            return Ok(());
+        }
+        work.visit(at)?;
+        let actual = match expr {
+            _ if matches!(expr, E::MethodInvocationExpression(_))
+                || super::diamond_operand(expr) =>
+            {
+                if let Some(inner) =
+                    self.nested_expression(at, |body| body.partial_call(expr, work))?
                 {
-                    let ty = j::Type::cast(o.r#type().at(at)?.syntax()).at(at)?;
-                    break self.symbols.ty(self.class.unit, ty)?;
+                    return partial.connect(self.symbols, index, &inner, work, at);
                 }
-                E::CastExpression(c) => {
-                    break self.symbols.ty(self.class.unit, c.r#type().at(at)?)?;
+                let value = if super::diamond_operand(expr) {
+                    None
+                } else {
+                    self.ordinary_bound(expr)?
+                };
+                if value.is_none() {
+                    partial.unresolved(index);
                 }
-                E::MethodInvocationExpression(_) => {
-                    let Some(call) = self.implicit_invocation(expr)? else {
+                value
+            }
+            E::LambdaExpression(l) => {
+                if let Some((var, ty)) =
+                    self.lambda_result_bound(l, &partial.open_parameter(index))?
+                {
+                    partial.lambda_result(var, ty);
+                }
+                return Ok(());
+            }
+            E::MethodReferenceExpression(r) => {
+                return self.reference_inputs(r, index, partial);
+            }
+            _ => self.ordinary_bound(expr)?,
+        };
+        if let Some(mut actual) = actual {
+            if actual.arguments().iter().any(Ty::is_wildcard) {
+                let id = at.id();
+                if let Some((original, captured)) = self.argument_captures.get(&id)
+                    && original == &actual
+                {
+                    actual.clone_from(captured);
+                } else {
+                    let original = actual.clone();
+                    self.symbols
+                        .capture_arguments(std::slice::from_mut(&mut actual), at)?;
+                    work.captures.insert(id, (original, actual.clone()));
+                }
+            }
+            partial.argument(self.symbols, index, &actual, at)?;
+        }
+        Ok(())
+    }
+
+    fn partial_call(
+        &mut self,
+        expr: j::Expression<'s>,
+        work: &mut ArgumentWork,
+    ) -> Result<Option<PartialInvocation>> {
+        use j::{Expression as E, MethodInvocationFormSyntax as Form};
+        let at = expr.syntax();
+        let (owner, name, list) = match expr {
+            E::ObjectCreationExpression(o)
+                if o.qualifier().is_none()
+                    && o.body().is_none()
+                    && o.constructor_type_arguments().is_none() =>
+            {
+                let ty = j::Type::cast(o.r#type().at(at)?.syntax()).at(at)?;
+                let allocated = self.symbols.ty(self.class.unit, ty)?;
+                (
+                    allocated.class_name().at(at)?.to_owned(),
+                    "<init>",
+                    o.arguments(),
+                )
+            }
+            E::MethodInvocationExpression(call) => match call.form().at(at)? {
+                Form::UnqualifiedMethodInvocation(_) => {
+                    let Some(inner) = self.implicit_invocation(expr)? else {
                         return Ok(None);
                     };
-                    let Some(args) = call.args.and_then(j::ArgumentList::arguments) else {
+                    (self.class.name.clone(), inner.name, inner.args)
+                }
+                Form::QualifiedMethodInvocation(q) if q.type_arguments().is_none() => {
+                    let Some((Ty::Class(owner), true)) =
+                        self.probe_receiver(q.receiver().at(at)?.syntax(), &[])?
+                    else {
                         return Ok(None);
                     };
-                    let mut args = args.elements().filter_map(item);
-                    let (Some(child), None) = (args.next(), args.next()) else {
-                        return Ok(None);
-                    };
-                    let mut projection = None;
-                    for candidate in self.symbols.candidates(
-                        MethodLookup::Type(&self.class.name),
-                        call.name,
-                        at,
-                    )? {
-                        let (params, ret) = Ty::method(&candidate.member.descriptor, at)?;
-                        if candidate.member.access & access::VARARGS != 0 {
-                            return Ok(None);
-                        }
-                        if params.len() != 1 {
-                            continue;
-                        }
-                        let Some((input, output)) = candidate
-                            .member
-                            .signature
-                            .as_deref()
-                            .and_then(|sig| sig.split_once('('))
-                            .and_then(|(_, s)| s.split_once(')'))
-                        else {
-                            return Ok(None);
-                        };
-                        if projection.is_some()
-                            || !input.starts_with('L')
-                            || !input.contains('<')
-                            || output.split('^').next() != Some(input)
-                        {
-                            return Ok(None);
-                        }
-                        projection = Some(ret.class_name().at(at)?.to_owned());
-                    }
-                    let Some(owner) = projection else {
-                        return Ok(None);
-                    };
-                    projections.push(owner);
-                    expr = child;
+                    (
+                        owner,
+                        self.class
+                            .unit
+                            .text(q.name().at(at)?.element().first_token().at(at)?),
+                        q.arguments(),
+                    )
                 }
                 _ => return Ok(None),
-            }
+            },
+            _ => return Ok(None),
         };
-        for owner in projections.into_iter().rev() {
-            if actual.class_name() != Some(&owner) {
-                let Some(projected) = self.symbols.supertype(&actual, &owner, expr.syntax())?
-                else {
-                    return Ok(None);
-                };
-                actual = projected;
-            }
+        let arguments = expressions(list)?;
+        let search = self.symbols.search(MethodLookup::Type(&owner), name, at)?;
+        let selected;
+        let (candidate, scope) =
+            if let Some(index) = self.symbols.unique_arity(&search, arguments.len(), at)? {
+                (&search.methods[index], search.scope(index))
+            } else {
+                // Overloaded calls need an applicability decision. Only proper
+                // arguments can be checked here without another target.
+                let mut types = Vec::with_capacity(arguments.len());
+                for &arg in &arguments {
+                    if super::diamond_operand(arg) {
+                        return Ok(None);
+                    }
+                    let Some(ty) = self.standalone(arg, &[])? else {
+                        return Ok(None);
+                    };
+                    types.push(ty);
+                }
+                selected = self.symbols.resolve_overload(
+                    &self.class.name,
+                    search,
+                    Invocation {
+                        args: &types,
+                        receiver: &[],
+                        enclosing: None,
+                        explicit: &[],
+                        diamond: name == "<init>",
+                        source: None,
+                        first: Phase::Strict,
+                    },
+                    at,
+                )?;
+                (&selected.method, selected.deferred_scope)
+            };
+        let Some(mut inner) =
+            self.symbols
+                .partial_invocation(candidate, arguments.len(), scope, at)?
+        else {
+            return Ok(None);
+        };
+        for (i, expr) in arguments.into_iter().enumerate() {
+            self.collect_argument(&mut inner, i, expr, work)?;
         }
-        Ok(Some(actual))
+        Ok(Some(inner))
     }
 
     pub(crate) fn arguments(
@@ -514,13 +578,9 @@ impl<'s> Body<'s, '_, '_> {
         site: Inference<'_>,
         at: Node<'s>,
     ) -> Result<(Arguments<'s>, Tail<'s>)> {
-        let expressions: Vec<_> = args
-            .and_then(j::ArgumentList::arguments)
-            .into_iter()
-            .flat_map(j::ExpressionList::elements)
-            .filter_map(item)
-            .map(crate::operators::unparenthesized)
-            .collect::<Result<_>>()?;
+        let expressions = expressions(args)?;
+        let plan = self.partial_arguments(search, &expressions, site, at);
+
         let mut types = Vec::with_capacity(expressions.len());
         let mut fragments = Vec::with_capacity(expressions.len());
         let mut targets = None;
@@ -536,6 +596,7 @@ impl<'s> Body<'s, '_, '_> {
             }
             let outer = std::mem::take(&mut self.code);
             let nested = Inference {
+                plan: plan.as_ref(),
                 prior: &types,
                 ..site
             };
@@ -548,6 +609,7 @@ impl<'s> Body<'s, '_, '_> {
                         &types,
                         Inference {
                             functional: FunctionalOperand::Lambda,
+                            plan: plan.as_ref(),
                             ..site
                         },
                         at,
@@ -590,7 +652,15 @@ impl<'s> Body<'s, '_, '_> {
             } else {
                 self.dynamic_operand(arg)?
             };
-            types.push(value.ty);
+            let mut ty = value.ty;
+            if !self.argument_captures.is_empty()
+                && let Some((original, captured)) =
+                    self.argument_captures.remove(&arg.syntax().id())
+                && original == ty
+            {
+                ty = captured;
+            }
+            types.push(ty);
             fragments.push(Fragment::Code(
                 std::mem::replace(&mut self.code, outer),
                 value.erased,

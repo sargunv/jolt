@@ -46,7 +46,6 @@ impl InferenceContext<'_> {
         if site.functional != FunctionalOperand::None
             || !site.explicit.is_empty()
             || !site.prior.is_empty()
-            || !site.hints.is_empty()
             || !matches!(site.target, Some(Ty::Applied(..)))
         {
             return;
@@ -69,8 +68,7 @@ impl InferenceContext<'_> {
         if let Ty::Variable(TypeVar::Signature(name), _) = output {
             return match bindings.get(name)? {
                 Ty::Class(_) | Ty::Applied(..)
-                    if site.functional == FunctionalOperand::Reference
-                        || site.prior.is_empty() && site.hints.is_empty() =>
+                    if site.functional == FunctionalOperand::Reference || site.prior.is_empty() =>
                 {
                     Some(name.to_owned())
                 }
@@ -196,7 +194,7 @@ impl MethodType {
     }
 }
 
-fn open_variables(
+pub(super) fn open_variables(
     scope: InferenceScope,
     variables: &Variables<'_>,
     open: impl Fn(&str) -> bool,

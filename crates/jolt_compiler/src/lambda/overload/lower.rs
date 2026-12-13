@@ -439,9 +439,10 @@ impl<'s> Body<'s, '_, '_> {
             let i = producer.index;
             if group.dependent
                 && let E::LambdaExpression(lambda) = expressions[i]
-                && let Some(value) = self.lambda_hint(lambda, &formals[i]).ok()?
+                && let Some((id, value)) = self.lambda_result_bound(lambda, &formals[i]).ok()?
+                && matches!(formals[i].arguments().get(producer.slot), Some(Ty::Variable(TypeVar::Inference(v),_)) if *v == id)
             {
-                lower.push(value.arguments().get(producer.slot)?.clone());
+                lower.push(value);
                 continue;
             }
             let probed;

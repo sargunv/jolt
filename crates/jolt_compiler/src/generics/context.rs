@@ -49,7 +49,28 @@ enum Relation {
     Contained,
 }
 
+fn components<'a>(mut formal: &'a Ty, mut actual: &'a Ty) -> (&'a Ty, &'a Ty) {
+    while let (Ty::Array(component), Ty::Array(element)) = (formal, actual) {
+        formal = component;
+        actual = element;
+    }
+    (formal, actual)
+}
+
 impl Bounds {
+    pub(super) fn argument_at(
+        &mut self,
+        symbols: &mut Symbols<'_>,
+        formal: &Ty,
+        actual: &Ty,
+        at: Node<'_>,
+    ) -> Result<()> {
+        let (formal, actual) = components(formal, actual);
+        let projected = symbols.project_constraint(formal, actual, at)?;
+        self.argument(formal, projected.as_ref().unwrap_or(actual));
+        Ok(())
+    }
+
     pub(super) fn argument(&mut self, formal: &Ty, actual: &Ty) {
         self.reduce(formal, actual, Relation::Argument);
     }
@@ -147,9 +168,9 @@ impl Bounds {
 
 /// A deferred operand asks for a provisional target. Only a complete
 /// invocation can commit a lower bound as the type of a result variable.
-#[derive(Clone, Copy)]
 pub(super) enum Operands<'a> {
     Deferred(&'a [Ty]),
+    Partial(Bounds),
     Complete {
         args: &'a [Ty],
         spread: Option<usize>,
@@ -201,30 +222,6 @@ impl MethodType {
             result,
             throws,
         })
-    }
-
-    /// Invariant type arguments in later parameters can supply equality
-    /// constraints before the first poly expression has a type. A direct
-    /// T or ? extends T contributes a lower bound and cannot pin T alone.
-    pub(crate) fn invariant_parameters(&self, scope: InferenceScope) -> Option<Vec<Ty>> {
-        let (first, rest) = self.params.split_first()?;
-        if !first.arguments().iter().any(
-            |a| matches!(a, Ty::Variable(TypeVar::Signature(n), _) if self.variables.iter().any(|(var, _)| var == n)),
-        ) {
-            return None;
-        }
-        let mut bindings = HashMap::new();
-        for (slot, (name, bounds)) in self.variables.iter().enumerate() {
-            let owner = bounds.first()?.class_name()?;
-            bindings.insert(
-                name.clone(),
-                Ty::Variable(
-                    TypeVar::Inference(crate::types::InferenceVar { scope, slot }),
-                    owner.into(),
-                ),
-            );
-        }
-        Some(instantiate_types(rest, &bindings))
     }
 
     pub(super) fn parameterized_bounds(&self) -> bool {
@@ -318,6 +315,7 @@ pub(super) struct InferenceContext<'a> {
     pub variables: Variables<'a>,
     pub method: &'a MethodType,
     pub scope: InferenceScope,
+    pub from_lower: Vec<String>,
 }
 
 impl Symbols<'_> {
@@ -343,11 +341,15 @@ impl Symbols<'_> {
         let mut context = InferenceContext {
             bindings,
             method: sig,
+            from_lower: Vec::new(),
             scope: site.deferred_scope.unwrap_or_else(|| self.fresh_scope()),
             variables,
             unchecked: site.unchecked,
         };
         let infer = site.explicit.is_empty() && (!context.variables.is_empty() || site.diamond);
+        let prefix = matches!(operands, Operands::Deferred(_));
+        let open = matches!(operands, Operands::Deferred([]))
+            && site.functional == FunctionalOperand::None;
         let mut bounds = self.reduce_arguments(&mut context, operands, infer, at)?;
         if !infer {
             return Ok(context);
@@ -394,8 +396,6 @@ impl Symbols<'_> {
         if !context.variables.is_empty() || !class_variables.is_empty() {
             // Preserve a target lower bound through a nested expression.
             // Its operand can still supply an independent lower bound.
-            let open = matches!(operands, Operands::Deferred([]))
-                && site.functional == FunctionalOperand::None;
             if open {
                 for (name, ty) in target.lower {
                     context
@@ -409,7 +409,7 @@ impl Symbols<'_> {
             // A deferred operand may need a target before all lower
             // bounds are available. In a complete invocation the target
             // competes with other upper bounds only after EQ and LOWER.
-            if matches!(operands, Operands::Deferred(_)) {
+            if prefix {
                 context.bindings.extend(target.upper);
             } else {
                 bounds.upper.append(&mut target.upper);
@@ -435,6 +435,7 @@ impl Symbols<'_> {
         at: Node<'_>,
     ) -> Result<Bounds> {
         let (args, spread, deferred) = match operands {
+            Operands::Partial(bounds) => return Ok(bounds),
             Operands::Deferred(known) => (known, None, true),
             Operands::Complete { args, spread } => (args, spread, false),
         };
@@ -442,8 +443,8 @@ impl Symbols<'_> {
         // The same operand/formal pairs determine applicability, unchecked
         // conversion and input constraints. Each expanded argument has its
         // own constraint on the component, including mixed array ranks.
-        for (index, mut actual) in args.iter().enumerate() {
-            let mut formal = if let Some(start) = spread
+        for (index, actual) in args.iter().enumerate() {
+            let formal = if let Some(start) = spread
                 && index >= start
             {
                 let Ty::Array(element) = context.method.params.get(start).at(at)? else {
@@ -457,10 +458,7 @@ impl Symbols<'_> {
             } else {
                 return Err(crate::error(at, "invalid generic method signature"));
             };
-            while let (Ty::Array(component), Ty::Array(element)) = (formal, actual) {
-                formal = component;
-                actual = element;
-            }
+            let (formal, actual) = components(formal, actual);
             if !deferred
                 && !context.unchecked
                 && matches!(actual, Ty::Class(_))
@@ -473,8 +471,7 @@ impl Symbols<'_> {
                 context.unchecked = true;
             }
             if infer {
-                let projected = self.project_constraint(formal, actual, at)?;
-                bounds.argument(formal, projected.as_ref().unwrap_or(actual));
+                bounds.argument_at(self, formal, actual, at)?;
             }
         }
         Ok(bounds)

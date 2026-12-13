@@ -177,11 +177,12 @@ impl Symbols<'_> {
         // lower bounds, including those introduced by S extends T.
         inferred
             .retain(|name, _| !equal.contains_key(name) && !context.bindings.contains_key(name));
-        // Infer.instantiateMethod propagates the constructor's variables
-        // into the outer context. Here ? super L carries L <: T through
-        // projection onto the constructor, where L joins its other bounds.
+        // A diamond target must distinguish lower bounds from equalities.
+        // Preserve their direction until projecting the constructor slots.
         for (name, ty) in inferred {
-            let ty = if nested { Ty::Super(Box::new(ty)) } else { ty };
+            if nested {
+                context.from_lower.push(name.clone());
+            }
             equal.insert(name, ty);
         }
         self.constrain_upper(context, variables, upper, &mut equal, at)?;

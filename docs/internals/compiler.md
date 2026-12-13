@@ -647,8 +647,31 @@ position identify that variable across provisional targets and the completed
 argument list. Only the corresponding candidate can substitute a solution for
 it. Simultaneous substitution preserves variables belonging to other calls. The
 scope carries no bounds or speculative solution. Bindings inside a decoded
-signature still use the declaration's names. The compiler cannot yet suspend an
-arbitrary nested call and propagate its constraints to the enclosing invocation.
+signature still use the declaration's names.
+
+For a generic call with one declaration, inferred type arguments and several
+operands, a nested expression can need its target before an argument to its
+right supplies a bound. `PartialInvocation` collects constraints before emitting
+any argument. For example, in `show(relay(null), i)` with formal `T... items`
+and an `Integer i`, the null argument supplies no lower bound. The second
+argument lets the compiler instantiate the array as `Integer[]`. An
+`ArgumentPlan` supplies provisional targets while the compiler evaluates the
+arguments from left to right.
+
+Nested calls contribute bounds through their result types. Equality between type
+arguments transfers both lower and upper bounds. A subtype constraint transfers
+bounds in one direction. For a nested diamond, the compiler treats the class and
+constructor parameters as variables of a method returning the parameterized
+class. Repeated links between the same variables count once. Each speculative
+traversal allows 256 dependent operands and a budget of 65,536 signature bytes
+for substitutions and propagated bounds.
+
+The compiler still uses the preceding argument types when it cannot build a
+plan. This includes overloaded outer calls, constructor calls at the root,
+ambiguous fixed versus variable arity, and exhausted speculation budgets. Some
+nested calls cannot supply a partial result, including diamonds where a
+constructor parameter shadows a class type parameter. The compiler cannot yet
+suspend arbitrary operands and resume them as their dependencies resolve.
 
 Capture conversion keeps separate upper and lower bounds for wildcard arguments.
 In an array component, matching `Rule<? super Number>` against `Rule<? super T>`

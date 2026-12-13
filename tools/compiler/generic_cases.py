@@ -370,7 +370,104 @@ def invocation_constraints():
     )
 
 
+def deferred_arguments():
+    # A target-free argument like nil() supplies no lower bound. The
+    # component of the synthetic array exposes premature instantiation.
+    yield program(
+        "infer-deferred-spread",
+        """
+        Integer i = 2;
+        Long l = 3L;
+        show(i, relay(null));
+        show(relay(null), i);
+        bounded(l, nil());
+        bounded(nil(), l);
+        arrays((Number[]) null, nil());
+        arrays(nil(), (Number[]) null);
+        """,
+        """
+        static <U> U relay(U x) { return x; }
+        static <U> U nil() { return null; }
+        @SafeVarargs static <T> void show(T... items) {
+            System.out.println(items.getClass().getName());
+        }
+        @SafeVarargs static <T extends Number> void bounded(T... items) {
+            System.out.println(items.getClass().getName());
+        }
+        @SafeVarargs static <T> void arrays(T[]... items) {
+            System.out.println(items.getClass().getName());
+        }
+        """,
+    )
+    yield program(
+        "infer-deferred-order",
+        """
+        var strings = java.util.List.of("s");
+        var i = Integer.valueOf(1);
+        Object a = merge(java.util.List.of(i), relay(strings));
+        Object b = merge(relay(strings), java.util.List.of(i));
+        use(0, empty(), () -> "text", Object.class);
+        use(1, empty(), () -> 2, Number.class);
+        System.out.println(a);
+        System.out.println(b);
+        """,
+        """
+        static <T> T merge(T x, T y) { return x; }
+        static <T> T relay(T x) { return x; }
+        static <T> java.util.List<T> empty() { return java.util.List.of(); }
+        static <T> void use(int i, java.util.List<T> list,
+                java.util.function.Supplier<T> supplier, Class<T> type) {
+            System.out.println(type.cast(supplier.get()));
+        }
+        """,
+    )
+    yield program(
+        "infer-deferred-projection",
+        """
+        use(strings(), empty(), 1);
+        use(new java.util.ArrayList<>(strings()), empty(), 2);
+        use(empty(), new java.util.ArrayList<>(strings()), 3);
+        resolve(swapped(), empty(), empty());
+        """,
+        """
+        static class Pair<A,B> {}
+        static class Swap<A,B> extends Pair<B,A> {}
+        static java.util.List<String> strings() { return java.util.List.of("s"); }
+        static Swap<String,Integer>[] swapped() { return null; }
+        static <T> java.util.List<T> empty() { return java.util.List.of(); }
+        static <T,U> void use(java.util.List<T> a, java.util.List<T> b, U c) {
+            System.out.println(a.size() + b.size());
+        }
+        static <T,U> void resolve(Pair<T,U>[] pairs, java.util.List<T> a, java.util.List<U> b) {}
+        """,
+    )
+    yield invalid(
+        "infer-deferred-conflict",
+        "cant.apply.symbol",
+        """
+        static <T> void use(int n, java.util.List<T> items,
+                java.util.function.Supplier<T> make, Class<T> type) {}
+        static void test() { use(0, java.util.List.of(), () -> "x", Integer.class); }
+        """,
+    )
+    # A duplicate edge in a nested return type must not double the number
+    # of lower bounds propagated at every level (JLS §§18.2.3 and 18.3).
+    nested = "new Pair<String, String>()"
+    for _ in range(24):
+        nested = f"copy({nested})"
+    yield program(
+        "infer-deferred-repeated-edge",
+        f'System.out.println(value({nested}, "text").length());',
+        """
+        static class Pair<A, B> {}
+        static <X> Pair<X, X> copy(Pair<? extends X, ? extends X> p) { return null; }
+        static <T> T value(Pair<? extends T, ? extends T> p, T x) { return x; }
+        """,
+    )
+
+
 def generic_cases():
+    yield from deferred_arguments()
     yield from invocation_constraints()
     yield from nested_inference()
     yield from invocation_targets()

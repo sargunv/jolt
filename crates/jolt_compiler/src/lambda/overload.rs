@@ -40,7 +40,7 @@ use crate::{
     body::Body,
     error,
     expression::functional_operand,
-    generics::{FunctionalOperand, FunctionalTargets, Inference, OpenMethod},
+    generics::{ArgumentPlan, FunctionalOperand, FunctionalTargets, Inference, OpenMethod},
     symbols::{MethodSearch, Phase, Resolved, Selection, Symbols, most_specific, resolution_order},
     types::Ty,
     unsupported,
@@ -237,10 +237,11 @@ impl<'s> Body<'s, '_, '_> {
         mut choice: Choice,
         expressions: &[j::Expression<'s>],
         first: usize,
+        plan: Option<&ArgumentPlan>,
         at: Node<'_>,
     ) -> Result<Choice> {
         if let Some(sig) = &choice.generic {
-            let mut lower = HashMap::new();
+            let mut lower = plan.map(ArgumentPlan::inputs).unwrap_or_default();
             let mut upper = Vec::new();
             for (i, (ty, &expr)) in choice.params.iter_mut().zip(expressions).enumerate() {
                 let formal = if first > 0
@@ -272,6 +273,7 @@ impl<'s> Body<'s, '_, '_> {
                     // g(Consumer<T>, T) may need the later T before an
                     // inexact reference in the first argument can resolve.
                     if i > first
+                        && plan.is_none()
                         && let Some(actual) = self.ordinary_bound(expr)?
                     {
                         let bound = match lower.get(&name) {
@@ -395,7 +397,11 @@ impl<'s> Body<'s, '_, '_> {
             &self.class.name,
             search,
             expressions,
-            Inference { prior, ..site },
+            Inference {
+                prior,
+                plan: None,
+                ..site
+            },
             at,
         )?;
         if choices.potential.len() == 1 {
@@ -403,6 +409,7 @@ impl<'s> Body<'s, '_, '_> {
                 choices.potential.pop().at(at)?,
                 expressions,
                 prior.len(),
+                site.plan,
                 at,
             )?;
             self.shared_results(&mut choice, expressions, prior, &[], site.target, at)?;
@@ -545,7 +552,8 @@ impl Symbols<'_> {
             &mut choice.params,
             slots.clone(),
             Inference {
-                hints: &hints,
+                prior: &hints,
+                plan: None,
                 deferred_scope: choice.generic.as_ref().map(|method| method.scope),
                 ..site
             },

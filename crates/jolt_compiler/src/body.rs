@@ -402,6 +402,9 @@ pub(super) struct Body<'s, 'b, 'p> {
     pub symbols: &'b mut Symbols<'p>,
     pub code: Code,
     pub locals: Vec<Local<'s>>,
+    /// InferenceContext.cachedCapture. One wildcard use has the same
+    /// identity during applicability and checking of that expression.
+    pub(super) argument_captures: std::collections::HashMap<jolt_syntax::NodeId, (Ty, Ty)>,
     pub(super) control: Control<'s>,
     pub(super) finals: Finals,
     pub(super) lambda_context: Option<LambdaContext<'b, 's>>,
@@ -435,6 +438,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             symbols,
             lambdas,
             locals: vec![],
+            argument_captures: std::collections::HashMap::new(),
             control: Control::default(),
             finals: Finals::new(class, method),
             lambda_context,
