@@ -1,7 +1,7 @@
 //! Checks that need completed annotation declarations, but no executable
 //! code. In particular a malformed container cannot represent a repeated
 //! use, even if some of that use's individual element values are missing.
-use super::{REPEATABLE, annotations, applicable, container_elements, mods};
+use super::{REPEATABLE, annotations, applicable, mods};
 use crate::{
     Diagnostic, Node, Required, Result,
     declarations::{Declaration, Unit},
@@ -105,7 +105,7 @@ pub(crate) fn check(
             continue;
         };
         for site in &unit.lexical.checks.signatures {
-            site.check(root.node.node(site.list), unit, classes, symbols)
+            site.check(root.node, unit, classes, symbols)
                 .map_err(|e| unit.source.diagnostic(e))?;
         }
     }
@@ -119,7 +119,7 @@ pub(super) fn initializers(d: &Declaration<'_>, symbols: &mut Symbols<'_>) -> Re
     let root = d.header.node;
     if let Some(sites) = d.unit.lexical.checks.initializers.get(&root.id()) {
         for site in sites {
-            site.check(root.node(site.list), d.unit, &[], symbols)?;
+            site.check(root, d.unit, &[], symbols)?;
         }
     }
     Ok(())
@@ -128,13 +128,13 @@ pub(super) fn initializers(d: &Declaration<'_>, symbols: &mut Symbols<'_>) -> Re
 impl Site {
     fn check<'s>(
         &self,
-        list: Node<'s>,
+        root: Node<'s>,
         unit: &Unit<'s>,
         classes: &[Declaration<'_>],
         symbols: &mut Symbols<'_>,
     ) -> Result<()> {
         let mut seen = HashMap::new();
-        for ann in annotations(list) {
+        for ann in annotations(root.node(self.list)) {
             let at = ann.syntax();
             let name = qualified(ann.name().at(at)?);
             let Some(owner) = symbols.resolve(unit, &name, at)? else {
@@ -143,22 +143,24 @@ impl Site {
             let Some(ty) = symbols.get(&owner, at)?.annotation.as_deref() else {
                 continue;
             };
+            let repeatable = ty.container.is_some();
             if self.anonymous_base {
                 // The anonymous type's supertype is checked as part of its
                 // declaration as well as at the NEW instruction.
-                applicable(ty, "TYPE_USE", Some(TypeTarget::Superclass), at)?;
+                if applicable(ty, "TYPE_USE", Some(TypeTarget::Superclass), at)?.is_none() {
+                    let failure = super::invalid_target(&owner, at, "TYPE_USE", root, symbols);
+                    symbols.log.at(unit.source, failure);
+                }
             }
-            if let Some(first) = seen.insert(owner.clone(), at) {
-                if let Some(container) = ty.container.clone() {
-                    container_elements(&owner, symbols.get(&container, first)?, first)?;
-                } else if missing_container(&owner, classes, symbols)? {
+            if !repeatable && let Some(first) = seen.insert(owner.clone(), at) {
+                if missing_container(&owner, classes, symbols)? {
                     return Err(error(
                         first,
                         format!("cannot repeat {name} without a container in @Repeatable"),
                     ));
-                } else {
-                    return Err(error(at, format!("duplicate annotation {name}")));
                 }
+                let failure = super::duplicate(&owner, at, symbols);
+                symbols.log.at(unit.source, failure);
             }
         }
         Ok(())

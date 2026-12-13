@@ -253,6 +253,7 @@ fn run(
                 annotations::package(unit, &mut scope).map_err(|e| unit.source.diagnostic(e))?,
             );
         }
+        symbols.log.append(scope.log);
     }
     result.diagnostics.append(std::mem::take(&mut symbols.log));
     todo::generate(&classes, &mut symbols, result)?;

@@ -1,10 +1,107 @@
 //! Functional operands contribute constraints after overload selection (JLS §18.2.1).
-use super::{Signature, Variables};
+use super::{FunctionalOperand, Inference, ReadMode, Signature, Variables};
 use crate::{Node, Required, Result, item, symbols::Symbols, types::Ty};
 use jolt_java_syntax as j;
 use std::collections::HashMap;
 
-impl Signature<'_> {
+impl<'a> Signature<'a> {
+    /// A nested generic call can have an input `S<R>` and direct result `R`.
+    /// Its assignment target bounds `R` from above, so preserve `S<? extends R>`
+    /// for the inner invocation instead of imposing equality (§18.5.2.1).
+    pub(super) fn nested_upper(&mut self, site: Inference<'_>) {
+        if site.functional != FunctionalOperand::None
+            || !site.explicit.is_empty()
+            || !site.prior.is_empty()
+            || !site.hints.is_empty()
+            || !matches!(site.target, Some(Ty::Applied(..)))
+        {
+            return;
+        }
+        let mut formal = Self::new(self.rest);
+        formal.mode = ReadMode::Preserve;
+        if let Some(Ty::Applied(_, args)) = formal.read(None, 0)
+            && formal.eat(')')
+            && let Some(result @ Ty::Variable(..)) = formal.read(None, 0)
+            && args.contains(&result)
+            && let Ty::Variable(name, _) = result
+            && let Some(binding) = self.bindings.get_mut(&name)
+            && Some(&*binding) == site.target
+        {
+            *binding = Ty::Extends(Box::new(binding.clone()));
+        }
+    }
+
+    fn upper_variable(
+        inputs: &'a str,
+        site: Inference<'_>,
+        bindings: &HashMap<String, Ty>,
+    ) -> Option<String> {
+        let output = inputs.split_once(')')?.1;
+        if let Some((name, _)) = output.strip_prefix('T').and_then(|s| s.split_once(';')) {
+            return match bindings.get(name)? {
+                Ty::Class(_) | Ty::Applied(..)
+                    if site.functional == FunctionalOperand::Reference
+                        || site.prior.is_empty() && site.hints.is_empty() =>
+                {
+                    Some(name.to_owned())
+                }
+                _ => None,
+            };
+        }
+        let target = site.target?;
+        if site.functional != FunctionalOperand::Reference
+            || !target
+                .arguments()
+                .iter()
+                .any(|t| matches!(t, Ty::Extends(_)))
+        {
+            return None;
+        }
+        let mut reader = Self::new(output);
+        reader.mode = ReadMode::Target(Vec::new());
+        reader.read(Some(target), 0)?;
+        let ReadMode::Target(ranges) = reader.mode else {
+            return None;
+        };
+        let (name, _) = ranges
+            .iter()
+            .find(|(n, t)| matches!(t, Ty::Extends(_)) && !reader.bindings.contains_key(n))?;
+        Some(name.clone())
+    }
+
+    /// The target and earlier arguments can supply equality constraints
+    /// for a dependent bound. Preserve a variable if an invariant use in a
+    /// later operand can still constrain it (§18.5.2.2). Do not replace
+    /// unresolved recursive bounds with Object.
+    fn dependent_bounds<'s>(
+        &self,
+        signature: &'s str,
+        variables: &Variables<'_>,
+    ) -> Option<Variables<'s>> {
+        let mut closed = Signature::new(signature);
+        closed.bindings.clone_from(&self.bindings);
+        closed.mode = ReadMode::Closed;
+        let mut later = Self::new(self.rest);
+        later.read(None, 0)?;
+        if !later.rest.starts_with(')') {
+            later.open_variables(variables, |_| true);
+            while !later.eat(')') {
+                let next = later.read(None, 0)?;
+                for arg in next.arguments() {
+                    if let Ty::Variable(key, _) = arg
+                        && let Some(name) = key.strip_prefix("#inv:")
+                    {
+                        closed
+                            .bindings
+                            .entry(name.into())
+                            .or_insert_with(|| arg.clone());
+                    }
+                }
+            }
+        }
+        closed.declarations()
+    }
+
     fn open_variables(&mut self, variables: &Variables<'_>, open: impl Fn(&str) -> bool) {
         for (name, bounds) in variables {
             if let [bound] = &bounds[..]
@@ -224,29 +321,61 @@ impl Symbols<'_> {
         Ok(false)
     }
 
+    pub(super) fn open_result(
+        &mut self,
+        owner: &str,
+        sig: &str,
+        reader: &Signature<'_>,
+        variables: &Variables<'_>,
+        site: Inference<'_>,
+        at: Node<'_>,
+    ) -> Result<Option<OpenResult>> {
+        if site.functional == FunctionalOperand::None || !site.explicit.is_empty() {
+            return Ok(None);
+        }
+        let (signature, resolved);
+        let mut vars = variables;
+        if site.functional == FunctionalOperand::Reference {
+            // Class variables left open by diamond participate in inference
+            // alongside method variables (§15.9.3).
+            if site.diamond
+                && variables.is_empty()
+                && site.receiver.contains(&Ty::Wildcard)
+                && let Some(sig) = self.get(owner, at)?.signature.as_deref()
+            {
+                signature = sig.to_owned();
+                resolved = Signature::new(&signature).declarations().at(at)?;
+                vars = &resolved;
+            } else if variables.len() > 1
+                && let Some(bounds) = reader.dependent_bounds(sig, variables)
+            {
+                resolved = bounds;
+                vars = &resolved;
+            }
+        }
+        let (_, inputs) = sig.split_once('(').at(at)?;
+        self.functional_result(reader.rest, inputs, vars, &reader.bindings, site, at)
+    }
+
     /// Open the SAM result alone. For `Function<A, Supplier<R>>`, the
     /// result has type Supplier<? extends Object> until a return
     /// expression supplies R. Its input A keeps its exact binding.
-    pub(super) fn functional_result(
+    fn functional_result(
         &mut self,
         parameter: &str,
         inputs: &str,
         variables: &Variables<'_>,
         bindings: &HashMap<String, Ty>,
-        initial: bool,
+        site: Inference<'_>,
         at: Node<'_>,
     ) -> Result<Option<OpenResult>> {
-        if !parameter.starts_with('L') {
+        if variables.is_empty() || !parameter.starts_with('L') {
             return Ok(None);
         }
         let mut reader = Signature::new(parameter);
         // A direct invocation result R gives R <: target. The target
         // guides diamond inference, but a supplier can still narrow R.
-        let upper = inputs
-            .split_once(")T")
-            .and_then(|(_, result)| result.split_once(';'))
-            .filter(|(name, _)| initial && matches!(bindings.get(*name), Some(Ty::Applied(..))))
-            .map(|(name, _)| name);
+        let upper = Signature::upper_variable(inputs, site, bindings);
         if upper.is_none()
             && variables
                 .iter()
@@ -255,7 +384,7 @@ impl Symbols<'_> {
             return Ok(None);
         }
         reader.open_variables(variables, |name| {
-            !bindings.contains_key(name) || upper == Some(name)
+            !bindings.contains_key(name) || upper.as_deref() == Some(name)
         });
         let Ty::Applied(owner, args) = reader.read(None, 0).at(at)? else {
             return Ok(None);
@@ -301,19 +430,33 @@ impl Symbols<'_> {
         }
         if let Ty::Variable(name, bound) = nested_result
             && let Some(var) = name.strip_prefix("#inv:")
-            && (bound == "java/lang/Object" || result == nested_result && shared(var))
+            && (site.functional == FunctionalOperand::Reference
+                || bound == "java/lang/Object"
+                || result == nested_result && shared(var))
             && args.iter().filter(|arg| *arg == result).count() == 1
         {
             let consumed = shared(var) && self.consumes_result(&mut reader, nested_result, at)?;
+            let variable = format!("T{var};");
+            let unique = operands.matches(&variable).nth(1).is_none();
+            let direct = site.functional == FunctionalOperand::Reference
+                && later.starts_with(&variable)
+                && operands.matches(&variable).nth(2).is_none();
             let provisional = match bindings.get(var) {
+                Some(ty) if unique => ty.clone(),
                 Some(ty @ Ty::Applied(..)) if consumed => ty.clone(),
                 Some(_) => return Ok(None),
+                None if site.functional == FunctionalOperand::Reference => variables
+                    .iter()
+                    .find(|(n, _)| *n == var)
+                    .and_then(|(_, bounds)| bounds.first())
+                    .at(at)?
+                    .clone(),
                 None => Ty::Class(bound.clone()),
             };
             return Ok(Some(OpenResult {
                 index,
                 provisional: Ty::Extends(Box::new(provisional)),
-                instantiate: consumed || operands.matches(&format!("T{var};")).nth(1).is_none(),
+                instantiate: consumed || unique || direct,
             }));
         }
         // An invariant nested result may fix its own implicit input.

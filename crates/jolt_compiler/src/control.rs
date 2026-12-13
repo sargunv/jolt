@@ -410,7 +410,12 @@ impl<'s> Body<'s, '_, '_> {
                     .iter()
                     .any(|c| matches!(c.kind, Finalizer::Block | Finalizer::Resource(_)))
             {
+                // Gen.visitReturn saves the value in a temporary with
+                // the declared return type while finalizers execute.
                 let slot = self.temp(&self.method.ret, at)?;
+                if let Some(name) = crate::body::verification_type(&self.method.ret) {
+                    self.code.reference_local(slot, name);
+                }
                 self.code.store(self.method.ret.kind(), slot);
             }
             for i in (depth..self.control.cleanups.len()).rev() {
@@ -711,7 +716,15 @@ impl<'s> Body<'s, '_, '_> {
         }
         let before = self.assigned();
         let locals = self.locals.len();
+        let selector_locals = self.next_slot > switch_slot;
+        let empty = entries.is_empty();
         let falls = self.switch_entries(entries, expression, &before, exit)?;
+        // Each case starts with the selector's state. Only variables with
+        // open ranges in the last case can resolve a pending break here.
+        let initialized = selector_locals
+            || self.locals[locals..]
+                .iter()
+                .any(|local| local.constant.is_none() && local.assigned.is_assigned());
         self.locals.truncate(locals);
         if expression {
             if falls {
@@ -727,23 +740,39 @@ impl<'s> Body<'s, '_, '_> {
             }
             return Ok((true, Some(ty)));
         }
-        let mut state = self.leave(at, falls)?;
-        if default.is_none() {
-            intersect(&mut state.breaks, before);
-        }
-        if falls {
-            intersect(&mut state.breaks, self.assigned());
-        }
-        // Gen.handleSwitch resolves break chains before closing the
-        // switch's locals. A final break can still fall through here.
-        self.code.bind(exit);
-        self.end_scopes(switch_slot);
-        if let Some(assigned) = state.breaks {
+        let unmatched = default.is_none().then_some(before);
+        let exits = self.switch_exits(at, exit, falls, unmatched, empty)?;
+        self.end_scope_ranges(switch_slot, initialized);
+        if let Some(assigned) = exits {
             self.restore(&assigned);
             Ok((true, None))
         } else {
             Ok((false, None))
         }
+    }
+
+    fn switch_exits(
+        &mut self,
+        at: Node<'_>,
+        exit: Label,
+        falls: bool,
+        unmatched: Option<Vec<Assignment>>,
+        empty: bool,
+    ) -> Result<Option<Vec<Assignment>>> {
+        let mut state = self.leave(at, falls)?;
+        self.code.bind(exit);
+        if let Some(before) = unmatched {
+            intersect(&mut state.breaks, before);
+            if !empty {
+                // Gen.handleSwitch fixes the default offset after resolving
+                // breaks, before a surrounding loop can absorb them.
+                self.code.resolve_pending();
+            }
+        }
+        if falls {
+            intersect(&mut state.breaks, self.assigned());
+        }
+        Ok(state.breaks)
     }
 
     fn unmatched_switch(&mut self, label: Label) {
@@ -1113,6 +1142,10 @@ impl<'s> Body<'s, '_, '_> {
         } in entries
         {
             let at = entry.syntax();
+            // Code.entryPoint fixes the case offset before its statements
+            // are generated. Even an empty case separates adjacent breaks.
+            self.code.entry_point();
+            self.code.resolve_pending();
             self.code.bind(label);
             if falls && !bindings.is_empty() {
                 return Err(error(at, "cannot fall through into a pattern binding"));

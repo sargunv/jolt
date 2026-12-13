@@ -38,7 +38,7 @@ use crate::{
     constants::{self, Immediate},
     diagnostic::applicability::{self, Actual, Context},
     error,
-    generics::Inference,
+    generics::{FunctionalOperand, Inference},
     item,
     lambda::FunctionalSelection,
     symbols::{Invocation, MethodLookup, Phase, Resolved, Symbols},
@@ -523,7 +523,7 @@ impl<'s> Body<'s, '_, '_> {
                         &expressions,
                         &types,
                         Inference {
-                            functional: true,
+                            functional: FunctionalOperand::Lambda,
                             ..site
                         },
                         at,

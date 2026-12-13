@@ -3,6 +3,7 @@
 import random
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
+from itertools import product
 from pathlib import Path
 from textwrap import dedent, indent
 
@@ -448,7 +449,406 @@ def spring():
         )
 
 
+def switch_matrix():
+    # Exercise fallthrough, empty case entries, jumps to the next instruction
+    # and jumps that must cross cleanup code. Keep each body in a separate
+    # method so the classfile diff points to the failing combination.
+    first = (
+        "",
+        "x++;",
+        "x++; break;",
+        "int t = n; x += t; break;",
+        "if (n > 0) break; x--; break;",
+        "return x;",
+        "if (n < 0) continue; break;",
+    )
+    second = (
+        "",
+        "x += 2;",
+        "break;",
+        "if (n == 0) break; x += 3; break;",
+        "int y = x; x += y; break;",
+        "return x + 4;",
+    )
+    default = (
+        "",
+        "default:",
+        "default: break;",
+        "default: x += 8;",
+        "default: return -1;",
+    )
+    contexts = (
+        "{}",
+        "try {{ {} }} finally {{ x++; }}",
+        "if (n != 2) {{ {} }} else {{ x += 4; }}",
+    )
+    methods = []
+    calls = []
+    for a, b, c, context in product(first, second, default, contexts):
+        name = f"dispatch{len(methods)}"
+        switch = f"switch (n + j) {{ case 0: {a} case 1: {b} {c} }}"
+        methods.append(f"""static int {name}(int n) {{
+    int x = 0;
+    for (int j = 0; j < 3; ++j) {{
+        {context.format(switch)}
+    }}
+    return x;
+}}""")
+        calls.append(f"System.out.println({name}(n));")
+    body = (
+        "for (int n = -3; n < 5; n++) {\n"
+        + indent("\n".join(calls), "    ")
+        + "\n}"
+    )
+    return program("switch-jump-matrix", body, "\n".join(methods))
+
+
+def jumps():
+    yield switch_matrix()
+    yield Case(
+        "switch-empty-targets",
+        {
+            "Scan.java": """class Scan {
+    static int count(int[] data) {
+        int result = 0;
+        for (int i = 0; i < data.length; i++) {
+            switch (data[i]) {
+                case 1: result++; break;
+                case 2: result += 4; break;
+                default:
+            }
+        }
+        return result;
+    }
+
+    static int scan(int[] data) {
+        int sum = 0;
+        for (int i = 0; i < data.length; i++) {
+            switch (data[i]) {
+                case 1:
+                    int step = i + 2;
+                    sum += step;
+                    break;
+                case 2:
+                    if (i != 0) sum++;
+                    break;
+                case 3:
+                case 4:
+                    break;
+            }
+        }
+        return sum;
+    }
+
+    public static void main(String[] args) {
+        int[] values = {1, 2, 3, 4, 5};
+        System.out.println(count(values) + scan(values));
+    }
+}
+"""
+        },
+        "Scan",
+    )
+    yield Case(
+        "switch-break-chain",
+        {
+            "Chain.java": """class Chain {
+    static int read(int x, boolean active) {
+        int result = -1;
+        switch (x) {
+            case 1:
+                result = 10;
+                break;
+            case 2:
+                if (active) {
+                    if (x > 0) {
+                        result = 20;
+                        break;
+                    }
+                }
+                break;
+        }
+        return result;
+    }
+
+    public static void main(String[] args) {
+        System.out.println(read(0, false) + read(1, false) + read(2, true) + read(2, false));
+    }
+}
+"""
+        },
+        "Chain",
+    )
+    yield Case(
+        "switch-inactive-locals",
+        {
+            "Dispatch.java": """class Dispatch {
+    static int decode(int n) {
+        int sum = 0;
+        while (n > 0) {
+            switch (n--) {
+                case 3:
+                    int extra = 40;
+                    sum += extra;
+                    break;
+                case 2:
+                    sum += 2;
+                    break;
+                default:
+                    if (n < 0) throw new IllegalStateException();
+                    sum++;
+            }
+        }
+        return sum;
+    }
+
+    public static void main(String[] args) {
+        System.out.println(decode(6));
+    }
+}
+"""
+        },
+        "Dispatch",
+    )
+    yield Case(
+        "pattern-break-chain",
+        {
+            "Nested.java": """class Nested {
+    static int measure(Object value, boolean enabled) {
+        int length;
+        if (enabled) {
+            if (value instanceof String text) {
+                length = text.length();
+            } else {
+                length = 1;
+            }
+        } else {
+            length = 0;
+        }
+        return length;
+    }
+    public static void main(String[] args) {
+        System.out.println(measure("abc", true) + measure(3, true) + measure(null, false));
+    }
+}
+"""
+        },
+        "Nested",
+    )
+
+
+def frames():
+    yield Case(
+        "conditional-operand-frames",
+        {
+            "OperandFrames.java": """import java.util.*;
+
+class OperandFrames {
+    static List<String> choose(boolean first) {
+        return first ? new ArrayList<String>() : new LinkedList<String>();
+    }
+
+    static Object values(boolean first) {
+        return first ? new Integer[2] : new Float[3];
+    }
+
+    static Object erased(boolean first, List<String> values) {
+        return first ? values.get(0) : new StringBuilder();
+    }
+
+    public static void main(String[] args) {
+        System.out.println(choose(true).size() + choose(false).size());
+        System.out.println(((Object[]) values(true)).length);
+        System.out.println(((Object[]) values(false)).length);
+        System.out.println(erased(true, List.of("ok")));
+    }
+}
+"""
+        },
+        "OperandFrames",
+    )
+    yield Case(
+        "conditional-interface-rank",
+        {
+            "InterfaceFrames.java": """class InterfaceFrames {
+    interface Account {}
+    interface Entry {}
+    interface Transaction extends Entry {}
+    static class Credit implements Account, Transaction {}
+    static class Debit implements Account, Transaction {}
+
+    static Object choose(boolean first) {
+        return first ? new Credit() : new Debit();
+    }
+
+    public static void main(String[] args) {
+        System.out.println(choose(true) instanceof Credit);
+        System.out.println(choose(false) instanceof Debit);
+    }
+}
+"""
+        },
+        "InterfaceFrames",
+    )
+    yield Case(
+        "resource-return-frames",
+        {
+            "ResourceReturn.java": """class ResourceReturn implements AutoCloseable {
+    public void close() {
+        System.out.println("close");
+    }
+
+    static CharSequence read(ResourceReturn value) {
+        try (ResourceReturn resource = value) {
+            return "done";
+        }
+    }
+
+    public static void main(String[] args) {
+        System.out.println(read(new ResourceReturn()));
+        System.out.println(read(null));
+    }
+}
+"""
+        },
+        "ResourceReturn",
+    )
+
+
+def bounded_functional_results():
+    for name, members in {
+        "upper": """
+    static <T> T value(Supplier<T> supplier) { return supplier.get(); }
+    static <T> T projected(Supplier<? extends T> supplier) { return supplier.get(); }
+    static CharSequence lambda() { return value(() -> "value"); }
+    static CharSequence wildcard() { return projected(() -> "projected"); }
+    static CharSequence reference() { return value(StringBuilder::new); }
+    static CharSequence fixed() { return Main.<CharSequence>value(() -> "fixed"); }
+    public static void main(String[] args) {
+        System.out.println(lambda());
+        System.out.println(wildcard());
+        System.out.println(reference().getClass());
+        System.out.println(fixed());
+    }
+""",
+        "comparator": """
+    public static void main(String[] args) {
+        Comparator<Object> c = Comparator.comparing(String::valueOf);
+        Comparator<String> d = Comparator.comparing(String::trim);
+        System.out.println(c.compare(1, 2));
+        System.out.println(d.compare(" b", "b"));
+    }
+""",
+        "bounded": """
+    static <E, K extends Comparable<K>> K find(List<E> values, Function<? super E, K> key, K other) {
+        K first = key.apply(values.get(0));
+        return first.compareTo(other) < 0 ? first : other;
+    }
+    public static void main(String[] args) {
+        System.out.println(find(List.of("b"), String::trim, "a"));
+    }
+""",
+        "temporal": """
+    static TemporalAccessor parse(String text) {
+        return DateTimeFormatter.ISO_INSTANT.parse(text, Instant::from);
+    }
+    public static void main(String[] args) {
+        System.out.println(parse("2026-03-24T02:04:06Z"));
+    }
+""",
+        "collection": """
+    public static void main(String[] args) {
+        Set<String> s = Stream.of("a", "b").collect(Collectors.toCollection(LinkedHashSet::new));
+        System.out.println(s);
+    }
+""",
+        "diamond": """
+    static class Convert<T, U> implements Comparator<T> {
+        private final Function<T, U> converter;
+        Convert(Function<T, U> converter) { this.converter = converter; }
+        public int compare(T a, T b) { return converter.apply(a).equals(converter.apply(b)) ? 0 : 1; }
+    }
+    public static void main(String[] args) {
+        Comparator<String> c = new Convert<>(String::trim);
+        System.out.println(c.compare(" a", "a"));
+    }
+""",
+        "dependent": """
+    static <T,K,V> Collector<T,?,Map<K,V>> collect(
+            Function<? super T, ? extends K> key, Function<? super T, ? extends V> value,
+            BinaryOperator<V> merge) {
+        return Collectors.collectingAndThen(
+            Collectors.toMap(key, value, merge, LinkedHashMap::new), Collections::unmodifiableMap);
+    }
+    public static void main(String[] args) {
+        Map<String,Integer> map = Stream.of("x").collect(collect(String::trim, String::length, Integer::sum));
+        System.out.println(map);
+    }
+""",
+        "multimap": """
+    static <K, M extends Collection<K>> Supplier<M> make(Supplier<K> key, Supplier<M> supplier) {
+        return supplier;
+    }
+    static <T> int apply(Supplier<T> supplier, Function<T, Integer> fn) {
+        return fn.apply(supplier.get());
+    }
+    static <K> List<K> data() { return new ArrayList<>(); }
+    public static void main(String[] args) {
+        int s = apply(make(() -> "a", Main::<String>data), Collection::size);
+        System.out.println(s);
+    }
+""",
+    }.items():
+        yield Case(
+            "sam-result-" + name,
+            {
+                "Main.java": """import java.util.*;
+import java.util.function.*;
+import java.util.stream.*;
+import java.time.*;
+import java.time.format.*;
+import java.time.temporal.*;
+
+public class Main {
+"""
+                + members
+                + "}\n"
+            },
+        )
+
+
 def lowering():
+    yield from jumps()
+    yield from frames()
+    yield from bounded_functional_results()
+    yield Case(
+        "constant-selector-chain",
+        {
+            "Constant.java": """class Holder {
+    static final String TAG = "tag";
+    final String instance = "tag";
+}
+class Derived extends Holder {}
+class Constant {
+    static String declared() { return Holder.TAG.trim(); }
+    static int inherited() { return Derived.TAG.length(); }
+    static String selected(Derived x) { return x.TAG.trim(); }
+    static String nonStatic(Derived x) { return x.instance.trim(); }
+    static String folded() { return (Derived.TAG + Holder.TAG).trim(); }
+    static String call() { return make().TAG.trim(); }
+    static Derived make() { System.out.println("make"); return null; }
+    public static void main(String[] args) {
+        System.out.println(declared());
+        System.out.println(inherited());
+        System.out.println(selected(null));
+        System.out.println(call());
+        try { nonStatic(null); } catch (NullPointerException e) { System.out.println("null"); }
+    }
+}
+"""
+        },
+        "Constant",
+    )
     yield Case(
         "interface-object-lookup",
         {

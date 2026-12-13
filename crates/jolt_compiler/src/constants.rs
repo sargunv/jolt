@@ -518,8 +518,7 @@ impl Eval<'_, '_> {
                 let value = self.eval(scope, c.expression()?, depth)?;
                 let result = convert(value, &target)?;
                 if scope.class.unit.lexical.annotated.contains(&at.id()) {
-                    crate::annotations::constant_cast(scope.class, self.symbols, self.locals, c)
-                        .ok()?;
+                    crate::annotations::constant_cast(scope.class, self.symbols, self.locals, c)?;
                 }
                 Some((target, result))
             }

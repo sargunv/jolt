@@ -152,12 +152,15 @@ impl Code {
     }
 
     /// Close the same lifetime for stack maps and type annotations.
-    /// Unclosed ranges extend to the end of the method.
-    pub fn end_locals(&mut self, slots: std::ops::Range<u16>) {
+    /// Unclosed ranges extend to the end of the method. Only a local with
+    /// a live range in the last generated block fixes the current offset.
+    pub fn end_locals(&mut self, slots: std::ops::Range<u16>, initialized: bool) {
         if slots.is_empty() {
             return;
         }
-        self.resolve_pending();
+        if initialized {
+            self.resolve_pending();
+        }
         let limit = self.insns.len();
         self.hints
             .extend(slots.clone().map(|slot| FrameHint::LocalEnd(limit, slot)));

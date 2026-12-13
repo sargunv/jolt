@@ -3504,7 +3504,95 @@ class Outer<T> {
     )
 
 
+def annotation_errors():
+    for name, source, key in [
+        (
+            "arguments",
+            "@interface A { int x(); int y(); int z(); } @A(y=1, y=2) class Bad {}",
+            "duplicate.annotation.member.value",
+        ),
+        (
+            "nested",
+            "class Bad { @interface A { int x(); int y(); } @Bad.A void f() {} }",
+            "annotation.missing.default.value.1",
+        ),
+        (
+            "receiver",
+            """import java.lang.annotation.*;
+@Target(ElementType.TYPE) @interface A {}
+@Target(ElementType.PARAMETER) @interface B {}
+class Bad {
+    void f(@A Bad this) {}
+    void g(@B Bad this) {}
+}""",
+            "annotation.type.not.applicable",
+        ),
+        (
+            "initializers",
+            """@interface A {}
+class Bad {
+    Object x = new @A int[1];
+    Object y = new @A Object() {};
+}""",
+            "annotation.type.not.applicable.to.type",
+        ),
+        (
+            "array",
+            """import java.lang.annotation.*;
+@Target(ElementType.TYPE_USE) @interface A {}
+class Bad { String @A @A @A [] f; }""",
+            "duplicate.annotation.missing.container",
+        ),
+    ]:
+        yield Case(
+            "annotation-error-" + name, {"Bad.java": source + "\n"}, None, key
+        )
+    for name, elements, use, key in [
+        ("missing", "", "@A @A", "invalid.repeatable.annotation.no.value"),
+        (
+            "scalar",
+            "A value();",
+            "@A @A",
+            "invalid.repeatable.annotation.value.return",
+        ),
+        (
+            "default",
+            "A[] value(); int x();",
+            "@A @A",
+            "duplicate.annotation.invalid.repeated",
+        ),
+        (
+            "explicit",
+            "A[] value();",
+            "@A @A @Container({})",
+            "invalid.repeatable.annotation.repeated.and.container.present",
+        ),
+    ]:
+        source = f"""import java.lang.annotation.*;
+@Repeatable(Container.class) @interface A {{}}
+@interface Container {{ {elements} }}
+{use} class Bad {{}}
+"""
+        yield Case("annotation-error-" + name, {"Bad.java": source}, None, key)
+    for name, declaration in [
+        ("package", "package p"),
+        ("module", "module test {}"),
+    ]:
+        yield Case(
+            "annotation-error-" + name,
+            {
+                name + "-info.java": '@Deprecated(since="a", since="b") '
+                + declaration
+                + (";" if name == "package" else "")
+                + "\n"
+            },
+            None,
+            "duplicate.annotation.member.value",
+        )
+
+
 def parity():
+    yield from annotation_errors()
     yield Case(
         "constructor-delegation-cycles",
         {

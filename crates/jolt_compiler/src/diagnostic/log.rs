@@ -192,9 +192,11 @@ impl Diagnostics {
         // member-class diagnostics separately from their enclosing bodies.
         // Merge those streams before publication (at most two LIMITs).
         self.messages.sort_by_key(|d| match d.detail.as_deref() {
-            // Attr checks the type's own deprecation after its members.
+            // Attr checks anonymous supertypes before initializer bodies
+            // and the type's own deprecation after its members.
             Some(
-                Detail::MissingDeprecatedAnnotation { order }
+                Detail::Annotation(super::AnnotationIssue::InvalidTypeTarget { order, .. })
+                | Detail::MissingDeprecatedAnnotation { order }
                 | Detail::Proprietary { order, .. }
                 | Detail::InexactNonVarargsCall { order, .. }
                 | Detail::DeprecatedForRemoval { order, .. },

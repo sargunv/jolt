@@ -6,7 +6,7 @@ use crate::{
     body::Body,
     error,
     expression::{CallResult, Receiver, functional_operand, switch_results},
-    generics::Inference,
+    generics::{FunctionalOperand, Inference},
     item,
     lambda::statement_expression,
     literals,
@@ -1095,7 +1095,7 @@ impl<'s> Body<'s, '_, '_> {
         let site = Inference {
             receiver: owner.arguments(),
             enclosing: owner.enclosing_type(),
-            functional: true,
+            functional: FunctionalOperand::Lambda,
             ..Inference::default()
         };
         let choices = self.symbols.potential_targets(

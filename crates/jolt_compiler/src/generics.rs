@@ -1159,6 +1159,14 @@ impl Symbols<'_> {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum FunctionalOperand {
+    #[default]
+    None,
+    Lambda,
+    Reference,
+}
+
 /// Receiver substitution and result constraints at a poly invocation.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Inference<'a> {
@@ -1172,7 +1180,7 @@ pub(super) struct Inference<'a> {
     /// Null supplies no constraint for an unknown expression.
     pub hints: &'a [Ty],
     pub diamond: bool,
-    pub functional: bool,
+    pub functional: FunctionalOperand,
     pub unchecked: bool,
 }
 
@@ -1627,7 +1635,7 @@ impl Symbols<'_> {
             // A preceding argument only supplies a lower bound. Keep
             // Object available when a functional operand also contributes
             // a result, e.g. <T> T copy(T src, Supplier<T> allocator).
-            && (site.functional || !matches!(target, Ty::Class(name) if name == "java/lang/Object"))
+            && (site.functional != FunctionalOperand::None || !matches!(target, Ty::Class(name) if name == "java/lang/Object"))
         {
             self.constrain_result(&mut reader, &variables, target, at)?;
         }
@@ -1848,18 +1856,10 @@ impl Symbols<'_> {
         } else {
             variables
         };
-        let result = if site.functional && !variables.is_empty() && site.explicit.is_empty() {
-            self.functional_result(
-                reader.rest,
-                inputs,
-                &variables,
-                &reader.bindings,
-                known.is_empty(),
-                at,
-            )?
-        } else {
-            None
-        };
+        let result = self.open_result(owner, sig, &reader, &variables, site, at)?;
+        if !variables.is_empty() {
+            reader.nested_upper(site);
+        }
         for (name, bounds) in variables {
             let bounds_len = bounds.len();
             if bounds_len > 1 {
@@ -1882,7 +1882,7 @@ impl Symbols<'_> {
                         // Correlated operands need a single binding. Keep
                         // the shared bound until all of them are checked.
                         first
-                    } else if site.functional {
+                    } else if site.functional != FunctionalOperand::None {
                         Ty::Extends(Box::new(first))
                     } else if sig.contains(&format!("^{variable}")) {
                         Ty::Class("java/lang/RuntimeException".into())

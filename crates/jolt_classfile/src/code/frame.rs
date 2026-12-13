@@ -666,7 +666,7 @@ impl Code {
             // their offset. Reconsider only jumps over newly dead code.
             if !fixed_pc
                 && next > pc + 1
-                && let Insn::Jump(None, label, _) = op
+                && let Insn::Jump(None, label, super::Resolution::Pending) = op
                 && self.target(*label)? == next
             {
                 flow.live[pc] = false;

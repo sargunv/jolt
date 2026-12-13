@@ -460,6 +460,7 @@ impl Named<'_> {
                 list,
                 &mut worker,
             )?);
+            symbols.log.append(worker.log);
         }
         let bytes = writer
             .finish()

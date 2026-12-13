@@ -38,7 +38,7 @@ use crate::{
     body::Body,
     error,
     expression::functional_operand,
-    generics::{FunctionalTargets, Inference},
+    generics::{FunctionalOperand, FunctionalTargets, Inference},
     symbols::{MethodLookup, Phase, Resolved, Selection, Symbols, most_specific, resolution_order},
     types::Ty,
     unsupported,
@@ -172,14 +172,16 @@ impl Symbols<'_> {
                     // An already evaluated class literal fixes Class<E> by
                     // equality. Test applicability with that binding before
                     // comparing a later lambda against competing overloads.
-                    let context = if i < site.prior.len() && !spread {
-                        Inference {
-                            hints: site.prior,
-                            ..site
-                        }
-                    } else {
-                        site
-                    };
+                    let mut context = site;
+                    if i < site.prior.len() && !spread {
+                        context.hints = site.prior;
+                    }
+                    if matches!(
+                        expressions.get(i),
+                        Some(j::Expression::MethodReferenceExpression(_))
+                    ) {
+                        context.functional = FunctionalOperand::Reference;
+                    }
                     let (param, result_slot) =
                         self.contextual_parameter(owner, method, i, &params, context, at)?;
                     params[i] = param;

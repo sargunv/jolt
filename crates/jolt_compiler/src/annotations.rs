@@ -35,6 +35,7 @@ mod signature;
 use crate::{
     ClassFile, Node, Required, Result, constants,
     declarations::{Declaration, Header, Implementation, Method, Unit, modifiers},
+    diagnostic::{AnnotationIssue, Detail, symbol::class_name},
     error, feature, item, literals,
     symbols::{Symbols, dimensions, qualified},
     types::Ty,
@@ -311,9 +312,6 @@ pub(super) fn enter(d: &mut Declaration<'_>, symbols: &mut Symbols<'_>) -> Resul
         }
     }
     d.annotations = Some(Box::new(metadata));
-    if d.attr_error.is_none() {
-        d.attr_error = early::initializers(d, symbols).err().map(Box::new);
-    }
     Ok(())
 }
 
@@ -349,6 +347,7 @@ pub(super) fn prepare<'d, 's>(
     symbols: &mut Symbols<'_>,
 ) -> Result<Cow<'d, Metadata<'s>>> {
     if let Some(metadata) = d.annotations.as_deref() {
+        early::initializers(d, symbols)?;
         return Ok(Cow::Borrowed(metadata));
     }
     // Local classes are entered in the lexical scope of their body.
@@ -396,7 +395,7 @@ fn check_class(
     {
         for ann in mods(at).into_iter().flat_map(annotations) {
             if uses.owner(ann)? == REPEATABLE {
-                check_container(&d.name, &ty, uses.symbols.get(container, at)?, ann.syntax())?;
+                check_container(&d.name, &ty, container, ann.syntax(), uses.symbols)?;
                 break;
             }
         }
@@ -536,16 +535,25 @@ pub(super) fn constant_cast(
     symbols: &mut Symbols<'_>,
     locals: &[crate::body::Local<'_>],
     cast: j::CastExpression<'_>,
-) -> Result<()> {
+) -> Option<()> {
     if symbols.body_depth + 8 > 96 {
-        return Err(unsupported(cast.syntax(), "nested constant annotation"));
+        return None;
     }
-    let ty = cast.r#type().at(cast.syntax())?;
+    let ty = cast.r#type()?;
+    // The field-constant pass is speculative. Leave diagnostics on
+    // rejected casts to attribution of the enclosing initializer.
+    let outer = std::mem::take(&mut symbols.log);
     symbols.body_depth += 8;
     let result =
         Uses { locals, d, symbols }.visit(ty, Target::Cast(0), &mut vec![], vec![], &mut vec![]);
     symbols.body_depth -= 8;
-    result
+    let log = std::mem::replace(&mut symbols.log, outer);
+    result.ok()?;
+    if log.has_errors() {
+        return None;
+    }
+    symbols.log.append(log);
+    Some(())
 }
 
 impl crate::body::Body<'_, '_, '_> {
@@ -566,6 +574,30 @@ impl crate::body::Body<'_, '_, '_> {
         }
         crate::declarations::final_modifier(mods)
     }
+}
+
+fn duplicate(owner: &str, at: Node<'_>, symbols: &mut Symbols<'_>) -> crate::Error {
+    let owner = class_name(owner, at, symbols);
+    error(at, format!("duplicate annotation {owner}"))
+        .with_detail(Detail::Annotation(AnnotationIssue::MissingContainer(owner)))
+}
+
+fn invalid_target(
+    owner: &str,
+    at: Node<'_>,
+    target: &str,
+    order: Node<'_>,
+    symbols: &mut Symbols<'_>,
+) -> crate::Error {
+    let issue = if matches!(target, "TYPE_USE" | "TYPE_PARAMETER") {
+        AnnotationIssue::InvalidTypeTarget {
+            owner: class_name(owner, at, symbols),
+            order: order.text_range().start(),
+        }
+    } else {
+        AnnotationIssue::InvalidTarget
+    };
+    error(at, format!("annotation does not target {target}")).with_detail(Detail::Annotation(issue))
 }
 
 struct Uses<'a, 's, 'p> {
@@ -622,59 +654,55 @@ impl Uses<'_, '_, '_> {
     ) -> Result<Annotations> {
         let mut result = Annotations::default();
         let mut indices = HashMap::new();
-        let mut groups: Vec<(String, Node<'_>, Vec<Annotation>)> = Vec::new();
+        let mut groups: Vec<(String, Vec<j::Annotation<'n>>)> = Vec::new();
         for ann in mods.into_iter().flat_map(annotations) {
-            let at = ann.syntax();
             let owner = self.owner(ann)?;
+            let (index, _) = *indices.entry(owner.clone()).or_insert_with(|| {
+                groups.push((owner, Vec::new()));
+                (groups.len() - 1, ann.syntax())
+            });
+            groups[index].1.push(ann);
+        }
+        for (owner, group) in groups {
+            let at = group[0].syntax();
             if owner == "java/lang/FunctionalInterface"
                 && j::InterfaceDeclaration::cast(self.d.header.node).is_none()
             {
                 self.symbols.check_functional(&self.d.name, at)?;
             }
-            let value = self.annotation(&owner, ann, 0)?;
-            let (index, _) = *indices.entry(owner.clone()).or_insert_with(|| {
-                groups.push((owner, at, Vec::new()));
-                (groups.len() - 1, at)
-            });
-            // Report duplicate uses at the first repetition.
-            if groups[index].2.len() == 1 {
-                groups[index].1 = at;
-            }
-            groups[index].2.push(value);
-        }
-        for (owner, at, mut values) in groups {
-            let ty = self.symbols.get(&owner, at)?.annotation.as_deref().at(at)?;
-            let mut placement = applicable(ty, target, type_target, at)?;
-            let (effective, value) = if values.len() == 1 {
-                (ty, values.pop().at(at)?)
-            } else {
-                let container = ty
-                    .container
-                    .as_deref()
-                    .ok_or_else(|| error(at, format!("duplicate annotation {owner}")))?
-                    .to_owned();
-                // Annotate.getContainingType excludes the original type.
-                // Check reports the cycle at its element declaration.
-                if container == owner {
-                    continue;
-                }
-                if let Some(&(_, explicit)) = indices.get(&container) {
-                    return Err(error(
-                        explicit,
-                        "repeated annotation and explicit container",
-                    ));
-                }
-                let container_type =
-                    container_elements(&owner, self.symbols.get(&container, at)?, at)?;
-                placement = applicable(container_type, target, type_target, at)?;
-                let array = Value::Array(values.into_iter().map(Value::Annotation).collect());
-                (
-                    container_type,
-                    Annotation {
-                        descriptor: format!("L{container};"),
-                        elements: vec![("value".into(), array)],
-                    },
-                )
+            let Some((effective_name, value)) = self.group(&owner, &group, &indices)? else {
+                continue;
+            };
+            let effective = self
+                .symbols
+                .get(&effective_name, at)?
+                .annotation
+                .as_deref()
+                .at(at)?;
+            let Some(placement) = applicable(effective, target, type_target, at)? else {
+                let failure = if owner == effective_name {
+                    // Check validates leading receiver annotations on the
+                    // parameter declaration before checking the receiver type.
+                    let receiver = at
+                        .parent()
+                        .and_then(Node::parent)
+                        .and_then(j::ReceiverParameter::cast);
+                    let site = if receiver.is_some()
+                        && effective
+                            .targets
+                            .as_ref()
+                            .is_some_and(|t| !includes(t, "PARAMETER"))
+                    {
+                        "PARAMETER"
+                    } else {
+                        target
+                    };
+                    invalid_target(&owner, at, site, at, self.symbols)
+                } else {
+                    self.invalid_container(&effective_name, target, at)
+                };
+                self.symbols.log.at(self.d.unit.source, failure);
+                continue;
             };
             let retention = effective.retention;
             let check = if let Some(generated) = generated.as_deref_mut() {
@@ -713,6 +741,113 @@ impl Uses<'_, '_, '_> {
         Ok(result)
     }
 
+    // Annotate.processRepeatedAnnotations checks the container's value
+    // method for each occurrence. Only a valid group becomes an array.
+    fn group<'a>(
+        &mut self,
+        owner: &'a str,
+        group: &[j::Annotation<'_>],
+        indices: &HashMap<String, (usize, Node<'_>)>,
+    ) -> Result<Option<(Cow<'a, str>, Annotation)>> {
+        let first = group[0];
+        let at = first.syntax();
+        if group.len() == 1 {
+            return Ok(Some((
+                Cow::Borrowed(owner),
+                self.annotation(owner, first, 0)?,
+            )));
+        }
+        let Some(container) = self
+            .symbols
+            .get(owner, at)?
+            .annotation
+            .as_deref()
+            .at(at)?
+            .container
+            .clone()
+        else {
+            for ann in &group[1..] {
+                let failure = duplicate(owner, ann.syntax(), self.symbols);
+                self.symbols.log.at(self.d.unit.source, failure);
+            }
+            return Ok(None);
+        };
+        // Annotate.getContainingType excludes the original type.
+        // Check reports the cycle at its element declaration.
+        if container == owner {
+            return Ok(None);
+        }
+        if let Some(&(_, explicit)) = indices.get(&container) {
+            let name = class_name(&container, explicit, self.symbols);
+            let failure = error(explicit, "repeated annotation and explicit container")
+                .with_detail(Detail::Annotation(AnnotationIssue::ExplicitContainer(name)));
+            self.symbols.log.at(self.d.unit.source, failure);
+            return Ok(None);
+        }
+        if let Err(failure) = container_elements(owner, &container, at, self.symbols) {
+            if matches!(
+                failure.detail.as_deref(),
+                Some(Detail::Annotation(AnnotationIssue::NoDefault(..)))
+            ) {
+                let issue = AnnotationIssue::InvalidRepeated(class_name(owner, at, self.symbols));
+                self.symbols.log.at(
+                    self.d.unit.source,
+                    failure.with_detail(Detail::Annotation(issue)),
+                );
+            } else {
+                for ann in group {
+                    let mut err = failure.clone();
+                    err.offset = ann.syntax().text_range().start();
+                    self.symbols.log.at(self.d.unit.source, err);
+                }
+            }
+            return Ok(None);
+        }
+        let mut values = Vec::with_capacity(group.len());
+        for &ann in group {
+            values.push(Value::Annotation(self.annotation(owner, ann, 0)?));
+        }
+        let annotation = Annotation {
+            descriptor: format!("L{container};"),
+            elements: vec![("value".into(), Value::Array(values))],
+        };
+        Ok(Some((Cow::Owned(container), annotation)))
+    }
+
+    fn invalid_container(&mut self, owner: &str, target: &str, at: Node<'_>) -> crate::Error {
+        let name = class_name(owner, at, self.symbols);
+        let issue = if target == "TYPE_USE" {
+            AnnotationIssue::InvalidContainerContext(name)
+        } else {
+            let mut site = Some(at);
+            let mut symbol = None;
+            while let Some(node) = site {
+                if node == self.d.header.node {
+                    break;
+                }
+                if let Some(method) = self.d.methods.iter().find(|m| m.node == node) {
+                    symbol = Some(crate::diagnostic::method_name(self.d, method));
+                    break;
+                }
+                if let Some(field) = j::FieldDeclaration::cast(node) {
+                    symbol = field
+                        .declarators()
+                        .and_then(|list| list.elements().find_map(item))
+                        .and_then(j::VariableDeclarator::name)
+                        .map(|token| self.d.unit.text(token).to_owned());
+                    break;
+                }
+                site = node.parent();
+            }
+            AnnotationIssue::InvalidContainerTarget(
+                name,
+                symbol.unwrap_or_else(|| class_name(&self.d.name, at, self.symbols)),
+            )
+        };
+        error(at, format!("annotation does not target {target}"))
+            .with_detail(Detail::Annotation(issue))
+    }
+
     fn annotation(
         &mut self,
         owner: &str,
@@ -746,9 +881,6 @@ impl Uses<'_, '_, '_> {
             if shorthand && !elements.is_empty() {
                 return Err(error(at, "mixed annotation argument syntax"));
             }
-            if !seen.insert(name) {
-                return Err(error(at, format!("duplicate annotation element {name}")));
-            }
             let member = self
                 .symbols
                 .get(owner, at)?
@@ -762,23 +894,48 @@ impl Uses<'_, '_, '_> {
             } else {
                 Ty::method(&member.descriptor, at)?.1
             };
-            elements.push((name.to_owned(), self.value(value, &ty, depth)?));
+            let value = self.value(value, &ty, depth)?;
+            if seen.insert(name) {
+                elements.push((name.to_owned(), value));
+            } else {
+                let site = arg.syntax();
+                let issue = AnnotationIssue::DuplicateMember {
+                    name: name.into(),
+                    owner: class_name(owner, at, self.symbols),
+                };
+                let failure = error(site, format!("duplicate annotation element {name}"))
+                    .with_detail(Detail::Annotation(issue));
+                self.symbols.log.at(self.d.unit.source, failure);
+            }
         }
         let class = self.symbols.get(owner, at)?;
         let ty = class
             .annotation
             .as_deref()
             .ok_or_else(|| error(at, "annotation type required"))?;
-        for method in &class.methods {
-            if method.access & a::ABSTRACT != 0
-                && !seen.contains(method.name.as_str())
-                && !ty.defaults.contains(&method.name)
-            {
-                return Err(error(
-                    at,
-                    format!("missing annotation element {}", method.name),
-                ));
-            }
+        // Check.validateAnnotation reports every repeated assignment,
+        // followed by a single diagnostic listing all missing members in
+        // declaration order (the reverse of javac's scope iteration).
+        let names: Vec<_> = class
+            .methods
+            .iter()
+            .filter(|method| {
+                method.access & a::ABSTRACT != 0
+                    && !seen.contains(method.name.as_str())
+                    && !ty.defaults.contains(&method.name)
+            })
+            .map(|method| method.name.clone())
+            .collect();
+        if !names.is_empty() {
+            let failure = error(
+                at,
+                format!("missing annotation element {}", names.join(", ")),
+            )
+            .with_detail(Detail::Annotation(AnnotationIssue::MissingMembers {
+                names,
+                owner: class_name(owner, at, self.symbols),
+            }));
+            self.symbols.log.at(self.d.unit.source, failure);
         }
         Ok(Annotation {
             descriptor: format!("L{owner};"),
@@ -999,7 +1156,7 @@ fn applicable(
     target: &str,
     type_target: Option<Target>,
     at: Node<'_>,
-) -> Result<Placement> {
+) -> Result<Option<Placement>> {
     let explicit_type = matches!(target, "TYPE_USE" | "TYPE_PARAMETER");
     let targets = ty.targets.as_ref();
     let declaration = !explicit_type && targets.is_none_or(|t| includes(t, target));
@@ -1016,9 +1173,9 @@ fn applicable(
                 .any(|&kind| t.contains(kind))
         });
     if !declaration && !generated && ty.is_none() {
-        return Err(error(at, format!("annotation does not target {target}")));
+        return Ok(None);
     }
-    Ok(Placement { declaration, ty })
+    Ok(Some(Placement { declaration, ty }))
 }
 
 fn includes(targets: &HashSet<String>, target: &str) -> bool {
@@ -1034,61 +1191,69 @@ fn includes(targets: &HashSet<String>, target: &str) -> bool {
 /// JLS §9.6.3. Synthesizing a container requires an exact array
 /// component type and a default for every other element. Binary annotation
 /// declarations can have been compiled against an older container.
-fn container_elements<'a>(
+fn container_elements(
     owner: &str,
-    class: &'a jolt_classpath::Class,
+    name: &str,
     at: Node<'_>,
-) -> Result<&'a AnnotationType> {
+    symbols: &mut Symbols<'_>,
+) -> Result<()> {
+    let class = symbols.get(name, at)?;
     let container = class
         .annotation
         .as_deref()
         .ok_or_else(|| error(at, "expected an annotation container"))?;
-    let name = &class.name;
     let Some(value) = class
         .methods
         .iter()
         .find(|m| m.name == "value" && m.descriptor.starts_with("()"))
     else {
+        let container = class_name(name, at, symbols);
         return Err(error(
             at,
-            format!(
-                "repeatable annotation container {} has no value() element",
-                name.replace('/', ".")
-            ),
-        ));
+            format!("repeatable annotation container {container} has no value() element"),
+        )
+        .with_detail(Detail::Annotation(AnnotationIssue::NoValue(container))));
     };
     if value.descriptor != format!("()[L{owner};") {
+        let result = Ty::method(&value.descriptor, at)?.1;
+        let found = crate::diagnostic::symbol::TypePrinter::default().ty(&result, at, symbols)?;
+        let container = class_name(name, at, symbols);
+        let owner = class_name(owner, at, symbols);
         return Err(error(
             at,
-            format!(
-                "repeatable annotation container {}.value() must return {}[]",
-                name.replace('/', "."),
-                owner.replace('/', ".")
-            ),
-        ));
+            format!("repeatable annotation container {container}.value() must return {owner}[]"),
+        )
+        .with_detail(Detail::Annotation(AnnotationIssue::WrongValue {
+            container,
+            found,
+            owner,
+        })));
     }
     if let Some(method) = class.methods.iter().find(|m| {
         m.access & a::ABSTRACT != 0 && m.name != "value" && !container.defaults.contains(&m.name)
     }) {
+        let member = method.name.clone();
+        let container = class_name(name, at, symbols);
         return Err(error(
             at,
-            format!(
-                "repeatable annotation container {}.{}() requires a default",
-                name.replace('/', "."),
-                method.name
-            ),
-        ));
+            format!("repeatable annotation container {container}.{member}() requires a default"),
+        )
+        .with_detail(Detail::Annotation(AnnotationIssue::NoDefault(
+            container, member,
+        ))));
     }
-    Ok(container)
+    Ok(())
 }
 
 fn check_container(
     owner: &str,
     elem: &AnnotationType,
-    class: &jolt_classpath::Class,
+    name: &str,
     at: Node<'_>,
+    symbols: &mut Symbols<'_>,
 ) -> Result<()> {
-    let container = container_elements(owner, class, at)?;
+    container_elements(owner, name, at, symbols)?;
+    let container = symbols.get(name, at)?.annotation.as_deref().at(at)?;
     let targets = match (&elem.targets, &container.targets) {
         (Some(outer), Some(inner)) => inner.iter().all(|t| includes(outer, t)),
         (None, Some(inner)) => !inner.contains("TYPE_PARAMETER") && !inner.contains("TYPE_USE"),
@@ -1108,12 +1273,34 @@ fn check_container(
         .all(|t| includes(outer, t)),
         (None, None) => true,
     };
-    if container.retention < elem.retention
-        || elem.documented && !container.documented
-        || elem.inherited && !container.inherited
-        || !targets
-    {
-        return Err(error(at, "incompatible repeatable annotation container"));
-    }
-    Ok(())
+    let issue = if container.retention < elem.retention {
+        let policy = |retention| match retention {
+            Retention::Source => "SOURCE",
+            Retention::Class => "CLASS",
+            Retention::Runtime => "RUNTIME",
+        };
+        AnnotationIssue::ContainerRetention {
+            policy: policy(container.retention),
+            container: class_name(name, at, symbols),
+            owner: class_name(owner, at, symbols),
+            required: policy(elem.retention),
+        }
+    } else {
+        let reason = if elem.documented && !container.documented {
+            "not.documented"
+        } else if elem.inherited && !container.inherited {
+            "not.inherited"
+        } else if !targets {
+            "incompatible.target"
+        } else {
+            return Ok(());
+        };
+        AnnotationIssue::ContainerContract {
+            reason,
+            container: class_name(name, at, symbols),
+            owner: class_name(owner, at, symbols),
+        }
+    };
+    Err(error(at, "incompatible repeatable annotation container")
+        .with_detail(Detail::Annotation(issue)))
 }

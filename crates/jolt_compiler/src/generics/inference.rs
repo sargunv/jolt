@@ -39,6 +39,39 @@ pub(super) struct Parameters<'a> {
     pub spread: &'a mut Option<(usize, Ty)>,
 }
 
+fn charge_substitution(budget: &mut usize, value: &Ty, at: Node<'_>) -> Result<()> {
+    *budget = budget
+        .checked_sub(value.signature().len())
+        .ok_or_else(|| unsupported(at, "generic bound substitution too large"))?;
+    Ok(())
+}
+
+impl Signature<'_> {
+    /// Resolve the remaining diamond arguments after incorporating
+    /// equalities from the full invocation, before checking the bounds.
+    fn resolve_dependent_arguments(&mut self, at: Node<'_>) -> Result<()> {
+        let mut budget = 4096_usize;
+        let mut resolved = Vec::new();
+        for (name, ty) in &self.bindings {
+            for (i, arg) in ty.arguments().iter().enumerate() {
+                if let Ty::Variable(key, _) = arg
+                    && let Some(key) = key.strip_prefix("#inv:")
+                    && let Some(value) = self.bindings.get(key)
+                {
+                    charge_substitution(&mut budget, value, at)?;
+                    resolved.push((name.clone(), i, value.clone()));
+                }
+            }
+        }
+        for (name, i, value) in resolved {
+            if let Some(Ty::Applied(_, args)) = self.bindings.get_mut(&name) {
+                args[i] = value;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Symbols<'_> {
     /// With no equality or lower bound, a throws variable defaults to
     /// `RuntimeException` if its proper upper bounds allow it (JLS §18.4).
@@ -504,11 +537,10 @@ impl Symbols<'_> {
                 let mut bind = |formal: &Ty, value: &Ty| -> Result<()> {
                     if let Ty::Variable(key, _) = formal
                         && !matches!(value, Ty::Wildcard | Ty::Extends(_) | Ty::Super(_))
+                        && !matches!(value, Ty::Variable(name, _) if name.starts_with("#inv:"))
                         && let Some(next) = open.remove(key.as_str())
                     {
-                        budget = budget.checked_sub(value.signature().len()).ok_or_else(|| {
-                            unsupported(at, "generic bound substitution too large")
-                        })?;
+                        charge_substitution(&mut budget, value, at)?;
                         reader.bindings.insert(key.clone(), value.clone());
                         queue.push(next);
                     }
@@ -709,6 +741,9 @@ impl Symbols<'_> {
         }
         if !free.is_empty() {
             self.close_parameterized_bounds(sig, &mut reader.bindings, &free, at)?;
+        }
+        if parameterized {
+            reader.resolve_dependent_arguments(at)?;
         }
         if has_variables && let Some((actual, bound)) = self.unsatisfied_bound(reader, sig, at)? {
             return Err(error(

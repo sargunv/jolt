@@ -120,6 +120,9 @@ enum Place {
 enum FieldAccess {
     Declared,
     Qualified(Box<str>),
+    /// Gen.ClassReferenceVisitor records the selected class when folding
+    /// a constant variable, including in the middle of a selector chain.
+    ConstantQualifier(Box<str>),
     Accessor(Box<str>, bool),
 }
 
@@ -1365,6 +1368,12 @@ impl<'s> Body<'s, '_, '_> {
         at: Node<'_>,
     ) -> Result<FieldAccess> {
         let flags = member.member.access;
+        if let Receiver::Type(owner) = receiver
+            && member.member.constant.is_some()
+            && flags & access::FINAL != 0
+        {
+            return Ok(FieldAccess::ConstantQualifier(owner.as_str().into()));
+        }
         let qualified_super = matches!(receiver, Receiver::OuterSuper { .. });
         if (qualified_super
             || flags & access::PROTECTED != 0
@@ -1405,7 +1414,7 @@ impl<'s> Body<'s, '_, '_> {
     ) -> Result<()> {
         let owner = match link {
             FieldAccess::Declared => &field.owner,
-            FieldAccess::Qualified(owner) => owner.as_ref(),
+            FieldAccess::Qualified(owner) | FieldAccess::ConstantQualifier(owner) => owner.as_ref(),
             FieldAccess::Accessor(outer, special) => {
                 let qualified_super = *special;
                 let access = match op {
@@ -1435,6 +1444,31 @@ impl<'s> Body<'s, '_, '_> {
         let value = self.read_operand(p, at, retain)?;
         self.retype(&value, &value.ty, at)?;
         Ok(value.ty)
+    }
+
+    fn read_constant(
+        &mut self,
+        value: &jolt_classpath::Constant,
+        link: &FieldAccess,
+        is_static: bool,
+        at: Node<'_>,
+    ) {
+        // Inlining a constant variable (§13.1) still evaluates
+        // the receiver and must preserve its null check (§15.11.1).
+        if !is_static {
+            if let Some(receiver) =
+                j::FieldAccessExpression::cast(at).and_then(j::FieldAccessExpression::receiver)
+            {
+                self.expression_line(receiver);
+            }
+            crate::inner::discard_qualifier(&mut self.code);
+        }
+        let owners = match link {
+            FieldAccess::ConstantQualifier(owner) => vec![owner.to_string()],
+            _ => Vec::new(),
+        };
+        self.code
+            .constant_with_references(literals::constant(value), owners);
     }
 
     fn read_operand(&mut self, p: &Place, at: Node<'_>, retain: bool) -> Result<Operand> {
@@ -1509,17 +1543,7 @@ impl<'s> Body<'s, '_, '_> {
                 if let Some(v) = &r.member.constant
                     && r.member.access & access::FINAL != 0
                 {
-                    // Inlining a constant variable (§13.1) still evaluates
-                    // the receiver and must preserve its null check (§15.11.1).
-                    if !is_static {
-                        if let Some(receiver) = j::FieldAccessExpression::cast(at)
-                            .and_then(j::FieldAccessExpression::receiver)
-                        {
-                            self.expression_line(receiver);
-                        }
-                        crate::inner::discard_qualifier(&mut self.code);
-                    }
-                    self.code.constant(literals::constant(v));
+                    self.read_constant(v, link, is_static, at);
                 } else {
                     let op = if is_static {
                         Field::GetStatic

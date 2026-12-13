@@ -93,7 +93,7 @@ fn overrides(class: &Declaration<'_>, symbols: &mut Symbols<'_>) {
         let mut ranks = std::collections::HashMap::new();
         abstract_methods.sort_by_cached_key(|(lint, _)| {
             (
-                std::cmp::Reverse(rank(&lint.owner, symbols, at, &mut ranks)),
+                std::cmp::Reverse(symbols.rank(&lint.owner, at, &mut ranks)),
                 lint.owner.replace(['/', '$'], "."),
                 std::cmp::Reverse(lint.index),
             )
@@ -110,38 +110,6 @@ fn overrides(class: &Declaration<'_>, symbols: &mut Symbols<'_>) {
             Some(&member),
         );
     }
-}
-
-/// Types.rank is the longest supertype path to Object. Visit each
-/// reachable declaration at most twice, even for a binary cycle.
-fn rank(
-    name: &str,
-    symbols: &mut Symbols<'_>,
-    at: Node<'_>,
-    ranks: &mut std::collections::HashMap<String, usize>,
-) -> usize {
-    let mut pending = vec![(name.to_owned(), false)];
-    while let Some((ty, finish)) = pending.pop() {
-        if !finish && ranks.contains_key(&ty) {
-            continue;
-        }
-        let Ok(class) = symbols.get(&ty, at) else {
-            continue;
-        };
-        let parents = class.super_name.iter().chain(&class.interfaces);
-        if finish {
-            let rank = parents
-                .filter_map(|p| ranks.get(p))
-                .max()
-                .map_or(0, |r| r + 1);
-            ranks.insert(ty, rank);
-        } else {
-            ranks.insert(ty.clone(), 0);
-            pending.push((ty, true));
-            pending.extend(parents.map(|parent| (parent.clone(), false)));
-        }
-    }
-    ranks.get(name).copied().unwrap_or_default()
 }
 
 pub(crate) fn class(

@@ -327,6 +327,8 @@ enum Insn {
 enum Resolution {
     Pending,
     Immediate,
+    /// A new case entered before the chain was resolved.
+    Fixed,
 }
 
 #[derive(Clone, Debug)]
@@ -593,10 +595,10 @@ impl Code {
         self.relocate(|i| offsets[i]);
     }
 
-    /// Code.endScope and Gen.genTry can call curCP between two labels
-    /// at the same bytecode offset. Keep that order until finalizer
-    /// expansion and conversions have placed every branch.
-    fn resolve_pending(&mut self) {
+    /// Resolve pending jumps before starting a new case or closing a
+    /// local's range. Two labels at the same offset can fall on opposite
+    /// sides of this boundary. Keep their order through finalizer expansion.
+    pub fn resolve_pending(&mut self) {
         if !self.labels.is_empty() {
             self.insns.push(Insn::Resolve);
         }
@@ -630,27 +632,54 @@ impl Code {
             }
         }
         let mut compact = false;
+        let mut boundary = self.insns.len();
+        let mut next_pc = self.insns.len();
         for i in (0..self.insns.len()).rev() {
             let Insn::Jump(condition, label, timing) = self.insns[i] else {
-                compact |= matches!(self.insns[i], Insn::Resolve);
+                if matches!(self.insns[i], Insn::Resolve) {
+                    if fixed.get(i).copied().unwrap_or(false) {
+                        boundary = i;
+                    }
+                    compact = true;
+                }
+                next_pc = i;
                 continue;
             };
+            let next = next_pc;
+            next_pc = i;
             let Some(&Some(target)) = self.labels.get(label.0) else {
                 continue;
             };
             if target <= i {
                 continue;
             }
-            if !fixed.get(target).copied().unwrap_or(false)
-                && let Some(&Insn::Jump(None, next, _)) = self.insns.get(target)
+            let label = if !fixed.get(target).copied().unwrap_or(false)
+                && let Some(&Insn::Jump(None, destination, _)) = self.insns.get(target)
             {
-                self.insns[i] = Insn::Jump(condition, next, timing);
-            } else if condition.is_none() && target == i + 1 {
+                destination
+            } else if condition.is_none() && target <= next {
                 // The next pending jump can target this one. Record
                 // compaction before visiting its predecessors.
                 self.insns[i] = Insn::Resolve;
                 compact = true;
-            }
+                next_pc = next;
+                continue;
+            } else {
+                label
+            };
+            // A break may look adjacent to its target once a following
+            // case's instructions disappear. Its entry fixed the offset.
+            let timing = if condition.is_none()
+                && self
+                    .labels
+                    .get(label.0)
+                    .is_some_and(|pc| pc.is_some_and(|pc| pc > boundary))
+            {
+                Resolution::Fixed
+            } else {
+                timing
+            };
+            self.insns[i] = Insn::Jump(condition, label, timing);
         }
         if !compact {
             return;

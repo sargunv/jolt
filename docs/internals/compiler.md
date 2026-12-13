@@ -213,25 +213,29 @@ readability and exports.
    inherited methods and overrides in parallel. Each declaration retains an
    attribution failure until its top-level type reaches the compiler queue. The
    compiler resolves declaration annotations after evaluating constant fields.
-   Bridges and the class writer share the resulting metadata. Type annotations
-   on signatures carry a target and a path to the annotated part of the type,
-   such as an array component or a wildcard bound. The compiler records
-   annotations on the superclass and interfaces before those on type parameters
-   and bounds. For a method, it visits the return type, type parameters, bounds
-   and throws clause first. It then collects type annotations from declaration
-   modifiers on the method, receiver and parameters. Annotations inside the
-   receiver and parameter types come last. Evaluate constant fields across the
-   batch so a client can inline a constant from a later file. Generate bridge
-   methods where callers use a different erased descriptor from the
-   implementation. A bridge can cast arguments and results. For example, a
-   superclass method can return `Object` after erasure while its interface
-   requires `String`. The compiler walks each superclass and its interfaces,
-   then the direct interfaces, in javac's bridge order. The first matching
-   contract supplies the checked exceptions. A bridge that calls a superclass
-   implementation qualifies it through the direct superclass, except for methods
-   of `Object`. Bridges copy method, parameter and type annotations from source
-   implementations in the batch. Annotations on a bridge target in a binary
-   dependency or a separate group of local classes may be missing.
+   It groups repeated uses by annotation type, checks the container and reports
+   duplicate and missing element values. It checks initializer annotations when
+   the enclosing class reaches attribution. A failed constant-folding attempt
+   cannot publish errors from an annotated cast ahead of that class. Bridges and
+   the class writer share the resulting metadata. Type annotations on signatures
+   carry a target and a path to the annotated part of the type, such as an array
+   component or a wildcard bound. The compiler records annotations on the
+   superclass and interfaces before those on type parameters and bounds. For a
+   method, it visits the return type, type parameters, bounds and throws clause
+   first. It then collects type annotations from declaration modifiers on the
+   method, receiver and parameters. Annotations inside the receiver and
+   parameter types come last. Evaluate constant fields across the batch so a
+   client can inline a constant from a later file. Generate bridge methods where
+   callers use a different erased descriptor from the implementation. A bridge
+   can cast arguments and results. For example, a superclass method can return
+   `Object` after erasure while its interface requires `String`. The compiler
+   walks each superclass and its interfaces, then the direct interfaces, in
+   javac's bridge order. The first matching contract supplies the checked
+   exceptions. A bridge that calls a superclass implementation qualifies it
+   through the direct superclass, except for methods of `Object`. Bridges copy
+   method, parameter and type annotations from source implementations in the
+   batch. Annotations on a bridge target in a binary dependency or a separate
+   group of local classes may be missing.
 4. **Check bodies and generate instructions.** After declaration checks and
    constant evaluation, workers can read the complete set of source symbols. A
    top-level type and all its nested classes stay on one worker. The compiler
@@ -264,12 +268,15 @@ readability and exports.
 5. **Generate method code.** The compiler records references from static
    constant initializers in declaration order and from conditions removed by
    lowering in reverse translation order. Other folded expressions contribute
-   their references when the method loads the value. `jolt_classfile` propagates
-   stack and local types through each method, resolves branch targets and
-   encodes the instructions. A pending branch to a second jump can target the
-   second jump's destination directly. The writer processes forward targets in
-   reverse instruction order so it visits each branch once. It preserves the
-   points where javac fixes an offset, including local scope ends and protected
+   their references when the method loads the value. In `Child.TAG.trim()`,
+   folding the inherited constant `TAG` still records `Child` in the constant
+   pool. A value qualifier such as `make().TAG` must execute `make()` even for a
+   static field. `jolt_classfile` propagates stack and local types through each
+   method, resolves branch targets and encodes the instructions. A pending
+   branch to a second jump can target the second jump's destination directly.
+   The writer processes forward targets in reverse instruction order so it
+   visits each branch once. It preserves the points where javac fixes an offset,
+   including the start of an empty switch case, local range ends and protected
    region boundaries. Generation saves the first free JVM slot at each block,
    loop and handler. Leaving a scope frees its slots, including temporaries. The
    largest allocation determines `max_locals` even when a declaration has no
@@ -278,7 +285,12 @@ readability and exports.
    those same boundaries. The loop variable of an enhanced `for` ends before the
    step and back edge. When branches meet, identical reference types on the
    stack retain their type, even if the expression has a wider assignment
-   target. A comparison can branch directly or produce a boolean value. The
+   target. For different reference types in the two arms of a conditional, the
+   stack map can use the erasure of their least upper bound. For example,
+   choosing between an `ArrayList` and a `LinkedList` can leave `AbstractList`
+   on the stack even when the result goes into a `List`. A return through
+   resource cleanup saves the value in a temporary with the declared return
+   type. A comparison can branch directly or produce a boolean value. The
    constant pool assigns an index on first reference, then processes that
    entry's dependencies in FIFO order. Equal strings share one entry in modified
    UTF-8, including isolated UTF-16 surrogates.
@@ -453,8 +465,15 @@ over a stream of strings can supply `Integer` as the result type. A fixed target
 such as `Stream<Number>` constrains that choice. If a later functional argument
 takes the earlier result as input, the compiler can use the inferred type when
 checking that argument. For example, a supplier of `StringBuilder` allows a
-following consumer to call `reverse()`. Inference across several producers of
-the same variable remains incomplete.
+following consumer to call `reverse()`. For a constructor reference such as
+`TreeMap::new` with a result bound of `Map<K, V>`, another argument can
+determine `V`. The compiler keeps that variable open until it incorporates the
+other argument's constraints. Substitution of dependent arguments has a budget
+of 4,096 bytes of type signatures per pass. Inference across several producers
+of the same variable remains incomplete. For example, with a method declared as
+`<T> T choose(Supplier<T> s, T fallback)`, javac accepts
+`Object value = choose(String::new, 2);`. Jolt infers `String` from the
+constructor reference too early and rejects the integer argument.
 
 An intersection such as `(Runnable & Serializable)` combines the abstract
 methods and defaults of all its bounds. The compiler checks the combined

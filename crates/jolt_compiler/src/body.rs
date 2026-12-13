@@ -472,7 +472,11 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
     /// Gen saves Code.nextreg on entry to a scope. Retiring the whole
     /// segment also releases scratch slots with no source-level binding.
     pub(super) fn end_scopes(&mut self, first: u16) {
-        self.code.end_locals(first..self.next_slot);
+        self.end_scope_ranges(first, true);
+    }
+
+    pub(super) fn end_scope_ranges(&mut self, first: u16, initialized: bool) {
+        self.code.end_locals(first..self.next_slot, initialized);
         self.next_slot = first;
     }
 
@@ -1020,7 +1024,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 if self.locals.len() == start {
                     self.end_scopes(first);
                 } else {
-                    self.code.end_locals(first..self.locals[start].slot);
+                    self.code.end_locals(first..self.locals[start].slot, true);
                 }
                 Ok(falls)
             }
@@ -1216,6 +1220,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         let mut bindings = Vec::new();
         let mut scope = base;
         let mut first = true;
+        let mut initialized = true;
         let enclosing = self.symbols.outer_cache.pruned;
         let falls = loop {
             let at = i.syntax();
@@ -1262,7 +1267,12 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                     i = next;
                     self.line(i.syntax());
                 }
-                Some(other) => break self.statement(other)?,
+                Some(other) => {
+                    // Resolving the false edge closes the ranges of bindings
+                    // introduced only by the preceding true branches.
+                    initialized = self.locals.len() > base;
+                    break self.statement(other)?;
+                }
                 None => break true,
             }
         };
@@ -1282,7 +1292,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             .map(|l| l.slot + 1 + u16::from(l.ty.wide()))
             .max()
             .unwrap_or(first_slot);
-        self.end_scopes(limit);
+        self.end_scope_ranges(limit, initialized);
         Ok(falls || joined.is_some())
     }
 
@@ -1905,7 +1915,7 @@ impl<'s> Body<'s, '_, '_> {
         self.code.bind(otherwise);
         self.code.append(fragment);
         self.convert_arm(&right, no_item, &ty, alternative.syntax())?;
-        self.bind_result(done, &ty);
+        self.bind_conditional(done, &ty, &left, &right, at)?;
         // Gen.visitLetExpr releases the binding after loading the result.
         self.end_scopes(first_slot);
         Ok((ty, phase))
@@ -1923,8 +1933,35 @@ impl<'s> Body<'s, '_, '_> {
         }
     }
 
-    // Each arm reaches the join with the conditional's type. Restore
-    // an erased reference before unboxing it or widening a primitive.
+    // Code.State.commonSuperClass joins the two stack operands. A
+    // target-typed conditional can leave a narrower type in the
+    // stack map than its Java type. Keep the latter for attribution.
+    fn bind_conditional(
+        &mut self,
+        done: Label,
+        target: &Ty,
+        left: &crate::expression::Operand,
+        right: &crate::expression::Operand,
+        at: Node<'_>,
+    ) -> Result<()> {
+        // The frame engine already handles identical operands and null.
+        // A generic invocation may have been cast to its target.
+        let arm = |value: &crate::expression::Operand| {
+            value.erased.is_none()
+                && value.ty.kind() == Kind::Ref
+                && value.ty != Ty::Null
+                && value.ty != *target
+        };
+        if target.kind() == Kind::Ref && left.ty != right.ty && arm(left) && arm(right) {
+            let frame = self.symbols.frame_join(&left.ty, &right.ty, at)?;
+            self.bind_result(done, &frame);
+        } else {
+            self.bind_result(done, target);
+        }
+        Ok(())
+    }
+
+    // Restore an erased reference before unboxing it or widening a primitive.
     fn convert_arm(
         &mut self,
         value: &crate::expression::Operand,

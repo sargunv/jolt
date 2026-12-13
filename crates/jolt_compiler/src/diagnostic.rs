@@ -316,6 +316,7 @@ pub(super) enum Detail {
     RecursiveConstructor,
     CyclicInheritance(String),
     CyclicAnnotation(String),
+    Annotation(AnnotationIssue),
     StaticFromParameterized,
     MissingInnerArguments,
     RawEnclosingType,
@@ -462,6 +463,123 @@ impl fmt::Display for Fragment {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(super) enum AnnotationIssue {
+    DuplicateMember {
+        name: String,
+        owner: String,
+    },
+    MissingMembers {
+        names: Vec<String>,
+        owner: String,
+    },
+    MissingContainer(String),
+    ExplicitContainer(String),
+    InvalidTarget,
+    InvalidTypeTarget {
+        owner: String,
+        order: jolt_syntax::TextSize,
+    },
+    InvalidContainerContext(String),
+    InvalidContainerTarget(String, String),
+    InvalidRepeated(String),
+    NoValue(String),
+    WrongValue {
+        container: String,
+        found: String,
+        owner: String,
+    },
+    NoDefault(String, String),
+    ContainerContract {
+        reason: &'static str,
+        container: String,
+        owner: String,
+    },
+    ContainerRetention {
+        container: String,
+        policy: &'static str,
+        owner: String,
+        required: &'static str,
+    },
+}
+
+impl fmt::Display for AnnotationIssue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DuplicateMember { name, owner } => write!(
+                f,
+                "compiler.err.duplicate.annotation.member.value: {name}, {owner}"
+            ),
+            Self::MissingMembers { names, owner } => {
+                let plural = if names.len() > 1 { ".1" } else { "" };
+                write!(
+                    f,
+                    "compiler.err.annotation.missing.default.value{plural}: {owner}, {}",
+                    names.join(",")
+                )
+            }
+            Self::MissingContainer(owner) => write!(
+                f,
+                "compiler.err.duplicate.annotation.missing.container: {owner}"
+            ),
+            Self::ExplicitContainer(owner) => write!(
+                f,
+                "compiler.err.invalid.repeatable.annotation.repeated.and.container.present: {owner}"
+            ),
+            Self::InvalidTarget => f.write_str("compiler.err.annotation.type.not.applicable"),
+            Self::InvalidTypeTarget { owner, .. } => write!(
+                f,
+                "compiler.err.annotation.type.not.applicable.to.type: {owner}"
+            ),
+            Self::InvalidContainerTarget(container, symbol) => write!(
+                f,
+                "compiler.err.invalid.repeatable.annotation.not.applicable: {container}, {symbol}"
+            ),
+            Self::InvalidRepeated(owner) => write!(
+                f,
+                "compiler.err.duplicate.annotation.invalid.repeated: {owner}"
+            ),
+            Self::NoValue(container) => write!(
+                f,
+                "compiler.err.invalid.repeatable.annotation.no.value: {container}"
+            ),
+            Self::WrongValue {
+                container,
+                found,
+                owner,
+            } => write!(
+                f,
+                "compiler.err.invalid.repeatable.annotation.value.return: {container}, {found}, {owner}[]"
+            ),
+            Self::NoDefault(container, member) => write!(
+                f,
+                "compiler.err.invalid.repeatable.annotation.elem.nondefault: {container}, {member}()"
+            ),
+            Self::ContainerContract {
+                reason,
+                container,
+                owner,
+            } => write!(
+                f,
+                "compiler.err.invalid.repeatable.annotation.{reason}: {container}, {owner}"
+            ),
+            Self::ContainerRetention {
+                container,
+                policy,
+                owner,
+                required,
+            } => write!(
+                f,
+                "compiler.err.invalid.repeatable.annotation.retention: {container}, {policy}, {owner}, {required}"
+            ),
+            Self::InvalidContainerContext(owner) => write!(
+                f,
+                "compiler.err.invalid.repeatable.annotation.not.applicable.in.context: {owner}"
+            ),
+        }
+    }
+}
+
 impl fmt::Display for Detail {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -487,6 +605,7 @@ impl fmt::Display for Detail {
                 write!(f, "argument {} requires {required}", index + 1)
             }
             Self::RecursiveConstructor => f.write_str("compiler.err.recursive.ctor.invocation"),
+            Self::Annotation(issue) => issue.fmt(f),
             Self::CyclicAnnotation(name) => {
                 write!(f, "compiler.err.cyclic.annotation.element: {name}")
             }
