@@ -8,6 +8,19 @@ import java.lang.classfile.TypeAnnotation;
 import java.lang.classfile.attribute.CodeAttribute;
 import java.lang.classfile.attribute.RuntimeInvisibleTypeAnnotationsAttribute;
 import java.lang.classfile.attribute.RuntimeVisibleTypeAnnotationsAttribute;
+import java.lang.classfile.constantpool.ClassEntry;
+import java.lang.classfile.constantpool.ConstantPool;
+import java.lang.classfile.constantpool.DynamicConstantPoolEntry;
+import java.lang.classfile.constantpool.LoadableConstantEntry;
+import java.lang.classfile.constantpool.MemberRefEntry;
+import java.lang.classfile.constantpool.MethodHandleEntry;
+import java.lang.classfile.constantpool.MethodTypeEntry;
+import java.lang.classfile.constantpool.ModuleEntry;
+import java.lang.classfile.constantpool.NameAndTypeEntry;
+import java.lang.classfile.constantpool.PackageEntry;
+import java.lang.classfile.constantpool.PoolEntry;
+import java.lang.classfile.constantpool.StringEntry;
+import java.lang.classfile.constantpool.Utf8Entry;
 import java.lang.classfile.instruction.BranchInstruction;
 import java.lang.classfile.instruction.FieldInstruction;
 import java.lang.classfile.instruction.InvokeDynamicInstruction;
@@ -163,6 +176,47 @@ class ClassDifferences {
             + (i < right.size() ? right.get(i) : "<end>");
     }
 
+    // The tag distinguishes equally named method and interface references.
+    // Keep each clue on one tab-delimited line even for string constants.
+    static String constant(PoolEntry entry) {
+        String text = switch (entry) {
+            case ClassEntry c -> "class " + c.asInternalName();
+            case MemberRefEntry m ->
+                "member " + m.owner().asInternalName() + "." + m.name() + " " + m.type();
+            case NameAndTypeEntry n -> "name/type " + n.name() + " " + n.type();
+            case DynamicConstantPoolEntry d ->
+                "bootstrap #" + d.bootstrapMethodIndex() + " " + constant(d.nameAndType());
+            case MethodHandleEntry h -> "handle " + h.kind() + " #" + h.reference().index();
+            case MethodTypeEntry t -> "method type " + t.descriptor();
+            case ModuleEntry m -> "module " + m.name();
+            case PackageEntry p -> "package " + p.name();
+            case Utf8Entry u -> "utf8 " + u.stringValue();
+            case StringEntry s -> "string " + s.stringValue();
+            case LoadableConstantEntry c -> c.constantValue().toString();
+        };
+        return "tag "
+            + entry.tag()
+            + " "
+            + text.replace("\\", "\\\\")
+                .replace("\n", "\\n")
+                .replace("\r", "\\r")
+                .replace("\t", "\\t");
+    }
+
+    static String poolDifference(ConstantPool left, ConstantPool right) {
+        // Long and double constants occupy two slots.
+        int i = 1;
+        while (i < left.size() || i < right.size()) {
+            String a = i < left.size() ? constant(left.entryByIndex(i)) : "<end>";
+            String b = i < right.size() ? constant(right.entryByIndex(i)) : "<end>";
+            if (!a.equals(b)) {
+                return "constant pool #" + i + " " + a + " -> " + b;
+            }
+            i += left.entryByIndex(i).width();
+        }
+        return null;
+    }
+
     static String hint(Path expected, Path actual) throws IOException {
         var reader = ClassFile.of();
         var expectedClass = reader.parse(expected);
@@ -199,6 +253,7 @@ class ClassDifferences {
                 return "field " + a.fieldName() + " " + delta;
             }
         }
+        String branch = null;
         String fallback = null;
         for (int i = 0; i < left.size(); i++) {
             var a = left.get(i).findAttribute(Attributes.code());
@@ -237,10 +292,21 @@ class ClassDifferences {
             // A pool index can change when a later method introduces a
             // different constant. Prefer a decoded hint when available.
             int pc = Arrays.mismatch(a.get().codeArray(), b.get().codeArray());
-            if (pc >= 0 && fallback == null) {
+            if (pc >= 0 && branch == null) {
                 delta = difference("branch", branches(a.get()), branches(b.get()));
-                fallback = method + (delta != null ? delta : "code byte " + pc);
+                if (delta != null) {
+                    branch = method + delta;
+                } else if (fallback == null) {
+                    fallback = method + "code byte " + pc;
+                }
             }
+        }
+        if (branch != null) {
+            return branch;
+        }
+        delta = poolDifference(expectedClass.constantPool(), actualClass.constantPool());
+        if (delta != null) {
+            return delta;
         }
         return fallback != null ? fallback : "other difference, inspect with javap -v -p";
     }

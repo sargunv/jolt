@@ -49,14 +49,18 @@ method order, invocation targets, exceptions and annotations. The
 and paths across class, field and method signatures, including arrays and
 varargs. The `retype-*` cases check cast placement after erasure, including
 secondary bounds and switch expressions. The `pattern-*` cases check local
-slots, side effects and erased operands. The `sam-*` cases check inferred and
-fixed functional descriptors. `method-reference-*` checks the choice of method
-handle and the code in adapters. `branch-*` checks jump resolution at loop,
-switch and handler boundaries. The position probes distinguish operand starts
-from operator tokens in synthetic calls. The warning cases include inherited
-deprecations, unchecked overrides and ambiguous uses of an array in a varargs
-call. Run the `cast-polluted-*` semantic cases to observe the corresponding
-reads, writes and exceptions on the JVM.
+slots, side effects and erased operands. `interface-object-lookup` checks
+constant pool identity across repeated calls, generic bounds and copies of a
+`finally` block. The semantic oracle also executes that case, the pattern
+lifetime cases, `dependent-sam-results` and `constructor-reference-receivers`.
+The `sam-*` cases check inferred and fixed functional descriptors.
+`method-reference-*` checks the choice of method handle and the code in
+adapters. `branch-*` checks jump resolution at loop, switch and handler
+boundaries. The position probes distinguish operand starts from operator tokens
+in synthetic calls. The warning cases include inherited deprecations, unchecked
+overrides and ambiguous uses of an array in a varargs call. Run the
+`cast-polluted-*` semantic cases to observe the corresponding reads, writes and
+exceptions on the JVM.
 
 CI generates 512 methods per family. A separate CI step downloads the pinned
 SLF4J API sources and checks the complete library with the same byte comparison.
@@ -136,9 +140,11 @@ The tool lists missing and extra classes, and gives the first differing byte and
 a decoded clue for each changed class. It compares method signatures in order,
 opcodes, field and method references, dynamic call descriptors, type checks,
 branch targets, line tables and local slot counts. It also compares type
-annotation locations and paths in classes, fields, methods and code. Other
-differences can require a full `javap -v -p` dump. It exits with 1 on any class
-difference. It does not execute the inputs or compare diagnostics.
+annotation locations and paths in classes, fields, methods and code. When these
+agree, it compares the decoded constant pool entries in order. Each pool hint
+gives the slot, tags and values, with javac on the left. Use `javap -v -p` for
+the full classfile, including the raw reference indices. It exits with 1 on any
+class difference. It does not execute the inputs or compare diagnostics.
 
 Use two report paths to check whether a change loses previously exact results,
 even when the total number of matches goes up.
