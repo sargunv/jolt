@@ -29,7 +29,7 @@
 //! the point in the instruction stream at which it is attached differ.
 use super::{Target, Uses, signature::attach};
 use crate::{Node, Required, Result, body::Body, error, feature, item};
-use jolt_classfile::{Annotations, TypeStep};
+use jolt_classfile::TypeStep;
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
 
@@ -216,9 +216,6 @@ impl<'s, 'p> Body<'s, '_, 'p> {
         owner: Option<&str>,
     ) -> Result<()> {
         let at = expr.syntax();
-        if !self.class.unit.lexical.annotated.contains(&at.id()) {
-            return Ok(());
-        }
         let target = if constructor {
             Target::ConstructorReference
         } else {
@@ -277,16 +274,21 @@ impl<'s, 'p> Body<'s, '_, 'p> {
             Some(target),
         )?;
         if let Some(ty) = parameter.r#type() {
-            let leading = std::mem::take(&mut local.types);
-            uses.visit(ty, target, &mut vec![], leading, &mut local.types)?;
-            uses.array_suffix(parameter.dimensions(), target, &mut local)?;
-            uses.varargs(
-                parameter.varargs_annotations(),
-                parameter.ellipsis().is_some(),
+            let varargs = parameter
+                .ellipsis()
+                .map(|_| uses.explicit(parameter.varargs_annotations(), target))
+                .transpose()?;
+            let mut nested = vec![];
+            uses.signature_type(
+                ty,
                 target,
-                &mut local,
+                parameter.dimensions(),
+                varargs,
+                &mut local.types,
+                &mut nested,
             )?;
             out.append(&mut local.types);
+            out.append(&mut nested);
         }
         Ok(())
     }
@@ -303,16 +305,16 @@ impl<'s, 'p> Body<'s, '_, 'p> {
             return Ok(vec![]);
         }
         let mut uses = self.uses();
-        let leading = uses.list(
+        let mut leading = uses.list(
             mods.map(AstNode::syntax),
             "LOCAL_VARIABLE",
             ty.map(|_| target),
         )?;
         if let Some(ty) = ty {
-            let mut out = Annotations::default();
-            uses.visit(ty, target, &mut vec![], leading.types, &mut out.types)?;
-            uses.array_suffix(dims, target, &mut out)?;
-            return Ok(out.types);
+            let mut nested = vec![];
+            uses.signature_type(ty, target, dims, None, &mut leading.types, &mut nested)?;
+            leading.types.append(&mut nested);
+            return Ok(leading.types);
         }
         Ok(vec![])
     }
@@ -323,12 +325,12 @@ impl<'s, 'p> Body<'s, '_, 'p> {
             return Ok(());
         }
         let mut uses = self.uses();
-        let leading = uses.list(
+        let mut leading = uses.list(
             param.modifiers().map(AstNode::syntax),
             "CATCH",
             Some(Target::Catch(0)),
         )?;
-        let mut annotations = vec![];
+        let mut nested = vec![];
         // The modifier list precedes only the first alternative. The others
         // carry type-use annotations directly, one handler per alternative.
         let types = param.types().and_then(j::CatchTypeList::types).at(at)?;
@@ -337,13 +339,16 @@ impl<'s, 'p> Body<'s, '_, 'p> {
             j::CatchParameterTypes::UnionType(u) => (u.first_type().at(at)?, u.remaining_types()),
             j::CatchParameterTypes::Bogus(_) => return Err(feature(at)),
         };
-        uses.visit(
+        uses.signature_type(
             first,
             Target::Catch(0),
-            &mut vec![],
-            leading.types,
-            &mut annotations,
+            None,
+            None,
+            &mut leading.types,
+            &mut nested,
         )?;
+        leading.types.append(&mut nested);
+        let mut annotations = leading.types;
         for (i, ty) in rest
             .into_iter()
             .flat_map(j::TypeBarList::elements)

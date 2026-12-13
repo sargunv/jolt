@@ -85,6 +85,12 @@ impl Shape {
     /// as for the accessible constructors of a non-generic class.
     pub(super) fn result_bounds(&self, arity: usize, lower: &mut Vec<Ty>) -> Option<()> {
         match self {
+            // Each branch is checked against the same functional type.
+            Self::Alternatives { results, .. } => {
+                for branch in results {
+                    branch.result_bounds(arity, lower)?;
+                }
+            }
             Self::Reference(methods) => {
                 let mut matching = methods.iter().filter(|m| {
                     m.params.len() == arity || m.varargs && arity + 1 >= m.params.len()
@@ -103,7 +109,7 @@ impl Shape {
                     lower.push(ty.clone());
                 }
             }
-            _ => return None,
+            Self::Argument(_) => return None,
         }
         Some(())
     }

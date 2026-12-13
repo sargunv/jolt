@@ -329,8 +329,9 @@ enum Insn {
     Load(Kind, u16),
     Store(Kind, u16),
     Increment(u16, i16),
-    Spill,
-    Restore(Label, Kind),
+    Spill(Option<u16>),
+    Restore(Label),
+    SpillEnd,
     New(String),
     CheckCast(String),
     InstanceOf(String),
@@ -349,6 +350,7 @@ impl Insn {
             Self::Load(_, slot)
             | Self::Store(_, slot)
             | Self::Increment(slot, _)
+            | Self::Spill(Some(slot))
             | Self::Unwind { first: slot, .. } => Some(slot),
             _ => None,
         }
@@ -533,7 +535,7 @@ impl Code {
             }
             for insn in &mut other.insns {
                 match insn {
-                    Insn::Jump(_, label, _) | Insn::Restore(label, _) => rebase(label),
+                    Insn::Jump(_, label, _) | Insn::Restore(label) => rebase(label),
                     Insn::Unwind { scope, resume, .. } => {
                         rebase(scope);
                         rebase(resume);
@@ -602,6 +604,8 @@ impl Code {
                 matches!(
                     i,
                     Insn::Plain(_)
+                        | Insn::Constant(_)
+                        | Insn::Folded(_)
                         | Insn::Invoke(..)
                         | Insn::Load(..)
                         | Insn::Field(..)
@@ -651,9 +655,9 @@ impl Code {
     /// goto can be a loop's back edge, absorbing pending forward jumps.
     /// Code.resolve also compacts a goto to the next instruction. Wait
     /// for result conversions so branches still enter their conversions.
-    fn compact_jumps(&mut self) {
+    fn compact_jumps(&mut self) -> Vec<bool> {
         if self.labels.is_empty() {
-            return;
+            return Vec::new();
         }
         let mut fixed = Vec::new();
         if !self.catches.is_empty() || !self.hints.is_empty() {
@@ -674,6 +678,7 @@ impl Code {
             }
         }
         let mut compact = false;
+        let mut case_breaks = Vec::new();
         let mut boundary = self.insns.len();
         let mut next_pc = self.insns.len();
         for i in (0..self.insns.len()).rev() {
@@ -700,6 +705,12 @@ impl Code {
             {
                 destination
             } else if condition.is_none() && target <= next {
+                if i > 0
+                    && fixed.get(i - 1) == Some(&true)
+                    && matches!(self.insns[i - 1], Insn::Resolve)
+                {
+                    case_breaks.push(i);
+                }
                 // The next pending jump can target this one. Record
                 // compaction before visiting its predecessors.
                 self.insns[i] = Insn::Resolve;
@@ -724,7 +735,7 @@ impl Code {
             self.insns[i] = Insn::Jump(condition, label, timing);
         }
         if !compact {
-            return;
+            return Vec::new();
         }
         let mut offsets = Vec::with_capacity(self.insns.len() + 1);
         let mut next = 0;
@@ -735,7 +746,40 @@ impl Code {
             keep
         });
         offsets.push(next);
+        let retained = self.retained_frames(&case_breaks, &offsets);
         self.relocate(|i| offsets[i]);
+        retained
+    }
+
+    // An empty case can emit a stack map on its break. Code.resolve
+    // removes a lone goto without scheduling a replacement frame.
+    // Another edge entering after the break causes a new frame after
+    // local scopes end. Compare destinations before relocation while
+    // the case label and exit still have distinct instruction indices.
+    fn retained_frames(&self, breaks: &[usize], offsets: &[usize]) -> Vec<bool> {
+        if breaks.is_empty() {
+            return Vec::new();
+        }
+        let mut targets = vec![0; self.insns.len() + 1];
+        let mut record = |label: Label| {
+            if let Some(&Some(pc)) = self.labels.get(label.0) {
+                let target = &mut targets[offsets[pc]];
+                *target = (*target).max(pc);
+            }
+        };
+        for op in &self.insns {
+            match op {
+                Insn::Jump(_, label, _) => record(*label),
+                Insn::Switch(table) => table.targets().for_each(&mut record),
+                _ => (),
+            }
+        }
+        let mut retained = vec![false; targets.len()];
+        for &pc in breaks {
+            let index = offsets[pc];
+            retained[index] = targets[index] == pc;
+        }
+        retained
     }
 
     fn relocate(&mut self, offset: impl Fn(usize) -> usize) {
@@ -761,24 +805,29 @@ impl Code {
         }
     }
 
-    /// Save pending operands across an expression containing exception
-    /// handlers. A handler discards the operand stack, including operands
-    /// owned by the caller of a relocatable fragment. Only the final frame
-    /// pass knows their number, kinds and uninitialized-object identities.
-    #[must_use]
-    pub fn spill_stack(&mut self) -> Label {
-        let start = self.label();
+    /// Reserve space for the pending operands immediately before the
+    /// result slot. The caller's stack is known only after assembling the
+    /// enclosing method, including its other argument expressions.
+    pub fn spill_stack(&mut self, start: Label) {
         self.bind(start);
-        self.insns.push(Insn::Spill);
-        // The number of stores and loads is unknown until frame analysis.
+        self.insns.push(Insn::Spill(None));
         self.has_spills = true;
-        start
     }
 
-    /// Restore saved operands below a value, or directly on a boolean
-    /// branch where the result has already been consumed (`Kind::Void`).
-    pub fn restore_stack(&mut self, start: Label, result: Kind) {
-        self.insns.push(Insn::Restore(start, result));
+    /// Reload the saved operands on a surviving exit, before its result.
+    pub fn restore_stack(&mut self, start: Label) {
+        self.insns.push(Insn::Restore(start));
+    }
+
+    /// End the saved operands' lifetimes after the switch's own locals.
+    pub fn end_spill(&mut self, start: Label, first: u16) {
+        // Result width and slot become known after attribution.
+        let pc = self.position(start);
+        match pc.and_then(|i| self.insns.get_mut(i)) {
+            Some(Insn::Spill(slot @ None)) => *slot = Some(first),
+            _ => self.invalid = true,
+        }
+        self.insns.push(Insn::SpillEnd);
     }
 
     pub fn emit(&mut self, op: Op) {

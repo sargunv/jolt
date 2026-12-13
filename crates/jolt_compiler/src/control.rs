@@ -180,20 +180,19 @@ fn has_handlers(block: Node<'_>) -> bool {
 struct Outcomes {
     sense: bool,
     target: Label,
-    saved: Option<Label>,
     edges: [Option<Vec<Assignment>>; 2],
 }
 
 struct SwitchValue {
     cleanup_depth: usize,
     prefix: Option<Box<Code>>,
+    saved: Option<Label>,
     outcomes: Option<Box<Outcomes>>,
     has_value: bool,
     result: SwitchResult,
     exit: Label,
     scope: usize,
-    // Only an emitted standalone yield needs its own conversion label.
-    values: Vec<(Ty, Option<Label>)>,
+    values: Vec<(Ty, Option<constants::Immediate>)>,
     assigned: Option<Vec<Assignment>>,
 }
 
@@ -223,7 +222,7 @@ struct Handler {
 enum Transfer {
     Return,
     Jump { target: usize, is_continue: bool },
-    Yield(Label),
+    Yield,
     BooleanYield(bool),
 }
 
@@ -395,7 +394,7 @@ impl<'s> Body<'s, '_, '_> {
     fn cleanup_depth(&self, transfer: Transfer, at: Node<'_>) -> Result<usize> {
         Ok(match transfer {
             Transfer::Return => 0,
-            Transfer::Yield(_) | Transfer::BooleanYield(_) => {
+            Transfer::Yield | Transfer::BooleanYield(_) => {
                 self.control.expressions.last().at(at)?.cleanup_depth
             }
             Transfer::Jump { target, .. } => self.control.targets.get(target).at(at)?.cleanup_depth,
@@ -430,7 +429,7 @@ impl<'s> Body<'s, '_, '_> {
                 let outcomes = target.outcomes.as_mut().at(at)?;
                 intersect(&mut outcomes.edges[usize::from(truth)], assigned);
             }
-            Transfer::Yield(_) => {
+            Transfer::Yield => {
                 let target = self.control.expressions.last_mut().at(at)?;
                 intersect(&mut target.assigned, assigned);
             }
@@ -512,8 +511,8 @@ impl<'s> Body<'s, '_, '_> {
             Transfer::BooleanYield(truth) => {
                 let target = self.control.expressions.last().at(at)?;
                 let outcomes = target.outcomes.as_ref().at(at)?;
-                if let Some(saved) = outcomes.saved {
-                    self.code.restore_stack(saved, Kind::Void);
+                if let Some(saved) = target.saved {
+                    self.code.restore_stack(saved);
                 }
                 self.code.goto(if truth == outcomes.sense {
                     outcomes.target
@@ -521,13 +520,15 @@ impl<'s> Body<'s, '_, '_> {
                     target.exit
                 });
             }
-            Transfer::Yield(destination) => {
+            Transfer::Yield => {
+                let target = self.control.expressions.last().at(at)?;
                 // Gen.visitYield reloads the result after unwinding, on
                 // each surviving exit. Conversion zero is that shared load.
-                if self.control.expressions.last().at(at)?.prefix.is_some() {
+                if let Some(saved) = target.saved {
+                    self.code.restore_stack(saved);
                     self.code.defer_conversion(0);
                 }
-                self.code.goto(destination);
+                self.code.goto(target.exit);
             }
             Transfer::Jump {
                 target,
@@ -617,7 +618,6 @@ impl<'s> Body<'s, '_, '_> {
         let mut outcomes = Outcomes {
             sense,
             target,
-            saved: None,
             edges: [None, None],
         };
         self.switch(
@@ -658,13 +658,15 @@ impl<'s> Body<'s, '_, '_> {
             return Ok(false);
         }
         let standalone = matches!(target.result, SwitchResult::Standalone);
-        let ty = match &target.result {
+        let (ty, immediate) = match &target.result {
             SwitchResult::Standalone => {
-                let ty = self.expr(expr)?;
+                let (value, item) = self.deferred_operand(expr, None)?;
+                self.retype(&value, &value.ty, at)?;
+                let ty = value.ty;
                 if ty == Ty::Void {
                     return Err(error(at, "yield requires a value"));
                 }
-                ty
+                (ty, item)
             }
             SwitchResult::Assignment(ty) | SwitchResult::Argument(ty) => {
                 let ty = ty.clone();
@@ -691,25 +693,17 @@ impl<'s> Body<'s, '_, '_> {
                         crate::diagnostic::Conversion::Assignment,
                     )?;
                 }
-                ty
+                (ty, None)
             }
         };
         let target = self.control.expressions.last_mut().at(at)?;
-        let destination = if target.prefix.is_some() {
-            // Convert and save the result here, before leaving the try.
-            // In particular, unboxing may throw into a surrounding catch.
+        if standalone || target.saved.is_some() {
+            // Gen.genExpr coerces immediates before loading them. Keep
+            // the conversion at the yield, including inside a try range.
             self.code.defer_conversion(1 + target.values.len());
-            target.values.push((ty, None));
-            target.exit
-        } else if standalone {
-            // Without protected regions we can do the conversion at exit.
-            let label = self.code.label();
-            target.values.push((ty, Some(label)));
-            label
-        } else {
-            target.exit
-        };
-        self.transfer(Transfer::Yield(destination), self.assigned(), at)?;
+            target.values.push((ty, immediate));
+        }
+        self.transfer(Transfer::Yield, self.assigned(), at)?;
         Ok(false)
     }
 
@@ -724,13 +718,15 @@ impl<'s> Body<'s, '_, '_> {
         let expression = result.is_some();
         let protected = expression && has_handlers(at);
         let switch_slot = self.next_slot;
-        let prefix =
-            (protected && outcomes.is_none()).then(|| Box::new(std::mem::take(&mut self.code)));
+        let prefix = (protected || matches!(result, Some(SwitchResult::Standalone))).then(|| {
+            let region = self.code.scoped_region(switch_slot);
+            Box::new(std::mem::replace(&mut self.code, region))
+        });
+        let saved = protected.then(|| self.code.label());
         let conditional = outcomes.as_ref().map(|edges| {
             Box::new(Outcomes {
                 sense: edges.sense,
                 target: edges.target,
-                saved: protected.then(|| self.code.spill_stack()),
                 edges: [None, None],
             })
         });
@@ -745,7 +741,7 @@ impl<'s> Body<'s, '_, '_> {
         let default = cases.default;
         let mut dispatch = if typed {
             self.code.append(selector_code);
-            Some(self.pattern_dispatch(&selector_ty, cases, &mut entries, at, expression)?)
+            Some(self.pattern_dispatch(&selector_ty, cases, &mut entries, at, expression, saved)?)
         } else {
             let unmatched = (expression && default.is_none()).then(|| self.code.label());
             if unmatched.is_some()
@@ -754,18 +750,14 @@ impl<'s> Body<'s, '_, '_> {
                 return Err(error(at, "non-exhaustive switch"));
             }
             let fallback = default.or(unmatched).unwrap_or(exit);
-            if cases.enum_selector {
-                self.enum_dispatch(
-                    (selector_ty.class_name().at(at)?, selector_code),
-                    &cases,
-                    &entries,
-                    fallback,
-                    at.parent().unwrap_or(at),
-                );
-            } else {
-                self.code.append(selector_code);
-                self.dispatch(&selector_ty, cases, fallback, at)?;
-            }
+            self.dispatch(
+                (&selector_ty, selector_code),
+                cases,
+                &entries,
+                fallback,
+                saved,
+                at,
+            )?;
             if let Some(label) = unmatched {
                 self.unmatched_switch(label);
             }
@@ -775,6 +767,7 @@ impl<'s> Body<'s, '_, '_> {
             self.control.expressions.push(SwitchValue {
                 cleanup_depth: self.control.cleanups.len(),
                 prefix,
+                saved,
                 has_value: false,
                 outcomes: conditional,
                 result,
@@ -810,6 +803,9 @@ impl<'s> Body<'s, '_, '_> {
             }
             let ty = self.finish_switch_value(at, exit, outcomes, result_slot)?;
             self.end_scopes(switch_slot);
+            if let Some(start) = saved {
+                self.code.end_spill(start, result_slot);
+            }
             // Gen.handleSwitch leaves TreeInfo.endPos pending at the join.
             if replaced {
                 self.line(at.parent().at(at)?);
@@ -1048,8 +1044,33 @@ impl<'s> Body<'s, '_, '_> {
         Ok(())
     }
 
-    fn dispatch(&mut self, ty: &Ty, cases: Cases<'s>, default: Label, at: Node<'_>) -> Result<()> {
-        if ty.class_name() == Some("java/lang/String") {
+    fn dispatch(
+        &mut self,
+        (ty, selector): (&Ty, Code),
+        cases: Cases<'s>,
+        entries: &[Arm<'s>],
+        default: Label,
+        saved: Option<Label>,
+        at: Node<'_>,
+    ) -> Result<()> {
+        // String switches first evaluate a hash switch outside the
+        // protected expression. Only the position switch needs a spill.
+        let string = ty.class_name() == Some("java/lang/String");
+        if !string && let Some(start) = saved {
+            self.code.spill_stack(start);
+        }
+        if cases.enum_selector {
+            self.enum_dispatch(
+                (ty.class_name().at(at)?, selector),
+                &cases,
+                entries,
+                default,
+                at.parent().unwrap_or(at),
+            );
+            return Ok(());
+        }
+        self.code.append(selector);
+        if string {
             let names = cases.names;
             if names.is_empty() && cases.default.is_none() {
                 crate::inner::check_qualifier(&mut self.code, None);
@@ -1058,7 +1079,7 @@ impl<'s> Body<'s, '_, '_> {
             }
             let selector = self.temp(&Ty::string(), at)?;
             let position = self.temp(&Ty::Int, at)?;
-            string_dispatch(&mut self.code, selector, position, names, default);
+            string_dispatch(&mut self.code, selector, position, names, default, saved);
             return Ok(());
         }
         ty.unbox(&mut self.code);
@@ -1081,8 +1102,12 @@ impl<'s> Body<'s, '_, '_> {
         });
         // Code.entryPoint fixes the case offset before its statements
         // are generated. Even an empty case separates adjacent breaks.
-        self.code.entry_point();
-        self.code.resolve_pending();
+        // Lower discards switches in constant-dead arms before Gen
+        // visits them, so their labels cannot fix an enclosing jump.
+        if !self.symbols.outer_cache.pruned {
+            self.code.entry_point();
+            self.code.resolve_pending();
+        }
         self.code.bind(arm.label);
         if falls {
             self.merge(before);
@@ -1150,6 +1175,12 @@ impl<'s> Body<'s, '_, '_> {
             }
             live = self.switch_body(entry, expression, exit)?;
             self.locals.drain(start..end);
+        }
+        // TransPatterns.appendBreakIfNeeded also terminates a normally
+        // completing final colon group. Even a break compacted by
+        // Code.resolve can cause Gen to emit the pending case frame.
+        if dispatch.is_some() && !expression && live.completes() {
+            self.code.goto(exit);
         }
         Ok(live)
     }
@@ -1246,45 +1277,42 @@ impl<'s> Body<'s, '_, '_> {
                 ty
             }
         };
-        if value.prefix.is_some() && outcomes.is_none() {
-            // Gen.doHandleSwitchExpression reserves the result before
-            // generating the selector and cases. Standalone switches only
-            // reveal its width after all yields have been attributed.
+        let mut reload = Code::new();
+        if value.saved.is_some() {
+            // Gen.doHandleSwitchExpression reserves a result even for
+            // conditional switches. Standalone switches reveal the width
+            // only after all yields have been attributed.
             let width = 1 + u16::from(ty.wide());
             self.code
                 .insert_local(slot, width)
                 .map_err(|_| error(at, "too many local variables"))?;
-            self.next_slot = self
-                .next_slot
-                .checked_add(width)
-                .ok_or_else(|| error(at, "too many local variables"))?;
+            self.temp(&ty, at)?;
             if let Some(name) = crate::body::verification_type(&ty) {
                 self.code.reference_local(slot, name);
             }
-            let mut reload = Code::new();
             reload.load(ty.kind(), slot);
-            let stores = value.values.into_iter().map(|(from, _)| {
+        }
+        if !value.values.is_empty() {
+            let conversions = value.values.into_iter().map(|(from, item)| {
                 let mut code = Code::new();
-                from.adapt(&ty, &mut code);
-                code.store(ty.kind(), slot);
+                let adapt = item.is_none() || ty.kind() == Kind::Ref;
+                if let Some(item) = item {
+                    item.coerce(&ty).load(&mut code);
+                }
+                if adapt {
+                    from.adapt(&ty, &mut code);
+                }
+                if value.saved.is_some() {
+                    code.store(ty.kind(), slot);
+                }
                 code
             });
             self.code
-                .insert_conversions(std::iter::once(reload).chain(stores));
-        } else {
-            for (from, label) in value.values {
-                let Some(label) = label else { continue };
-                self.code.bind(label);
-                from.adapt(&ty, &mut self.code);
-                self.code.goto(exit);
-            }
+                .insert_conversions(std::iter::once(reload).chain(conversions));
         }
         self.bind_result(exit, &ty);
         if let Some(prefix) = value.prefix {
-            let fragment = std::mem::replace(&mut self.code, *prefix);
-            let saved = self.code.spill_stack();
-            self.code.append(fragment);
-            self.code.restore_stack(saved, ty.kind());
+            self.end_region(*prefix);
         }
         if let Some(outcomes) = outcomes {
             *outcomes = *value.outcomes.at(at)?;
@@ -1498,14 +1526,7 @@ impl<'s> Body<'s, '_, '_> {
         self.distribute(thrown, declared)?;
         // Empty try bodies still require attribution of every catch.
         // Gen omits the handlers, including their locals and annotations.
-        let discarded = (!has_body && !groups.is_empty()).then(|| {
-            let first = self
-                .control
-                .expressions
-                .last()
-                .map_or(0, |s| s.values.len());
-            (self.begin_region(), first)
-        });
+        let discarded = (!has_body && !groups.is_empty()).then(|| self.begin_region());
         let mut handlers: &[Handler] = declared;
         for (catch, count, ty) in groups {
             self.restore(&before);
@@ -1520,15 +1541,8 @@ impl<'s> Body<'s, '_, '_> {
             }
             handlers = rest;
         }
-        if let Some((parent, first)) = discarded {
+        if let Some(parent) = discarded {
             self.code = *parent;
-            // A discarded yield contributes to the switch type but
-            // its branch to the result conversion was never emitted.
-            if let Some(switch) = self.control.expressions.last_mut() {
-                for (_, label) in &mut switch.values[first..] {
-                    *label = None;
-                }
-            }
         }
         let escaping = std::mem::replace(&mut self.control.exceptions, outer).at(at)?;
         let scope = self.control.cleanups.pop().at(at)?;
@@ -1566,7 +1580,7 @@ impl<'s> Body<'s, '_, '_> {
         let limit = self.next_slot;
         let cleanup = self.control.protected.pop().at(at)?;
         self.restore(&cleanup);
-        let template = self.code.finalizer_region(limit);
+        let template = self.code.scoped_region(limit);
         let caller = Box::new(std::mem::replace(&mut self.code, template));
         let completes = self.block(block)?;
         let template = std::mem::replace(&mut self.code, *caller);
@@ -1736,6 +1750,7 @@ pub(super) fn string_dispatch(
     position: u16,
     names: IndexMap<Vec<u16>, (i32, Label)>,
     default: Label,
+    saved: Option<Label>,
 ) {
     code.store(Kind::Ref, selector);
     code.int(-1);
@@ -1785,6 +1800,9 @@ pub(super) fn string_dispatch(
         }
     }
     code.bind(dispatch);
+    if let Some(start) = saved {
+        code.spill_stack(start);
+    }
     code.load(Kind::Int, position);
     code.switch(indices, default);
 }

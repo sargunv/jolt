@@ -20,6 +20,26 @@ struct Bounds {
     inputs: Vec<(usize, usize)>,
 }
 
+impl Choice {
+    fn bind_producers(&mut self, producers: Vec<Producer>, formals: &[Ty], name: String, ty: Ty) {
+        for Producer { index, slot, .. } in producers {
+            if let Ty::Applied(_, args) = &mut self.params[index] {
+                for (i, (arg, formal)) in
+                    args.iter_mut().zip(formals[index].arguments()).enumerate()
+                {
+                    if i == slot || matches!(formal, Ty::Variable(var, _) if var == &name) {
+                        arg.clone_from(&ty);
+                    }
+                }
+            }
+            if let Some(result) = self.results.get_mut(index) {
+                *result = None;
+            }
+        }
+        self.inputs.insert(name, ty);
+    }
+}
+
 impl<'s> Body<'s, '_, '_> {
     /// Resolve shared output variables before emitting invokedynamic.
     /// Implicitly typed SAM inputs stay with the ordered solver.
@@ -32,11 +52,12 @@ impl<'s> Body<'s, '_, '_> {
         target: Option<&Ty>,
         at: Node<'_>,
     ) -> Result<()> {
-        let Some(sig) = choice
-            .generic
-            .as_deref()
-            .filter(|_| expressions.len() > 1 && !choice.spread)
-        else {
+        let alternatives =
+            |e: &E<'_>| matches!(e, E::ConditionalExpression(_) | E::SwitchExpression(_));
+        let Some(sig) = choice.generic.as_deref().filter(|_| {
+            (expressions.len() > 1 || expressions.first().is_some_and(alternatives))
+                && !choice.spread
+        }) else {
             return Ok(());
         };
         let mut equalities = HashMap::new();
@@ -47,6 +68,7 @@ impl<'s> Body<'s, '_, '_> {
         'group: for (name, group) in groups {
             if group.producers.is_empty()
                 || group.ordinary.len() + group.producers.len() + group.projected.len() < 2
+                    && !alternatives(&expressions[group.producers[0].index])
             {
                 continue;
             }
@@ -55,6 +77,14 @@ impl<'s> Body<'s, '_, '_> {
             // Leave dependent SAM inputs with the ordered solver.
             let mut fixed = equalities.remove(&name);
             for &(i, slot) in &group.inputs {
+                // A method reference's parameter supplies an upper bound,
+                // not an equality. The same variable can also be its result.
+                if matches!(expressions[i], E::MethodReferenceExpression(_))
+                    && group.producers.iter().any(|p| p.index == i)
+                    && choice.inputs.contains_key(&name)
+                {
+                    continue;
+                }
                 let E::LambdaExpression(lambda) = expressions[i] else {
                     continue 'group;
                 };
@@ -108,17 +138,13 @@ impl<'s> Body<'s, '_, '_> {
             let Some(ty) = self.solve_lower(lower, fixed, at)? else {
                 continue;
             };
-            for Producer { index, slot, .. } in group.producers {
-                if let Ty::Applied(_, args) = &mut choice.params[index]
-                    && let Some(arg) = args.get_mut(slot)
-                {
-                    arg.clone_from(&ty);
-                }
-                if let Some(result) = choice.results.get_mut(index) {
-                    *result = None;
-                }
+            if !group.inputs.is_empty()
+                && let Some(upper) = choice.inputs.get(&name)
+                && !self.symbols.assignable(&ty, upper, at)?
+            {
+                continue;
             }
-            choice.inputs.insert(name, ty);
+            choice.bind_producers(group.producers, &formals, name, ty);
         }
         Ok(())
     }

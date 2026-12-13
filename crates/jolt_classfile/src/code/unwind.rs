@@ -47,14 +47,14 @@ impl Code {
     /// Start a reusable block. Its local peak is relative to the point
     /// where the caller's live locals end.
     #[must_use]
-    pub fn finalizer_region(&self, first: u16) -> Self {
+    pub fn scoped_region(&self, first: u16) -> Self {
         Self {
             max_locals: first,
             ..self.region()
         }
     }
 
-    fn position(&self, label: Label) -> Option<usize> {
+    pub(super) fn position(&self, label: Label) -> Option<usize> {
         self.labels
             .get(label.0.checked_sub(self.label_base)?)
             .copied()
@@ -68,25 +68,30 @@ impl Code {
         self.store(Kind::Ref, slot);
     }
 
-    /// Assign exceptional copies in bytecode order. A nested handler in a
+    /// Place catch-all and saved operand slots in bytecode order. A nested handler in a
     /// reusable block must see the peak left by *earlier copies* too. At
     /// each store, every previous slot either lies below the first free
     /// slot or has a `LocalEnd`, even for uninitialized or two-slot locals.
     ///
     /// Walk the emitted instructions and hints once. Only the lexical
-    /// nesting of catch-alls (bounded by the compiler) affects slot lookup.
-    pub(super) fn assign_segments(&mut self) -> Result<()> {
-        fn relocate(slot: u16, segments: &[(u16, u16)]) -> Result<u16> {
+    /// nesting of handlers and switches affects slot lookup.
+    pub(super) fn assign_segments(&mut self, spills: &[Vec<Kind>]) -> Result<()> {
+        struct Segment {
+            base: u16,
+            shift: u16,
+            operands: Option<std::ops::Range<u16>>,
+        }
+        fn relocate(slot: u16, segments: &[Segment]) -> Result<u16> {
             let shift = segments
                 .iter()
                 .rev()
-                .find(|&&(base, _)| slot >= base)
-                .map_or(0, |&(_, shift)| shift);
+                .find(|segment| slot >= segment.base)
+                .map_or(0, |segment| segment.shift);
             slot.checked_add(shift)
                 .ok_or_else(|| "too many local variables".into())
         }
 
-        if !self.catches.iter().any(|c| c.exception.is_none()) {
+        if !self.has_spills && !self.catches.iter().any(|c| c.exception.is_none()) {
             return Ok(());
         }
 
@@ -101,21 +106,28 @@ impl Code {
         let mut sites = sites.into_iter().peekable();
         let mut segments = Vec::new();
         let mut peak = 0;
-        let mut hints = self.hints.iter_mut().peekable();
+        let mut hints = std::mem::take(&mut self.hints).into_iter().peekable();
+        self.hints.reserve(hints.len());
         for pc in 0..=self.insns.len() {
             while hints.peek_mut().is_some_and(|h| *h.pc() == pc) {
-                let hint = hints.next().ok_or("missing frame hint")?;
-                match hint {
+                let mut hint = hints.next().ok_or("missing frame hint")?;
+                match &mut hint {
                     FrameHint::Segment(_) => {
                         let Some(Insn::Store(Kind::Ref, first)) = self.insns.get(pc) else {
                             return Err("missing catch-all store".into());
                         };
                         let start = peak.max(relocate(*first, &segments)?);
-                        segments.push((*first, start - first));
+                        segments.push(Segment {
+                            base: *first,
+                            shift: start - first,
+                            operands: None,
+                        });
                     }
                     FrameHint::Local(_, slot, _) => *slot = relocate(*slot, &segments)?,
                     FrameHint::LocalEnd(_, slot) => {
-                        let last = segments.last().is_some_and(|&(base, _)| base == *slot);
+                        let last = segments
+                            .last()
+                            .is_some_and(|s| s.base == *slot && s.operands.is_none());
                         *slot = relocate(*slot, &segments)?;
                         peak = peak.max(slot.checked_add(1).ok_or("too many local variables")?);
                         if last {
@@ -124,18 +136,46 @@ impl Code {
                     }
                     FrameHint::Entry(_) | FrameHint::Accessor(_) | FrameHint::Operand(..) => (),
                 }
+                self.hints.push(hint);
             }
             while let Some((_, slot)) = sites.next_if(|&(i, _)| i == pc) {
                 *slot = relocate(*slot, &segments)?;
             }
-            if !segments.is_empty()
-                && let Some(slot) = self.insns.get_mut(pc).and_then(Insn::local_slot)
-            {
-                *slot = relocate(*slot, &segments)?;
+            match self.insns.get_mut(pc) {
+                Some(Insn::Spill(Some(first))) => {
+                    let base = *first;
+                    *first = relocate(base, &segments)?;
+                    let mut end = *first;
+                    for kind in spills.get(pc).into_iter().flatten() {
+                        end = end
+                            .checked_add(kind.width())
+                            .ok_or("too many spill slots")?;
+                    }
+                    peak = peak.max(end);
+                    segments.push(Segment {
+                        base,
+                        shift: end - base,
+                        operands: Some(*first..end),
+                    });
+                }
+                Some(Insn::SpillEnd) => {
+                    let slots = segments
+                        .pop()
+                        .and_then(|s| s.operands)
+                        .ok_or("unmatched spill end")?;
+                    self.hints
+                        .extend(slots.map(|slot| FrameHint::LocalEnd(pc, slot)));
+                }
+                Some(op) if !segments.is_empty() => {
+                    if let Some(slot) = op.local_slot() {
+                        *slot = relocate(*slot, &segments)?;
+                    }
+                }
+                _ => (),
             }
         }
-        if !segments.is_empty() {
-            return Err("unterminated catch-all segment".into());
+        if !segments.is_empty() || hints.next().is_some() {
+            return Err("unterminated local segment".into());
         }
         self.reserve_locals(peak);
         Ok(())

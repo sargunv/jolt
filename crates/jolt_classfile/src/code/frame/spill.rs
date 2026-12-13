@@ -25,142 +25,104 @@
 // Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
 // See licenses/openjdk for source files and additional notices.
 
-//! Spill a stack prefix to private locals around a protected expression.
-//! The same expansion drives the verifier and the bytecode writer.
+//! Gen.doHandleSwitchExpression saves pending operands from top to
+//! bottom. Compute their kinds on the complete method, then expand to
+//! ordinary instructions before branch sizing and stack map generation.
 
-use std::collections::{HashMap, hash_map::Entry};
+use super::{Code, Flow, Frame, Insn, Kind, Result, Ty};
 
-use super::{Code, Flow, Frame, Insn, Kind, Result};
+#[derive(Default)]
+pub(super) struct Spills<'a>(Vec<Vec<Ty<'a>>>);
 
-pub(super) struct Spills {
-    next: usize,
-    saved: HashMap<usize, Saved>,
-}
-
-struct Saved {
-    operands: Vec<(Kind, u16)>,
-    result: u16,
-}
-
-impl Spills {
-    fn new(code: &Code, parameters: usize) -> Self {
-        let mut next = parameters;
-        for insn in &code.insns {
-            match insn {
-                Insn::Load(kind, slot) | Insn::Store(kind, slot) => {
-                    let wide = matches!(kind, Kind::Long | Kind::Double);
-                    next = next.max(usize::from(*slot) + 1 + usize::from(wide));
+impl<'a> Spills<'a> {
+    pub(super) fn step(&mut self, code: &Code, pc: usize, state: &mut Frame<'a>) -> Result<()> {
+        match code.insns[pc] {
+            Insn::Spill(_) => {
+                if self.0.len() <= pc {
+                    self.0.resize_with(pc + 1, Vec::new);
                 }
-                Insn::Increment(slot, _) => next = next.max(usize::from(*slot) + 1),
-                _ => (),
+                self.0[pc] = std::mem::take(&mut state.stack);
+                state.depth = 0;
             }
-        }
-        Self {
-            next,
-            saved: HashMap::new(),
-        }
-    }
-
-    fn reserve(&mut self, pc: usize, state: &Frame<'_>) -> Result<()> {
-        if let Entry::Vacant(entry) = self.saved.entry(pc) {
-            let mut operands = Vec::with_capacity(state.stack.len());
-            for ty in &state.stack {
-                let slot = u16::try_from(self.next).map_err(|_| "too many spill slots")?;
-                operands.push((ty.kind(), slot));
-                self.next += ty.slots();
+            Insn::Restore(label) => {
+                if !state.stack.is_empty() {
+                    return Err("protected expression must reload onto an empty stack".into());
+                }
+                for &ty in self
+                    .0
+                    .get(code.target(label)?)
+                    .ok_or("missing stack spill")?
+                {
+                    state.push(ty);
+                }
             }
-            let result = u16::try_from(self.next).map_err(|_| "too many spill slots")?;
-            if !operands.is_empty() {
-                self.next += 2; // Reserve space even for a long or double result.
-            }
-            entry.insert(Saved { operands, result });
+            _ => return Err("invalid spill marker".into()),
         }
         Ok(())
     }
 }
 
 impl Flow<'_> {
-    pub(super) fn spill(
-        &mut self,
-        code: &Code,
-        pc: usize,
-        state: &mut Frame<'_>,
-        starts: &mut [bool],
-    ) -> Result<()> {
-        if matches!(code.insns[pc], Insn::Spill) {
-            self.spills
-                .get_or_insert_with(|| {
-                    Box::new(Spills::new(
-                        code,
-                        self.max_locals.max(self.local_types.len()),
-                    ))
-                })
-                .reserve(pc, state)?;
-        } else if let Insn::Restore(_, kind) = code.insns[pc]
-            && !matches!((state.stack.as_slice(), kind), ([], Kind::Void))
-            && !matches!(state.stack.as_slice(), [result] if result.kind() == kind)
-        {
-            return Err(
-                "protected expression must produce one operand of the expected kind".into(),
-            );
-        }
-        let mut emitted = false;
-        self.expand(code, pc, |op| {
-            emitted = true;
+    pub(in crate::code) fn spill_kinds(self) -> Vec<Vec<Kind>> {
+        self.spills.map_or_else(Vec::new, |spills| {
+            spills
+                .0
+                .into_iter()
+                .map(|stack| stack.into_iter().rev().map(Ty::kind).collect())
+                .collect()
+        })
+    }
+}
+
+impl Code {
+    pub(in crate::code) fn expand_spills(&mut self, spills: &[Vec<Kind>]) -> Result<()> {
+        let mut offsets = Vec::with_capacity(self.insns.len() + 1);
+        let original = std::mem::take(&mut self.insns);
+        self.insns.reserve(original.len());
+        for (pc, op) in original.into_iter().enumerate() {
+            offsets.push(self.insns.len());
             match op {
-                Insn::Load(kind, slot) => state.push(state.load(slot, kind)?),
-                Insn::Store(kind, slot) => {
-                    let value = state.pop(kind)?;
-                    state.store(usize::from(slot), value, pc);
+                Insn::Spill(None) => return Err("unclosed spill".into()),
+                Insn::Spill(Some(mut slot)) => {
+                    for &kind in spills.get(pc).into_iter().flatten() {
+                        self.store(kind, slot);
+                        slot = slot
+                            .checked_add(kind.width())
+                            .ok_or("too many spill slots")?;
+                    }
                 }
-                _ => return Err("invalid spill instruction".into()),
+                Insn::Restore(label) => {
+                    let start = self
+                        .labels
+                        .get(label.0)
+                        .copied()
+                        .flatten()
+                        .ok_or("missing stack spill")?;
+                    let count = spills.get(start).map_or(0, Vec::len);
+                    let first = *offsets.get(start).ok_or("invalid stack spill")?;
+                    for i in (first..first + count).rev() {
+                        let Some(&Insn::Store(kind, slot)) = self.insns.get(i) else {
+                            return Err("missing stack store".into());
+                        };
+                        self.load(kind, slot);
+                    }
+                }
+                Insn::SpillEnd => (),
+                _ => self.insns.push(op),
             }
-            Ok(())
-        })?;
-        self.live[pc] = emitted;
-        self.wide_spills |= emitted;
-        // A zero-width spill shares its frame with the next instruction.
-        // Keep that entry through resolution.
-        if !emitted && let Some(next) = starts.get_mut(pc + 1) {
-            *next = true;
+            if self.insns.len() > usize::from(u16::MAX) {
+                return Err("too many instructions".into());
+            }
         }
+        offsets.push(self.insns.len());
+        self.relocate(|pc| offsets[pc]);
+        self.has_spills = false;
         Ok(())
     }
+}
 
-    pub(in crate::code) fn expand(
-        &self,
-        code: &Code,
-        pc: usize,
-        mut emit: impl FnMut(Insn) -> Result<()>,
-    ) -> Result<()> {
-        let (start, result) = match code.insns[pc] {
-            Insn::Spill => (pc, None),
-            Insn::Restore(label, kind) => (code.target(label)?, Some(kind)),
-            _ => return Err("invalid spill marker".into()),
-        };
-        let saved = self
-            .spills
-            .as_ref()
-            .and_then(|s| s.saved.get(&start))
-            .ok_or("missing stack spill")?;
-        if saved.operands.is_empty() {
-            return Ok(());
-        }
-        if let Some(kind) = result {
-            if kind != Kind::Void {
-                emit(Insn::Store(kind, saved.result))?;
-            }
-            for &(kind, slot) in &saved.operands {
-                emit(Insn::Load(kind, slot))?;
-            }
-            if kind != Kind::Void {
-                emit(Insn::Load(kind, saved.result))?;
-            }
-        } else {
-            for &(kind, slot) in saved.operands.iter().rev() {
-                emit(Insn::Store(kind, slot))?;
-            }
-        }
-        Ok(())
+impl Kind {
+    pub(in crate::code) fn width(self) -> u16 {
+        1 + u16::from(matches!(self, Self::Long | Self::Double))
     }
 }

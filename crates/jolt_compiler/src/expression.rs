@@ -343,13 +343,15 @@ impl<'s> Body<'s, '_, '_> {
         }))
     }
 
-    pub(super) fn retype(&mut self, value: &Operand, target: &Ty, at: Node<'_>) -> Result<()> {
+    /// Returns whether the coercion emitted a checkcast.
+    pub(super) fn retype(&mut self, value: &Operand, target: &Ty, at: Node<'_>) -> Result<bool> {
         if let Some(erased) = &value.erased
             && let Some(name) = self.coercion(&value.ty, &erased.ty, target, at)?
         {
             erased.checkcast(&mut self.code, &name);
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Lower an expression already determined not to be an immediate.
@@ -656,8 +658,10 @@ impl<'s> Body<'s, '_, '_> {
             explicit: &explicit,
             ..Inference::default()
         };
-        self.annotate_new(o, ty, name)?;
+        // Annotate.TypeAnnotate.visitNewClass scans the constructor's
+        // explicit arguments before the type being instantiated.
         self.annotate_invocation(o.constructor_type_arguments())?;
+        self.annotate_new(o, ty, name)?;
         if let Some(body) = o.body() {
             return self.anonymous(o, body, &allocated, site, qualifier);
         }
@@ -886,7 +890,13 @@ impl<'s> Body<'s, '_, '_> {
 
     /// Postfix chains have no parser depth limit. Collect their selectors
     /// once, then evaluate the receiver and arguments in source order.
-    pub(super) fn receiver(&mut self, mut expr: j::Expression<'s>) -> Result<Receiver> {
+    pub(super) fn receiver(&mut self, expr: j::Expression<'s>) -> Result<Receiver> {
+        Ok(self.call_receiver(expr)?.0)
+    }
+
+    /// A method descriptor can return a more precise type than the
+    /// receiver's first bound. Preserve it until the next selection.
+    fn call_receiver(&mut self, mut expr: j::Expression<'s>) -> Result<(Receiver, Option<Ty>)> {
         use j::Expression as E;
         let mut chain = Vec::new();
         loop {
@@ -914,7 +924,9 @@ impl<'s> Body<'s, '_, '_> {
             };
         }
         let mut receiver = self.receiver_head(expr, &mut chain)?;
+        let mut stack_type = None;
         for step in chain.into_iter().rev() {
+            let previous = stack_type.take();
             receiver = Receiver::Value(match step {
                 Selector::Field(f) => {
                     let at = f.syntax();
@@ -929,14 +941,17 @@ impl<'s> Body<'s, '_, '_> {
                         .unit
                         .text(q.name().at(at)?.element().first_token().at(at)?);
                     let value = self.method_call(
-                        &receiver,
+                        (&receiver, previous.as_ref()),
                         name,
                         q.arguments(),
                         q.type_arguments(),
                         None,
                         at,
                     )?;
-                    self.retype(&value, &value.ty, at)?;
+                    if !self.retype(&value, &value.ty, at)? && matches!(value.ty, Ty::Variable(..))
+                    {
+                        stack_type = value.erased.map(|erased| erased.ty);
+                    }
                     value.ty
                 }
                 Selector::Index(a) => {
@@ -948,7 +963,7 @@ impl<'s> Body<'s, '_, '_> {
                 }
             });
         }
-        Ok(receiver)
+        Ok((receiver, stack_type))
     }
 
     fn receiver_head(
@@ -1905,14 +1920,14 @@ impl<'s> Body<'s, '_, '_> {
         target: impl FnOnce(&mut Self, &Receiver) -> Result<Option<T>>,
     ) -> Result<Operand> {
         self.annotate_invocation(call.type_arguments())?;
-        let receiver = self.receiver(call.receiver().at(at)?)?;
+        let (receiver, stack_type) = self.call_receiver(call.receiver().at(at)?)?;
         let target = target(self, &receiver)?;
         let name = self
             .class
             .unit
             .text(call.name().at(at)?.element().first_token().at(at)?);
         self.method_call(
-            &receiver,
+            (&receiver, stack_type.as_ref()),
             name,
             call.arguments(),
             call.type_arguments(),
@@ -1941,7 +1956,7 @@ impl<'s> Body<'s, '_, '_> {
                     self.symbols
                         .lexical_method(self.class.unit, &self.class.name, name, at)?;
                 self.method_call(
-                    &receiver,
+                    (&receiver, None),
                     name,
                     u.arguments(),
                     u.type_arguments(),
@@ -2016,7 +2031,7 @@ impl<'s> Body<'s, '_, '_> {
 
     fn method_call(
         &mut self,
-        receiver: &Receiver,
+        (receiver, stack_type): (&Receiver, Option<&Ty>),
         name: &str,
         args: Option<j::ArgumentList<'s>>,
         explicit: Option<j::TypeArgumentList<'s>>,
@@ -2117,7 +2132,9 @@ impl<'s> Body<'s, '_, '_> {
             self.symbols
                 .check_type_access(self.class.unit, &resolved.0.owner, at)?;
             declaring = resolved.0.owner.clone();
-            self.code.checkcast(&declaring);
+            if stack_type.is_none_or(|ty| ty.class_name() != Some(&declaring)) {
+                self.code.checkcast(&declaring);
+            }
             MethodLookup::Type(&declaring)
         } else {
             lookup

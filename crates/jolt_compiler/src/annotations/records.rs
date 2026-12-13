@@ -1,3 +1,30 @@
+/*
+ * Copyright (c) 2009, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! JLS §§8.10.1, 8.10.3–4. A component is one source use at up to
 //! four declaration sites. Resolve values, repeatable containers and
 //! type paths once. Explicit methods retain their own annotations.
@@ -18,6 +45,7 @@ pub(super) struct Component {
     declared: Annotations,
     accessor: Annotations,
     parameter: Annotations,
+    modifiers: usize,
 }
 
 pub(super) struct Generated<'a> {
@@ -113,20 +141,23 @@ impl<'s> Uses<'_, 's, '_> {
                 Some(Target::Field),
                 Some(&mut generated),
             )?;
-            let leading = std::mem::take(&mut declared.types);
-            self.visit(
+            let mut leading = std::mem::take(&mut declared.types);
+            let modifiers = leading.len();
+            let varargs = component
+                .ellipsis()
+                .map(|_| self.explicit(component.varargs_annotations(), Target::Field))
+                .transpose()?;
+            self.signature_type(
                 component.r#type().at(at)?,
                 Target::Field,
-                &mut vec![],
-                leading,
+                None,
+                varargs,
+                &mut leading,
                 &mut declared.types,
             )?;
-            self.varargs(
-                component.varargs_annotations(),
-                component.ellipsis().is_some(),
-                Target::Field,
-                &mut declared,
-            )?;
+            // The component, field and accessor carry the embedded
+            // annotations first, then the separated modifiers.
+            declared.types.append(&mut leading);
             generated.field.types.clone_from(&declared.types);
             for (target, out) in [
                 (Target::Return, generated.accessor),
@@ -147,6 +178,7 @@ impl<'s> Uses<'_, 's, '_> {
                     declared,
                     accessor,
                     parameter,
+                    modifiers,
                 },
             );
         }
@@ -175,18 +207,24 @@ impl Metadata<'_> {
             return;
         }
         if m.member.name == "<init>" {
+            // As in method_signature, the parameter modifiers reach
+            // the constructor before any parameter's embedded types.
+            let mut nested = vec![];
             for (i, (name, _, _)) in m.params.iter().enumerate() {
                 let Some(component) = self.components.get(unit.text(*name)) else {
                     continue;
                 };
                 let mut parameter = component.parameter.clone();
-                out.annotations.types.append(&mut parameter.types);
+                let start = parameter.types.len() - component.modifiers;
+                out.annotations.types.extend(parameter.types.drain(start..));
+                nested.append(&mut parameter.types);
                 if !parameter.visible.is_empty() || !parameter.invisible.is_empty() {
                     out.parameters
                         .resize_with(m.params.len(), Annotations::default);
                     out.parameters[i] = parameter;
                 }
             }
+            out.annotations.types.append(&mut nested);
         } else if m.member.access & access::FINAL == 0
             && let Some(component) = self.components.get(m.member.name.as_str())
         {

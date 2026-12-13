@@ -376,7 +376,7 @@ impl Serialization {
             labels.insert(name.encode_utf16().collect(), (index, label));
             cases.push((label, sites));
         }
-        crate::control::string_dispatch(&mut code, 1, 2, labels, invalid);
+        crate::control::string_dispatch(&mut code, 1, 2, labels, invalid, None);
         for (label, sites) in cases {
             code.entry_point();
             code.resolve_pending();

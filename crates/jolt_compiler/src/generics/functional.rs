@@ -133,6 +133,67 @@ pub(crate) struct FunctionalContext<'a> {
     pub formal: Option<&'a Ty>,
     /// Index of the result argument fixed by the time we lower this operand.
     pub result: Option<usize>,
+    throws: &'a [Ty],
+}
+
+impl FunctionalContext<'_> {
+    /// An invariant result in `Function<T, Supplier<T>>` can fix an
+    /// implicitly typed input. Apply the equality to this operand before
+    /// emitting either descriptor. A written parameter is already fixed.
+    pub(crate) fn refine_inputs(
+        self,
+        lambda: j::LambdaExpression<'_>,
+        target: &Ty,
+        actual: &mut Ty,
+    ) -> bool {
+        let (Some(formal), Ty::Applied(_, args)) = (self.formal, actual) else {
+            return false;
+        };
+        let Some(index) = target
+            .arguments()
+            .iter()
+            .position(|arg| matches!(arg, Ty::Extends(upper) if upper.has_open_argument()))
+        else {
+            return false;
+        };
+        let (Some(Ty::Applied(owner, nested)), Some(Ty::Applied(result, values))) =
+            (formal.arguments().get(index), args.get(index))
+        else {
+            return false;
+        };
+        let ([variable @ Ty::Variable(_, bound)], [value]) = (nested.as_slice(), values.as_slice())
+        else {
+            return false;
+        };
+        if owner != result
+            || !lambda
+                .parameters()
+                .is_some_and(|ps| ps.elements().filter_map(item).all(|p| p.r#type().is_none()))
+        {
+            return false;
+        }
+        let value = value.clone();
+        let mut changed = false;
+        for (arg, pattern) in args.iter_mut().zip(formal.arguments()) {
+            if pattern == variable && matches!(arg, Ty::Class(name) if name == bound) {
+                arg.clone_from(&value);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// A supplier of E can determine the enclosing invocation's throws E,
+    /// even though the supplier itself declares no exceptions.
+    pub(crate) fn throws_result(self) -> bool {
+        let Some(slot) = self.result.and_then(|i| self.formal?.arguments().get(i)) else {
+            return false;
+        };
+        self.throws.contains(match slot {
+            Ty::Extends(bound) => bound.as_ref(),
+            ty => ty,
+        })
+    }
 }
 
 /// Keep the selected overload fixed. A lambda result can still constrain
@@ -142,6 +203,7 @@ pub(crate) struct FunctionalTargets {
     params: Vec<Ty>,
     results: Vec<Option<usize>>,
     formals: Vec<Ty>,
+    throws: Vec<Ty>,
     /// Inferred value and the operand that supplied it. Keep the latter
     /// to distinguish a result target from a later operand's equality.
     bindings: HashMap<String, (Ty, usize)>,
@@ -150,6 +212,7 @@ pub(crate) struct FunctionalTargets {
 impl FunctionalTargets {
     pub(crate) fn new(params: Vec<Ty>, sig: Option<String>, results: Vec<Option<usize>>) -> Self {
         let mut formals = vec![];
+        let mut throws = vec![];
         // A lone direct producer needs no propagation table. An exception
         // bound needs its formal to distinguish an inferred throws variable
         // from a wildcard written in the declaration.
@@ -167,11 +230,15 @@ impl FunctionalTargets {
                 && reader.eat('(')
             {
                 reader.open_variables(&vars, |_| true);
-                while !reader.eat(')') {
-                    let Some(formal) = reader.read(None, 0) else {
-                        break;
-                    };
-                    formals.push(formal);
+                if let Some(inputs) = reader.inputs(ReadMode::Infer) {
+                    formals = inputs;
+                    if !results.is_empty() && reader.read(None, 0).is_some() {
+                        while reader.eat('^') {
+                            if let Some(var @ Ty::Variable(..)) = reader.read(None, 0) {
+                                throws.push(var);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -179,6 +246,7 @@ impl FunctionalTargets {
             params,
             results,
             formals,
+            throws,
             bindings: HashMap::new(),
         }
     }
@@ -191,6 +259,7 @@ impl FunctionalTargets {
             FunctionalContext {
                 formal: self.formals.get(i),
                 result: self.results.get(i).copied().flatten(),
+                throws: &self.throws,
             },
         )
     }
@@ -220,11 +289,10 @@ impl FunctionalTargets {
         }
     }
 
-    pub(crate) fn refine(&mut self, i: usize, arg: j::Expression<'_>, actual: &mut Ty) {
+    pub(crate) fn refine(&mut self, i: usize, actual: &Ty) {
         let Some(formal) = self.formals.get(i) else {
             return;
         };
-        let mut correlated = false;
         for ((pattern, original), value) in formal
             .arguments()
             .iter()
@@ -246,22 +314,11 @@ impl FunctionalTargets {
                             self.bindings
                                 .entry(name.clone())
                                 .or_insert_with(|| (val.clone(), i));
-                            correlated = true;
                         }
                     }
                 }
                 _ => (),
             }
-        }
-        // An invariant result can also fix the implicitly typed input of
-        // Function<T, Supplier<T>>. A written parameter is an equality.
-        if correlated
-            && let j::Expression::LambdaExpression(lambda) = arg
-            && lambda
-                .parameters()
-                .is_some_and(|ps| ps.elements().filter_map(item).all(|p| p.r#type().is_none()))
-        {
-            self.apply(i, actual);
         }
     }
 }
@@ -459,6 +516,7 @@ impl Symbols<'_> {
             && let Some(var) = name.strip_prefix("#inv:")
             && (site.functional == FunctionalOperand::Reference
                 || bound == "java/lang/Object"
+                || nested_result.exception_bound()
                 || result == nested_result && shared(var))
             && args.iter().filter(|arg| *arg == result).count() == 1
         {

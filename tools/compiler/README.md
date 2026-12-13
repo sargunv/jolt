@@ -96,25 +96,32 @@ CI generates 512 methods per family. A separate CI step downloads the pinned
 SLF4J API sources and checks the complete library with the same byte comparison.
 The default suite also checks expression recovery, type annotations on generic
 calls and nested locals, lambda numbering across initializers and constructors,
-and synthetic accessors for protected members. The 14 `serialization-*` cases
-check synthetic names, bootstrap arguments, deserialization dispatch and
-diagnostics. The semantic oracle independently runs the round trips and checks
-invalid streams. `pattern-generated` combines 128 patterns of control flow in
-three-branch ladders. The shared execution cases also cover nested finalizers,
-boxed updates, captured bindings, constructor positions and inference from
-several arguments. `extended` combines `parity()` with four rejected calls
-involving shared result variables and a constant-local pattern that fails
-verification with javac. `core` combines handwritten cases with seeded integer
-arithmetic, mixed numeric and lexical binding generators. `local` and `all` use
-the semantic suite selections below. `all` also includes the extended parity
-cases. `langtools-compile`, `langtools-main` and `langtools-multi` use the
-[OpenJDK source selectors](langtools.md) separately and record every excluded
-path and reason. For these three selections the runner compares every selected
-compilation against isolated javac. It also checks whether isolated javac agrees
-with the upstream expectation, including the first error's file, line, column
-and key. The `isolated_disagreement` count and each affected `case.json` record
-discrepancies separately. A match on an isolated input establishes only that
-both compilers produced the same results under these options.
+and synthetic accessors for protected members. The `type-annotation-traversal`
+case numbers type uses to expose ordering across constructors, references and
+local declarations. The `infer-supplier-*` cases compare lambda descriptors and
+diagnostics for inferred exception types. The successful `flow-protected-*`
+cases and `switch-spill-slots` check operand saves, result conversions and stack
+maps across handlers, including nested switches and constructor calls.
+
+The 14 `serialization-*` cases check synthetic names, bootstrap arguments,
+deserialization dispatch and diagnostics. The semantic oracle independently runs
+the round trips and checks invalid streams. `pattern-generated` combines 128
+patterns of control flow in three-branch ladders. The shared execution cases
+also cover nested finalizers, boxed updates, captured bindings, constructor
+positions and inference from several arguments. `extended` combines `parity()`
+with four rejected calls involving shared result variables and a constant-local
+pattern that fails verification with javac. `core` combines handwritten cases
+with seeded integer arithmetic, mixed numeric and lexical binding generators.
+`local` and `all` use the semantic suite selections below. `all` also includes
+the extended parity cases. `langtools-compile`, `langtools-main` and
+`langtools-multi` use the [OpenJDK source selectors](langtools.md) separately
+and record every excluded path and reason. For these three selections the runner
+compares every selected compilation against isolated javac. It also checks
+whether isolated javac agrees with the upstream expectation, including the first
+error's file, line, column and key. The `isolated_disagreement` count and each
+affected `case.json` record discrepancies separately. A match on an isolated
+input establishes only that both compilers produced the same results under these
+options.
 
 The separate `clients` suite selects [local clients](clients/) by library name
 or glob. Two fresh javac builds of each pinned library must match. Both

@@ -225,6 +225,7 @@ struct State {
 
 #[derive(Default)]
 struct Table {
+    saved: Option<Label>,
     arguments: Vec<BootstrapArg>,
     keys: Vec<(i32, Label)>,
     default: Option<Label>,
@@ -282,8 +283,10 @@ impl<'s> Body<'s, '_, '_> {
         entries: &mut [Arm<'s>],
         at: Node<'_>,
         expression: bool,
+        saved: Option<Label>,
     ) -> Result<Dispatch<'a>> {
         let mut table = Table {
+            saved,
             default: cases.default,
             ..Default::default()
         };
@@ -388,6 +391,9 @@ impl<'s> Body<'s, '_, '_> {
         }
         self.code.int(0);
         self.code.store(Kind::Int, index);
+        if let Some(start) = table.saved {
+            self.code.spill_stack(start);
+        }
         let top = self.code.label();
         self.code.bind(top);
         self.code.entry_point();

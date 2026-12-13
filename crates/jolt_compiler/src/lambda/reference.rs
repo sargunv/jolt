@@ -256,9 +256,13 @@ impl<'s> Body<'s, '_, '_> {
         let explicit =
             self.symbols
                 .invocation_types(self.class.unit, expr.target_type_arguments(), at)?;
-        // javac records the start of receiver evaluation, before the
-        // null check of a bound method reference.
-        self.annotate_invocation(expr.target_type_arguments())?;
+        // TreeScanner.visitReference visits the annotated receiver type
+        // before the explicit arguments. Bound receivers instead need the
+        // offset at the start of evaluation, before their null check.
+        let annotated_type = self.class.unit.lexical.annotated.contains(&at.id());
+        if !annotated_type {
+            self.annotate_invocation(expr.target_type_arguments())?;
+        }
         let (mut ty, mut binding) = self.reference_receiver(expr, new)?;
         let constant = if binding == Binding::Bound {
             let value = j::Expression::cast(expr.receiver().at(at)?.syntax()).at(at)?;
@@ -266,15 +270,15 @@ impl<'s> Body<'s, '_, '_> {
         } else {
             None
         };
-        self.annotate_reference(
-            expr,
-            new,
-            if binding == Binding::Type {
+        if annotated_type {
+            let owner = if binding == Binding::Type {
                 ty.class_name()
             } else {
                 None
-            },
-        )?;
+            };
+            self.annotate_reference(expr, new, owner)?;
+            self.annotate_invocation(expr.target_type_arguments())?;
+        }
         self.reference_bounds(&mut ty, &mut binding, &sam, name, at)?;
         let reference = if let Ty::Array(component) = &ty
             && (new || name == "clone")

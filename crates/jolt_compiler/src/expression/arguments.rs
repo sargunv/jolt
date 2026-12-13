@@ -460,8 +460,8 @@ impl<'s> Body<'s, '_, '_> {
             return Ok((target, false));
         }
         match self.functional_argument(arg, target, context, selection.recovered) {
-            Ok((mut actual, raw)) => {
-                selected.refine(index, arg, &mut actual);
+            Ok((actual, raw)) => {
+                selected.refine(index, &actual);
                 Ok((actual, raw))
             }
             Err(failure) => {

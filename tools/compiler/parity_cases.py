@@ -3,7 +3,8 @@
 from itertools import product
 
 from cases import ROOT, Case, lower_bound_case, lowering
-from flow_cases import projections
+from flow_cases import projections, protected_switches
+from generic_cases import supplier_exception_cases
 from integration_cases import bounded_record_patterns
 from serialization_cases import serialization_cases
 
@@ -3963,6 +3964,83 @@ class Entry extends Parent<String> { @Override void f(List y) {} }""",
 
 
 def parity(*, include_shared=True):
+    yield Case(
+        "type-annotation-traversal",
+        {
+            "Annotations.java": """import java.lang.annotation.*;
+import java.util.function.*;
+import java.util.List;
+@Target(ElementType.TYPE_USE) @interface P {int value();}
+class Annotations {
+    <T> Annotations(T arg){}
+    static <T> String make(){return "ok";}
+    static Object newInstance(){
+      return new <@P(1) String> @P(2) Annotations("ok");
+    }
+    static void refs(String s) {
+       Supplier<String> unbound = @P(3) Annotations::<@P(4) String>make;
+       Supplier<String> bound = s::<@P(5) String>toString;
+       Function<String,Annotations> ctor = @P(6) Annotations::<@P(7) String>new;
+    }
+    static void locals(){
+       @P(8) String @P(9) [] names = new String[1];
+       @P(10) String names2 @P(11) [] = new String[2];
+       @P(12) List<@P(13) Integer> nums = List.of(1);
+       System.out.println(names.length+names2.length+nums.size());
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "switch-spill-slots",
+        {
+            "Slots.java": """class Slots {
+    static double call(int x, int y, int z) { return x + y + z; }
+    static double arguments(int x, int y, int i) {
+        return call(x, y, switch(i) {
+            default -> {
+                try { yield 7 / i; }
+                catch (ArithmeticException e) { yield -1; }
+            }
+        });
+    }
+    static int string(String s, int i) {
+        return 5 + switch(s) {
+            case "a" -> 7;
+            default -> {
+                try { yield 9 / i; }
+                catch (ArithmeticException e) { yield 0; }
+            }
+        };
+    }
+    static int pattern(Object o, int i) {
+        return 5 + switch(o) {
+            case null -> 7;
+            default -> {
+                try { yield 9 / i; }
+                catch (ArithmeticException e) { yield 0; }
+            }
+        };
+    }
+    static double nested(int x, int y, int i) {
+        return call(x, y, switch(i) {
+            default -> {
+                try { yield 5 + switch(i) {
+                    default -> {
+                        try { yield 9 / i; }
+                        catch (ArithmeticException e) { yield 1; }
+                    }
+                }; } finally { i++; }
+            }
+        });
+    }
+}
+"""
+        },
+        None,
+    )
     yield from declaration_entry()
     yield from declaration_modifiers()
     yield from pattern_dispatch()
@@ -4614,6 +4692,8 @@ abstract class More<T> {
         yield from lowering()
         yield from serialization_cases()
         yield from projections()
+        yield from supplier_exception_cases()
+        yield from (case for case in protected_switches() if case.error is None)
         yield from bounded_record_patterns()
     yield from bridges()
     yield from loops()

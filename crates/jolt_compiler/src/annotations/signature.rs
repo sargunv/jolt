@@ -283,11 +283,15 @@ impl Uses<'_, '_, '_> {
                         "PARAMETER",
                         Some(target),
                     )?;
+                    let varargs = p
+                        .ellipsis()
+                        .map(|_| self.explicit(p.varargs_annotations(), target))
+                        .transpose()?;
                     self.signature_type(
                         p.r#type().at(at)?,
                         target,
                         p.dimensions(),
-                        p.ellipsis().map(|_| p),
+                        varargs,
                         &mut local.types,
                         &mut nested,
                     )?;
@@ -305,32 +309,16 @@ impl Uses<'_, '_, '_> {
         Ok(())
     }
 
-    pub(super) fn varargs(
-        &mut self,
-        list: Option<j::AnnotationList<'_>>,
-        variadic: bool,
-        target: Target,
-        out: &mut Annotations,
-    ) -> Result<()> {
-        if variadic {
-            for t in &mut out.types {
-                t.path.insert(0, Step::Array);
-            }
-            out.types.extend(self.explicit(list, target)?);
-        }
-        Ok(())
-    }
-
     /// Resolve the paths of modifiers and embedded annotations together,
     /// keeping their attachment order independent. Declarator brackets
     /// precede the base type. The ellipsis is its innermost dimension.
-    fn signature_type(
+    pub(super) fn signature_type(
         &mut self,
         mut ty: j::Type<'_>,
         target: Target,
         dims: Option<j::ArrayDimensions<'_>>,
-        varargs: Option<j::FormalParameter<'_>>,
-        modifiers: &mut Types,
+        varargs: Option<Types>,
+        modifiers: &mut [TypeAnnotation],
         nested: &mut Types,
     ) -> Result<()> {
         let mut path = vec![];
@@ -342,24 +330,20 @@ impl Uses<'_, '_, '_> {
             self.dimensions(array.dimensions().at(at)?, target, &mut path, nested)?;
             ty = j::Type::cast(array.element_type().at(at)?.syntax()).at(at)?;
         }
-        if let Some(param) = varargs {
-            attach(
-                nested,
-                &path,
-                self.explicit(param.varargs_annotations(), target)?,
-            );
+        if let Some(ellipsis) = varargs {
+            attach(nested, &path, ellipsis);
             path.push(Step::Array);
         }
-        // On a non-array type, visit attaches the leading annotations
-        // first, including the enclosing instance path of a member type.
-        if modifiers.is_empty() {
-            return self.visit(ty, target, &mut path, vec![], nested);
+        if let j::Type::ClassType(c) = ty {
+            return self.class_type(c, target, &mut path, vec![], modifiers, nested);
         }
-        let start = nested.len();
-        let count = modifiers.len();
-        self.visit(ty, target, &mut path, std::mem::take(modifiers), nested)?;
-        modifiers.extend(nested.drain(start..start + count));
-        Ok(())
+        if matches!(ty, j::Type::VoidType(_)) && !modifiers.is_empty() {
+            return Err(error(ty.syntax(), "void cannot carry a type annotation"));
+        }
+        for ann in modifiers {
+            ann.path.extend_from_slice(&path);
+        }
+        self.visit(ty, target, &mut path, vec![], nested)
     }
 
     pub(super) fn field_signature(
@@ -498,45 +482,70 @@ impl Uses<'_, '_, '_> {
                 }
             }
             j::Type::ClassType(c) => {
-                let boundary = self.static_boundary(c)?;
-                for (index, segment) in c.segments().at(at)?.elements().filter_map(item).enumerate()
-                {
-                    leading.extend(self.explicit(segment.annotations(), target)?);
-                    if boundary.is_some_and(|b| index < b) && has_annotations(segment.annotations())
-                    {
-                        return Err(error(segment.syntax(), "cannot annotate a scoping name"));
-                    }
-                    if index == 0 {
-                        self.class_path(
-                            c,
-                            segment,
-                            target,
-                            path,
-                            std::mem::take(&mut leading),
-                            out,
-                        )?;
-                    } else {
-                        if boundary == Some(index) {
-                            path.truncate(start);
-                        } else {
-                            path.push(Step::Inner);
-                        }
-                        attach(out, path, std::mem::take(&mut leading));
-                        if let Some(j::NameSyntax::QualifiedName(q)) = segment.name() {
-                            for part in q.remaining_segments().at(at)?.elements().filter_map(item) {
-                                path.push(Step::Inner);
-                                attach(out, path, self.explicit(part.annotations(), target)?);
-                            }
-                        }
-                    }
-                    self.visit_arguments(segment.type_arguments(), target, path, out)?;
-                }
+                self.class_type(c, target, path, leading, &mut [], out)?;
             }
             j::Type::VoidType(_) if leading.is_empty() => (),
             j::Type::VoidType(_) => return Err(error(at, "void cannot carry a type annotation")),
             _ => return Err(feature(at)),
         }
         path.truncate(start);
+        Ok(())
+    }
+
+    fn class_type(
+        &mut self,
+        c: j::ClassType<'_>,
+        target: Target,
+        path: &mut Vec<Step>,
+        mut leading: Types,
+        modifiers: &mut [TypeAnnotation],
+        out: &mut Types,
+    ) -> Result<()> {
+        let at = c.syntax();
+        let start = path.len();
+        // Annotate.TypeAnnotate visits a selected name before its
+        // qualifier. TreeScanner.visitTypeApply then visits the
+        // arguments, from the outermost application inward.
+        let boundary = self.static_boundary(c)?;
+        let first = out.len();
+        let mut applications = vec![];
+        for (index, segment) in c.segments().at(at)?.elements().filter_map(item).enumerate() {
+            leading.extend(self.explicit(segment.annotations(), target)?);
+            if boundary.is_some_and(|b| index < b) && has_annotations(segment.annotations()) {
+                return Err(error(segment.syntax(), "cannot annotate a scoping name"));
+            }
+            if index == 0 {
+                self.class_path(
+                    segment,
+                    target,
+                    path,
+                    std::mem::take(&mut leading),
+                    modifiers,
+                    out,
+                )?;
+            } else {
+                if boundary == Some(index) {
+                    path.truncate(start);
+                } else {
+                    path.push(Step::Inner);
+                }
+                selection(out, path, std::mem::take(&mut leading));
+                if let Some(j::NameSyntax::QualifiedName(q)) = segment.name() {
+                    for part in q.remaining_segments().at(at)?.elements().filter_map(item) {
+                        path.push(Step::Inner);
+                        selection(out, path, self.explicit(part.annotations(), target)?);
+                    }
+                }
+            }
+            if let Some(args) = segment.type_arguments() {
+                applications.push((args, path.len()));
+            }
+        }
+        out[first..].reverse();
+        for (args, depth) in applications {
+            path.resize(depth, Step::Inner);
+            self.visit_arguments(Some(args), target, path, out)?;
+        }
         Ok(())
     }
 
@@ -680,20 +689,21 @@ impl Uses<'_, '_, '_> {
 
     fn class_path(
         &mut self,
-        c: j::ClassType<'_>,
         segment: j::ClassTypeSegmentNode<'_>,
         target: Target,
         path: &mut Vec<Step>,
         leading: Types,
+        modifiers: &mut [TypeAnnotation],
         out: &mut Types,
     ) -> Result<()> {
-        let at = c.syntax();
+        let at = segment.syntax();
         let name = segment.name().at(at)?;
         let mut parts = vec![];
         if let j::NameSyntax::QualifiedName(q) = name {
             parts.extend(q.remaining_segments().at(at)?.elements().filter_map(item));
         }
         if leading.is_empty()
+            && modifiers.is_empty()
             && parts.iter().all(|s| !has_annotations(s.annotations()))
             && segment.type_arguments().is_none()
         {
@@ -702,7 +712,12 @@ impl Uses<'_, '_, '_> {
         let depth = self.enclosing_depth(name, at)?;
         let mut offset = depth.saturating_sub(parts.len());
         path.extend(std::iter::repeat_n(Step::Inner, offset));
-        attach(out, path, leading);
+        // TypeAnnotations.typeWithAnnotations places declaration
+        // modifiers on the leftmost written type, after any omitted owners.
+        for ann in modifiers {
+            ann.path.extend_from_slice(path);
+        }
+        selection(out, path, leading);
         let total = parts.len();
         for (i, part) in parts.into_iter().enumerate() {
             let remaining = total - i - 1;
@@ -713,10 +728,17 @@ impl Uses<'_, '_, '_> {
                 path.push(Step::Inner);
                 offset += 1;
             }
-            attach(out, path, self.explicit(part.annotations(), target)?);
+            selection(out, path, self.explicit(part.annotations(), target)?);
         }
         Ok(())
     }
+}
+
+// Reverse each group once so reversing the whole sequence of selected
+// names preserves the source order of annotations on the same name.
+fn selection(out: &mut Types, path: &[Step], mut group: Types) {
+    group.reverse();
+    attach(out, path, group);
 }
 
 pub(super) fn attach(out: &mut Types, path: &[Step], mut annotations: Types) {

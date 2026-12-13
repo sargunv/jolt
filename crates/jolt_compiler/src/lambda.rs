@@ -420,13 +420,7 @@ impl<'s> Body<'s, '_, '_> {
             method.member.access |= access::STATIC;
         }
         let annotations = self.lambda_parameters(expr, &sam.parameters, &mut method)?;
-        let args: String = locals
-            .iter()
-            .map(|c| &c.ty)
-            .chain(method.params.iter().map(|(_, ty, _)| ty))
-            .map(Ty::descriptor)
-            .collect();
-        method.member.descriptor = format!("({args}){}", method.ret.descriptor());
+        method.member.descriptor = sam.implementation_descriptor(&locals);
 
         if let Some(ty) = deferred {
             self.queue_child(sam, method, name)?;
@@ -453,14 +447,6 @@ impl<'s> Body<'s, '_, '_> {
         let (code, inferred) = body?;
         self.finish_children()?;
         let mut code = code.at(at)?;
-        let mut captures = self.capture_receiver(&mut code, &mut method, at)?;
-        for capture in locals {
-            match capture.source {
-                Capture::Local(index) => self.code.load(capture.ty.kind(), self.locals[index].slot),
-                Capture::Enclosing(index) => self.load_capture(index, at)?,
-            }
-            captures.push_str(&capture.ty.descriptor());
-        }
         // A null-only or abrupt supplier contributes no lower bound.
         // Invocation inference defaults an open throws variable (§18.4).
         let result = inferred
@@ -487,10 +473,23 @@ impl<'s> Body<'s, '_, '_> {
         {
             class.clone_into(entry);
         }
-        if sam.instantiate_result(context.result, refinement.as_ref()) {
+        if let Some(actual) = refinement.as_mut()
+            && context.refine_inputs(expr, target, actual)
+        {
+            sam = self.symbols.functional(actual, at)?;
+            method.member.descriptor = sam.implementation_descriptor(&locals);
+        } else if sam.instantiate_lambda_result(context, refinement.as_ref()) {
             let descriptor = &mut method.member.descriptor;
             descriptor.truncate(descriptor.find(')').at(at)? + 1);
             descriptor.push_str(&sam.result.descriptor());
+        }
+        let mut captures = self.capture_receiver(&mut code, &mut method, at)?;
+        for capture in locals {
+            match capture.source {
+                Capture::Local(index) => self.code.load(capture.ty.kind(), self.locals[index].slot),
+                Capture::Enclosing(index) => self.load_capture(index, at)?,
+            }
+            captures.push_str(&capture.ty.descriptor());
         }
         self.bind_lambda(sam, &method, name, &captures)?;
         self.lambdas.methods.insert(
@@ -874,6 +873,34 @@ struct Functional {
 }
 
 impl Functional {
+    fn implementation_descriptor(&self, locals: &[Captured<'_>]) -> String {
+        let args: String = locals
+            .iter()
+            .map(|c| &c.ty)
+            .chain(&self.parameters)
+            .map(Ty::descriptor)
+            .collect();
+        format!("({args}){}", self.result.descriptor())
+    }
+
+    /// Infer.InferenceStep.THROWS follows lower-bound resolution. A
+    /// null-only or abrupt body supplies no bound to the invocation,
+    /// but its implementation still needs the instantiated descriptor.
+    fn instantiate_lambda_result(
+        &mut self,
+        context: crate::generics::FunctionalContext<'_>,
+        refined: Option<&Ty>,
+    ) -> bool {
+        if self.result.exception_bound()
+            && context.throws_result()
+            && context.result.and_then(|i| refined?.arguments().get(i)) == Some(&Ty::Null)
+        {
+            self.result = Ty::Class("java/lang/RuntimeException".into());
+            return true;
+        }
+        self.instantiate_result(context.result, refined)
+    }
+
     /// `LambdaToMethod.generatedLambdaSig` and `makeMetafactoryIndyCall`
     /// erase the instantiated descriptor, including the boxed result.
     fn instantiate_result(&mut self, slot: Option<usize>, refined: Option<&Ty>) -> bool {

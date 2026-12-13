@@ -93,11 +93,20 @@ impl Code {
         name: &str,
         descriptor: &str,
     ) -> Result<Prepared> {
-        self.assign_segments()?;
-        self.compact_jumps();
-        let sites = self.sites.take();
         let signature = types::signature(descriptor, flags & access::STATIC == 0)?;
-        let mut flow = self.analyze(owner, name, flags, &signature)?;
+        let spills = if self.has_spills {
+            self.analyze(owner, name, flags, &signature, Vec::new())?
+                .spill_kinds()
+        } else {
+            Vec::new()
+        };
+        self.assign_segments(&spills)?;
+        if self.has_spills {
+            self.expand_spills(&spills)?;
+        }
+        let retained = self.compact_jumps();
+        let sites = self.sites.take();
+        let mut flow = self.analyze(owner, name, flags, &signature, retained)?;
         let mut bytes = Vec::with_capacity(20 + self.insns.len() * 2 + self.lines.len() * 4);
         let out = &mut bytes;
         u2(out, count(flow.max_stack, "operand stack too deep")?);
@@ -128,7 +137,7 @@ impl Code {
             match insn {
                 Insn::Jump(condition, label, _) => {
                     let target = self.target(*label)?;
-                    let wide = flow.wide_spills || self.wide(i, target);
+                    let wide = self.wide(i, target);
                     let position = jump(out, *condition, wide);
                     jumps.push(Relocation {
                         origin: position,
@@ -136,9 +145,6 @@ impl Code {
                         target: *label,
                         wide,
                     });
-                }
-                Insn::Spill | Insn::Restore(..) => {
-                    flow.expand(&self, i, |op| encode(&op, pool, out))?;
                 }
                 Insn::Switch(table) => dispatch(table, out, base, &mut jumps)?,
                 _ => encode(insn, pool, out)?,
@@ -288,15 +294,7 @@ fn encode(insn: &Insn, pool: &mut Pool, out: &mut Vec<u8>) -> Result<()> {
         Insn::ClassLiteral(name) => ldc(out, pool.class(name)),
         Insn::Load(kind, slot) => local(out, *kind, *slot, 0x15, 0x1a),
         Insn::Store(kind, slot) => local(out, *kind, *slot, 0x36, 0x3b),
-        Insn::Increment(slot, change) => {
-            if let (Ok(index), Ok(delta)) = (u8::try_from(*slot), i8::try_from(*change)) {
-                out.extend([0x84, index, delta.to_be_bytes()[0]]);
-            } else {
-                out.extend([0xc4, 0x84]);
-                u2(out, *slot);
-                out.extend(change.to_be_bytes());
-            }
-        }
+        Insn::Increment(slot, change) => increment(out, *slot, *change),
         Insn::New(name) | Insn::CheckCast(name) | Insn::InstanceOf(name) => {
             out.push(match insn {
                 Insn::New(_) => 0xbb,
@@ -370,12 +368,23 @@ fn encode(insn: &Insn, pool: &mut Pool, out: &mut Vec<u8>) -> Result<()> {
         | Insn::Deferred
         | Insn::Jump(..)
         | Insn::Switch(_)
-        | Insn::Spill
+        | Insn::Spill(_)
+        | Insn::SpillEnd
         | Insn::Restore(..) => {
             return Err("unexpanded instruction".into());
         }
     }
     Ok(())
+}
+
+fn increment(out: &mut Vec<u8>, slot: u16, change: i16) {
+    if let (Ok(index), Ok(delta)) = (u8::try_from(slot), i8::try_from(change)) {
+        out.extend([0x84, index, delta.to_be_bytes()[0]]);
+    } else {
+        out.extend([0xc4, 0x84]);
+        u2(out, slot);
+        out.extend(change.to_be_bytes());
+    }
 }
 
 fn constant(out: &mut Vec<u8>, pool: &mut Pool, value: &Constant) {

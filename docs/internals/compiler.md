@@ -515,13 +515,19 @@ over a stream of strings can supply `Integer` as the result type. A fixed target
 such as `Stream<Number>` constrains that choice. If a later functional argument
 takes the earlier result as input, the compiler can use the inferred type when
 checking that argument. For example, a supplier of `StringBuilder` allows a
-following consumer to call `reverse()`. For a constructor reference such as
-`TreeMap::new` with a result bound of `Map<K, V>`, another argument can
-determine `V`. The compiler keeps that variable open until it incorporates the
-other argument's constraints. Substitution of dependent arguments has a budget
-of 4,096 bytes of type signatures per pass. When several arguments constrain the
-same result variable, a functional result supplies a lower bound. For example,
-given `<T> T choose(Supplier<T> s, T fallback)`, the call
+following consumer to call `reverse()`. A method with `throws E` can also infer
+`E` from a supplier's result. For example, `orElseThrow(IOException::new)`
+instantiates the supplier with `IOException`. A supplier that only returns
+`null` supplies no lower bound. An open throws variable with only the standard
+exception bounds defaults to `RuntimeException` under JLS §18.4.
+
+For a constructor reference such as `TreeMap::new` with a result bound of
+`Map<K, V>`, another argument can determine `V`. The compiler keeps that
+variable open until it incorporates the other argument's constraints.
+Substitution of dependent arguments has a budget of 4,096 bytes of type
+signatures per pass. When several arguments constrain the same result variable,
+a functional result supplies a lower bound. For example, given
+`<T> T choose(Supplier<T> s, T fallback)`, the call
 `Object value = choose(String::new, 2);` supplies `String` and `Integer` as
 lower bounds. An argument already typed as `Supplier<String>` fixes `T` to
 `String` and makes the same integer fallback invalid. Inference remains
@@ -665,12 +671,23 @@ A switch used as a condition keeps separate branches for true and false yields,
 each with its own assignment facts. A switch expression inside a larger
 expression may need to preserve operands while entering an exception handler.
 For example, in a constructor call those operands can include an uninitialized
-object and the arguments already evaluated. Jolt saves them in temporary locals
-before the protected expression and restores them below the result. The result
-occupies a slot before the selector and case locals. For a standalone switch,
-the yields determine its width, so the compiler relocates the fragment's slots
-after checking all arms. A multi-catch variable retains the interfaces shared by
-all alternatives along with their common superclass.
+object and the arguments already evaluated. Gen saves the operands from the top
+down, then reserves the result slot. String hash dispatch and pattern selector
+setup execute outside that scope. A yield converts and stores its value before
+cleanup. Each exit that survives cleanup reloads the operands in reverse order
+and then loads the result. A conditional switch reserves the slot but branches
+on the value directly.
+
+Only methods with these saves need a preliminary frame pass. It finds the
+operand kinds after the compiler assembles all argument fragments. The compiler
+assigns slots in bytecode order alongside the catch-all temporaries and expands
+the saves and restores into ordinary instructions. Branch sizing and the final
+stack maps use those instructions. For a standalone switch, the compiler retains
+immediate values until the yields determine the result type. It converts each
+constant before loading it at its yield site.
+
+A multi-catch variable retains the interfaces shared by all alternatives along
+with their common superclass.
 
 Inference for generic throws clauses is incomplete when several functional
 arguments constrain the same type variables.

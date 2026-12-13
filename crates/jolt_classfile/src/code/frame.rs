@@ -151,6 +151,14 @@ impl<'a> Frame<'a> {
         }
     }
 
+    fn pop_arguments(&mut self, descriptor: &'a str, receiver: bool) -> Result<Option<Ty<'a>>> {
+        let signature = types::signature(descriptor, receiver)?;
+        for arg in signature.args.iter().rev() {
+            self.pop(arg.kind())?;
+        }
+        Ok(signature.result)
+    }
+
     fn step(
         &mut self,
         insn: &'a Insn,
@@ -163,7 +171,9 @@ impl<'a> Frame<'a> {
             Insn::Resolve | Insn::Unwind { .. } | Insn::Conversion(_) | Insn::Deferred => {
                 return Err("unfilled deferred instruction".into());
             }
-            Insn::Spill | Insn::Restore(..) => return Err("unexpanded stack spill".into()),
+            Insn::Spill(_) | Insn::Restore(_) | Insn::SpillEnd => {
+                return Err("unexpanded stack spill".into());
+            }
             Insn::Plain(op) => self.plain(*op)?,
             Insn::ClassLiteral(_) => self.push(Ty::Object("java/lang/Class")),
             Insn::Constant(value) => self.push(Self::constant_type(value)),
@@ -196,20 +206,14 @@ impl<'a> Frame<'a> {
             }
             Insn::NewArray(array, dimensions) => self.allocate_array(array, *dimensions)?,
             Insn::Dynamic(site) => {
-                let signature = types::signature(&site.descriptor, false)?;
-                for arg in signature.args.iter().rev() {
-                    self.pop(arg.kind())?;
-                }
-                if let Some(ty) = signature.result {
+                let result = self.pop_arguments(&site.descriptor, false)?;
+                if let Some(ty) = result {
                     self.push(ty);
                 }
             }
             Insn::Invoke(kind, member, _) => {
                 let receiver = !matches!(kind, Invoke::Static | Invoke::StaticInterface);
-                let signature = types::signature(&member.descriptor, receiver)?;
-                for arg in signature.args.iter().rev() {
-                    self.pop(arg.kind())?;
-                }
+                let result = self.pop_arguments(&member.descriptor, receiver)?;
                 if receiver {
                     let object = self.pop(Kind::Ref)?;
                     if member.name == "<init>" {
@@ -226,7 +230,7 @@ impl<'a> Frame<'a> {
                         }
                     }
                 }
-                if let Some(ty) = signature.result {
+                if let Some(ty) = result {
                     self.push(ty);
                 }
             }
@@ -505,14 +509,14 @@ impl<'a> Slot<'a> {
 }
 
 pub(super) struct Flow<'a> {
-    spills: Option<Box<spill::Spills>>,
+    retained: Vec<bool>,
+    spills: Option<Box<spill::Spills<'a>>>,
     local_types: Vec<Slot<'a>>,
     results: Vec<Option<&'a str>>,
     pub(super) initial_locals: Vec<Ty<'a>>,
     pub(super) handlers: Vec<Handler<'a>>,
     pub(super) entries: Vec<Option<Box<Frame<'a>>>>,
     pub(super) live: Vec<bool>,
-    pub(super) wide_spills: bool,
     pub(super) max_stack: usize,
     pub(super) max_locals: usize,
 }
@@ -568,9 +572,14 @@ impl<'a> Flow<'a> {
         budget: &mut usize,
     ) -> Result<()> {
         let result = self.results.get(index).copied().flatten();
+        let scope = if self.retained.get(index) == Some(&true) {
+            index.saturating_sub(1)
+        } else {
+            index
+        };
         match &mut self.entries[index] {
             Some(previous) => {
-                if previous.merge(state, &self.local_types, index, result)? {
+                if previous.merge(state, &self.local_types, scope, result)? {
                     work.push(index);
                 }
             }
@@ -582,7 +591,7 @@ impl<'a> Flow<'a> {
                 // from the instructions until another edge joins them.
                 let mut first = Box::new(state.clone());
                 for (i, (ty, slot)) in first.locals.iter_mut().zip(&self.local_types).enumerate() {
-                    *ty = slot.project(*ty, first.defined_at[i], index);
+                    *ty = slot.project(*ty, first.defined_at[i], scope);
                 }
                 *entry = Some(first);
                 work.push(index);
@@ -652,12 +661,7 @@ impl Code {
             .ok_or_else(|| "jump to missing instruction".into())
     }
 
-    fn mark_starts(
-        &self,
-        starts: &mut [bool],
-        wide_spills: bool,
-        include: impl Fn(usize) -> bool,
-    ) -> Result<()> {
+    fn mark_starts(&self, starts: &mut [bool], include: impl Fn(usize) -> bool) -> Result<()> {
         for hint in &self.hints {
             if let FrameHint::Entry(pc) = *hint {
                 *starts.get_mut(pc).ok_or("missing block entry")? = true;
@@ -675,10 +679,7 @@ impl Code {
             if let Insn::Jump(condition, label, _) = op {
                 let target = self.target(*label)?;
                 starts[target] = true;
-                if condition.is_some()
-                    && (wide_spills || self.wide(i, target))
-                    && i + 1 < starts.len()
-                {
+                if condition.is_some() && self.wide(i, target) && i + 1 < starts.len() {
                     starts[i + 1] = true;
                 }
             }
@@ -723,7 +724,7 @@ impl Code {
         // Dead branches and elided gotos no longer require a frame.
         // Several entries can now share a bytecode offset. Any surviving
         // edge to the group needs the final, fully merged frame there.
-        self.mark_starts(starts, flow.wide_spills, |pc| flow.live[pc])?;
+        self.mark_starts(starts, |pc| flow.live[pc])?;
         let mut required = false;
         for (pc, entry) in flow.entries.iter_mut().enumerate() {
             if entry.is_none() {
@@ -745,6 +746,7 @@ impl Code {
         name: &str,
         flags: u16,
         signature: &Signature<'a>,
+        retained: Vec<bool>,
     ) -> Result<Flow<'a>> {
         let len = self.insns.len();
         if self.invalid || len == 0 || len > usize::from(u16::MAX) {
@@ -752,10 +754,11 @@ impl Code {
         }
         let mut starts = vec![false; len];
         let handlers = self.handlers(&mut starts)?;
-        self.mark_starts(&mut starts, self.has_spills, |_| true)?;
+        self.mark_starts(&mut starts, |_| true)?;
         let exception_edges = exception_edges(&handlers, &starts, &self.insns)?;
         let mut exception = Frame::default();
         let mut flow = Flow {
+            retained,
             spills: None,
             local_types: Vec::new(),
             results: Vec::new(),
@@ -763,7 +766,6 @@ impl Code {
             handlers,
             entries: vec![None; len],
             live: vec![false; len],
-            wide_spills: false,
             max_stack: 0,
             max_locals: usize::from(u16::from(signature.slots).max(self.max_locals)),
         };
@@ -808,9 +810,11 @@ impl Code {
                 }
                 flow.live[pc] = true;
                 match insn {
-                    Insn::Spill | Insn::Restore(..) => {
-                        flow.spill(self, pc, &mut state, &mut starts)
-                    }
+                    Insn::Spill(_) | Insn::Restore(_) => flow
+                        .spills
+                        .get_or_insert_with(Box::default)
+                        .step(self, pc, &mut state),
+                    Insn::Resolve | Insn::SpillEnd if self.has_spills => Ok(()),
                     _ => state.step(insn, pc, owner, result, &flow.local_types),
                 }
                 .map_err(|e| crate::Error::Invalid(format!("instruction {pc}: {e}")))?;
@@ -876,7 +880,7 @@ fn exception_edges(
                 || matches!(
                     insns[pc - 1],
                     Insn::Store(..)
-                        | Insn::Spill
+                        | Insn::Spill(_)
                         | Insn::Restore(..)
                         | Insn::Invoke(Invoke::Special, ..)
                 )

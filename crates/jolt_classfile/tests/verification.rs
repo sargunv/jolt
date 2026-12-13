@@ -469,7 +469,8 @@ fn protected_expression_preserves_wide_operands_and_constructor_aliases() {
     code.emit(Op::Dup);
 
     let mut fragment = Code::new();
-    let saved = fragment.spill_stack();
+    let saved = fragment.label();
+    fragment.spill_stack(saved);
     let start = fragment.label();
     let handler = fragment.label();
     let done = fragment.label();
@@ -486,7 +487,11 @@ fn protected_expression_preserves_wide_operands_and_constructor_aliases() {
     fragment.constant(Constant::Long(7));
     fragment.bind(done);
     fragment.catch(start, handler, handler, None);
-    fragment.restore_stack(saved, Kind::Long);
+    fragment.store(Kind::Long, 1);
+    fragment.restore_stack(saved);
+    fragment.load(Kind::Long, 1);
+    fragment.end_locals(1..3, true);
+    fragment.end_spill(saved, 1);
     code.append(fragment);
 
     code.invoke(Invoke::Special, "java/lang/Long", "<init>", "(J)V");
@@ -506,9 +511,11 @@ fn protected_expression_preserves_wide_operands_and_constructor_aliases() {
 fn reject_malformed_protected_expression() {
     reject(
         |code| {
-            let saved = code.spill_stack();
+            let saved = code.label();
+            code.spill_stack(saved);
             code.int(1);
-            code.restore_stack(saved, Kind::Long);
+            code.restore_stack(saved);
+            code.end_spill(saved, 1);
             code.return_value(Kind::Void);
         },
         "protected expression",
