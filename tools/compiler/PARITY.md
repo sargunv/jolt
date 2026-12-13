@@ -10,12 +10,12 @@ verification and execution are independent checks.
 
 These are separate, overlapping selections. The generated inputs use seed 2501
 and 512 methods per family. The measurements used native debug builds on macOS
-arm64. The runner checked `3470cd61` with `--reference` against verified pairs
-of javac builds. The combined row includes 2,207 replayed inputs and two
-`infer-incorporation-*` inputs measured separately with fresh javac pairs. The
-default, extended, core and library rows select their case names from the
-combined selection. No reference changed between repeats. There were no extra
-output paths or harness failures in the parity runs.
+arm64. The runner checked `6659ee7a` against recorded, verified pairs of javac
+builds. The combined row replays 2,207 inputs from one report and two
+`infer-incorporation-*` inputs from a second report. The default, extended, core
+and library rows select their case names from the combined selection. No
+reference changed between repeats. There were no extra output paths or harness
+failures in the parity runs.
 
 | Selection                          | Exact cases | Javac classes | Identical | Changed | Missing |
 | ---------------------------------- | ----------: | ------------: | --------: | ------: | ------: |
@@ -149,41 +149,51 @@ tests that expect to compile in their upstream environment.
 
 ## Independent checks
 
-On `3470cd61`, the semantic oracle agrees on 78 accepted and 79 rejected cases
+On `6659ee7a`, the semantic oracle agrees on 78 accepted and 79 rejected cases
 across `infer-diamond-*`, `infer-incorporation-*`, `reference-*`,
 `flow-exception-*`, `flow-pattern-*`, `flow-constant-*`, `intersection-*`,
 `functional-input-*`, `deconstruct-*`, `conformance-conditional-*` and
 `conformance-super-*`. The 151 reviewed OpenJDK main programs pass verification
-and execution. The runtime selector excludes the other 5,403 paths. Four OpenJDK
-method reference programs and two functional input probes exceeded the
-five-second JVM timeout during concurrent testing. The entire OpenJDK runtime
-selection and functional input family passed separately with the same timeout.
-The enum replacement check agrees on the original, reordered, shortened and
-extended definitions.
+and execution. The runtime selector excludes the other 5,403 paths. The enum
+replacement check agrees on the original, reordered, shortened and extended
+definitions.
 
 The two `infer-incorporation-*` programs check all 24 declaration orders of a
 four-variable dependency graph and the runtime array types of homogeneous, mixed
 and empty varargs calls. Both match javac on all classfile bytes and execution.
-Comparing the five replay selections with `548a3085` shows no loss of a matching
-exit status, output file or diagnostic stream. The main action
-`8005931/CheckACC_STRICTFlagOnPkgAccessClassTest.java` also matches on its
-remaining classfile.
+Across the five replay selections, `6659ee7a` preserved every matching exit
+status, output file and diagnostic stream measured at `3470cd61`. Both extra
+incorporation programs were compared directly with their pinned javac outputs.
 
-Two independent, uncommitted probe sets measured invocation inference. The suite
-totals exclude these probes. All 376 ran.
+Three independent, uncommitted probe sets measured invocation inference. All 632
+programs ran. They are outside the suite totals. No exit status, output file or
+diagnostic stream changed from `3470cd61`.
 
 | Probe set                                       | Exact programs | False rejections | False acceptances | First error key matches |
 | ----------------------------------------------- | -------------: | ---------------: | ----------------: | ----------------------: |
 | Bounds, inheritance, arrays and wildcards       |        122/256 |                5 |                 0 |                 125/157 |
 | Recursive bounds, variable renaming and varargs |         71/120 |                0 |                 0 |                   53/57 |
+| Invocation order, scope and overloads           |        125/256 |                9 |                 0 |                  90/112 |
 
-Seven programs gained an exact match over `548a3085` and none lost one. One
-rejection lost a matching first error key. With `A extends Base<A>`,
-`C extends Base<A>` and `<T extends Base<? super T>> T pick(T v)`, assigning
-`pick(c)` to `A` fails when `c` has type `C`. Javac reports `cant.apply.symbol`
-with incompatible bounds. Jolt reports the violated declaration bound without a
-diagnostic key. The solver needs to retain conflicting bounds through diagnostic
-rendering.
+The third set contains 128 pairs. Each variant has its own javac reference. Of
+144 javac acceptances, 116 match, 19 differ in classfiles and nine are rejected.
+Of 112 rejections, nine match exactly. The other 103 differ in diagnostic
+streams. One pair changes acceptance when the arguments are exchanged. For
+`<T> T merge(T left, T right)`, javac accepts
+`merge(List.of(i), identity(strings))` in either order. `JavacTask.analyze()`
+gives the nested calls types `List<Integer>` and `List<String>` in both orders.
+Jolt rejects the call with `identity(strings)` first because the target passed
+to `List.of` conflicts with `Integer`. Other false rejections involve the target
+of a nested `id(null)` and specificity between `Function<T,R>` and
+`UnaryOperator<T>` overloads.
+
+In the first two sets, seven programs gained an exact match over `548a3085` and
+none lost one. One rejection lost a matching first error key. With
+`A extends Base<A>`, `C extends Base<A>` and
+`<T extends Base<? super T>> T pick(T v)`, assigning `pick(c)` to `A` fails when
+`c` has type `C`. Javac reports `cant.apply.symbol` with incompatible bounds.
+Jolt reports the violated declaration bound without a diagnostic key. The solver
+needs to retain conflicting bounds through diagnostic rendering.
 
 Separate probes outside the selections above check the following decisions.
 
@@ -449,21 +459,33 @@ numbers. Smaller cases exercise specific decisions independently.
 
 ## Clean build timings
 
-The release build of `3470cd61` used the same inputs, options and iteration
+The release build of `6659ee7a` used the same inputs, options and iteration
 counts as the reference measurements below. All 53 SLF4J and 1,914 Guava
 classfiles matched javac. Median times are milliseconds per build.
 
 | Input | javac CLI | Jolt CLI | javac warm | Jolt warm |
 | ----- | --------: | -------: | ---------: | --------: |
-| SLF4J |   394.691 |   10.721 |     40.644 |     5.122 |
-| Guava |  2456.664 |  194.205 |   1595.516 |   182.623 |
+| SLF4J |   388.061 |   10.834 |     41.534 |     5.516 |
+| Guava |  2390.597 |  196.052 |    971.812 |   172.283 |
 
-The first Guava run measured 174.016 ms warm at `548a3085` and 182.623 ms at
-`3470cd61`. A second comparison alternated the two native builds, reversing the
-order after each pair. Each of four batches per build used two warmups and five
-timed builds. All 56 outputs matched the pinned javac classfiles. The medians
-were 181.998 ms and 179.922 ms respectively. The timing differences change
-direction across runs.
+Two comparisons alternated native Guava builds of `3470cd61` and `6659ee7a`,
+reversing the order after each pair. The first started with `3470cd61` and the
+second with `6659ee7a`. Each batch used two warmups and five measured builds.
+All 140 outputs matched the pinned javac classfiles. Median warm times increased
+by 1.6% and 2.6% in these runs.
+
+| Measured builds per revision | `3470cd61` | `6659ee7a` |
+| ---------------------------: | ---------: | ---------: |
+|                           20 |    170.507 |    173.207 |
+|                           30 |    168.963 |    173.408 |
+
+A separate instrumented build counted entries on one Guava compilation. Calls to
+`MethodType::decode` fell from 21,609 to 3,826, with no repeated full signature
+on the same worker. The decoder at `6659ee7a` also reads declared bounds and
+thrown types and serves more consumers. Deferred `infer_candidate` calls fell
+from 3,901 to 3,733. Complete attempts stayed at 17,708. These counts measure
+work at those functions only. The instrumented outputs matched on all 1,914
+classfiles.
 
 ### Reference workloads
 
