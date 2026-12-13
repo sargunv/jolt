@@ -195,6 +195,7 @@ type Variables<'a> = Vec<(&'a str, Vec<Ty>)>;
 /// Function type after adapting the declaring interface's arguments.
 pub(super) struct FunctionType {
     pub bounds: Vec<Vec<Ty>>,
+    pub throws: Vec<Ty>,
     pub parameters: Vec<Ty>,
     pub result: Ty,
 }
@@ -2550,6 +2551,7 @@ impl Symbols<'_> {
             let (parameters, result) = Ty::method(&member.descriptor, at)?;
             return Ok(FunctionType {
                 bounds: vec![],
+                throws: vec![],
                 parameters,
                 result,
             });
@@ -2568,11 +2570,7 @@ impl Symbols<'_> {
             reader.bindings.insert(name.to_owned(), ty.clone());
         }
         let bounds = if reader.rest.starts_with('<') {
-            let bounds = reader.functional_bounds(at)?;
-            if reader.rest.contains("^T") {
-                return Err(unsupported(at, "generic functional throw type"));
-            }
-            bounds
+            reader.functional_bounds(at)?
         } else {
             vec![]
         };
@@ -2590,8 +2588,13 @@ impl Symbols<'_> {
         let ret = reader
             .read(None, 0)
             .ok_or_else(|| unsupported(at, "functional method result"))?;
+        // Types.mergeAbstracts aligns generic methods by position. Read
+        // throws in the same binding environment as the parameters so
+        // <E> ... (E e) throws E shares one variable across both uses.
+        let throws = Self::read_exceptions(&mut reader, member, at)?;
         Ok(FunctionType {
             bounds,
+            throws,
             parameters: params,
             result: ret,
         })

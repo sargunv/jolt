@@ -969,7 +969,13 @@ impl Symbols<'_> {
         if !ty.bounds.is_empty() && j::LambdaExpression::cast(at).is_some() {
             return Err(error(at, "generic method cannot be a lambda target"));
         }
-        let throws = self.effective_throws(target, &owner, &method, vec![], at)?;
+        // Inherited descriptors are merged by intersection_functional.
+        // Applying invocation erasure here loses generic method variables.
+        let throws = if ty.throws.is_empty() {
+            method.exceptions.iter().cloned().map(Ty::Class).collect()
+        } else {
+            ty.throws
+        };
         Ok(Functional {
             descriptor_owner: owner,
             serializable,

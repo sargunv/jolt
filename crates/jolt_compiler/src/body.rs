@@ -408,6 +408,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 return Ok((Some(b.code), inferred));
             }
         };
+        b.error_uncaught()?;
         if falls {
             let end = b.end_position();
             if method.ret != Ty::Void {
@@ -849,16 +850,17 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                     self.code
                         .field(op, &self.class.name, name, &ty.descriptor());
                 }
-                Initializer::Block(block, is_static)
-                    if *is_static == static_init && !self.block(*block)? =>
-                {
-                    return Err(error(
-                        block.syntax(),
-                        "initializer cannot complete normally",
-                    ));
+                Initializer::Block(block, is_static) if *is_static == static_init => {
+                    if !self.block(*block)? {
+                        return Err(error(
+                            block.syntax(),
+                            "initializer cannot complete normally",
+                        ));
+                    }
                 }
-                _ => (),
+                _ => continue,
             }
+            self.error_uncaught()?;
         }
         self.locals = params;
         self.initializing = None;
@@ -1020,6 +1022,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                     Detail::MissingVariable { .. }
                         | Detail::Ambiguous { .. }
                         | Detail::Application(_)
+                        | Detail::Access(_)
                         | Detail::Problem(_)
                         | Detail::BinaryOperator { .. }
                 )

@@ -75,6 +75,7 @@ enum Report {
     Removal(Box<str>),
     Proprietary,
     InexactCall,
+    UnreachableCatch,
 }
 
 /// Source diagnostics, deferred mandatory notes and javac's summary counts.
@@ -121,6 +122,9 @@ impl Diagnostics {
             }
             Some(Detail::Proprietary { .. }) => Some(Report::Proprietary),
             Some(Detail::InexactNonVarargsCall { .. }) => Some(Report::InexactCall),
+            Some(Detail::Exception { .. }) if error.kind == DiagnosticKind::Warning => {
+                Some(Report::UnreachableCatch)
+            }
             _ => None,
         };
         if let Some(report) = report
@@ -200,19 +204,30 @@ impl Diagnostics {
                 | Detail::Proprietary { order, .. }
                 | Detail::InexactNonVarargsCall { order, .. }
                 | Detail::DeprecatedForRemoval { order, .. },
-            ) => (0, *order),
-            // AliveAnalyzer precedes AssignAnalyzer after attribution.
-            Some(Detail::MissingReturn) => (1, d.offset),
-            Some(Detail::Assignment { order, .. }) => (2, *order),
-            Some(Detail::Capture { .. }) => (3, d.offset),
-            _ => (0, d.offset),
+            ) => (0, *order, false),
+            // Flow.analyzeTree runs Alive, Assign, Flow and Capture in order.
+            Some(Detail::MissingReturn) => (1, d.offset, false),
+            Some(Detail::Assignment { order, .. }) => (2, *order, false),
+            // FlowAnalyzer scans member classes in postorder, then static
+            // initializers, then methods. Preserve pending exit order within
+            // each group, even when it differs from source order.
+            Some(Detail::Exception {
+                class_end,
+                static_init,
+                ..
+            }) => (3, *class_end, !static_init),
+            Some(Detail::Capture { .. }) => (4, d.offset, false),
+            _ => (0, d.offset, false),
         });
         if self.has_errors() {
             let flow = |d: &Diagnostic| {
                 matches!(
                     d.detail.as_deref(),
                     Some(
-                        Detail::MissingReturn | Detail::Assignment { .. } | Detail::Capture { .. }
+                        Detail::MissingReturn
+                            | Detail::Assignment { .. }
+                            | Detail::Exception { .. }
+                            | Detail::Capture { .. }
                     )
                 )
             };
@@ -223,8 +238,14 @@ impl Diagnostics {
                     .any(|d| d.kind != DiagnosticKind::Warning && !flow(d))
             {
                 let before = self.messages.len();
-                self.messages.retain(|d| !flow(d));
-                self.errors -= before - self.messages.len();
+                let mut warnings = 0;
+                self.messages.retain(|d| {
+                    let remove = flow(d);
+                    warnings += usize::from(remove && d.kind == DiagnosticKind::Warning);
+                    !remove
+                });
+                self.warnings -= warnings;
+                self.errors -= before - self.messages.len() - warnings;
             }
         }
     }

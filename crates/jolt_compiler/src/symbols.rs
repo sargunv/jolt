@@ -296,6 +296,7 @@ enum MemberQuery<'a> {
 #[derive(Clone)]
 enum Inherited {
     Missing,
+    Hidden(String),
     Found(String),
     Ambiguous(String, String),
 }
@@ -328,9 +329,9 @@ impl Search {
     // and flattens it into the diagnostic. Resolve.findInheritedMemberType
     // prefers an earlier successful type to an ambiguous interface.
     fn include(&mut self, next: &Inherited, query: MemberQuery<'_>) {
-        use Inherited::{Ambiguous, Found, Missing};
+        use Inherited::{Ambiguous, Found, Hidden, Missing};
         match (&self.best, next) {
-            (Missing, _) => self.best = next.clone(),
+            (Missing, _) | (Hidden(_), Found(_) | Ambiguous(..)) => self.best = next.clone(),
             (Found(first), Found(second)) if first != second => {
                 self.best = Ambiguous(first.clone(), second.clone());
             }
@@ -478,7 +479,7 @@ impl Symbols<'_> {
             return Ok(None);
         }
         match self.inherited_member(owner, name, at, MemberQuery::Type)? {
-            Inherited::Missing => Ok(None),
+            Inherited::Missing | Inherited::Hidden(_) => Ok(None),
             Inherited::Found(nested) => Ok(Some(nested)),
             // A single static import can bring in several types. Check
             // existence here and diagnose a conflict only at the use.
@@ -557,6 +558,15 @@ impl Symbols<'_> {
                 }
                 let result = if visible {
                     Inherited::Found(symbol)
+                } else if matches!(
+                    query,
+                    MemberQuery::Field {
+                        qualified_from: Some(_)
+                    }
+                ) {
+                    // Resolve.findField keeps the first inaccessible declaration
+                    // unless another path supplies an accessible field.
+                    Inherited::Hidden(symbol)
                 } else {
                     Inherited::Missing
                 };
@@ -729,7 +739,7 @@ impl Symbols<'_> {
                     && h.node.text_range().end() >= at.text_range().end()
             })
         {
-            return Err(error(at, format!("inaccessible class {candidate}")));
+            return Err(self.type_access_error(candidate, visibility, at));
         }
         if visibility & access::PUBLIC == 0 && package(candidate) != unit.package {
             // Outside the package, access to a protected member type must
@@ -746,7 +756,7 @@ impl Symbols<'_> {
                     }
                 }
             }
-            return Err(error(at, format!("inaccessible class {candidate}")));
+            return Err(self.type_access_error(candidate, visibility, at));
         }
         Ok(())
     }
@@ -1526,7 +1536,7 @@ impl Symbols<'_> {
         if let Some(r) = &field
             && (r.member.access & access::PRIVATE != 0 || !self.accessible(caller, r, at)?)
         {
-            return Err(error(at, format!("inaccessible field {name}")));
+            return Err(self.member_access_error(r, at));
         }
         Ok(field)
     }
@@ -1543,7 +1553,7 @@ impl Symbols<'_> {
         if let Some(r) = &found
             && !self.accessible(caller, r, at)?
         {
-            return Err(error(at, format!("inaccessible field {name}")));
+            return Err(self.member_access_error(r, at));
         }
         Ok(found)
     }
@@ -1585,6 +1595,10 @@ impl Symbols<'_> {
         match self.inherited_member(owner, name, at, MemberQuery::Field { qualified_from })? {
             Inherited::Missing => Ok(None),
             Inherited::Found(parent) => Ok(resolve(self.get(&parent, at)?)),
+            Inherited::Hidden(parent) => {
+                let field = resolve(self.get(&parent, at)?).at(at)?;
+                Err(self.member_access_error(&field, at))
+            }
             Inherited::Ambiguous(first, second) => Err(crate::diagnostic::ambiguous_field(
                 at, name, &first, &second, self,
             )),
@@ -1897,9 +1911,7 @@ impl Symbols<'_> {
         let receiver = invocation.receiver;
         let mut choices = vec![];
         for candidate in candidates {
-            if !self.accessible(lookup.caller(caller), &candidate, at)? {
-                continue;
-            }
+            let accessible = self.accessible(lookup.caller(caller), &candidate, at)?;
             let (mut params, ret) =
                 self.source_parameters(owner, name, &candidate.member.descriptor, at)?;
             // A type variable may satisfy the erased parameter only via
@@ -1943,6 +1955,7 @@ impl Symbols<'_> {
                 spread: None,
             };
             choices.push(MethodCandidate {
+                accessible,
                 call: choice,
                 rejection,
             });
@@ -1982,7 +1995,7 @@ impl Symbols<'_> {
         if !overloaded
             && choices
                 .first()
-                .is_some_and(|c| c.rejection.is_none() && c.call.params == args)
+                .is_some_and(|c| c.accessible && c.rejection.is_none() && c.call.params == args)
         {
             return Ok(choices.swap_remove(0).call);
         }
@@ -2008,6 +2021,12 @@ impl Symbols<'_> {
                     at,
                 )?;
                 if candidate.rejection.is_none() {
+                    // Resolve.selectBest checks applicability first. A hidden
+                    // declaration can explain a failure, but cannot compete.
+                    if !candidate.accessible {
+                        candidate.rejection = Some(Rejection::Access);
+                        continue;
+                    }
                     if !overloaded {
                         return Ok(choices.swap_remove(index).call);
                     }
@@ -2023,6 +2042,22 @@ impl Symbols<'_> {
                 }
             }
             return self.select_method(lookup, choices, competing, invocation.source, at);
+        }
+        self.failed_overload(owner, name, &choices, invocation, at)
+    }
+
+    fn failed_overload(
+        &mut self,
+        owner: &str,
+        name: &str,
+        choices: &[MethodCandidate],
+        invocation: Invocation<'_>,
+        at: Node<'_>,
+    ) -> Result<Call> {
+        if let [candidate] = choices
+            && matches!(candidate.rejection, Some(Rejection::Access))
+        {
+            return Err(self.member_access_error(&candidate.call.method, at));
         }
         if !choices.is_empty()
             && invocation.source.is_some()
@@ -2048,7 +2083,7 @@ impl Symbols<'_> {
             format!(
                 "no applicable method {}.{name}({})",
                 owner.replace('/', "."),
-                crate::diagnostic::arguments(args)
+                crate::diagnostic::arguments(invocation.args)
             ),
         ))
     }
@@ -2203,6 +2238,7 @@ pub(super) fn resolution_order<'a>(indices: &mut [usize], method: impl Fn(usize)
 /// The last attempted phase supplies the diagnostic for this declaration.
 /// An inapplicable method never reaches instruction selection.
 pub(super) struct MethodCandidate {
+    accessible: bool,
     pub call: Call,
     pub rejection: Option<Rejection>,
 }
@@ -2213,6 +2249,7 @@ pub(super) enum TypeArgumentError {
 }
 
 pub(super) enum Rejection {
+    Access,
     TypeArguments(Box<TypeArgumentError>),
     Arity,
     Argument(usize),

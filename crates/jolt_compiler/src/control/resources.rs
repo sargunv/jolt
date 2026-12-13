@@ -84,6 +84,7 @@ impl<'s> Body<'s, '_, '_> {
         let exit = body.close_brace().at(at)?.text_range().start();
         let keep = self.locals.len();
         let mut parents = Vec::new();
+        let mut close = Vec::new();
         for resource in spec.resources().at(at)?.elements().filter_map(item) {
             // Each synthetic try scans its region once. Bound the total
             // nesting of cleanups, including nested resource lists.
@@ -91,14 +92,20 @@ impl<'s> Body<'s, '_, '_> {
                 return Err(unsupported(at, "too many nested resources"));
             }
             parents.push(self.begin_region());
-            let resource = self.open_resource(resource, statement, exit)?;
+            let (opened, ty) = self.open_resource(resource, statement, exit)?;
+            close.push((ty, resource.syntax()));
             let start = self.code.label();
             self.code.bind(start);
             self.control.cleanups.push(Cleanup {
                 start,
-                kind: Finalizer::Resource(resource),
+                kind: Finalizer::Resource(opened),
                 pending: Vec::new(),
             });
+        }
+        // FlowAnalyzer visits all initializers before marking the implicit
+        // close exceptions in declaration order. Lower closes in reverse.
+        for (ty, site) in close {
+            self.check_close(ty, site)?;
         }
         let falls = self.block(body)?;
         for parent in parents.into_iter().rev() {
@@ -135,7 +142,7 @@ impl<'s> Body<'s, '_, '_> {
         resource: j::Resource<'s>,
         statement: Node<'s>,
         exit: TextSize,
-    ) -> Result<Resource> {
+    ) -> Result<(Resource, Ty)> {
         let at = resource.syntax();
         let value = resource.value().at(at)?;
         let (ty, slot, nullable) = match value {
@@ -191,25 +198,27 @@ impl<'s> Body<'s, '_, '_> {
                 .symbols
                 .hierarchy(owner, at, |c| c.name == AUTO_CLOSEABLE)?;
         let owner: Rc<str> = if secondary { AUTO_CLOSEABLE } else { owner }.into();
-        self.check_close(ty, at)?;
         let interface = self.symbols.get(&owner, at)?.access & access::INTERFACE != 0;
         let synthetic = matches!(value, j::ResourceValueSyntax::VariableAccess(_));
         if secondary && synthetic {
             self.code.checkcast(AUTO_CLOSEABLE);
         }
         self.code.store(Kind::Ref, slot);
-        Ok(Resource {
-            slot,
-            owner,
-            invoke: if interface {
-                Invoke::Interface
-            } else {
-                Invoke::Virtual
+        Ok((
+            Resource {
+                slot,
+                owner,
+                invoke: if interface {
+                    Invoke::Interface
+                } else {
+                    Invoke::Virtual
+                },
+                nullable,
+                cast: secondary && !synthetic,
+                exit,
             },
-            nullable,
-            cast: secondary && !synthetic,
-            exit,
-        })
+            ty,
+        ))
     }
 
     /// `BODY_ONLY_FINALIZE` runs on fallthrough and on transfers leaving

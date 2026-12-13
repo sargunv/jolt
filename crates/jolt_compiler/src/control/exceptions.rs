@@ -1,3 +1,30 @@
+/*
+ * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! Checked exception flow (JLS §§11.2.2, 11.2.3). Collect a try body's
 //! exceptions before attributing its catches. Only propagate the uncaught
 //! types if the finally block can complete normally.
@@ -5,7 +32,9 @@
 use super::Handler;
 use crate::{
     Node, Required, Result,
-    body::Body,
+    body::{Body, expression_pos},
+    declarations::Implementation,
+    diagnostic::{Detail, DiagnosticKind, symbol::TypePrinter},
     error,
     symbols::{MethodLookup, Symbols},
     types::Ty,
@@ -14,15 +43,57 @@ use crate::{
 use jolt_classfile::access;
 use jolt_classpath::Member;
 use jolt_java_syntax as j;
-use jolt_syntax::AstNode;
-use std::collections::HashSet;
+use jolt_syntax::{AstNode, TextSize};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+};
 
-/// Keep the first throw site per type in evaluation order. Repeated rethrows
-/// of one catch parameter must not multiply the flow set at each nesting.
+/// `FlowAnalyzer` keeps every pending exit in evaluation order. The distinct
+/// thrown types used for catch reachability and precise rethrow are computed
+/// separately, once the try body has been visited.
 #[derive(Default)]
 pub(super) struct Effects<'s> {
-    seen: HashSet<String>,
-    thrown: Vec<(Ty, Node<'s>)>,
+    exits: Vec<(Ty, Node<'s>)>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ExceptionIssue {
+    Uncaught(String),
+    DefaultConstructor(String),
+    ImplicitClose(String, String),
+    AlreadyCaught(String),
+    NeverThrown(String),
+    Unreachable(Vec<String>),
+}
+
+impl fmt::Display for ExceptionIssue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Uncaught(ty) => write!(
+                f,
+                "compiler.err.unreported.exception.need.to.catch.or.throw: {ty}"
+            ),
+            Self::DefaultConstructor(ty) => write!(
+                f,
+                "compiler.err.unreported.exception.default.constructor: {ty}"
+            ),
+            Self::ImplicitClose(ty, name) => write!(
+                f,
+                "compiler.err.unreported.exception.implicit.close: {ty}, {name}"
+            ),
+            Self::AlreadyCaught(ty) => write!(f, "compiler.err.except.already.caught: {ty}"),
+            Self::NeverThrown(ty) => write!(f, "compiler.err.except.never.thrown.in.try: {ty}"),
+            Self::Unreachable(types) => {
+                let suffix = if types.len() == 1 { "" } else { ".1" };
+                write!(
+                    f,
+                    "compiler.warn.unreachable.catch{suffix}: {}",
+                    types.join(",")
+                )
+            }
+        }
+    }
 }
 
 pub(crate) struct Catch<'s> {
@@ -54,7 +125,7 @@ impl<'s> Body<'s, '_, '_> {
             && let Some(precise) = catch.precise.clone()
         {
             for exception in precise {
-                self.escape(exception, at)?;
+                self.check_throw(&exception, at)?;
             }
         } else {
             self.check_throw(&ty, at)?;
@@ -82,9 +153,7 @@ impl<'s> Body<'s, '_, '_> {
 
     fn escape(&mut self, ty: Ty, at: Node<'s>) -> Result<()> {
         if let Some(effects) = &mut self.control.exceptions {
-            if effects.seen.insert(ty.signature()) {
-                effects.thrown.push((ty, at));
-            }
+            effects.exits.push((ty, at));
             return Ok(());
         }
         for (i, declared) in self.method.member.exceptions.iter().enumerate() {
@@ -105,7 +174,92 @@ impl<'s> Body<'s, '_, '_> {
                 return Ok(());
             }
         }
-        Err(error(at, format!("unreported exception {ty}")))
+        self.control.uncaught.push((ty, at));
+        Ok(())
+    }
+
+    fn report_exception(&mut self, at: Node<'s>, offset: TextSize, issue: ExceptionIssue) {
+        let message = match &issue {
+            ExceptionIssue::Uncaught(ty) => format!("unreported exception {ty}"),
+            ExceptionIssue::DefaultConstructor(ty) => {
+                format!("unreported exception {ty} in default constructor")
+            }
+            ExceptionIssue::ImplicitClose(ty, name) => {
+                format!("unreported exception {ty} from implicit close of {name}")
+            }
+            ExceptionIssue::AlreadyCaught(ty) => format!("exception {ty} already caught"),
+            ExceptionIssue::NeverThrown(ty) => {
+                format!("exception {ty} is never thrown in the try body")
+            }
+            ExceptionIssue::Unreachable(types) => {
+                format!("unreachable catch clause for {}", types.join(", "))
+            }
+        };
+        let mut failure = error(at, message);
+        failure.offset = offset;
+        if matches!(issue, ExceptionIssue::Unreachable(_)) {
+            failure.kind = DiagnosticKind::Warning;
+        }
+        self.symbols.log.at(
+            self.class.unit.source,
+            failure.with_detail(Detail::Exception {
+                issue,
+                class_end: self.class.header.node.text_range().end(),
+                static_init: self.initializing == Some(true)
+                    || matches!(self.method.body, Implementation::StaticInit),
+            }),
+        );
+    }
+
+    /// Flush a method, initializer or lambda after its nested bodies have
+    /// been visited. Log.shouldReport owns suppression at a repeated position.
+    pub(crate) fn error_uncaught(&mut self) -> Result<()> {
+        for (ty, at) in std::mem::take(&mut self.control.uncaught) {
+            let ty = TypePrinter::default().ty(&ty, at, self.symbols)?;
+            let mut offset = at.text_range().start();
+            let issue = if let Some(value) = j::Resource::cast(at).and_then(j::Resource::value) {
+                match value {
+                    j::ResourceValueSyntax::ResourceVariableDeclaration(v) => {
+                        let name = v.name().at(at)?;
+                        offset = name.text_range().start();
+                        ExceptionIssue::ImplicitClose(ty, self.class.unit.text(name).into())
+                    }
+                    j::ResourceValueSyntax::VariableAccess(v) => {
+                        offset =
+                            crate::diagnostic::variable_position(v.expression().at(at)?.syntax());
+                        ExceptionIssue::Uncaught(ty)
+                    }
+                    j::ResourceValueSyntax::Bogus(_) => return Err(crate::feature(at)),
+                }
+            } else if at.id() == self.method.node.id() && self.method.body.generated_constructor() {
+                offset = self.class.generated_constructor_position();
+                ExceptionIssue::DefaultConstructor(ty)
+            } else {
+                if let Some(expr) = j::Expression::cast(at) {
+                    offset = match expr {
+                        j::Expression::ObjectCreationExpression(o) => {
+                            o.new_keyword().at(at)?.text_range().start()
+                        }
+                        _ => expression_pos(expr),
+                    };
+                } else if let Some(call) = j::ConstructorInvocation::cast(at) {
+                    offset = call
+                        .arguments()
+                        .at(at)?
+                        .open_paren()
+                        .at(at)?
+                        .text_range()
+                        .start();
+                } else if at.id() == self.method.node.id()
+                    && let Implementation::Constructor(Some(block)) = self.method.body
+                {
+                    offset = block.syntax().text_range().start();
+                }
+                ExceptionIssue::Uncaught(ty)
+            };
+            self.report_exception(at, offset, issue);
+        }
+        Ok(())
     }
 
     /// `AutoCloseable` can be a secondary bound of a resource type, as
@@ -151,7 +305,7 @@ impl<'s> Body<'s, '_, '_> {
     }
 
     pub(super) fn propagate(&mut self, effects: Effects<'s>) -> Result<()> {
-        for (ty, at) in effects.thrown {
+        for (ty, at) in effects.exits {
             self.escape(ty, at)?;
         }
         Ok(())
@@ -162,29 +316,122 @@ impl<'s> Body<'s, '_, '_> {
         effects: Effects<'s>,
         handlers: &mut [Handler],
     ) -> Result<()> {
-        for (ty, at) in effects.thrown {
-            let mut caught = false;
-            for h in &mut *handlers {
-                if self.symbols.assignable(&ty, &h.ty, at)? {
-                    // A later, broader handler is legal (javac warns). The
-                    // narrower handler alone can rethrow this exact type.
-                    h.used = true;
-                    if !caught {
-                        h.precise.push(ty.clone());
-                        caught = true;
+        if handlers.is_empty() || effects.exits.is_empty() {
+            return self.propagate(effects);
+        }
+        // A rethrow can carry the same type through many paths. Check each
+        // distinct type against the handlers once. Bound the pairwise work
+        // for unrelated exception classes independently of the site count.
+        let mut budget = 65536usize;
+        let mut caught = HashMap::new();
+        let mut thrown = Vec::new();
+        let at = effects.exits[0].1;
+        for (ty, site) in effects.exits {
+            let handled = if let Some(&handled) = caught.get(&ty) {
+                handled
+            } else {
+                budget = budget
+                    .checked_sub(thrown.len() + handlers.len())
+                    .ok_or_else(|| unsupported(site, "complex exception flow"))?;
+                self.include_thrown(&mut thrown, &ty, site)?;
+                let mut handled = false;
+                for h in &*handlers {
+                    if self.symbols.assignable(&ty, &h.ty, site)? {
+                        handled = true;
+                        break;
                     }
-                } else if !caught && self.symbols.assignable(&h.ty, &ty, at)? {
-                    // A thrown supertype may reach this catch and still
-                    // escape it. The parameter narrows to the caught type.
-                    h.used = true;
-                    if !self.unchecked(&h.ty, at)? {
+                }
+                caught.insert(ty.clone(), handled);
+                handled
+            };
+            if !handled {
+                self.escape(ty, site)?;
+            }
+        }
+        // FlowAnalyzer.checkCaughtType considers every thrown type, but
+        // precise rethrow excludes types handled by an earlier clause.
+        let mut handled = vec![false; thrown.len()];
+        for h in handlers {
+            for (ty, caught) in thrown.iter().zip(&mut handled) {
+                if self.symbols.assignable(ty, &h.ty, at)? {
+                    h.catchable.push(ty.clone());
+                    if !*caught {
+                        h.precise.push(ty.clone());
+                        *caught = true;
+                    }
+                } else if self.symbols.assignable(&h.ty, ty, at)? {
+                    h.catchable.push(h.ty.clone());
+                    if !*caught {
                         h.precise.push(h.ty.clone());
                     }
                 }
             }
-            if !caught {
-                self.escape(ty, at)?;
+        }
+        Ok(())
+    }
+
+    /// `Check.incl` keeps only maximal types. Store the list in reverse
+    /// so the second prepend in `Check.intersect` restores encounter order.
+    fn include_thrown(&mut self, thrown: &mut Vec<Ty>, ty: &Ty, at: Node<'s>) -> Result<()> {
+        let mut keep = 0;
+        for i in 0..thrown.len() {
+            if self.symbols.assignable(ty, &thrown[i], at)? {
+                // No earlier element can be narrower than ty, since then
+                // it would also be narrower than this element.
+                return Ok(());
             }
+            if !self.symbols.assignable(&thrown[i], ty, at)? {
+                thrown.swap(i, keep);
+                keep += 1;
+            }
+        }
+        thrown.truncate(keep);
+        thrown.push(ty.clone());
+        Ok(())
+    }
+
+    pub(super) fn related_alternatives(
+        &mut self,
+        at: Node<'s>,
+        sub: &Ty,
+        sup: &Ty,
+    ) -> Result<crate::Error> {
+        let mut printer = TypePrinter::default();
+        let subtype = printer.ty(sub, at, self.symbols)?;
+        let supertype = printer.ty(sup, at, self.symbols)?;
+        let mut failure = error(at, "related alternatives in multi-catch");
+        failure.offset = crate::diagnostic::lint::use_position(at);
+        Ok(failure.with_detail(Detail::RelatedAlternatives { subtype, supertype }))
+    }
+
+    pub(super) fn check_caught_types(
+        &mut self,
+        at: Node<'s>,
+        alternatives: &[Handler],
+    ) -> Result<()> {
+        for h in alternatives {
+            let mut printer = TypePrinter::default();
+            let issue = if h.already_caught {
+                ExceptionIssue::AlreadyCaught(printer.ty(&h.ty, at, self.symbols)?)
+            } else if !h.precise.is_empty()
+                || self.unchecked(&h.ty, at)?
+                || matches!(
+                    h.ty.class_name(),
+                    Some("java/lang/Exception" | "java/lang/Throwable")
+                )
+            {
+                continue;
+            } else if h.catchable.is_empty() {
+                ExceptionIssue::NeverThrown(printer.ty(&h.ty, at, self.symbols)?)
+            } else {
+                ExceptionIssue::Unreachable(
+                    h.catchable
+                        .iter()
+                        .map(|ty| printer.ty(ty, at, self.symbols))
+                        .collect::<Result<_>>()?,
+                )
+            };
+            self.report_exception(at, h.offset, issue);
         }
         Ok(())
     }
@@ -200,8 +447,10 @@ impl<'s> Body<'s, '_, '_> {
         // after a conditional rethrow. A catch parameter cannot be shadowed
         // by another local in that scope. Nested classes have a new scope.
         let precise = (is_final || !self.writes_parameter(body, name)).then(|| {
+            // Check.intersect prepends matching alternatives.
             handlers
                 .iter()
+                .rev()
                 .flat_map(|h| h.precise.iter().cloned())
                 .collect()
         });

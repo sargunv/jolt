@@ -78,9 +78,27 @@ fn explicit(
         let spelling = qualified(name);
         // Members of the sealed type itself only enter scope in its body.
         let scope = decl.header.node.parent().unwrap_or(at);
-        let child = symbols
-            .resolve(decl.unit, &spelling, scope)?
-            .ok_or_else(|| error(at, format!("unknown permitted subtype {spelling}")))?;
+        let child = match symbols.resolve(decl.unit, &spelling, scope) {
+            Ok(Some(child)) => child,
+            Ok(None) => return Err(error(at, format!("unknown permitted subtype {spelling}"))),
+            Err(mut failure)
+                if matches!(
+                    failure.detail.as_deref(),
+                    Some(crate::diagnostic::Detail::Access(_))
+                ) =>
+            {
+                // TypeEnter completes the remaining permits entries. An
+                // inaccessible symbol cannot authorize a subclass in Attr.
+                failure.offset = at
+                    .last_token()
+                    .and_then(jolt_syntax::SyntaxToken::prev)
+                    .filter(|t| t.kind() == j::JavaSyntaxKind::Dot.to_raw())
+                    .map_or_else(|| at.text_range().start(), |dot| dot.text_range().start());
+                symbols.log.at(decl.unit.source, failure);
+                continue;
+            }
+            Err(failure) => return Err(failure),
+        };
         if !seen.insert(child.clone()) {
             return Err(error(at, "duplicate permitted subtype"));
         }
@@ -158,7 +176,7 @@ pub(super) fn validate(
                 .map(|child| child.name.clone())
                 .collect()
         };
-        if names.is_empty() {
+        if names.is_empty() && clause.is_none() {
             return Err(decl.unit.source.diagnostic(error(
                 decl.header.node,
                 "sealed type has no permitted direct subtypes",
@@ -268,13 +286,33 @@ fn check_child(
             if !allowed.contains(&child.name)
                 || symbols.readable.is_none() && package(parent) != child.unit.package
             {
-                return Err(error(
+                let parent = parent.clone();
+                let owner = crate::diagnostic::symbol::class_name(&parent, at, symbols);
+                let mut failure = error(
                     at,
                     format!(
-                        "{} is not permitted to extend or implement {parent}",
+                        "{} is not permitted to extend or implement {owner}",
                         child.name
                     ),
-                ));
+                )
+                .with_detail(crate::diagnostic::Detail::CantInheritFromSealed(owner));
+                if let Some(keyword) = j::ClassDeclaration::cast(at)
+                    .and_then(j::ClassDeclaration::class_keyword)
+                    .or_else(|| {
+                        j::InterfaceDeclaration::cast(at)
+                            .and_then(j::InterfaceDeclaration::interface_keyword)
+                    })
+                    .or_else(|| {
+                        j::RecordDeclaration::cast(at)
+                            .and_then(j::RecordDeclaration::record_keyword)
+                    })
+                    .or_else(|| {
+                        j::EnumDeclaration::cast(at).and_then(j::EnumDeclaration::enum_keyword)
+                    })
+                {
+                    failure.offset = keyword.text_range().start();
+                }
+                return Err(failure);
             }
         }
     }

@@ -1054,15 +1054,13 @@ impl<'s> Body<'s, '_, '_> {
         // A type variable has the inherited members of its bounds
         // (§4.4), even inside the declaring class's own nest.
         if member.member.access & access::PRIVATE != 0 && receiver.variable().is_some() {
-            return Err(error(
-                at,
-                format!("inaccessible member {}", member.member.name),
-            ));
+            return Err(self.symbols.member_access_error(member, at));
         }
         if let Receiver::Value(Ty::Class(owner) | Ty::Applied(owner, _) | Ty::Inner(owner, _)) =
             receiver
+            && let Err(failure) = self.symbols.check_type_access(self.class.unit, owner, at)
         {
-            self.symbols.check_type_access(self.class.unit, owner, at)?;
+            return Err(self.symbols.site_access_error(member, at, failure));
         }
         if let Receiver::InterfaceSuper(qualifier) = receiver {
             self.check_default_call(qualifier, member, at)?;
@@ -1096,10 +1094,7 @@ impl<'s> Body<'s, '_, '_> {
                 .symbols
                 .assignable(ty, &Ty::Class(self.class.name.clone()), at)?
         {
-            return Err(error(
-                at,
-                "protected member requires a receiver of the accessing subclass",
-            ));
+            return Err(self.symbols.member_access_error(member, at));
         }
         match (receiver, member.member.access & access::STATIC != 0) {
             (Receiver::Implicit | Receiver::Super, false) => self.load_this(at)?,

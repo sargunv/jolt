@@ -34,6 +34,7 @@ mod exceptions;
 mod patterns;
 mod resources;
 
+pub(super) use exceptions::ExceptionIssue;
 use exceptions::{Catch, Effects};
 
 use indexmap::IndexMap;
@@ -59,6 +60,7 @@ pub(super) struct Control<'s> {
     expressions: Vec<SwitchValue>,
     cleanups: Vec<Cleanup>,
     exceptions: Option<Effects<'s>>,
+    uncaught: Vec<(Ty, Node<'s>)>,
     pub(super) lambda: crate::body::LambdaInference,
     pub(super) catches: Vec<Catch<'s>>,
     protected: Vec<Vec<Assignment>>,
@@ -124,18 +126,52 @@ pub(super) enum SwitchResult {
     Argument(Ty),
 }
 
-/// Gen.hasTry determines whether a switch must save the caller's stack.
+/// Lower.visitTry tests for source statements before translating the
+/// block. An empty statement still counts, even though it emits no code.
+fn has_statements(block: j::Block<'_>) -> bool {
+    block
+        .statements()
+        .is_some_and(|list| list.elements().next().is_some())
+}
+
+fn has_cleanup(
+    catches: Option<j::CatchClauseList<'_>>,
+    finally: Option<j::FinallyClause<'_>>,
+) -> bool {
+    catches.is_some_and(|list| list.elements().next().is_some())
+        || finally
+            .and_then(j::FinallyClause::body)
+            .is_some_and(has_statements)
+}
+
+/// Gen.hasTry scans the lowered switch for handlers in this method.
+/// Follow only the block that survives Lower.visitTry when it removes
+/// a try. Local classes and lambdas generate separate methods.
 fn has_handlers(block: Node<'_>) -> bool {
     use j::JavaSyntaxKind as K;
-    block
-        .descendants()
-        .filter_map(jolt_syntax::SyntaxElement::as_node)
-        .any(|n| {
-            matches!(
-                K::from_raw(n.kind()),
-                K::TryStatement | K::TryWithResourcesStatement | K::SynchronizedStatement
-            )
-        })
+    let mut pending = vec![block];
+    while let Some(node) = pending.pop() {
+        if let Some(stmt) = j::TryStatement::cast(node) {
+            if let Some(body) = stmt.body().filter(|b| has_statements(*b)) {
+                if has_cleanup(stmt.catches(), stmt.finally()) {
+                    return true;
+                }
+                pending.push(body.syntax());
+            } else if let Some(clause) = stmt.finally() {
+                pending.push(clause.syntax());
+            }
+            continue;
+        }
+        match K::from_raw(node.kind()) {
+            K::TryWithResourcesStatement | K::SynchronizedStatement => return true,
+            K::LocalClassOrInterfaceDeclaration | K::ClassBody | K::LambdaExpression => (),
+            _ => pending.extend(
+                node.children()
+                    .filter_map(jolt_syntax::SyntaxElement::as_node),
+            ),
+        }
+    }
+    false
 }
 
 struct Outcomes {
@@ -153,7 +189,8 @@ struct SwitchValue {
     result: SwitchResult,
     exit: Label,
     scope: usize,
-    values: Vec<(Ty, Label)>,
+    // Only an emitted standalone yield needs its own conversion label.
+    values: Vec<(Ty, Option<Label>)>,
     assigned: Option<Vec<Assignment>>,
 }
 
@@ -173,7 +210,9 @@ enum Finalizer {
 
 struct Handler {
     ty: Ty,
-    used: bool,
+    offset: jolt_syntax::TextSize,
+    already_caught: bool,
+    catchable: Vec<Ty>,
     precise: Vec<Ty>,
 }
 
@@ -445,9 +484,12 @@ impl<'s> Body<'s, '_, '_> {
                 }
             }
         }
-        // Gen.visitReturn restores the statement position only after the
-        // result has been saved and all intervening finalizers have run.
-        if transfer == Transfer::Return || resume.is_some() {
+        // Gen.visitReturn saves the position before generating the value.
+        // Gen.visitYield calls unwindBreak after storing the result, so
+        // the yield's pending position has already been consumed.
+        if transfer == Transfer::Return
+            || resume.is_some() && matches!(transfer, Transfer::Jump { .. })
+        {
             self.line(at);
         }
         match transfer {
@@ -648,12 +690,12 @@ impl<'s> Body<'s, '_, '_> {
             // Convert and save the result here, before leaving the try.
             // In particular, unboxing may throw into a surrounding catch.
             self.code.defer_conversion(1 + target.values.len());
-            target.values.push((ty, target.exit));
+            target.values.push((ty, None));
             target.exit
         } else if standalone {
             // Without protected regions we can do the conversion at exit.
             let label = self.code.label();
-            target.values.push((ty, label));
+            target.values.push((ty, Some(label)));
             label
         } else {
             target.exit
@@ -1238,6 +1280,7 @@ impl<'s> Body<'s, '_, '_> {
                 .insert_conversions(std::iter::once(reload).chain(stores));
         } else {
             for (from, label) in value.values {
+                let Some(label) = label else { continue };
                 self.code.bind(label);
                 from.adapt(&ty, &mut self.code);
                 self.code.goto(exit);
@@ -1283,6 +1326,7 @@ impl<'s> Body<'s, '_, '_> {
             j::CatchParameterTypes::Bogus(_) => return Err(feature(at)),
         };
         let first = declared.len();
+        let union = alternatives.len() > 1;
         for t in alternatives {
             let ty = self.symbols.ty(self.class.unit, t)?;
             if matches!(ty, Ty::Variable(..)) {
@@ -1294,19 +1338,29 @@ impl<'s> Body<'s, '_, '_> {
             {
                 return Err(error(at, "catch type must be a Throwable"));
             }
+            let mut already_caught = false;
             for (i, earlier) in declared.iter().enumerate() {
-                if self.symbols.assignable(&ty, &earlier.ty, at)? {
-                    return Err(error(at, "exception already caught"));
-                }
-                if i >= first && self.symbols.assignable(&earlier.ty, &ty, at)? {
-                    return Err(error(at, "related alternatives in multi-catch"));
+                let narrower = self.symbols.assignable(&ty, &earlier.ty, at)?;
+                if i < first {
+                    already_caught |= narrower;
+                } else if narrower || self.symbols.assignable(&earlier.ty, &ty, at)? {
+                    let (sub, sup) = if narrower {
+                        (&ty, &earlier.ty)
+                    } else {
+                        (&earlier.ty, &ty)
+                    };
+                    return Err(self.related_alternatives(t.syntax(), sub, sup)?);
                 }
             }
-            let used = self.unchecked(&ty, at)?
-                || matches!(&ty,Ty::Class(c) if c=="java/lang/Exception" || c=="java/lang/Throwable");
             declared.push(Handler {
                 ty,
-                used,
+                offset: if union {
+                    crate::diagnostic::lint::use_position(t.syntax())
+                } else {
+                    at.text_range().start()
+                },
+                already_caught,
+                catchable: Vec::new(),
                 precise: Vec::new(),
             });
         }
@@ -1330,11 +1384,7 @@ impl<'s> Body<'s, '_, '_> {
         let node = clause.syntax();
         let target = self.code.label();
         self.annotate_catch(clause.parameter().at(node)?)?;
-        for handler in alternatives {
-            if !handler.used {
-                return Err(error(node, "exception never thrown by try body"));
-            }
-        }
+        self.check_caught_types(node, alternatives)?;
         for &(start, end) in ranges {
             for handler in alternatives {
                 self.code
@@ -1376,8 +1426,15 @@ impl<'s> Body<'s, '_, '_> {
         finally: Option<j::FinallyClause<'s>>,
         resources: Option<j::ResourceSpecification<'s>>,
     ) -> Result<bool> {
-        let at = body.syntax();
-        let limit = self.next_slot;
+        // Lower.visitTry drops the enclosing try when only the body
+        // remains. A resource still has its own synthetic handlers.
+        if !has_cleanup(catches, finally) {
+            return if let Some(spec) = resources {
+                self.resources(spec, body)
+            } else {
+                self.block(body)
+            };
+        }
         let mut groups = Vec::new();
         let mut declared = Vec::new();
         for clause in catches
@@ -1388,6 +1445,19 @@ impl<'s> Body<'s, '_, '_> {
             let (count, ty) = self.catch_types(clause, &mut declared)?;
             groups.push((clause, count, ty));
         }
+        self.gen_try(body, groups, &mut declared, finally, resources)
+    }
+
+    fn gen_try(
+        &mut self,
+        body: j::Block<'s>,
+        groups: Vec<(j::CatchClause<'s>, usize, Ty)>,
+        declared: &mut [Handler],
+        finally: Option<j::FinallyClause<'s>>,
+        resources: Option<j::ResourceSpecification<'s>>,
+    ) -> Result<bool> {
+        let at = body.syntax();
+        let limit = self.next_slot;
         // Gen.genTry attributes branches past the handlers to the end of
         // the whole try statement, including the last catch or finally.
         let exit = finally
@@ -1436,11 +1506,18 @@ impl<'s> Body<'s, '_, '_> {
         // A catch cannot intercept an exception thrown by another catch.
         // Both escaping sets are subject to the same finally clause.
         let thrown = self.control.exceptions.replace(Effects::default()).at(at)?;
-        self.distribute(thrown, &mut declared)?;
+        self.distribute(thrown, declared)?;
         // Empty try bodies still require attribution of every catch.
         // Gen omits the handlers, including their locals and annotations.
-        let discarded = (!has_body && !groups.is_empty()).then(|| self.begin_region());
-        let mut handlers = declared.as_slice();
+        let discarded = (!has_body && !groups.is_empty()).then(|| {
+            let first = self
+                .control
+                .expressions
+                .last()
+                .map_or(0, |s| s.values.len());
+            (self.begin_region(), first)
+        });
+        let mut handlers: &[Handler] = declared;
         for (catch, count, ty) in groups {
             self.restore(&before);
             let (group, rest) = handlers.split_at(count);
@@ -1452,8 +1529,15 @@ impl<'s> Body<'s, '_, '_> {
             }
             handlers = rest;
         }
-        if let Some(parent) = discarded {
+        if let Some((parent, first)) = discarded {
             self.code = *parent;
+            // A discarded yield contributes to the switch type but
+            // its branch to the result conversion was never emitted.
+            if let Some(switch) = self.control.expressions.last_mut() {
+                for (_, label) in &mut switch.values[first..] {
+                    *label = None;
+                }
+            }
         }
         let escaping = std::mem::replace(&mut self.control.exceptions, outer).at(at)?;
         let scope = self.control.cleanups.pop().at(at)?;

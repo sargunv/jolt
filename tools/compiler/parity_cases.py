@@ -3648,6 +3648,8 @@ def pattern_ladders():
 
 def parity(*, include_shared=True):
     yield from annotation_errors()
+    yield from checked_exceptions()
+    yield from access_errors()
     yield Case(
         "constructor-delegation-cycles",
         {
@@ -5866,6 +5868,340 @@ class Resources {
         },
         None,
     )
+
+
+def access_errors():
+    # Resolve checks applicability before access. Keep the inaccessible
+    # candidate in a failed overload set and exclude it from a winning one.
+    for name, key, members, body in (
+        (
+            "applicable",
+            "report.access",
+            "private <T> void accept(T value, int... rest) {}",
+            'a.accept("text", 1);',
+        ),
+        (
+            "wrong-argument",
+            "cant.apply.symbol",
+            "private void accept(String value) {}",
+            "a.accept(3);",
+        ),
+        (
+            "overloads",
+            "cant.apply.symbols",
+            """private void accept(String value) {}
+    public void accept(Boolean value) {}""",
+            'a.accept("text");',
+        ),
+        (
+            "constructor",
+            "cant.apply.symbols",
+            """private Api(int value) {}
+    public Api(String value) {}""",
+            "new Api(7);",
+        ),
+        (
+            "visible-wins",
+            None,
+            """private void accept(String value) {}
+    public void accept(Object value) {}""",
+            'a.accept("text");',
+        ),
+        (
+            "private-site",
+            "not.def.access.class.intf.cant.access",
+            """private static class Inner { public int value; }
+    Inner inner;""",
+            """int n = a.inner.value;
+        a.inner.hashCode();""",
+        ),
+        (
+            "varargs",
+            "cant.apply.symbol",
+            """private static class Hidden {}
+    Hidden get() { return null; }
+    void accept(Hidden... values) {}""",
+            """a.accept();
+        a.accept(a.get());""",
+        ),
+        (
+            "overloaded-varargs",
+            "prob.found.req",
+            """private static class Hidden {}
+    Hidden get() { return null; }
+    <T> void accept(Hidden... values) {}
+    <T> void accept(Object... values) {}""",
+            """a.accept(a.get());
+        a.<String>accept(a.get());""",
+        ),
+    ):
+        source = f"""class Api {{
+    {members}
+}}
+class Caller {{
+    void call(Api a) {{
+        {body}
+    }}
+}}
+"""
+        yield Case("access-" + name, {"Caller.java": source}, None, key)
+    yield Case(
+        "access-protected-qualifier",
+        {
+            "api/Base.java": """package api;
+public class Base<T> {
+    protected T value;
+    protected T accept(T arg) { return arg; }
+}
+""",
+            "Caller.java": """class Caller extends api.Base<String> {
+    void call(api.Base<String> other) {
+        String s = other.value;
+        other.accept("text");
+    }
+}
+""",
+        },
+        None,
+        "report.access",
+    )
+    yield Case(
+        "access-permits",
+        {
+            "Base.java": """sealed class Base permits Scope.Child {}
+class Scope {
+    private static final class Child extends Base {}
+}
+"""
+        },
+        None,
+        "report.access",
+    )
+
+
+def checked_exceptions():
+    # FlowAnalyzer queues uncaught exceptions by site until the end of
+    # each method or lambda. Catch errors and warnings are issued during
+    # the scan, so the full stderr comparison checks more than source order.
+    unreported = "unreported.exception.need.to.catch.or.throw"
+    for name, key, members in (
+        (
+            "generic-reference",
+            None,
+            """    interface A { <E extends Exception> void call(E e) throws E; }
+    interface B { <F extends Exception> void call(F f) throws F; }
+    interface Both extends A, B {}
+    static <X extends Exception> void relay(X x) throws X { throw x; }
+    Both callback = Flow::relay;
+    void run(IOException e) throws IOException { callback.call(e); }""",
+        ),
+        (
+            "generic-reference-wide",
+            "incompatible.thrown.types.in.mref",
+            """    interface A { <E extends Exception> void call(E e) throws E; }
+    static void wide(Exception x) throws Exception {}
+    A callback = Flow::wide;""",
+        ),
+        (
+            "reference-list",
+            "incompatible.thrown.types.in.mref",
+            """    interface Task { void run() throws IOException; }
+    static void bad() throws IOException, InterruptedException {}
+    Task callback = Flow::bad;""",
+        ),
+        (
+            "throw-sites",
+            unreported,
+            """    void run(boolean first) {
+        if (first) throw new IOException();
+        throw new IOException();
+    }""",
+        ),
+        (
+            "call-order",
+            unreported,
+            """    int read() throws IOException { return 0; }
+    void use(int a, int b) throws InterruptedException, IOException {}
+    void run() {
+        use(read(), read());
+    }""",
+        ),
+        (
+            "repeated-sites",
+            unreported,
+            """    void read() throws IOException {}
+    void run() {
+        try {
+            read(); read();
+        } catch (RuntimeException ignored) {
+            read();
+        }
+    }""",
+        ),
+        (
+            "never-thrown",
+            "except.never.thrown.in.try",
+            """    void run() {
+        try {} catch (IOException ignored) {}
+        try {} catch (java.io.EOFException | InterruptedException ignored) {}
+    }""",
+        ),
+        (
+            "already-caught",
+            "except.already.caught",
+            """    void run() {
+        try { throw new IOException(); }
+        catch (Exception first) {}
+        catch (IOException second) {}
+    }""",
+        ),
+        (
+            "related-alternatives",
+            "multicatch.types.must.be.disjoint",
+            """    void run() {
+        try { throw new IOException(); }
+        catch (IOException | Exception related) {}
+    }""",
+        ),
+        (
+            "unreachable-catch",
+            None,
+            """    void read() throws EOFException {}
+    void run() {
+        try { read(); }
+        catch (EOFException first) {}
+        catch (IOException rest) {}
+    }""",
+        ),
+        (
+            "unreachable-catch-pair",
+            unreported,
+            """    void read() throws EOFException, FileNotFoundException {}
+    void specific() {
+        try { read(); }
+        catch (EOFException | FileNotFoundException both) { throw both; }
+        catch (IOException rest) {}
+    }
+    void broad() {
+        try { read(); }
+        catch (Exception both) { throw both; }
+    }""",
+        ),
+        (
+            "precise-rethrow",
+            unreported,
+            """    void read() throws IOException, InterruptedException {}
+    void run() throws IOException {
+        try { read(); }
+        catch (Exception failure) { throw failure; }
+    }""",
+        ),
+        (
+            "reassigned-rethrow",
+            unreported,
+            """    void run(boolean fail) throws IOException {
+        try { throw new IOException(); }
+        catch (Exception failure) {
+            if (fail) throw failure;
+            failure = new IOException();
+        }
+    }""",
+        ),
+        (
+            "default-constructor",
+            "unreported.exception.default.constructor",
+            """    static class Base {
+        Base() throws IOException {}
+    }
+    static class Child extends Base {}""",
+        ),
+        (
+            "constructor-sites",
+            unreported,
+            """    static class Base {
+        Base() throws IOException {}
+    }
+    static class Child extends Base {
+        Child() { super(); }
+    }
+    Base build() { return new Base(); }""",
+        ),
+        (
+            "implicit-close",
+            "unreported.exception.implicit.close",
+            """    void run(InputStream input) {
+        try (InputStream first = input; InputStream second = input) {
+            first.read();
+            second.read();
+        }
+    }""",
+        ),
+        (
+            "resource-order",
+            unreported,
+            """    InputStream open() throws InterruptedException { return null; }
+    void run() {
+        try (InputStream first = open(); InputStream second = open()) {}
+    }""",
+        ),
+        (
+            "resource-reference",
+            unreported,
+            """    final InputStream other = null;
+    void run(InputStream input) {
+        try (input; this.other) {}
+    }""",
+        ),
+        (
+            "lambda-body",
+            unreported,
+            """    void read() throws IOException {}
+    void run() throws IOException {
+        Runnable first = () -> read();
+        Runnable second = () -> { read(); throw new IOException(); };
+    }""",
+        ),
+        (
+            "pending-order",
+            unreported,
+            """    void read() throws IOException {}
+    void run() {
+        read();
+        Runnable callback = () -> read();
+        try {} catch (IOException ignored) {}
+        read();
+    }""",
+        ),
+        (
+            "finally-order",
+            unreported,
+            """    void read() throws IOException {}
+    void run() {
+        try { read(); }
+        finally { read(); }
+        try { read(); }
+        finally { throw new InterruptedException(); }
+    }""",
+        ),
+        (
+            "class-order",
+            unreported,
+            """    static int read() throws IOException { return 0; }
+    void run() { read(); }
+    int value = read();
+    static int initial = read();
+    static class Nested {
+        void run() { read(); }
+    }""",
+        ),
+    ):
+        source = f"""import java.io.*;
+
+class Flow {{
+{members}
+}}
+"""
+        yield Case("checked-" + name, {"Flow.java": source}, None, key)
 
 
 def extended(*, include_shared=True):

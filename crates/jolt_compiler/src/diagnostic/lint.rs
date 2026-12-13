@@ -657,7 +657,7 @@ fn type_order(at: Node<'_>) -> TextSize {
 
 // javac positions a qualified selection on its final dot and an object
 // creation on the `new` keyword, including after an enclosing instance.
-pub(super) fn use_position(at: Node<'_>) -> jolt_syntax::TextSize {
+pub(crate) fn use_position(at: Node<'_>) -> jolt_syntax::TextSize {
     if let Some(name) = method_name(at) {
         return name.text_range().start();
     }

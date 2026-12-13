@@ -25,7 +25,11 @@ full `core` suite. It checks multiple errors, warning suppression, unchecked
 notes, diagnostic limits and partial output. The `assignment-*` cases check
 definite assignment of locals and fields, constructor exits, loops, and the
 order and positions of errors in lambdas, inner classes, guards and resources.
-The `constructor-delegation-*` cases check which call javac identifies when
+The `checked-*` cases cover pending exceptions, unreachable catches, precise
+rethrow, implicit resource closes, constructor calls and generic method
+references. The `access-*` cases cover visibility through qualified names,
+overload selection with inaccessible varargs types and sealed class permits. The
+`constructor-delegation-*` cases check which call javac identifies when
 constructors form a cycle, including multiple cycles in the same class. The
 `ambiguity-*` cases check the order of competing declarations, the signatures
 and owners printed for them, and further errors after resolution. They include

@@ -68,10 +68,12 @@ the operand. The diagnostic printer uses declaration metadata to distinguish
 nested classes from identifiers containing `$`. It numbers wildcard captures by
 first use across the types in a diagnostic, including the signatures of
 competing overloads. A lambda return adds the enclosing return constraint to the
-conversion error. For a deferred argument, the raw diagnostic can refer to the
-expression by its UTF-16 column, with a line number if the argument starts on
-another line. Warning coverage and recovery after errors are incomplete,
-especially during generic inference.
+conversion error. An access error identifies the declaration and its owner. An
+inaccessible varargs element type is checked after overload selection, so a less
+specific accessible overload cannot replace the selected call. For a deferred
+argument, the raw diagnostic can refer to the expression by its UTF-16 column,
+with a line number if the argument starts on another line. Warning coverage and
+recovery after errors are incomplete, especially during generic inference.
 
 ## Compile a library and its client
 
@@ -254,12 +256,12 @@ readability and exports.
    the identity of the original local through synthetic parameters and fields.
    Once all writes are known, `CaptureAnalyzer` checks each source use. A
    synthetic constructor argument does not count as a read. For a type that
-   completes attribution, Flow reports missing returns first, then assignment
-   errors and finally invalid captures. Argument fragments preserve evaluation
-   order while overload resolution chooses conversions. Each fragment retains
-   its source argument. Boxing and unboxing calls take the start of that operand
-   as their line position. A qualifier's null check uses the position of the
-   expression tree, which may point to a dot or opening parenthesis on a
+   completes attribution, Flow checks missing returns, definite assignment,
+   checked exceptions and captures in that order. Argument fragments preserve
+   evaluation order while overload resolution chooses conversions. Each fragment
+   retains its source argument. Boxing and unboxing calls take the start of that
+   operand as their line position. A qualifier's null check uses the position of
+   the expression tree, which may point to a dot or opening parenthesis on a
    different line. A folded primitive retains its value until the target type
    determines which constant to load. For a boxed update such as
    `values[i++] += n`, lowering evaluates the array and index from left to
@@ -574,20 +576,29 @@ a known or inferred result, no captured locals, and enough information to
 determine the receiver and checked exceptions. Other bodies use recursive
 lowering. Both paths limit lambda nesting to 32.
 
-Checked exceptions flow through each try body and its resource cleanup. Catch
-clauses consume matching exceptions in order. Rethrowing an effectively final
-catch parameter preserves the set of exceptions that can reach that handler. An
-abrupt exit from a finally block can supersede an earlier throw, return, yield
-or jump.
+Flow keeps each potential throw site until it reaches a handler or escapes the
+method, initializer or lambda. It visits all resource initializers before the
+implicit closes, then visits the try body. The distinct thrown types determine
+which catches are reachable and which types an effectively final catch parameter
+can rethrow. For each distinct type, Flow charges one unit per previously
+retained type and per handler against a limit of 65,536 units per try. Repeated
+sites share the result of the handler lookup.
+
+Catch diagnostics arise during the scan. Uncaught exceptions are reported when
+the enclosing body finishes. A lambda has its own pending exits, so its errors
+can precede those from earlier calls in the enclosing method. A normally
+completing `finally` contributes its own pending exits before those of the try
+and catches. An abrupt finalizer discards the earlier exits.
 
 Flow holds an exit's assignment facts until it knows which finalizers complete.
-Generation records the scopes each exit crosses. A `finally` block is checked
-once, so each lambda or local class in it has a single identity. Generation
-copies the block at each exit, relocating its labels, local slots and source
-positions. An abrupt finalizer discards the rest of that exit. A catch range
-excludes its own finalizer. A synchronized block protects the monitor release
-itself. The exceptional path starts with the locals from entry to the try, even
-when the exception table drops a zero-length range.
+Generation records the scopes each exit crosses. Lower drops a try with no
+catches and an empty finalizer, retaining any resource cleanup. A `finally`
+block is checked once, so each lambda or local class in it has a single
+identity. Generation copies the block at each exit, relocating its labels, local
+slots and source positions. An abrupt finalizer discards the rest of that exit.
+A catch range excludes its own finalizer. A synchronized block protects the
+monitor release itself. The exceptional path starts with the locals from entry
+to the try, even when the exception table drops a zero-length range.
 
 Each resource protects the declarations to its right and closes in reverse
 order. If the body throws, a failure during close becomes a suppressed exception

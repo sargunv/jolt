@@ -865,6 +865,123 @@ def nested_finalizers():
     )
 
 
+def empty_finalizers():
+    yield Case(
+        "empty-finally-return-throw",
+        {
+            "Empty.java": """class Empty {
+    static long run(boolean fail) {
+        try {
+            if (fail) throw new IllegalStateException();
+            return 42L;
+        } finally {
+            // This block has no statements.
+        }
+    }
+
+    public static void main(String[] args) {
+        try {
+            run(true);
+        } catch (IllegalStateException expected) {
+            System.out.println(run(false));
+        }
+    }
+}
+"""
+        },
+        "Empty",
+    )
+    yield Case(
+        "empty-finally-switch-and-catches",
+        {
+            "Dispatch.java": """class Dispatch {
+    static int run(int x) {
+        return 7 + switch (x) {
+            default -> {
+                try { yield x; } finally {}
+            }
+        };
+    }
+
+    static int emptyBody(int x) {
+        var value = switch (x) {
+            default -> {
+                try {} catch (RuntimeException ex) { yield 2; }
+                yield 1;
+            }
+        };
+        return value;
+    }
+
+    static int caught(int x) {
+        try {
+            return 12 / x;
+        } catch (ArithmeticException e) {
+            return -1;
+        } finally {}
+    }
+
+    static int notEmpty(int x) {
+        try { return x; }
+        finally { ; }
+    }
+
+    public static void main(String[] args) {
+        System.out.println(run(5) + emptyBody(5) + caught(0) + notEmpty(10));
+    }
+}
+"""
+        },
+        "Dispatch",
+    )
+    yield Case(
+        "empty-finally-resource",
+        {
+            "Close.java": """class Close implements AutoCloseable {
+    public void close() {
+        System.out.println("closed");
+    }
+
+    static int run() {
+        try (Close c = new Close()) {
+            return 11;
+        } finally {}
+    }
+
+    public static void main(String[] args) {
+        System.out.println(run());
+    }
+}
+"""
+        },
+        "Close",
+    )
+    yield Case(
+        "empty-finally-yield-lines",
+        {
+            "Yield.java": """class Yield {
+    static int run(int x) {
+        return switch (x) {
+            default -> {
+                try {
+                    yield x + 1;
+                } finally {
+                    System.out.println("cleanup");
+                }
+            }
+        };
+    }
+
+    public static void main(String[] args) {
+        System.out.println(run(3));
+    }
+}
+"""
+        },
+        "Yield",
+    )
+
+
 def pattern_bindings():
     yield Case(
         "pattern-preserved-ladder",
@@ -1628,6 +1745,7 @@ def lowering():
     yield from expression_lowering()
     yield from jumps()
     yield from nested_finalizers()
+    yield from empty_finalizers()
     yield from pattern_bindings()
     yield from frames()
     yield from bounded_functional_results()

@@ -106,10 +106,7 @@ impl ReferenceSite<'_> {
         let mut call = symbols.reference_call(&self, at)?;
         if matches!(receiver, Ty::Variable(..)) && call.method.member.access & access::PRIVATE != 0
         {
-            return Err(error(
-                at,
-                "private method is not inherited by a type variable",
-            ));
+            return Err(symbols.member_access_error(&call.method, at));
         }
         let new = name == "<init>";
         let unbound = matches!(binding, Binding::Type | Binding::Secondary)
@@ -223,7 +220,16 @@ impl Symbols<'_> {
                     continue 'throws;
                 }
             }
-            return Err(error(at, format!("unreported exception {ty}")));
+            // Attr.checkReferenceCompatible reports the entire referent
+            // throws clause, including types handled by the descriptor.
+            let mut printer = crate::diagnostic::symbol::TypePrinter::default();
+            let types = thrown
+                .iter()
+                .map(|ty| printer.ty(ty, at, self))
+                .collect::<Result<Vec<_>>>()?
+                .join(",");
+            return Err(error(at, format!("unreported exception {ty}"))
+                .with_detail(crate::diagnostic::Detail::IncompatibleThrownTypes(types)));
         }
         Ok(())
     }

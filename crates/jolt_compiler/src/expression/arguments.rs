@@ -680,6 +680,27 @@ impl<'s> Body<'s, '_, '_> {
                     .map_err(|e| {
                         applicability::specialization(e, at, &call, types, site, symbols, owner)
                     })?;
+                // Resolve.varargsAccessible runs in CHECK mode. Rejecting a
+                // candidate earlier could pick a less specific overload.
+                if let Some((_, element)) = &call.spread
+                    && let Err(e) = symbols.check_reference_access(self.class.unit, element, at)
+                {
+                    if !matches!(
+                        e.detail.as_deref(),
+                        Some(crate::diagnostic::Detail::Access(_))
+                    ) {
+                        return Err(e);
+                    }
+                    return Err(applicability::inaccessible_varargs(
+                        at,
+                        owner,
+                        &call,
+                        types,
+                        site,
+                        symbols,
+                        &self.class.name,
+                    )?);
+                }
                 Ok((call, thrown))
             },
         )
@@ -744,8 +765,8 @@ impl<'s> Body<'s, '_, '_> {
                 .starts_with("([Ljava/lang/Object;)");
         let targets = if polymorphic { &types } else { &params };
         for ((fragment, from), to) in fragments.iter_mut().zip(&types).zip(targets) {
-            if let Fragment::Code(code, Some(erased), _) = fragment
-                && let Some(name) = self.coercion(from, &erased.ty, to, at)?
+            if let Fragment::Code(code, Some(erased), argument) = fragment
+                && let Some(name) = self.coercion(from, &erased.ty, to, *argument)?
             {
                 erased.checkcast(code, &name);
             }
@@ -753,10 +774,8 @@ impl<'s> Body<'s, '_, '_> {
         if polymorphic {
             return self.polymorphic_call(method, ret, &types, fragments, at);
         }
-        if let Some((_, component)) = &spread {
-            self.symbols
-                .check_reference_access(self.class.unit, component, at)?;
-        } else if method.member.access & access::VARARGS != 0
+        if spread.is_none()
+            && method.member.access & access::VARARGS != 0
             && let (Some(actual), Some(formal @ Ty::Array(element))) = (types.last(), params.last())
             && actual.erasure() != formal.erasure()
             && self.symbols.assignable(actual, element, at)?

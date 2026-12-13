@@ -27,9 +27,9 @@
 
 //! Resolve keeps method-check failures until every applicability phase has
 //! failed. Only then does the diagnostic need source types and locations.
-use super::{Conversion, Detail, Fragment, lint, symbol};
+use super::{Conversion, Detail, Fragment, access::AccessError, lint, symbol};
 use crate::{
-    Error, Node, Result, Source, error,
+    Error, Node, Required, Result, Source, error,
     generics::Inference,
     symbols::{Call, Invocation, MethodCandidate, Rejection, Resolved, Symbols, TypeArgumentError},
     types::Ty,
@@ -64,16 +64,34 @@ struct Signature {
 
 #[derive(Debug, Clone)]
 enum Reason {
+    Access(AccessError),
+    VarargsAccess {
+        element: String,
+        kind: &'static str,
+        caller: String,
+    },
     Count(usize),
     Bound(String, String),
     Arity,
-    Argument { varargs: bool, detail: Fragment },
+    Argument {
+        varargs: bool,
+        detail: Fragment,
+    },
 }
 
 impl fmt::Display for Candidate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let variables = &self.signature.variables;
         match &self.reason {
+            Reason::Access(access) => access.fragment(f),
+            Reason::VarargsAccess {
+                element,
+                kind,
+                caller,
+            } => write!(
+                f,
+                "(compiler.misc.inaccessible.varargs.type: {element}, kindname.{kind}, {caller})"
+            ),
             Reason::Count(n) => write!(f, "(compiler.misc.wrong.number.type.args: {n})"),
             Reason::Bound(actual, bound) => write!(
                 f,
@@ -161,6 +179,8 @@ struct Failure<'a> {
 }
 
 enum Mismatch<'a> {
+    Access,
+    VarargsAccess(&'a str),
     Arity,
     Conversion(usize, &'a Ty),
     Functional(&'a Fragment),
@@ -289,6 +309,24 @@ impl Printer<'_, '_, '_> {
     ) -> Result<Reason> {
         let mut varargs = false;
         let detail = match failure.reason {
+            Mismatch::Access => {
+                return Ok(Reason::Access(AccessError::member(
+                    failure.method,
+                    self.at,
+                    self.symbols,
+                )));
+            }
+            Mismatch::VarargsAccess(owner) => {
+                let (_, element) = failure.spread.at(self.at)?;
+                let class = self.symbols.get(owner, self.at)?;
+                let kind = symbol::class_kind(class.access, class.record_components.is_some());
+                let caller = symbol::class_name(owner, self.at, self.symbols);
+                return Ok(Reason::VarargsAccess {
+                    element: self.ty(element)?,
+                    kind,
+                    caller,
+                });
+            }
             Mismatch::Arity => return Ok(Reason::Arity),
             Mismatch::Type(t) => {
                 return Ok(match t {
@@ -339,7 +377,10 @@ impl Printer<'_, '_, '_> {
         } else {
             ("method", method.member.name.clone())
         };
-        let deferred = context.as_ref().is_some_and(|c| c.deferred);
+        // Resolve.varargsAccessible reports at the invocation position
+        // and uses the inference diagnostic for inferred type arguments.
+        let deferred = context.as_ref().is_some_and(|c| c.deferred)
+            || matches!(failures[0].reason, Mismatch::VarargsAccess(_));
         let offset = position(self.at, deferred);
         // RichDiagnosticFormatter walks each argument in diagnostic order.
         // Single-symbol diagnostics start with formals, multi-symbol ones
@@ -375,7 +416,10 @@ impl Printer<'_, '_, '_> {
                         },
                     ..
                 } => write!(message, ", cannot convert {found} to {required}"),
-                Reason::Argument { .. } => Ok(()),
+                Reason::VarargsAccess { element, .. } => {
+                    write!(message, ", inaccessible varargs element type {element}")
+                }
+                Reason::Argument { .. } | Reason::Access(_) => Ok(()),
             }
             .unwrap();
         }
@@ -452,6 +496,25 @@ pub(crate) fn specialization(
     typed(at, owner, vec![(call, reason)], types, site, symbols).unwrap_or_else(|e| e)
 }
 
+pub(crate) fn inaccessible_varargs(
+    at: Node<'_>,
+    owner: &str,
+    call: &Call,
+    types: &[Ty],
+    site: Inference<'_>,
+    symbols: &mut Symbols<'_>,
+    caller: &str,
+) -> Result<Error> {
+    typed(
+        at,
+        owner,
+        vec![(call, Mismatch::VarargsAccess(caller))],
+        types,
+        site,
+        symbols,
+    )
+}
+
 pub(crate) fn rejected<'a>(
     at: Node<'_>,
     owner: &str,
@@ -466,6 +529,7 @@ pub(crate) fn rejected<'a>(
             return Ok(None);
         };
         let reason = match rejection {
+            Rejection::Access => Mismatch::Access,
             Rejection::TypeArguments(t) => Mismatch::Type(t),
             Rejection::Arity => Mismatch::Arity,
             Rejection::Argument(index) => Mismatch::Conversion(*index, &choice.params[*index]),

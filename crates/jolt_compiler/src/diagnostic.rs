@@ -26,6 +26,7 @@
 // See licenses/openjdk for source files and additional notices.
 
 //! Source positions and the boundary between invalid and unsupported input.
+pub(super) mod access;
 pub(super) mod applicability;
 pub(super) mod cycles;
 pub(super) mod lint;
@@ -302,6 +303,9 @@ pub(super) fn incompatible(
 /// attribution fails. The CLI never has to parse a human-readable message.
 #[derive(Debug, Clone)]
 pub(super) enum Detail {
+    Access(access::AccessError),
+    CantInheritFromSealed(String),
+    IncompatibleThrownTypes(String),
     Application(applicability::Application),
     // A failed specialization contributes its offending parameter to Resolve.
     ArgumentMismatch {
@@ -370,6 +374,15 @@ pub(super) enum Detail {
     },
     MissingDeprecatedAnnotation {
         order: jolt_syntax::TextSize,
+    },
+    RelatedAlternatives {
+        subtype: String,
+        supertype: String,
+    },
+    Exception {
+        issue: crate::control::ExceptionIssue,
+        class_end: jolt_syntax::TextSize,
+        static_init: bool,
     },
     Assignment {
         issue: AssignmentIssue,
@@ -586,9 +599,23 @@ impl fmt::Display for AnnotationIssue {
     }
 }
 
+fn write_missing(f: &mut fmt::Formatter<'_>, kind: &str, name: &str, owner: &str) -> fmt::Result {
+    write!(
+        f,
+        "compiler.err.cant.resolve.location: kindname.{kind}, {name}, , , (compiler.misc.location: kindname.class, {owner}, null)"
+    )
+}
+
 impl fmt::Display for Detail {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Access(access) => access.fmt(f),
+            Self::IncompatibleThrownTypes(types) => {
+                write!(f, "compiler.err.incompatible.thrown.types.in.mref: {types}")
+            }
+            Self::CantInheritFromSealed(name) => {
+                write!(f, "compiler.err.cant.inherit.from.sealed: {name}")
+            }
             Self::Ambiguous {
                 name,
                 first,
@@ -625,14 +652,8 @@ impl fmt::Display for Detail {
                 f.write_str("compiler.err.improperly.formed.type.inner.raw.param")
             }
             Self::CyclicInheritance(name) => write!(f, "compiler.err.cyclic.inheritance: {name}"),
-            Self::MissingClass { name, owner } => write!(
-                f,
-                "compiler.err.cant.resolve.location: kindname.class, {name}, , , (compiler.misc.location: kindname.class, {owner}, null)"
-            ),
-            Self::MissingVariable { name, owner } => write!(
-                f,
-                "compiler.err.cant.resolve.location: kindname.variable, {name}, , , (compiler.misc.location: kindname.class, {owner}, null)"
-            ),
+            Self::MissingClass { name, owner } => write_missing(f, "class", name, owner),
+            Self::MissingVariable { name, owner } => write_missing(f, "variable", name, owner),
             Self::BinaryOperator { op, left, right } => write!(
                 f,
                 "compiler.err.operator.cant.be.applied.1: {op}, {left}, {right}"
@@ -666,6 +687,11 @@ impl fmt::Display for Detail {
             Self::Assignment { issue, name, .. } => {
                 write!(f, "compiler.err.{}: {name}", issue.key())
             }
+            Self::RelatedAlternatives { subtype, supertype } => write!(
+                f,
+                "compiler.err.multicatch.types.must.be.disjoint: {subtype}, {supertype}"
+            ),
+            Self::Exception { issue, .. } => issue.fmt(f),
             Self::Capture { context, name } => context.draw(f, name),
             Self::FinalVariable { name, is_static } => {
                 let flags = if *is_static { "static final" } else { "final" };
