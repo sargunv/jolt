@@ -61,8 +61,15 @@ these internal APIs can produce mandatory warnings even on an import. Jolt
 recognizes declaration-scoped `@SuppressWarnings`. After an unresolved name, the
 compiler can still check independent operands in a binary expression and both
 arms of a conditional. Short-circuit expressions keep the pattern bindings in
-scope on each path. Warning coverage and recovery after errors are incomplete,
-especially during overload resolution.
+scope on each path. Independent field and local initializers can report separate
+errors. A failed conversion points to the expression's preferred position, such
+as the opening parenthesis of a method call. For casts the position belongs to
+the operand. The diagnostic printer uses declaration metadata to distinguish
+nested classes from identifiers containing `$`. It numbers wildcard captures by
+first use across the found and required types of a single diagnostic. A lambda
+return adds the enclosing return constraint to the conversion error. Warning
+coverage and recovery after errors are incomplete, especially during generic
+inference.
 
 ## Compile a library and its client
 
@@ -378,6 +385,15 @@ target of the assignment constrains the selected call. An explicit type such as
 `new Box<Integer>(1)` fixes the class argument during overload resolution and
 can select a different constructor. The same distinction applies to `Box::new`
 and `Box<Integer>::new`.
+
+Within each declaring class, overload resolution visits candidates in reverse
+declaration order. A method more specific than every competing method becomes
+the unique choice. Otherwise the resolver keeps incomparable candidates and
+reports the first conflicting pair with their original signatures and owners.
+The comparison budget is 65,536 pairs per selection. A speculative lookup
+returns the ambiguity to its caller. During attribution the compiler records the
+error and can use the first reported declaration to check the arguments. This
+lets a single call produce both an ambiguity and a conversion error.
 
 Overload resolution considers functional arguments together. It uses lambda
 arity, explicit parameter types, return expressions and the signatures of exact

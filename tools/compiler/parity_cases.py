@@ -1568,7 +1568,757 @@ class Lambdas {
     )
 
 
+def resolution():
+    yield Case(
+        "warning-removal-dollar",
+        {
+            "Demo.java": """package graph;
+class Old$Api {
+    @Deprecated(forRemoval=true) static class Old$Type {}
+    @Deprecated(forRemoval=true) static void old$Method() {}
+}
+class Demo {
+    Old$Api.Old$Type field;
+    void test() { Old$Api.old$Method(); }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "ambiguity-method-super",
+        {
+            "Demo.java": """class Base {
+    void f(Object a, String b) {}
+}
+abstract class Parent extends Base {
+    abstract void f(String a, Object b);
+}
+class Demo extends Parent {
+    void f(String a, Object b) {}
+    void test() { super.f("", ""); }
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-method-recovery",
+        {
+            "Demo.java": """class Demo {
+    int f(CharSequence x) { return 1; }
+    int f(String x) { return 2; }
+    int f(Integer x) { return 3; }
+    void test() {
+        String s = f(null);
+        f(null);
+    }
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-method-import",
+        {
+            "Demo.java": """package demo;
+import static demo.First.*;
+import static demo.Second.*;
+class First { static int f(int x) { return x; } }
+class Second { static int f(int x) { return x; } }
+class Demo { int run() { return f(2); } }
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-method-winner",
+        {
+            "Demo.java": """class Demo {
+    static int f(String s) { return 1; }
+    static int f(CharSequence s) { return 2; }
+    static int f(java.io.Serializable s) { return 3; }
+    public static void main(String[] args) { System.out.println(f(null)); }
+}
+"""
+        },
+        "Demo",
+    )
+    yield Case(
+        "conversion-captures",
+        {
+            "Demo.java": """import java.util.Map;
+class Demo {
+    void test(Map<? extends Number, ? super Integer> values) {
+        Map<String, Integer> map = values;
+        Map<String, Integer> again = values;
+    }
+}
+"""
+        },
+        None,
+        "prob.found.req",
+    )
+    yield Case(
+        "conversion-cast",
+        {
+            "Demo.java": """import java.util.List;
+class Demo {
+    static class Base {}
+    static class Child extends Base {}
+    void test(List<? super Base> values) {
+        List<Child> list = (List<Child>) values;
+        String name = (String) values.size();
+    }
+}
+"""
+        },
+        None,
+        "prob.found.req",
+    )
+    yield Case(
+        "conversion-lambda-return",
+        {
+            "Demo.java": """import java.util.function.Supplier;
+class Demo {
+    Supplier<String> a = () -> 1 + 2;
+    Supplier<String> b = () -> { return Integer.valueOf(3); };
+}
+"""
+        },
+        None,
+        "prob.found.req",
+    )
+    yield Case(
+        "ambiguity-symbol-anonymous",
+        {
+            "Demo.java": """package samples;
+
+class Outer {
+    void test() {
+        new Object() {
+            void f(String key) {}
+            void f(Integer value) {}
+        }.f(null);
+    }
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-symbol-ctor-generic-inner",
+        {
+            "Demo.java": """package samples;
+
+class Outer<T> {
+    class Pair {
+        <X> Pair(T key, X x, String y) {}
+        <Y> Pair(T key, Y x, Integer y) {}
+    }
+    void test(T t) { new Pair(t, 1, null); }
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-symbol-dollar",
+        {
+            "Demo.java": """package samples;
+
+class Dollar$Class {
+    static void pick$1(Dollar$Class d) {}
+    static void pick$1(Integer i) {}
+    void test() { pick$1(null); }
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-symbol-generic-map",
+        {
+            "Demo.java": """package samples;
+
+import java.util.Map;
+
+class Dispatch {
+    static <K,V> void select(Map<K,? extends V> items, String key) {}
+    static <K,V> void select(Map<K,? super V> items, Integer key) {}
+    void test() { select(null, null); }
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-symbol-inner-ctor",
+        {
+            "Demo.java": """package samples;
+
+class Shell {
+    class Box {
+        Box(String a) {}
+        Box(Integer b) {}
+    }
+    void test() { new Box(null); }
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-symbol-local-class",
+        {
+            "Demo.java": """package samples;
+
+class Outer {
+    void test(int i) {
+        class Local {
+            Local(String text) { System.out.print(i); }
+            Local(Integer number) { System.out.print(i); }
+        }
+        new Local(null);
+    }
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-symbol-local-member",
+        {
+            "Demo.java": """package samples;
+
+class Outer {
+    void test() {
+        class Local {
+            class Sub {
+                void f(Local key) {}
+                void f(Sub value) {}
+            }
+        }
+        new Local().new Sub().f(null);
+    }
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-symbol-nested-ctor",
+        {
+            "Demo.java": """package samples;
+
+class Shell {
+    static class Box {
+        Box(String a) {}
+        Box(Integer b) {}
+    }
+    void test() { new Box(null); }
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-symbol-nested-generic",
+        {
+            "Demo.java": """package samples;
+
+class Parent<T> {
+    class Child<U> {}
+}
+class Dispatch {
+    static class Over {
+        static <X> void select(Parent<String>.Child<X> key) {}
+        static void select(Integer key) {}
+    }
+    void test() { Over.select(null); }
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-symbol-static-outer",
+        {
+            "Demo.java": """package samples;
+
+class Shell {
+    static class Box {
+        Box(Shell shell, String a) {}
+        Box(Shell shell, Integer b) {}
+    }
+    void test() { new Box(this, null); }
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-symbol-varargs",
+        {
+            "Demo.java": """class Cases {
+    static class Key {}
+    static void choose(Key[]... names) {}
+    static void choose(int[]... names) {}
+    void test() { choose(); }
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-symbol-classpath",
+        {
+            "Demo.java": """class Uses {
+    void test() { System.out.print(null); }
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-symbol-varargs-ctor",
+        {
+            "Demo.java": """class Factory {
+    <T> Factory(T key, String... values) {}
+    <U> Factory(U key, Integer... values) {}
+    void test() { new Factory(1); }
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-symbol-qualified-inner-ctor",
+        {
+            "Demo.java": """package samples;
+
+class Shell {
+    class Box {
+        Box(String a) {}
+        Box(Integer b) {}
+    }
+}
+class User {
+    void test(Shell shell) { shell.new Box(null); }
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-symbol-qualified-inner-ctor-types",
+        {
+            "Demo.java": """package samples;
+
+class Shell {
+    class Box {
+        <T> Box(String a, T b) {}
+        <U> Box(Integer b, U c) {}
+    }
+}
+class User {
+    void test(Shell shell) { shell.new <Object> Box(null, null); }
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "warning-removal-inner-constructor",
+        {
+            "Demo.java": """package app;
+
+class Api {
+    class Legacy {
+        @Deprecated(forRemoval = true)
+        Legacy(String label) {}
+    }
+}
+class Client {
+    void create(Api api) { api.new Legacy("old"); }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "ambiguity-functional-constructor",
+        {
+            "Constructor.java": """class Constructor {
+    interface Left { void run(); }
+    interface Right { void run(); }
+    Constructor(Left l) {}
+    Constructor(Right r) {}
+    static Constructor make() { return new Constructor(() -> {}); }
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-functional-generic",
+        {
+            "Generic.java": """class Generic {
+    interface Read<T> { int read(T value); }
+    interface Map<T, R> { R map(T value); }
+    <A> void take(Read<A> r) {}
+    <A, B> void take(Map<A, B> m) {}
+    void run() { take(x -> 4); }
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-functional-inherited",
+        {
+            "Inherited.java": """class Parent {
+    interface Listener { void submit(int i); }
+    void call(Listener l) {}
+}
+class Inherited extends Parent {
+    interface Sink { void receive(String s); }
+    void call(Sink s) {}
+    void run() { call(x -> {}); }
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-functional-later",
+        {
+            "Later.java": """import java.util.ArrayList;
+import java.util.List;
+
+class Later {
+    interface Mapper<T, R> { R apply(T x); }
+    interface Filter<T, R> extends Mapper<T, R> {}
+    interface Task { void execute(); }
+
+    <T, R> void mix(Mapper<T, R> f, List<T> l, ArrayList<T> r, R result) {}
+    <T, R> void mix(Filter<T, R> f, ArrayList<T> l, List<T> r, R result) {}
+
+    void run(ArrayList<String> items, Task task, boolean test) {
+        mix(s -> () -> {}, items, items, task);
+        mix(test ? s -> () -> {} : s -> task, items, items, task);
+    }
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-functional-localtypes",
+        {
+            "LocalTypes.java": """class LocalTypes {
+    interface Whole { int get(); }
+    interface Decimal { double get(); }
+    static String show(Whole whole) { return "whole"; }
+    static String show(Decimal decimal) { return "decimal"; }
+
+    public static void main(String[] args) {
+        System.out.println(show(() -> {
+            if (args.length > 0) {
+                int x = 3;
+                return x;
+            }
+            double x = 1.5;
+            return x;
+        }));
+    }
+}
+"""
+        },
+        "LocalTypes",
+    )
+    yield Case(
+        "ambiguity-functional-recovery",
+        {
+            "Recovery.java": """class Recovery {
+    interface Text { void apply(String s); }
+    interface Count { void apply(Integer n); }
+    void apply(Text t) {}
+    void apply(Count c) {}
+
+    void run() {
+        apply(x -> { Integer n = x; });
+        apply(x -> {});
+    }
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-functional-reference",
+        {
+            "Reference.java": """class Reference {
+    interface Parse { int parse(String s); }
+    interface Size { int size(String s); }
+    void accept(Parse p) {}
+    void accept(Size s) {}
+    void run() { this.accept(String::length); }
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-functional-scope",
+        {
+            "Scope.java": """class Scope {
+    interface Code { char value(); }
+    interface Small { byte value(); }
+    interface Whole { int value(); }
+    void use(Code code) {}
+    void use(Small small) {}
+    void use(Whole whole) {}
+
+    void run(boolean test) {
+        use(() -> 42);
+        use(() -> {
+            if (test) {
+                int x = 4;
+                return x;
+            }
+            int x = 7;
+            return x;
+        });
+    }
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-functional-three",
+        {
+            "Three.java": """class Three {
+    interface A { int read(int n); }
+    interface B { int read(int n); }
+    interface C { int read(int n); }
+
+    void pick(A a) {}
+    void pick(B b) {}
+    void pick(C c) {}
+
+    void run() {
+        pick(x -> x);
+        pick((int x) -> x);
+    }
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-functional-varargs",
+        {
+            "Varargs.java": """class Varargs {
+    interface Narrow { int get(); }
+    interface Wide { long get(); }
+
+    void pick(Narrow first, Narrow... rest) {}
+    void pick(Wide... all) {}
+    void run() {
+        pick(() -> 7);
+        pick(() -> 7, () -> 8);
+        pick(() -> 7, null, () -> 8);
+    }
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-field-interfaces",
+        {
+            "Demo.java": """package graph;
+interface Side$North { int limit = 5; }
+interface South { int limit = 9; }
+interface West { int limit = 3; }
+class Compass implements Side$North, South, West {
+    int min() { return this.limit; }
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-field-nested",
+        {
+            "Demo.java": """class Graph {
+    interface Left { int value = 1; }
+    interface Right { int value = 2; }
+    interface Branch extends Right, Left {}
+    static class Root { static int value = 0; }
+    static class Leaf extends Root implements Branch {}
+    int n = Leaf.value;
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-field-wildcard",
+        {
+            "Demo.java": """package scopes;
+import static scopes.First.*;
+import static scopes.Second.*;
+import static scopes.First.*;
+class First { static int code = 1; }
+class Second { static int code = 2; }
+class Client { int code() { return code; } }
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-field-named",
+        {
+            "Demo.java": """package scopes;
+import static scopes.First.code;
+import static scopes.Second.code;
+class First { static int code = 1; }
+class Second { static int code = 2; }
+class Client { int code() { return code; } }
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-type-intersection",
+        {
+            "Demo.java": """package graph;
+class Root { static class Element {} }
+interface Branch { interface Element {} }
+class Tree<U extends Root & Branch> {
+    U.Element element;
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-type-wildcard",
+        {
+            "Demo.java": """package scopes;
+import static scopes.First.*;
+import scopes.Second.*;
+class First { static record Key(int index) {} }
+class Second { enum Key { NAME } }
+class Client { Key key; }
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-type-qualified",
+        {
+            "Demo.java": """interface Side$Left { class Item {} }
+interface Right { class Item {} }
+class Pair<T> implements Side$Left, Right {}
+class Client {
+    Pair<String>.Item item;
+}
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-type-package",
+        {
+            "Demo.java": """import java.awt.*;
+import java.util.*;
+class Client { List data; }
+"""
+        },
+        None,
+        "ref.ambiguous",
+    )
+    yield Case(
+        "ambiguity-shared-positive",
+        {
+            "Demo.java": """package scopes;
+import static scopes.Base.*;
+import static scopes.Child.*;
+class Base { static int code; static int value() { return code; } }
+class Child extends Base {}
+class Client { int run() { return code + value(); } }
+"""
+        },
+        None,
+    )
+    yield Case(
+        "ambiguity-diamond-positive",
+        {
+            "Demo.java": """interface Left { class Key {} int code = 2; }
+interface One extends Left {}
+interface Two extends Left {}
+class Both implements One, Two {
+    Key key;
+    int get() { return code; }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "ambiguity-hidden-positive",
+        {
+            "Demo.java": """interface A { class Key {} }
+interface B { class Key {} }
+interface Branch extends A, B {}
+class Parent { static class Key {} }
+class Child extends Parent implements Branch { Key key; }
+"""
+        },
+        None,
+    )
+
+
 def parity():
+    yield from resolution()
     yield Case(
         "diamond-box",
         {

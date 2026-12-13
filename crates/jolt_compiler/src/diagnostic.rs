@@ -31,6 +31,7 @@ pub(super) mod lint;
 mod parse;
 pub(super) use parse::syntax;
 mod log;
+pub(super) mod symbol;
 use super::{Error, Node, Source, capture::Context, error, item, types::Ty};
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
@@ -170,10 +171,149 @@ pub(super) fn variable_position(mut at: Node<'_>) -> jolt_syntax::TextSize {
         )
 }
 
+/// `Resolve.AmbiguityError` reports the first competing declarations,
+/// with their original signatures even after applicability inference.
+#[derive(Debug, Clone)]
+pub(super) struct AmbiguousSymbol {
+    kind: &'static str,
+    symbol: String,
+    owner: String,
+}
+
+impl AmbiguousSymbol {
+    pub(super) fn member_type(owner: String, name: &str, flags: u16, record: bool) -> Self {
+        use jolt_classfile::access;
+        let kind = if record {
+            "record"
+        } else if flags & access::ENUM != 0 {
+            "enum"
+        } else if flags & (access::ANNOTATION | access::INTERFACE) == access::INTERFACE {
+            "interface"
+        } else {
+            "class"
+        };
+        Self {
+            kind,
+            symbol: format!("{owner}.{name}"),
+            owner,
+        }
+    }
+}
+
+impl fmt::Display for AmbiguousSymbol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "kindname.{}, {}, {}", self.kind, self.symbol, self.owner)
+    }
+}
+
+pub(super) fn ambiguous_field(
+    at: Node<'_>,
+    name: &str,
+    first: &str,
+    second: &str,
+    symbols: &mut crate::symbols::Symbols<'_>,
+) -> Error {
+    let mut field = |owner: &str| AmbiguousSymbol {
+        kind: "variable",
+        symbol: name.into(),
+        owner: symbol::class_name(owner, at, symbols),
+    };
+    ambiguous(at, name, field(first), field(second))
+}
+
+pub(super) fn ambiguous_method(
+    at: Node<'_>,
+    first: &crate::symbols::Resolved,
+    second: &crate::symbols::Resolved,
+    symbols: &mut crate::symbols::Symbols<'_>,
+) -> Error {
+    let constructor = first.member.name == "<init>";
+    let mut declaration = |method| {
+        let (symbol, owner) = symbol::method_symbol(method, at, symbols);
+        AmbiguousSymbol {
+            kind: if constructor { "constructor" } else { "method" },
+            symbol,
+            owner,
+        }
+    };
+    let left = declaration(first);
+    let name = if constructor {
+        left.owner
+            .rsplit('.')
+            .next()
+            .unwrap_or(&left.owner)
+            .to_owned()
+    } else {
+        first.member.name.clone()
+    };
+    ambiguous(at, &name, left, declaration(second))
+}
+
+pub(super) fn ambiguous(
+    at: Node<'_>,
+    name: &str,
+    first: AmbiguousSymbol,
+    second: AmbiguousSymbol,
+) -> Error {
+    Error {
+        kind: DiagnosticKind::Error,
+        offset: lint::use_position(at),
+        message: format!(
+            "reference to {name} is ambiguous between {} in {} and {} in {}",
+            first.symbol, first.owner, second.symbol, second.owner
+        ),
+        detail: Some(Box::new(Detail::Ambiguous {
+            name: name.into(),
+            first,
+            second,
+        })),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Conversion {
+    Assignment,
+    Cast,
+    LambdaReturn,
+}
+
+pub(super) fn incompatible(
+    at: Node<'_>,
+    mut found: Ty,
+    required: &Ty,
+    context: Conversion,
+    symbols: &mut crate::symbols::Symbols<'_>,
+) -> Error {
+    let mut failure = error(at, format!("cannot convert {found} to {required}"));
+    failure.offset = match j::Expression::cast(at) {
+        Some(j::Expression::ObjectCreationExpression(_)) | None => lint::use_position(at),
+        Some(expr) => crate::body::expression_pos(expr),
+    };
+    // Attr checks the captured expression type against the declared target.
+    if let Err(failure) = symbols.capture_arguments(std::slice::from_mut(&mut found), at) {
+        return failure;
+    }
+    let lossy = !matches!(context, Conversion::Cast) && found.numeric() && required.numeric();
+    let Some([found, required]) = symbol::conversion_types(&found, required, at, symbols) else {
+        return crate::unsupported(at, "too many captures in conversion diagnostic");
+    };
+    failure.with_detail(Detail::Incompatible {
+        found,
+        required,
+        lossy,
+        context,
+    })
+}
+
 /// Arguments to javac's diagnostic resources, captured where resolution or
 /// attribution fails. The CLI never has to parse a human-readable message.
 #[derive(Debug, Clone)]
 pub(super) enum Detail {
+    Ambiguous {
+        name: String,
+        first: AmbiguousSymbol,
+        second: AmbiguousSymbol,
+    },
     CyclicInheritance(String),
     CyclicAnnotation(String),
     NoSuitableFunctionalInstantiation(String),
@@ -210,6 +350,7 @@ pub(super) enum Detail {
         found: String,
         required: String,
         lossy: bool,
+        context: Conversion,
     },
     InvalidSafeVarargs {
         method: String,
@@ -260,21 +401,44 @@ fn write_conversion(
     found: &str,
     required: &str,
     lossy: bool,
+    context: Conversion,
 ) -> fmt::Result {
     let reason = if lossy {
         "possible.loss.of.precision"
     } else {
         "inconvertible.types"
     };
+    f.write_str("compiler.err.prob.found.req: ")?;
+    if matches!(context, Conversion::LambdaReturn) {
+        f.write_str("(compiler.misc.incompatible.ret.type.in.lambda: ")?;
+    }
+    write!(f, "(compiler.misc.{reason}: {found}, {required})")?;
+    if matches!(context, Conversion::LambdaReturn) {
+        f.write_str(")")?;
+    }
+    Ok(())
+}
+
+fn write_varargs(f: &mut fmt::Formatter<'_>, method: &str, variadic: bool) -> fmt::Result {
+    let reason = if variadic {
+        "virtual.varargs"
+    } else {
+        "non.varargs.meth"
+    };
     write!(
         f,
-        "compiler.err.prob.found.req: (compiler.misc.{reason}: {found}, {required})"
+        "compiler.err.varargs.invalid.trustme.anno: java.lang.SafeVarargs, (compiler.misc.varargs.trustme.on.{reason}: {method})"
     )
 }
 
 impl fmt::Display for Detail {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Ambiguous {
+                name,
+                first,
+                second,
+            } => write!(f, "compiler.err.ref.ambiguous: {name}, {first}, {second}"),
             Self::MissingImplementation {
                 class,
                 method,
@@ -324,18 +488,9 @@ impl fmt::Display for Detail {
                 found,
                 required,
                 lossy,
-            } => write_conversion(f, found, required, *lossy),
-            Self::InvalidSafeVarargs { method, variadic } => {
-                let reason = if *variadic {
-                    "virtual.varargs"
-                } else {
-                    "non.varargs.meth"
-                };
-                write!(
-                    f,
-                    "compiler.err.varargs.invalid.trustme.anno: java.lang.SafeVarargs, (compiler.misc.varargs.trustme.on.{reason}: {method})"
-                )
-            }
+                context,
+            } => write_conversion(f, found, required, *lossy, *context),
+            Self::InvalidSafeVarargs { method, variadic } => write_varargs(f, method, *variadic),
             Self::MissingDeprecatedAnnotation { .. } => {
                 f.write_str("compiler.warn.missing.deprecated.annotation")
             }
@@ -560,28 +715,14 @@ pub(super) fn method_name(
 }
 
 pub(super) fn append_parameters<'a>(
-    mut text: String,
+    text: String,
     method: &jolt_classpath::Member,
     params: impl ExactSizeIterator<Item = &'a Ty>,
 ) -> String {
-    let count = params.len();
-    text.push('(');
-    for (index, ty) in params.enumerate() {
-        if index != 0 {
-            text.push(',');
-        }
-        if method.access & jolt_classfile::access::VARARGS != 0
-            && index + 1 == count
-            && let Ty::Array(element) = ty
-        {
-            text.push_str(&element.to_string());
-            text.push_str("...");
-        } else {
-            text.push_str(&ty.to_string());
-        }
-    }
-    text.push(')');
-    text
+    use std::fmt::Write;
+    symbol::append_parameters(text, method, params, |text, ty| {
+        write!(text, "{ty}").unwrap();
+    })
 }
 
 pub(super) fn arguments(types: &[Ty]) -> String {

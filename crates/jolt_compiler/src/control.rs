@@ -592,7 +592,13 @@ impl<'s> Body<'s, '_, '_> {
                     }
                     from.adapt_item(item, &ty, &mut self.code, self.class.unit.lexical, at);
                 } else {
-                    self.assign_value(result.ty, item, &ty, at)?;
+                    self.assign_value(
+                        result.ty,
+                        item,
+                        &ty,
+                        at,
+                        crate::diagnostic::Conversion::Assignment,
+                    )?;
                 }
                 ty
             }

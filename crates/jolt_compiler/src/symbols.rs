@@ -261,8 +261,72 @@ impl<'a> MethodLookup<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum MemberQuery<'a> {
+    Type,
+    Field { qualified_from: Option<&'a str> },
+}
+
+#[derive(Clone)]
+enum Inherited {
+    Missing,
+    Found(String),
+    Ambiguous(String, String),
+}
+
+struct Search {
+    owner: String,
+    parents: std::vec::IntoIter<String>,
+    same_package: bool,
+    best: Inherited,
+}
+
+impl Search {
+    fn new(class: &Class, same_package: bool) -> Self {
+        Self {
+            owner: class.name.clone(),
+            parents: class
+                .super_name
+                .iter()
+                .chain(&class.interfaces)
+                .filter(|p| *p != "java/lang/Object")
+                .cloned()
+                .collect::<Vec<_>>()
+                .into_iter(),
+            same_package,
+            best: Inherited::Missing,
+        }
+    }
+
+    // Resolve.findField accepts an ambiguous result as an existing symbol
+    // and flattens it into the diagnostic. Resolve.findInheritedMemberType
+    // prefers an earlier successful type to an ambiguous interface.
+    fn include(&mut self, next: &Inherited, query: MemberQuery<'_>) {
+        use Inherited::{Ambiguous, Found, Missing};
+        match (&self.best, next) {
+            (Missing, _) => self.best = next.clone(),
+            (Found(first), Found(second)) if first != second => {
+                self.best = Ambiguous(first.clone(), second.clone());
+            }
+            (Found(first), Ambiguous(second, _)) if matches!(query, MemberQuery::Field { .. }) => {
+                self.best = Ambiguous(first.clone(), second.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn declared_field<'a>(class: &'a Class, name: &str) -> Option<&'a Member> {
+    class
+        .fields
+        .iter()
+        .find(|f| f.name == name && f.access & access::SYNTHETIC == 0)
+}
+
 #[derive(Clone)]
 pub(super) struct Resolved {
+    /// Resolve supplied a declaration only for error recovery in Attr.
+    pub recovered: bool,
     pub owner: String,
     pub member: Member,
     pub interface: bool,
@@ -387,40 +451,150 @@ impl Symbols<'_> {
         {
             return Ok(None);
         }
-        let class = self.get(owner, at)?;
-        let mut pending: Vec<_> = class
-            .super_name
-            .iter()
-            .chain(&class.interfaces)
-            .cloned()
-            .collect();
-        let mut seen = HashSet::new();
-        let mut result = None;
-        while let Some(parent) = pending.pop() {
-            if parent == "java/lang/Object" || !seen.insert(parent.clone()) {
-                continue;
+        match self.inherited_member(owner, name, at, MemberQuery::Type)? {
+            Inherited::Missing => Ok(None),
+            Inherited::Found(nested) => Ok(Some(nested)),
+            // A single static import can bring in several types. Check
+            // existence here and diagnose a conflict only at the use.
+            Inherited::Ambiguous(first, _) if j::ImportDeclaration::cast(at).is_some() => {
+                Ok(Some(first))
             }
-            let class = self
-                .member_owner(&parent, name, at)?
-                .ok_or_else(|| error(at, format!("cannot find class {parent}")))?;
-            if let Some((_, nested)) = class.member_types.iter().find(|(n, _)| n == name) {
-                let nested = nested.clone();
-                let flags = self.get(&nested, at)?.access;
-                if flags & access::PRIVATE != 0
-                    || (flags & (access::PUBLIC | access::PROTECTED) == 0
-                        && package(&parent) != package(owner))
-                {
-                    continue;
-                }
-                if result.as_ref().is_some_and(|other| *other != nested) {
-                    return Err(error(at, format!("ambiguous member type {name}")));
-                }
-                result = Some(nested);
-            } else {
-                pending.extend(class.super_name.iter().chain(&class.interfaces).cloned());
+            Inherited::Ambiguous(first, second) => {
+                Err(self.ambiguous_type(at, name, &first, &second)?)
             }
         }
-        Ok(result)
+    }
+
+    /// Resolve combines one result per direct supertype, superclass first.
+    /// Retain those boundaries while memoizing each shared ancestor once.
+    /// A declaration, even if inaccessible, hides the rest of its path.
+    fn inherited_member(
+        &mut self,
+        owner: &str,
+        name: &str,
+        at: Node<'_>,
+        query: MemberQuery<'_>,
+    ) -> Result<Inherited> {
+        let mut pending = vec![Search::new(self.get(owner, at)?, true)];
+        let mut seen = HashMap::new();
+        seen.insert(owner.to_owned(), Inherited::Missing);
+        while let Some(search) = pending.last_mut() {
+            if !matches!(search.best, Inherited::Ambiguous(..))
+                && let Some(parent) = search.parents.next()
+            {
+                if let Some(known) = seen.get(&parent) {
+                    search.include(known, query);
+                    continue;
+                }
+                let class = match query {
+                    MemberQuery::Field { .. } => self.get(&parent, at)?,
+                    MemberQuery::Type => self
+                        .member_owner(&parent, name, at)?
+                        .ok_or_else(|| error(at, format!("cannot find class {parent}")))?,
+                };
+                // A package-private declaration cannot cross a package
+                // boundary and reappear in a more distant subclass.
+                let same_package = search.same_package && package(owner) == package(&parent);
+                let declared = match query {
+                    MemberQuery::Type => class
+                        .member_types
+                        .iter()
+                        .find(|(n, _)| n == name)
+                        .map(|(_, nested)| (nested.clone(), None)),
+                    MemberQuery::Field { .. } => declared_field(class, name)
+                        .map(|field| (parent.clone(), Some(field.access))),
+                };
+                let Some((symbol, flags)) = declared else {
+                    seen.insert(parent, Inherited::Missing);
+                    pending.push(Search::new(class, same_package));
+                    continue;
+                };
+                let flags = match flags {
+                    Some(flags) => flags,
+                    None => self.get(&symbol, at)?.access,
+                };
+                let mut visible = flags & (access::PUBLIC | access::PROTECTED) != 0
+                    || flags & access::PRIVATE == 0 && same_package;
+                // JLS §6.6.2.1 restricts the qualifier of a protected field
+                // outside its package, except for super.
+                if let MemberQuery::Field {
+                    qualified_from: Some(caller),
+                } = query
+                    && visible
+                    && flags & access::PUBLIC == 0
+                    && package(caller) != package(&parent)
+                {
+                    visible = flags & access::PROTECTED != 0
+                        && self.hierarchy(caller, at, |c| c.name == parent)?
+                        && (flags & access::STATIC != 0
+                            || self.hierarchy(owner, at, |c| c.name == caller)?);
+                }
+                let result = if visible {
+                    Inherited::Found(symbol)
+                } else {
+                    Inherited::Missing
+                };
+                search.include(&result, query);
+                seen.insert(parent, result);
+                continue;
+            }
+            let done = pending.pop().at(at)?;
+            let Some(parent) = pending.last_mut() else {
+                return Ok(done.best);
+            };
+            parent.include(&done.best, query);
+            seen.insert(done.owner, done.best);
+        }
+        Ok(Inherited::Missing)
+    }
+
+    pub(super) fn ambiguous_type(
+        &mut self,
+        at: Node<'_>,
+        name: &str,
+        first: &str,
+        second: &str,
+    ) -> Result<crate::Error> {
+        let at = if j::ClassTypeSegmentList::cast(at).is_some() {
+            at.parent().unwrap_or(at)
+        } else {
+            at
+        };
+        let mut symbol = |binary: &str| -> Result<_> {
+            let class = self.get(binary, at)?;
+            let access = class.access;
+            let record = class.super_name.as_deref() == Some("java/lang/Record");
+            let owner = if let Some((owner, _)) = class.member_of.as_ref() {
+                let owner = owner.clone();
+                crate::diagnostic::symbol::class_name(&owner, at, self)
+            } else {
+                package(binary).replace('/', ".")
+            };
+            Ok(crate::diagnostic::AmbiguousSymbol::member_type(
+                owner, name, access, record,
+            ))
+        };
+        let mut diagnostic =
+            crate::diagnostic::ambiguous(at, name, symbol(first)?, symbol(second)?);
+        // A parameterized qualifier starts another segment. Attr reports
+        // the dot of the ambiguous selection, before any following suffix.
+        if let Some(segments) = j::ClassType::cast(at).and_then(j::ClassType::segments) {
+            for part in segments.elements().filter_map(item) {
+                let Some(path) = part.name() else { continue };
+                if let Some(token) = path.syntax().first_token()
+                    && j::lexical_text(token) == name
+                {
+                    diagnostic.offset = token
+                        .prev()
+                        .filter(|t| t.kind() == j::JavaSyntaxKind::Dot.to_raw())
+                        .unwrap_or(token)
+                        .text_range()
+                        .start();
+                    break;
+                }
+            }
+        }
+        Ok(diagnostic)
     }
 
     // Binary declarations used for linkage can live in an unreadable
@@ -827,8 +1001,10 @@ impl Symbols<'_> {
             }
             let binary = self.resolve(unit, &path, bound.syntax())?.at(at)?;
             if let Some(next) = self.member_type_name(&binary, member, at)? {
-                if selected.as_ref().is_some_and(|prev| *prev != next) {
-                    return Err(error(at, format!("ambiguous member type {member}")));
+                if let Some(previous) = &selected
+                    && *previous != next
+                {
+                    return Err(self.ambiguous_type(at, member, previous, &next)?);
                 }
                 owner = binary;
                 selected = Some(next);
@@ -1135,7 +1311,7 @@ impl Symbols<'_> {
         // Preserve the exact variable in ? super T before widening a
         // captured T to its own upper bound (JLS §5.1.10).
         if let Ty::Variable(name, _) = to
-            && self.captures.lower_bounds.get(name) == Some(from)
+            && self.captures.lower_bound(name) == Some(from)
         {
             return Ok(true);
         }
@@ -1148,7 +1324,7 @@ impl Symbols<'_> {
             return Ok(false);
         }
         if let Ty::Variable(name, _) = to
-            && let Some(lower) = self.captures.lower_bounds.get(name).cloned()
+            && let Some(lower) = self.captures.lower_bound(name).cloned()
         {
             return self.widening(from, &lower, at, unchecked);
         }
@@ -1306,10 +1482,17 @@ impl Symbols<'_> {
             if let Some(next) = self.find_field(ty.class_name().at(at)?, name, at)?
                 && next.member.access & access::PRIVATE == 0
             {
-                if field.as_ref().is_some_and(|previous| {
-                    previous.member.access & access::PRIVATE == 0 && previous.owner != next.owner
-                }) {
-                    return Err(error(at, format!("ambiguous field {name}")));
+                if let Some(previous) = &field
+                    && previous.member.access & access::PRIVATE == 0
+                    && previous.owner != next.owner
+                {
+                    return Err(crate::diagnostic::ambiguous_field(
+                        at,
+                        name,
+                        &previous.owner,
+                        &next.owner,
+                        self,
+                    ));
                 }
                 field = Some(next);
             }
@@ -1358,70 +1541,28 @@ impl Symbols<'_> {
         at: Node<'_>,
     ) -> Result<Option<Resolved>> {
         let resolve = |class: &Class| {
-            class
-                .fields
-                .iter()
-                .find(|f| f.name == name)
-                .map(|field| Resolved {
-                    owner: class.name.clone(),
-                    member: field.clone(),
-                    interface: class.access & access::INTERFACE != 0,
-                })
+            declared_field(class, name).map(|field| Resolved {
+                recovered: false,
+                owner: class.name.clone(),
+                member: field.clone(),
+                interface: class.access & access::INTERFACE != 0,
+            })
         };
-        let root = self.get(owner, at)?;
-        if let Some(field) = resolve(root) {
+        if let Some(field) = resolve(self.get(owner, at)?) {
             return Ok(Some(field));
         }
-        let mut found = None;
-        let mut queue: Vec<_> = root
-            .interfaces
-            .iter()
-            .chain(&root.super_name)
-            .cloned()
-            .collect();
-        let mut seen = HashSet::new();
-        // The superclass goes on the stack last, so the single class
-        // chain precedes all interfaces (whose fields are public). A
-        // package-private field cannot cross a package boundary and
-        // reappear in a more distant subclass in its original package.
-        let mut same_package = true;
-        while let Some(current) = queue.pop() {
-            if current == owner || seen.contains(&current) {
-                continue;
-            }
-            let class = self.get(&current, at)?;
-            same_package &= package(owner) == package(&class.name);
-            if let Some(field) = resolve(class) {
-                // A declaration hides every field on this path. Only
-                // accessible inherited declarations can be ambiguous.
-                let flags = field.member.access;
-                let inherited = flags & (access::PUBLIC | access::PROTECTED) != 0
-                    || flags & access::PRIVATE == 0 && same_package;
-                if !inherited {
-                    continue;
-                }
-                // JLS §6.6.2.1 restricts the qualifying type of protected
-                // instance fields outside their package, except for super.
-                if let Some(caller) = qualified_from
-                    && flags & access::PUBLIC == 0
-                    && package(caller) != package(&field.owner)
-                    && (!self.accessible(caller, &field, at)?
-                        || flags & access::STATIC == 0
-                            && !self.hierarchy(owner, at, |c| c.name == caller)?)
-                {
-                    continue;
-                }
-                if found.replace(field).is_some() {
-                    return Err(error(at, format!("ambiguous field {name}")));
-                }
-            } else {
-                queue.extend(class.interfaces.iter().chain(&class.super_name).cloned());
-            }
-            if !queue.is_empty() {
-                seen.insert(current);
-            }
+        // The borrowed walk handles the common miss without allocating a
+        // graph for every unqualified variable or static import.
+        if !self.hierarchy(owner, at, |c| declared_field(c, name).is_some())? {
+            return Ok(None);
         }
-        Ok(found)
+        match self.inherited_member(owner, name, at, MemberQuery::Field { qualified_from })? {
+            Inherited::Missing => Ok(None),
+            Inherited::Found(parent) => Ok(resolve(self.get(&parent, at)?)),
+            Inherited::Ambiguous(first, second) => Err(crate::diagnostic::ambiguous_field(
+                at, name, &first, &second, self,
+            )),
+        }
     }
 
     pub(super) fn convertible(&mut self, from: &Ty, to: &Ty, at: Node<'_>) -> Result<bool> {
@@ -1590,6 +1731,7 @@ impl Symbols<'_> {
             Invocation {
                 args,
                 receiver: &[],
+                source: None,
                 diamond: false,
                 first: Phase::Strict,
             },
@@ -1628,6 +1770,7 @@ impl Symbols<'_> {
                         || m.access & access::PUBLIC != 0)
                 {
                     candidates.push(Resolved {
+                        recovered: false,
                         owner: class.name.clone(),
                         member: m.clone(),
                         interface: class.access & access::INTERFACE != 0,
@@ -1770,39 +1913,10 @@ impl Symbols<'_> {
                     competing.push(index);
                 }
             }
-            let Some((&first, rest)) = competing.split_first() else {
+            if competing.is_empty() {
                 continue;
-            };
-            // First choose a prospective winner, then check it against
-            // every rival. Specificity is only a partial order.
-            let mut best = first;
-            for &index in rest {
-                if self.more_specific(owner, &choices[index], &choices[best], at)?
-                    && !self.more_specific(owner, &choices[best], &choices[index], at)?
-                {
-                    best = index;
-                }
             }
-            let mut mixed_dispatch = false;
-            for index in competing {
-                mixed_dispatch |= (choices[index].method.member.access
-                    ^ choices[best].method.member.access)
-                    & access::STATIC
-                    != 0;
-                if index != best
-                    && (!self.more_specific(owner, &choices[best], &choices[index], at)?
-                        || imported
-                            && self.more_specific(owner, &choices[index], &choices[best], at)?)
-                {
-                    return Err(crate::diagnostic::invocation(
-                        at,
-                        format!("ambiguous call to {owner}.{name}"),
-                    ));
-                }
-            }
-            let mut selected = choices.swap_remove(best);
-            selected.mixed_dispatch = mixed_dispatch;
-            return Ok(selected);
+            return self.select_method(owner, imported, choices, competing, invocation.source, at);
         }
         Err(crate::diagnostic::invocation(
             at,
@@ -1813,6 +1927,111 @@ impl Symbols<'_> {
             ),
         ))
     }
+
+    fn select_method(
+        &mut self,
+        owner: &str,
+        imported: bool,
+        mut choices: Vec<Call>,
+        mut competing: Vec<usize>,
+        source: Option<&crate::Source>,
+        at: Node<'_>,
+    ) -> Result<Call> {
+        let mixed_dispatch = competing.iter().any(|&i| {
+            (choices[i].method.member.access ^ choices[competing[0]].method.member.access)
+                & access::STATIC
+                != 0
+        });
+        resolution_order(&mut competing, |i| &choices[i].method);
+        let selected = most_specific(&competing, at, |i, j| {
+            let (a, b) = (&choices[i], &choices[j]);
+            let left = self.more_specific(owner, a, b, at)?;
+            let right = self.more_specific(owner, b, a, at)?;
+            // Override-equivalent declarations can denote the same
+            // inherited method. Imports from distinct owners cannot.
+            Ok(if left && right && !imported {
+                j.cmp(&i)
+            } else {
+                left.cmp(&right)
+            })
+        })?;
+        let best = match selected {
+            Selection::Unique(i) => i,
+            Selection::Ambiguous(i, j) => {
+                let error = crate::diagnostic::ambiguous_method(
+                    at,
+                    &choices[i].method,
+                    &choices[j].method,
+                    self,
+                );
+                let Some(source) = source else {
+                    return Err(error);
+                };
+                // AmbiguityError.access returns the first reported
+                // method so Attr can continue checking the invocation.
+                self.log.at(source, error);
+                choices[i].method.recovered = true;
+                i
+            }
+        };
+        let mut selected = choices.swap_remove(best);
+        selected.mixed_dispatch = mixed_dispatch;
+        Ok(selected)
+    }
+}
+
+/// A javac scope chains members in reverse declaration order. The
+/// hierarchy walk and import scopes supply the order between owners.
+pub(super) fn resolution_order<'a>(indices: &mut [usize], method: impl Fn(usize) -> &'a Resolved) {
+    for scope in indices.chunk_by_mut(|a, b| method(*a).owner == method(*b).owner) {
+        scope.reverse();
+    }
+}
+
+pub(super) enum Selection {
+    Unique(usize),
+    Ambiguous(usize, usize),
+}
+
+/// `Resolve.mostSpecific` retains a set of incomparable methods. A new
+/// candidate replaces it only when preferred to every member. Otherwise
+/// the original pair still determines the diagnostic. The normal path
+/// compares one pair per candidate. Bound comparisons on ambiguous input.
+pub(super) fn most_specific(
+    indices: &[usize],
+    at: Node<'_>,
+    mut compare: impl FnMut(usize, usize) -> Result<std::cmp::Ordering>,
+) -> Result<Selection> {
+    let (&first, rest) = indices.split_first().at(at)?;
+    let mut best = first;
+    let mut rivals = Vec::new();
+    let mut remaining = 65_536_usize;
+    for &next in rest {
+        let mut better = true;
+        let mut worse = true;
+        for &other in std::iter::once(&best).chain(&rivals) {
+            remaining = remaining
+                .checked_sub(1)
+                .ok_or_else(|| unsupported(at, "too many overload comparisons"))?;
+            let preference = compare(next, other)?;
+            better &= preference.is_gt();
+            worse &= preference.is_lt();
+            if !better && !worse {
+                break;
+            }
+        }
+        if better {
+            best = next;
+            rivals.clear();
+        } else if !worse {
+            rivals.push(next);
+        }
+    }
+    Ok(if let Some(&second) = rivals.first() {
+        Selection::Ambiguous(second, best)
+    } else {
+        Selection::Unique(best)
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1829,6 +2048,9 @@ pub(super) struct Invocation<'a> {
     pub args: &'a [Ty],
     pub receiver: &'a [Ty],
     pub diamond: bool,
+    /// Only attribution can report a failed resolution and continue
+    /// against its recovery symbol. Probes must return the failure.
+    pub source: Option<&'a crate::Source>,
     pub first: Phase,
 }
 

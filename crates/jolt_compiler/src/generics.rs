@@ -197,13 +197,24 @@ pub(super) struct FunctionType {
 #[derive(Default)]
 pub(super) struct Captures {
     next: usize,
-    pub lower_bounds: HashMap<String, Ty>,
+    wildcards: HashMap<String, Ty>,
     intersections: HashMap<String, Arc<[Ty]>>,
     wildcard_bounds: HashMap<String, Arc<[Ty]>>,
     names: HashMap<Arc<[Ty]>, String>,
 }
 
 impl Captures {
+    pub(super) fn wildcard(&self, name: &str) -> Option<&Ty> {
+        self.wildcards.get(name)
+    }
+
+    pub(super) fn lower_bound(&self, name: &str) -> Option<&Ty> {
+        match self.wildcard(name)? {
+            Ty::Super(lower) => Some(lower),
+            _ => None,
+        }
+    }
+
     // An unknown subtype of A & B can be read as either bound. It cannot
     // be assigned an arbitrary value that happens to implement both.
     fn read_bounds(&self, name: &str) -> Option<&Arc<[Ty]>> {
@@ -2056,12 +2067,8 @@ impl Symbols<'_> {
                     .wildcard_bounds
                     .insert(name.clone(), bounds.into());
             }
-            if let Ty::Super(lower) = argument {
-                self.captures
-                    .lower_bounds
-                    .insert(name.clone(), *lower.clone());
-            }
-            *argument = Ty::Variable(name, erasure);
+            let wildcard = std::mem::replace(argument, Ty::Variable(name.clone(), erasure));
+            self.captures.wildcards.insert(name, wildcard);
         }
         // In X extends Comparable<X>, the bound is Comparable<CAP>,
         // not Comparable<?>. Re-read it once all captures have identities.

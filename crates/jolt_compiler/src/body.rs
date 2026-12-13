@@ -715,7 +715,10 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                     if !static_init {
                         self.code.load(Kind::Ref, 0);
                     }
-                    self.initializer(*value, ty)?;
+                    if let Err(failure) = self.initializer(*value, ty) {
+                        self.check_value(Err(failure))?;
+                        continue;
+                    }
                     let op = if static_init {
                         Field::PutStatic
                     } else {
@@ -893,6 +896,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 failure.detail.as_deref(),
                 Some(
                     Detail::MissingVariable { .. }
+                        | Detail::Ambiguous { .. }
                         | Detail::Incompatible { .. }
                         | Detail::BinaryOperator { .. }
                 )
@@ -912,7 +916,8 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             S::EmptyStatement(_) => Ok(true),
             S::AssertStatement(a) => self.assert_statement(a),
             S::ExpressionStatement(stmt) => {
-                self.discard(stmt.expression().at(at)?)?;
+                let value = self.discard(stmt.expression().at(at)?);
+                self.check_value(value)?;
                 Ok(true)
             }
             S::ReturnStatement(r) => self.return_stmt(r),

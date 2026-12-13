@@ -193,6 +193,7 @@ impl<'s> Body<'s, '_, '_> {
                 args: &[Ty::Null],
                 receiver,
                 diamond: false,
+                source: None,
                 first: Phase::Strict,
             },
             at,
@@ -551,6 +552,7 @@ impl<'s> Body<'s, '_, '_> {
             args: &types,
             receiver: site.receiver,
             diamond: site.diamond,
+            source: Some(self.class.unit.source),
             first: phase,
         };
         let (call, thrown) = self.symbols.with_argument_bounds(
@@ -575,6 +577,9 @@ impl<'s> Body<'s, '_, '_> {
             spread,
             ..
         } = call;
+        if method.recovered {
+            return Ok((method, Code::default(), ret));
+        }
         if !method.member.exceptions.is_empty() || !thrown.is_empty() {
             let receiver = site.receiver_type(owner);
             for exception in self.symbols.effective_throws(

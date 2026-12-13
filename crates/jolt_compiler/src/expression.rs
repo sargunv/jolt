@@ -434,7 +434,12 @@ impl<'s> Body<'s, '_, '_> {
                 _ => Operand::plain(ty),
             };
             let storage = result.erased.as_ref().map_or(&result.ty, |e| &e.ty);
-            self.assignment_conversion(rhs, &result.ty, storage)?;
+            self.assignment_conversion(
+                rhs,
+                &result.ty,
+                storage,
+                crate::diagnostic::Conversion::Assignment,
+            )?;
             self.write(&place, storage, lhs.syntax(), keep)?;
             return Ok(if keep {
                 result
@@ -707,7 +712,12 @@ impl<'s> Body<'s, '_, '_> {
         expr: j::Expression<'s>,
         target: &Ty,
     ) -> Result<Ty> {
-        self.assignment_conversion(expr, target, target)
+        self.assignment_conversion(
+            expr,
+            target,
+            target,
+            crate::diagnostic::Conversion::Assignment,
+        )
     }
 
     pub(super) fn assignment_compatible(
@@ -725,16 +735,17 @@ impl<'s> Body<'s, '_, '_> {
     }
 
     /// Inference uses the source target. Field stores use their JVM descriptor.
-    fn assignment_conversion(
+    pub(super) fn assignment_conversion(
         &mut self,
         expr: j::Expression<'s>,
         target: &Ty,
         destination: &Ty,
+        context: crate::diagnostic::Conversion,
     ) -> Result<Ty> {
         let (operand, item) = self.deferred_operand(expr, Some(target))?;
         let at = expr.syntax();
         self.retype(&operand, destination, at)?;
-        self.assign_value(operand.ty, item, target, at)
+        self.assign_value(operand.ty, item, target, at, context)
     }
 
     pub(super) fn assign_value(
@@ -743,6 +754,7 @@ impl<'s> Body<'s, '_, '_> {
         item: Option<Immediate>,
         target: &Ty,
         at: Node<'_>,
+        context: crate::diagnostic::Conversion,
     ) -> Result<Ty> {
         if self.assignment_compatible(&ty, target, at)? {
             if self.symbols.unchecked_conversion(&ty, target, at)? {
@@ -758,15 +770,13 @@ impl<'s> Body<'s, '_, '_> {
         });
         let narrowed = boxed.as_ref().unwrap_or(target);
         if !item.as_ref().is_some_and(|item| item.fits(narrowed)) {
-            return Err(
-                error(at, format!("cannot convert {ty} to {target}")).with_detail(
-                    crate::diagnostic::Detail::Incompatible {
-                        found: ty.to_string(),
-                        required: target.to_string(),
-                        lossy: ty.numeric() && target.numeric(),
-                    },
-                ),
-            );
+            return Err(crate::diagnostic::incompatible(
+                at,
+                ty,
+                target,
+                context,
+                self.symbols,
+            ));
         }
         narrowed.adapt_item(item, target, &mut self.code, self.class.unit.lexical, at);
         Ok(ty)
@@ -2056,6 +2066,9 @@ impl<'s> Body<'s, '_, '_> {
         args: Option<j::ArgumentList<'s>>,
         at: Node<'s>,
     ) -> Result<Operand> {
+        if method.recovered {
+            return Ok(Operand::plain(ret));
+        }
         self.prepare_receiver(receiver, &method, at)?;
         self.code.append(arguments);
         self.invocation_line(args);

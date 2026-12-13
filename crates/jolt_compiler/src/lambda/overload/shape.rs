@@ -531,6 +531,39 @@ impl<'s> Body<'s, '_, '_> {
         }))
     }
 
+    // A return of a local variable has its declared type. Its initializer
+    // need not be evaluated or lowered while comparing overloads. Leave
+    // inferred types and potential constant narrowing to attribution.
+    fn block_bindings(
+        &mut self,
+        declaration: j::LocalVariableDeclaration<'s>,
+        bindings: &mut Vec<(&'s str, Option<Ty>)>,
+    ) -> Result<()> {
+        let at = declaration.syntax();
+        let ty = match declaration.r#type().at(at)? {
+            j::LocalVariableType::Type(t) => self.symbols.ty(self.class.unit, t).ok(),
+            j::LocalVariableType::Token(_) => None,
+        };
+        let constant = crate::declarations::final_modifier(declaration.modifiers())?
+            && matches!(ty, Some(Ty::Int | Ty::Short | Ty::Byte | Ty::Char));
+        for var in declaration
+            .declarators()
+            .at(at)?
+            .elements()
+            .filter_map(item)
+        {
+            let name = self.class.unit.text(var.name().at(at)?);
+            let rank = dimensions(var.dimensions());
+            let local = if constant && rank == 0 {
+                None
+            } else {
+                ty.clone().map(|t| t.array(rank, at)).transpose()?
+            };
+            bindings.push((name, local));
+        }
+        Ok(())
+    }
+
     fn lambda_shape(
         &mut self,
         l: j::LambdaExpression<'s>,
@@ -546,13 +579,30 @@ impl<'s> Body<'s, '_, '_> {
         let mut literal = None;
         let (void, value) = if let Some(block) = j::Block::cast(body) {
             let mut bare = false;
-            let mut pending = vec![body];
-            while let Some(n) = pending.pop() {
+            let mut pending = vec![(body, bindings.len())];
+            while let Some((n, depth)) = pending.pop() {
+                bindings.truncate(depth);
                 if j::LambdaExpression::cast(n).is_some() || j::ClassBody::cast(n).is_some() {
                     continue;
                 }
+                if explicit && let Some(list) = j::BlockStatementList::cast(n) {
+                    // The stack visits siblings in reverse order, so each
+                    // statement sees precisely the preceding declarations.
+                    for statement in list.elements().filter_map(item) {
+                        if let Some(j::BlockItem::LocalVariableDeclaration(d)) = statement.item() {
+                            self.block_bindings(d, &mut bindings)?;
+                        } else {
+                            pending.push((statement.syntax(), bindings.len()));
+                        }
+                    }
+                    continue;
+                }
                 let Some(r) = j::ReturnStatement::cast(n) else {
-                    pending.extend(n.children().filter_map(jolt_syntax::SyntaxElement::as_node));
+                    pending.extend(
+                        n.children()
+                            .filter_map(jolt_syntax::SyntaxElement::as_node)
+                            .map(|child| (child, depth)),
+                    );
                     continue;
                 };
                 if let Some(expr) = r.expression() {
@@ -1056,7 +1106,11 @@ impl<'s> Body<'s, '_, '_> {
             site,
             at,
         )?;
-        if choices.iter().any(|c| c.generic.is_some() || c.spread) {
+        if choices
+            .potential
+            .iter()
+            .any(|c| c.generic.is_some() || c.spread)
+        {
             return Ok(None);
         }
         self.nested_expression(at, |body| {
@@ -1066,7 +1120,7 @@ impl<'s> Body<'s, '_, '_> {
                 .collect::<Result<Vec<_>>>()?;
             Ok(Some(
                 body.symbols
-                    .select_functional(name, choices, &shapes, first.syntax(), at)?
+                    .select_functional(name, choices, &shapes, first.syntax(), None, at)?
                     .result,
             ))
         })

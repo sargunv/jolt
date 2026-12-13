@@ -729,7 +729,12 @@ impl<'s> Body<'s, '_, '_> {
             ty.adapt(&self.method.ret, &mut self.code);
             ty
         } else {
-            self.assignment_operand(value, &self.method.ret)?
+            self.assignment_conversion(
+                value,
+                &self.method.ret,
+                &self.method.ret,
+                crate::diagnostic::Conversion::LambdaReturn,
+            )?
         };
         // An unchecked conversion of a lambda result affects the invocation
         // that supplies the target (§18.2.2), even across a block return.

@@ -168,6 +168,7 @@ impl Symbols<'_> {
                     args,
                     receiver: receiver.arguments(),
                     diamond,
+                    source: None,
                     first: Phase::Strict,
                 },
                 at,

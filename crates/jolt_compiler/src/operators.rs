@@ -151,8 +151,8 @@ impl<'s> Body<'s, '_, '_> {
         let source = self.cast_bound(from, at)?;
         let target = self.cast_bound(to, at)?;
         let narrow = !self.symbols.assignable(&source, &target, at)?;
-        if narrow {
-            self.symbols.check_cast(&source, &target, at)?;
+        if narrow && !self.symbols.castable(&source, &target, at)? {
+            return Err(self.invalid_cast(from, to, at));
         }
         // Gen.visitTypeCast compares erased types. A widening source
         // cast may narrow the stack value. Conversely, casting List<?>
@@ -178,6 +178,18 @@ impl<'s> Body<'s, '_, '_> {
             }
         }
         Ok(())
+    }
+
+    fn invalid_cast(&mut self, from: &Ty, to: &Ty, at: Node<'_>) -> crate::Error {
+        // Attr.visitTypeCast passes the operand position to Check.checkCastable.
+        let operand = j::CastExpression::cast(at).and_then(j::CastExpression::expression);
+        crate::diagnostic::incompatible(
+            operand.map_or(at, AstNode::syntax),
+            from.clone(),
+            to,
+            crate::diagnostic::Conversion::Cast,
+            self.symbols,
+        )
     }
 
     pub(super) fn cast(&mut self, from: &Ty, to: &Ty, at: Node<'_>) -> Result<()> {
@@ -210,7 +222,7 @@ impl<'s> Body<'s, '_, '_> {
                     .iter()
                     .any(|a| matches!(a, Ty::Wildcard | Ty::Extends(_) | Ty::Super(_)))
             {
-                return Err(error(at, format!("invalid cast from {from} to {to}")));
+                return Err(self.invalid_cast(from, to, at));
             }
             self.code.checkcast(wrapper);
             if let Some(expr) = j::CastExpression::cast(at).and_then(j::CastExpression::expression)
@@ -219,7 +231,7 @@ impl<'s> Body<'s, '_, '_> {
             }
             boxed.unbox(&mut self.code);
         } else {
-            return Err(error(at, format!("invalid cast from {from} to {to}")));
+            return Err(self.invalid_cast(from, to, at));
         }
         Ok(())
     }

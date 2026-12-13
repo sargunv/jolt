@@ -1,3 +1,30 @@
+/*
+ * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! Potential compatibility and functional specificity (JLS §§15.12.2.1–5).
 //! Resolve all functional operands together, without speculative lowering.
 //! In particular a probe must never capture a variable, emit an anonymous
@@ -12,7 +39,7 @@ use crate::{
     error,
     expression::functional_operand,
     generics::{FunctionalTargets, Inference},
-    symbols::{MethodLookup, Phase, Symbols},
+    symbols::{MethodLookup, Phase, Resolved, Selection, Symbols, most_specific, resolution_order},
     types::Ty,
     unsupported,
 };
@@ -23,7 +50,16 @@ use std::collections::HashMap;
 
 use shape::Shape;
 
+// Keep the declarations separate from their instantiated targets. A
+// diagnostic names the original signatures, even after varargs expansion.
+struct Choices {
+    methods: Vec<Resolved>,
+    potential: Vec<Choice>,
+}
+
 struct Choice {
+    method: usize,
+    arity: usize,
     params: Vec<Ty>,
     results: Vec<Option<usize>>,
     result: Ty,
@@ -37,6 +73,7 @@ impl Choice {
     /// Exact inputs constrain every occurrence of a method variable, including
     /// a supplier or implicitly typed lambda elsewhere in the same invocation.
     fn targets(mut self) -> FunctionalTargets {
+        self.params.truncate(self.arity);
         let Some(sig) = self.generic.as_deref().filter(|_| !self.inputs.is_empty()) else {
             return FunctionalTargets::new(self.params, self.generic, self.results);
         };
@@ -61,6 +98,12 @@ struct Applicable {
     phase: Phase,
 }
 
+struct Recovery<'a> {
+    source: &'a crate::Source,
+    owner: &'a str,
+    site: Inference<'a>,
+}
+
 impl Symbols<'_> {
     fn potential_targets(
         &mut self,
@@ -70,11 +113,13 @@ impl Symbols<'_> {
         expressions: &[j::Expression<'_>],
         site: Inference<'_>,
         at: Node<'_>,
-    ) -> Result<Vec<Choice>> {
+    ) -> Result<Choices> {
         let owner = lookup.owner(at)?;
         let arity = expressions.len();
-        let mut choices = vec![];
-        for method in self.candidates(lookup, name, at)? {
+        let mut potential = vec![];
+        let mut methods = self.candidates(lookup, name, at)?;
+        let overloaded = methods.len() > 1;
+        for (index, method) in methods.iter_mut().enumerate() {
             if !site.explicit.is_empty()
                 && let Some((n, _)) = method
                     .member
@@ -86,7 +131,7 @@ impl Symbols<'_> {
             {
                 continue;
             }
-            if !self.accessible(lookup.caller(caller), &method, at)? {
+            if !self.accessible(lookup.caller(caller), method, at)? {
                 continue;
             }
             let (mut params, result) =
@@ -122,7 +167,7 @@ impl Symbols<'_> {
                         site
                     };
                     let (param, result_slot) =
-                        self.contextual_parameter(owner, &method, i, &params, context, at)?;
+                        self.contextual_parameter(owner, method, i, &params, context, at)?;
                     params[i] = param;
                     if let Some(slot) = result_slot {
                         results.resize(i + 1, None);
@@ -134,7 +179,9 @@ impl Symbols<'_> {
                 let Some(Ty::Array(element)) = params.pop() else {
                     return Err(unsupported(at, "functional varargs signature"));
                 };
-                params.resize(arity, *element);
+                // Resolve.adjustArgs retains an empty vararg's component
+                // for the specificity comparison (§15.12.2.5).
+                params.resize(arity.max(params.len() + 1), *element);
             }
             if expressions
                 .iter()
@@ -143,17 +190,24 @@ impl Symbols<'_> {
             {
                 continue;
             }
-            choices.push(Choice {
+            let signature = if overloaded {
+                method.member.signature.clone()
+            } else {
+                method.member.signature.take()
+            };
+            potential.push(Choice {
+                method: index,
+                arity,
                 params,
                 results,
                 result,
                 spread,
                 can_spread: varargs && !spread,
                 inputs: HashMap::new(),
-                generic: self.functional_signature(owner, method.member.signature, site, at)?,
+                generic: self.functional_signature(owner, signature, site, at)?,
             });
         }
-        Ok(choices)
+        Ok(Choices { methods, potential })
     }
 }
 
@@ -289,8 +343,13 @@ impl<'s> Body<'s, '_, '_> {
             Inference { prior, ..site },
             at,
         )?;
-        if choices.len() == 1 {
-            return self.unique_target(choices.pop().at(at)?, expressions, prior.len(), at);
+        if choices.potential.len() == 1 {
+            return self.unique_target(
+                choices.potential.pop().at(at)?,
+                expressions,
+                prior.len(),
+                at,
+            );
         }
         let mut shapes = vec![];
         for (i, &expr) in expressions.iter().enumerate() {
@@ -307,6 +366,11 @@ impl<'s> Body<'s, '_, '_> {
                 choices,
                 &shapes,
                 expressions[prior.len()].syntax(),
+                Some(Recovery {
+                    source: self.class.unit.source,
+                    owner: lookup.owner(at)?,
+                    site: Inference { prior, ..site },
+                }),
                 at,
             )?
             .targets())
@@ -317,13 +381,14 @@ impl Symbols<'_> {
     fn select_functional(
         &mut self,
         name: &str,
-        choices: Vec<Choice>,
+        Choices { methods, potential }: Choices,
         shapes: &[Shape],
         operand: Node<'_>,
+        recovery: Option<Recovery<'_>>,
         at: Node<'_>,
     ) -> Result<Choice> {
         let mut applicable = vec![];
-        for choice in choices {
+        for choice in potential {
             if let Some(candidate) = self.compatible(choice, shapes, at)? {
                 applicable.push(candidate);
             }
@@ -335,6 +400,9 @@ impl Symbols<'_> {
             )
         })?;
         applicable.retain(|c| c.phase == phase);
+        if applicable.len() == 1 {
+            return Ok(applicable.swap_remove(0).choice);
+        }
         // An unknown later argument may still eliminate an overload. Do
         // not commit to a target using only the earlier arguments.
         for (i, shape) in shapes.iter().enumerate() {
@@ -349,32 +417,87 @@ impl Symbols<'_> {
                 ));
             }
         }
-        // Linear tournament, followed by a proof against every rival.
-        // No declaration-order tie break for unrelated interfaces.
-        let mut best = 0;
-        for i in 1..applicable.len() {
-            if self.prefers(&applicable[i], &applicable[best], shapes, at)? {
-                best = i;
+        let method = |i: usize| &methods[applicable[i].choice.method];
+        let mut indices: Vec<_> = (0..applicable.len()).collect();
+        resolution_order(&mut indices, method);
+        match most_specific(&indices, at, |a, b| {
+            // The same target can appear through multiple supertypes.
+            // Leave override selection to the ordinary invocation lookup.
+            if applicable[a].choice.params == applicable[b].choice.params
+                && crate::validate::key(&method(a).member)
+                    == crate::validate::key(&method(b).member)
+            {
+                return Ok(b.cmp(&a));
+            }
+            let left = self.prefers(&applicable[a], &applicable[b], shapes, at)?;
+            let right = self.prefers(&applicable[b], &applicable[a], shapes, at)?;
+            Ok(left.cmp(&right))
+        })? {
+            Selection::Unique(best) => Ok(applicable.swap_remove(best).choice),
+            Selection::Ambiguous(..) if shapes.iter().any(Shape::unresolved) => Err(unsupported(
+                at,
+                "functional overload needs additional type constraints",
+            )),
+            Selection::Ambiguous(a, b) => {
+                let error = crate::diagnostic::ambiguous_method(at, method(a), method(b), self);
+                // Resolve.AmbiguityError.access attributes arguments with
+                // the first reported method. A speculative result probe
+                // must propagate the failure without publishing it.
+                let Some(recovery) = recovery else {
+                    return Err(error);
+                };
+                self.log.at(recovery.source, error);
+                let mut chosen = applicable.swap_remove(a).choice;
+                self.recover_inputs(&methods[chosen.method], &mut chosen, shapes, recovery, at)?;
+                Ok(chosen)
             }
         }
-        for (i, other) in applicable.iter().enumerate() {
-            if i == best || other.choice.params == applicable[best].choice.params {
+    }
+
+    /// Implicit lambdas were not pertinent to applicability. Attribute
+    /// them with the recovered method's type arguments, including bounds
+    /// contributed by ordinary operands after the lambda (§18.5.2).
+    fn recover_inputs(
+        &mut self,
+        method: &Resolved,
+        choice: &mut Choice,
+        shapes: &[Shape],
+        Recovery { owner, site, .. }: Recovery<'_>,
+        at: Node<'_>,
+    ) -> Result<()> {
+        if choice.generic.is_none() || choice.spread || site.prior.len() + 1 >= shapes.len() {
+            return Ok(());
+        }
+        let hints: Vec<_> = shapes
+            .iter()
+            .map(|shape| match shape {
+                Shape::Argument(Some(ty)) => ty.clone(),
+                _ => Ty::Null,
+            })
+            .collect();
+        for (i, shape) in shapes.iter().enumerate() {
+            if matches!(shape, Shape::Argument(_)) || shape.exact() {
                 continue;
             }
-            if !self.prefers(&applicable[best], other, shapes, at)?
-                || self.prefers(other, &applicable[best], shapes, at)?
-            {
-                if shapes.iter().any(Shape::unresolved) {
-                    return Err(unsupported(
-                        at,
-                        "functional overload needs additional type constraints",
-                    ));
-                }
-                return Err(error(at, format!("ambiguous call to {name}")));
+            let (target, result) = self.contextual_parameter(
+                owner,
+                method,
+                i,
+                &choice.params,
+                Inference {
+                    hints: &hints,
+                    ..site
+                },
+                at,
+            )?;
+            choice.params[i] = target;
+            if let Some(slot) = choice.results.get_mut(i) {
+                *slot = result;
             }
         }
-        Ok(applicable.swap_remove(best).choice)
+        Ok(())
     }
+
     /// Direct equality constraints only. The invocation's ordinary
     /// specialization validates all uses of the variable and its bounds.
     fn infer_inputs(
@@ -505,6 +628,17 @@ impl Symbols<'_> {
         shapes: &[Shape],
         at: Node<'_>,
     ) -> Result<bool> {
+        // With no actual expression in the last varargs slot there is no
+        // lambda return type to break a tie. Compare the component types.
+        if a.choice.params.len().max(b.choice.params.len()) > shapes.len()
+            && !self.assignable(
+                a.choice.params.last().at(at)?,
+                b.choice.params.last().at(at)?,
+                at,
+            )?
+        {
+            return Ok(false);
+        }
         let mut constraints = specificity::Constraints::default();
         for (i, shape) in shapes.iter().enumerate() {
             if self.assignable(&a.choice.params[i], &b.choice.params[i], at)? {

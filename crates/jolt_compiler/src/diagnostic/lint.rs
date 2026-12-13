@@ -537,7 +537,7 @@ pub(crate) fn import(
     if qualifier {
         match declaration.deprecation {
             Some(Deprecation::Removal) => {
-                let (symbol, location) = type_location(declaration);
+                let (symbol, location) = type_location(owner, at, symbols)?;
                 warn_removal(unit.source, symbols, offset, offset, symbol, location);
             }
             Some(Deprecation::Standard) => symbols.log.deprecated(unit.source),
@@ -622,13 +622,9 @@ fn check_deprecated(
         } else {
             at.text_range().end()
         };
-        (
-            member_name(owner, m, at),
-            owner.replace(['/', '$'], "."),
-            order,
-        )
-    } else if let Ok(c) = symbols.get(owner, at) {
-        let (name, location) = type_location(c);
+        let (symbol, location) = super::symbol::member_symbol(owner, m, at, symbols);
+        (symbol, location, order)
+    } else if let Ok((name, location)) = type_location(owner, at, symbols) {
         (name, location, type_order(at))
     } else {
         return;
@@ -643,48 +639,21 @@ fn check_deprecated(
     );
 }
 
-fn type_location(class: &jolt_classpath::Class) -> (String, String) {
+fn type_location(
+    owner: &str,
+    at: Node<'_>,
+    symbols: &mut Symbols<'_>,
+) -> crate::Result<(String, String)> {
+    let class = symbols.get(owner, at)?;
     let location = if let Some((outer, _)) = &class.member_of {
-        outer.replace(['/', '$'], ".")
-    } else if let Some((pkg, _)) = class.name.rsplit_once('/') {
+        let outer = outer.clone();
+        super::symbol::class_name(&outer, at, symbols)
+    } else if let Some((pkg, _)) = owner.rsplit_once('/') {
         pkg.replace('/', ".")
     } else {
         "compiler.misc.unnamed.package".to_owned()
     };
-    (class.name.replace(['/', '$'], "."), location)
-}
-
-fn member_name(owner: &str, m: &jolt_classpath::Member, at: Node<'_>) -> String {
-    let name = if m.name == "<init>" {
-        owner.rsplit(['/', '$']).next().unwrap_or(owner)
-    } else {
-        &m.name
-    };
-    if !m.descriptor.starts_with('(') {
-        return name.to_owned();
-    }
-    // MethodSymbol.toString uses the declaration's type variables and
-    // formal types even when the invocation has inferred concrete arguments.
-    if let Some((variables, parameters)) = m
-        .signature
-        .as_deref()
-        .and_then(Symbols::diagnostic_parameters)
-    {
-        let mut symbol = String::new();
-        if !variables.is_empty() {
-            symbol.push('<');
-            symbol.push_str(&variables.join(","));
-            symbol.push('>');
-        }
-        symbol.push_str(name);
-        return super::append_parameters(symbol, m, parameters.iter())
-            .replace(", ", ",")
-            .replace('$', ".");
-    }
-    if let Ok((parameters, _)) = Ty::method(&m.descriptor, at) {
-        return super::append_parameters(name.to_owned(), m, parameters.iter()).replace('$', ".");
-    }
-    name.to_owned()
+    Ok((super::symbol::class_name(owner, at, symbols), location))
 }
 
 fn warn_removal(
@@ -718,10 +687,16 @@ fn type_order(at: Node<'_>) -> TextSize {
         .map_or_else(|| use_position(at), |call| call.syntax().text_range().end())
 }
 
-// javac positions a qualified selection on the dot preceding its last name.
-fn use_position(at: Node<'_>) -> jolt_syntax::TextSize {
+// javac positions a qualified selection on its final dot and an object
+// creation on the `new` keyword, including after an enclosing instance.
+pub(super) fn use_position(at: Node<'_>) -> jolt_syntax::TextSize {
     if let Some(name) = method_name(at) {
         return name.text_range().start();
+    }
+    if let Some(keyword) =
+        j::ObjectCreationExpression::cast(at).and_then(j::ObjectCreationExpression::new_keyword)
+    {
+        return keyword.text_range().start();
     }
     let call =
         j::QualifiedMethodInvocation::cast(at).or_else(

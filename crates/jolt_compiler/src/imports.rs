@@ -44,15 +44,43 @@ use std::collections::{HashMap, HashSet};
 #[derive(Default)]
 pub(super) struct Imports {
     types: HashMap<String, (String, usize)>,
-    packages: Vec<String>,
+    stars: Vec<StarImport>,
     module_packages: Vec<String>,
-    members: Vec<String>,
     statics: Vec<StaticImport>,
+}
+
+/// Scope.StarImportScope combines all on-demand imports into one scope,
+/// preserving the relative order of package, type and static imports.
+enum StarImport {
+    Package(String),
+    Member(String),
+    Static(usize),
 }
 
 impl Imports {
     pub(super) fn completions(&self) -> impl Iterator<Item = &str> {
         self.statics.iter().map(|import| import.owner.as_str())
+    }
+
+    // NamedImportScope appends each import. StarImportScope prepends
+    // each distinct scope, so the last new wildcard is searched first.
+    fn static_imports<'a>(
+        &'a self,
+        name: &'a str,
+        wildcard: bool,
+    ) -> impl Iterator<Item = &'a StaticImport> {
+        let (named, stars) = if wildcard {
+            (&[][..], self.stars.as_slice())
+        } else {
+            (self.statics.as_slice(), &[][..])
+        };
+        named
+            .iter()
+            .filter(move |i| i.member.as_deref() == Some(name))
+            .chain(stars.iter().rev().filter_map(|star| match star {
+                StarImport::Static(index) => Some(&self.statics[*index]),
+                _ => None,
+            }))
     }
 }
 
@@ -62,28 +90,27 @@ struct StaticImport {
     member: Option<String>,
 }
 
-impl StaticImport {
-    fn accepts(&self, name: &str, wildcard: bool) -> bool {
-        match &self.member {
-            Some(n) => !wildcard && n == name,
-            None => wildcard,
-        }
-    }
-}
-
 fn visible(flags: u16, owner: &str, unit: &Unit<'_>) -> bool {
     flags & access::PRIVATE == 0 && (flags & access::PUBLIC != 0 || package(owner) == unit.package)
 }
 
-fn merge(found: &mut Option<String>, candidate: String, name: &str, at: Node<'_>) -> Result<()> {
-    if found.as_ref().is_some_and(|old| old != &candidate) {
-        return Err(error(at, format!("ambiguous type {name}")));
-    }
-    *found = Some(candidate);
-    Ok(())
-}
-
 impl Symbols<'_> {
+    fn merge_type(
+        &mut self,
+        found: &mut Option<String>,
+        candidate: String,
+        name: &str,
+        at: Node<'_>,
+    ) -> Result<()> {
+        if let Some(old) = found
+            && old != &candidate
+        {
+            return Err(self.ambiguous_type(at, name, old, &candidate)?);
+        }
+        *found = Some(candidate);
+        Ok(())
+    }
+
     // Once a prefix denotes a type, the rest must name its direct
     // members. A class with the same name as a package shadows it.
     fn canonical(
@@ -216,7 +243,8 @@ impl Symbols<'_> {
         packages: &HashSet<&str>,
     ) -> Result<()> {
         let mut imports = Imports::default();
-        imports.packages.push("java/lang".into());
+        imports.stars.push(StarImport::Package("java/lang".into()));
+        let mut scopes = HashSet::new();
         let mut modules = Vec::new();
         if let Some(header) = unit.classes.first()
             && jolt_java_syntax::CompilationUnit::cast(header.node).is_some()
@@ -227,6 +255,13 @@ impl Symbols<'_> {
             let at = import.syntax();
             let name = qualified(import.name().at(at)?);
             let wildcard = import.star().is_some();
+            let is_static = import.static_keyword().is_some();
+            if wildcard
+                && ((!is_static && name == "java/lang")
+                    || !scopes.insert((is_static, name.clone())))
+            {
+                continue;
+            }
             if import.module_keyword().is_some() {
                 if import.static_keyword().is_some() {
                     return Err(error(at, "static module import"));
@@ -242,6 +277,11 @@ impl Symbols<'_> {
                 let owner = self
                     .canonical(unit, ty, *import)?
                     .ok_or_else(|| error(at, format!("cannot find class {ty}")))?;
+                if wildcard {
+                    imports
+                        .stars
+                        .push(StarImport::Static(imports.statics.len()));
+                }
                 imports.statics.push(StaticImport {
                     index,
                     owner,
@@ -249,7 +289,7 @@ impl Symbols<'_> {
                 });
             } else if let Some(ty) = self.canonical(unit, &name, *import)? {
                 if wildcard {
-                    imports.members.push(ty);
+                    imports.stars.push(StarImport::Member(ty));
                 } else {
                     let simple = name.rsplit('/').next().at(at)?;
                     if unit.classes.iter().any(|h| {
@@ -270,7 +310,7 @@ impl Symbols<'_> {
                         .visible_package(&name)
                         .map_err(|e| unsupported(at, format!("reading package {name}: {e}")))?)
             {
-                imports.packages.push(name);
+                imports.stars.push(StarImport::Package(name));
             } else {
                 return Err(error(at, format!("cannot resolve import {name}")));
             }
@@ -328,9 +368,9 @@ impl Symbols<'_> {
             return Ok(Some(nested.binary));
         }
         let mut found = imports.types.get(name).map(|(ty, _)| ty.clone());
-        for import in imports.statics.iter().filter(|i| i.accepts(name, false)) {
+        for import in imports.static_imports(name, false) {
             if let Some(ty) = self.imported_member_type(unit, &import.owner, name, true, at)? {
-                merge(&mut found, ty, name, at)?;
+                self.merge_type(&mut found, ty, name, at)?;
             }
         }
         if found.is_some() {
@@ -341,22 +381,24 @@ impl Symbols<'_> {
             self.check_type_access(unit, &local, at)?;
             return Ok(Some(local));
         }
-        for pkg in &imports.packages {
-            let full = format!("{pkg}/{name}");
-            if let Some(class) = self.top_level(&full, at)?
-                && class.access & access::PUBLIC != 0
-            {
-                merge(&mut found, full, name, at)?;
-            }
-        }
-        for owner in &imports.members {
-            if let Some(ty) = self.imported_member_type(unit, owner, name, false, at)? {
-                merge(&mut found, ty, name, at)?;
-            }
-        }
-        for import in imports.statics.iter().filter(|i| i.member.is_none()) {
-            if let Some(ty) = self.imported_member_type(unit, &import.owner, name, true, at)? {
-                merge(&mut found, ty, name, at)?;
+        for scope in imports.stars.iter().rev() {
+            let candidate = match scope {
+                StarImport::Package(pkg) => {
+                    let full = format!("{pkg}/{name}");
+                    self.top_level(&full, at)?
+                        .filter(|class| class.access & access::PUBLIC != 0)
+                        .map(|_| full)
+                }
+                StarImport::Member(owner) => {
+                    self.imported_member_type(unit, owner, name, false, at)?
+                }
+                StarImport::Static(index) => {
+                    let owner = &imports.statics[*index].owner;
+                    self.imported_member_type(unit, owner, name, true, at)?
+                }
+            };
+            if let Some(ty) = candidate {
+                self.merge_type(&mut found, ty, name, at)?;
             }
         }
         // Ordinary on-demand imports shadow module imports (JLS §6.4.1).
@@ -366,7 +408,7 @@ impl Symbols<'_> {
                 if let Some(class) = self.top_level(&full, at)?
                     && class.access & access::PUBLIC != 0
                 {
-                    merge(&mut found, full, name, at)?;
+                    self.merge_type(&mut found, full, name, at)?;
                 }
             }
         }
@@ -453,20 +495,31 @@ impl Symbols<'_> {
             }
             outer = self.lexical_owner(&owner);
         }
-        let statics = &unit.bindings.get().at(at)?.statics;
+        let imports = unit.bindings.get().at(at)?;
+        if imports.statics.is_empty() {
+            return Ok(None);
+        }
         let mut found: Option<(Resolved, Receiver)> = None;
         for wildcard in [false, true] {
-            for import in statics.iter().filter(|i| i.accepts(name, wildcard)) {
+            for import in imports.static_imports(name, wildcard) {
                 let owner = &import.owner;
                 if let Some(field) = self.find_field(owner, name, at)?
                     && field.member.access & access::STATIC != 0
                     && visible(field.member.access, &field.owner, unit)
                 {
-                    if found
-                        .as_ref()
-                        .is_some_and(|(other, _)| other.owner != field.owner)
-                    {
-                        return Err(error(at, format!("ambiguous static import {name}")));
+                    if let Some((other, _)) = &found {
+                        if other.owner != field.owner {
+                            return Err(crate::diagnostic::ambiguous_field(
+                                at,
+                                name,
+                                &other.owner,
+                                &field.owner,
+                                self,
+                            ));
+                        }
+                        // Scope.getOrigin keeps the first import that
+                        // contributes this declaration for binary linkage.
+                        continue;
                     }
                     found = Some((field, Receiver::Type(owner.clone())));
                 }
@@ -485,9 +538,9 @@ impl Symbols<'_> {
         name: &str,
         at: Node<'_>,
     ) -> Result<Receiver> {
-        let statics = &unit.bindings.get().at(at)?.statics;
+        let imports = unit.bindings.get().at(at)?;
         let mut outer = self.lexical_owner(caller);
-        if statics.is_empty() && outer.is_none()
+        if imports.statics.is_empty() && outer.is_none()
             || self.hierarchy(caller, at, |c| {
                 c.methods
                     .iter()
@@ -512,7 +565,7 @@ impl Symbols<'_> {
         let mut seen = HashSet::new();
         let mut candidates = Vec::new();
         for wildcard in [false, true] {
-            for import in statics.iter().filter(|i| i.accepts(name, wildcard)) {
+            for import in imports.static_imports(name, wildcard) {
                 let owner = &import.owner;
                 let mut hidden = HashSet::new();
                 self.hierarchy(owner, at, |c| {
@@ -528,6 +581,7 @@ impl Symbols<'_> {
                                 // Resolve.findFun links inherited statics
                                 // through the type named by the import.
                                 candidates.push(Resolved {
+                                    recovered: false,
                                     owner: owner.clone(),
                                     member: m.clone(),
                                     interface,

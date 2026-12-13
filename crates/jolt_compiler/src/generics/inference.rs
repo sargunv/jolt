@@ -282,7 +282,7 @@ impl Symbols<'_> {
         }
         for (capture, other) in [(&left, &right), (&right, &left)] {
             if let Ty::Variable(name, _) = capture
-                && let Some(lower) = self.captures.lower_bounds.get(name).cloned()
+                && let Some(lower) = self.captures.lower_bound(name).cloned()
                 && self.assignable(&lower, other, at)?
             {
                 return Ok(lower);

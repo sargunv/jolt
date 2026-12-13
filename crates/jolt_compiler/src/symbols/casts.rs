@@ -6,6 +6,14 @@ use std::collections::{HashMap, HashSet};
 
 impl Symbols<'_> {
     pub(crate) fn check_cast(&mut self, from: &Ty, to: &Ty, at: Node<'_>) -> Result<()> {
+        if self.castable(from, to, at)? {
+            Ok(())
+        } else {
+            Err(error(at, format!("incompatible types {from} and {to}")))
+        }
+    }
+
+    pub(crate) fn castable(&mut self, from: &Ty, to: &Ty, at: Node<'_>) -> Result<bool> {
         // Each pair of upper bounds may expose more common supertypes.
         // Bound this expansion independently of signature parsing limits.
         let mut check = Overlap {
@@ -13,11 +21,7 @@ impl Symbols<'_> {
             at,
             remaining: 256,
         };
-        if from.kind() == Kind::Ref && to.kind() == Kind::Ref && check.possible(from, to, 0)? {
-            Ok(())
-        } else {
-            Err(error(at, format!("incompatible types {from} and {to}")))
-        }
+        Ok(from.kind() == Kind::Ref && to.kind() == Kind::Ref && check.possible(from, to, 0)?)
     }
 }
 
