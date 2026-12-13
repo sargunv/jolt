@@ -25,9 +25,13 @@ full `core` suite. It checks multiple errors, warning suppression, unchecked
 notes, diagnostic limits and partial output. The `assignment-*` cases check
 definite assignment of locals and fields, constructor exits, loops, and the
 order and positions of errors in lambdas, inner classes, guards and resources.
-The `diamond-*` cases check constructor overloads with inferred and explicit
-class arguments, wildcard targets, local and member classes, anonymous
-subclasses and constructor references. `string-switch-lowering` and
+The `ambiguity-*` cases check the order of competing declarations, the
+signatures and owners printed for them, and further errors after resolution.
+They include positive cases where a later candidate wins or two imports refer to
+the same member. The `conversion-*` cases cover casts, wildcard captures and
+lambda returns. The `diamond-*` cases check constructor overloads with inferred
+and explicit class arguments, wildcard targets, local and member classes,
+anonymous subclasses and constructor references. `string-switch-lowering` and
 `switch-primitive-dispatch` cover collisions, label indices, empty switches and
 nullable selectors. The `slots-*` cases check slot reuse across nested blocks,
 loops and handlers, including stack maps and annotated locals. The
@@ -108,9 +112,13 @@ files determine the verdict. The summary splits exact cases by javac acceptance.
 For rejections, `rejection_stderr` counts identical streams and classifies other
 streams by the first error. It checks whether both errors could be decoded, then
 compares the key, position and arguments in order. `other stderr` includes
-differences in subsequent errors, warnings and summaries. For the first changed
-class, compare the two full `javap.txt` files or read the bounded
-`candidate.javap.diff`. The [parity ledger](PARITY.md) reports the wider gaps.
+differences in subsequent errors, warnings and summaries. `rejections_by_key`
+groups rejected programs by javac's first error. For each key it counts exact
+cases, matching first errors, programs with multiple javac errors and programs
+without a decoded Jolt error. A first error matches only when the key, file,
+line, column and arguments agree. For the first changed class, compare the two
+full `javap.txt` files or read the bounded `candidate.javap.diff`. The
+[parity ledger](PARITY.md) reports the wider gaps.
 
 To inspect all changed classes from one case, pass its numbered directory to the
 JDK source launcher.

@@ -395,23 +395,19 @@ def check(case, root, jolt, *, client=False, upstream_test=None, saved=None):
     return report
 
 
+def errors(run):
+    return (
+        d for d in run["diagnostics"] if d["key"].startswith("compiler.err.")
+    )
+
+
 def rejection_difference(runs):
     """Classify raw stderr gaps without changing the comparison verdict."""
     if runs["javac"]["stderr"] == runs["candidate"]["stderr"]:
         return "identical"
 
-    def first_error(run):
-        return next(
-            (
-                d
-                for d in run["diagnostics"]
-                if d["key"].startswith("compiler.err.")
-            ),
-            None,
-        )
-
-    expected = first_error(runs["javac"])
-    actual = first_error(runs["candidate"])
+    expected = next(errors(runs["javac"]), None)
+    actual = next(errors(runs["candidate"]), None)
     if not expected or not actual:
         return "no decoded error"
     if expected["key"] != actual["key"]:
@@ -421,6 +417,30 @@ def rejection_difference(runs):
     if expected["arguments"] != actual["arguments"]:
         return "arguments"
     return "other stderr"
+
+
+def rejections_by_key(reports):
+    """Keep exact cases separate from matching first errors and matching stderr."""
+    groups = {}
+    for report in reports:
+        if "differences" not in report:
+            continue
+        runs = report["runs"]
+        if runs["javac"]["exit"] == 0:
+            continue
+        reference = errors(runs["javac"])
+        expected = next(reference, None)
+        actual = next(errors(runs["candidate"]), None)
+        key = expected["key"] if expected else "no decoded javac error"
+        group = groups.setdefault(key, Counter())
+        group["cases"] += 1
+        group["identical"] += report["status"] == "identical"
+        group["multiple_javac_errors"] += next(reference, None) is not None
+        group["no_decoded_candidate_error"] += actual is None
+        group["first_error_matches"] += (
+            expected is not None and expected == actual
+        )
+    return dict(sorted(groups.items()))
 
 
 def counts(reports):
@@ -644,6 +664,7 @@ def main():
                 flush=True,
             )
     summary["counts"] = counts(reports)
+    summary["rejections_by_key"] = rejections_by_key(reports)
     if jolt and digest(jolt) != summary["jolt_sha256"]:
         summary["failure"] = "candidate executable changed during the run"
     (work / "summary.json").write_text(
