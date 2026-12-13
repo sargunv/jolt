@@ -164,7 +164,7 @@ impl Lambdas<'_> {
 #[derive(Default)]
 struct Names {
     owner: String,
-    owner_descriptor: String,
+    owner_signature: String,
     reserved: HashSet<String>,
     sites: BTreeMap<TextSize, (Position, usize)>,
     handles: Vec<MethodHandle>,
@@ -267,12 +267,13 @@ impl Body<'_, '_, '_> {
                     name => name,
                 });
             owner.clone_into(&mut names.owner);
-            let descriptor = if self.initializing.is_some() {
+            let member = &self.method.member;
+            let signature = if self.initializing.is_some() {
                 "()V"
             } else {
-                &self.method.member.descriptor
+                member.signature.as_deref().unwrap_or(&member.descriptor)
             };
-            descriptor.clone_into(&mut names.owner_descriptor);
+            signature.clone_into(&mut names.owner_signature);
         }
         if sam.serializable {
             return self.serialized_name(at, &sam.descriptor_owner, captures, receiver);

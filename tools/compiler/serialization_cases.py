@@ -59,6 +59,22 @@ def serialization_cases():
         """,
     )
     yield round_trip(
+        "generic-captures",
+        """
+        System.out.println(copy(read("hello")).get());
+        System.out.println(copy(first(java.util.List.of("world"))).get());
+        """,
+        """
+        interface Read extends Serializable, Supplier<Object> {}
+        static <T> Read read(T value) {
+            return () -> value;
+        }
+        static <T> Read first(java.util.List<T> values) {
+            return () -> values.get(0);
+        }
+        """,
+    )
+    yield round_trip(
         "receiver",
         """
         Counter counter = new Counter();

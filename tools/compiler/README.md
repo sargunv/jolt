@@ -74,7 +74,7 @@ CI generates 512 methods per family. A separate CI step downloads the pinned
 SLF4J API sources and checks the complete library with the same byte comparison.
 The default suite also checks expression recovery, type annotations on generic
 calls and nested locals, lambda numbering across initializers and constructors,
-and synthetic accessors for protected members. The 13 `serialization-*` cases
+and synthetic accessors for protected members. The 14 `serialization-*` cases
 check synthetic names, bootstrap arguments, deserialization dispatch and
 diagnostics. The semantic oracle independently runs the round trips and checks
 invalid streams. `pattern-generated` combines 128 patterns of control flow in

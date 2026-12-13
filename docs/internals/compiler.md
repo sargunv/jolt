@@ -499,15 +499,17 @@ the first bound on the stack.
 
 For serializable lambdas, the method name includes a hash of the enclosing
 signature, descriptor owner, variable being initialized and ordered captures.
-The generated `$deserializeLambda$` method switches on the implementation method
-name. Within each group it checks the invocation kind, functional interface and
-its erased method name and signature, then the implementation class and
-signature. A method inherited from `Object` through an interface can use an
-interface handle at the call site and `Object` in the serialized form. The first
-matching site restores its arguments and calls its factory. The compiler reports
-a conflict with a user-defined deserialization method as unsupported. The tests
-cover round trips within a single build. Avoid using serialized lambdas as a
-persistent data format.
+The hash includes generic signatures for the enclosing method and captured
+variables. The generated method descriptor uses their erasures. The generated
+`$deserializeLambda$` method switches on the implementation method name. Within
+each group it checks the invocation kind, functional interface and its erased
+method name and signature, then the implementation class and signature. A method
+inherited from `Object` through an interface can use an interface handle at the
+call site and `Object` in the serialized form. The first matching site restores
+its arguments and calls its factory. The compiler reports a conflict with a
+user-defined deserialization method as unsupported. The tests cover round trips
+within a single build. Avoid using serialized lambdas as a persistent data
+format.
 
 A generic call uses the receiver's inherited type arguments and constraints from
 the arguments and result context. For an inherited member of `Outer<T>.Inner`,

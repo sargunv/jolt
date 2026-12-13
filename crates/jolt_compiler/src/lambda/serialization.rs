@@ -114,7 +114,7 @@ impl Body<'_, '_, '_> {
         receiver: Option<&Ty>,
     ) -> Result<String> {
         let names = self.lambdas.names.as_deref().at(at)?;
-        let mut key = names.owner_descriptor.clone();
+        let mut key = names.owner_signature.clone();
         key.push(':');
         key.push_str(&descriptor_owner.replace('/', "."));
         key.push(' ');
@@ -126,7 +126,9 @@ impl Body<'_, '_, '_> {
             key.push('=');
         }
         for capture in captures {
-            key.push_str(&capture.ty.descriptor());
+            // LambdaToMethod hashes the source variable's type signature.
+            // The implementation method descriptor still uses erasure.
+            key.push_str(&capture.ty.signature());
             key.push(' ');
             key.push_str(match capture.source {
                 Capture::Local(_) => capture.name,
