@@ -36,9 +36,10 @@ mod resources;
 
 use exceptions::{Catch, Effects};
 
-use std::collections::{BTreeMap, HashMap};
+use indexmap::IndexMap;
+use std::collections::HashMap;
 
-use jolt_classfile::{Code, Condition, Constant, Invoke, Kind, Label, Op};
+use jolt_classfile::{Bootstrap, BootstrapArg, Code, Condition, Constant, Invoke, Kind, Label, Op};
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
 
@@ -99,8 +100,8 @@ struct Cases<'s> {
     enhanced: bool,
     default: Option<Label>,
     null: Option<Label>,
-    integers: HashMap<i32, Label>,
-    names: BTreeMap<Vec<u16>, Label>,
+    integers: IndexMap<i32, Label>,
+    names: IndexMap<Vec<u16>, (i32, Label)>,
     enum_selector: bool,
     enums: HashMap<String, enums::EnumLabels>,
 }
@@ -186,7 +187,7 @@ impl Control<'_> {
         if before == Assignment::Never {
             for writes in &mut self.loop_writes {
                 if let Some(wrote) = writes.get_mut(index) {
-                    wrote.get_or_insert(at.text_range().start());
+                    wrote.get_or_insert_with(|| crate::diagnostic::variable_position(at));
                 }
             }
         }
@@ -350,7 +351,7 @@ impl<'s> Body<'s, '_, '_> {
             return Ok(());
         }
         match transfer {
-            Transfer::Return => self.finals.complete_edge(&assigned, at)?,
+            Transfer::Return => self.check_finals(Some(&assigned), Some(at.text_range().start())),
             Transfer::BooleanYield(truth) => {
                 let target = self.control.expressions.last_mut().at(at)?;
                 let outcomes = target.outcomes.as_mut().at(at)?;
@@ -905,53 +906,107 @@ impl<'s> Body<'s, '_, '_> {
         if !cases.tests.is_empty() {
             cases.tests.push((arm, LabelTest::String(key.clone(), at)));
         }
-        if cases.names.insert(key, label).is_some() {
+        // Lower expands comma-separated labels and counts the default
+        // arm when assigning each constant its position.
+        let index = i32::try_from(cases.names.len() + usize::from(cases.default.is_some()))
+            .map_err(|_| error(at, "too many switch labels"))?;
+        if cases.names.insert(key, (index, label)).is_some() {
             return Err(error(at, "duplicate case label"));
         }
         Ok(())
     }
 
-    /// String.hashCode operates on UTF-16 code units. Dispatch by hash, then
-    /// test each colliding constant for equality before entering its arm.
     fn dispatch(&mut self, ty: &Ty, cases: Cases<'s>, default: Label, at: Node<'_>) -> Result<()> {
-        if let Some(null) = cases.null {
-            let slot = self.temp(ty, at)?;
-            self.code.store(Kind::Ref, slot);
-            self.code.load(Kind::Ref, slot);
-            self.code.jump(Condition::Null, null);
-            self.code.load(Kind::Ref, slot);
+        if ty.class_name() == Some("java/lang/String") {
+            let names = cases.names;
+            if let Some(null) = cases.null {
+                return self.nullable_dispatch(
+                    "typeSwitch",
+                    "java/lang/String",
+                    names
+                        .into_iter()
+                        .map(|(name, (_, label))| (BootstrapArg::Utf16(name), label)),
+                    null,
+                    default,
+                    at,
+                );
+            }
+            if names.is_empty() && cases.default.is_none() {
+                crate::inner::check_qualifier(&mut self.code, None);
+                self.code.emit(Op::Pop);
+                return Ok(());
+            }
+            return self.string_dispatch(names, default, at);
         }
-        if ty.unbox(&mut self.code).integral() {
+        if let Some(null) = cases.null {
+            return self.nullable_dispatch(
+                "typeSwitch",
+                ty.class_name().at(at)?,
+                cases
+                    .integers
+                    .into_iter()
+                    .map(|(key, label)| (BootstrapArg::Int(key), label)),
+                null,
+                default,
+                at,
+            );
+        }
+        ty.unbox(&mut self.code);
+        if cases.integers.is_empty() && cases.default.is_none() {
+            self.code.emit(Op::Pop);
+        } else {
             self.code
                 .switch(cases.integers.into_iter().collect(), default);
-            return Ok(());
         }
-        let slot = self.temp(&Ty::string(), at)?;
-        self.code.emit(Op::Dup);
-        self.code.store(Kind::Ref, slot);
+        Ok(())
+    }
+
+    /// Lower.visitStringSwitch maps the selector to a source label index,
+    /// then lets Gen emit the original switch with integer labels. Hash
+    /// buckets follow first use. Building the nested ifs from the inside
+    /// out tests colliding strings in reverse source order.
+    fn string_dispatch(
+        &mut self,
+        names: IndexMap<Vec<u16>, (i32, Label)>,
+        default: Label,
+        at: Node<'_>,
+    ) -> Result<()> {
+        let selector = self.temp(&Ty::string(), at)?;
+        let position = self.temp(&Ty::Int, at)?;
+        self.code.store(Kind::Ref, selector);
+        self.code.int(-1);
+        self.code.store(Kind::Int, position);
+        self.code.load(Kind::Ref, selector);
         self.code
             .invoke(Invoke::Virtual, "java/lang/String", "hashCode", "()I");
-        let mut groups = BTreeMap::new();
-        for (name, target) in cases.names {
+        let mut groups = IndexMap::new();
+        let mut indices = Vec::with_capacity(names.len());
+        for (name, (index, target)) in names {
+            indices.push((index, target));
             let hash = name.iter().fold(0_i32, |hash, &c| {
                 hash.wrapping_mul(31).wrapping_add(i32::from(c))
             });
             let (_, group) = groups
                 .entry(hash)
                 .or_insert_with(|| (self.code.label(), Vec::new()));
-            group.push((name, target));
+            group.push((name, index));
         }
-        self.code.switch(
-            groups
+        let dispatch = self.code.label();
+        if groups.is_empty() {
+            self.code.emit(Op::Pop);
+        } else {
+            let keys = groups
                 .iter()
                 .map(|(&hash, (label, _))| (hash, *label))
-                .collect(),
-            default,
-        );
+                .collect();
+            self.code.switch(keys, dispatch);
+        }
         for (label, group) in groups.into_values() {
             self.code.bind(label);
-            for (name, target) in group {
-                self.code.load(Kind::Ref, slot);
+            let mut group = group.into_iter().rev().peekable();
+            while let Some((name, index)) = group.next() {
+                let next = group.peek().map(|_| self.code.label());
+                self.code.load(Kind::Ref, selector);
                 self.code.constant(Constant::Utf16(name));
                 self.code.invoke(
                     Invoke::Virtual,
@@ -959,10 +1014,61 @@ impl<'s> Body<'s, '_, '_> {
                     "equals",
                     "(Ljava/lang/Object;)Z",
                 );
-                self.code.jump(Condition::Ne, target);
+                self.code.jump(Condition::Eq, next.unwrap_or(dispatch));
+                self.code.int(index);
+                self.code.store(Kind::Int, position);
+                self.code.goto(dispatch);
+                if let Some(label) = next {
+                    self.code.bind(label);
+                }
             }
-            self.code.goto(default);
         }
+        self.code.bind(dispatch);
+        self.code.load(Kind::Int, position);
+        self.code.switch(indices, default);
+        Ok(())
+    }
+
+    /// `TransPatterns` translates null-aware switches before Lower.
+    /// The bootstrap returns -1 for null and a zero-based label index otherwise.
+    fn nullable_dispatch(
+        &mut self,
+        bootstrap: &str,
+        owner: &str,
+        variants: impl Iterator<Item = (BootstrapArg, Label)>,
+        null: Label,
+        default: Label,
+        at: Node<'_>,
+    ) -> Result<()> {
+        let selector = self.temp(&Ty::Class(owner.into()), at)?;
+        let restart = self.temp(&Ty::Int, at)?;
+        self.code.store(Kind::Ref, selector);
+        self.code.int(0);
+        self.code.store(Kind::Int, restart);
+        self.code.entry_point();
+        self.code.load(Kind::Ref, selector);
+        self.code.load(Kind::Int, restart);
+        let mut keys = vec![(-1, null)];
+        let mut arguments = Vec::new();
+        for (index, (name, label)) in (0..).zip(variants) {
+            keys.push((index, label));
+            arguments.push(name);
+        }
+        self.code.invoke_dynamic(
+            bootstrap,
+            &format!("(L{owner};I)I"),
+            Bootstrap {
+                owner: "java/lang/runtime/SwitchBootstraps".into(),
+                name: bootstrap.into(),
+                descriptor: concat!(
+                    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;",
+                    "Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;"
+                )
+                .into(),
+                arguments,
+            },
+        );
+        self.code.switch(keys, default);
         Ok(())
     }
 

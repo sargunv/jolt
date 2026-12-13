@@ -29,6 +29,8 @@
 //! preserving Java's left-to-right receiver, index and argument evaluation.
 mod arguments;
 
+use crate::capture::{Context, Finality};
+use crate::diagnostic::{AssignmentIssue, variable_position};
 use crate::{
     Node, Required, Result,
     body::{Assignment, Body, ConditionalContext},
@@ -1133,7 +1135,11 @@ impl<'s> Body<'s, '_, '_> {
         let at = expr.syntax();
         let place = self.place(expr)?;
         match &place {
-            Place::Local(i) => self.locals[*i].read(at, true)?,
+            Place::Local(i) => {
+                let flow = &mut self.symbols.capture_flow;
+                let id = self.locals[*i].binding(flow);
+                flow.reference(id, at, Context::Resource);
+            }
             Place::Capture(_) => (),
             Place::Field(r, ..) if r.member.access & access::FINAL != 0 => (),
             _ => return Err(error(at, "resource must be final or effectively final")),
@@ -1422,7 +1428,7 @@ impl<'s> Body<'s, '_, '_> {
     fn read_operand(&mut self, p: &Place, at: Node<'_>, retain: bool) -> Result<Operand> {
         let ty = self.place_type(p).read_type();
         match p {
-            Place::Capture(i) => self.load_capture(*i, at)?,
+            Place::Capture(i) => self.read_capture(*i, at)?,
             Place::Local(i) => {
                 let slot = self.read_local(*i, at)?;
                 if let Some(value) = &self.locals[*i].constant {
@@ -1456,9 +1462,17 @@ impl<'s> Body<'s, '_, '_> {
                     {
                         return Err(error(at, "record component is not initialized"));
                     }
-                    self.lambda_context
-                        .map_or(&self.finals, |c| c.finals)
-                        .read(&r.member.name, at)?;
+                    if let Some(context) = self.lambda_context {
+                        context.finals.read(&r.member.name, at)?;
+                    } else if let Some(index) =
+                        self.finals.names.iter().position(|n| *n == r.member.name)
+                        && !self.finals.assigned[index].is_assigned()
+                    {
+                        self.finals.assigned[index].recover_read();
+                        let failure = AssignmentIssue::Uninitialized
+                            .error(&r.member.name, variable_position(at));
+                        self.symbols.log.at(self.class.unit.source, failure);
+                    }
                 } else if r.member.access & access::FINAL != 0
                     && j::NameExpression::cast(at).is_some()
                     && matches!(
@@ -1544,14 +1558,25 @@ impl<'s> Body<'s, '_, '_> {
             }
             Place::Field(r, _, link, raw) => {
                 if self.guard_start.is_some() {
-                    return Err(error(at, "cannot assign to a field in a guard"));
+                    self.symbols.log.at(
+                        self.class.unit.source,
+                        Context::GuardWrite.error(&r.member.name, variable_position(at)),
+                    );
                 }
                 let is_static = r.member.access & access::STATIC != 0;
                 if r.member.access & access::FINAL != 0 {
                     if r.owner != self.class.name || !self_reference(at) {
-                        return Err(error(at, "cannot assign to final field"));
+                        return Err(final_variable(at, &r.member.name, is_static));
                     }
-                    let (index, before) = self.finals.write(&r.member.name, at)?;
+                    let (index, before) = self
+                        .finals
+                        .write(&r.member.name)
+                        .ok_or_else(|| final_variable(at, &r.member.name, is_static))?;
+                    if !before.is_unassigned() {
+                        let failure = AssignmentIssue::Reassigned
+                            .error(&r.member.name, variable_position(at));
+                        self.symbols.log.at(self.class.unit.source, failure);
+                    }
                     self.control.wrote(index, before, at);
                 }
                 if *raw {
@@ -1568,36 +1593,93 @@ impl<'s> Body<'s, '_, '_> {
                 }
             }
             Place::Element(t) => self.code.emit(t.array_ops().1),
-            Place::Capture(_) => return Err(error(at, "cannot assign to captured variable")),
+            Place::Capture(i) => {
+                let id = self.class.captures[*i].binding;
+                self.symbols
+                    .capture_flow
+                    .write(id, at, self.capture_context())?;
+                self.code.emit(if ty.wide() { Op::Pop2 } else { Op::Pop });
+            }
             Place::Length => return Err(error(at, "array length is final")),
         }
         Ok(())
     }
 
+    fn read_capture(&mut self, i: usize, at: Node<'_>) -> Result<()> {
+        let c = &self.class.captures[i];
+        if !c.assigned.is_assigned() {
+            return Err(AssignmentIssue::Uninitialized.error(&c.name, variable_position(at)));
+        }
+        self.symbols
+            .capture_flow
+            .reference(c.binding, at, self.capture_context());
+        self.load_capture(i, at)
+    }
+
+    fn capture_context(&self) -> Context {
+        if self.guard_start.is_some() {
+            Context::Guard
+        } else if self.lambda_context.is_some() {
+            Context::Lambda
+        } else {
+            Context::Inner
+        }
+    }
+
     pub(super) fn read_local(&mut self, i: usize, at: Node<'_>) -> Result<u16> {
         let l = &mut self.locals[i];
-        l.read(at, self.guard_start.is_some_and(|start| l.slot < start))?;
+        let flow = &mut self.symbols.capture_flow;
+        if self.guard_start.is_some_and(|start| l.slot < start) {
+            let id = l.binding(flow);
+            flow.reference(id, at, Context::Guard);
+        } else if let Finality::Captured(id) = l.finality {
+            flow.reference(id, at, Context::Lambda);
+        }
+        if let Err(failure) = l.read(at) {
+            if self.lambda_context.is_some()
+                || self.symbols.local_types.get(&self.class.name).is_some()
+                || !matches!(
+                    failure.detail.as_deref(),
+                    Some(crate::diagnostic::Detail::Assignment { .. })
+                )
+            {
+                return Err(failure);
+            }
+            l.assigned.recover_read();
+            self.symbols.log.at(self.class.unit.source, failure);
+        }
         Ok(l.slot)
     }
 
     fn write_local(&mut self, i: usize, at: Node<'_>) -> Result<u16> {
         let l = &mut self.locals[i];
         if self.guard_start.is_some_and(|start| l.slot < start) {
-            return Err(error(
-                at,
-                "cannot assign to a variable declared outside the guard",
-            ));
+            let flow = &mut self.symbols.capture_flow;
+            let id = l.binding(flow);
+            flow.reference(id, at, Context::GuardWrite);
+        } else if let Finality::Captured(id) = l.finality {
+            self.symbols.capture_flow.write(id, at, Context::Lambda)?;
+            l.assigned = Assignment::Always;
+            return Ok(l.slot);
         }
         if l.is_final && (!l.blank || !l.assigned.is_unassigned()) {
-            return Err(error(
-                at,
-                format!("cannot assign to final variable {}", l.name),
-            ));
+            let issue = if l.parameter {
+                AssignmentIssue::Parameter
+            } else if !l.blank {
+                return Err(final_variable(at, l.name, false));
+            } else {
+                AssignmentIssue::Reassigned
+            };
+            let failure = issue.error(l.name, variable_position(at));
+            if self.lambda_context.is_some() {
+                return Err(failure);
+            }
+            self.symbols.log.at(self.class.unit.source, failure);
         }
         self.control
             .wrote(self.finals.assigned.len() + i, l.assigned, at);
         if !l.assigned.is_unassigned() {
-            l.reassign(at)?;
+            l.reassign(&mut self.symbols.capture_flow);
         }
         l.assigned = Assignment::Always;
         Ok(l.slot)
@@ -2266,6 +2348,17 @@ fn check_array_element(element: &Ty, at: Node<'_>) -> Result<()> {
         return Err(error(at, "generic array creation"));
     }
     Ok(())
+}
+
+pub(super) fn final_variable(at: Node<'_>, name: &str, is_static: bool) -> crate::Error {
+    let mut failure = error(at, format!("cannot assign to final variable {name}")).with_detail(
+        crate::diagnostic::Detail::FinalVariable {
+            name: name.into(),
+            is_static,
+        },
+    );
+    failure.offset = variable_position(at);
+    failure
 }
 
 fn self_reference(mut at: Node<'_>) -> bool {

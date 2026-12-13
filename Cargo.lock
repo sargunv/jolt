@@ -393,6 +393,7 @@ name = "jolt_compiler"
 version = "0.0.0"
 dependencies = [
  "hashbrown",
+ "indexmap",
  "jolt_classfile",
  "jolt_classpath",
  "jolt_java_syntax",

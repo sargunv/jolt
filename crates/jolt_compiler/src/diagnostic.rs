@@ -31,7 +31,7 @@ pub(super) mod lint;
 mod parse;
 pub(super) use parse::syntax;
 mod log;
-use super::{Error, Node, Source, error, item, types::Ty};
+use super::{Error, Node, Source, capture::Context, error, item, types::Ty};
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
 pub use log::Diagnostics;
@@ -61,6 +61,113 @@ pub struct Diagnostic {
     pub kind: DiagnosticKind,
     pub message: String,
     pub(super) detail: Option<Box<Detail>>,
+}
+
+/// Flow.AssignAnalyzer reports errors at the use, the write or a
+/// constructor exit. These checks run after attribution succeeds.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum AssignmentIssue {
+    Uninitialized,
+    DefaultConstructor,
+    Reassigned,
+    Loop,
+    Parameter,
+}
+
+impl AssignmentIssue {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Uninitialized => "var.might.not.have.been.initialized",
+            Self::DefaultConstructor => "var.not.initialized.in.default.constructor",
+            Self::Reassigned => "var.might.already.be.assigned",
+            Self::Loop => "var.might.be.assigned.in.loop",
+            Self::Parameter => "final.parameter.may.not.be.assigned",
+        }
+    }
+
+    pub(super) fn error(self, name: &str, offset: jolt_syntax::TextSize) -> Error {
+        self.ordered_error(name, offset, offset)
+    }
+
+    pub(super) fn ordered_error(
+        self,
+        name: &str,
+        offset: jolt_syntax::TextSize,
+        order: jolt_syntax::TextSize,
+    ) -> Error {
+        let message = match self {
+            Self::Uninitialized => format!("{name} might not have been initialized"),
+            Self::DefaultConstructor => {
+                format!("{name} not initialized in the default constructor")
+            }
+            Self::Reassigned => format!("{name} might already have been assigned"),
+            Self::Loop => format!("{name} might be assigned in a loop"),
+            Self::Parameter => format!("final parameter {name} may not be assigned"),
+        };
+        Error {
+            offset,
+            kind: DiagnosticKind::Error,
+            message,
+            detail: Some(Box::new(Detail::Assignment {
+                issue: self,
+                name: name.into(),
+                order,
+            })),
+        }
+    }
+}
+
+impl Context {
+    fn draw(self, f: &mut fmt::Formatter<'_>, name: &str) -> fmt::Result {
+        let fragment = match self {
+            Context::Lambda => "lambda",
+            Context::Inner => "inner.cls",
+            Context::Guard => "guard",
+            Context::GuardWrite => {
+                return write!(f, "compiler.err.cannot.assign.not.declared.guard: {name}");
+            }
+            Context::Resource => {
+                return write!(
+                    f,
+                    "compiler.err.try.with.resources.expr.effectively.final.var: {name}"
+                );
+            }
+        };
+        write!(
+            f,
+            "compiler.err.cant.ref.non.effectively.final.var: {name}, (compiler.misc.{fragment})"
+        )
+    }
+
+    pub(super) fn error(self, name: &str, offset: jolt_syntax::TextSize) -> Error {
+        let message = match self {
+            Self::GuardWrite => format!("cannot assign to {name} declared outside the guard"),
+            _ => format!("{name} is not effectively final"),
+        };
+        Error {
+            offset,
+            kind: DiagnosticKind::Error,
+            message,
+            detail: Some(Box::new(Detail::Capture {
+                context: self,
+                name: name.into(),
+            })),
+        }
+    }
+}
+
+pub(super) fn variable_position(mut at: Node<'_>) -> jolt_syntax::TextSize {
+    while let Some(inner) =
+        j::ParenthesizedExpression::cast(at).and_then(j::ParenthesizedExpression::expression)
+    {
+        at = inner.syntax();
+    }
+    j::FieldAccessExpression::cast(at)
+        .and_then(j::FieldAccessExpression::dot)
+        .map_or_else(
+            || at.text_range().start(),
+            |token| token.text_range().start(),
+        )
 }
 
 /// Arguments to javac's diagnostic resources, captured where resolution or
@@ -128,11 +235,41 @@ pub(super) enum Detail {
     MissingDeprecatedAnnotation {
         order: jolt_syntax::TextSize,
     },
+    Assignment {
+        issue: AssignmentIssue,
+        name: String,
+        order: jolt_syntax::TextSize,
+    },
+    Capture {
+        context: Context,
+        name: String,
+    },
+    FinalVariable {
+        name: String,
+        is_static: bool,
+    },
     MissingReturn,
     StringLimit,
     Expected(&'static str),
     IllegalStartOfExpression,
     PrematureEof,
+}
+
+fn write_conversion(
+    f: &mut fmt::Formatter<'_>,
+    found: &str,
+    required: &str,
+    lossy: bool,
+) -> fmt::Result {
+    let reason = if lossy {
+        "possible.loss.of.precision"
+    } else {
+        "inconvertible.types"
+    };
+    write!(
+        f,
+        "compiler.err.prob.found.req: (compiler.misc.{reason}: {found}, {required})"
+    )
 }
 
 impl fmt::Display for Detail {
@@ -187,17 +324,7 @@ impl fmt::Display for Detail {
                 found,
                 required,
                 lossy,
-            } => {
-                let reason = if *lossy {
-                    "possible.loss.of.precision"
-                } else {
-                    "inconvertible.types"
-                };
-                write!(
-                    f,
-                    "compiler.err.prob.found.req: (compiler.misc.{reason}: {found}, {required})"
-                )
-            }
+            } => write_conversion(f, found, required, *lossy),
             Self::InvalidSafeVarargs { method, variadic } => {
                 let reason = if *variadic {
                     "virtual.varargs"
@@ -228,6 +355,14 @@ impl fmt::Display for Detail {
             ),
             Self::Proprietary { symbol, .. } => {
                 write!(f, "compiler.warn.sun.proprietary: {symbol}")
+            }
+            Self::Assignment { issue, name, .. } => {
+                write!(f, "compiler.err.{}: {name}", issue.key())
+            }
+            Self::Capture { context, name } => context.draw(f, name),
+            Self::FinalVariable { name, is_static } => {
+                let flags = if *is_static { "static final" } else { "final" };
+                write!(f, "compiler.err.cant.assign.val.to.var: {flags}, {name}")
             }
             Self::MissingReturn => f.write_str("compiler.err.missing.ret.stmt"),
             Self::StringLimit => f.write_str("compiler.err.limit.string"),

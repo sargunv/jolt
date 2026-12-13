@@ -237,19 +237,21 @@ readability and exports.
    and bytecode generation. Both branches of an `if` still undergo type
    checking. A loop records writes that depend on a variable being unassigned
    when the loop starts. The compiler checks these writes against the paths that
-   can start another iteration. A capture, resource or guard records the first
-   read that requires a variable to be effectively final. Even if a later write
-   breaks that requirement, the diagnostic points to the read. Argument
-   fragments preserve evaluation order while overload resolution chooses
-   conversions. Each fragment retains its source argument. Boxing and unboxing
-   calls take the start of that operand as their line position. A qualifier's
-   null check uses the position of the expression tree, which may point to a dot
-   or opening parenthesis on a different line. A folded primitive retains its
-   value until the target type determines which constant to load. Constant
-   locals retain their lexical bindings without consuming JVM slots. Named
-   transfers to an enclosing statement run intervening cleanup code. Generic
-   signatures describe source types. Descriptors describe the types used at JVM
-   linkage.
+   can start another iteration. Captures, resource expressions and guards keep
+   the identity of the original local through synthetic parameters and fields.
+   Once all writes are known, `CaptureAnalyzer` checks each source use. A
+   synthetic constructor argument does not count as a read. For a type that
+   completes attribution, Flow reports missing returns first, then assignment
+   errors and finally invalid captures. Argument fragments preserve evaluation
+   order while overload resolution chooses conversions. Each fragment retains
+   its source argument. Boxing and unboxing calls take the start of that operand
+   as their line position. A qualifier's null check uses the position of the
+   expression tree, which may point to a dot or opening parenthesis on a
+   different line. A folded primitive retains its value until the target type
+   determines which constant to load. Constant locals retain their lexical
+   bindings without consuming JVM slots. Named transfers to an enclosing
+   statement run intervening cleanup code. Generic signatures describe source
+   types. Descriptors describe the types used at JVM linkage.
 5. **Generate method code.** The compiler records references from static
    constant initializers in declaration order and from conditions removed by
    lowering in reverse translation order. Other folded expressions contribute
@@ -535,6 +537,13 @@ can share an integer or hash dispatch. Constants after a guarded pattern must
 wait for the guard to fail. Enum labels identify the declaring enum and the
 constant name, including through a sealed interface.
 
+For an ordinary string switch, `Lower` saves the selector and initializes a
+label index to −1. The first switch groups labels by the Java hash of their
+UTF-16 code units. It checks colliding strings for equality in reverse source
+order. A match sets the label index. The second switch uses that index to enter
+the original arms, preserving fallthrough and the position of the default arm.
+An empty switch still evaluates and null-checks the selector.
+
 An ordinary switch on an enum declared in the same top-level nest uses the
 constant ordinals directly, except inside a constant-specific subclass. For a
 separately compiled enum, the compiler generates a shared `$SwitchMap$` array.
@@ -543,8 +552,10 @@ The synthetic class initializes one entry per referenced constant and catches
 preserves the meaning of the other labels in a previously compiled client. New
 constants select the default branch. In an exhaustive switch without a source
 default, the compiler generates a branch that throws `MatchException`. An enum
-switch with `case null` and no patterns uses `SwitchBootstraps.enumSwitch`. The
-bootstrap returns −1 for a null selector.
+switch with `case null` and no patterns uses `SwitchBootstraps.enumSwitch`. For
+strings and boxed integral values, the corresponding bootstrap is
+`SwitchBootstraps.typeSwitch`. Both return −1 for a null selector and a
+zero-based index for a matching constant.
 
 For record patterns, Jolt infers component types from the selector. It checks
 dominance against individual unguarded patterns. To check exhaustiveness, it

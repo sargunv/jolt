@@ -67,6 +67,8 @@ pub(super) struct Enclosing {
 
 #[derive(Clone)]
 pub(super) struct Capture {
+    pub binding: crate::capture::Binding,
+    pub assigned: crate::body::Assignment,
     pub name: String,
     /// A value forwarded to another constructor may be shadowed here.
     pub lexical: bool,
@@ -585,10 +587,11 @@ impl<'s> Body<'s, '_, '_> {
                 continue;
             }
             if let Some(local) = self.locals.iter_mut().find(|l| l.name == name) {
-                local.read(site, true)?;
                 direct.push((
                     site.text_range().start(),
                     Capture {
+                        binding: local.binding(&mut self.symbols.capture_flow),
+                        assigned: local.assigned,
                         name: local.name.into(),
                         lexical: true,
                         field: format!("val${}", local.name),

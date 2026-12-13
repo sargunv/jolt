@@ -104,6 +104,7 @@ fn emit(nests: &[Nest<'_, '_>], symbols: &mut Symbols<'_>) -> Vec<Compilation> {
                 Err(e) => symbols.log.at(source, e),
             }
         }
+        symbols.capture_flow.finish(&mut symbols.log, source);
         let mut files = Vec::with_capacity(nest.len());
         if symbols.log.has_errors() {
             pending.clear();

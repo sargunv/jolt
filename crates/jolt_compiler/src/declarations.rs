@@ -29,6 +29,7 @@
 use crate::{
     ClassFile, Node, Required, Result, Source,
     body::{Assignment, Body},
+    diagnostic::{AssignmentIssue, variable_position},
     error, feature, item, literals,
     sealed::Sealing,
     symbols::{Symbols, dimensions, qualified},
@@ -1684,6 +1685,24 @@ impl<'s> Declaration<'s> {
         let mut out = self.class_writer(symbols, &metadata)?;
         let first_generated = symbols.generated.len();
         let mut lambdas = crate::lambda::Lambdas::default();
+        // Static blank finals need checking even when there is no
+        // initialization code and therefore no <clinit> to lower.
+        if !self.finals.is_empty()
+            && !self
+                .methods
+                .iter()
+                .any(|m| matches!(m.body, Implementation::StaticInit))
+        {
+            for (name, is_static) in &self.finals {
+                if *is_static {
+                    let offset = self.field_sites[name.as_str()].0.text_range().start();
+                    symbols.log.at(
+                        self.unit.source,
+                        AssignmentIssue::Uninitialized.error(name, offset),
+                    );
+                }
+            }
+        }
         let mut initializer = None;
         for m in &self.methods {
             let mut attributes = crate::annotations::method(self, m, symbols)?;
@@ -1845,7 +1864,7 @@ impl<'s> Method<'s> {
 /// with a declaration initializer are never assignable by the constructor.
 #[derive(Clone, Default)]
 pub(super) struct Finals {
-    names: Vec<String>,
+    pub(super) names: Vec<String>,
     pub(super) assigned: Vec<Assignment>,
 }
 
@@ -1868,40 +1887,20 @@ impl Finals {
         }
     }
 
-    pub(super) fn delegate(&mut self) {
-        self.assigned.fill(Assignment::Always);
-    }
-
-    pub(super) fn complete(&self, at: Node<'_>) -> Result<()> {
-        self.complete_edge(&self.assigned, at)
-    }
-
-    pub(super) fn complete_edge(&self, assigned: &[Assignment], at: Node<'_>) -> Result<()> {
-        if let Some(i) = assigned.iter().position(|a| !a.is_assigned()) {
-            return Err(error(
-                at,
-                format!("{} might not have been initialized", self.names[i]),
-            ));
-        }
-        Ok(())
-    }
-
     pub(super) fn read(&self, name: &str, at: Node<'_>) -> Result<()> {
         if let Some(i) = self.names.iter().position(|n| n == name)
             && !self.assigned[i].is_assigned()
         {
-            return Err(error(at, format!("{name} might not have been initialized")));
+            return Err(AssignmentIssue::Uninitialized.error(name, variable_position(at)));
         }
         Ok(())
     }
 
-    pub(super) fn write(&mut self, name: &str, at: Node<'_>) -> Result<(usize, Assignment)> {
-        if let Some(i) = self.names.iter().position(|n| n == name)
-            && self.assigned[i].is_unassigned()
-        {
-            let previous = std::mem::replace(&mut self.assigned[i], Assignment::Always);
-            return Ok((i, previous));
-        }
-        Err(error(at, format!("cannot assign to final field {name}")))
+    pub(super) fn write(&mut self, name: &str) -> Option<(usize, Assignment)> {
+        let index = self.names.iter().position(|n| n == name)?;
+        Some((
+            index,
+            std::mem::replace(&mut self.assigned[index], Assignment::Always),
+        ))
     }
 }

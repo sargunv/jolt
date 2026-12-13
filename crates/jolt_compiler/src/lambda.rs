@@ -546,7 +546,7 @@ impl<'s> Body<'s, '_, '_> {
             .collect();
         let mut captured = Vec::new();
         let mut constants = Vec::new();
-        for (name, parent) in crate::anonymous::free_references(self.class.unit, expr.syntax()) {
+        for (name, _) in crate::anonymous::free_references(self.class.unit, expr.syntax()) {
             let Some(index) = by_name.get_mut(name) else {
                 if let Some(index) = enclosing.remove(name) {
                     captured.push(Captured {
@@ -563,7 +563,7 @@ impl<'s> Body<'s, '_, '_> {
                 continue;
             };
             let local = &mut self.locals[index];
-            local.read(parent, true)?;
+
             if local.constant.is_some() {
                 constants.push(index);
                 continue;
@@ -575,6 +575,11 @@ impl<'s> Body<'s, '_, '_> {
             });
         }
         self.forward_lambda_captures(expr, &mut by_name, &mut captured)?;
+        for capture in &captured {
+            if let Capture::Local(index) = capture.source {
+                self.locals[index].binding(&mut self.symbols.capture_flow);
+            }
+        }
         Ok((captured, constants))
     }
 

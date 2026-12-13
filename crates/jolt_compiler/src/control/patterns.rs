@@ -189,10 +189,10 @@ impl<'s> Body<'s, '_, '_> {
         for (_, test) in &tests {
             match test {
                 LabelTest::Integer(value, _) => {
-                    cases.integers.remove(value);
+                    cases.integers.swap_remove(value);
                 }
                 LabelTest::String(value, _) => {
-                    cases.names.remove(value);
+                    cases.names.swap_remove(value);
                 }
                 _ => (),
             }

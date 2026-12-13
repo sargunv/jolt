@@ -30,7 +30,7 @@
 use super::{Arm, Cases, LabelTest};
 use crate::{Node, Required, Result, body::Body, error, expression::Receiver, types::Ty};
 use jolt_classfile::{
-    Bootstrap, BootstrapArg, Code, Condition, Constant, Field, Invoke, Kind, Label, Op, access,
+    BootstrapArg, Code, Condition, Constant, Field, Invoke, Kind, Label, Op, access,
 };
 use jolt_java_syntax::Expression;
 use jolt_syntax::AstNode;
@@ -152,7 +152,14 @@ impl<'s> Body<'s, '_, '_> {
         });
         if let Some(null) = cases.null {
             self.code.append(selector);
-            return self.nullable_enum(owner, variants, null, default, at);
+            return self.nullable_dispatch(
+                "enumSwitch",
+                owner,
+                variants.map(|(name, label)| (BootstrapArg::String(name.into()), label)),
+                null,
+                default,
+                at,
+            );
         }
         let direct = self.symbols.outer_cache.pruned
             || self.symbols.nest_host(&self.class.name) == self.symbols.nest_host(owner)
@@ -193,48 +200,6 @@ impl<'s> Body<'s, '_, '_> {
                 default,
             );
         }
-        Ok(())
-    }
-
-    /// `TransPatterns` translates null-aware enum switches before Lower.
-    /// The bootstrap returns -1 for null and a zero-based label index otherwise.
-    fn nullable_enum(
-        &mut self,
-        owner: &str,
-        variants: impl Iterator<Item = (&'s str, Label)>,
-        null: Label,
-        default: Label,
-        at: Node<'_>,
-    ) -> Result<()> {
-        let selector = self.temp(&Ty::Class(owner.into()), at)?;
-        let restart = self.temp(&Ty::Int, at)?;
-        self.code.store(Kind::Ref, selector);
-        self.code.int(0);
-        self.code.store(Kind::Int, restart);
-        self.code.entry_point();
-        self.code.load(Kind::Ref, selector);
-        self.code.load(Kind::Int, restart);
-        let mut keys = vec![(-1, null)];
-        let mut arguments = Vec::new();
-        for (index, (name, label)) in (0..).zip(variants) {
-            keys.push((index, label));
-            arguments.push(BootstrapArg::String(name.into()));
-        }
-        self.code.invoke_dynamic(
-            "enumSwitch",
-            &format!("(L{owner};I)I"),
-            Bootstrap {
-                owner: "java/lang/runtime/SwitchBootstraps".into(),
-                name: "enumSwitch".into(),
-                descriptor: concat!(
-                    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;",
-                    "Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;"
-                )
-                .into(),
-                arguments,
-            },
-        );
-        self.code.switch(keys, default);
         Ok(())
     }
 

@@ -198,11 +198,22 @@ impl Diagnostics {
                 | Detail::Proprietary { order, .. }
                 | Detail::InexactNonVarargsCall { order, .. }
                 | Detail::DeprecatedForRemoval { order, .. },
-            ) => *order,
-            _ => d.offset,
+            ) => (0, *order),
+            // AliveAnalyzer precedes AssignAnalyzer after attribution.
+            Some(Detail::MissingReturn) => (1, d.offset),
+            Some(Detail::Assignment { order, .. }) => (2, *order),
+            Some(Detail::Capture { .. }) => (3, d.offset),
+            _ => (0, d.offset),
         });
         if self.has_errors() {
-            let flow = |d: &Diagnostic| matches!(d.detail.as_deref(), Some(Detail::MissingReturn));
+            let flow = |d: &Diagnostic| {
+                matches!(
+                    d.detail.as_deref(),
+                    Some(
+                        Detail::MissingReturn | Detail::Assignment { .. } | Detail::Capture { .. }
+                    )
+                )
+            };
             if stopped
                 || self
                     .messages

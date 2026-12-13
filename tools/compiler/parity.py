@@ -323,9 +323,39 @@ def check(case, root, jolt, *, client=False, upstream_test=None):
     return report
 
 
+def rejection_difference(runs):
+    """Classify raw stderr gaps without changing the comparison verdict."""
+    if runs["javac"]["stderr"] == runs["candidate"]["stderr"]:
+        return "identical"
+
+    def first_error(run):
+        return next(
+            (
+                d
+                for d in run["diagnostics"]
+                if d["key"].startswith("compiler.err.")
+            ),
+            None,
+        )
+
+    expected = first_error(runs["javac"])
+    actual = first_error(runs["candidate"])
+    if not expected or not actual:
+        return "no decoded error"
+    if expected["key"] != actual["key"]:
+        return "key"
+    if any(expected[k] != actual[k] for k in ("file", "line", "column")):
+        return "position"
+    if expected["arguments"] != actual["arguments"]:
+        return "arguments"
+    return "other stderr"
+
+
 def counts(reports):
     classes = Counter(javac=0, candidate=0, changed=0, missing=0, extra=0)
     totals = Counter(identical=0, different=0, failure=0)
+    outcomes = {"accepted": Counter(), "rejected": Counter()}
+    rejection_stderr = Counter()
     diagnostics = {
         side: Counter(err=0, warn=0, note=0) for side in ("javac", "candidate")
     }
@@ -335,6 +365,10 @@ def counts(reports):
             totals["isolated_disagreement"] += 1
         if "differences" not in report:
             continue
+        rejected = report["runs"]["javac"]["exit"] != 0
+        outcomes["rejected" if rejected else "accepted"][report["status"]] += 1
+        if rejected:
+            rejection_stderr[rejection_difference(report["runs"])] += 1
         differences = report["differences"]
         for side in ("javac", "candidate"):
             run = report["runs"][side]
@@ -350,7 +384,13 @@ def counts(reports):
     classes["identical"] = (
         classes["javac"] - classes["changed"] - classes["missing"]
     )
-    return {"cases": totals, "classes": classes, "diagnostics": diagnostics}
+    return {
+        "cases": totals,
+        "classes": classes,
+        "diagnostics": diagnostics,
+        "by_javac_outcome": outcomes,
+        "rejection_stderr": rejection_stderr,
+    }
 
 
 def upstream(work, suite, pattern):

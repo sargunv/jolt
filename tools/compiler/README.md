@@ -22,7 +22,11 @@ mise run compiler:parity --suite clients
 
 The default CI suite includes the `parity()` cases in `parity_cases.py` and the
 full `core` suite. It checks multiple errors, warning suppression, unchecked
-notes, diagnostic limits and partial output. The `slots-*` cases check slot
+notes, diagnostic limits and partial output. The `assignment-*` cases check
+definite assignment of locals and fields, constructor exits, loops, and the
+order and positions of errors in lambdas, inner classes, guards and resources.
+`string-switch-lowering` and `switch-primitive-dispatch` cover collisions, label
+indices, empty switches and nullable selectors. The `slots-*` cases check slot
 reuse across nested blocks, loops and handlers, including stack maps and
 annotated locals. The `gen-finally-*` and `lower-resources-*` cases check
 cleanup instructions, handler ranges, line numbers and stack maps. Other cases
@@ -81,9 +85,13 @@ Every difference in exit code, stdout, stderr, output paths or file bytes fails
 the run. Each directory under `target/compiler-parity/` contains a
 `summary.json` and numbered cases. Open the corresponding `case.json` for
 diagnostic keys and positions, changed paths and first byte offsets. The raw
-files determine the verdict. For the first changed class, compare the two full
-`javap.txt` files or read the bounded `candidate.javap.diff`. The
-[parity ledger](PARITY.md) reports the wider gaps.
+files determine the verdict. The summary splits exact cases by javac acceptance.
+For rejections, `rejection_stderr` counts identical streams and classifies other
+streams by the first error. It checks whether both errors could be decoded, then
+compares the key, position and arguments in order. `other stderr` includes
+differences in subsequent errors, warnings and summaries. For the first changed
+class, compare the two full `javap.txt` files or read the bounded
+`candidate.javap.diff`. The [parity ledger](PARITY.md) reports the wider gaps.
 
 To inspect all changed classes from one case, pass its numbered directory to the
 JDK source launcher.

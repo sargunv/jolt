@@ -1570,6 +1570,236 @@ class Lambdas {
 
 def parity():
     yield Case(
+        "assignment-captures",
+        {
+            "Captures.java": """class Captures {
+    interface F { int get(); }
+    void lambda(int x) { F f = () -> x+x; x++; }
+    void assign() { int y; F f = () -> (y)=1; }
+    void read(boolean b) { int y; if (b) y=1; F f = () -> y; }
+    void inner(int x) { new Object() {{ int y=x+x; }}; x++; }
+    void write() { int y; new Object() {{ y=1; }}; }
+    void nested(int x) { new Object() { F f=()->x; int y=x; }; x++; }
+    void parameter(final int x) { F f = () -> x=1; }
+    void blank() { final int x; F f = () -> x=1; }
+}
+"""
+        },
+        None,
+        "var.might.not.have.been.initialized",
+    )
+    yield Case(
+        "assignment-guards-resources",
+        {
+            "Uses.java": """class Uses {
+    int field;
+    void resource(AutoCloseable x) throws Exception { try(x) {} x=null; }
+    void read(Object o, int x) {
+        x++;
+        switch (o) { case Integer i when i>x -> {} default -> {} }
+    }
+    void write(Object o, int x) {
+        switch (o) { case Integer i when (x=1)>0 && (field=1)>0 -> {} default -> {} }
+    }
+}
+"""
+        },
+        None,
+        "try.with.resources.expr.effectively.final.var",
+    )
+    yield Case(
+        "assignment-blank",
+        {
+            "Blank.java": """class Blank {
+    static final int f, g;
+    final int a, b;
+}
+"""
+        },
+        None,
+        "var.might.not.have.been.initialized",
+    )
+    yield Case(
+        "assignment-delegates",
+        {
+            "Delegates.java": """class Delegates {
+    final int x;
+    Delegates() { this(x = 0); }
+    Delegates(int x) { this.x = x; }
+}
+"""
+        },
+        None,
+        "var.might.already.be.assigned",
+    )
+    yield Case(
+        "assignment-explicit",
+        {
+            "Explicit.java": """class Explicit {
+    static final int f, g;
+    static { if (System.nanoTime() == 0) f = 0; }
+    final int h, i;
+    Explicit() { }
+    Explicit(int j) { if (j == 0) return; }
+    int a(final int x) { x = 1; int b; return x + b; }
+}
+"""
+        },
+        None,
+        "var.might.not.have.been.initialized",
+    )
+    yield Case(
+        "assignment-fields",
+        {
+            "Fields.java": """class Fields {
+    static final int f, g;
+    final int h, i;
+    int foo() { final int c = 1; c = 2; return c; }
+    void a(final int x) { x = 1; }
+}
+"""
+        },
+        None,
+        "cant.assign.val.to.var",
+    )
+    yield Case(
+        "assignment-locals",
+        {
+            "Locals.java": """class Locals {
+    int f(boolean b) {
+        int x;
+        int y;
+        if (b) x = 1;
+        return x + y + x;
+    }
+    int g(boolean b) {
+        int z;
+        try { if (b) z = 3; }
+        finally { synchronized (this) {} }
+        return z;
+    }
+}
+"""
+        },
+        None,
+        "var.might.not.have.been.initialized",
+    )
+    yield Case(
+        "assignment-loops",
+        {
+            "Loops.java": """class Loops {
+    void loop(int limit) {
+        final int x;
+        final int y;
+        for (int i = 0; i < limit; i++) {
+            y = i;
+            x = i;
+        }
+    }
+}
+"""
+        },
+        None,
+        "var.might.be.assigned.in.loop",
+    )
+    yield Case(
+        "assignment-order",
+        {
+            "Order.java": """class Order {
+    int f() { int x; return x; }
+    int g() { return missing; }
+}
+"""
+        },
+        None,
+        "cant.resolve.location",
+    )
+    yield Case(
+        "assignment-params",
+        {
+            "Params.java": """class Params {
+    void f(final int value) {
+        value = 2;
+        try {} catch (final Exception cause) { cause = null; }
+    }
+}
+"""
+        },
+        None,
+        "final.parameter.may.not.be.assigned",
+    )
+    yield Case(
+        "assignment-reads",
+        {
+            "Reads.java": """class Reads {
+    final int x, y;
+    int a = this.x;
+    int b = (this).y;
+    Reads() {
+        x = 1;
+        this.y = 2;
+        this.x = 3;
+    }
+}
+"""
+        },
+        None,
+        "var.might.not.have.been.initialized",
+    )
+    yield Case(
+        "string-switch-lowering",
+        {
+            "Words.java": """class Words {
+    static int call(String s) {
+        return switch (s) {
+            case "z" -> 1;
+            case "Ea", "x" -> 2;
+            case "FB" -> 3;
+            default -> -1;
+        };
+    }
+    static int match(String s) {
+        switch (s) {
+            case "x": return 5;
+            case null: return 6;
+            default: return 7;
+            case "z": return 8;
+        }
+    }
+    static int both(String s) {
+        return switch (s) {
+            case "x" -> 1;
+            case null, default -> 2;
+        };
+    }
+    static void empty(String s) { switch(s) { } }
+    static void fallback(String s) { switch(s) { default: return; } }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "switch-primitive-dispatch",
+        {
+            "Boxed.java": """class Boxed {
+    static int call(Integer s) {
+        return switch (s) {
+            case 5, 2 -> 1;
+            case null -> 2;
+            case 1 -> 3;
+            default -> -1;
+        };
+    }
+    static int simple(Integer s) {return switch(s){case 3->6;default->7;};}
+    static void empty(int s) { switch(s) {} }
+    static void boxed(Integer s) { switch(s) {} }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
         "annotation-invocation-cast",
         {
             "Casts.java": """import java.lang.annotation.*;

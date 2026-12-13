@@ -974,18 +974,6 @@ impl Declaration<'_> {
         if self.parent == crate::records::RECORD && class.record_components.is_none() {
             return Err(error(at, "only a record can extend java.lang.Record"));
         }
-        if !class.methods.iter().any(|m| m.name == "<clinit>")
-            && let Some((name, _)) = self.finals.iter().find(|(_, s)| *s)
-        {
-            let site = self
-                .field_sites
-                .get(name.as_str())
-                .map_or(at, |(node, _)| *node);
-            return Err(error(
-                site,
-                format!("{name} might not have been initialized"),
-            ));
-        }
         if (symbols.type_parameters.contains_key(&self.name)
             || symbols.implicit_owner(&self.name).is_some())
             && symbols.hierarchy(&self.parent, at, |c| c.name == "java/lang/Throwable")?

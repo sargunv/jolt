@@ -97,6 +97,7 @@ pub(super) struct Symbols<'a> {
     pub readable: Option<&'a crate::modules::Readable>,
     /// Shared by methods compiled recursively for lambdas and anonymous classes.
     pub body_depth: usize,
+    pub capture_flow: crate::capture::CaptureFlow,
     pub log: crate::Diagnostics,
     pub type_uses: Vec<(String, jolt_syntax::NodeId)>,
     pub body_type_uses: Option<Vec<(String, jolt_syntax::NodeId)>>,
@@ -164,6 +165,7 @@ impl<'a> Symbols<'a> {
         Self {
             readable,
             body_depth: 0,
+            capture_flow: crate::capture::CaptureFlow::default(),
             log: crate::Diagnostics::default(),
             type_uses: Vec::new(),
             body_type_uses: None,

@@ -29,8 +29,10 @@
 //! whether control can fall through to the following instruction.
 use crate::{
     Node, Required, Result,
+    capture::Finality,
     control::{Control, intersect},
     declarations::{Declaration, Finals, Implementation, Initializer, Method},
+    diagnostic::{AssignmentIssue, variable_position},
     error, feature, item,
     symbols::{Phase, Symbols, dimensions},
     types::Ty,
@@ -89,6 +91,16 @@ impl Assignment {
         matches!(self, Self::Never | Self::Vacuous)
     }
 
+    /// AssignAnalyzer.checkInit adds the variable to inits after a
+    /// failed read. Keep its definite unassignment bit intact.
+    pub(super) fn recover_read(&mut self) {
+        *self = if self.is_unassigned() {
+            Self::Vacuous
+        } else {
+            Self::Always
+        };
+    }
+
     pub(super) fn merge(&mut self, other: Self) {
         if *self == Self::Vacuous {
             *self = other;
@@ -120,16 +132,9 @@ pub(super) struct Local<'s> {
     pub assigned: Assignment,
     pub is_final: bool,
     pub(super) blank: bool,
-    finality: Finality,
+    pub(super) parameter: bool,
+    pub(super) finality: Finality,
     pub constant: Option<jolt_classpath::Constant>,
-}
-
-/// A capture, resource or guard may precede the write that invalidates
-/// it. Remember the first use so either order reports the reference.
-enum Finality {
-    Unchanged,
-    Required(jolt_syntax::TextSize),
-    Reassigned,
 }
 
 impl<'s> Local<'s> {
@@ -140,6 +145,7 @@ impl<'s> Local<'s> {
             ty,
             is_final,
             blank: !assigned,
+            parameter: false,
             finality: Finality::Unchanged,
             assigned: if assigned {
                 Assignment::Always
@@ -150,7 +156,7 @@ impl<'s> Local<'s> {
         }
     }
 
-    pub(super) fn read(&mut self, at: Node<'_>, requires_final: bool) -> Result<()> {
+    pub(super) fn read(&self, at: Node<'_>) -> Result<()> {
         if self.ty == Ty::Null {
             return Err(error(
                 at,
@@ -161,28 +167,8 @@ impl<'s> Local<'s> {
             ));
         }
         if !self.assigned.is_assigned() {
-            return Err(error(at, format!("{} might not be initialized", self.name)));
+            return Err(AssignmentIssue::Uninitialized.error(self.name, variable_position(at)));
         }
-        if requires_final && !self.is_final {
-            match self.finality {
-                Finality::Unchanged => self.finality = Finality::Required(at.text_range().start()),
-                Finality::Reassigned => {
-                    return Err(error(at, format!("{} is not effectively final", self.name)));
-                }
-                Finality::Required(_) => {}
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn reassign(&mut self, at: Node<'_>) -> Result<()> {
-        if let Finality::Required(offset) = self.finality {
-            return Err(crate::Error {
-                offset,
-                ..error(at, format!("{} is not effectively final", self.name))
-            });
-        }
-        self.finality = Finality::Reassigned;
         Ok(())
     }
 }
@@ -263,6 +249,14 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         if let Some(context) = lambda_context {
             for capture in context.captures {
                 b.bind_local(capture.name, capture.ty.clone(), true, true, method.node)?;
+                if let crate::lambda::Capture::Local(index) = capture.source {
+                    let outer = &context.enclosing[index];
+                    let local = b.locals.last_mut().at(method.node)?;
+                    local.assigned = outer.assigned;
+                    if let Finality::Captured(id) | Finality::Shared(id) = outer.finality {
+                        local.finality = Finality::Captured(id);
+                    }
+                }
             }
         }
         for (token, ty, is_final) in &method.params {
@@ -318,7 +312,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 }
                 return Err(failure);
             }
-            b.finals.complete(method.node)?;
+            b.check_finals(None, end);
             // Lower may synthesize fields in subsequent methods. Gen
             // normalizes a generated constructor only after all of them.
             if !method.body.generated_constructor() {
@@ -329,6 +323,43 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             }
         }
         Ok((Some(b.code), b.control.lambda))
+    }
+
+    /// An implicit constructor reports each missing field at its declaration.
+    /// Written constructors report their normal and explicit return exits.
+    pub(super) fn check_finals(
+        &mut self,
+        assigned: Option<&[Assignment]>,
+        exit: Option<jolt_syntax::TextSize>,
+    ) {
+        let generated = self.method.body.generated_constructor();
+        // Flow checks pending returns after the normal completion edge.
+        let pending = assigned.is_some();
+        let assigned = assigned.unwrap_or(&self.finals.assigned);
+        for (name, state) in self.finals.names.iter().zip(assigned) {
+            if state.is_assigned() {
+                continue;
+            }
+            let offset = if generated || matches!(self.method.body, Implementation::StaticInit) {
+                self.class.field_sites[name.as_str()].0.text_range().start()
+            } else {
+                exit.unwrap_or_else(|| self.method.node.text_range().start())
+            };
+            let issue = if generated {
+                AssignmentIssue::DefaultConstructor
+            } else {
+                AssignmentIssue::Uninitialized
+            };
+            let order = if pending {
+                self.method.node.text_range().end()
+            } else {
+                offset
+            };
+            self.symbols.log.at(
+                self.class.unit.source,
+                issue.ordered_error(name, offset, order),
+            );
+        }
     }
 
     /// Gen.genMethod uses TreeInfo.endPos for an implicit return.
@@ -460,8 +491,10 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         if let Some(name) = verification_type(&ty) {
             self.code.reference_local(slot, name);
         }
-        self.locals
-            .push(Local::new(name, ty, slot, is_final, assigned));
+        let mut local = Local::new(name, ty, slot, is_final, assigned);
+        local.parameter =
+            is_final && (at == self.method.node || j::CatchClause::cast(at).is_some());
+        self.locals.push(local);
         Ok(slot)
     }
 
@@ -566,11 +599,6 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             .is_some_and(|t| j::lexical_text(t) == "this");
         self.constructor_line(block);
         self.reserve_captures()?;
-        // A delegating constructor cannot assign blank final fields in
-        // either its prologue or its arguments (JLS §16.9).
-        if delegates {
-            self.finals.delegate();
-        }
         if invocation.is_some() {
             self.before_super = true;
             while let Some(j::ConstructorBodyEntry::BlockStatement(stmt)) = entries.peek().copied()
@@ -638,7 +666,9 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             self.construct(owner, args, invocation_site)?;
         }
         self.before_super = false;
-        if !delegates {
+        if delegates {
+            self.delegate_finals(args, invocation_site);
+        } else {
             self.initialize(false)?;
         }
         let mut falls = true;
@@ -649,6 +679,23 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             falls = self.block_statement(stmt, falls)?;
         }
         Ok(falls)
+    }
+
+    /// Flow.visitApply assigns every blank final at this(...) after
+    /// scanning its arguments and the constructor prologue.
+    fn delegate_finals(&mut self, args: Option<j::ArgumentList<'_>>, at: Node<'_>) {
+        let offset = args
+            .and_then(j::ArgumentList::open_paren)
+            .map_or_else(|| at.text_range().start(), |t| t.text_range().start());
+        for (name, state) in self.finals.names.iter().zip(&mut self.finals.assigned) {
+            if !state.is_unassigned() {
+                self.symbols.log.at(
+                    self.class.unit.source,
+                    AssignmentIssue::Reassigned.error(name, offset),
+                );
+            }
+            *state = Assignment::Always;
+        }
     }
 
     pub(super) fn initialize(&mut self, static_init: bool) -> Result<()> {
@@ -1192,16 +1239,19 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             if now.is_unassigned() {
                 continue;
             }
-            if let Some(local) = index.checked_sub(self.finals.assigned.len())
-                && !self.locals[local].is_final
-            {
-                self.locals[local].reassign(at)?;
-                continue;
-            }
-            return Err(crate::Error {
-                offset,
-                ..error(at, "final variable might be assigned in a loop")
-            });
+            let name = if let Some(local) = index.checked_sub(self.finals.assigned.len()) {
+                if !self.locals[local].is_final {
+                    self.locals[local].reassign(&mut self.symbols.capture_flow);
+                    continue;
+                }
+                self.locals[local].name
+            } else {
+                &self.finals.names[index]
+            };
+            self.symbols.log.at(
+                self.class.unit.source,
+                AssignmentIssue::Loop.error(name, offset),
+            );
         }
         Ok(())
     }

@@ -32,6 +32,7 @@ mod annotations;
 mod anonymous;
 mod batch;
 mod body;
+mod capture;
 mod constants;
 mod control;
 mod declarations;

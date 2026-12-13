@@ -466,7 +466,7 @@ impl<'s> Body<'s, '_, '_> {
             if local.ty != capture.ty {
                 return Err(error(at, format!("unavailable capture {}", capture.name)));
             }
-            local.read(at, true)?;
+
             self.code.load(local.ty.kind(), local.slot);
             return Ok(());
         }
