@@ -26,10 +26,12 @@ annotated locals. The `gen-finally-*` and `lower-resources-*` cases check
 cleanup instructions, handler ranges, line numbers and stack maps. Other cases
 cover inherited method qualifiers, enhanced loops, line numbers and warnings for
 deprecated and internal APIs. The `bridge-*` cases check synthetic method order,
-invocation targets, exceptions and annotations. The `retype-*` cases check cast
-placement after erasure, including secondary bounds and switch expressions. The
-`pattern-*` cases check local slots, side effects and erased operands. The
-`sam-*` cases check inferred and fixed functional descriptors.
+invocation targets, exceptions and annotations. The `signature-annotation-order`
+case uses numbered annotations to check their order and paths across class,
+field and method signatures, including arrays and varargs. The `retype-*` cases
+check cast placement after erasure, including secondary bounds and switch
+expressions. The `pattern-*` cases check local slots, side effects and erased
+operands. The `sam-*` cases check inferred and fixed functional descriptors.
 `method-reference-*` checks the choice of method handle and the code in
 adapters. `branch-*` checks jump resolution at loop, switch and handler
 boundaries. The position probes distinguish operand starts from operator tokens
@@ -40,14 +42,15 @@ exceptions on the JVM.
 
 CI generates 512 methods per family. A separate CI step downloads the pinned
 SLF4J API sources and checks the complete library with the same byte comparison.
-`extended` combines `parity()` with probes for expression recovery, lambda
-numbering across initializers and constructors, and a constant-local pattern
-that fails verification with javac. `core` combines handwritten cases with
-seeded integer arithmetic, mixed numeric and lexical binding generators. `local`
-and `all` use the semantic suite selections below. `all` also includes the
-extended parity cases. `langtools-compile`, `langtools-main` and
-`langtools-multi` use the [OpenJDK source selectors](langtools.md) separately
-and record every excluded path and reason.
+`extended` combines `parity()` with probes for expression recovery, type
+annotations on generic calls and nested locals, lambda numbering across
+initializers and constructors, and a constant-local pattern that fails
+verification with javac. `core` combines handwritten cases with seeded integer
+arithmetic, mixed numeric and lexical binding generators. `local` and `all` use
+the semantic suite selections below. `all` also includes the extended parity
+cases. `langtools-compile`, `langtools-main` and `langtools-multi` use the
+[OpenJDK source selectors](langtools.md) separately and record every excluded
+path and reason.
 
 The separate `clients` suite selects [local clients](clients/) by library name
 or glob. Two fresh javac builds of each pinned library must match. Both
@@ -83,7 +86,9 @@ mise exec -- java tools/compiler/ClassDifferences.java target/compiler-parity/RU
 
 The tool lists missing and extra classes, and gives the first differing byte and
 a decoded clue for each changed class. It compares method signatures in order,
-opcodes, field and method references, line tables and local slot counts. Other
+opcodes, field and method references, dynamic call descriptors, type checks,
+branch targets, line tables and local slot counts. It also compares type
+annotation locations and paths in classes, fields, methods and code. Other
 differences can require a full `javap -v -p` dump. It exits with 1 on any class
 difference. It does not execute the inputs or compare diagnostics.
 

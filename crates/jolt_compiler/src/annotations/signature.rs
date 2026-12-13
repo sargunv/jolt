@@ -1,3 +1,30 @@
+/*
+ * Copyright (c) 2003, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! Map signature annotations onto JVMS §4.7.20 targets and paths. Paths
 //! describe the type as seen by the JVM, independently of source spelling.
 use super::{Target, Uses};
@@ -143,7 +170,6 @@ impl Uses<'_, '_, '_> {
             let ty = j::Type::cast(o.r#type().at(h.node)?.syntax()).at(h.node)?;
             return self.visit(ty, target, &mut vec![], vec![], &mut out.types);
         }
-        self.parameters(h.node, false, &mut out.types)?;
         if let Some(parent) = h.parent {
             let ty = parent
                 .types()
@@ -168,9 +194,13 @@ impl Uses<'_, '_, '_> {
                 &mut out.types,
             )?;
         }
-        Ok(())
+        // TypeEnter queues the superclass and interfaces before bounds.
+        self.parameters(h.node, false, &mut out.types)
     }
 
+    /// Annotate visits types inside the signature first. `TypeAnnotations`
+    /// then separates `TYPE_USE` annotations from declaration modifiers.
+    /// Parameter symbols contribute their nested types to the owner last.
     pub(super) fn method_signature(
         &mut self,
         at: Node<'_>,
@@ -179,16 +209,31 @@ impl Uses<'_, '_, '_> {
         out: &mut MethodMetadata,
     ) -> Result<()> {
         let anns = &mut out.annotations;
+        let mut modifiers = std::mem::take(&mut anns.types);
         let throws = if let Some(decl) = j::MethodDeclaration::cast(at) {
-            self.return_type(decl.return_type().at(at)?, decl.dimensions(), anns)?;
+            self.signature_type(
+                decl.return_type().at(at)?,
+                Target::Return,
+                decl.dimensions(),
+                None,
+                &mut modifiers,
+                &mut anns.types,
+            )?;
             decl.throws()
         } else if let Some(elem) = j::AnnotationElementDeclaration::cast(at) {
-            self.return_type(elem.r#type().at(at)?, elem.dimensions(), anns)?;
+            self.signature_type(
+                elem.r#type().at(at)?,
+                Target::Return,
+                elem.dimensions(),
+                None,
+                &mut modifiers,
+                &mut anns.types,
+            )?;
             None
         } else {
             if self.d.is_inner {
                 let depth = self.symbols.instance_depth(&self.d.name);
-                for ann in &mut anns.types {
+                for ann in &mut modifiers {
                     ann.path.extend(std::iter::repeat_n(Step::Inner, depth));
                 }
             }
@@ -210,6 +255,8 @@ impl Uses<'_, '_, '_> {
                 &mut anns.types,
             )?;
         }
+        anns.types.append(&mut modifiers);
+        let mut nested = vec![];
         let mut index = 0;
         for param in params
             .into_iter()
@@ -218,14 +265,16 @@ impl Uses<'_, '_, '_> {
         {
             match param {
                 j::FormalParameterSyntax::ReceiverParameter(r) => {
-                    let leading = self.explicit(r.annotations(), Target::Receiver)?;
-                    self.visit(
+                    let mut leading = self.explicit(r.annotations(), Target::Receiver)?;
+                    self.signature_type(
                         r.r#type().at(at)?,
                         Target::Receiver,
-                        &mut vec![],
-                        leading,
-                        &mut anns.types,
+                        None,
+                        None,
+                        &mut leading,
+                        &mut nested,
                     )?;
+                    anns.types.append(&mut leading);
                 }
                 j::FormalParameterSyntax::FormalParameter(p) => {
                     let target = Target::FormalParameter(index);
@@ -234,20 +283,13 @@ impl Uses<'_, '_, '_> {
                         "PARAMETER",
                         Some(target),
                     )?;
-                    let leading = std::mem::take(&mut local.types);
-                    self.visit(
+                    self.signature_type(
                         p.r#type().at(at)?,
                         target,
-                        &mut vec![],
-                        leading,
+                        p.dimensions(),
+                        p.ellipsis().map(|_| p),
                         &mut local.types,
-                    )?;
-                    self.array_suffix(p.dimensions(), target, &mut local)?;
-                    self.varargs(
-                        p.varargs_annotations(),
-                        p.ellipsis().is_some(),
-                        target,
-                        &mut local,
+                        &mut nested,
                     )?;
                     anns.types.append(&mut local.types);
                     if !local.visible.is_empty() || !local.invisible.is_empty() {
@@ -259,6 +301,7 @@ impl Uses<'_, '_, '_> {
                 j::FormalParameterSyntax::Bogus(_) => return Err(feature(param.syntax())),
             }
         }
+        anns.types.append(&mut nested);
         Ok(())
     }
 
@@ -278,15 +321,45 @@ impl Uses<'_, '_, '_> {
         Ok(())
     }
 
-    fn return_type(
+    /// Resolve the paths of modifiers and embedded annotations together,
+    /// keeping their attachment order independent. Declarator brackets
+    /// precede the base type. The ellipsis is its innermost dimension.
+    fn signature_type(
         &mut self,
-        ty: j::Type<'_>,
+        mut ty: j::Type<'_>,
+        target: Target,
         dims: Option<j::ArrayDimensions<'_>>,
-        out: &mut Annotations,
+        varargs: Option<j::FormalParameter<'_>>,
+        modifiers: &mut Types,
+        nested: &mut Types,
     ) -> Result<()> {
-        let leading = std::mem::take(&mut out.types);
-        self.visit(ty, Target::Return, &mut vec![], leading, &mut out.types)?;
-        self.array_suffix(dims, Target::Return, out)
+        let mut path = vec![];
+        if let Some(dims) = dims {
+            self.dimensions(dims, target, &mut path, nested)?;
+        }
+        if let j::Type::ArrayType(array) = ty {
+            let at = ty.syntax();
+            self.dimensions(array.dimensions().at(at)?, target, &mut path, nested)?;
+            ty = j::Type::cast(array.element_type().at(at)?.syntax()).at(at)?;
+        }
+        if let Some(param) = varargs {
+            attach(
+                nested,
+                &path,
+                self.explicit(param.varargs_annotations(), target)?,
+            );
+            path.push(Step::Array);
+        }
+        // On a non-array type, visit attaches the leading annotations
+        // first, including the enclosing instance path of a member type.
+        if modifiers.is_empty() {
+            return self.visit(ty, target, &mut path, vec![], nested);
+        }
+        let start = nested.len();
+        let count = modifiers.len();
+        self.visit(ty, target, &mut path, std::mem::take(modifiers), nested)?;
+        modifiers.extend(nested.drain(start..start + count));
+        Ok(())
     }
 
     pub(super) fn field_signature(
@@ -294,14 +367,17 @@ impl Uses<'_, '_, '_> {
         field: j::FieldDeclaration<'_>,
         out: &mut Annotations,
     ) -> Result<()> {
-        let leading = std::mem::take(&mut out.types);
-        self.visit(
+        let mut modifiers = std::mem::take(&mut out.types);
+        self.signature_type(
             field.r#type().at(field.syntax())?,
             Target::Field,
-            &mut vec![],
-            leading,
+            None,
+            None,
+            &mut modifiers,
             &mut out.types,
-        )
+        )?;
+        out.types.append(&mut modifiers);
+        Ok(())
     }
 
     fn parameters(&mut self, at: Node<'_>, method: bool, out: &mut Types) -> Result<()> {

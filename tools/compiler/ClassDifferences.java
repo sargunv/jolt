@@ -1,13 +1,21 @@
 import java.io.IOException;
+import java.lang.classfile.AttributedElement;
 import java.lang.classfile.Attributes;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.Instruction;
 import java.lang.classfile.MethodModel;
+import java.lang.classfile.TypeAnnotation;
 import java.lang.classfile.attribute.CodeAttribute;
+import java.lang.classfile.attribute.RuntimeInvisibleTypeAnnotationsAttribute;
+import java.lang.classfile.attribute.RuntimeVisibleTypeAnnotationsAttribute;
+import java.lang.classfile.instruction.BranchInstruction;
 import java.lang.classfile.instruction.FieldInstruction;
+import java.lang.classfile.instruction.InvokeDynamicInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
+import java.lang.classfile.instruction.TypeCheckInstruction;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.TreeSet;
@@ -41,8 +49,16 @@ class ClassDifferences {
                             + i.name()
                             + i.type()
                             + (i.isInterface() ? " interface" : "");
+                    case InvokeDynamicInstruction i -> i.opcode() + " " + i.name() + i.type();
+                    case TypeCheckInstruction i -> i.opcode() + " " + i.type().asInternalName();
                     case FieldInstruction i ->
-                        i.opcode() + " " + i.owner().asInternalName() + "." + i.name() + " " + i.type();
+                        i.opcode()
+                            + " "
+                            + i.owner().asInternalName()
+                            + "."
+                            + i.name()
+                            + " "
+                            + i.type();
                     default -> ((Instruction) e).opcode().name();
                 }
             )
@@ -51,8 +67,83 @@ class ClassDifferences {
 
     static List<String> lines(CodeAttribute code) {
         return code.findAttribute(Attributes.lineNumberTable())
-            .map(table -> table.lineNumbers().stream().map(e -> e.startPc() + ":" + e.lineNumber()).toList())
+            .map(
+                table -> table.lineNumbers()
+                    .stream()
+                    .map(e -> e.startPc() + ":" + e.lineNumber())
+                    .toList()
+            )
             .orElse(List.of());
+    }
+
+    // Labels are scoped to their own Code attribute. Report the actual
+    // bytecode indices, including the exclusive ends of local ranges.
+    static String target(AttributedElement owner, TypeAnnotation.TargetInfo info) {
+        String position = switch (info) {
+            case TypeAnnotation.TypeArgumentTarget t ->
+                ((CodeAttribute) owner).labelToBci(t.target()) + ":" + t.typeArgumentIndex();
+            case TypeAnnotation.OffsetTarget t ->
+                Integer.toString(((CodeAttribute) owner).labelToBci(t.target()));
+            case TypeAnnotation.LocalVarTarget t -> {
+                var code = (CodeAttribute) owner;
+                yield t.table()
+                    .stream()
+                    .map(
+                        r -> r.index()
+                            + "@"
+                            + code.labelToBci(r.startLabel())
+                            + ".."
+                            + code.labelToBci(r.endLabel())
+                    )
+                    .toList()
+                    .toString();
+            }
+            case TypeAnnotation.TypeParameterBoundTarget t ->
+                t.typeParameterIndex() + ":" + t.boundIndex();
+            case TypeAnnotation.TypeParameterTarget t -> Integer.toString(t.typeParameterIndex());
+            case TypeAnnotation.SupertypeTarget t -> Integer.toString(t.supertypeIndex());
+            case TypeAnnotation.FormalParameterTarget t ->
+                Integer.toString(t.formalParameterIndex());
+            case TypeAnnotation.ThrowsTarget t -> Integer.toString(t.throwsTargetIndex());
+            case TypeAnnotation.CatchTarget t -> Integer.toString(t.exceptionTableIndex());
+            case TypeAnnotation.EmptyTarget t -> "";
+        };
+        return info.targetType() + " " + position;
+    }
+
+    static List<String> typeAnnotations(AttributedElement owner) {
+        var sites = new ArrayList<String>();
+        for (var attribute : owner.attributes()) {
+            List<TypeAnnotation> annotations = switch (attribute) {
+                case RuntimeVisibleTypeAnnotationsAttribute a -> a.annotations();
+                case RuntimeInvisibleTypeAnnotationsAttribute a -> a.annotations();
+                default -> List.of();
+            };
+            for (var annotation : annotations) {
+                var path = annotation.targetPath()
+                    .stream()
+                    .map(p -> p.typePathKind() + ":" + p.typeArgumentIndex())
+                    .toList();
+                sites.add(
+                    attribute.attributeName()
+                        + " "
+                        + annotation.annotation().className()
+                        + " "
+                        + target(owner, annotation.targetInfo())
+                        + " "
+                        + path
+                );
+            }
+        }
+        return sites;
+    }
+
+    static List<String> branches(CodeAttribute code) {
+        return code.elementStream()
+            .filter(BranchInstruction.class::isInstance)
+            .map(BranchInstruction.class::cast)
+            .map(i -> i.opcode() + " " + code.labelToBci(i.target()))
+            .toList();
     }
 
     static String difference(String kind, List<String> left, List<String> right) {
@@ -74,19 +165,53 @@ class ClassDifferences {
 
     static String hint(Path expected, Path actual) throws IOException {
         var reader = ClassFile.of();
-        var left = reader.parse(expected).methods();
-        var right = reader.parse(actual).methods();
+        var expectedClass = reader.parse(expected);
+        var actualClass = reader.parse(actual);
+        var left = expectedClass.methods();
+        var right = actualClass.methods();
         var signatures = left.stream().map(ClassDifferences::signature).toList();
-        var delta =
-            difference("method", signatures, right.stream().map(ClassDifferences::signature).toList());
+        var delta = difference(
+            "method",
+            signatures,
+            right.stream().map(ClassDifferences::signature).toList()
+        );
         if (delta != null) {
             return delta;
+        }
+        delta = difference(
+            "type annotation",
+            typeAnnotations(expectedClass),
+            typeAnnotations(actualClass)
+        );
+        if (delta != null) {
+            return "class " + delta;
+        }
+        var expectedFields = expectedClass.fields();
+        var actualFields = actualClass.fields();
+        for (int i = 0; i < Math.min(expectedFields.size(), actualFields.size()); i++) {
+            var a = expectedFields.get(i);
+            var b = actualFields.get(i);
+            if (!a.fieldName().equals(b.fieldName()) || !a.fieldType().equals(b.fieldType())) {
+                break;
+            }
+            delta = difference("type annotation", typeAnnotations(a), typeAnnotations(b));
+            if (delta != null) {
+                return "field " + a.fieldName() + " " + delta;
+            }
         }
         String fallback = null;
         for (int i = 0; i < left.size(); i++) {
             var a = left.get(i).findAttribute(Attributes.code());
             var b = right.get(i).findAttribute(Attributes.code());
             String method = signatures.get(i) + " ";
+            delta = difference(
+                "type annotation",
+                typeAnnotations(left.get(i)),
+                typeAnnotations(right.get(i))
+            );
+            if (delta != null) {
+                return method + delta;
+            }
             if (a.isPresent() != b.isPresent()) {
                 return method + "Code attribute presence";
             }
@@ -104,11 +229,17 @@ class ClassDifferences {
             if (a.get().maxLocals() != b.get().maxLocals()) {
                 return method + "max_locals " + a.get().maxLocals() + " -> " + b.get().maxLocals();
             }
+            delta =
+                difference("type annotation", typeAnnotations(a.get()), typeAnnotations(b.get()));
+            if (delta != null) {
+                return method + "Code " + delta;
+            }
             // A pool index can change when a later method introduces a
             // different constant. Prefer a decoded hint when available.
             int pc = Arrays.mismatch(a.get().codeArray(), b.get().codeArray());
             if (pc >= 0 && fallback == null) {
-                fallback = method + "code byte " + pc;
+                delta = difference("branch", branches(a.get()), branches(b.get()));
+                fallback = method + (delta != null ? delta : "code byte " + pc);
             }
         }
         return fallback != null ? fallback : "other difference, inspect with javap -v -p";

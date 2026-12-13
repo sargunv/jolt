@@ -15,19 +15,19 @@ harness failures.
 
 | Selection                          | Exact cases | Javac classes | Identical | Changed | Missing |
 | ---------------------------------- | ----------: | ------------: | --------: | ------: | ------: |
-| Default parity                     |     202/202 |           676 |       676 |       0 |       0 |
-| Extended parity                    |     182/185 |           283 |       281 |       2 |       0 |
+| Default parity                     |     203/203 |           679 |       679 |       0 |       0 |
+| Extended parity                    |     183/188 |           290 |       286 |       4 |       0 |
 | Core                               |       20/20 |           395 |       395 |       0 |       0 |
 | Local `flow-cleanup-*`             |         3/6 |             7 |         5 |       2 |       0 |
 | OpenJDK multi-file compile actions |       17/30 |            80 |        80 |       0 |       0 |
-| All library builds                 |       21/46 |         8,638 |     8,268 |     370 |       0 |
+| All library builds                 |       21/46 |         8,638 |     8,333 |     305 |       0 |
 | SLF4J API 2.0.17, 47 sources       |         1/1 |            53 |        53 |       0 |       0 |
-| Guava 33.4.8-jre, 615 sources      |         0/1 |         1,914 |     1,859 |      55 |       0 |
-| Spring combined, 1,325 sources     |         0/1 |         1,758 |     1,627 |     131 |       0 |
+| Guava 33.4.8-jre, 615 sources      |         0/1 |         1,914 |     1,882 |      32 |       0 |
+| Spring combined, 1,325 sources     |         0/1 |         1,758 |     1,648 |     110 |       0 |
 | Library clients                    |       33/33 |            62 |        62 |       0 |       0 |
 
 The library suite includes six Spring modules individually and together in
-`spring-combined`. Counting only the 45 individual builds gives 6,641 identical
+`spring-combined`. Counting only the 45 individual builds gives 6,685 identical
 classfiles out of 6,880. All 46 builds agree on acceptance, output paths and
 diagnostic streams, including 100 warnings and 34 notes. The remaining 25 builds
 differ only in classfile contents.
@@ -62,6 +62,13 @@ reviewed set. These counts measure behavior separately from byte equality.
 
 - In `multiple-operands`, Jolt reports only the first unresolved name. This
   accounts for the extended suite's one diagnostic mismatch.
+- In `annotation-invocation-cast`, javac records the position of the call and
+  then updates it when emitting a synthetic `checkcast` at the same source
+  position. Jolt keeps the initial offset. Both compilers agree when the result
+  goes to `Object` and the cast is unnecessary.
+- In `annotation-nested-locals`, javac records the annotations in declaration
+  order. Jolt records them as each scope closes, placing the inner local first.
+  The slot numbers and ranges agree.
 - In `lambda-ordinal-constructor`, a constructor precedes an instance field
   initializer. Both contain lambdas. Javac numbers them in declaration order.
   Jolt assigns the field's lambda a number when generating the constructor's
@@ -84,9 +91,10 @@ reviewed set. These counts measure behavior separately from byte equality.
 - SLF4J API matches on all files and all nine warnings. Guava's 46 warnings and
   four notes match. All 13 Guava and 11 Spring switch mapping classes match
   javac. Guava's `Converter.FunctionBasedConverter.hashCode` uses two constant
-  pool entries for the same interface method in javac and one in Jolt. In
-  Spring's `AspectComponentDefinition`, the order of type annotations on
-  constructor parameters differs.
+  pool entries for the same interface method in javac and one in Jolt. Guava's
+  `AbstractNavigableMap.firstEntry` illustrates the same difference as
+  `annotation-invocation-cast`. Javac places the `@Nullable` annotation at the
+  `checkcast` at bytecode offset 8. Jolt places it at offset 0.
 
 ## Locating library differences
 
@@ -95,14 +103,16 @@ builds gives one hint per differing class. A hint identifies a place to inspect.
 It cannot establish that the rest of the class matches. For example, a different
 instruction length also changes subsequent line table offsets.
 
-| First reported clue                           | Classes |
-| --------------------------------------------- | ------: |
-| Line table offset or line number              |      46 |
-| Instruction opcode, method or field reference |      32 |
-| Method signature or order                     |      10 |
-| Local slot count                              |      16 |
-| Other byte difference in method code          |      52 |
-| Other classfile difference                    |      83 |
+| First reported clue                          | Classes |
+| -------------------------------------------- | ------: |
+| Line table offset or line number             |      46 |
+| Instruction opcode, type or member reference |      33 |
+| Method signature or order                    |      10 |
+| Local slot count                             |      15 |
+| Type annotation in method code               |       7 |
+| Branch target                                |       5 |
+| Other byte difference in method code         |      45 |
+| Other classfile difference                   |      34 |
 
 Six hints about method signatures or order involve a synthetic lambda method.
 Four involve a synthetic accessor for a protected member. For example, javac
@@ -120,8 +130,8 @@ byte.
 
 | Input             | javac CLI | Jolt CLI | javac warm | Jolt warm |
 | ----------------- | --------: | -------: | ---------: | --------: |
-| `--files 100`     |   233.226 |    6.669 |     17.189 |     3.604 |
-| `--library slf4j` |   391.122 |   10.500 |     37.891 |     5.402 |
+| `--files 100`     |   232.718 |    6.806 |     19.517 |     3.687 |
+| `--library slf4j` |   385.688 |   10.541 |     41.534 |     5.138 |
 
 These small inputs do not measure incremental builds or predict performance on
 large applications.

@@ -1569,6 +1569,34 @@ class Lambdas {
 
 
 def parity():
+    yield Case(
+        "signature-annotation-order",
+        {
+            "Order.java": """import java.lang.annotation.*;
+import java.util.List;
+@Target({ElementType.TYPE_USE,ElementType.TYPE_PARAMETER}) @interface A { int value(); }
+abstract class Order<@A(1) T extends @A(2) Object> extends @A(3) Object implements @A(4) Runnable {
+    @A(5) abstract <@A(6) M extends @A(7) Object> List<@A(8) String> f(
+        @A(9) String @A(10) [] a,
+        @A(11) List<@A(12) String> b,
+        @A(13) Object c,
+        String @A(14) [] d,
+        @A(15) String @A(16) ... e) throws @A(17) Exception;
+    @A(18) List<@A(19) String> field;
+}
+""",
+            "More.java": """import java.util.List;
+abstract class More<T> {
+    abstract <M extends @A(1) Object> @A(2) List<@A(3) String> g(
+        @A(4) More<@A(5) T> this,
+        @A(6) String @A(7) [] b @A(8) [],
+        @A(9) String @A(10) [] @A(11) ... e) throws @A(12) Exception;
+    abstract @A(13) List<@A(14) String> @A(15) [] h() @A(16) [];
+}
+""",
+        },
+        None,
+    )
     yield from initializers()
     yield from type_tests()
     yield from functional_results()
@@ -3153,6 +3181,39 @@ class Resources {
 
 def extended():
     yield from parity()
+    yield Case(
+        "annotation-invocation-cast",
+        {
+            "Casts.java": """import java.lang.annotation.*;
+@Target(ElementType.TYPE_USE) @interface Mark {}
+class Casts {
+    static <T> T use(T t) { return t; }
+    static String cast(String s) { return Casts.<@Mark String>use(s); }
+    static Object erased(String s) { return Casts.<@Mark String>use(s); }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "annotation-nested-locals",
+        {
+            "Locals.java": """import java.lang.annotation.*;
+@Target(ElementType.TYPE_USE) @interface Mark { int value(); }
+class Locals {
+    static Object nested(Object s) {
+        @Mark(1) Object outer = s;
+        {
+            @Mark(2) Object inner = outer;
+            outer = inner;
+        }
+        return outer;
+    }
+}
+"""
+        },
+        None,
+    )
     yield Case(
         "multiple-operands",
         {"Bad.java": "class Bad { int f() { return first + second; } }\n"},

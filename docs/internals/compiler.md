@@ -204,10 +204,15 @@ readability and exports.
    compiler resolves declaration annotations after evaluating constant fields.
    Bridges and the class writer share the resulting metadata. Type annotations
    on signatures carry a target and a path to the annotated part of the type,
-   such as an array component or a wildcard bound. Evaluate constant fields
-   across the batch so a client can inline a constant from a later file.
-   Generate bridge methods where callers use a different erased descriptor from
-   the implementation. A bridge can cast arguments and results. For example, a
+   such as an array component or a wildcard bound. The compiler records
+   annotations on the superclass and interfaces before those on type parameters
+   and bounds. For a method, it visits the return type, type parameters, bounds
+   and throws clause first. It then collects type annotations from declaration
+   modifiers on the method, receiver and parameters. Annotations inside the
+   receiver and parameter types come last. Evaluate constant fields across the
+   batch so a client can inline a constant from a later file. Generate bridge
+   methods where callers use a different erased descriptor from the
+   implementation. A bridge can cast arguments and results. For example, a
    superclass method can return `Object` after erasure while its interface
    requires `String`. The compiler walks each superclass and its interfaces,
    then the direct interfaces, in javac's bridge order. The first matching
