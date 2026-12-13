@@ -254,6 +254,12 @@ impl<'s> Body<'s, '_, '_> {
         // null check of a bound method reference.
         self.annotate_invocation(expr.target_type_arguments())?;
         let (mut ty, mut binding) = self.reference_receiver(expr, new)?;
+        let constant = if binding == Binding::Bound {
+            let value = j::Expression::cast(expr.receiver().at(at)?.syntax()).at(at)?;
+            self.bound_receiver(value, &ty)?
+        } else {
+            None
+        };
         self.annotate_reference(
             expr,
             new,
@@ -278,9 +284,12 @@ impl<'s> Body<'s, '_, '_> {
             thrown,
         } = reference;
         if sam.result != Ty::Void && !self.symbols.convertible(&result, &sam.result, at)? {
-            return Err(error(
+            return Err(crate::diagnostic::incompatible(
                 at,
-                format!("method reference returns {result}, expected {}", sam.result),
+                result,
+                &sam.result,
+                crate::diagnostic::Conversion::ReferenceReturn,
+                self.symbols,
             ));
         }
         // A provisional array or parameterized target guides constructor
@@ -315,8 +324,14 @@ impl<'s> Body<'s, '_, '_> {
             self.code.store(Kind::Ref, slot);
             self.code.load(Kind::Ref, slot);
         }
-        let implementation = self.finish_reference(implementation, &result, &sam, at)?;
-        sam.bind(self, at, &captures, adapted, implementation)?;
+        let implementation = self.finish_reference(
+            implementation,
+            &result,
+            &sam,
+            (binding == Binding::Bound).then_some(&ty),
+            at,
+        )?;
+        sam.bind(self, at, &captures, constant, adapted, implementation)?;
         self.end_scopes(first);
         Ok(refinement)
     }
@@ -381,6 +396,27 @@ impl<'s> Body<'s, '_, '_> {
         Ok(None)
     }
 
+    fn bound_receiver(
+        &mut self,
+        value: j::Expression<'s>,
+        ty: &Ty,
+    ) -> Result<Option<jolt_classfile::Constant>> {
+        if !crate::inner::needs_null_check(value, ty, &self.class.name) {
+            return Ok(None);
+        }
+        let pos = crate::body::expression_pos(value);
+        self.symbols.maker_position = self.symbols.maker_position.max(pos);
+        // Gen folds a constant String even through the synthetic
+        // null check and the cast in the deserialization case.
+        if ty.class_name() == Some("java/lang/String")
+            && let Some((_, constant)) = crate::constants::expression(self, value)?
+        {
+            return Ok(Some(crate::literals::constant(&constant)));
+        }
+        crate::inner::check_qualifier(&mut self.code, self.class.unit.lexical.line(pos));
+        Ok(None)
+    }
+
     fn reference_receiver(
         &mut self,
         expr: j::MethodReferenceExpression<'s>,
@@ -429,15 +465,6 @@ impl<'s> Body<'s, '_, '_> {
             Receiver::Value(ty) => {
                 if ty.kind() != Kind::Ref || ty == Ty::Null {
                     return Err(error(at, "invalid method reference receiver"));
-                }
-                if crate::inner::needs_null_check(value, &ty, &self.class.name) {
-                    crate::inner::check_qualifier(
-                        &mut self.code,
-                        self.class
-                            .unit
-                            .lexical
-                            .line(crate::body::expression_pos(value)),
-                    );
                 }
                 Ok((ty, Binding::Bound))
             }
@@ -584,23 +611,18 @@ impl<'s> Body<'s, '_, '_> {
     ) -> Result<Link> {
         let caller = &self.class.name;
         let resolved = &mut call.method;
-        // The JVM resolves an interface redeclaration of these methods to
-        // Object. SerializedLambda reports that resolved virtual handle.
-        if sam.serializable
-            && resolved.interface
-            && matches!(
-                (
-                    resolved.member.name.as_str(),
-                    resolved.member.descriptor.as_str()
-                ),
-                ("hashCode", "()I")
-                    | ("equals", "(Ljava/lang/Object;)Z")
-                    | ("toString", "()Ljava/lang/String;")
-            )
+        // Resolve.findMethod supplies a fresh symbol on the interface
+        // only after exhausting declared and inherited methods.
+        let lookup_site = if resolved.owner == "java/lang/Object"
+            && owner != resolved.owner
+            && self.symbols.get(owner, at)?.access & access::INTERFACE != 0
         {
-            resolved.owner = "java/lang/Object".into();
-            resolved.interface = false;
-        }
+            owner.clone_into(&mut resolved.owner);
+            resolved.interface = true;
+            Some(u32::try_from(at.id().index()).ok().at(at)?)
+        } else {
+            None
+        };
         // A protected superclass member from another package needs
         // an invocation through the subclass in the adapter body.
         let protected = resolved.member.access & access::PROTECTED != 0
@@ -640,6 +662,7 @@ impl<'s> Body<'s, '_, '_> {
         }
         let resolved = call.method;
         Ok(Link::Direct(MethodHandle {
+            lookup_site,
             kind,
             owner: resolved.owner,
             name: resolved.member.name,
@@ -883,6 +906,7 @@ impl<'s> Body<'s, '_, '_> {
         link: Link,
         result: &Ty,
         sam: &Functional,
+        receiver: Option<&Ty>,
         at: Node<'_>,
     ) -> Result<MethodHandle> {
         let (mut code, mut descriptor, instance, erased) = match link {
@@ -909,7 +933,7 @@ impl<'s> Body<'s, '_, '_> {
         code.return_value(sam.result.kind());
         descriptor.push_str(&sam.result.descriptor());
         let flags = if instance { 0 } else { access::STATIC };
-        let name = self.synthetic_name(at, sam.serializable)?;
+        let name = self.synthetic_name(at, sam, &[], receiver)?;
         let method = Member {
             deprecation: None,
             access: access::PRIVATE | flags | access::SYNTHETIC,
@@ -928,6 +952,7 @@ impl<'s> Body<'s, '_, '_> {
             .methods
             .insert(crate::constants::position(at), (method, *code, vec![]));
         Ok(MethodHandle {
+            lookup_site: None,
             kind: invocation(flags, self.class.header.flags & access::INTERFACE != 0),
             owner: self.class.name.clone(),
             name,

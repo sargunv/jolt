@@ -261,10 +261,15 @@ readability and exports.
    as their line position. A qualifier's null check uses the position of the
    expression tree, which may point to a dot or opening parenthesis on a
    different line. A folded primitive retains its value until the target type
-   determines which constant to load. Constant locals retain their lexical
-   bindings without consuming JVM slots. Named transfers to an enclosing
-   statement run intervening cleanup code. Generic signatures describe source
-   types. Descriptors describe the types used at JVM linkage.
+   determines which constant to load. For a boxed update such as
+   `values[i++] += n`, lowering evaluates the array and index from left to
+   right, saving unstable operands in temporaries. It can then repeat the
+   address for the read and the write without repeating the increment. A postfix
+   update saves the old wrapper so the expression returns the original object.
+   Constant locals retain their lexical bindings without consuming JVM slots.
+   Named transfers to an enclosing statement run intervening cleanup code.
+   Generic signatures describe source types. Descriptors describe the types used
+   at JVM linkage.
 5. **Generate method code.** The compiler records references from static
    constant initializers in declaration order and from conditions removed by
    lowering in reverse translation order. Other folded expressions contribute
@@ -280,20 +285,23 @@ readability and exports.
    region boundaries. Generation saves the first free JVM slot at each block,
    loop and handler. Leaving a scope frees its slots, including temporaries. The
    largest allocation determines `max_locals` even when a declaration has no
-   store. A stack map keeps a value only if the defining store and the branch
-   target belong to the same lifetime of that slot. Local type annotations use
-   those same boundaries. The loop variable of an enhanced `for` ends before the
-   step and back edge. When branches meet, identical reference types on the
-   stack retain their type, even if the expression has a wider assignment
-   target. For different reference types in the two arms of a conditional, the
-   stack map can use the erasure of their least upper bound. For example,
-   choosing between an `ArrayList` and a `LinkedList` can leave `AbstractList`
-   on the stack even when the result goes into a `List`. A return through
-   resource cleanup saves the value in a temporary with the declared return
-   type. A comparison can branch directly or produce a boolean value. The
-   constant pool assigns an index on first reference, then processes that
-   entry's dependencies in FIFO order. Equal strings share one entry in modified
-   UTF-8, including isolated UTF-16 surrogates.
+   store. The exceptional copy of a `finally` block starts a fresh segment above
+   previously allocated slots. A reference load pushes the declared local type
+   even when the most recent store had a more specific type. A stack map keeps a
+   value only if the defining store and the branch target belong to the same
+   lifetime of that slot. Local type annotations use those same boundaries. The
+   loop variable of an enhanced `for` ends before the step and back edge. When
+   branches meet, identical reference types on the stack retain their type, even
+   if the expression has a wider assignment target. For different reference
+   types in the two arms of a conditional, the stack map can use the erasure of
+   their least upper bound. For example, choosing between an `ArrayList` and a
+   `LinkedList` can leave `AbstractList` on the stack even when the result goes
+   into a `List`. A return through resource cleanup saves the value in a
+   temporary with the declared return type. A comparison can branch directly or
+   produce a boolean value. The constant pool assigns an index on first
+   reference, then processes that entry's dependencies in FIFO order. Equal
+   strings share one entry in modified UTF-8, including isolated UTF-16
+   surrogates.
 6. **Write class files.** The writer enters class headers, fields, methods and
    attributes after instruction references. It writes compressed stack maps and
    line numbers with the corresponding method. Generation order and declaration
@@ -345,9 +353,13 @@ same field initializer, they allocate the same anonymous class and evaluate its
 arguments and captures independently. Field initializer line numbers use the
 name of each static field and the declaration start for instance fields. A
 generated constructor for an inner class or one with captured locals can use the
-class position again for its implicit return. Jolt emits a generated
-constructor's return after lowering the class so its line number accounts for
-fields synthesized by assertions in later methods.
+class position again for its implicit return. Jolt holds the writers for local
+and anonymous classes until it has lowered the whole nest. This keeps sibling
+declarations available when encoding `InnerClasses` and lets the compiler assign
+return positions after it knows about synthetic fields and bound method
+references. In the absence of a field initializer, an instance initializer block
+can inherit the position of a method reference's receiver from javac's shared
+`TreeMaker`.
 
 A constructor reference such as `Local::new` captures the values the local class
 needs when the reference is created. The JVM passes bound values to a method
@@ -451,12 +463,12 @@ the chosen type arguments. Each component of the grounded target must satisfy
 its declared bounds. An unchecked conversion from a raw type cannot establish
 that relationship. Array constructor references allocate the requested length
 when called. A bound method reference evaluates its receiver once. The compiler
-omits the null check for a direct `this` or a new instance. A reference to an
-enclosing instance can still need the check after lowering to a field read. A
-method reference can link directly to a JVM method handle. When it needs an
-adapter, for example to pack varargs or allocate an array, the generated body
-performs the argument and result conversions required by the functional
-interface. A void target discards a returned value.
+omits the null check for a direct `this`, a new instance or a constant string. A
+reference to an enclosing instance can still need the check after lowering to a
+field read. A method reference can link directly to a JVM method handle. When it
+needs an adapter, for example to pack varargs or allocate an array, the
+generated body performs the argument and result conversions required by the
+functional interface. A void target discards a returned value.
 
 When a single functional argument determines a method's result variable, its
 inferred result contributes to both the lambda implementation signature and the
@@ -469,23 +481,33 @@ following consumer to call `reverse()`. For a constructor reference such as
 `TreeMap::new` with a result bound of `Map<K, V>`, another argument can
 determine `V`. The compiler keeps that variable open until it incorporates the
 other argument's constraints. Substitution of dependent arguments has a budget
-of 4,096 bytes of type signatures per pass. Inference across several producers
-of the same variable remains incomplete. For example, with a method declared as
-`<T> T choose(Supplier<T> s, T fallback)`, javac accepts
-`Object value = choose(String::new, 2);`. Jolt infers `String` from the
-constructor reference too early and rejects the integer argument.
+of 4,096 bytes of type signatures per pass. When several arguments constrain the
+same result variable, a functional result supplies a lower bound. For example,
+given `<T> T choose(Supplier<T> s, T fallback)`, the call
+`Object value = choose(String::new, 2);` supplies `String` and `Integer` as
+lower bounds. An argument already typed as `Supplier<String>` fixes `T` to
+`String` and makes the same integer fallback invalid. Inference remains
+incomplete for implicitly typed inputs that depend on other arguments, spread
+varargs and nested expressions whose types still depend on the target.
 
 An intersection such as `(Runnable & Serializable)` combines the abstract
 methods and defaults of all its bounds. The compiler checks the combined
-contract and asks `LambdaMetafactory.altMetafactory` for the additional
-interfaces and bridge methods. A serializable lambda or method reference also
-needs a way to restore its captured values. The generated `$deserializeLambda$`
-method checks the implementation, functional interface, method types and capture
-count against the original call sites. Jolt reports an unsupported case if two
-different factories would have indistinguishable serialized forms or if a user
-method conflicts with the generated one. Serialized lambdas can depend on
-compiler-generated names. The tests cover round trips within a single build.
-Avoid using them as a persistent data format.
+contract and uses the interface that declares the functional method as the
+erased factory result. It asks `LambdaMetafactory.altMetafactory` for additional
+interfaces and bridge methods. Casts check the other bounds in order and leave
+the first bound on the stack.
+
+For serializable lambdas, the method name includes a hash of the enclosing
+signature, descriptor owner, variable being initialized and ordered captures.
+The generated `$deserializeLambda$` method switches on the implementation method
+name. Within each group it checks the invocation kind, functional interface and
+its erased method name and signature, then the implementation class and
+signature. A method inherited from `Object` through an interface can use an
+interface handle at the call site and `Object` in the serialized form. The first
+matching site restores its arguments and calls its factory. The compiler reports
+a conflict with a user-defined deserialization method as unsupported. The tests
+cover round trips within a single build. Avoid using serialized lambdas as a
+persistent data format.
 
 A generic call uses the receiver's inherited type arguments and constraints from
 the arguments and result context. For an inherited member of `Outer<T>.Inner`,
@@ -613,13 +635,16 @@ resolution and flow analysis are incomplete.
 
 Sealed types, type and record patterns, guards and switch exhaustiveness work
 for common cases. An `instanceof` pattern can reuse a local variable's slot for
-its input. The compiler saves a field read, call or array access in a temporary
-so that the test and the binding use the same value. Only a successful match
-stores the binding. For an `if` and its `else if` arms, the compiler reserves
-slots for type patterns in the conditions before allocating the first arm's
-locals. The slots are keyed by declaration so that disjoint arms can reuse a
-name. Boolean and conditional expressions release their temporary bindings when
-the result is on the stack.
+its input. A captured local stays stable even when lowering turns it into a
+synthetic field. The compiler saves an ordinary field read, call or array access
+in a temporary so that the test and the binding use the same value. Only a
+successful match stores the binding. For an `if` and its `else if` arms, the
+compiler reserves slots for type patterns in the conditions before allocating
+the first arm's locals. The slots are keyed by declaration so that disjoint arms
+can reuse a name. A binding that survives the statement takes a slot outside the
+other bindings. A boolean expression wraps declarations around each other, so
+the last binding takes the first slot. Boolean and conditional expressions
+release their temporary bindings when the result is on the stack.
 
 In an assignment, each arm of a switch expression receives the target type, so
 it can yield a lambda or a method reference. A standalone switch expression

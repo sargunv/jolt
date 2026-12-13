@@ -618,7 +618,9 @@ def main():
             cases.extend(parity())
             cases.extend(core(args.seed, args.count))
         if args.suite in ("extended", "all"):
-            cases.extend(extended())
+            # The combined suite gets shared lowering and serialization
+            # cases from the semantic oracle. Keep all other names disjoint.
+            cases.extend(extended(include_shared=args.suite == "extended"))
         cases.extend(oracle.selected(args))
         cases = [case for case in cases if fnmatchcase(case.name, args.case)]
 

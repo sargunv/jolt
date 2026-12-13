@@ -109,9 +109,7 @@ fn emit(nests: &[Nest<'_, '_>], symbols: &mut Symbols<'_>) -> Vec<Compilation> {
         if symbols.log.has_errors() {
             pending.clear();
         } else {
-            if let Err(e) = symbols.emit_cache(host) {
-                symbols.log.at(source, e);
-            }
+            symbols.emit_cache(host);
             for lowered in pending.drain(..) {
                 match lowered.finish(symbols) {
                     Ok(file) => files.push(file),
@@ -119,7 +117,7 @@ fn emit(nests: &[Nest<'_, '_>], symbols: &mut Symbols<'_>) -> Vec<Compilation> {
                 }
             }
         }
-        symbols.finish_nest(&mut files);
+        symbols.finish_nest(host, &mut files);
         if symbols.log.has_errors() {
             files.clear();
         }

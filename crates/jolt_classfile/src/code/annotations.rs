@@ -58,11 +58,13 @@ impl Sites {
         }
     }
 
-    pub(super) fn local_slots(&mut self) -> impl Iterator<Item = &mut u16> {
+    pub(super) fn local_slots(&mut self) -> impl Iterator<Item = (usize, &mut u16)> {
         self.variables
             .iter_mut()
-            .filter_map(|(_, t)| match &mut t.target {
-                Target::Local(slot) | Target::Resource(slot) => Some(slot),
+            .filter_map(|(location, t)| match (location, &mut t.target) {
+                (Location::Scope { start, .. }, Target::Local(slot) | Target::Resource(slot)) => {
+                    Some((*start, slot))
+                }
                 _ => None,
             })
     }

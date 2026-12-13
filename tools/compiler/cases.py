@@ -637,6 +637,421 @@ def jumps():
     )
 
 
+def nested_finalizers():
+    yield Case(
+        "finally-nested-reg-segments",
+        {
+            "Cleanups.java": """class Cleanups {
+    static int count;
+
+    static int run(boolean early) {
+        try {
+            if (early) return 1;
+            return 2;
+        } finally {
+            try {
+                count++;
+            } finally {
+                count += 10;
+            }
+        }
+    }
+
+    public static void main(String[] args) {
+        System.out.println(run(true) + run(false) + count);
+    }
+}
+"""
+        },
+        "Cleanups",
+    )
+    yield Case(
+        "finally-nested-monitor-and-wide",
+        {
+            "Release.java": """class Release {
+    static long count;
+
+    static long run(String lock, int n) {
+        try {
+            if (n < 0) throw new IllegalArgumentException();
+            long value = n + 1L;
+            return value;
+        } finally {
+            String copy = lock;
+            long unused;
+            synchronized (copy) {
+                count += copy.length();
+            }
+            count += copy.length();
+        }
+    }
+
+    public static void main(String[] args) {
+        try {
+            run("a", -1);
+        } catch (IllegalArgumentException expected) {
+            System.out.println(run("abc", 5) + count);
+        }
+    }
+}
+"""
+        },
+        "Release",
+    )
+    yield Case(
+        "finally-nested-throw",
+        {
+            "Replace.java": """class Replace {
+    static int count;
+
+    static int run(int n) {
+        try {
+            if (n < 0) throw new IllegalArgumentException();
+            return n;
+        } finally {
+            int copy = n;
+            try {
+                if (n == 0) throw new ArithmeticException();
+                copy++;
+            } finally {
+                count += copy;
+            }
+        }
+    }
+
+    public static void main(String[] args) {
+        try {
+            run(-1);
+        } catch (IllegalArgumentException expected) {
+            System.out.println(count);
+        }
+        try {
+            run(0);
+        } catch (ArithmeticException expected) {
+            System.out.println(run(7) + count);
+        }
+    }
+}
+"""
+        },
+        "Replace",
+    )
+    yield Case(
+        "finally-nested-segments-sequence",
+        {
+            "Sequence.java": """class Sequence {
+    static int count;
+
+    static void run(boolean early) {
+        try {
+            if (early) return;
+            count++;
+        } finally {
+            try {
+                count += 3;
+            } finally {
+                count += 4;
+            }
+        }
+        try {
+            count += 5;
+        } finally {
+            int update = 6;
+            count += update;
+        }
+    }
+
+    public static void main(String[] args) {
+        run(true);
+        run(false);
+        System.out.println(count);
+    }
+}
+"""
+        },
+        "Sequence",
+    )
+    yield Case(
+        "finally-nested-segments-deep",
+        {
+            "Deep.java": """class Deep {
+    static int count;
+
+    static int run(boolean early) {
+        try {
+            if (early) return 1;
+            return 2;
+        } finally {
+            int one = 1;
+            try {
+                count++;
+            } finally {
+                int two = 2;
+                try {
+                    count += one + two;
+                } finally {
+                    count += one + two;
+                }
+                count += one + two;
+            }
+            count += one;
+        }
+    }
+
+    public static void main(String[] args) {
+        System.out.println(run(true) + run(false) + count);
+    }
+}
+"""
+        },
+        "Deep",
+    )
+    yield Case(
+        "finally-nested-unreachable",
+        {
+            "Dead.java": """class Dead {
+    static int count;
+
+    static int run(boolean early) {
+        try {
+            if (true) return 1;
+            return 2;
+        } finally {
+            try {
+                count++;
+            } finally {
+                count += 10;
+            }
+        }
+    }
+
+    public static void main(String[] args) {
+        System.out.println(run(true) + run(false) + count);
+    }
+}
+"""
+        },
+        "Dead",
+    )
+    yield Case(
+        "finally-nested-uninitialized",
+        {
+            "Unused.java": """class Unused {
+    static int count;
+
+    static int run(boolean early) {
+        {
+            long a;
+            double b;
+            long c;
+        }
+        try {
+            if (early) return 1;
+            return 2;
+        } finally {
+            synchronized (Unused.class) {
+                count++;
+            }
+        }
+    }
+
+    public static void main(String[] args) {
+        System.out.println(run(true) + run(false) + count);
+    }
+}
+"""
+        },
+        "Unused",
+    )
+
+
+def pattern_bindings():
+    yield Case(
+        "pattern-preserved-ladder",
+        {
+            "Lengths.java": """class Lengths {
+    static int measure(Object value) {
+        int result;
+        if (value instanceof Integer number) {
+            return number;
+        } else if (value instanceof String text) {
+            result = text.length();
+        } else {
+            throw new IllegalArgumentException();
+        }
+        return result;
+    }
+
+    public static void main(String[] args) {
+        System.out.println(measure(7) + measure("abc"));
+    }
+}
+"""
+        },
+        "Lengths",
+    )
+    yield Case(
+        "pattern-ladder-scope",
+        {
+            "Lifetime.java": """class Lifetime {
+    static int measure(Object value) {
+        int result;
+        if (value instanceof Integer n) {
+            result = n;
+        } else if (value instanceof String s) {
+            result = s.length();
+        } else {
+            return -1;
+        }
+        long s = result * 2L;
+        return (int) s;
+    }
+
+    static int both(Object value) {
+        int result;
+        if (value instanceof Integer n) {
+            result = n;
+        } else if (value instanceof String s) {
+            result = s.length();
+        } else {
+            result = 1;
+        }
+        long s = result * 3L;
+        return (int) s;
+    }
+
+    public static void main(String[] args) {
+        System.out.println(measure(4) + measure("abc") + measure(null));
+        System.out.println(both(4) + both("abc") + both(null));
+    }
+}
+"""
+        },
+        "Lifetime",
+    )
+    yield Case(
+        "pattern-ladder-abrupt",
+        {
+            "Abrupt.java": """class Abrupt {
+    static int run(Object a, Object b, Object c, Object d) {
+        int result;
+        if (!(a instanceof String name)) {
+            return -1;
+        } else if (b instanceof Integer code) {
+            return code;
+        } else if (!(c instanceof String text)) {
+            return -2;
+        } else if (d instanceof Long number) {
+            result = text.length() + number.intValue();
+        } else {
+            throw new AssertionError();
+        }
+        int text = result + name.length();
+        return text;
+    }
+
+    public static void main(String[] args) {
+        System.out.println(run("a", 7, null, null));
+        System.out.println(run("ab", null, "text", 5L));
+        System.out.println(run("ab", null, null, null));
+    }
+}
+"""
+        },
+        "Abrupt",
+    )
+    yield Case(
+        "pattern-ladder-negative",
+        {
+            "Negative.java": """class Negative {
+    static int run(Object a, Object b) {
+        int value = -1;
+        if (a instanceof String name) {
+            value = name.length();
+        } else if (!(b instanceof Integer n)) {
+            return -2;
+        }
+        int n = 10;
+        return value + n;
+    }
+
+    public static void main(String[] args) {
+        System.out.println(run("abc", 4) + run(42, 11) + run(null, null));
+    }
+}
+"""
+        },
+        "Negative",
+    )
+    yield Case(
+        "pattern-labeled-break",
+        {
+            "Labeled.java": """class Labeled {
+    static int run(Object o) {
+        int result = 0;
+        first: second: if (!(o instanceof String s)) {
+            break first;
+        } else {
+            result = s.length();
+        }
+        long s = result + 1L;
+        return (int) s;
+    }
+
+    static int nested(Object a, Object b) {
+        int result = -1;
+        stop: if (!(a instanceof String name)) {
+            break stop;
+        } else if (b instanceof Integer number) {
+            result = name.length() + number;
+        } else {
+            return 0;
+        }
+        long name = result + 2L;
+        return (int) name;
+    }
+
+    static int unchanged(Object o) {
+        outer: if (!(o instanceof String s)) {
+            return 0;
+        }
+        return s.length();
+    }
+
+    public static void main(String[] args) {
+        System.out.println(run(5) + run("abc"));
+        System.out.println(unchanged(5) + unchanged("abc"));
+        System.out.println(nested("a", 4) + nested(5, 2));
+    }
+}
+"""
+        },
+        "Labeled",
+    )
+    yield Case(
+        "pattern-compound-condition",
+        {
+            "Compound.java": """class Compound {
+    static int run(Object a, Object b) {
+        if ((a instanceof Integer n || a == null) && b instanceof String text) {
+            System.out.println(text.length());
+        } else {
+            return 0;
+        }
+        long n = text.length();
+        return (int) n;
+    }
+
+    public static void main(String[] args) {
+        System.out.println(run(2, "abc") + run(null, "xy") + run("", 2));
+    }
+}
+"""
+        },
+        "Compound",
+    )
+
+
 def frames():
     yield Case(
         "conditional-operand-frames",
@@ -712,6 +1127,79 @@ class OperandFrames {
 """
         },
         "ResourceReturn",
+    )
+    yield Case(
+        "aload-reassigned-parameter",
+        {
+            "Receiver.java": """class Receiver {
+    static char letter(CharSequence text, boolean last) {
+        text = "ab";
+        return text.charAt(last ? 1 : 0);
+    }
+
+    public static void main(String[] args) {
+        System.out.println(letter(null, true));
+    }
+}
+"""
+        },
+        "Receiver",
+    )
+    yield Case(
+        "aload-local-argument",
+        {
+            "Arguments.java": """import java.util.ArrayList;
+import java.util.List;
+
+class Arguments {
+    static int read(List<Integer> numbers, int index) {
+        return numbers.get(index);
+    }
+
+    static int run(int a, int b, int c, boolean last) {
+        List<Integer> numbers = new ArrayList<>();
+        numbers.add(a);
+        numbers.add(b);
+        numbers.add(c);
+        return read(numbers, last ? 2 : 1);
+    }
+
+    public static void main(String[] args) {
+        System.out.println(run(1, 2, 3, true));
+    }
+}
+"""
+        },
+        "Arguments",
+    )
+    yield Case(
+        "aload-reused-null-and-array",
+        {
+            "Reused.java": """class Reused {
+    static int read(Object object, int n) {
+        return object == null ? n : -n;
+    }
+
+    static int run(boolean last) {
+        int total;
+        {
+            String text = null;
+            total = read(text, last ? 1 : 2);
+        }
+        {
+            Object[] array = new String[2];
+            total += read(array, last ? 3 : 4);
+        }
+        return total;
+    }
+
+    public static void main(String[] args) {
+        System.out.println(run(true));
+    }
+}
+"""
+        },
+        "Reused",
     )
 
 
@@ -817,10 +1305,334 @@ public class Main {
         )
 
 
+def lower_bound_case(name, body, error=None):
+    source = f"""import java.util.*;
+import java.util.function.*;
+
+class Main {{
+    static <T> T choose(Supplier<T> src, T other) {{ return src.get(); }}
+    static <T> T more(T other, Supplier<T> src) {{ return src.get(); }}
+    static <T> T both(Supplier<T> left, Supplier<T> right) {{ return right.get(); }}
+    static <T> T locked(List<T> list, Supplier<T> src, T item) {{ return src.get(); }}
+    public static void main(String[] args) {{
+{indent(dedent(body).strip(), "        ")}
+    }}
+}}
+"""
+    return Case(
+        "lower-" + name,
+        {"Main.java": source},
+        main=None if error else "Main",
+        error=error,
+    )
+
+
+def shared_lower_bounds():
+    yield lower_bound_case(
+        "reference",
+        """
+        Object item = choose(String::new, 2);
+        System.out.println(item.getClass());
+        """,
+    )
+    yield lower_bound_case(
+        "lambda",
+        """
+        Object a = choose(() -> "x", 2);
+        Object b = more(2, () -> "y");
+        System.out.println(a);
+        System.out.println(b);
+        """,
+    )
+    yield lower_bound_case(
+        "producers",
+        """
+        Object item = both(() -> "text", () -> 2);
+        System.out.println(item);
+        """,
+    )
+    yield lower_bound_case(
+        "boxed",
+        """
+        Number item = choose(() -> 12L, 4);
+        Number next = more(4, () -> 12L);
+        System.out.println(item);
+        System.out.println(next);
+        """,
+    )
+    yield lower_bound_case(
+        "fixed",
+        """
+        List<Object> all = new ArrayList<>();
+        Object item = locked(all, String::new, 2);
+        System.out.println(item.getClass());
+        """,
+    )
+    yield lower_bound_case(
+        "null",
+        """
+        String item = choose(() -> null, "text");
+        System.out.println(item);
+        """,
+    )
+
+
+def linkage_cases():
+    yield Case(
+        "record-bridge-order",
+        {
+            "Main.java": """import java.util.function.Supplier;
+
+record Entry(int x) implements Comparable<Entry>, Supplier<String> {
+    public int compareTo(Entry e) { return x - e.x; }
+    public String get() { return "entry"; }
+}
+
+class Main {
+    public static void main(String[] args) {
+        Entry entry = new Entry(7);
+        Comparable<Entry> order = entry;
+        Supplier<String> name = entry;
+        System.out.println(name.get() + order.compareTo(new Entry(2)) + entry);
+    }
+}
+"""
+        },
+    )
+    yield Case(
+        "enclosing-inherited-constant",
+        {
+            "Main.java": """interface Parent { String TAG = "hello"; }
+
+class Main implements Parent {
+    static final int N = 11;
+    static class Nested {
+        static String hello() { return TAG + N; }
+        static int length() { return TAG.length(); }
+    }
+    public static void main(String[] args) {
+        System.out.println(Nested.hello());
+        System.out.println(Nested.length());
+    }
+}
+"""
+        },
+    )
+    yield Case(
+        "interface-object-handles",
+        {
+            "Main.java": """import java.util.function.*;
+
+interface Marker {}
+interface Named extends Marker { String toString(); }
+interface Derived extends Named {}
+
+class Main implements Derived {
+    public String toString() { return "marker"; }
+    public int hashCode() { return 42; }
+    static Supplier<String> bound(Marker x) { return x::toString; }
+    static Function<Marker, String> direct() { return Marker::toString; }
+    static Function<Derived, String> declared() { return Derived::toString; }
+    static ToIntFunction<Marker> hash() { return Marker::hashCode; }
+    static Function<Marker, Class<?>> type() { return Marker::getClass; }
+    static Supplier<Class<?>> type(Marker x) { return x::getClass; }
+    public static void main(String[] args) {
+        Main value = new Main();
+        System.out.println(bound(value).get());
+        System.out.println(direct().apply(value));
+        System.out.println(declared().apply(value));
+        System.out.println(hash().applyAsInt(value));
+        System.out.println(type().apply(value) == type(value).get());
+    }
+}
+"""
+        },
+    )
+
+
+def expression_lowering():
+    yield Case(
+        "nest-constructor-positions",
+        {
+            "InitBound.java": """import java.util.function.*;
+class InitBound {
+    static Object x = new Object() {
+        { System.out.println(2); }
+        Supplier<String> r(Object value) {
+            return value::toString;
+        }
+    };
+    static Object y = new Object() {
+        { System.out.println(3); }
+        Predicate<Class<?>> s() {
+            return String.class::isAssignableFrom;
+        }
+    };
+    static Object z = new Object() {
+        { System.out.println(4); }
+    };
+    public static void main(String[] args) {}
+}
+"""
+        },
+        "InitBound",
+    )
+    yield Case(
+        "switch-string-try-result",
+        {
+            "Choice.java": """class Choice {
+    static Object read(String name) {
+        return switch (name) {
+            case "first" -> 12;
+            case "second" -> true;
+            default -> {
+                try {
+                    yield Integer.valueOf(name);
+                } catch (NumberFormatException ex) {
+                    throw new IllegalArgumentException(name);
+                }
+            }
+        };
+    }
+
+    public static void main(String[] args) {
+        System.out.println(read("first"));
+        System.out.println(read("second"));
+        System.out.println(read("123"));
+    }
+}
+"""
+        },
+        "Choice",
+    )
+    yield Case(
+        "boxed-update-addresses",
+        {
+            "Main.java": """class Main {
+    Integer field = 1200;
+    static Integer global = 0;
+    static int calls;
+    static Main owner(Main x) { calls = calls * 10 + 1; return x; }
+    static Integer[] data(Integer[] a) { calls = calls * 10 + 2; return a; }
+    static int index() { calls = calls * 10 + 3; return 0; }
+    static int rhs() { calls = calls * 10 + 4; return 5; }
+    class Inner { int add() { return field += 2; } }
+    static class Box<T> { T value; }
+    public static void main(String[] args) {
+        final Main x = new Main();
+        Integer original = x.field;
+        Integer previous = owner(x).field++;
+        System.out.println(previous == original);
+        System.out.println(x.new Inner().add());
+        Integer[] a = {3, 40};
+        int i = 0;
+        System.out.println(data(a)[index()] += rhs());
+        System.out.println(a[i++]++);
+        System.out.println(++a[i]);
+        System.out.println(a[0] + a[1]);
+        owner(null).global--;
+        System.out.println(global);
+        System.out.println(calls);
+        Byte b = 127;
+        System.out.println(b++);
+        System.out.println(b);
+        Long l = 4L;
+        System.out.println(--l);
+        Boolean flag = true;
+        System.out.println(flag &= false);
+        Box<Integer> box = new Box<>();
+        box.value = 8;
+        System.out.println(box.value++);
+        System.out.println(box.value);
+        try {
+            owner(null).field += rhs();
+        } catch (NullPointerException expected) {
+            System.out.println(calls);
+        }
+    }
+}
+"""
+        },
+        "Main",
+    )
+    yield Case(
+        "captured-and-hoisted-bindings",
+        {
+            "Binding.java": """import java.util.function.IntSupplier;
+
+class Binding {
+    static IntSupplier reader(Object value) {
+        return new IntSupplier() {
+            public int getAsInt() {
+                return value instanceof String text ? text.length() : 0;
+            }
+        };
+    }
+    static boolean test(Object value) {
+        return value != null && ((value instanceof String s && s.isEmpty()) ||
+                (value instanceof Integer n && n > 0));
+    }
+    static void dead(Integer n) {
+        do { return; } while (n++ > 0);
+    }
+    public static void main(String[] args) {
+        dead(null);
+        System.out.println(reader("abc").getAsInt());
+        System.out.println(test(2));
+        System.out.println(test(""));
+    }
+}
+"""
+        },
+        "Binding",
+    )
+    yield Case(
+        "conditional-branch-joins",
+        {
+            "Guard.java": """class Guard {
+    static boolean test(String x, String y, boolean flag) {
+        if (flag || (x == null ? y != null : !x.equals(y)) || y == null) {
+            return false;
+        }
+        return true;
+    }
+    static int work(Object x, boolean b) {
+        int value = 3;
+        if (b) {
+            if (!(x instanceof String s && s.isEmpty())) {
+                try {
+                    value = Integer.parseInt(x.toString());
+                } catch (NumberFormatException e) {}
+            }
+        } else {
+            value = 42;
+        }
+        return value;
+    }
+    public static void main(String[] args) {
+        System.out.println(test("x", "x", false));
+        System.out.println(test(null, "x", false));
+        System.out.println(work("", true));
+        System.out.println(work(2, true));
+        System.out.println(work("a", true));
+        System.out.println(work(2, false));
+    }
+}
+"""
+        },
+        "Guard",
+    )
+
+
 def lowering():
+    yield from expression_lowering()
     yield from jumps()
+    yield from nested_finalizers()
+    yield from pattern_bindings()
     yield from frames()
     yield from bounded_functional_results()
+    yield from shared_lower_bounds()
+    yield from linkage_cases()
     yield Case(
         "constant-selector-chain",
         {

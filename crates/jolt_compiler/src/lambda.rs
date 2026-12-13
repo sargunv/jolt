@@ -164,6 +164,7 @@ impl Lambdas<'_> {
 #[derive(Default)]
 struct Names {
     owner: String,
+    owner_descriptor: String,
     reserved: HashSet<String>,
     sites: BTreeMap<TextSize, (Position, usize)>,
     handles: Vec<MethodHandle>,
@@ -219,7 +220,13 @@ impl Names {
 }
 
 impl Body<'_, '_, '_> {
-    fn synthetic_name(&mut self, at: Node<'_>, serializable: bool) -> Result<String> {
+    fn synthetic_name(
+        &mut self,
+        at: Node<'_>,
+        sam: &Functional,
+        captures: &[Captured<'_>],
+        receiver: Option<&Ty>,
+    ) -> Result<String> {
         // A single instance initializer can run in several constructors.
         // It was translated only once before Gen.normalizeMethod copied it.
         // Separate source sites stay distinct when emitting line numbers.
@@ -260,9 +267,15 @@ impl Body<'_, '_, '_> {
                     name => name,
                 });
             owner.clone_into(&mut names.owner);
+            let descriptor = if self.initializing.is_some() {
+                "()V"
+            } else {
+                &self.method.member.descriptor
+            };
+            descriptor.clone_into(&mut names.owner_descriptor);
         }
-        if serializable {
-            return self.serialized_name(at);
+        if sam.serializable {
+            return self.serialized_name(at, &sam.descriptor_owner, captures, receiver);
         }
         Ok(format!("lambda${}$", names.owner))
     }
@@ -400,7 +413,7 @@ impl<'s> Body<'s, '_, '_> {
         } else {
             sam
         };
-        let name = self.synthetic_name(at, sam.serializable)?;
+        let name = self.synthetic_name(at, &sam, &locals, None)?;
         let mut method = sam.implementation(expr, &name, recovered);
         if self.is_static() {
             method.member.access |= access::STATIC;
@@ -499,8 +512,10 @@ impl<'s> Body<'s, '_, '_> {
             self,
             method.node,
             captures,
+            None,
             true,
             MethodHandle {
+                lookup_site: None,
                 kind,
                 owner: self.class.name.clone(),
                 name,
@@ -845,6 +860,7 @@ fn statement_expression(value: j::Expression<'_>) -> bool {
 /// Keep the erased declaration and instantiated types together. The JVM
 /// links the former, then adapts the implementation to the latter.
 struct Functional {
+    descriptor_owner: String,
     bounds: Vec<Vec<Ty>>,
     serializable: bool,
     markers: Vec<String>,
@@ -954,6 +970,7 @@ impl Symbols<'_> {
         }
         let throws = self.effective_throws(target, &owner, &method, vec![], at)?;
         Ok(Functional {
+            descriptor_owner: owner,
             serializable,
             markers: vec![],
             bridges: vec![],

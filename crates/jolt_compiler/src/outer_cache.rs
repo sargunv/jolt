@@ -28,7 +28,7 @@
 //! Lower's synthetic static classes belong to a single outermost type.
 //! An enum keeps the first holder that acquired its runtime mapping.
 //! Interface assertions start a fresh holder, also used by later mappings.
-use crate::{Result, declarations::Declaration, enum_mapping::EnumMappings, symbols::Symbols};
+use crate::{declarations::Declaration, enum_mapping::EnumMappings, symbols::Symbols};
 use jolt_classfile::{MemberClass, access};
 
 #[derive(Default)]
@@ -94,7 +94,7 @@ impl Symbols<'_> {
         (&holder.name, &mut holder.mappings)
     }
 
-    pub(super) fn emit_cache(&mut self, host: &Declaration<'_>) -> Result<()> {
+    pub(super) fn emit_cache(&mut self, host: &Declaration<'_>) {
         let source = host
             .unit
             .source
@@ -107,14 +107,15 @@ impl Symbols<'_> {
             let name = holder.name.clone();
             let assertions = holder.assertions;
             let mappings = std::mem::take(&mut holder.mappings);
-            let file = mappings
-                .emit(&name, &host.name, source, assertions, |n| {
-                    self.member_class(n)
-                })
-                .map_err(|e| crate::diagnostic::encoding(host.header.node, e))?;
-            self.generated.push(file);
+            let out = mappings.emit(&name, &host.name, source, assertions);
+            self.generated.push(crate::declarations::Generated {
+                name,
+                out,
+                site: host.header.node.id(),
+                constructor: crate::body::ConstructorReturn::Explicit,
+                methods: Vec::new(),
+            });
         }
-        Ok(())
     }
 
     pub(super) fn member_class(

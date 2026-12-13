@@ -28,6 +28,7 @@
 //! Expression attribution and lowering. Resolve assignable locations once,
 //! preserving Java's left-to-right receiver, index and argument evaluation.
 mod arguments;
+mod update;
 
 use crate::capture::{Context, Finality};
 use crate::diagnostic::{AssignmentIssue, variable_position};
@@ -424,14 +425,14 @@ impl<'s> Body<'s, '_, '_> {
         let at = a.syntax();
         let lhs = j::Expression::cast(a.left().at(at)?.syntax()).at(at)?;
         let op = &*j::lexical_text(a.operator().at(at)?);
-        let place = if self.before_super && op == "=" {
-            self.early_assignment(lhs)?
-        } else {
-            self.place(lhs)?
-        };
-        let ty = self.place_type(&place);
         let rhs = a.right().at(at)?;
         if op == "=" {
+            let place = if self.before_super {
+                self.early_assignment(lhs)?
+            } else {
+                self.place(lhs)?
+            };
+            let ty = self.place_type(&place).clone();
             // TransTypes.visitAssign translates the RHS against the erased
             // storage type, then retypes the result of the assignment.
             let result = match &place {
@@ -452,6 +453,9 @@ impl<'s> Body<'s, '_, '_> {
                 Operand::plain(Ty::Void)
             });
         }
+        let first = self.next_slot;
+        let (place, address) = self.update_place(lhs)?;
+        let ty = self.place_type(&place).clone();
         if let Place::Local(i) = place
             && ty == Ty::Int
             && matches!(op, "+=" | "-=")
@@ -469,7 +473,9 @@ impl<'s> Body<'s, '_, '_> {
                 .increment_local(i, lhs.syntax(), delta, Update::Prefix.keeping(keep))
                 .map(Operand::plain);
         }
-        self.read(&place, lhs.syntax(), true)?;
+        // Gen.visitLetExpr loads its result even in statement context.
+        let keep = keep || address.is_some() && self.next_slot > first;
+        self.read_update(&place, address, lhs.syntax())?;
         let result = if op == "+=" {
             self.add_assign(&ty, rhs, at)?
         } else {
@@ -477,6 +483,7 @@ impl<'s> Body<'s, '_, '_> {
         };
         self.cast(&result, &ty, at)?;
         self.write(&place, &ty, lhs.syntax(), keep)?;
+        self.end_scopes(first);
         Ok(Operand::plain(if keep { ty } else { Ty::Void }))
     }
 
@@ -703,9 +710,17 @@ impl<'s> Body<'s, '_, '_> {
     }
 
     pub(super) fn fragment(&mut self, expr: j::Expression<'s>) -> Result<(Ty, Code)> {
+        self.code_fragment(|body| body.expr(expr))
+    }
+
+    pub(super) fn code_fragment<T>(
+        &mut self,
+        emit: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<(T, Code)> {
         let outer = std::mem::take(&mut self.code);
-        let ty = self.expr(expr)?;
-        Ok((ty, std::mem::replace(&mut self.code, outer)))
+        let value = emit(self);
+        let code = std::mem::replace(&mut self.code, outer);
+        Ok((value?, code))
     }
 
     pub(super) fn expect(&mut self, expr: j::Expression<'s>, target: &Ty) -> Result<()> {
@@ -1431,12 +1446,12 @@ impl<'s> Body<'s, '_, '_> {
         Ok(())
     }
 
-    fn place_type(&self, p: &Place) -> Ty {
+    fn place_type<'p>(&'p self, p: &'p Place) -> &'p Ty {
         match p {
-            Place::Local(i) => self.locals[*i].ty.clone(),
-            Place::Capture(i) => self.class.captures[*i].ty.clone(),
-            Place::Field(_, ty, ..) | Place::Element(ty) => ty.clone(),
-            Place::Length => Ty::Int,
+            Place::Local(i) => &self.locals[*i].ty,
+            Place::Capture(i) => &self.class.captures[*i].ty,
+            Place::Field(_, ty, ..) | Place::Element(ty) => ty,
+            Place::Length => &Ty::Int,
         }
     }
 
@@ -1472,7 +1487,7 @@ impl<'s> Body<'s, '_, '_> {
     }
 
     fn read_operand(&mut self, p: &Place, at: Node<'_>, retain: bool) -> Result<Operand> {
-        let ty = self.place_type(p).read_type();
+        let ty = self.place_type(p).clone().read_type();
         match p {
             Place::Capture(i) => self.read_capture(*i, at)?,
             Place::Local(i) => {
@@ -1641,7 +1656,7 @@ impl<'s> Body<'s, '_, '_> {
         Ok(())
     }
 
-    fn read_capture(&mut self, i: usize, at: Node<'_>) -> Result<()> {
+    pub(super) fn read_capture(&mut self, i: usize, at: Node<'_>) -> Result<()> {
         let c = &self.class.captures[i];
         if !c.assigned.is_assigned() {
             return Err(AssignmentIssue::Uninitialized.error(&c.name, variable_position(at)));
@@ -1758,7 +1773,8 @@ impl<'s> Body<'s, '_, '_> {
         keep: bool,
     ) -> Result<Ty> {
         let at = operand.syntax();
-        let place = self.place(operand)?;
+        let first = self.next_slot;
+        let (place, address) = self.update_place(operand)?;
         // Lower.visitUnary rewrites a primitive accessor update as a
         // single invocation. A discarded postfix still uses its own code.
         if let Place::Field(field, ty, FieldAccess::Accessor(owner, qualified_super), _) = &place
@@ -1775,26 +1791,43 @@ impl<'s> Body<'s, '_, '_> {
                 .access_outer(owner, field, access, &mut self.code, at)?;
             return Ok(ty.clone());
         }
-        let update = update.keeping(keep);
+        // Lower.lowerBoxedPostop preserves the original wrapper's identity.
+        // Even a discarded postfix reads the saved value before popping it.
+        let old = if update == Update::Postfix
+            && let Some(reload) = &address
+        {
+            self.code.append((**reload).clone());
+            let ty = self.read(&place, at, false)?;
+            let slot = self.temp(&ty, at)?;
+            self.code.store(Kind::Ref, slot);
+            Some(slot)
+        } else {
+            None
+        };
+        let update = update.keeping(keep || address.is_some() && self.next_slot > first);
         // Smaller integral types still require narrowing after arithmetic.
         if let Place::Local(i) = place
             && self.locals[i].ty == Ty::Int
         {
             return self.increment_local(i, at, if op == "++" { 1 } else { -1 }, update);
         }
-        let ty = self.read(&place, at, true)?;
+        let ty = self.read_update(&place, address, at)?;
         let unboxed = ty.primitive();
         let numeric = unboxed.as_ref().unwrap_or(&ty);
         if !numeric.numeric() {
             return Err(error(at, "increment requires a numeric variable"));
         }
-        if update == Update::Postfix {
+        if update == Update::Postfix && old.is_none() {
             self.duplicate(&place, &ty);
         }
         ty.adapt(numeric, &mut self.code);
         step(&mut self.code, numeric, op == "++", at)?;
         numeric.adapt(&ty, &mut self.code);
         self.write(&place, &ty, at, update == Update::Prefix)?;
+        if let Some(slot) = old {
+            self.code.load(Kind::Ref, slot);
+        }
+        self.end_scopes(first);
         Ok(update.result(ty))
     }
 

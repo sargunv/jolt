@@ -29,9 +29,7 @@
 //! Each top-level class shares one table per enum across all its switches.
 
 use hashbrown::HashMap;
-use jolt_classfile::{Class, Code, Error, Field, Invoke, Kind, MemberClass, Op, access};
-
-use crate::ClassFile;
+use jolt_classfile::{Class, Code, Field, Invoke, Kind, Op, access};
 
 #[derive(Default)]
 pub(super) struct EnumMappings {
@@ -93,8 +91,7 @@ impl EnumMappings {
         host: &str,
         source_file: &str,
         assertions: Option<u16>,
-        resolve: impl FnMut(&str) -> Result<Option<MemberClass>, Error>,
-    ) -> Result<ClassFile, Error> {
+    ) -> Class {
         let mut helper = Class::new(
             access::SUPER | access::SYNTHETIC,
             holder,
@@ -131,10 +128,7 @@ impl EnumMappings {
         }
         init.return_value(Kind::Void);
         helper.method(access::STATIC, "<clinit>", "()V", Some(init));
-        Ok(ClassFile {
-            name: holder.into(),
-            bytes: helper.finish_with(resolve)?,
-        })
+        helper
     }
 }
 

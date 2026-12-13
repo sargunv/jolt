@@ -93,6 +93,7 @@ impl Code {
         name: &str,
         descriptor: &str,
     ) -> Result<Prepared> {
+        self.assign_segments()?;
         self.compact_jumps();
         let sites = self.sites.take();
         let signature = types::signature(descriptor, flags & access::STATIC == 0)?;
@@ -127,7 +128,7 @@ impl Code {
             match insn {
                 Insn::Jump(condition, label, _) => {
                     let target = self.target(*label)?;
-                    let wide = self.wide(i, target);
+                    let wide = flow.wide_spills || self.wide(i, target);
                     let position = jump(out, *condition, wide);
                     jumps.push(Relocation {
                         origin: position,

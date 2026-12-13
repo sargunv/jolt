@@ -1,6 +1,9 @@
 """Small compile-only inputs for javac byte and diagnostic parity."""
 
-from cases import ROOT, Case, lowering
+from itertools import product
+
+from cases import ROOT, Case, lower_bound_case, lowering
+from serialization_cases import serialization_cases
 
 
 def slots(name, body):
@@ -3591,7 +3594,59 @@ class Bad { String @A @A @A [] f; }""",
         )
 
 
-def parity():
+def pattern_ladders():
+    # Cross every polarity and completion of three consecutive guards
+    # with both possible completions of the final else (128 methods).
+    source = ["class GeneratedBindings {"]
+    main = [
+        "    public static void main(String[] args) {",
+        "        long sum = 0;",
+    ]
+    choices = product(range(8), range(8), (False, True))
+    for index, (negated, completes, fallback) in enumerate(choices):
+        source.append(
+            f"    static long run{index}(Object a, Object b, Object c) {{"
+        )
+        source.append("        long value = 0;")
+        for i, name in enumerate("abc"):
+            test = f"{name} instanceof String s{i}"
+            if negated & (1 << i):
+                test = f"!({test})"
+                action = f"value += {i + 1};"
+            else:
+                action = f"value += s{i}.length();"
+            if not completes & (1 << i):
+                action = f"return value + {i};"
+            branch = "if" if i == 0 else "} else if"
+            source.append(f"        {branch} ({test}) {{")
+            source.append("            " + action)
+        source.append("        } else {")
+        source.append(
+            "            " + ("value += 5;" if fallback else "return -1L;")
+        )
+        source.append("        }")
+        if completes or fallback:
+            source.extend(
+                ["        long extra = value + 1;", "        return extra;"]
+            )
+        source.append("    }")
+        for args in (
+            '"a", "b", "c"',
+            "null, null, null",
+            '"a", null, "c"',
+            'null, "b", null',
+        ):
+            main.append(f"        sum += run{index}({args});")
+    source.extend(main)
+    source.extend(["        System.out.println(sum);", "    }", "}", ""])
+    return Case(
+        "pattern-generated",
+        {"GeneratedBindings.java": "\n".join(source)},
+        "GeneratedBindings",
+    )
+
+
+def parity(*, include_shared=True):
     yield from annotation_errors()
     yield Case(
         "constructor-delegation-cycles",
@@ -4231,7 +4286,10 @@ abstract class More<T> {
     yield from type_tests()
     yield from functional_results()
     yield from line_numbers()
-    yield from lowering()
+    yield pattern_ladders()
+    if include_shared:
+        yield from lowering()
+        yield from serialization_cases()
     yield from bridges()
     yield from loops()
     yield from warnings()
@@ -5810,8 +5868,34 @@ class Resources {
     )
 
 
-def extended():
-    yield from parity()
+def extended(*, include_shared=True):
+    yield from parity(include_shared=include_shared)
+    yield lower_bound_case(
+        "invariant",
+        """
+        List<String> texts = new ArrayList<>();
+        Object bad = locked(texts, String::new, 2);
+        """,
+        "cant.apply.symbol",
+    )
+    yield lower_bound_case(
+        "explicit",
+        "Object bad = Main.<String>choose(String::new, 2);",
+        "cant.apply.symbol",
+    )
+    yield lower_bound_case(
+        "upper",
+        "Number bad = choose(String::new, 2);",
+        "prob.found.req",
+    )
+    yield lower_bound_case(
+        "fixed-input",
+        """
+        Supplier<String> factory = String::new;
+        Object bad = choose(factory, 2);
+        """,
+        "cant.apply.symbol",
+    )
     # The CLI test verifies the same fixture independently. The pinned
     # javac accepts this source but the JVM rejects its output.
     pattern = (

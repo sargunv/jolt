@@ -29,7 +29,7 @@
 //! the caller keep their identities. Only labels and locals introduced
 //! by the finalizer get a fresh identity at each copy.
 
-use super::{Catch, Code, Insn, Label};
+use super::{Catch, Code, FrameHint, Insn, Kind, Label, Op};
 use crate::Result;
 
 impl Code {
@@ -61,26 +61,84 @@ impl Code {
             .flatten()
     }
 
-    /// Code.newRegSegment reserves space beyond every local used so far,
-    /// including the finalizer's temporaries at all earlier exits.
+    /// Gen.genTry calls Code.newRegSegment immediately before storing
+    /// the exception. The temporary's lifetime delimits the whole segment.
+    pub fn store_exception(&mut self, slot: u16) {
+        self.hints.push(FrameHint::Segment(self.insns.len()));
+        self.store(Kind::Ref, slot);
+    }
+
+    /// Assign exceptional copies in bytecode order. A nested handler in a
+    /// reusable block must see the peak left by *earlier copies* too. At
+    /// each store, every previous slot either lies below the first free
+    /// slot or has a `LocalEnd`, even for uninitialized or two-slot locals.
     ///
-    /// # Errors
-    /// Reject local slots outside the JVM range.
-    pub fn finalizer_segment(&self, start: Label, first: u16, body: &Self) -> Result<u16> {
-        let mut peak = self.max_locals.max(first);
-        for op in &self.insns {
-            if let Insn::Unwind {
-                scope, first: site, ..
-            } = op
-                && *scope == start
+    /// Walk the emitted instructions and hints once. Only the lexical
+    /// nesting of catch-alls (bounded by the compiler) affects slot lookup.
+    pub(super) fn assign_segments(&mut self) -> Result<()> {
+        fn relocate(slot: u16, segments: &[(u16, u16)]) -> Result<u16> {
+            let shift = segments
+                .iter()
+                .rev()
+                .find(|&&(base, _)| slot >= base)
+                .map_or(0, |&(_, shift)| shift);
+            slot.checked_add(shift)
+                .ok_or_else(|| "too many local variables".into())
+        }
+
+        if !self.catches.iter().any(|c| c.exception.is_none()) {
+            return Ok(());
+        }
+
+        // Annotations retain source order across finalizer expansion.
+        // Visit their slots in emission order without disturbing that order.
+        let mut sites: Vec<_> = self
+            .sites
+            .iter_mut()
+            .flat_map(|s| s.local_slots())
+            .collect();
+        sites.sort_unstable_by_key(|&(pc, _)| pc);
+        let mut sites = sites.into_iter().peekable();
+        let mut segments = Vec::new();
+        let mut peak = 0;
+        let mut hints = self.hints.iter_mut().peekable();
+        for pc in 0..=self.insns.len() {
+            while hints.peek_mut().is_some_and(|h| *h.pc() == pc) {
+                let hint = hints.next().ok_or("missing frame hint")?;
+                match hint {
+                    FrameHint::Segment(_) => {
+                        let Some(Insn::Store(Kind::Ref, first)) = self.insns.get(pc) else {
+                            return Err("missing catch-all store".into());
+                        };
+                        let start = peak.max(relocate(*first, &segments)?);
+                        segments.push((*first, start - first));
+                    }
+                    FrameHint::Local(_, slot, _) => *slot = relocate(*slot, &segments)?,
+                    FrameHint::LocalEnd(_, slot) => {
+                        let last = segments.last().is_some_and(|&(base, _)| base == *slot);
+                        *slot = relocate(*slot, &segments)?;
+                        peak = peak.max(slot.checked_add(1).ok_or("too many local variables")?);
+                        if last {
+                            segments.pop();
+                        }
+                    }
+                    FrameHint::Entry(_) | FrameHint::Operand(..) => (),
+                }
+            }
+            while let Some((_, slot)) = sites.next_if(|&(i, _)| i == pc) {
+                *slot = relocate(*slot, &segments)?;
+            }
+            if !segments.is_empty()
+                && let Some(slot) = self.insns.get_mut(pc).and_then(Insn::local_slot)
             {
-                peak = peak.max(
-                    site.checked_add(body.max_locals.saturating_sub(first))
-                        .ok_or("too many local variables")?,
-                );
+                *slot = relocate(*slot, &segments)?;
             }
         }
-        Ok(peak)
+        if !segments.is_empty() {
+            return Err("unterminated catch-all segment".into());
+        }
+        self.reserve_locals(peak);
+        Ok(())
     }
 
     /// Open a gap in this scope's handlers, through the end of the
@@ -150,6 +208,50 @@ impl Code {
         ranges
     }
 
+    /// Gen skips a finalizer call on a dead path, for example after a
+    /// constant-true conditional return. Waiting for frame analysis to
+    /// discard the copy would still allocate its nested register segments.
+    /// The region has one entry. Branches to enclosing labels leave it,
+    /// and Gen.genTry enters each handler from its protected start.
+    fn reachable(&self) -> Vec<bool> {
+        let mut handlers = hashbrown::HashMap::<_, Vec<_>>::new();
+        for catch in &self.catches {
+            if let (Some(start), Some(target)) =
+                (self.position(catch.start), self.position(catch.target))
+            {
+                handlers.entry(start).or_default().push(target);
+            }
+        }
+        let mut live = vec![false; self.insns.len()];
+        let mut work = vec![0];
+        while let Some(mut pc) = work.pop() {
+            while let Some(op) = self.insns.get(pc) {
+                if std::mem::replace(&mut live[pc], true) {
+                    break;
+                }
+                if let Some(targets) = handlers.remove(&pc) {
+                    work.extend(targets);
+                }
+                match op {
+                    Insn::Jump(condition, target, _) => {
+                        work.extend(self.position(*target));
+                        if condition.is_none() {
+                            break;
+                        }
+                    }
+                    Insn::Switch(table) => {
+                        work.extend(table.targets().filter_map(|target| self.position(target)));
+                        break;
+                    }
+                    Insn::Return(_) | Insn::Plain(Op::AThrow) => break,
+                    _ => (),
+                }
+                pc += 1;
+            }
+        }
+        live
+    }
+
     /// Replace this region's calls with copies of the checked block. A
     /// monitor or resource already emitted its own release at the gap.
     /// Nested regions expand inside out. The compiler limits lexical
@@ -165,6 +267,7 @@ impl Code {
         completes: bool,
     ) -> Result<()> {
         let mut rewritten = self.region();
+        let live = (!body.insns.is_empty()).then(|| self.reachable());
         let mut resume_at = 0;
         // Empty statements can have many scope boundaries but emit
         // no bytecode. Bound copied metadata separately from code size.
@@ -195,6 +298,12 @@ impl Code {
             } = op
                 && scope == start
             {
+                // Gen.genFinalizer starts the gap with Code.curCP(),
+                // even for a plain try/catch with an empty finalizer.
+                rewritten.insns.push(Insn::Resolve);
+                if live.as_ref().is_some_and(|live| !live[pc]) {
+                    continue;
+                }
                 if rewritten.insns.len() + body.insns.len() > usize::from(u16::MAX) {
                     return Err("method code exceeds 65535 bytes".into());
                 }
@@ -216,9 +325,6 @@ impl Code {
                 if at > first {
                     copy.insert_local(first, at - first)?;
                 }
-                // Gen.genFinalizer starts the gap with Code.curCP(),
-                // even for a plain try/catch with an empty finalizer.
-                rewritten.insns.push(Insn::Resolve);
                 rewritten.append(copy);
             } else {
                 rewritten.insns.push(op);

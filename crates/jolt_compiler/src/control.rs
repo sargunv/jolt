@@ -191,6 +191,21 @@ struct Pending {
 }
 
 impl Control<'_> {
+    /// Attr.addBindings2Scope excludes patterns when a break can
+    /// bypass their match through an immediately enclosing label.
+    pub(super) fn breaks_enclosing_label(&self, mut statement: Node<'_>) -> bool {
+        for target in self.targets.iter().rev() {
+            let Some(label) = statement.parent().and_then(j::LabeledStatement::cast) else {
+                break;
+            };
+            if target.breaks.is_some() {
+                return true;
+            }
+            statement = label.syntax();
+        }
+        false
+    }
+
     /// An assignment in a protected region can precede an abrupt exit.
     /// A catch or finally cannot assume this variable is still blank.
     pub(super) fn wrote(&mut self, index: usize, before: Assignment, at: Node<'_>) {
@@ -455,7 +470,14 @@ impl<'s> Body<'s, '_, '_> {
                     target.exit
                 });
             }
-            Transfer::Yield(destination) => self.code.goto(destination),
+            Transfer::Yield(destination) => {
+                // Gen.visitYield reloads the result after unwinding, on
+                // each surviving exit. Conversion zero is that shared load.
+                if self.control.expressions.last().at(at)?.prefix.is_some() {
+                    self.code.defer_conversion(0);
+                }
+                self.code.goto(destination);
+            }
             Transfer::Jump {
                 target,
                 is_continue,
@@ -625,7 +647,7 @@ impl<'s> Body<'s, '_, '_> {
         let destination = if target.prefix.is_some() {
             // Convert and save the result here, before leaving the try.
             // In particular, unboxing may throw into a surrounding catch.
-            self.code.defer_conversion(target.values.len());
+            self.code.defer_conversion(1 + target.values.len());
             target.values.push((ty, target.exit));
             target.exit
         } else if standalone {
@@ -716,7 +738,10 @@ impl<'s> Body<'s, '_, '_> {
         }
         let before = self.assigned();
         let locals = self.locals.len();
-        let selector_locals = self.next_slot > switch_slot;
+        // Lower.visitStringSwitch puts the hash switch and its two
+        // temporaries in a LetExpr outside the protected switch.
+        let result_slot = self.next_slot;
+        let selector_locals = result_slot > switch_slot;
         let empty = entries.is_empty();
         let falls = self.switch_entries(entries, expression, &before, exit)?;
         // Each case starts with the selector's state. Only variables with
@@ -730,7 +755,7 @@ impl<'s> Body<'s, '_, '_> {
             if falls {
                 return Err(error(at, "switch expression may complete without a value"));
             }
-            let ty = self.finish_switch_value(at, exit, outcomes, switch_slot)?;
+            let ty = self.finish_switch_value(at, exit, outcomes, result_slot)?;
             self.end_scopes(switch_slot);
             // Gen.handleSwitch leaves TreeInfo.endPos pending at the join.
             if replaced {
@@ -991,7 +1016,10 @@ impl<'s> Body<'s, '_, '_> {
                 self.code.emit(Op::Pop);
                 return Ok(());
             }
-            return self.string_dispatch(names, default, at);
+            let selector = self.temp(&Ty::string(), at)?;
+            let position = self.temp(&Ty::Int, at)?;
+            string_dispatch(&mut self.code, selector, position, names, default);
+            return Ok(());
         }
         if let Some(null) = cases.null {
             return self.nullable_dispatch(
@@ -1013,74 +1041,6 @@ impl<'s> Body<'s, '_, '_> {
             self.code
                 .switch(cases.integers.into_iter().collect(), default);
         }
-        Ok(())
-    }
-
-    /// Lower.visitStringSwitch maps the selector to a source label index,
-    /// then lets Gen emit the original switch with integer labels. Hash
-    /// buckets follow first use. Building the nested ifs from the inside
-    /// out tests colliding strings in reverse source order.
-    fn string_dispatch(
-        &mut self,
-        names: IndexMap<Vec<u16>, (i32, Label)>,
-        default: Label,
-        at: Node<'_>,
-    ) -> Result<()> {
-        let selector = self.temp(&Ty::string(), at)?;
-        let position = self.temp(&Ty::Int, at)?;
-        self.code.store(Kind::Ref, selector);
-        self.code.int(-1);
-        self.code.store(Kind::Int, position);
-        self.code.load(Kind::Ref, selector);
-        self.code
-            .invoke(Invoke::Virtual, "java/lang/String", "hashCode", "()I");
-        let mut groups = IndexMap::new();
-        let mut indices = Vec::with_capacity(names.len());
-        for (name, (index, target)) in names {
-            indices.push((index, target));
-            let hash = name.iter().fold(0_i32, |hash, &c| {
-                hash.wrapping_mul(31).wrapping_add(i32::from(c))
-            });
-            let (_, group) = groups
-                .entry(hash)
-                .or_insert_with(|| (self.code.label(), Vec::new()));
-            group.push((name, index));
-        }
-        let dispatch = self.code.label();
-        if groups.is_empty() {
-            self.code.emit(Op::Pop);
-        } else {
-            let keys = groups
-                .iter()
-                .map(|(&hash, (label, _))| (hash, *label))
-                .collect();
-            self.code.switch(keys, dispatch);
-        }
-        for (label, group) in groups.into_values() {
-            self.code.bind(label);
-            let mut group = group.into_iter().rev().peekable();
-            while let Some((name, index)) = group.next() {
-                let next = group.peek().map(|_| self.code.label());
-                self.code.load(Kind::Ref, selector);
-                self.code.constant(Constant::Utf16(name));
-                self.code.invoke(
-                    Invoke::Virtual,
-                    "java/lang/String",
-                    "equals",
-                    "(Ljava/lang/Object;)Z",
-                );
-                self.code.jump(Condition::Eq, next.unwrap_or(dispatch));
-                self.code.int(index);
-                self.code.store(Kind::Int, position);
-                self.code.goto(dispatch);
-                if let Some(label) = next {
-                    self.code.bind(label);
-                }
-            }
-        }
-        self.code.bind(dispatch);
-        self.code.load(Kind::Int, position);
-        self.code.switch(indices, default);
         Ok(())
     }
 
@@ -1266,23 +1226,24 @@ impl<'s> Body<'s, '_, '_> {
             if let Some(name) = crate::body::verification_type(&ty) {
                 self.code.reference_local(slot, name);
             }
+            let mut reload = Code::new();
+            reload.load(ty.kind(), slot);
+            let stores = value.values.into_iter().map(|(from, _)| {
+                let mut code = Code::new();
+                from.adapt(&ty, &mut code);
+                code.store(ty.kind(), slot);
+                code
+            });
             self.code
-                .insert_conversions(value.values.into_iter().map(|(from, _)| {
-                    let mut code = Code::new();
-                    from.adapt(&ty, &mut code);
-                    code.store(ty.kind(), slot);
-                    code
-                }));
-            self.code.bind(exit);
-            self.code.load(ty.kind(), slot);
+                .insert_conversions(std::iter::once(reload).chain(stores));
         } else {
             for (from, label) in value.values {
                 self.code.bind(label);
                 from.adapt(&ty, &mut self.code);
                 self.code.goto(exit);
             }
-            self.bind_result(exit, &ty);
         }
+        self.bind_result(exit, &ty);
         if let Some(prefix) = value.prefix {
             let fragment = std::mem::replace(&mut self.code, *prefix);
             let saved = self.code.spill_stack();
@@ -1606,12 +1567,8 @@ impl<'s> Body<'s, '_, '_> {
         }
         let handler = self.code.label();
         self.code.bind(handler);
-        self.next_slot = self
-            .code
-            .finalizer_segment(start, limit, &template)
-            .map_err(|_| error(at, "too many local variables"))?;
         let exception = self.temp(&Ty::Null, at)?;
-        self.code.store(Kind::Ref, exception);
+        self.code.store_exception(exception);
         if let Some(slot) = monitor {
             self.code.load(Kind::Ref, slot);
             self.code.emit(Op::MonitorExit);
@@ -1685,4 +1642,71 @@ impl<'s> Body<'s, '_, '_> {
         self.end_scopes(slot);
         Ok(normal)
     }
+}
+
+pub(super) fn string_hash(units: impl Iterator<Item = u16>) -> u32 {
+    units.fold(0_u32, |h, c| h.wrapping_mul(31).wrapping_add(u32::from(c)))
+}
+
+/// Lower.visitStringSwitch maps the selector to a source label index,
+/// then lets Gen emit the original switch with integer labels. Hash
+/// buckets follow first use. Building the nested ifs from the inside
+/// out tests colliding strings in reverse source order.
+pub(super) fn string_dispatch(
+    code: &mut Code,
+    selector: u16,
+    position: u16,
+    names: IndexMap<Vec<u16>, (i32, Label)>,
+    default: Label,
+) {
+    code.store(Kind::Ref, selector);
+    code.int(-1);
+    code.store(Kind::Int, position);
+    code.load(Kind::Ref, selector);
+    code.invoke(Invoke::Virtual, "java/lang/String", "hashCode", "()I");
+    let mut groups = IndexMap::new();
+    let mut indices = Vec::with_capacity(names.len());
+    for (name, (index, target)) in names {
+        indices.push((index, target));
+        let hash = string_hash(name.iter().copied()).cast_signed();
+        let (_, group) = groups
+            .entry(hash)
+            .or_insert_with(|| (code.label(), Vec::new()));
+        group.push((name, index));
+    }
+    let dispatch = code.label();
+    if groups.is_empty() {
+        code.emit(Op::Pop);
+    } else {
+        let keys = groups
+            .iter()
+            .map(|(&hash, (label, _))| (hash, *label))
+            .collect();
+        code.switch(keys, dispatch);
+    }
+    for (label, group) in groups.into_values() {
+        code.bind(label);
+        let mut group = group.into_iter().rev().peekable();
+        while let Some((name, index)) = group.next() {
+            let next = group.peek().map(|_| code.label());
+            code.load(Kind::Ref, selector);
+            code.constant(Constant::Utf16(name));
+            code.invoke(
+                Invoke::Virtual,
+                "java/lang/String",
+                "equals",
+                "(Ljava/lang/Object;)Z",
+            );
+            code.jump(Condition::Eq, next.unwrap_or(dispatch));
+            code.int(index);
+            code.store(Kind::Int, position);
+            code.goto(dispatch);
+            if let Some(label) = next {
+                code.bind(label);
+            }
+        }
+    }
+    code.bind(dispatch);
+    code.load(Kind::Int, position);
+    code.switch(indices, default);
 }

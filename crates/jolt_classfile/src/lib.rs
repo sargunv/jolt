@@ -164,7 +164,7 @@ struct FieldInfo {
 
 enum MethodOrder {
     Source,
-    Record { implicit: bool },
+    Record { implicit: bool, end: usize },
     Enum { end: usize },
 }
 
@@ -647,8 +647,11 @@ impl Class {
     /// Record constructors are entered before other methods. An implicit
     /// canonical constructor is generated first but entered after every
     /// source constructor.
-    pub fn order_record_constructors(&mut self, implicit: bool) {
-        self.method_order = MethodOrder::Record { implicit };
+    pub fn order_record_methods(&mut self, implicit: bool) {
+        self.method_order = MethodOrder::Record {
+            implicit,
+            end: self.methods.len(),
+        };
     }
 }
 
@@ -684,8 +687,11 @@ impl MethodOrder {
         }
         match self {
             Self::Enum { end } if end > 0 => prepared[..end].rotate_left(1),
-            Self::Record { implicit } => {
-                prepared.sort_by_key(|m| m.name != "<init>");
+            Self::Record { implicit, end } => {
+                // TypeEnter declares record members before TransTypes enters
+                // bridges. Lower appends their bodies after the bridges.
+                prepared[..end]
+                    .sort_by_key(|m| (m.name != "<init>", m.flags & access::BRIDGE != 0));
                 if implicit {
                     let count = prepared.partition_point(|m| m.name == "<init>");
                     if count > 1 {

@@ -110,7 +110,9 @@ pub(super) struct Symbols<'a> {
     /// Formal types of generic source classes, including the resolved erasure
     /// of dependent bounds such as U extends T where T extends Number.
     pub type_parameters: Table<'a, Vec<Ty>>,
-    pub generated: Vec<crate::ClassFile>,
+    pub generated: Vec<crate::declarations::Generated>,
+    /// `Attr.makeNullCheck` uses the context `TreeMaker` shared with Gen.
+    pub maker_position: jolt_syntax::TextSize,
     pub pruned_trees: HashMap<String, crate::constants::Pruned>,
     pub outer_cache: crate::outer_cache::OuterCache,
     pub local_types: crate::local::LocalTypes,
@@ -179,6 +181,7 @@ impl<'a> Symbols<'a> {
             local_types: crate::local::LocalTypes::default(),
             captures: crate::generics::Captures::default(),
             generated: Vec::new(),
+            maker_position: jolt_syntax::TextSize::default(),
             pruned_trees: HashMap::new(),
             outer_cache: crate::outer_cache::OuterCache::default(),
             source: Table::new(),
@@ -220,17 +223,33 @@ impl Symbols<'_> {
 
     /// Generated binary names do not enter the source scope of later
     /// top-level classes, even when those classes share the same worker.
-    pub(super) fn finish_nest(&mut self, files: &mut Vec<crate::ClassFile>) {
+    pub(super) fn finish_nest(
+        &mut self,
+        host: &crate::Declaration<'_>,
+        files: &mut Vec<crate::ClassFile>,
+    ) {
+        let mut generated = std::mem::take(&mut self.generated);
+        for file in generated.drain(..) {
+            if self.log.has_errors() {
+                break;
+            }
+            match file.write(host, self) {
+                Ok(file) => files.push(file),
+                Err(err) => self.log.at(host.unit.source, err),
+            }
+        }
+        // InnerClasses can refer to siblings emitted earlier in this nest.
+        for name in self.local_types.entries.keys() {
+            self.type_parameters.local.remove(name);
+            self.source.local.remove(name);
+            self.nests.local.remove(name);
+            self.local_scopes.remove(name);
+        }
+        self.generated = generated;
+        self.maker_position = jolt_syntax::TextSize::default();
         self.accessors = crate::inner::Accessors::default();
         self.captures = crate::generics::Captures::default();
         self.local_types = crate::local::LocalTypes::default();
-        for file in self.generated.drain(..) {
-            self.type_parameters.local.remove(&file.name);
-            self.source.local.remove(&file.name);
-            self.nests.local.remove(&file.name);
-            self.local_scopes.remove(&file.name);
-            files.push(file);
-        }
     }
 }
 

@@ -71,6 +71,9 @@ impl Utf8 {
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct Member {
+    // Resolve.findMethod creates a new symbol for each public Object
+    // method found on an interface. The identity follows its handle.
+    site: Option<u32>,
     tag: u8,
     owner: Name,
     name: Name,
@@ -82,9 +85,6 @@ enum Item {
     Utf8(Name),
     Named(u8, Name),
     Member(Member),
-    // Resolve.findMethod synthesizes a method symbol for each Object
-    // lookup on an interface. Its poolKey is the symbol itself.
-    SiteMember(Member, u32),
     Handle(u8, Member),
     NameAndType(Name, Name),
     Dynamic(u16, Name, Name),
@@ -223,7 +223,7 @@ impl Pool {
                 self.bytes.push(tag);
                 self.reference(Item::Utf8(name));
             }
-            Item::Member(member) | Item::SiteMember(member, _) => {
+            Item::Member(member) => {
                 self.bytes.push(member.tag);
                 self.reference(Item::Named(7, member.owner));
                 self.reference(Item::NameAndType(member.name, member.descriptor));
@@ -337,6 +337,7 @@ impl Pool {
 
     fn member_key(&mut self, tag: u8, owner: &str, name: &str, descriptor: &str) -> Member {
         Member {
+            site: None,
             tag,
             owner: self.name(owner),
             name: self.spelling(name),
@@ -352,11 +353,9 @@ impl Pool {
         descriptor: &str,
         site: Option<u32>,
     ) -> u16 {
-        let member = self.member_key(tag, owner, name, descriptor);
-        self.intern(match site {
-            Some(id) => Item::SiteMember(member, id),
-            None => Item::Member(member),
-        })
+        let mut member = self.member_key(tag, owner, name, descriptor);
+        member.site = site;
+        self.intern(Item::Member(member))
     }
 
     pub(super) fn name_and_type(&mut self, name: &str, descriptor: &str) -> u16 {
@@ -370,7 +369,8 @@ impl Pool {
             Invoke::StaticInterface | Invoke::SpecialInterface | Invoke::Interface => 11,
             _ => 10,
         };
-        let member = self.member_key(tag, &handle.owner, &handle.name, &handle.descriptor);
+        let mut member = self.member_key(tag, &handle.owner, &handle.name, &handle.descriptor);
+        member.site = handle.lookup_site;
         Item::Handle(handle.reference_kind(), member)
     }
 

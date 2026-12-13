@@ -96,6 +96,81 @@ fn hoisted_patterns(expr: j::Expression<'_>) -> impl Iterator<Item = j::TypePatt
     })
 }
 
+/// `Attr.visitIf` preserves a binding if exactly its own branch completes
+/// normally. For an else-if ladder, the false branch can complete if
+/// any later arm can. Only the last completing then-arm can preserve
+/// its true bindings. This records both facts in one left-to-right pass.
+#[derive(Default)]
+struct PreservedBindings {
+    when_false: Vec<u16>,
+    when_true: Vec<u16>,
+    before_last_then: usize,
+}
+
+impl PreservedBindings {
+    fn branch(&mut self, falls: bool, yes: &[Local<'_>], no: &[Local<'_>]) {
+        if falls {
+            self.before_last_then = self.when_false.len();
+            self.when_true.clear();
+            self.when_true.extend(yes.iter().map(|l| l.slot));
+        } else {
+            self.when_false.extend(no.iter().map(|l| l.slot));
+        }
+    }
+
+    /// `TransPatterns.visitBlock` prepends the preserved declarations
+    /// outside the synthetic block for the other bindings. An inner
+    /// if's slot can outlive its name. Keep the declaration order
+    /// within both groups and leave record component slots alone.
+    fn prepend(
+        mut self,
+        reserved: std::ops::Range<u16>,
+        else_falls: bool,
+        code: &mut Code,
+        visible: &mut [Local<'_>],
+    ) -> u16 {
+        if !else_falls {
+            self.when_false.truncate(self.before_last_then);
+            self.when_false.extend(self.when_true);
+        }
+        if reserved.is_empty() || (self.when_false.is_empty() && visible.is_empty()) {
+            return reserved.start;
+        }
+        // Mark the preserved slots, then assign the two contiguous
+        // ranges in declaration order. Each reserved pattern is a reference.
+        let mut order = vec![0; reserved.len()];
+        for slot in self
+            .when_false
+            .into_iter()
+            .chain(visible.iter().map(|l| l.slot))
+        {
+            if reserved.contains(&slot) {
+                order[usize::from(slot - reserved.start)] = 1;
+            }
+        }
+        let mut kept = reserved.start;
+        let mut temporary = kept + order.iter().sum::<u16>();
+        for slot in &mut order {
+            let next = if *slot == 1 {
+                &mut kept
+            } else {
+                &mut temporary
+            };
+            *slot = *next;
+            *next += 1;
+        }
+        if order.iter().copied().ne(reserved.clone()) {
+            code.remap_locals(reserved.start, &order);
+            for local in visible {
+                if reserved.contains(&local.slot) {
+                    local.slot = order[usize::from(local.slot - reserved.start)];
+                }
+            }
+        }
+        kept
+    }
+}
+
 /// JLS §16. Reads require assignment on every incoming path. A final
 /// variable can be written only when no incoming path has assigned it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -147,6 +222,7 @@ pub(super) enum ConditionalContext<'a> {
 /// a different erased type from its source type, e.g. `List<String>.get`.
 pub(super) enum PatternValue {
     Slot(u16),
+    Captured(usize),
     Stack(Option<Ty>),
 }
 
@@ -1192,7 +1268,20 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
     /// ladder therefore reserve storage before the first arm's locals.
     fn reserve_if_bindings(&mut self, mut branch: j::IfStatement<'s>) -> Result<()> {
         if !matches!(branch.else_branch(), Some(j::Statement::IfStatement(_))) {
-            return Ok(());
+            // A single short-circuit condition can contain a mix of
+            // preserved bindings and bindings local to a subexpression.
+            let mut guard = branch.condition().at(branch.syntax())?;
+            let op = loop {
+                guard = match guard {
+                    j::Expression::ParenthesizedExpression(p) => p.expression().at(p.syntax())?,
+                    j::Expression::UnaryExpression(u) => u.operand().at(u.syntax())?,
+                    j::Expression::BinaryExpression(b) => break b.operator().at(b.syntax())?,
+                    _ => return Ok(()),
+                };
+            };
+            if !matches!(j::lexical_text(op).as_ref(), "&&" | "||") {
+                return Ok(());
+            }
         }
         loop {
             for pattern in hoisted_patterns(branch.condition().at(branch.syntax())?) {
@@ -1209,18 +1298,39 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         }
     }
 
-    fn if_statement(&mut self, mut i: j::IfStatement<'s>) -> Result<bool> {
-        // Like the parser, walk an arbitrarily long else-if ladder without
-        // recursion. Every arm that completes flows to the same join.
+    fn if_statement(&mut self, i: j::IfStatement<'s>) -> Result<bool> {
         let first_slot = self.next_slot;
         self.reserve_if_bindings(i)?;
+        let reserved = first_slot..self.next_slot;
+        if reserved.len() < 2 {
+            return self.if_ladder(i, reserved);
+        }
+        // Only the ladder can refer to these slots. Reorder them once
+        // the completion of every arm is known, before appending it.
+        let region = self.code.region();
+        let parent = std::mem::replace(&mut self.code, region);
+        let result = self.if_ladder(i, reserved);
+        let ladder = std::mem::replace(&mut self.code, parent);
+        self.code.append(ladder);
+        result
+    }
+
+    fn if_ladder(
+        &mut self,
+        mut i: j::IfStatement<'s>,
+        reserved: std::ops::Range<u16>,
+    ) -> Result<bool> {
+        // Like the parser, walk an arbitrarily long else-if ladder without
+        // recursion. Every arm that completes flows to the same join.
+        let statement = i.syntax();
+        let mut preserved = PreservedBindings::default();
         let base = self.locals.len();
         let end = self.code.label();
         let mut joined = None;
         let mut bindings = Vec::new();
         let mut scope = base;
         let mut first = true;
-        let mut initialized = true;
+        let initialized;
         let enclosing = self.symbols.outer_cache.pruned;
         let falls = loop {
             let at = i.syntax();
@@ -1240,6 +1350,9 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
             })?;
             if choice == Some(true) {
                 self.symbols.outer_cache.pruned = true;
+            }
+            if !first && !reserved.is_empty() {
+                preserved.branch(yes, &self.locals[start..], &negative.bindings);
             }
             if yes {
                 // Only the outer if's patterns can escape, and only when
@@ -1273,7 +1386,13 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                     initialized = self.locals.len() > base;
                     break self.statement(other)?;
                 }
-                None => break true,
+                None => {
+                    // Without an else, Code.endScope sees the ranges left
+                    // open by the then arm. A binding introduced only on
+                    // the false edge has no open range there.
+                    initialized = !bindings.is_empty() || self.locals.len() == base;
+                    break true;
+                }
             }
         };
         self.symbols.outer_cache.pruned = enclosing;
@@ -1285,13 +1404,16 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 self.locals.extend(bindings);
             }
         }
+        if self.locals.len() > base && self.control.breaks_enclosing_label(statement) {
+            self.locals.truncate(base);
+        }
+        let limit = preserved.prepend(reserved, falls, &mut self.code, &mut self.locals[base..]);
         // TransPatterns.visitIf wraps non-escaping bindings in a block.
         // Retire its slots only after both branches have completed.
         let limit = self.locals[base..]
             .iter()
             .map(|l| l.slot + 1 + u16::from(l.ty.wide()))
-            .max()
-            .unwrap_or(first_slot);
+            .fold(limit, u16::max);
         self.end_scope_ranges(limit, initialized);
         Ok(falls || joined.is_some())
     }
@@ -1415,15 +1537,23 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         self.code.bind(next);
         let cond = stmt.condition().at(at)?;
         let repeats = falls || state.continues.is_some();
-        if !repeats {
+        let normal = if repeats {
+            self.line_at(stmt.open_paren().at(at)?.text_range().start());
+            let constant = self.constant_boolean(cond)?;
+            let edge = self.condition(cond, true, top)?;
+            self.end_loop(Some(&edge.assigned), at)?;
+            constant != Some(true)
+        } else {
+            // Gen.genLoop emits no condition after an abrupt body with
+            // no continue edge. Attr and Flow still check the expression.
             self.impossible();
-        }
-        self.line_at(stmt.open_paren().at(at)?.text_range().start());
-        let constant = self.constant_boolean(cond)?;
-        let edge = self.condition(cond, true, top)?;
-        self.end_loop(repeats.then_some(&edge.assigned[..]), at)?;
+            let slots = self.next_slot;
+            self.code_fragment(|body| body.condition(cond, true, top))?;
+            self.next_slot = slots;
+            self.end_loop(None, at)?;
+            false
+        };
         self.code.bind(exit);
-        let normal = constant != Some(true) && repeats;
         if let Some(breaks) = state.breaks {
             self.locals.truncate(base);
             self.merge_assignments(&breaks, normal);
@@ -1980,7 +2110,7 @@ impl<'s> Body<'s, '_, '_> {
     /// synthetic local declarations at the outer binary operator. An if
     /// condition hoists them to the statement instead. Negation and
     /// parentheses do not introduce a context of their own.
-    fn binding_line(&mut self, mut expr: j::Expression<'s>) -> Result<()> {
+    fn prepare_boolean_bindings(&mut self, mut expr: j::Expression<'s>) -> Result<()> {
         loop {
             expr = crate::operators::unparenthesized(expr)?;
             match expr {
@@ -1992,8 +2122,20 @@ impl<'s> Body<'s, '_, '_> {
                     break;
                 }
                 j::Expression::BinaryExpression(_) => {
-                    if hoisted_patterns(expr).next().is_some() {
+                    let patterns: Vec<_> = hoisted_patterns(expr).collect();
+                    if !patterns.is_empty() {
                         self.expression_line(expr);
+                    }
+                    // BasicBindingContext.decorateExpression wraps each
+                    // declaration around the previous LetExpr.
+                    for pattern in patterns.into_iter().rev() {
+                        let node = pattern.syntax();
+                        if self.class.unit.text(pattern.name().at(node)?) != "_"
+                            && !self.pattern_slots.contains_key(&node.id())
+                        {
+                            let slot = self.temp(&Ty::Null, node)?;
+                            self.pattern_slots.insert(node.id(), slot);
+                        }
                     }
                     break;
                 }
@@ -2004,8 +2146,8 @@ impl<'s> Body<'s, '_, '_> {
     }
 
     pub(super) fn boolean_value(&mut self, expr: j::Expression<'s>) -> Result<Ty> {
-        self.binding_line(expr)?;
         let first_slot = self.next_slot;
+        self.prepare_boolean_bindings(expr)?;
         let base = self.locals.len();
         let no = self.code.label();
         let done = self.code.label();
@@ -2172,13 +2314,24 @@ impl<'s> Body<'s, '_, '_> {
         let at = c.syntax();
         let mut negative = self.condition(c.condition().at(at)?, false, otherwise)?;
         let test = self.prune_choice(&mut negative, at, yes.syntax(), Some(no.syntax()));
+        // Gen.genCond always branches on false for the first arm of
+        // a surviving conditional. Its true edge is an unconditional
+        // jump. Only the second arm inherits the requested jump sense.
+        let reverse = sense && test.is_none();
+        let scope = self.locals.len();
         let mut taken = self.with_pruned_arm(test == Some(false), |body| {
-            body.condition(yes, sense, target)
+            body.condition(yes, sense && !reverse, if reverse { done } else { target })
         })?;
+        if reverse {
+            taken.bindings = self.locals.split_off(scope);
+        }
         self.locals.truncate(base);
-        let fallthrough = self.assigned();
+        let mut fallthrough = self.assigned();
         taken.assigned.truncate(fallthrough.len());
-        self.code.goto(done);
+        if reverse {
+            std::mem::swap(&mut taken.assigned, &mut fallthrough);
+        }
+        self.code.goto(if reverse { target } else { done });
         self.code.bind(otherwise);
         self.follow(negative);
         let mut alternative =
@@ -2316,17 +2469,24 @@ impl<'s> Body<'s, '_, '_> {
     fn pattern_value(&mut self, test: j::InstanceofExpression<'s>) -> Result<(Ty, PatternValue)> {
         let expr = crate::operators::unparenthesized(test.expression().at(test.syntax())?)?;
         let at = expr.syntax();
-        if let j::Expression::NameExpression(n) = expr
-            && let name = self.class.unit.text(n.identifier().at(at)?)
-            && let Some(i) = self.locals.iter().rposition(|l| l.name == name)
-            // A constant variable has no JVM slot to reuse.
-            && self.locals[i].constant.is_none()
-        {
-            let slot = self.read_local(i, at)?;
-            return Ok((
-                self.locals[i].ty.clone().read_type(),
-                PatternValue::Slot(slot),
-            ));
+        if let j::Expression::NameExpression(n) = expr {
+            let name = self.class.unit.text(n.identifier().at(at)?);
+            if let Some(i) = self.locals.iter().rposition(|l| l.name == name) {
+                if self.locals[i].constant.is_none() {
+                    let slot = self.read_local(i, at)?;
+                    return Ok((
+                        self.locals[i].ty.clone().read_type(),
+                        PatternValue::Slot(slot),
+                    ));
+                }
+            } else if let Some(i) = self.class.lexical_capture(name) {
+                // TransPatterns runs before Lower rewrites the local as
+                // a synthetic field. Its value is still stable across reads.
+                return Ok((
+                    self.class.captures[i].ty.clone().read_type(),
+                    PatternValue::Captured(i),
+                ));
+            }
         }
         // TransPatterns.visitTypeTest puts the synthetic operand
         // temporary at the instanceof keyword. Locals need no temporary.
@@ -2338,6 +2498,9 @@ impl<'s> Body<'s, '_, '_> {
     fn pattern_slot(&mut self, value: &PatternValue, source: &Ty, at: Node<'_>) -> Result<u16> {
         if let PatternValue::Slot(slot) = value {
             return Ok(*slot);
+        }
+        if let PatternValue::Captured(i) = value {
+            self.read_capture(*i, at)?;
         }
         let slot = self.temp(source, at)?;
         self.code.store(Kind::Ref, slot);
@@ -2409,8 +2572,14 @@ impl<'s> Body<'s, '_, '_> {
         let binding = (id != "_")
             .then(|| self.declare(id, ty.clone(), is_final, true, at))
             .transpose()?;
-        let temp = self.pattern_slot(value, source, at)?;
-        self.code.load(Kind::Ref, temp);
+        let temp = if let PatternValue::Captured(i) = value {
+            self.read_capture(*i, at)?;
+            None
+        } else {
+            let slot = self.pattern_slot(value, source, at)?;
+            self.code.load(Kind::Ref, slot);
+            Some(slot)
+        };
         self.code.instance_of(&name);
         self.code.jump(Condition::Eq, miss);
         if let Some(slot) = binding {
@@ -2423,7 +2592,11 @@ impl<'s> Body<'s, '_, '_> {
             {
                 self.line(at);
             }
-            self.code.load(Kind::Ref, temp);
+            if let PatternValue::Captured(i) = value {
+                self.load_capture(*i, at)?;
+            } else {
+                self.code.load(Kind::Ref, temp.at(at)?);
+            }
             // TransPatterns.convert compares erased types. A generic call
             // returning String at the source can still require checkcast.
             let erased = match value {
@@ -2437,7 +2610,7 @@ impl<'s> Body<'s, '_, '_> {
         }
         // Gen.genCond closes the operand's let-expression on both edges.
         if matches!(value, PatternValue::Stack(_)) {
-            self.end_scopes(temp);
+            self.end_scopes(temp.at(at)?);
         }
         Ok(ty)
     }
@@ -2483,6 +2656,38 @@ pub(super) fn assertion_flag(out: &mut jolt_classfile::Class, host: &str, holder
     code
 }
 
+/// Gen.normalizeMethod wraps the implicit super call in a block.
+/// The last statement's position becomes the generated return position.
+#[derive(Clone, Copy)]
+pub(super) enum ConstructorReturn {
+    Explicit,
+    Unpositioned,
+    At(jolt_syntax::TextSize),
+    Maker,
+}
+
+impl ConstructorReturn {
+    pub(super) fn emit(
+        self,
+        out: &mut jolt_classfile::Class,
+        lexical: &crate::declarations::Lexical,
+        maker: jolt_syntax::TextSize,
+    ) {
+        let pos = match self {
+            Self::Explicit => return,
+            Self::Unpositioned => None,
+            Self::At(pos) => Some(pos),
+            Self::Maker => Some(maker),
+        };
+        if let Some(code) = out.constructor_bodies().next() {
+            if let Some(line) = pos.and_then(|p| lexical.line(p)) {
+                code.line(line);
+            }
+            code.return_value(Kind::Void);
+        }
+    }
+}
+
 impl Declaration<'_> {
     // Anonymous declarations start at the body brace or enum constant
     // name. A named class starts at its first modifier or keyword.
@@ -2514,32 +2719,26 @@ impl Declaration<'_> {
 
     /// Gen.normalizeDefs uses the completed field list, including the
     /// assertion flag from a method declared after the constructor.
-    pub(super) fn finish_generated_constructor(&self, code: &mut Code) {
-        if let Some(end) = self.generated_constructor_end()
-            && let Some(line) = self.unit.lexical.line(end)
-        {
-            code.line(line);
+    pub(super) fn constructor_return(&self) -> ConstructorReturn {
+        if !self.methods.iter().any(|m| m.body.generated_constructor()) {
+            return ConstructorReturn::Explicit;
         }
-        code.return_value(Kind::Void);
-    }
-
-    fn generated_constructor_end(&self) -> Option<jolt_syntax::TextSize> {
         // Lower already wrapped super() in a block for the outer
         // instance or captured locals. Gen.normalizeMethod inserts
         // assignments inside it, leaving its position unchanged.
         if self.is_inner || self.captures.iter().any(|c| c.constant.is_none()) {
-            return Some(self.generated_constructor_position());
+            return ConstructorReturn::At(self.generated_constructor_position());
         }
         // TreeMaker is positioned at the last field assignment
-        // created by normalizeDefs, or at zero if it made none.
+        // created by normalizeDefs, if any.
         // Lower prepends the enum values array and assertion flag
         // before the ordinary fields.
         let mut pos = if j::EnumDeclaration::cast(self.header.node).is_some()
             || self.assertions.get().is_some()
         {
-            self.class_start()
+            Some(self.class_start())
         } else {
-            jolt_syntax::TextSize::default()
+            None
         };
         let mut instance = false;
         for init in &self.initializers {
@@ -2549,14 +2748,18 @@ impl Declaration<'_> {
                     is_static,
                     ..
                 } => {
-                    pos = *position;
+                    pos = Some(*position);
                     *is_static
                 }
                 Initializer::Block(_, is_static) => *is_static,
             };
             instance |= !is_static;
         }
-        instance.then_some(pos)
+        if instance {
+            pos.map_or(ConstructorReturn::Maker, ConstructorReturn::At)
+        } else {
+            ConstructorReturn::Unpositioned
+        }
     }
 
     pub(super) fn emit_initializer(

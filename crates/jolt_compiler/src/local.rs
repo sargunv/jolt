@@ -44,7 +44,7 @@ use std::{collections::HashMap, sync::Arc};
 
 #[derive(Default)]
 pub(super) struct LocalTypes {
-    entries: HashMap<String, LocalClass>,
+    pub(super) entries: HashMap<String, LocalClass>,
     scopes: HashMap<String, HashMap<NodeId, Binding>>,
     /// Body and record component scopes with potential inherited types.
     inherited: HashMap<NodeId, String>,
@@ -229,7 +229,7 @@ impl<'s> Body<'s, '_, '_> {
             lowered.push(decl.lower(self.symbols)?);
         }
         for class in lowered {
-            let file = class.finish(self.symbols)?;
+            let file = class.local(self.symbols)?;
             self.symbols.generated.push(file);
         }
         Ok(())

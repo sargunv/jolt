@@ -267,6 +267,33 @@ impl FunctionalTargets {
 }
 
 impl Symbols<'_> {
+    /// Equality constraints on an invocation result are fixed before
+    /// solving lower bounds. A direct return T adds an upper bound only.
+    pub(crate) fn functional_formals(
+        sig: &str,
+        target: Option<&Ty>,
+        equalities: &mut HashMap<String, Ty>,
+    ) -> Option<Vec<Ty>> {
+        let mut reader = Signature::new(sig);
+        let vars = reader.declarations()?;
+        if !reader.eat('(') {
+            return None;
+        }
+        reader.open_variables(&vars, |_| true);
+        let params = reader.inputs(ReadMode::Infer)?;
+        if let Some(target @ Ty::Applied(..)) = target
+            && reader.rest.starts_with('L')
+        {
+            let mut result = Signature::new(reader.rest);
+            result.mode = ReadMode::Target(Vec::new());
+            result.read(Some(target), 0)?;
+            for (name, ty) in result.bindings {
+                equalities.insert(format!("#inv:{name}"), ty);
+            }
+        }
+        Some(params)
+    }
+
     /// A method type variable with only Object as an upper bound
     /// can take any reference target during applicability checking.
     pub(crate) fn free_result(sig: &str) -> bool {
@@ -438,9 +465,6 @@ impl Symbols<'_> {
             let consumed = shared(var) && self.consumes_result(&mut reader, nested_result, at)?;
             let variable = format!("T{var};");
             let unique = operands.matches(&variable).nth(1).is_none();
-            let direct = site.functional == FunctionalOperand::Reference
-                && later.starts_with(&variable)
-                && operands.matches(&variable).nth(2).is_none();
             let provisional = match bindings.get(var) {
                 Some(ty) if unique => ty.clone(),
                 Some(ty @ Ty::Applied(..)) if consumed => ty.clone(),
@@ -456,7 +480,7 @@ impl Symbols<'_> {
             return Ok(Some(OpenResult {
                 index,
                 provisional: Ty::Extends(Box::new(provisional)),
-                instantiate: consumed || unique || direct,
+                instantiate: consumed || unique,
             }));
         }
         // An invariant nested result may fix its own implicit input.

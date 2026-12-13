@@ -29,6 +29,7 @@
 //! Resolve all functional operands together, without speculative lowering.
 //! In particular a probe must never capture a variable, emit an anonymous
 //! class, or evaluate a receiver a second time.
+mod lower;
 mod shape;
 mod specificity;
 
@@ -241,7 +242,7 @@ impl<'s> Body<'s, '_, '_> {
         expressions: &[j::Expression<'s>],
         first: usize,
         at: Node<'_>,
-    ) -> Result<FunctionalSelection> {
+    ) -> Result<Choice> {
         if let Some(sig) = &choice.generic {
             let mut lower = HashMap::new();
             for (i, (ty, &expr)) in choice.params.iter_mut().zip(expressions).enumerate() {
@@ -306,7 +307,7 @@ impl<'s> Body<'s, '_, '_> {
                 self.later_inputs(&mut choice, expressions, lower, at)?;
             }
         }
-        Ok(choice.select())
+        Ok(choice)
     }
 
     /// Resolve input variables in source order (§18.5.2.2). A variable
@@ -365,12 +366,14 @@ impl<'s> Body<'s, '_, '_> {
             at,
         )?;
         if choices.potential.len() == 1 {
-            let mut selected = self.unique_target(
+            let mut choice = self.unique_target(
                 choices.potential.pop().at(at)?,
                 expressions,
                 prior.len(),
                 at,
             )?;
+            self.shared_results(&mut choice, expressions, prior, &[], site.target, at)?;
+            let mut selected = choice.select();
             selected.wrong_arity = choices.wrong_arity;
             return Ok(selected);
         }
@@ -382,7 +385,7 @@ impl<'s> Body<'s, '_, '_> {
                 self.argument_shape(expr, &[])?
             });
         }
-        let choice = self.symbols.select_functional(
+        let mut choice = self.symbols.select_functional(
             name,
             choices,
             &shapes,
@@ -394,6 +397,7 @@ impl<'s> Body<'s, '_, '_> {
             }),
             at,
         )?;
+        self.shared_results(&mut choice, expressions, prior, &shapes, site.target, at)?;
         Ok(choice.select())
     }
 }

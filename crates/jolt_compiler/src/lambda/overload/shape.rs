@@ -80,6 +80,34 @@ pub(super) struct Prototype {
 }
 
 impl Shape {
+    /// Only standalone result expressions contribute lower bounds here.
+    /// An overloaded reference can still have a single known result,
+    /// as for the accessible constructors of a non-generic class.
+    pub(super) fn result_bounds(&self, arity: usize, lower: &mut Vec<Ty>) -> Option<()> {
+        match self {
+            Self::Reference(methods) => {
+                let mut matching = methods.iter().filter(|m| {
+                    m.params.len() == arity || m.varargs && arity + 1 >= m.params.len()
+                });
+                let first = &matching.next()?.result;
+                if matching.any(|m| &m.result != first) {
+                    return None;
+                }
+                lower.push(first.clone());
+            }
+            Self::Lambda { returns, .. } => {
+                for result in returns {
+                    let Self::Argument(Some(ty)) = result else {
+                        return None;
+                    };
+                    lower.push(ty.clone());
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
     // Non-pertinence propagates through results of explicit lambdas as
     // well as through conditional and switch operands (§15.12.2.2).
     fn pertinent(&self) -> bool {
@@ -421,7 +449,7 @@ impl<'s> Body<'s, '_, '_> {
         self.symbols.explicit_target(target, &params, at)
     }
 
-    fn lambda_bindings(
+    pub(super) fn lambda_bindings(
         &mut self,
         l: j::LambdaExpression<'s>,
     ) -> Result<Vec<(&'s str, Option<Ty>)>> {

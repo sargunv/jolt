@@ -63,6 +63,9 @@ pub enum Invoke {
 /// Direct JVM implementation handle for a bootstrap method argument.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct MethodHandle {
+    /// Identity of the method synthesized by an interface lookup of
+    /// a public Object method (Resolve.findMethod).
+    pub lookup_site: Option<u32>,
     pub kind: Invoke,
     pub owner: String,
     pub name: String,
@@ -321,6 +324,18 @@ enum Insn {
     Return(Kind),
 }
 
+impl Insn {
+    fn local_slot(&mut self) -> Option<&mut u16> {
+        match self {
+            Self::Load(_, slot)
+            | Self::Store(_, slot)
+            | Self::Increment(slot, _)
+            | Self::Unwind { first: slot, .. } => Some(slot),
+            _ => None,
+        }
+    }
+}
+
 /// Most jumps wait on a chain until the target statement completes.
 /// Gen.genLoop resolves the back edge immediately against the loop header.
 #[derive(Clone, Copy, Debug)]
@@ -366,6 +381,8 @@ struct Catch {
 #[derive(Clone, Debug)]
 enum FrameHint {
     Entry(usize),
+    /// Code.newRegSegment at the catch-all's exception store.
+    Segment(usize),
     Local(usize, u16, String),
     Operand(usize, String),
     LocalEnd(usize, u16),
@@ -376,6 +393,7 @@ impl FrameHint {
         match self {
             Self::Local(pc, ..)
             | Self::Entry(pc)
+            | Self::Segment(pc)
             | Self::Operand(pc, _)
             | Self::LocalEnd(pc, _) => pc,
         }
@@ -394,6 +412,7 @@ pub struct Code {
     catches: Vec<Catch>,
     hints: Vec<FrameHint>,
     invalid: bool,
+    has_spills: bool,
     switch_bytes: usize,
     max_locals: u16,
 }
@@ -476,6 +495,7 @@ impl Code {
         }
         self.reserve_locals(other.max_locals);
         self.invalid |= other.invalid;
+        self.has_spills |= other.has_spills;
         self.switch_bytes += other.switch_bytes;
         let destination = self.label_base + self.labels.len();
         if destination != other.label_base {
@@ -729,8 +749,7 @@ impl Code {
         self.bind(start);
         self.insns.push(Insn::Spill);
         // The number of stores and loads is unknown until frame analysis.
-        // Use wide branches in methods containing these variable-size pairs.
-        self.switch_bytes += 32768;
+        self.has_spills = true;
         start
     }
 
@@ -795,6 +814,19 @@ impl Code {
         Ok(())
     }
 
+    /// Reorder a contiguous group of single-slot locals in a region
+    /// before appending it. Each index in the permutation gives the
+    /// destination of the corresponding slot starting at `first`.
+    pub fn remap_locals(&mut self, first: u16, permutation: &[u16]) {
+        for slot in self.local_slots() {
+            if let Some(index) = slot.checked_sub(first)
+                && let Some(&new) = permutation.get(usize::from(index))
+            {
+                *slot = new;
+            }
+        }
+    }
+
     /// Turn an instance body into a static body when no instruction needs
     /// its receiver. Relocate local references before computing frames.
     #[must_use]
@@ -810,18 +842,16 @@ impl Code {
     }
 
     fn local_slots(&mut self) -> impl Iterator<Item = &mut u16> {
-        let insns = self.insns.iter_mut().filter_map(|i| match i {
-            Insn::Load(_, slot)
-            | Insn::Store(_, slot)
-            | Insn::Increment(slot, _)
-            | Insn::Unwind { first: slot, .. } => Some(slot),
-            _ => None,
-        });
+        let insns = self.insns.iter_mut().filter_map(Insn::local_slot);
         let frames = self.hints.iter_mut().filter_map(|r| match r {
             FrameHint::Local(_, slot, _) | FrameHint::LocalEnd(_, slot) => Some(slot),
-            FrameHint::Entry(_) | FrameHint::Operand(_, _) => None,
+            FrameHint::Entry(_) | FrameHint::Segment(_) | FrameHint::Operand(_, _) => None,
         });
-        let annotations = self.sites.iter_mut().flat_map(|s| s.local_slots());
+        let annotations = self
+            .sites
+            .iter_mut()
+            .flat_map(|s| s.local_slots())
+            .map(|(_, slot)| slot);
         insns.chain(frames).chain(annotations)
     }
 

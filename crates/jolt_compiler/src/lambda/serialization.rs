@@ -28,41 +28,43 @@
 //! A serializable call site has two entry points. Both must bootstrap the
 //! same factory, but deserialization must first check the linkage
 //! against the sites that actually occur in the capturing class.
-use super::{Functional, Names};
-use crate::{Node, Required, Result, body::Body, types::Ty, unsupported};
+use super::{Capture, Captured, Functional, Names};
+use crate::{Node, Required, Result, body::Body, control::string_hash, types::Ty, unsupported};
+use indexmap::IndexMap;
 use jolt_classfile::{
     Bootstrap, BootstrapArg as Arg, Class, Code, Condition, Invoke, Kind, Label, MethodHandle, Op,
     access,
 };
-use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
+use jolt_java_syntax as j;
+use jolt_syntax::AstNode;
+use std::collections::{HashMap, HashSet};
 
 const SERIALIZED: &str = "java/lang/invoke/SerializedLambda";
 const DESERIALIZE: &str = "$deserializeLambda$";
 
-/// All the fields in `SerializedLambda` that distinguish sites in one class.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+/// The implementation and target descriptors supplied to the metafactory.
+#[derive(Clone)]
 struct Site {
     implementation: MethodHandle,
     interface: String,
     name: String,
     erased: String,
     instantiated: String,
-    count: i32,
 }
 
-/// These fields aren't saved in the stream. They must be unambiguous.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 struct Factory {
     descriptor: String,
     captures: Vec<Ty>,
+    constant_receiver: Option<jolt_classfile::Constant>,
     options: Vec<Arg>,
 }
 
 pub(super) struct Serialization {
-    owner: String,
-    sites: BTreeMap<Site, Factory>,
+    line: Option<u16>,
+    sites: IndexMap<String, Vec<(Site, Factory)>>,
     reserved: HashSet<String>,
-    serials: HashMap<u64, usize>,
+    serials: HashMap<String, usize>,
 }
 
 impl Body<'_, '_, '_> {
@@ -80,37 +82,71 @@ impl Body<'_, '_, '_> {
             {
                 return Err(unsupported(at, "conflicting $deserializeLambda$ method"));
             }
-            if m.member.name.starts_with("lambda$serial$") {
+            if m.member.name.starts_with("lambda$") {
                 reserved.insert(m.member.name.clone());
             }
         }
         Ok(state.insert(Box::new(Serialization {
-            owner: self.class.name.clone(),
-            sites: BTreeMap::new(),
+            line: u16::try_from(
+                self.class
+                    .unit
+                    .lexical
+                    .lines
+                    .line_col(self.class.header.node.text_range().start())
+                    .line
+                    + 1,
+            )
+            .ok(),
+            sites: IndexMap::new(),
             reserved,
             serials: HashMap::new(),
         })))
     }
 
-    pub(super) fn serialized_name(&mut self, at: Node<'_>) -> Result<String> {
-        // FNV-1a over the enclosing signature and expression tokens, ignoring
-        // trivia. Only identical expressions or hash collisions need a
-        // source-order suffix within the class.
-        let method = &self.method.member;
-        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-        for part in [method.name.as_str(), &method.descriptor]
-            .into_iter()
-            .chain(at.tokens().map(jolt_syntax::SyntaxToken::text))
+    /// LambdaToMethod.serializedLambdaDisambiguation hashes the owner
+    /// signature, descriptor declaration, pending variable and ordered
+    /// captures using String.hashCode (UTF-16 code units).
+    pub(super) fn serialized_name(
+        &mut self,
+        at: Node<'_>,
+        descriptor_owner: &str,
+        captures: &[Captured<'_>],
+        receiver: Option<&Ty>,
+    ) -> Result<String> {
+        let names = self.lambdas.names.as_deref().at(at)?;
+        let mut key = names.owner_descriptor.clone();
+        key.push(':');
+        key.push_str(&descriptor_owner.replace('/', "."));
+        key.push(' ');
+        if let Some(name) = std::iter::successors(at.parent(), |n| n.parent())
+            .take_while(|n| n.id() != self.class.header.node.id())
+            .find_map(|node| j::VariableDeclarator::cast(node)?.name())
         {
-            for byte in part.bytes().chain([0xff]) {
-                hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
-            }
+            key.push_str(&j::lexical_text(name));
+            key.push('=');
         }
+        for capture in captures {
+            key.push_str(&capture.ty.descriptor());
+            key.push(' ');
+            key.push_str(match capture.source {
+                Capture::Local(_) => capture.name,
+                Capture::Enclosing(i) => &self.class.captures[i].field,
+            });
+            key.push(',');
+        }
+        if let Some(ty) = receiver {
+            // TransTypes.MemberReferenceToLambda saves an eager receiver as rec$.
+            key.push_str(&ty.descriptor());
+            key.push_str(" rec$,");
+        }
+        let owner = &names.owner;
+        let hash = string_hash(key.encode_utf16());
+        let prefix = format!("lambda${owner}${hash:x}$");
         let serial = self.serialization(at)?;
-        let index = serial.serials.entry(hash).or_default();
+        let index = serial.serials.entry(prefix.clone()).or_default();
         loop {
             *index += 1;
-            let name = format!("lambda$serial${hash:x}${index}");
+            let name = format!("{prefix}{index}");
             if !serial.reserved.contains(&name) {
                 return Ok(name);
             }
@@ -124,6 +160,7 @@ impl Functional {
         body: &mut Body<'_, '_, '_>,
         at: Node<'_>,
         captures: &str,
+        constant_receiver: Option<jolt_classfile::Constant>,
         generated: bool,
         implementation: MethodHandle,
     ) -> Result<()> {
@@ -140,24 +177,21 @@ impl Functional {
             name: self.method.name,
             erased: self.method.descriptor,
             instantiated: format!("({parameters}){}", self.result.descriptor()),
-            count: i32::try_from(captures.len())
-                .map_err(|_| unsupported(at, "too many captures"))?,
         };
         let factory = Factory {
             descriptor,
             captures,
+            constant_receiver,
             options: options(self.serializable, self.markers, self.bridges, at)?,
         };
         if self.serializable {
-            match body.serialization(at)?.sites.entry(site.clone()) {
-                Entry::Vacant(entry) => {
-                    entry.insert(factory.clone());
-                }
-                Entry::Occupied(entry) if *entry.get() != factory => {
-                    return Err(unsupported(at, "ambiguous serialized method reference"));
-                }
-                Entry::Occupied(_) => {}
-            }
+            // LambdaToMethod appends a test per source site, even when
+            // multiple sites have the same erased linkage.
+            body.serialization(at)?
+                .sites
+                .entry(site.implementation.name.clone())
+                .or_default()
+                .push((site.clone(), factory.clone()));
         }
         let ordinary = if generated && !self.serializable {
             Some((body.lambdas.names.as_deref_mut().at(at)?, at))
@@ -183,12 +217,12 @@ fn options(
     if !markers.is_empty() {
         flags |= MARKERS;
     }
-    if !bridges.is_empty() {
-        flags |= BRIDGES;
-    }
-    if flags == 0 {
+    if flags == 0 && bridges.is_empty() {
         return Ok(vec![]);
     }
+    // LambdaToMethod counts the descriptor itself in bridges(tree).
+    // The protocol transmits only additional signatures.
+    flags |= BRIDGES;
     let mut args = vec![Arg::Int(flags)];
     if flags & MARKERS != 0 {
         args.push(Arg::Int(
@@ -197,12 +231,10 @@ fn options(
         ));
         args.extend(markers.into_iter().map(Arg::Class));
     }
-    if flags & BRIDGES != 0 {
-        args.push(Arg::Int(
-            i32::try_from(bridges.len()).map_err(|_| unsupported(at, "too many bridge methods"))?,
-        ));
-        args.extend(bridges.into_iter().map(Arg::MethodType));
-    }
+    args.push(Arg::Int(
+        i32::try_from(bridges.len()).map_err(|_| unsupported(at, "too many bridge methods"))?,
+    ));
+    args.extend(bridges.into_iter().map(Arg::MethodType));
     Ok(args)
 }
 
@@ -251,27 +283,42 @@ impl Site {
 
     fn restore(self, code: &mut Code, factory: Factory, next: Label) {
         let handle = &self.implementation;
+        // LambdaToMethod.addDeserializationCase checks the original Object
+        // symbol. The metafactory still receives the interface method handle.
+        let (owner, kind) = if handle.lookup_site.is_some() {
+            ("java/lang/Object", 5)
+        } else {
+            (handle.owner.as_str(), i32::from(handle.reference_kind()))
+        };
+        code.load(Kind::Ref, 0);
+        code.invoke(Invoke::Virtual, SERIALIZED, "getImplMethodKind", "()I");
+        code.int(kind);
+        code.jump(Condition::IntNe, next);
         for (getter, text) in [
-            ("getImplMethodName", &handle.name),
-            ("getImplClass", &handle.owner),
-            ("getImplMethodSignature", &handle.descriptor),
-            ("getFunctionalInterfaceClass", &self.interface),
+            ("getFunctionalInterfaceClass", self.interface.as_str()),
             ("getFunctionalInterfaceMethodName", &self.name),
             ("getFunctionalInterfaceMethodSignature", &self.erased),
-            ("getInstantiatedMethodType", &self.instantiated),
-        ] {
-            check_string(code, getter, text, next);
-        }
-        for (getter, n) in [
-            ("getImplMethodKind", i32::from(handle.reference_kind())),
-            ("getCapturedArgCount", self.count),
+            ("getImplClass", owner),
+            ("getImplMethodSignature", &handle.descriptor),
         ] {
             code.load(Kind::Ref, 0);
-            code.invoke(Invoke::Virtual, SERIALIZED, getter, "()I");
-            code.int(n);
-            code.jump(Condition::IntNe, next);
+            code.invoke(Invoke::Virtual, SERIALIZED, getter, "()Ljava/lang/String;");
+            code.string(text);
+            code.invoke(
+                Invoke::Virtual,
+                "java/lang/Object",
+                "equals",
+                "(Ljava/lang/Object;)Z",
+            );
+            code.jump(Condition::Eq, next);
         }
         for (index, ty) in (0..).zip(&factory.captures) {
+            if index == 0
+                && let Some(value) = &factory.constant_receiver
+            {
+                code.constant(value.clone());
+                continue;
+            }
             code.load(Kind::Ref, 0);
             code.int(index);
             code.invoke(
@@ -284,7 +331,9 @@ impl Site {
                 code.checkcast(wrapper);
                 Ty::Class(wrapper.into()).unbox(code);
             } else if let Some(class) = ty.class_name() {
-                code.checkcast(class);
+                if class != "java/lang/Object" {
+                    code.checkcast(class);
+                }
             } else {
                 code.checkcast(&ty.descriptor());
             }
@@ -294,74 +343,51 @@ impl Site {
     }
 }
 
-fn check_string(code: &mut Code, getter: &str, expected: &str, next: Label) {
-    code.string(expected);
-    code.load(Kind::Ref, 0);
-    code.invoke(Invoke::Virtual, SERIALIZED, getter, "()Ljava/lang/String;");
-    code.invoke(
-        Invoke::Virtual,
-        "java/lang/String",
-        "equals",
-        "(Ljava/lang/Object;)Z",
-    );
-    code.jump(Condition::Eq, next);
-}
-
 impl Serialization {
     pub(super) fn write(self, out: &mut Class) {
         let mut code = Code::new();
+        if let Some(line) = self.line {
+            code.line(line);
+        }
         let invalid = code.label();
-        check_string(&mut code, "getCapturingClass", &self.owner, invalid);
-        let mut groups = BTreeMap::new();
-        for (site, factory) in self.sites {
-            let hash = site
-                .implementation
-                .name
-                .encode_utf16()
-                .fold(0_i32, |hash, c| {
-                    hash.wrapping_mul(31).wrapping_add(i32::from(c))
-                });
-            let (_, group) = groups.entry(hash).or_insert_with(|| (code.label(), vec![]));
-            group.push((site, factory));
+        code.reserve_locals(3);
+        code.load(Kind::Ref, 0);
+        code.invoke(
+            Invoke::Virtual,
+            SERIALIZED,
+            "getImplMethodName",
+            "()Ljava/lang/String;",
+        );
+        // ClassInfo.deserializeCases is a java.util.HashMap. Its ordinary
+        // buckets iterate in table order, then in insertion order. Preserve
+        // that order without iterating a randomized Rust hash table.
+        let mut groups = self.sites;
+        let capacity = (groups.len() * 4).div_ceil(3).next_power_of_two().max(16);
+        groups.sort_by_cached_key(|name, _| {
+            let hash = string_hash(name.encode_utf16());
+            ((hash ^ (hash >> 16)) as usize) & (capacity - 1)
+        });
+        let mut labels = IndexMap::new();
+        let mut cases = Vec::with_capacity(groups.len());
+        for (index, (name, sites)) in (0_i32..).zip(groups) {
+            let label = code.label();
+            labels.insert(name.encode_utf16().collect(), (index, label));
+            cases.push((label, sites));
         }
-        if groups.len() > 1 {
-            code.load(Kind::Ref, 0);
-            code.invoke(
-                Invoke::Virtual,
-                SERIALIZED,
-                "getImplMethodName",
-                "()Ljava/lang/String;",
-            );
-            code.invoke(
-                Invoke::Static,
-                "java/util/Objects",
-                "hashCode",
-                "(Ljava/lang/Object;)I",
-            );
-            code.switch(
-                groups
-                    .iter()
-                    .map(|(&hash, (label, _))| (hash, *label))
-                    .collect(),
-                invalid,
-            );
-        }
-        for (label, group) in groups.into_values() {
+        crate::control::string_dispatch(&mut code, 1, 2, labels, invalid);
+        for (label, sites) in cases {
+            code.entry_point();
+            code.resolve_pending();
             code.bind(label);
-            let mut sites = group.into_iter().peekable();
-            while let Some((site, factory)) = sites.next() {
-                let next = if sites.peek().is_some() {
-                    code.label()
-                } else {
-                    invalid
-                };
+            for (site, factory) in sites {
+                let next = code.label();
                 site.restore(&mut code, factory, next);
-                if next != invalid {
-                    code.bind(next);
-                }
+                code.bind(next);
             }
+            code.goto(invalid);
         }
         code.bind(invalid);
+        code.end_locals(1..3, true);
         let exception = "java/lang/IllegalArgumentException";
         code.new_object(exception);
         code.emit(Op::Dup);

@@ -1558,7 +1558,7 @@ impl<'s> Declaration<'s> {
         Ok(())
     }
 
-    fn emit_nest(&self, symbols: &Symbols<'_>, generated: &[ClassFile], out: &mut Writer) {
+    fn emit_nest(&self, symbols: &Symbols<'_>, generated: &[Generated], out: &mut Writer) {
         let host = symbols.nest_host(&self.name);
         if let Some(local) = symbols.local_types.get(&self.name)
             && !local.member
@@ -1705,7 +1705,14 @@ impl<'s> Declaration<'s> {
             }
         }
         let mut initializer = None;
+        let mut bridges = !self.bridges.is_empty();
         for m in &self.methods {
+            // TransTypes appends bridges to the source definitions. Lower
+            // then appends the record's mandated accessors and Object methods.
+            if bridges && matches!(m.body, Implementation::Record) && m.member.name != "<init>" {
+                self.emit_bridges(&mut out);
+                bridges = false;
+            }
             let mut attributes = crate::annotations::method(self, m, symbols)?;
             crate::diagnostic::lint::method(self, m, &attributes.annotations, symbols);
             let code = match Body::compile(self, m, symbols, &mut lambdas, None, None) {
@@ -1751,19 +1758,16 @@ impl<'s> Declaration<'s> {
                 attributes,
             );
         }
-        if self.methods.iter().any(|m| m.body.generated_constructor())
-            && let Some(code) = out.constructor_bodies().next()
-        {
-            self.finish_generated_constructor(code);
-        }
         // TransTypes enters bridges before Lower enters the enum array
         // factory and LambdaToMethod enters synthetic lambda bodies.
-        self.emit_bridges(&mut out);
+        if bridges {
+            self.emit_bridges(&mut out);
+        }
         if j::RecordDeclaration::cast(at).is_some() {
             let implicit = self.methods.first().is_some_and(|m| {
                 m.member.name == "<init>" && j::RecordDeclaration::cast(m.node).is_some()
             });
-            out.order_record_constructors(implicit);
+            out.order_record_methods(implicit);
         } else if j::EnumDeclaration::cast(at).is_some() {
             out.order_enum_methods();
         }
@@ -1789,8 +1793,49 @@ pub(super) struct Lowered<'d, 's> {
     generated: std::ops::Range<usize>,
 }
 
+/// Local declarations live only for the duration of their enclosing
+/// body. Keep their writers until `LambdaToMethod` has visited the nest.
+pub(super) struct Generated {
+    pub name: String,
+    pub out: Writer,
+    pub site: NodeId,
+    pub constructor: crate::body::ConstructorReturn,
+    pub methods: Vec<(String, String, NodeId)>,
+}
+
+impl Generated {
+    pub(super) fn write(
+        mut self,
+        host: &Declaration<'_>,
+        symbols: &mut Symbols<'_>,
+    ) -> Result<ClassFile> {
+        self.constructor
+            .emit(&mut self.out, host.unit.lexical, symbols.maker_position);
+        let bytes = self
+            .out
+            .finish_with(|name| symbols.member_class(name))
+            .map_err(|e| {
+                let location = match &e {
+                    jolt_classfile::Error::Limit {
+                        method: Some(key), ..
+                    } => self
+                        .methods
+                        .iter()
+                        .find(|(n, d, _)| n == &key.0 && d == &key.1)
+                        .map_or(self.site, |(_, _, id)| *id),
+                    _ => self.site,
+                };
+                crate::diagnostic::encoding(host.header.node.node(location), e)
+            })?;
+        Ok(ClassFile {
+            name: self.name,
+            bytes,
+        })
+    }
+}
+
 impl Lowered<'_, '_> {
-    pub(super) fn finish(self, symbols: &mut Symbols<'_>) -> Result<ClassFile> {
+    fn prepare(self, symbols: &mut Symbols<'_>) -> Result<Writer> {
         let Self {
             decl,
             mut out,
@@ -1808,6 +1853,35 @@ impl Lowered<'_, '_> {
         };
         decl.emit_nest(symbols, members, &mut out);
         decl.enter_references(symbols, &mut out);
+        Ok(out)
+    }
+
+    pub(super) fn local(self, symbols: &mut Symbols<'_>) -> Result<Generated> {
+        let decl = self.decl;
+        Ok(Generated {
+            name: decl.name.clone(),
+            site: decl.header.node.id(),
+            constructor: decl.constructor_return(),
+            methods: decl
+                .methods
+                .iter()
+                .map(|m| {
+                    (
+                        m.member.name.clone(),
+                        m.member.descriptor.clone(),
+                        m.node.id(),
+                    )
+                })
+                .collect(),
+            out: self.prepare(symbols)?,
+        })
+    }
+
+    pub(super) fn finish(self, symbols: &mut Symbols<'_>) -> Result<ClassFile> {
+        let decl = self.decl;
+        let mut out = self.prepare(symbols)?;
+        decl.constructor_return()
+            .emit(&mut out, decl.unit.lexical, symbols.maker_position);
         let at = decl.header.node;
         let bytes = out
             .finish_with(|name| symbols.member_class(name))

@@ -636,9 +636,13 @@ impl Eval<'_, '_> {
             .ok()??;
         match receiver {
             Receiver::Implicit => self.refs.owners.push(field.owner.clone()),
-            Receiver::Type(qualifier) | Receiver::Enclosing(qualifier) => {
-                self.refs.pruned.push((position(at), vec![qualifier]));
-            }
+            // Resolve.findVar clones a statically imported symbol with
+            // its import origin. A lexical lookup retains its declaration.
+            Receiver::Type(origin) => self.refs.pruned.push((position(at), vec![origin])),
+            Receiver::Enclosing(_) => self
+                .refs
+                .pruned
+                .push((position(at), vec![field.owner.clone()])),
             _ => return None,
         }
         self.constant_field(field, scope.is_static, at, depth)

@@ -151,7 +151,14 @@ impl<'a> Frame<'a> {
         }
     }
 
-    fn step(&mut self, insn: &'a Insn, pc: usize, owner: &'a str, result: Kind) -> Result<()> {
+    fn step(
+        &mut self,
+        insn: &'a Insn,
+        pc: usize,
+        owner: &'a str,
+        result: Kind,
+        locals: &[Slot<'a>],
+    ) -> Result<()> {
         match insn {
             Insn::Resolve | Insn::Unwind { .. } | Insn::Conversion(_) | Insn::Deferred => {
                 return Err("unfilled deferred instruction".into());
@@ -161,7 +168,16 @@ impl<'a> Frame<'a> {
             Insn::ClassLiteral(_) => self.push(Ty::Object("java/lang/Class")),
             Insn::Constant(value) => self.push(Self::constant_type(value)),
             Insn::Folded(item) => self.push(Self::constant_type(&item.0)),
-            Insn::Load(kind, slot) => self.push(self.load(*slot, *kind)?),
+            Insn::Load(kind, slot) => {
+                let value = self.load(*slot, *kind)?;
+                // Code.emitop0 and emitop1w push the type of the local
+                // symbol on aload. A branch in a later argument can
+                // expose this operand before any join widens the local.
+                self.push(match (*kind, locals.get(usize::from(*slot))) {
+                    (Kind::Ref, Some(local)) => local.declared(value, local.lifetime(pc)),
+                    _ => value,
+                });
+            }
             Insn::Store(kind, slot) => {
                 let value = self.pop(*kind)?;
                 self.store(usize::from(*slot), value, pc);
@@ -471,12 +487,20 @@ impl<'a> Slot<'a> {
         self.closed.partition_point(|&(end, _)| end <= pc)
     }
 
+    fn declared(&self, ty: Ty<'a>, lifetime: usize) -> Ty<'a> {
+        ty.declared(
+            self.closed
+                .get(lifetime)
+                .map_or(self.current, |&(_, name)| name),
+        )
+    }
+
     fn project(&self, ty: Ty<'a>, store: u16, target: usize) -> Ty<'a> {
         let i = self.lifetime(target);
         if self.lifetime(usize::from(store)) != i {
             return Ty::Top;
         }
-        ty.declared(self.closed.get(i).map_or(self.current, |&(_, name)| name))
+        self.declared(ty, i)
     }
 }
 
@@ -488,15 +512,24 @@ pub(super) struct Flow<'a> {
     pub(super) handlers: Vec<Handler<'a>>,
     pub(super) entries: Vec<Option<Box<Frame<'a>>>>,
     pub(super) live: Vec<bool>,
+    pub(super) wide_spills: bool,
     pub(super) max_stack: usize,
     pub(super) max_locals: usize,
 }
 
 impl<'a> Flow<'a> {
-    fn register_types(&mut self, code: &'a Code) {
+    fn register_types(&mut self, code: &'a Code, starts: &[bool]) {
+        if !starts.contains(&true)
+            && !code
+                .hints
+                .iter()
+                .any(|h| matches!(h, FrameHint::LocalEnd(..)))
+        {
+            return;
+        }
         for hint in &code.hints {
             match *hint {
-                FrameHint::Entry(_) => (),
+                FrameHint::Entry(_) | FrameHint::Segment(_) => (),
                 FrameHint::Operand(pc, ref name) => {
                     if self.results.len() <= pc {
                         self.results.resize(pc + 1, None);
@@ -619,7 +652,12 @@ impl Code {
             .ok_or_else(|| "jump to missing instruction".into())
     }
 
-    fn mark_starts(&self, starts: &mut [bool], include: impl Fn(usize) -> bool) -> Result<()> {
+    fn mark_starts(
+        &self,
+        starts: &mut [bool],
+        wide_spills: bool,
+        include: impl Fn(usize) -> bool,
+    ) -> Result<()> {
         for hint in &self.hints {
             if let FrameHint::Entry(pc) = *hint {
                 *starts.get_mut(pc).ok_or("missing block entry")? = true;
@@ -637,7 +675,10 @@ impl Code {
             if let Insn::Jump(condition, label, _) = op {
                 let target = self.target(*label)?;
                 starts[target] = true;
-                if condition.is_some() && self.wide(i, target) && i + 1 < starts.len() {
+                if condition.is_some()
+                    && (wide_spills || self.wide(i, target))
+                    && i + 1 < starts.len()
+                {
                     starts[i + 1] = true;
                 }
             }
@@ -682,7 +723,7 @@ impl Code {
         // Dead branches and elided gotos no longer require a frame.
         // Several entries can now share a bytecode offset. Any surviving
         // edge to the group needs the final, fully merged frame there.
-        self.mark_starts(starts, |pc| flow.live[pc])?;
+        self.mark_starts(starts, flow.wide_spills, |pc| flow.live[pc])?;
         let mut required = false;
         for (pc, entry) in flow.entries.iter_mut().enumerate() {
             if entry.is_none() {
@@ -711,7 +752,7 @@ impl Code {
         }
         let mut starts = vec![false; len];
         let handlers = self.handlers(&mut starts)?;
-        self.mark_starts(&mut starts, |_| true)?;
+        self.mark_starts(&mut starts, self.has_spills, |_| true)?;
         let exception_edges = exception_edges(&handlers, &starts, &self.insns)?;
         let mut exception = Frame::default();
         let mut flow = Flow {
@@ -722,17 +763,11 @@ impl Code {
             handlers,
             entries: vec![None; len],
             live: vec![false; len],
+            wide_spills: false,
             max_stack: 0,
             max_locals: usize::from(u16::from(signature.slots).max(self.max_locals)),
         };
-        if starts.contains(&true)
-            || self
-                .hints
-                .iter()
-                .any(|h| matches!(h, FrameHint::LocalEnd(..)))
-        {
-            flow.register_types(self);
-        }
+        flow.register_types(self, &starts);
         let mut work = Vec::new();
         // A method may have 65K locals and almost as many branch targets.
         // Bound total retained state even for pathological code.
@@ -773,8 +808,10 @@ impl Code {
                 }
                 flow.live[pc] = true;
                 match insn {
-                    Insn::Spill | Insn::Restore(..) => flow.spill(self, pc, &mut state),
-                    _ => state.step(insn, pc, owner, result),
+                    Insn::Spill | Insn::Restore(..) => {
+                        flow.spill(self, pc, &mut state, &mut starts)
+                    }
+                    _ => state.step(insn, pc, owner, result, &flow.local_types),
                 }
                 .map_err(|e| crate::Error::Invalid(format!("instruction {pc}: {e}")))?;
                 flow.max_stack = flow.max_stack.max(state.depth);

@@ -267,6 +267,7 @@ pub(super) enum Conversion {
     Assignment,
     Cast,
     LambdaReturn,
+    ReferenceReturn,
 }
 
 pub(super) fn incompatible(
@@ -402,11 +403,16 @@ fn write_conversion_fragment(
     } else {
         "inconvertible.types"
     };
-    if matches!(context, Conversion::LambdaReturn) {
-        f.write_str("(compiler.misc.incompatible.ret.type.in.lambda: ")?;
+    let result = match context {
+        Conversion::LambdaReturn => Some("lambda"),
+        Conversion::ReferenceReturn => Some("mref"),
+        _ => None,
+    };
+    if let Some(kind) = result {
+        write!(f, "(compiler.misc.incompatible.ret.type.in.{kind}: ")?;
     }
     write!(f, "(compiler.misc.{reason}: {found}, {required})")?;
-    if matches!(context, Conversion::LambdaReturn) {
+    if result.is_some() {
         f.write_str(")")?;
     }
     Ok(())

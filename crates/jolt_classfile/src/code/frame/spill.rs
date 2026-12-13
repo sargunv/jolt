@@ -30,7 +30,7 @@
 
 use std::collections::{HashMap, hash_map::Entry};
 
-use super::{Code, Flow, Frame, Insn, Kind, Op, Result};
+use super::{Code, Flow, Frame, Insn, Kind, Result};
 
 pub(super) struct Spills {
     next: usize,
@@ -80,7 +80,13 @@ impl Spills {
 }
 
 impl Flow<'_> {
-    pub(super) fn spill(&mut self, code: &Code, pc: usize, state: &mut Frame<'_>) -> Result<()> {
+    pub(super) fn spill(
+        &mut self,
+        code: &Code,
+        pc: usize,
+        state: &mut Frame<'_>,
+        starts: &mut [bool],
+    ) -> Result<()> {
         if matches!(code.insns[pc], Insn::Spill) {
             self.spills
                 .get_or_insert_with(|| {
@@ -98,18 +104,27 @@ impl Flow<'_> {
                 "protected expression must produce one operand of the expected kind".into(),
             );
         }
+        let mut emitted = false;
         self.expand(code, pc, |op| {
+            emitted = true;
             match op {
                 Insn::Load(kind, slot) => state.push(state.load(slot, kind)?),
                 Insn::Store(kind, slot) => {
                     let value = state.pop(kind)?;
                     state.store(usize::from(slot), value, pc);
                 }
-                Insn::Plain(Op::Nop) => (),
                 _ => return Err("invalid spill instruction".into()),
             }
             Ok(())
-        })
+        })?;
+        self.live[pc] = emitted;
+        self.wide_spills |= emitted;
+        // A zero-width spill shares its frame with the next instruction.
+        // Keep that entry through resolution.
+        if !emitted && let Some(next) = starts.get_mut(pc + 1) {
+            *next = true;
+        }
+        Ok(())
     }
 
     pub(in crate::code) fn expand(
@@ -129,8 +144,7 @@ impl Flow<'_> {
             .and_then(|s| s.saved.get(&start))
             .ok_or("missing stack spill")?;
         if saved.operands.is_empty() {
-            // Keep distinct branch targets at distinct bytecode offsets.
-            return emit(Insn::Plain(Op::Nop));
+            return Ok(());
         }
         if let Some(kind) = result {
             if kind != Kind::Void {

@@ -1,3 +1,30 @@
+/*
+ * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! JLS §§4.9, 9.8, 9.9 and 15.16. An intersection induces one interface.
 //! Its abstract contract can depend on defaults supplied by another bound.
 use super::Functional;
@@ -50,7 +77,7 @@ impl<'s> Body<'s, '_, '_> {
             operand = p.expression().at(at)?;
         }
         let functional = functional_operand(operand);
-        if functional {
+        let mut erased = if functional {
             if matches!(
                 operand,
                 j::Expression::ConditionalExpression(_) | j::Expression::SwitchExpression(_)
@@ -61,6 +88,11 @@ impl<'s> Body<'s, '_, '_> {
                 ));
             }
             self.expect(operand, &target)?;
+            Ty::Class(
+                self.symbols
+                    .functional(&target, operand.syntax())?
+                    .interface,
+            )
         } else {
             self.symbols
                 .intersection_contracts(bounds.clone(), false, at)?;
@@ -75,10 +107,16 @@ impl<'s> Body<'s, '_, '_> {
                 }
             }
             from.adapt(&target, &mut self.code);
-            // Check the secondary interfaces first, leaving the erased
-            // first bound on the stack for the verifier.
-            for bound in &bounds[1..] {
-                self.code.checkcast(bound.class_name().at(at)?);
+            from
+        };
+        // TransTypes.visitTypeCast coerces successive components, starting
+        // with the erased descriptor owner for a functional expression.
+        for bound in &bounds[1..] {
+            let name = bound.class_name().at(at)?;
+            let next = Ty::Class(name.to_owned());
+            if !self.symbols.assignable(&erased, &next, at)? {
+                self.code.checkcast(name);
+                erased = next;
             }
         }
         let annotated = self.class.unit.lexical.annotated.contains(&at.id());
@@ -87,9 +125,13 @@ impl<'s> Body<'s, '_, '_> {
                 self.annotate_type(at, ty, TypeTarget::Cast(index))?;
             }
         }
-        // The metafactory implements every interface by construction.
-        if !functional || annotated {
-            self.code.checkcast(target.class_name().at(at)?);
+        let first = target.class_name().at(at)?;
+        if annotated
+            || !self
+                .symbols
+                .assignable(&erased, &Ty::Class(first.to_owned()), at)?
+        {
+            self.code.checkcast(first);
         }
         Ok(target)
     }
@@ -169,6 +211,11 @@ impl Symbols<'_> {
         }
         let mut sam =
             selected.ok_or_else(|| error(at, "functional target has no abstract method"))?;
+        // TransTypes.visitLambda and visitReference erase an intersection
+        // to its descriptor declaration, including inherited descriptors.
+        if bounds.len() > 1 {
+            sam.interface.clone_from(&sam.descriptor_owner);
+        }
         interfaces.retain(|name| *name != sam.interface);
         sam.markers = interfaces;
         let mut seen = HashSet::new();

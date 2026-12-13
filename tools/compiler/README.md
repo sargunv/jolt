@@ -74,12 +74,18 @@ CI generates 512 methods per family. A separate CI step downloads the pinned
 SLF4J API sources and checks the complete library with the same byte comparison.
 The default suite also checks expression recovery, type annotations on generic
 calls and nested locals, lambda numbering across initializers and constructors,
-and synthetic accessors for protected members. `extended` combines `parity()`
-with a constant-local pattern that fails verification with javac. `core`
-combines handwritten cases with seeded integer arithmetic, mixed numeric and
-lexical binding generators. `local` and `all` use the semantic suite selections
-below. `all` also includes the extended parity cases. `langtools-compile`,
-`langtools-main` and `langtools-multi` use the
+and synthetic accessors for protected members. The 13 `serialization-*` cases
+check synthetic names, bootstrap arguments, deserialization dispatch and
+diagnostics. The semantic oracle independently runs the round trips and checks
+invalid streams. `pattern-generated` combines 128 patterns of control flow in
+three-branch ladders. The shared execution cases also cover nested finalizers,
+boxed updates, captured bindings, constructor positions and inference from
+several arguments. `extended` combines `parity()` with four rejected calls
+involving shared result variables and a constant-local pattern that fails
+verification with javac. `core` combines handwritten cases with seeded integer
+arithmetic, mixed numeric and lexical binding generators. `local` and `all` use
+the semantic suite selections below. `all` also includes the extended parity
+cases. `langtools-compile`, `langtools-main` and `langtools-multi` use the
 [OpenJDK source selectors](langtools.md) separately and record every excluded
 path and reason. For these three selections the runner compares every selected
 compilation against isolated javac. It also checks whether isolated javac agrees
