@@ -10,7 +10,7 @@ verification and execution are independent checks.
 
 These are separate, overlapping selections. The generated inputs use seed 2501
 and 512 methods per family. The measurements used native debug builds on macOS
-arm64. The runner checked `25d99658` with `--reference` against verified pairs
+arm64. The runner checked `b6819b97` with `--reference` against verified pairs
 of javac builds. The combined and client selections each have two fresh javac
 builds per input. The default, extended, core and library rows select their case
 names from the combined run. No reference changed between repeats. There were no
@@ -18,12 +18,12 @@ extra output paths or harness failures.
 
 | Selection                          | Exact cases | Javac classes | Identical | Changed | Missing |
 | ---------------------------------- | ----------: | ------------: | --------: | ------: | ------: |
-| Default parity                     |     550/550 |           997 |       997 |       0 |       0 |
-| Extended parity                    |     530/535 |           603 |       602 |       1 |       0 |
-| Combined `all` selection           | 1,652/2,149 |        11,446 |    11,396 |      50 |       0 |
+| Default parity                     |     565/565 |         1,003 |     1,003 |       0 |       0 |
+| Extended parity                    |     545/550 |           609 |       608 |       1 |       0 |
+| Combined `all` selection           | 1,716/2,164 |        11,452 |    11,402 |      50 |       0 |
 | Core                               |       20/20 |           395 |       395 |       0 |       0 |
 | Local `flow-cleanup-*`             |         6/6 |             7 |         7 |       0 |       0 |
-| OpenJDK compile actions            |   948/1,517 |         2,231 |     2,195 |      32 |       4 |
+| OpenJDK compile actions            | 1,001/1,517 |         2,231 |     2,195 |      32 |       4 |
 | OpenJDK main actions, compile only |     427/508 |         1,701 |     1,632 |      69 |       0 |
 | OpenJDK multi-file compile actions |       20/30 |            80 |        80 |       0 |       0 |
 | All library builds                 |       46/46 |         8,638 |     8,638 |       0 |       0 |
@@ -37,8 +37,8 @@ The library suite includes six Spring modules individually and together in
 classfiles out of 6,880. All 46 builds agree on acceptance, output paths and
 diagnostic streams, including 100 warnings and 34 notes.
 
-The default selection includes all of core and 243 rejected programs. The
-diagnostic streams match on 569 displayed errors, 75 warnings and 66 notes. One
+The default selection includes all of core and 255 rejected programs. The
+diagnostic streams match on 601 displayed errors, 75 warnings and 66 notes. One
 program triggers 103 errors and checks javac's summary at the display limit. CI
 also runs the independent semantic oracle. Neither selection establishes Java
 language conformance. The compiler checkpoint for comparison is `38f7f50c`.
@@ -48,23 +48,23 @@ language conformance. The compiler checkpoint for comparison is `38f7f50c`.
 The `all` selection takes the union of the extended cases, the local semantic
 cases, standalone Spring inputs and the library suite. It counts each case name
 once. It excludes the separate OpenJDK actions and cross-compiler clients. Both
-compilers agree on acceptance and output paths for all 2,149 cases.
+compilers agree on acceptance and output paths for all 2,164 cases.
 
 | Javac outcome | Cases | Exact | Classfile differences | Diagnostic differences |
 | ------------- | ----: | ----: | --------------------: | ---------------------: |
-| Accepted      |   979 |   931 |                    48 |                      1 |
-| Rejected      | 1,170 |   721 |                     0 |                    449 |
+| Accepted      |   982 |   934 |                    48 |                      1 |
+| Rejected      | 1,182 |   782 |                     0 |                    400 |
 
 The one successful case with different diagnostics also has a different
 classfile. In `reference-secondary-receiver`, javac emits two unchecked
 operation notes for a program that casts an `Object` to an intersection
 containing `Right<String>`. Jolt emits neither note.
 
-Of the 449 nonmatching rejections, 373 lack a decoded Jolt error. The first
-decoded error differs in key for 21, position for eight and arguments for 42.
-Five have matching first errors and other differences in stderr. The largest
-groups of nonmatching rejections start with `prob.found.req` (59),
-`cant.apply.symbol` (32) and `already.defined` (18).
+Of the 400 nonmatching rejections, 331 lack a decoded Jolt error. The first
+decoded error differs in key for 19, position for six and arguments for 39. Five
+have matching first errors and other differences in stderr. The largest groups
+of nonmatching rejections start with `prob.found.req` (59), `cant.apply.symbol`
+(32) and `cant.resolve.location` (13).
 
 The `receiver-*` and `static-type-*` cases check 38 programs, including
 overloads where only the less specific method is static, local records whose
@@ -91,15 +91,15 @@ upstream expectation. The `main` row measures compilation only.
 
 | Selection  | Excluded paths | Isolated disagreements | Exact javac successes | Exact javac rejections |
 | ---------- | -------------: | ---------------------: | --------------------: | ---------------------: |
-| Compile    |          4,037 |                     25 |               591/625 |                357/892 |
+| Compile    |          4,037 |                     25 |               591/625 |                410/892 |
 | Main       |          5,046 |                     25 |               426/483 |                   1/25 |
 | Multi-file |          5,524 |                      0 |                 16/16 |                   4/14 |
 
 All three selections agree on acceptance. Of the 34 nonmatching successful
 compile actions, 31 have classfile differences and three have different warnings
-or notes. Of the 535 nonmatching rejections, 380 have no decoded Jolt error. The
-first decoded error differs in key for 62, in position for 15 and in arguments
-for 36. The other 42 have matching first errors and differences elsewhere in
+or notes. Of the 482 nonmatching rejections, 330 have no decoded Jolt error. The
+first decoded error differs in key for 60, in position for 11 and in arguments
+for 35. The other 46 have matching first errors and differences elsewhere in
 stderr. Four rejections also lack a classfile.
 
 One source of different errors is the scope of switch labels. `T4704365.java`
@@ -109,7 +109,7 @@ missing constant where javac reports a variable that might not have been
 initialized.
 
 The compile selection has 181 distinct first error keys. Of 892 rejections, 355
-produce multiple javac errors. Jolt matches the first error in 399 cases. The
+produce multiple javac errors. Jolt matches the first error in 456 cases. The
 table uses `rejections_by_key` in the compile report to group rejections by
 javac's first key, even if the compilers disagree on that key.
 
@@ -148,6 +148,12 @@ classfile contents. All 25 isolated rejections in that selection correspond to
 tests that expect to compile in their upstream environment.
 
 ## Independent checks
+
+On `b6819b97`, the independent oracle agrees on 60 accepted and 231 rejected
+cases across `adversarial-*`, `binding-*`, `local-*` and `record-*`. The oracle
+checks the classfiles left after a rejected compilation. It verifies the classes
+and compares the API in all 60 successful builds. It also compares execution in
+the 58 cases with an entry point, including two with separate clients.
 
 On `25d99658`, the independent oracle agrees on 63 accepted and 252 rejected
 cases across `enum-*`, `sealed-*`, `record-*`, `local-*` and `adversarial-*`.
@@ -238,6 +244,25 @@ reviewed set. These counts measure behavior separately from byte equality.
   `Function.hashCode` in Guava's `Converter.FunctionBasedConverter.hashCode`.
   The `interface-object-lookup` case checks that multiple copies of a call from
   the same `finally` block share one entry.
+
+## Declaration identity and initialization
+
+All 15 `entry-*` cases match, including 32 errors and six classfiles. In
+`entry-constructor-bounds`, the first bounds of the two constructors differ.
+Javac compares the full bounds after renaming the type variables. It reports the
+clash at the second constructor and names the first in the diagnostic. In
+`entry-override-raw` and `entry-override-migration`, the direction of erasure
+determines whether the declaration overrides its inherited method. In
+`entry-update`, the operands of `++` and `*=` are field reads even when enclosed
+in parentheses.
+
+A separate generated sweep compared exit status and raw diagnostics for 1,531
+distinct inputs. Both compilers accepted 336 and rejected 1,195. The diagnostic
+streams match on 1,460 inputs. The other 71 include unresolved types, duplicate
+members inside local classes, invalid annotation elements and record accessors.
+All 65 additional override probes match, including parameter lists that erase
+only some arguments and clashes with a second error at `@Override`. These sweeps
+do not measure classfile identity.
 
 ## Declaration modifiers
 
