@@ -16,13 +16,13 @@ paths or harness failures.
 
 | Selection                          | Exact cases | Javac classes | Identical | Changed | Missing |
 | ---------------------------------- | ----------: | ------------: | --------: | ------: | ------: |
-| Default parity                     |     235/235 |           706 |       706 |       0 |       0 |
-| Extended parity                    |     215/216 |           312 |       311 |       1 |       0 |
+| Default parity                     |     280/280 |           751 |       751 |       0 |       0 |
+| Extended parity                    |     260/261 |           357 |       356 |       1 |       0 |
 | Core                               |       20/20 |           395 |       395 |       0 |       0 |
 | Local `flow-cleanup-*`             |         4/6 |             7 |         5 |       2 |       0 |
-| OpenJDK compile actions            |   647/1,517 |         2,231 |     2,171 |      56 |       4 |
+| OpenJDK compile actions            |   726/1,517 |         2,231 |     2,172 |      55 |       4 |
 | OpenJDK main actions, compile only |     385/508 |         1,701 |     1,583 |     118 |       0 |
-| OpenJDK multi-file compile actions |       17/30 |            80 |        80 |       0 |       0 |
+| OpenJDK multi-file compile actions |       19/30 |            80 |        80 |       0 |       0 |
 | All library builds                 |       22/46 |         8,638 |     8,362 |     276 |       0 |
 | SLF4J API 2.0.17, 47 sources       |         1/1 |            53 |        53 |       0 |       0 |
 | Guava 33.4.8-jre, 615 sources      |         0/1 |         1,914 |     1,886 |      28 |       0 |
@@ -35,8 +35,8 @@ classfiles out of 6,880. All 46 builds agree on acceptance, output paths and
 diagnostic streams, including 100 warnings and 34 notes. The remaining 24 builds
 differ only in classfile contents.
 
-The default selection includes all of core and 52 rejected programs. The
-diagnostic streams match on 245 displayed errors, 67 warnings and 40 notes. One
+The default selection includes all of core and 90 rejected programs. The
+diagnostic streams match on 293 displayed errors, 70 warnings and 40 notes. One
 program triggers 103 errors and checks javac's summary at the display limit. CI
 also runs the independent semantic oracle. Neither selection establishes Java
 language conformance. The compiler checkpoint for comparison is `38f7f50c`.
@@ -51,15 +51,15 @@ upstream expectation. The `main` row measures compilation only.
 
 | Selection  | Excluded paths | Isolated disagreements | Exact javac successes | Exact javac rejections |
 | ---------- | -------------: | ---------------------: | --------------------: | ---------------------: |
-| Compile    |          4,037 |                     25 |               568/625 |                 79/892 |
+| Compile    |          4,037 |                     25 |               569/625 |                157/892 |
 | Main       |          5,046 |                     25 |               384/483 |                   1/25 |
-| Multi-file |          5,524 |                      0 |                 16/16 |                   1/14 |
+| Multi-file |          5,524 |                      0 |                 16/16 |                   3/14 |
 
-All three selections agree on acceptance. Of the 57 nonmatching successful
-compile actions, 54 have classfile differences and three have different warnings
-or notes. Of the 813 nonmatching rejections, 679 have no decoded Jolt error. The
-first decoded error differs in key for 57, in position for 29 and in arguments
-for 16. The other 32 have matching first errors and differences elsewhere in
+All three selections agree on acceptance. Of the 56 nonmatching successful
+compile actions, 53 have classfile differences and three have different warnings
+or notes. Of the 735 nonmatching rejections, 609 have no decoded Jolt error. The
+first decoded error differs in key for 60, in position for 15 and in arguments
+for 14. The other 37 have matching first errors and differences elsewhere in
 stderr. Four rejections also lack a classfile.
 
 One source of different errors is the scope of switch labels. `T4704365.java`
@@ -68,22 +68,33 @@ the labels before entering the preceding arm's declarations. It reports a
 missing constant where javac reports a variable that might not have been
 initialized.
 
-The compile selection has 181 distinct first error keys. The largest groups of
-mismatches involve conversion and overload resolution. Each row groups
-rejections by javac's first key, even if the compilers disagree on that key.
+The compile selection has 181 distinct first error keys. Of 892 rejections, 355
+produce multiple javac errors. Jolt matches the first error in 194 cases. The
+table uses `rejections_by_key` in the compile report to group rejections by
+javac's first key, even if the compilers disagree on that key.
 
-| First javac error                    | Rejections | Exact cases | No decoded Jolt error | Multiple javac errors |
-| ------------------------------------ | ---------: | ----------: | --------------------: | --------------------: |
-| `compiler.err.prob.found.req`        |        105 |           8 |                    68 |                    44 |
-| `compiler.err.ref.ambiguous`         |         56 |           0 |                    56 |                    20 |
-| `compiler.err.cant.apply.symbol`     |         48 |           0 |                    43 |                    17 |
-| `compiler.err.cant.resolve.location` |         50 |          13 |                    14 |                    33 |
+| First javac error                    | Cases | Exact | First error matches | No decoded Jolt error | Multiple javac errors |
+| ------------------------------------ | ----: | ----: | ------------------: | --------------------: | --------------------: |
+| `compiler.err.prob.found.req`        |   105 |    34 |                  37 |                    55 |                    44 |
+| `compiler.err.ref.ambiguous`         |    56 |    48 |                  55 |                     1 |                    20 |
+| `compiler.err.cant.apply.symbol`     |    48 |     0 |                   0 |                    42 |                    17 |
+| `compiler.err.cant.resolve.location` |    50 |    17 |                  30 |                    14 |                    33 |
 
-In 50 of the 56 ambiguous references Jolt diagnoses an ambiguous call. The
-resolver discards the two competing declarations when it constructs the error.
-Javac's `Resolve.AmbiguityError` retains the ordered symbols, so the diagnostic
-can identify each declaration, signature and owner. The other six references
-involve fields, imports, a member type and a lambda.
+Of the 56 actions where javac reports an ambiguous reference first, 55 match
+through that error. Seven of those differ in later diagnostics. For example, in
+`T8016177a.java` both compilers identify the competing methods and the lambda's
+incompatible return type. Javac reports the failed inference at the call and
+includes the method variables. Jolt reports only the return conversion at the
+lambda body. In `IgnoreLambdaBodyDuringResolutionTest2.java` Jolt checks a
+nested lambda before finding the outer ambiguity.
+
+In 30 of the 48 actions led by `cant.apply.symbol`, javac gives
+`no.conforming.assignment.exists` as the immediate reason. In two it reports an
+argument count mismatch. The remaining 16 involve inference constraints. For
+example, in `T6840059.java` javac reports that the constructor needs an
+`Integer` and explains why the `String` argument cannot convert. Jolt reports
+the argument type and call position but loses the rejected declaration and the
+reason for rejection.
 
 In the main selection, the 99 nonmatching successful builds differ only in
 classfile contents. All 25 isolated rejections in that selection correspond to
@@ -160,10 +171,10 @@ and Spring use three warmups and five measured runs.
 
 | Input                       | javac CLI | Jolt CLI | javac warm | Jolt warm | Identical classes |
 | --------------------------- | --------: | -------: | ---------: | --------: | ----------------: |
-| `--files 100`               |   232.561 |    6.827 |     18.961 |     3.858 |           100/100 |
-| `--library slf4j`           |   398.957 |   10.576 |     40.769 |     5.258 |             53/53 |
-| `--library guava`           |  2439.716 |  196.669 |    975.464 |   177.890 |       1,886/1,914 |
-| `--library spring-combined` |  2214.651 |  163.501 |    800.884 |   135.005 |       1,657/1,758 |
+| `--files 100`               |   231.914 |    6.913 |     19.381 |     3.617 |           100/100 |
+| `--library slf4j`           |   391.233 |   10.475 |     40.226 |     5.450 |             53/53 |
+| `--library guava`           |  2417.475 |  185.956 |    995.514 |   168.958 |       1,886/1,914 |
+| `--library spring-combined` |  2223.405 |  162.995 |    824.537 |   132.163 |       1,657/1,758 |
 
 JVM verification, API comparison, repeatability and Jolt's source-order checks
 run outside the timed interval. Each compiler's warm outputs must match its own
