@@ -313,6 +313,7 @@ pub(super) enum Detail {
         first: AmbiguousSymbol,
         second: AmbiguousSymbol,
     },
+    RecursiveConstructor,
     CyclicInheritance(String),
     CyclicAnnotation(String),
     StaticFromParameterized,
@@ -485,6 +486,7 @@ impl fmt::Display for Detail {
             Self::ArgumentMismatch { index, required } => {
                 write!(f, "argument {} requires {required}", index + 1)
             }
+            Self::RecursiveConstructor => f.write_str("compiler.err.recursive.ctor.invocation"),
             Self::CyclicAnnotation(name) => {
                 write!(f, "compiler.err.cyclic.annotation.element: {name}")
             }

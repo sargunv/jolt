@@ -25,12 +25,14 @@ full `core` suite. It checks multiple errors, warning suppression, unchecked
 notes, diagnostic limits and partial output. The `assignment-*` cases check
 definite assignment of locals and fields, constructor exits, loops, and the
 order and positions of errors in lambdas, inner classes, guards and resources.
-The `ambiguity-*` cases check the order of competing declarations, the
-signatures and owners printed for them, and further errors after resolution.
-They include positive cases where a later candidate wins or two imports refer to
-the same member. The `apply-*` cases check rejected overloads, argument
-conversions, varargs, explicit type arguments, receiver and enclosing types, and
-the positions of deferred lambdas. Valid calls check which overload wins when
+The `constructor-delegation-*` cases check which call javac identifies when
+constructors form a cycle, including multiple cycles in the same class. The
+`ambiguity-*` cases check the order of competing declarations, the signatures
+and owners printed for them, and further errors after resolution. They include
+positive cases where a later candidate wins or two imports refer to the same
+member. The `apply-*` cases check rejected overloads, argument conversions,
+varargs, explicit type arguments, receiver and enclosing types, and the
+positions of deferred lambdas. Valid calls check which overload wins when
 explicit type arguments rule out a candidate. The `conversion-*` cases cover
 casts, wildcard captures and lambda returns. The `diamond-*` cases check
 constructor overloads with inferred and explicit class arguments, wildcard

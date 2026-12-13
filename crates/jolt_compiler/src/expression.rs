@@ -2142,10 +2142,13 @@ impl<'s> Body<'s, '_, '_> {
         let (method, arguments, result) =
             self.arguments(MethodLookup::Type(owner), "<init>", args, site, at)?;
         self.deprecated_member(&method, at);
-        if j::ConstructorInvocation::cast(at).is_some() && owner == self.class.name {
+        if let Some(call) = j::ConstructorInvocation::cast(at)
+            && owner == self.class.name
+        {
+            let position = call.target().at(at)?.text_range().start();
             self.method
                 .delegates_to
-                .set(method.member.descriptor.clone())
+                .set((method.member.descriptor.clone(), position))
                 .map_err(|_| error(at, "multiple constructor invocations"))?;
         }
         self.code.append(arguments);

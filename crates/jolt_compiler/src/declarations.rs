@@ -833,7 +833,8 @@ pub(super) struct Method<'s> {
     pub generic_throws: Vec<Ty>,
     /// Alpha-equivalent signature for generic method identity (JLS §8.4.2).
     pub generic_key: Option<Box<str>>,
-    pub delegates_to: std::sync::OnceLock<String>,
+    /// Target descriptor and position of the explicit `this` call.
+    pub delegates_to: std::sync::OnceLock<(String, jolt_syntax::TextSize)>,
     pub body: Implementation<'s>,
 }
 
@@ -1771,7 +1772,7 @@ impl<'s> Declaration<'s> {
         // Gen.normalizeDefs appends <clinit> after the methods synthesized
         // by TransTypes and LambdaToMethod.
         self.emit_initializer(&mut out, initializer, symbols)?;
-        self.validate_constructors()?;
+        self.validate_constructors(symbols);
         Ok(Lowered {
             decl: self,
             out,

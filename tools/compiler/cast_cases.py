@@ -5,6 +5,30 @@ from cases import Case, invalid, program
 
 def cast_cases():
     yield program(
+        "cast-polluted-inferred-bound",
+        """
+        Box<A> box = new Box<>();
+        box.value = new A();
+        System.out.println(result(box) instanceof B);
+        Box raw = box;
+        raw.value = new C();
+        try { result(box); }
+        catch (ClassCastException expected) { System.out.println("base"); }
+        System.out.println(explicit(box) instanceof B);
+        """,
+        """
+        interface Item {}
+        static class Base {}
+        static class A extends Base implements Item {}
+        static class B extends Base implements Item {}
+        static class C implements Item {}
+        static class Box<T> { T value; }
+        static <T> T choose(T a, T b) { return b; }
+        static Item result(Box<A> a) { return choose(a.value, new B()); }
+        static Item explicit(Box<A> a) { return Main.<Item>choose(a.value, new B()); }
+        """,
+    )
+    yield program(
         "cast-polluted-secondary-bound",
         """
         Box raw = new Box();

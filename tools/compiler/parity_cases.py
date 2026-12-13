@@ -16,6 +16,29 @@ def slots(name, body):
 
 def retype():
     yield Case(
+        "retype-inferred-bound",
+        {
+            "Lower.java": """class Lower {
+    interface Item {}
+    static class Base {}
+    static class A extends Base implements Item {}
+    static class B extends Base implements Item {}
+    static class Box<V> { V value; V get() { return value; } }
+    static <T> T choose(T a, T b) { return b; }
+    static <T, S extends T> T pick(S a, T b) { return b; }
+    static <T, S extends T> T read(Box<S> a, T b) { return b; }
+    static <T, S extends T, R extends S> T chain(R a, T b) { return b; }
+    Item method(Box<A> a, B b) { return choose(a.get(), b); }
+    Item explicit(Box<A> a, B b) { return Lower.<Item>choose(a.get(), b); }
+    Item direct(A a, Box<B> b) { return pick(a, b.value); }
+    Item equality(Box<A> a, Box<B> b) { return read(a, b.value); }
+    Item transitive(A a, Box<B> b) { return chain(a, b.value); }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
         "retype-secondary-bounds",
         {
             "Bounds.java": """class Bounds<T extends Object & AutoCloseable> {
@@ -3363,6 +3386,32 @@ class Outer<T> {
 
 
 def parity():
+    yield Case(
+        "constructor-delegation-cycles",
+        {
+            "Cycles.java": """class Cycles {
+    Cycles() { this(0); }
+    Cycles(int n) { this(""); }
+    Cycles(String s) { this(1); }
+    Cycles(byte b) { this(b); }
+}
+"""
+        },
+        None,
+        "recursive.ctor.invocation",
+    )
+    yield Case(
+        "constructor-delegation-record",
+        {
+            "Point.java": """record Point(int x) {
+    Point() { this(""); }
+    Point(String s) { this(); }
+}
+"""
+        },
+        None,
+        "recursive.ctor.invocation",
+    )
     yield from applicability()
     yield from resolution()
     yield Case(

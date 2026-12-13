@@ -70,7 +70,7 @@ impl Symbols<'_> {
 
     // Class<T> fixes T by equality and Class<? super T> can narrow
     // its upper bound. Class<? extends T> contributes only a lower bound,
-    // which must not replace an already compatible result target.
+    // which can determine a more precise result than the assignment target.
     pub(super) fn constrain_arguments<'a>(
         &mut self,
         reader: &mut Signature<'_>,
@@ -121,10 +121,8 @@ impl Symbols<'_> {
         }
         // Equality M = TreeMap<K,V> also fixes the invariant arguments
         // of a bound M extends Map<A,B>, before solving lower bounds.
-        if signature
-            .split_once('(')
-            .is_some_and(|(header, _)| header.matches('<').nth(1).is_some())
-        {
+        let header = signature.split_once('(').map_or(signature, |(h, _)| h);
+        if header.matches('<').nth(1).is_some() {
             self.incorporate_bounds(&mut input, variables, signature, at)?;
         }
         let ReadMode::Constraints { upper, lower } = input.mode else {
@@ -150,11 +148,18 @@ impl Symbols<'_> {
                 reader.bindings.remove(name);
             }
         }
-        // Equality fixes T first. Otherwise all lower bounds must
-        // fit T simultaneously, before applying '? super T' constraints.
+        // Infer.InferenceStep.LOWER solves a direct result T from its
+        // argument bounds. The result target constrains T from above,
+        // unlike an invariant result such as List<T>, which fixes T.
+        // A prefix alone cannot determine the target for a later lambda.
+        let result = input
+            .rest
+            .strip_prefix(")T")
+            .and_then(|ty| ty.split_once(';'))
+            .map(|(name, _)| name);
         let mut inferred: HashMap<String, Ty> = HashMap::new();
         for (name, arg) in lowers {
-            if reader.bindings.contains_key(name) || input.bindings.contains_key(name) {
+            if input.bindings.contains_key(name) {
                 continue;
             }
             let ty = if let Some(previous) = inferred.remove(name) {
@@ -164,6 +169,13 @@ impl Symbols<'_> {
             };
             inferred.insert(name.to_owned(), ty);
         }
+        if variables.len() > 1 && header.contains(":T") {
+            self.propagate_lowers(header, &input.bindings, &mut inferred, at)?;
+        }
+        // The same equality constraints apply to direct and propagated
+        // lower bounds, including those introduced by S extends T.
+        inferred
+            .retain(|name, _| result == Some(name.as_str()) || !reader.bindings.contains_key(name));
         input.bindings.extend(inferred);
         self.constrain_upper(reader, variables, upper, &mut input.bindings, at)?;
         for (name, _) in variables {
@@ -175,6 +187,59 @@ impl Symbols<'_> {
                 }
                 reader.bindings.insert((*name).into(), actual);
             }
+        }
+        Ok(())
+    }
+
+    /// Incorporate A <: S and S <: T as A <: T (JLS §18.3.1).
+    /// Each variable can have at most one direct variable bound. Process
+    /// leaves first so a chain of n variables needs at most n - 1 joins.
+    fn propagate_lowers(
+        &mut self,
+        header: &str,
+        equalities: &HashMap<String, Ty>,
+        inferred: &mut HashMap<String, Ty>,
+        at: Node<'_>,
+    ) -> Result<()> {
+        let mut reader = Signature::new(header);
+        reader.mode = ReadMode::Preserve;
+        let variables = reader.declarations().at(at)?;
+        let indices: HashMap<_, _> = variables
+            .iter()
+            .enumerate()
+            .map(|(i, (name, _))| (*name, i))
+            .collect();
+        let mut parents = vec![None; variables.len()];
+        let mut pending = vec![0usize; variables.len()];
+        for (i, (_, bounds)) in variables.iter().enumerate() {
+            if let [Ty::Variable(parent, _)] = bounds.as_slice()
+                && let Some(&key) = indices.get(parent.as_str())
+            {
+                parents[i] = Some(key);
+                pending[key] += 1;
+            }
+        }
+        let mut ready: Vec<_> = (0..variables.len()).filter(|&i| pending[i] == 0).collect();
+        while let Some(i) = ready.pop() {
+            let Some(parent) = parents[i] else { continue };
+            let child = variables[i].0;
+            let name = variables[parent].0;
+            if !equalities.contains_key(name)
+                && let Some(ty) = equalities.get(child).or_else(|| inferred.get(child))
+            {
+                let bound = match inferred.get(name) {
+                    Some(previous) => self.join_reference(previous, ty, at)?,
+                    None => ty.clone(),
+                };
+                inferred.insert(name.to_owned(), bound);
+            }
+            pending[parent] -= 1;
+            if pending[parent] == 0 {
+                ready.push(parent);
+            }
+        }
+        if pending.iter().any(|&n| n != 0) {
+            return Err(error(at, "cyclic type variable bounds"));
         }
         Ok(())
     }
@@ -450,7 +515,11 @@ impl Symbols<'_> {
                     Ok(())
                 };
                 if let Ty::Variable(..) = bound {
-                    bind(bound, lower.as_ref().unwrap_or(&actual))?;
+                    // A plain dependency contributes a lower bound during
+                    // inference. Only a recursive projection fixes a type.
+                    if lower.is_some() || !matches!(reader.mode, ReadMode::Constraints { .. }) {
+                        bind(bound, lower.as_ref().unwrap_or(&actual))?;
+                    }
                 } else if !bound.arguments().is_empty() {
                     let projected =
                         self.supertype_arguments(&actual, bound.class_name().at(at)?, at)?;

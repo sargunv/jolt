@@ -1240,33 +1240,34 @@ impl Declaration<'_> {
         Ok(())
     }
 
-    pub(super) fn validate_constructors(&self) -> Result<()> {
-        let edges: HashMap<_, _> = self
-            .methods
-            .iter()
-            .filter_map(|m| {
-                Some((
-                    m.member.descriptor.as_str(),
-                    (m.delegates_to.get()?.as_str(), m.node),
-                ))
-            })
-            .collect();
-        let mut visited = HashSet::new();
-        for &start in edges.keys() {
+    /// Check.checkCyclicConstructors walks callers in declaration order.
+    /// TreeInfo.diagnosticPositionFor locates the first call to the symbol
+    /// where the walk re-enters the current chain.
+    pub(super) fn validate_constructors(&self, symbols: &mut Symbols<'_>) {
+        let mut edges = HashMap::new();
+        let mut first_call = HashMap::new();
+        let mut callers = Vec::new();
+        for method in &self.methods {
+            if let Some((target, position)) = method.delegates_to.get() {
+                let caller = method.member.descriptor.as_str();
+                callers.push(caller);
+                edges.insert(caller, target.as_str());
+                first_call.entry(target.as_str()).or_insert(*position);
+            }
+        }
+        for mut next in callers {
             let mut chain = HashSet::new();
-            let mut next = start;
-            while let Some(&(target, site)) = edges.get(next) {
-                if visited.contains(next) {
-                    break;
-                }
-                if !chain.insert(next) {
-                    return Err(error(site, "recursive constructor invocation"));
-                }
+            while let Some(target) = edges.remove(next) {
+                chain.insert(next);
                 next = target;
             }
-            visited.extend(chain);
+            if chain.contains(next) {
+                let mut failure = error(self.header.node, "recursive constructor invocation")
+                    .with_detail(crate::diagnostic::Detail::RecursiveConstructor);
+                failure.offset = first_call[next];
+                symbols.log.at(self.unit.source, failure);
+            }
         }
-        Ok(())
     }
 }
 

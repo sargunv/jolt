@@ -345,12 +345,17 @@ and packs any variable arguments into an array.
 
 A Java 25 constructor can check arguments, declare locals and assign fields of
 its own class before calling the superclass constructor. The early assignment
-rules forbid reading the uninitialized instance. An enum with constant-specific
-class bodies is implicitly sealed. Each body supplies a final anonymous
-subclass. The class initializer calls a private factory to build the array of
-constants. `values()` clones the array. Each enum constructor receives the
-constant name and ordinal before its source parameters. The descriptor includes
-those two synthetic arguments and the generic signature omits them.
+rules forbid reading the uninitialized instance. Jolt follows delegating
+constructors in declaration order. When a chain revisits a constructor, the
+diagnostic points to the first `this` call that targets that constructor. Each
+call participates in at most one traversal.
+
+An enum with constant-specific class bodies is implicitly sealed. Each body
+supplies a final anonymous subclass. The class initializer calls a private
+factory to build the array of constants. `values()` clones the array. Each enum
+constructor receives the constant name and ordinal before its source parameters.
+The descriptor includes those two synthetic arguments and the generic signature
+omits them.
 
 Assertions use the assertion status of the top-level type. The compiler
 initializes a synthetic flag before user static initializers and skips both
@@ -466,6 +471,15 @@ The compiler widens to `?` after two levels of nested projections or sixteen
 branches in one join. Conditional expressions in an assignment or invocation
 context can pass the target type to both branches. A generic call returning a
 boxed number can then keep a null result without an implicit unboxing step.
+
+For `<T> T choose(T a, T b)`, assigning the result to an interface type gives
+`T` an upper bound. The arguments can imply a more precise type. If both extend
+the same base class and implement the interface, the inferred intersection can
+erase to the base class. A value read from a generic field can therefore need a
+cast to the base class before the call. Supplying the interface as an explicit
+type argument fixes `T` to that interface instead. For a declaration such as
+`<T, S extends T>`, each lower bound on `S` also constrains `T`. The compiler
+processes these dependencies from leaves to roots, joining bounds once per edge.
 
 The type used for overload selection can differ from the type a JVM instruction
 leaves on the stack. For `List<String> xs`, the source type of `xs.get(0)` is
