@@ -1439,6 +1439,49 @@ def dependency_cases():
 
 
 def lexical_cases():
+    # A constructor's own parameter can shadow the class parameter (JLS
+    # §§6.4.1, 15.9.3). Renaming that binder must preserve overload selection.
+    yield program(
+        "infer-identity-diamond",
+        """
+        var shadow = new Shadow<>("text");
+        var distinct = new Distinct<>("text");
+        var linked = new Linked<>("text");
+        Shadow<Number> targeted = new Shadow<>("text");
+        print(shadow.read());
+        print(distinct.read());
+        print(linked.read());
+        print(targeted.read());
+        """,
+        """
+        static class Shadow<T> {
+            <T> Shadow(T x) {}
+            T read() { return null; }
+        }
+        static class Distinct<T> {
+            <U> Distinct(U x) {}
+            T read() { return null; }
+        }
+        static class Linked<T> {
+            Linked(T x) {}
+            T read() { return null; }
+        }
+        static void print(Object value) { System.out.println("object"); }
+        static void print(String value) { System.out.println("string"); }
+        """,
+    )
+    for binder in ("T", "U"):
+        yield invalid(
+            f"infer-identity-field-{binder.lower()}",
+            "prob.found.req",
+            f"""
+            static class Entry<T extends Number> {{
+                T field;
+                static <T> T id(T x) {{ return x; }}
+                <{binder} extends Number> {binder} test({binder} arg) {{ return id(field); }}
+            }}
+            """,
+        )
     yield Case(
         "infer-forward-member",
         {

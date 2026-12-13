@@ -22,7 +22,7 @@
  * or visit www.oracle.com if you need additional information or have any
  * questions.
  */
-// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// Modified for Jolt on 2026-12-13. Rust port of OpenJDK javac 25.0.3.
 // See licenses/openjdk for source files and additional notices.
 
 //! Source positions and the boundary between invalid and unsupported input.
@@ -998,7 +998,7 @@ impl fmt::Display for Ty {
             Self::Double => "double",
             Self::Null => "null",
             Self::Wildcard => "?",
-            Self::Variable(s, _) => s,
+            Self::Variable(s, _) => return write!(f, "{s}"),
             Self::Class(name) => return f.write_str(&name.replace('/', ".")),
             Self::Applied(name, args) => {
                 return write!(f, "{}<{}>", name.replace('/', "."), arguments(args));

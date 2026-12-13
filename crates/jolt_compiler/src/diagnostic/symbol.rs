@@ -22,7 +22,7 @@
  * or visit www.oracle.com if you need additional information or have any
  * questions.
  */
-// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// Modified for Jolt on 2026-12-13. Rust port of OpenJDK javac 25.0.3.
 // See licenses/openjdk for source files and additional notices.
 
 //! Declaration symbols in diagnostics. Always print the declaration's
@@ -313,7 +313,7 @@ pub(super) fn method_location(
 /// bound the total expansions across every argument and nested diagnostic.
 #[derive(Default)]
 pub(crate) struct TypePrinter {
-    ids: std::collections::HashMap<String, usize>,
+    ids: std::collections::HashMap<crate::types::TypeVar, usize>,
     expansions: usize,
 }
 

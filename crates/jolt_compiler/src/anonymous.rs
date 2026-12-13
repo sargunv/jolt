@@ -22,7 +22,7 @@
  * or visit www.oracle.com if you need additional information or have any
  * questions.
  */
-// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// Modified for Jolt on 2026-12-13. Rust port of OpenJDK javac 25.0.3.
 // See licenses/openjdk for source files and additional notices.
 
 //! Anonymous classes (JLS §15.9.5). Attribution happens at the allocation
@@ -360,7 +360,7 @@ impl<'s> Body<'s, '_, '_> {
         let mut pending = vec![base];
         while let Some(ty) = pending.pop() {
             match ty {
-                Ty::Variable(name, _) if name.starts_with("capture#") => {
+                Ty::Variable(crate::types::TypeVar::Capture(_), _) => {
                     return Err(error(
                         at,
                         "cannot express captured type in anonymous superclass",

@@ -22,7 +22,7 @@
  * or visit www.oracle.com if you need additional information or have any
  * questions.
  */
-// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// Modified for Jolt on 2026-12-13. Rust port of OpenJDK javac 25.0.3.
 // See licenses/openjdk for source files and additional notices.
 
 //! JLS §§4.9, 9.8, 9.9 and 15.16. An intersection induces one interface.
@@ -146,7 +146,7 @@ impl<'s> Body<'s, '_, '_> {
                             host: self.symbols.nest_host(&self.class.name).replace('/', "."),
                             method,
                             owner,
-                            exception: name.clone(),
+                            exception: name.to_string(),
                         },
                     )));
                 }

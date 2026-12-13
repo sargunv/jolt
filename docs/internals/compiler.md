@@ -609,11 +609,21 @@ result, variable bounds and thrown types can be shared by declarations with
 identical signatures. The declaring class and the receiver's projection onto
 that class belong to the member lookup.
 
+The signature reader leaves a formal like `T` symbolic. A source type parameter
+is identified by its compilation unit and declaration node. The name is used to
+resolve a reference and to write a classfile signature. Once resolved, the
+declaration supplies the bounds even if a nearer declaration has the same name.
+Wildcard captures have their own identities. Generic functional descriptors use
+parameter positions to compare declarations that differ only in spelling.
+
 Each attempt to instantiate a candidate has its own `InferenceContext`. Receiver
-substitutions and explicit arguments enter that context. A method parameter
-shadows a class parameter with the same name. For an inherited member of
-`Outer<T>.Inner`, the declaring type includes the enclosing instance's argument
-for `T`, even when `Inner` declares no type parameters.
+substitutions and explicit arguments enter that context. For an inherited member
+of `Outer<T>.Inner`, the declaring type includes the enclosing instance's
+argument for `T`, even when `Inner` declares no type parameters. A method type
+parameter shadows a class parameter in the method signature. For example, in
+`class Box<T> { <T> Box(T value) {} }` the argument to `new Box<>("s")`
+constrains only the constructor's `T`. Without a target type the class argument
+defaults to `Object`.
 
 Argument and target types supply equality, lower and upper bounds. For example,
 when a method returns `T[]`, assignment to `Number[]` constrains `T` from above.
@@ -629,8 +639,15 @@ bounds and 4,096 bytes of projected substitutions in signature form. For a
 candidate with several functional operands, the compiler uses one provisional
 context to compute their descriptor results before substituting defaults. A
 default for one operand cannot determine another operand's result. Checking the
-completed argument list starts a fresh attempt. The compiler still uses
-generated variable names in functional targets. It cannot yet suspend an
+completed argument list starts a fresh attempt.
+
+A deferred operand can refer to an unsolved variable of the enclosing call.
+`MethodSearch` assigns each candidate a scope. The scope and the formal's
+position identify that variable across provisional targets and the completed
+argument list. Only the corresponding candidate can substitute a solution for
+it. Simultaneous substitution preserves variables belonging to other calls. The
+scope carries no bounds or speculative solution. Bindings inside a decoded
+signature still use the declaration's names. The compiler cannot yet suspend an
 arbitrary nested call and propagate its constraints to the enclosing invocation.
 
 Capture conversion keeps separate upper and lower bounds for wildcard arguments.

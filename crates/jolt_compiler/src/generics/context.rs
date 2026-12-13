@@ -22,13 +22,14 @@
  * or visit www.oracle.com if you need additional information or have any
  * questions.
  */
-// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// Modified for Jolt on 2026-12-13. Rust port of OpenJDK javac 25.0.3.
 // See licenses/openjdk for source files and additional notices.
 
 //! Reduction of invocation constraints (JLS §§18.2–18.4). A formal type
 //! belongs to the declaration. Only occurrences in that type can name
 //! variables in this inference context. Actual types are never rebound.
-use super::{FunctionalOperand, Inference, ReadMode, Signature, Variables};
+use super::{FunctionalOperand, Inference, ReadMode, Signature, TypeVar, Variables};
+use crate::types::InferenceScope;
 use crate::{Node, Required, Result, symbols::Symbols, types::Ty};
 use jolt_classfile::Kind;
 use std::{collections::HashMap, sync::Arc};
@@ -71,7 +72,7 @@ impl Bounds {
         }
         let result = matches!(relation, Relation::Result | Relation::Contained);
         match formal {
-            Ty::Variable(name, _) => match actual {
+            Ty::Variable(TypeVar::Signature(name), _) => match actual {
                 Ty::Wildcard => {}
                 Ty::Extends(upper) if result => {
                     if !matches!(upper.as_ref(), Ty::Class(n) if n == "java/lang/Object") {
@@ -99,7 +100,7 @@ impl Bounds {
                 }
             }
             Ty::Extends(bound) if !result => {
-                if let Ty::Variable(name, _) = &**bound {
+                if let Ty::Variable(TypeVar::Signature(name), _) = &**bound {
                     self.lower.push((name.clone(), actual.clone().read_type()));
                 } else {
                     self.reduce(bound, actual, Relation::Equal);
@@ -111,7 +112,7 @@ impl Bounds {
                     value = lower;
                 }
                 if !matches!(value, Ty::Null | Ty::Wildcard | Ty::Extends(_)) {
-                    if let Ty::Variable(name, _) = &**bound {
+                    if let Ty::Variable(TypeVar::Signature(name), _) = &**bound {
                         self.upper.push((name.clone(), value.clone()));
                     } else {
                         self.reduce(bound, value, Relation::Equal);
@@ -172,7 +173,7 @@ impl MethodType {
     pub(super) fn repeated(&self, name: &str) -> bool {
         let mut uses = 0;
         self.params.iter().any(|ty| {
-            ty.any_variable(|key| {
+            ty.any_parameter(|key| {
                 uses += usize::from(key == name);
                 uses == 2
             })
@@ -205,17 +206,23 @@ impl MethodType {
     /// Invariant type arguments in later parameters can supply equality
     /// constraints before the first poly expression has a type. A direct
     /// T or ? extends T contributes a lower bound and cannot pin T alone.
-    pub(crate) fn invariant_parameters(&self) -> Option<Vec<Ty>> {
+    pub(crate) fn invariant_parameters(&self, scope: InferenceScope) -> Option<Vec<Ty>> {
         let (first, rest) = self.params.split_first()?;
         if !first.arguments().iter().any(
-            |a| matches!(a, Ty::Variable(n, _) if self.variables.iter().any(|(var, _)| var == n)),
+            |a| matches!(a, Ty::Variable(TypeVar::Signature(n), _) if self.variables.iter().any(|(var, _)| var == n)),
         ) {
             return None;
         }
         let mut bindings = HashMap::new();
-        for (name, bounds) in &self.variables {
+        for (slot, (name, bounds)) in self.variables.iter().enumerate() {
             let owner = bounds.first()?.class_name()?;
-            bindings.insert(name.clone(), Ty::Variable(name.clone(), owner.into()));
+            bindings.insert(
+                name.clone(),
+                Ty::Variable(
+                    TypeVar::Inference(crate::types::InferenceVar { scope, slot }),
+                    owner.into(),
+                ),
+            );
         }
         Some(instantiate_types(rest, &bindings))
     }
@@ -230,7 +237,7 @@ impl MethodType {
         if self
             .params
             .iter()
-            .any(|param| param.any_variable(|name| !bindings.contains_key(name)))
+            .any(|param| param.any_parameter(|name| !bindings.contains_key(name)))
         {
             return None;
         }
@@ -244,7 +251,7 @@ impl MethodType {
     pub(super) fn throws_variable(&self, name: &str) -> bool {
         self.throws
             .iter()
-            .any(|ty| matches!(ty, Ty::Variable(n, _) if n == name))
+            .any(|ty| matches!(ty, Ty::Variable(TypeVar::Signature(n), _) if n == name))
     }
 
     pub(super) fn bounds(&self, bindings: &HashMap<String, Ty>) -> Variables<'_> {
@@ -310,6 +317,7 @@ pub(super) struct InferenceContext<'a> {
     pub unchecked: bool,
     pub variables: Variables<'a>,
     pub method: &'a MethodType,
+    pub scope: InferenceScope,
 }
 
 impl Symbols<'_> {
@@ -335,6 +343,7 @@ impl Symbols<'_> {
         let mut context = InferenceContext {
             bindings,
             method: sig,
+            scope: site.deferred_scope.unwrap_or_else(|| self.fresh_scope()),
             variables,
             unchecked: site.unchecked,
         };
@@ -357,7 +366,7 @@ impl Symbols<'_> {
         if sig
             .variables
             .iter()
-            .any(|(_, b)| b.iter().any(|t| t.any_variable(|_| true)))
+            .any(|(_, b)| b.iter().any(|t| t.any_parameter(|_| true)))
         {
             declared.extend(
                 sig.variables
@@ -492,7 +501,7 @@ impl Ty {
         unbound: Unbound,
     ) {
         match self {
-            Ty::Variable(name, _) => {
+            Ty::Variable(TypeVar::Signature(name), _) => {
                 if matches!(actual, Some(Ty::Null)) {
                     *self = Ty::Null;
                 } else if let Some(ty) = bindings.get(name) {

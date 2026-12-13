@@ -22,7 +22,7 @@
  * or visit www.oracle.com if you need additional information or have any
  * questions.
  */
-// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// Modified for Jolt on 2026-12-13. Rust port of OpenJDK javac 25.0.3.
 // See licenses/openjdk for source files and additional notices.
 
 //! Expression attribution and lowering. Resolve assignable locations once,
@@ -130,7 +130,7 @@ enum FieldAccess {
 pub(super) enum Receiver {
     Type(String),
     /// Type-variable qualifier, e.g. `T.CONSTANT`. No operand on the stack.
-    TypeVariable(String, String),
+    TypeVariable(crate::types::TypeVar, String),
     Value(Ty),
     Super,
     OuterSuper {
@@ -153,7 +153,7 @@ pub(super) fn invocation(flags: u16, interface: bool) -> Invoke {
 }
 
 impl Receiver {
-    fn variable(&self) -> Option<&str> {
+    fn variable(&self) -> Option<&crate::types::TypeVar> {
         match self {
             Self::TypeVariable(name, _) | Self::Value(Ty::Variable(name, _)) => Some(name),
             _ => None,
@@ -2402,7 +2402,7 @@ impl<'s> Body<'s, '_, '_> {
         };
         let unique = candidates.len() == 1;
         let mut target = None;
-        for candidate in candidates {
+        for (candidate_index, candidate) in candidates.iter().enumerate() {
             let descriptor = &candidate.member.descriptor;
             let (mut params, _) =
                 self.symbols
@@ -2438,12 +2438,15 @@ impl<'s> Body<'s, '_, '_> {
             }
             let nested_diamond = unique
                 && matches!(arg, j::Expression::ObjectCreationExpression(o) if uses_diamond(o));
+            let scope = search.scope(candidate_index);
             let hints = (unique && index == 0 && arity > 1 && site.explicit.is_empty())
-                .then(|| self.sibling_bounds(candidate, expressions, nested_diamond, at))
+                .then(|| self.sibling_bounds(candidate, expressions, nested_diamond, scope, at))
                 .flatten();
             let site = Inference {
                 hints: hints.as_deref().unwrap_or(site.hints),
                 nested_diamond,
+                prior: &prior[..slot],
+                deferred_scope: Some(scope),
                 ..site
             };
             self.symbols.contextual_parameters(
@@ -2451,10 +2454,7 @@ impl<'s> Body<'s, '_, '_> {
                 candidate,
                 &mut params,
                 std::iter::once((slot, site.functional)),
-                Inference {
-                    prior: &prior[..slot],
-                    ..site
-                },
+                site,
                 at,
             )?;
             let param = if spread && slot + 1 == params.len() {

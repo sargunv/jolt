@@ -22,7 +22,7 @@
  * or visit www.oracle.com if you need additional information or have any
  * questions.
  */
-// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// Modified for Jolt on 2026-12-13. Rust port of OpenJDK javac 25.0.3.
 // See licenses/openjdk for source files and additional notices.
 
 //! Collect and solve invocation constraints, then check the specialized signature.
@@ -30,6 +30,7 @@ use super::{
     Bounds, Inference, InferenceContext, MethodType, Operands, Variables,
     context::substituted_bounds,
 };
+use crate::types::{InferenceVar, TypeVar};
 use crate::{Node, Required, Result, error, symbols::Symbols, types::Ty, unsupported};
 use jolt_classpath::Member;
 use std::collections::HashMap;
@@ -49,27 +50,40 @@ fn charge_substitution(budget: &mut usize, value: &Ty, at: Node<'_>) -> Result<(
 }
 
 impl InferenceContext<'_> {
-    /// Resolve the remaining diamond arguments after incorporating
-    /// equalities from the full invocation, before checking the bounds.
-    fn resolve_dependent_arguments(&mut self, at: Node<'_>) -> Result<()> {
-        let mut budget = 4096_usize;
-        let mut resolved = Vec::new();
+    /// Resolve references exported from this candidate's provisional
+    /// targets. Substitute simultaneously, so a replacement remains in
+    /// its own scope even when nested calls use the same declaration.
+    fn complete_deferred(&mut self, at: Node<'_>) -> Result<()> {
+        let mut budget = 4096;
+        let mut changes = Vec::new();
         for (name, ty) in &self.bindings {
-            for (i, arg) in ty.arguments().iter().enumerate() {
-                if let Ty::Variable(key, _) = arg
-                    && let Some(key) = key.strip_prefix("#inv:")
-                    && let Some(value) = self.bindings.get(key)
-                {
-                    charge_substitution(&mut budget, value, at)?;
-                    resolved.push((name.clone(), i, value.clone()));
+            if !ty.any_variable(|v| matches!(v, TypeVar::Inference(id) if id.scope == self.scope)) {
+                continue;
+            }
+            let mut value = ty.clone();
+            let mut pending = vec![&mut value];
+            while let Some(part) = pending.pop() {
+                match part {
+                    Ty::Variable(TypeVar::Inference(id), _) if id.scope == self.scope => {
+                        if let Some((formal, _)) = self.method.variables.get(id.slot)
+                            && let Some(solution) = self.bindings.get(formal)
+                        {
+                            charge_substitution(&mut budget, solution, at)?;
+                            part.clone_from(solution);
+                        }
+                    }
+                    Ty::Array(t) | Ty::Extends(t) | Ty::Super(t) => pending.push(t),
+                    Ty::Applied(_, args) => pending.extend(args),
+                    Ty::Inner(_, inner) => {
+                        pending.push(&mut inner.owner);
+                        pending.extend(&mut inner.arguments);
+                    }
+                    _ => {}
                 }
             }
+            changes.push((name.clone(), value));
         }
-        for (name, i, value) in resolved {
-            if let Some(Ty::Applied(_, args)) = self.bindings.get_mut(&name) {
-                args[i] = value;
-            }
-        }
+        self.bindings.extend(changes);
         Ok(())
     }
 }
@@ -225,7 +239,7 @@ impl Symbols<'_> {
                     return Err(unsupported(at, "generic bound incorporation too large"));
                 }
                 let witness = equal.get(name).or_else(|| lower.get(name));
-                if let Ty::Variable(key, _) = bound {
+                if let Ty::Variable(TypeVar::Signature(key), _) = bound {
                     // A <: S and S <: T imply A <: T. A target S <: B
                     // alone does not imply B <: T.
                     if let Some(&next) = indices.get(key.as_str())
@@ -247,7 +261,7 @@ impl Symbols<'_> {
                 // For T <: G<U> and T <: H, the matching supertype of H
                 // can fix U by equality. The same reduction applies to
                 // a proper subtype of T, including a recursive G<T>.
-                if !bound.any_variable(|n| indices.contains_key(n) && !equal.contains_key(n)) {
+                if !bound.any_parameter(|n| indices.contains_key(n) && !equal.contains_key(n)) {
                     continue;
                 }
                 let Some(ty) = witness
@@ -266,7 +280,7 @@ impl Symbols<'_> {
                 let mut discovered = Vec::new();
                 for (key, value) in implied.equal {
                     if let Some(&next) = indices.get(key.as_str())
-                        && !matches!(&value, Ty::Variable(name, _) if name.starts_with("#inv:"))
+                        && !matches!(&value, Ty::Variable(TypeVar::Inference(_), _))
                         && !equal.contains_key(&key)
                     {
                         charge_substitution(&mut budget, &value, at)?;
@@ -490,7 +504,7 @@ impl Symbols<'_> {
         for (name, bounds) in variables {
             let mut linked = false;
             for bound in bounds {
-                bound.any_variable(|n| {
+                bound.any_parameter(|n| {
                     references.insert(n.to_owned());
                     linked = true;
                     false
@@ -534,11 +548,12 @@ impl Symbols<'_> {
     /// unchecked conversion before the grounded descriptor is validated.
     pub(crate) fn unchecked_input_bounds(
         &mut self,
-        method: &MethodType,
+        open: &super::OpenMethod,
         parameters: &[Ty],
-        inputs: &HashMap<String, Ty>,
+        inputs: &HashMap<InferenceVar, Ty>,
         at: Node<'_>,
     ) -> Result<bool> {
+        let method = &open.declaration;
         if !method.parameterized_bounds() {
             return Ok(false);
         }
@@ -547,8 +562,9 @@ impl Symbols<'_> {
         // A provisional result from a constructor reference can still
         // acquire arguments during target typing.
         for parameter in parameters {
-            if let Ty::Variable(key, _) = parameter
-                && let Some(name) = key.strip_prefix("#inv:")
+            if let Ty::Variable(TypeVar::Inference(key), _) = parameter
+                && key.scope == open.scope
+                && let Some((name, _)) = method.variables.get(key.slot)
                 && let Some(actual) = inputs.get(key)
             {
                 bindings.insert(name.to_owned(), actual.clone());
@@ -576,7 +592,7 @@ impl Symbols<'_> {
     ) -> Result<()> {
         let mut variables = std::mem::take(&mut context.variables);
         let result_name = match &context.method.result {
-            Ty::Variable(name, _) => Some(name.as_str()),
+            Ty::Variable(TypeVar::Signature(name), _) => Some(name.as_str()),
             _ => None,
         };
         if let Some(wrapper) = target.and_then(Ty::wrapper)
@@ -743,10 +759,12 @@ impl Symbols<'_> {
             Parameters { types, spread },
             at,
         )?;
-        context.resolve_dependent_arguments(at)?;
+        if site.deferred_scope.is_some() && has_variables {
+            context.complete_deferred(at)?;
+        }
         let InferenceContext {
             method,
-            bindings,
+            mut bindings,
             unchecked,
             ..
         } = context;
@@ -769,6 +787,7 @@ impl Symbols<'_> {
         };
         let exceptions = method.exceptions(&bindings, member, at)?;
         let result = if site.diamond {
+            method.retain_receiver_bindings(&mut bindings);
             self.complete_diamond(owner, site.receiver, &bindings, at)?
         } else if unchecked {
             ret.erasure().into_owned()

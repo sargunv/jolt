@@ -22,7 +22,7 @@
  * or visit www.oracle.com if you need additional information or have any
  * questions.
  */
-// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// Modified for Jolt on 2026-12-13. Rust port of OpenJDK javac 25.0.3.
 // See licenses/openjdk for source files and additional notices.
 
 //! Types.TypeProjection (JLS §4.10.5). Captures belong to a use of a
@@ -79,7 +79,7 @@ enum Direction {
 struct Projection<'a, 's, 'db> {
     symbols: &'a mut Symbols<'db>,
     at: Node<'s>,
-    seen: Vec<String>,
+    seen: Vec<crate::types::TypeVar>,
     remaining: usize,
 }
 

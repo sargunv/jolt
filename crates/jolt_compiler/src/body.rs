@@ -22,7 +22,7 @@
  * or visit www.oracle.com if you need additional information or have any
  * questions.
  */
-// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// Modified for Jolt on 2026-12-13. Rust port of OpenJDK javac 25.0.3.
 // See licenses/openjdk for source files and additional notices.
 
 //! Statement lowering and local-variable flow. A statement's result says
@@ -2133,7 +2133,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
                 }
             }
         } else if let Ty::Variable(name, _) = &source
-            && let Some(parameter) = crate::generics::variable(name, at)
+            && let Some(parameter) = name.declaration(at)
             && let Some((list, _)) = crate::generics::declared_bounds(parameter)?
         {
             for (index, bound) in crate::generics::bounds(list)?.into_iter().enumerate() {

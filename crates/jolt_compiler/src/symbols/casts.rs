@@ -254,7 +254,7 @@ impl Symbols<'_> {
             for arg in args {
                 let index = constrained.len();
                 constrained.push(unbounded(arg));
-                *arg = Ty::Variable(index.to_string(), String::new());
+                *arg = Ty::Variable(crate::types::TypeVar::Projection(index), String::new());
             }
             let Some(next) = owner else { break };
             cursor = next;
@@ -265,12 +265,8 @@ impl Symbols<'_> {
         let mut pending = vec![&projected];
         while let Some(ty) = pending.pop() {
             match ty {
-                Ty::Variable(name, _) => {
-                    if let Some(slot) = name
-                        .parse::<usize>()
-                        .ok()
-                        .and_then(|i| constrained.get_mut(i))
-                    {
+                Ty::Variable(crate::types::TypeVar::Projection(index), _) => {
+                    if let Some(slot) = constrained.get_mut(*index) {
                         *slot = true;
                     }
                 }

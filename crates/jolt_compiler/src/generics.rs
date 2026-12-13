@@ -22,7 +22,7 @@
  * or visit www.oracle.com if you need additional information or have any
  * questions.
  */
-// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// Modified for Jolt on 2026-12-13. Rust port of OpenJDK javac 25.0.3.
 // See licenses/openjdk for source files and additional notices.
 
 //! Type arguments survive attribution and Signature emission. The operand
@@ -32,7 +32,7 @@ use crate::{
     declarations::Unit,
     error, item,
     symbols::{Symbols, qualified},
-    types::{InnerType, Ty},
+    types::{InferenceScope, InnerType, Ty, TypeVar},
     unsupported,
 };
 use jolt_classfile::Kind;
@@ -65,7 +65,11 @@ impl Ty {
             Self::Wildcard => "*".into(),
             Self::Extends(bound) => format!("+{}", bound.signature()),
             Self::Super(bound) => format!("-{}", bound.signature()),
-            Self::Variable(name, _) => format!("T{name};"),
+            // Only declared type parameters have a JVMS type variable signature.
+            Self::Variable(var, _) => match var.name() {
+                Some(name) => format!("T{name};"),
+                None => self.descriptor(),
+            },
             Self::Applied(name, args) => {
                 let args: String = args.iter().map(Self::signature).collect();
                 format!("L{name}<{args}>;")
@@ -125,10 +129,10 @@ impl Ty {
     pub(super) fn substitute_functional(
         &mut self,
         formal: &Self,
-        bindings: Option<&HashMap<String, Self>>,
+        bindings: Option<&HashMap<crate::types::InferenceVar, Self>>,
     ) {
         match (self, formal) {
-            (slot, Self::Variable(name, bound)) => {
+            (slot, Self::Variable(TypeVar::Inference(name), bound)) => {
                 // A producer's provisional ? extends bound becomes invariant
                 // when another functional argument fixes the result variable.
                 let current = match &*slot {
@@ -155,11 +159,15 @@ impl Ty {
         }
     }
 
-    pub(super) fn any_variable(&self, mut test: impl FnMut(&str) -> bool) -> bool {
+    fn any_parameter(&self, mut test: impl FnMut(&str) -> bool) -> bool {
+        self.any_variable(|key| matches!(key, TypeVar::Signature(name) if test(name)))
+    }
+
+    pub(super) fn any_variable(&self, mut test: impl FnMut(&TypeVar) -> bool) -> bool {
         self.visit_variables(&mut test)
     }
 
-    fn visit_variables(&self, test: &mut impl FnMut(&str) -> bool) -> bool {
+    fn visit_variables(&self, test: &mut impl FnMut(&TypeVar) -> bool) -> bool {
         match self {
             Self::Variable(name, _) => test(name),
             Self::Array(ty) | Self::Extends(ty) | Self::Super(ty) => ty.visit_variables(test),
@@ -235,18 +243,18 @@ pub(super) struct FunctionType {
 #[derive(Default)]
 pub(super) struct Captures {
     next: usize,
-    wildcards: HashMap<String, Ty>,
-    intersections: HashMap<String, Arc<[Ty]>>,
-    wildcard_bounds: HashMap<String, Arc<[Ty]>>,
-    names: HashMap<Arc<[Ty]>, String>,
+    wildcards: HashMap<TypeVar, Ty>,
+    intersections: HashMap<TypeVar, Arc<[Ty]>>,
+    wildcard_bounds: HashMap<TypeVar, Arc<[Ty]>>,
+    names: HashMap<Arc<[Ty]>, TypeVar>,
 }
 
 impl Captures {
-    pub(super) fn wildcard(&self, name: &str) -> Option<&Ty> {
+    pub(super) fn wildcard(&self, name: &TypeVar) -> Option<&Ty> {
         self.wildcards.get(name)
     }
 
-    pub(super) fn lower_bound(&self, name: &str) -> Option<&Ty> {
+    pub(super) fn lower_bound(&self, name: &TypeVar) -> Option<&Ty> {
         match self.wildcard(name)? {
             Ty::Super(lower) => Some(lower),
             _ => None,
@@ -255,14 +263,14 @@ impl Captures {
 
     // An unknown subtype of A & B can be read as either bound. It cannot
     // be assigned an arbitrary value that happens to implement both.
-    fn read_bounds(&self, name: &str) -> Option<&Arc<[Ty]>> {
+    fn read_bounds(&self, name: &TypeVar) -> Option<&Arc<[Ty]>> {
         self.intersections
             .get(name)
             .or_else(|| self.wildcard_bounds.get(name))
     }
 
-    fn fresh(&mut self) -> String {
-        let name = format!("capture#{}", self.next);
+    fn fresh(&mut self) -> TypeVar {
+        let name = TypeVar::Capture(self.next);
         self.next += 1;
         name
     }
@@ -286,7 +294,7 @@ impl Symbols<'_> {
             .filter(|(_, list)| {
                 list.len() > 1 || list.first().is_some_and(|b| !b.arguments().is_empty())
             })
-            .map(|(i, list)| (format!("#sam:{i}"), Arc::from(list.as_slice())));
+            .map(|(i, list)| (TypeVar::Descriptor(i), Arc::from(list.as_slice())));
         self.with_bounds(variables, check)
     }
 
@@ -323,13 +331,13 @@ impl Symbols<'_> {
                 }
                 continue;
             };
-            if name.contains('#') || self.captures.read_bounds(name).is_some() {
+            if self.captures.read_bounds(name).is_some() {
                 continue;
             }
             if variables.iter().any(|(key, _)| key == name) {
                 continue;
             }
-            let Some(parameter) = variable(name, at) else {
+            let Some(parameter) = name.declaration(at) else {
                 continue;
             };
             let Some((list, _)) = declared_bounds(parameter)? else {
@@ -365,7 +373,7 @@ impl Symbols<'_> {
 
     fn with_bounds<T>(
         &mut self,
-        variables: impl IntoIterator<Item = (String, Arc<[Ty]>)>,
+        variables: impl IntoIterator<Item = (TypeVar, Arc<[Ty]>)>,
         check: impl FnOnce(&mut Self) -> T,
     ) -> T {
         let mut installed = Vec::new();
@@ -502,7 +510,7 @@ impl<'a> Signature<'a> {
         for (index, name) in names.into_iter().enumerate() {
             self.bindings.insert(
                 name.into(),
-                Ty::Variable(format!("#sam:{index}"), "java/lang/Object".into()),
+                Ty::Variable(TypeVar::Descriptor(index), "java/lang/Object".into()),
             );
         }
         self.declarations().ok_or_else(failed)
@@ -517,24 +525,19 @@ impl<'a> Signature<'a> {
         for (index, (name, bounds)) in variables.iter().enumerate() {
             let mut first = bounds.first().at(at)?;
             let mut depth = 0;
-            while let Ty::Variable(var, _) = first
-                && let Some(parent) = var.strip_prefix("#sam:")
-            {
+            while let Ty::Variable(TypeVar::Descriptor(parent), _) = first {
                 if depth == 64 {
                     return Err(unsupported(at, "functional bound chain exceeds 64"));
                 }
                 depth += 1;
-                first = variables
-                    .get(parent.parse::<usize>().ok().at(at)?)
-                    .and_then(|(_, b)| b.first())
-                    .at(at)?;
+                first = variables.get(*parent).and_then(|(_, b)| b.first()).at(at)?;
             }
             let erasure = first
                 .class_name()
                 .ok_or_else(|| unsupported(at, "functional bound erasure"))?;
             self.bindings.insert(
                 (*name).into(),
-                Ty::Variable(format!("#sam:{index}"), erasure.into()),
+                Ty::Variable(TypeVar::Descriptor(index), erasure.into()),
             );
         }
         Ok(variables.into_iter().map(|(_, bounds)| bounds).collect())
@@ -662,8 +665,9 @@ impl<'a> Signature<'a> {
         self.rest = rest;
         if matches!(self.mode, ReadMode::Preserve | ReadMode::Closed) {
             return self.bindings.get(var).cloned().or_else(|| {
-                (self.mode == ReadMode::Preserve)
-                    .then(|| Ty::Variable(var.into(), "java/lang/Object".into()))
+                (self.mode == ReadMode::Preserve).then(|| {
+                    Ty::Variable(TypeVar::Signature(var.into()), "java/lang/Object".into())
+                })
             });
         }
         Some(
@@ -843,7 +847,7 @@ impl Symbols<'_> {
             }
         }
         for (param, formal) in params.iter_mut().zip(&method.params) {
-            if formal.any_variable(|name| !bindings.contains_key(name)) {
+            if formal.any_parameter(|name| !bindings.contains_key(name)) {
                 break;
             }
             param.clone_from(formal);
@@ -934,7 +938,7 @@ impl Symbols<'_> {
             .parameters()
             .at(at)?
             .into_iter()
-            .map(|var| Ty::Variable(var.into(), "java/lang/Object".into()))
+            .map(|var| Ty::Variable(TypeVar::Signature(var.into()), "java/lang/Object".into()))
             .collect();
         Ok(Ty::Applied(name.into(), args))
     }
@@ -1086,13 +1090,8 @@ impl Symbols<'_> {
                 }
                 substituted = true;
             }
-        } else if let Some(name) = signature
-            .strip_prefix('T')
-            .and_then(|s| s.strip_suffix(';'))
-            && variable(name, at).is_some()
-            && let Ty::Class(bound) = Ty::parse(descriptor, at)?
-        {
-            return Ok((Ty::Variable(name.into(), bound), false));
+        } else {
+            self.bind_implicit(owner, &mut reader.bindings, at);
         }
         if let Some(ty) = reader.read()
             && reader.rest.is_empty()
@@ -1115,6 +1114,8 @@ pub(super) enum FunctionalOperand {
 /// Receiver substitution and result constraints at a poly invocation.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Inference<'a> {
+    /// Free variables exported by the deferred operands of this candidate.
+    pub deferred_scope: Option<InferenceScope>,
     pub receiver: &'a [Ty],
     pub enclosing: Option<&'a Ty>,
     pub target: Option<&'a Ty>,
@@ -1184,7 +1185,7 @@ impl Symbols<'_> {
             .into_iter()
             .map(|(key, upper)| {
                 bounds.insert(key.to_owned(), upper);
-                Ty::Variable(key.into(), "java/lang/Object".into())
+                Ty::Variable(TypeVar::Signature(key.into()), "java/lang/Object".into())
             })
             .collect();
         let formal = Ty::Applied(name.to_owned(), parameters);
@@ -1192,7 +1193,9 @@ impl Symbols<'_> {
         Ok(projected
             .into_iter()
             .map(|ty| match ty {
-                Ty::Variable(key, _) => bounds.get(&key).cloned().unwrap_or_default(),
+                Ty::Variable(TypeVar::Signature(key), _) => {
+                    bounds.get(&key).cloned().unwrap_or_default()
+                }
                 _ => vec![],
             })
             .collect())
@@ -1222,7 +1225,7 @@ impl Symbols<'_> {
     ) -> Result<()> {
         for arg in ty.arguments() {
             if let Ty::Variable(name, _) = arg
-                && let Some(list) = variable(name, at).and_then(j::TypeParameter::bounds)
+                && let Some(list) = name.declaration(at).and_then(j::TypeParameter::bounds)
                 && let std::collections::hash_map::Entry::Vacant(slot) =
                     declared.entry(list.syntax().id())
             {
@@ -1276,7 +1279,7 @@ impl Symbols<'_> {
             let upper = if let Ty::Variable(name, _) = arg
                 && !declared.is_empty()
             {
-                variable(name, at)
+                name.declaration(at)
                     .and_then(j::TypeParameter::bounds)
                     .and_then(|list| declared.get(&list.syntax().id()))
             } else {
@@ -1499,6 +1502,22 @@ impl Symbols<'_> {
         Ok(())
     }
 
+    /// An unqualified member uses its declaring class's type parameters,
+    /// including inside type arguments and arrays. A method parameter of
+    /// the same name can shadow the class binder in the method signature.
+    fn bind_implicit(&self, owner: &str, bindings: &mut HashMap<String, Ty>, at: Node<'_>) {
+        if let Some(parameters) = self.type_parameters.get(owner) {
+            for ty in parameters {
+                if let Ty::Variable(var, _) = ty
+                    && let Some(name) = var.name()
+                    && var.declaration(at).is_some()
+                {
+                    bindings.insert(name.to_owned(), ty.clone());
+                }
+            }
+        }
+    }
+
     /// Decode declaration bounds symbolically. Receiver arguments and
     /// explicit method arguments enter the substitution separately.
     fn declared_method(
@@ -1513,13 +1532,7 @@ impl Symbols<'_> {
             self.bind_enclosing(&mut bindings, site.enclosing, at)?;
         }
         if site.receiver.is_empty() {
-            for ty in self.implicit_arguments(owner) {
-                if let Ty::Variable(name, _) = &ty
-                    && variable(name, at).is_some()
-                {
-                    bindings.insert(name.clone(), ty);
-                }
-            }
+            self.bind_implicit(owner, &mut bindings, at);
         } else if let Some(class) = &self.get(owner, at)?.signature {
             let names = Signature::new(class)
                 .parameters()
@@ -1530,9 +1543,7 @@ impl Symbols<'_> {
                 }
             }
         }
-        for (name, _) in &signature.variables {
-            bindings.remove(name);
-        }
+        signature.retain_receiver_bindings(&mut bindings);
         if !site.explicit.is_empty() && !signature.variables.is_empty() {
             signature
                 .bind_explicit(&mut bindings, site.explicit)
@@ -1543,6 +1554,16 @@ impl Symbols<'_> {
 }
 
 impl MethodType {
+    /// A method binder shadows a class parameter in the member signature.
+    /// Only class variables visible in that signature can receive constraints
+    /// from the arguments of a diamond constructor. The other class slots
+    /// retain their receiver constraint or default from their class bounds.
+    fn retain_receiver_bindings(&self, bindings: &mut HashMap<String, Ty>) {
+        for (name, _) in &self.variables {
+            bindings.remove(name);
+        }
+    }
+
     fn bind_explicit(
         &self,
         bindings: &mut HashMap<String, Ty>,
@@ -1608,7 +1629,7 @@ impl Symbols<'_> {
                 // Leave an independent producer free to infer R from
                 // its result. List<Object> instead requires R = Object.
                 if matches!(target, Ty::Class(n) if n == "java/lang/Object")
-                    && matches!(result, Ty::Variable(n, _) if n == name)
+                    && matches!(result, Ty::Variable(TypeVar::Signature(n), _) if n == name)
                     && !method.repeated(name)
                 {
                     continue;
@@ -1616,7 +1637,7 @@ impl Symbols<'_> {
                 // A target for E is only an upper bound. Leave a throws
                 // variable open for more precise argument constraints.
                 if self.defaults_to_runtime(method, name, bounds, Some(&value), at)?
-                    && matches!(result, Ty::Variable(n, _) if n == name)
+                    && matches!(result, Ty::Variable(TypeVar::Signature(n), _) if n == name)
                 {
                     continue;
                 }
@@ -1635,7 +1656,7 @@ impl Symbols<'_> {
                 // a source variable. Check the fully substituted bounds
                 // after attributing the arguments (§18.5.2).
                 let deferred =
-                    bounds.len() > 1 && matches!(&value, Ty::Variable(n, _) if !n.contains('#'));
+                    bounds.len() > 1 && matches!(&value, Ty::Variable(TypeVar::Source(_), _));
                 let mut valid = true;
                 if !deferred {
                     for upper in bounds {
@@ -1856,7 +1877,7 @@ impl Symbols<'_> {
         };
         if method
             .result
-            .any_variable(|name| !bindings.contains_key(name))
+            .any_parameter(|name| !bindings.contains_key(name))
         {
             return Ok(None);
         }
@@ -1927,6 +1948,7 @@ impl Symbols<'_> {
             Inference {
                 receiver,
                 enclosing,
+                deferred_scope: Some(call.deferred_scope),
                 ..site
             },
             &boxed,
@@ -2089,7 +2111,7 @@ impl Symbols<'_> {
             slots.insert(name, index);
             aliases.bindings.insert(
                 name.into(),
-                Ty::Variable(name.into(), "java/lang/Object".into()),
+                Ty::Variable(TypeVar::Signature(name.into()), "java/lang/Object".into()),
             );
         }
         let declarations = aliases.declarations().at(at)?;
@@ -2102,7 +2124,9 @@ impl Symbols<'_> {
             }
             let mut extra = vec![];
             let mut parent = i;
-            while let [Ty::Variable(name, _)] = declarations[parent].1.as_slice() {
+            while let [Ty::Variable(TypeVar::Signature(name), _)] =
+                declarations[parent].1.as_slice()
+            {
                 if extra.len() >= 64 {
                     return Err(unsupported(at, "type argument bound chain exceeds 64"));
                 }
@@ -2707,7 +2731,7 @@ pub(super) fn prefix(
         }
         if let Phase::Class(variables) = &mut phase {
             variables.push(Ty::Variable(
-                name.into_owned(),
+                TypeVar::source(parameter, name.into_owned()),
                 erasure.unwrap_or_else(|| "java/lang/Object".into()),
             ));
         }
@@ -2806,10 +2830,8 @@ fn first_bound_name(list: j::TypeBoundList<'_>) -> Result<String> {
 
 /// E extends T permits passing an E to a T parameter. The erasure alone
 /// cannot distinguish that case from unrelated variables sharing a bound.
-pub(super) fn variable_subtype(from: &str, to: &str, at: Node<'_>) -> Result<bool> {
-    // Constructor chaining is attributed at the constructor declaration.
-    let site = parameters(at).map_or(at, AstNode::syntax);
-    let (Some(mut source), Some(target)) = (variable(from, site), variable(to, site)) else {
+pub(super) fn variable_subtype(from: &TypeVar, to: &TypeVar, at: Node<'_>) -> Result<bool> {
+    let (Some(mut source), Some(target)) = (from.declaration(at), to.declaration(at)) else {
         return Ok(false);
     };
     // Each step searches a lexical scope. Bound the number of searches
@@ -2913,11 +2935,19 @@ impl Symbols<'_> {
         } else {
             "java/lang/Object".into()
         };
-        Ok(Some(Ty::Variable(name.to_owned(), erasure)))
+        Ok(Some(Ty::Variable(
+            TypeVar::source(parameter, name.to_owned()),
+            erasure,
+        )))
     }
 
-    fn source_bound(&mut self, unit: &Unit<'_>, name: &str, at: Node<'_>) -> Result<Option<Ty>> {
-        let Some(parameter) = variable(name, at) else {
+    fn source_bound(
+        &mut self,
+        unit: &Unit<'_>,
+        name: &TypeVar,
+        at: Node<'_>,
+    ) -> Result<Option<Ty>> {
+        let Some(parameter) = name.declaration(at) else {
             return Ok(None);
         };
         let Some((list, _)) = declared_bounds(parameter)? else {
@@ -2929,7 +2959,7 @@ impl Symbols<'_> {
     pub(super) fn bound_arguments(
         &mut self,
         unit: &Unit<'_>,
-        name: &str,
+        name: &TypeVar,
         at: Node<'_>,
     ) -> Result<Vec<Ty>> {
         if let Some(bounds) = self.captures.read_bounds(name) {
@@ -2945,13 +2975,13 @@ impl Symbols<'_> {
     pub(super) fn secondary_bounds(
         &mut self,
         unit: &Unit<'_>,
-        variable_name: &str,
+        variable_name: &TypeVar,
         at: Node<'_>,
     ) -> Result<Vec<Ty>> {
         if let Some(bounds) = self.captures.read_bounds(variable_name) {
             return Ok(bounds[1..].to_vec());
         }
-        let Some(parameter) = variable(variable_name, at) else {
+        let Some(parameter) = variable_name.declaration(at) else {
             return Ok(Vec::new());
         };
         let Some(j::TypeBound::IntersectionType(intersection)) =
@@ -2973,7 +3003,7 @@ impl Symbols<'_> {
     pub(super) fn method_bound(
         &mut self,
         unit: &Unit<'_>,
-        variable_name: &str,
+        variable_name: &TypeVar,
         erasure: &str,
         method: &str,
         at: Node<'_>,

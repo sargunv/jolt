@@ -22,15 +22,20 @@
  * or visit www.oracle.com if you need additional information or have any
  * questions.
  */
-// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// Modified for Jolt on 2026-12-13. Rust port of OpenJDK javac 25.0.3.
 // See licenses/openjdk for source files and additional notices.
 
 //! Resolve source and binary declarations through the same JVM symbols.
 mod casts;
 
 use crate::{
-    Node, Required, Result, declarations::Unit, error, expression::Receiver, feature, item,
-    types::Ty, unsupported,
+    Node, Required, Result,
+    declarations::Unit,
+    error,
+    expression::Receiver,
+    feature, item,
+    types::{InferenceScope, Ty},
+    unsupported,
 };
 use hashbrown::{HashMap as NameMap, hash_map::EntryRef};
 use jolt_classfile::{Kind, access};
@@ -122,6 +127,7 @@ pub(super) struct Symbols<'a> {
     /// or method that are absent from their own type parameter list.
     pub local_scopes: HashMap<String, crate::generics::LocalScope>,
     pub captures: crate::generics::Captures,
+    next_scope: usize,
     pub method_types: Table<'a, std::sync::Arc<crate::generics::MethodType>>,
     pub path: &'a mut ClassPath,
 }
@@ -204,6 +210,7 @@ impl<'a> Symbols<'a> {
             local_scopes: HashMap::new(),
             local_types: crate::local::LocalTypes::default(),
             captures: crate::generics::Captures::default(),
+            next_scope: 0,
             method_types: Table::new(),
             generated: Vec::new(),
             maker_position: jolt_syntax::TextSize::default(),
@@ -216,6 +223,13 @@ impl<'a> Symbols<'a> {
 }
 
 impl Symbols<'_> {
+    /// Inference variables and their substitutions are private to a worker.
+    pub(super) fn fresh_scope(&mut self) -> InferenceScope {
+        let id = self.next_scope;
+        self.next_scope += 1;
+        InferenceScope(id)
+    }
+
     pub(super) fn worker<'a>(&'a self, path: &'a mut ClassPath) -> Symbols<'a> {
         Symbols {
             pending_bounds: self.pending_bounds.as_ref().map(|_| Vec::new()),
@@ -295,12 +309,22 @@ pub(super) enum MethodLookup<'a> {
 
 /// One lookup per invocation. Candidates retain their declaration order
 /// through deferred operand checks, overload selection and diagnostics.
-/// Each applicability phase still gets fresh inference variables.
+/// Each applicability phase starts with fresh bounds and substitutions.
 #[derive(Clone)]
 pub(super) struct MethodSearch<'a> {
     pub lookup: MethodLookup<'a>,
     pub name: &'a str,
     pub methods: Vec<Resolved>,
+    first_scope: usize,
+}
+
+impl MethodSearch<'_> {
+    /// Each candidate owns the free variables in its deferred operands.
+    /// Only the identity crosses phases, never speculative substitutions.
+    pub(super) fn scope(&self, index: usize) -> InferenceScope {
+        debug_assert!(index < self.methods.len());
+        InferenceScope(self.first_scope + index)
+    }
 }
 
 impl<'a> MethodLookup<'a> {
@@ -1570,7 +1594,7 @@ impl Symbols<'_> {
         &mut self,
         unit: &Unit<'_>,
         caller: &str,
-        variable: &str,
+        variable: &crate::types::TypeVar,
         erasure: &str,
         name: &str,
         at: Node<'_>,
@@ -1926,9 +1950,12 @@ impl Symbols<'_> {
     fn overload_choices(
         &mut self,
         caller: &str,
-        lookup: MethodLookup<'_>,
-        name: &str,
-        candidates: Vec<Resolved>,
+        MethodSearch {
+            lookup,
+            name,
+            methods: candidates,
+            first_scope,
+        }: MethodSearch<'_>,
         invocation: Invocation<'_>,
         at: Node<'_>,
     ) -> Result<Vec<MethodCandidate>> {
@@ -1936,7 +1963,7 @@ impl Symbols<'_> {
         let overloaded = candidates.len() > 1;
         let receiver = invocation.receiver;
         let mut choices = vec![];
-        for candidate in candidates {
+        for (index, candidate) in candidates.into_iter().enumerate() {
             let accessible = self.accessible(lookup.caller(caller), &candidate, at)?;
             let (mut params, ret) =
                 self.source_parameters(owner, name, &candidate.member.descriptor, at)?;
@@ -1973,6 +2000,7 @@ impl Symbols<'_> {
                 None
             };
             let choice = Call {
+                deferred_scope: InferenceScope(first_scope + index),
                 mixed_dispatch: false,
                 unchecked: false,
                 method: candidate,
@@ -2007,26 +2035,28 @@ impl Symbols<'_> {
         name: &'a str,
         at: Node<'_>,
     ) -> Result<MethodSearch<'a>> {
+        let methods = self.candidates(lookup, name, at)?;
+        let first_scope = self.next_scope;
+        self.next_scope += methods.len();
         Ok(MethodSearch {
             lookup,
             name,
-            methods: self.candidates(lookup, name, at)?,
+            methods,
+            first_scope,
         })
     }
 
     pub(super) fn resolve_overload(
         &mut self,
         caller: &str,
-        MethodSearch {
-            lookup,
-            name,
-            methods: candidates,
-        }: MethodSearch<'_>,
+        search: MethodSearch<'_>,
         invocation: Invocation<'_>,
         at: Node<'_>,
     ) -> Result<Call> {
+        let lookup = search.lookup;
+        let name = search.name;
         let owner = lookup.owner(at)?;
-        let overloaded = candidates.len() > 1;
+        let overloaded = search.methods.len() > 1;
         // Resolve.findDiamond quantifies the class variables alongside
         // each constructor's own variables. The assignment target only
         // constrains the selected invocation (JLS §18.5.1–2).
@@ -2043,8 +2073,7 @@ impl Symbols<'_> {
             }
         }
         let args = invocation.args;
-        let mut choices =
-            self.overload_choices(caller, lookup, name, candidates, invocation, at)?;
+        let mut choices = self.overload_choices(caller, search, invocation, at)?;
         if !overloaded
             && choices
                 .first()
@@ -2384,6 +2413,7 @@ pub(super) struct Invocation<'a> {
 
 #[derive(Clone)]
 pub(super) struct Call {
+    pub deferred_scope: InferenceScope,
     /// Both static and instance methods were applicable in the winning
     /// phase. A type-qualified method reference needs both searches.
     pub mixed_dispatch: bool,

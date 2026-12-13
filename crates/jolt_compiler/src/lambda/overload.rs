@@ -22,7 +22,7 @@
  * or visit www.oracle.com if you need additional information or have any
  * questions.
  */
-// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// Modified for Jolt on 2026-12-13. Rust port of OpenJDK javac 25.0.3.
 // See licenses/openjdk for source files and additional notices.
 
 //! Potential compatibility and functional specificity (JLS §§15.12.2.1–5).
@@ -34,6 +34,7 @@ mod shape;
 mod specificity;
 
 use super::Functional;
+use crate::types::{InferenceVar, TypeVar};
 use crate::{
     Node, Required, Result,
     body::Body,
@@ -78,7 +79,7 @@ struct Choice {
     spread: bool,
     can_spread: bool,
     generic: Option<OpenMethod>,
-    inputs: HashMap<String, Ty>,
+    inputs: HashMap<InferenceVar, Ty>,
 }
 
 impl Choice {
@@ -182,7 +183,10 @@ impl Symbols<'_> {
             // An already evaluated class literal supplies Class<E> by
             // equality. A spread operand targets the component, so only
             // fixed parameters contribute to this provisional prefix.
-            let mut provisional = site;
+            let mut provisional = Inference {
+                deferred_scope: Some(search.scope(index)),
+                ..site
+            };
             if spread {
                 provisional.prior = &site.prior[..site.prior.len().min(count.saturating_sub(1))];
             }
@@ -214,7 +218,7 @@ impl Symbols<'_> {
                 spread,
                 can_spread: varargs && !spread,
                 inputs: HashMap::new(),
-                generic: self.open_method(owner, signature, site, at)?,
+                generic: self.open_method(owner, signature, provisional, at)?,
             });
         }
         Ok(Choices {
@@ -257,14 +261,14 @@ impl<'s> Body<'s, '_, '_> {
                 // follows a lambda whose return type depends on T.
                 if let j::Expression::ClassLiteralExpression(literal) = expr
                     && open.class_name() == Some("java/lang/Class")
-                    && let [Ty::Variable(name, _)] = open.arguments()
+                    && let [Ty::Variable(TypeVar::Inference(name), _)] = open.arguments()
                 {
                     let actual = self
                         .symbols
                         .class_literal(self.class.unit, literal)?
                         .class_literal_argument();
-                    choice.inputs.insert(name.clone(), actual);
-                } else if let Ty::Variable(name, _) = open {
+                    choice.inputs.insert(*name, actual);
+                } else if let Ty::Variable(TypeVar::Inference(name), _) = open {
                     // g(Consumer<T>, T) may need the later T before an
                     // inexact reference in the first argument can resolve.
                     if i > first
@@ -316,17 +320,14 @@ impl<'s> Body<'s, '_, '_> {
         inputs: Vec<Ty>,
         open: &Ty,
         ty: &mut Ty,
-        bindings: &mut HashMap<String, Ty>,
+        bindings: &mut HashMap<InferenceVar, Ty>,
         at: Node<'_>,
     ) -> Result<()> {
         let inferred = self.symbols.infer_inputs(inputs, open, ty, bindings, at)?;
         if let Some(sam) = inferred
-            && self.symbols.unchecked_input_bounds(
-                &sig.declaration,
-                &sam.parameters,
-                bindings,
-                at,
-            )?
+            && self
+                .symbols
+                .unchecked_input_bounds(sig, &sam.parameters, bindings, at)?
         {
             crate::diagnostic::lint::unchecked(self.class, self.symbols, at, &self.locals);
         }
@@ -340,7 +341,7 @@ impl<'s> Body<'s, '_, '_> {
         &mut self,
         choice: &mut Choice,
         expressions: &[j::Expression<'s>],
-        mut lower: HashMap<String, Ty>,
+        mut lower: HashMap<InferenceVar, Ty>,
         at: Node<'_>,
     ) -> Result<()> {
         let sig = choice.generic.as_ref().at(at)?;
@@ -361,18 +362,18 @@ impl<'s> Body<'s, '_, '_> {
             // to its input, e.g. BiFunction<U,T,T>. Let shared_results
             // join both producers before fixing the descriptor.
             if matches!(expr, j::Expression::MethodReferenceExpression(_))
-                && let Ty::Variable(name, _) = &sam.result
+                && let Ty::Variable(TypeVar::Inference(name), _) = &sam.result
             {
                 lower.remove(name);
             }
             for input in sam.parameters {
-                if let Ty::Variable(name, _) = input
+                if let Ty::Variable(TypeVar::Inference(name), _) = input
                     && let Some(actual) = lower.remove(&name)
                 {
                     choice.inputs.entry(name).or_insert(actual);
                 }
             }
-            if let Ty::Variable(name, _) = sam.result {
+            if let Ty::Variable(TypeVar::Inference(name), _) = sam.result {
                 lower.remove(&name);
             }
             if lower.is_empty() {
@@ -545,6 +546,7 @@ impl Symbols<'_> {
             slots.clone(),
             Inference {
                 hints: &hints,
+                deferred_scope: choice.generic.as_ref().map(|method| method.scope),
                 ..site
             },
             at,
@@ -564,7 +566,7 @@ impl Symbols<'_> {
         inputs: Vec<Ty>,
         open: &Ty,
         target: &mut Ty,
-        bindings: &mut HashMap<String, Ty>,
+        bindings: &mut HashMap<InferenceVar, Ty>,
         at: Node<'_>,
     ) -> Result<Option<Functional>> {
         let Ty::Applied(_, args) = target else {
@@ -576,7 +578,7 @@ impl Symbols<'_> {
         }
         let mut inferred = false;
         for (formal, actual) in sam.parameters.iter().zip(inputs) {
-            let Ty::Variable(name, bound) = formal else {
+            let Ty::Variable(TypeVar::Inference(name), bound) = formal else {
                 continue;
             };
             // For an inference variable, compatibility with a primitive
@@ -597,9 +599,7 @@ impl Symbols<'_> {
                 {
                     // An invariant method reference result can fix a
                     // narrower input than the referenced parameter.
-                    let resolved = bindings
-                        .entry(name.clone())
-                        .or_insert_with(|| actual.clone());
+                    let resolved = bindings.entry(*name).or_insert_with(|| actual.clone());
                     arg.clone_from(resolved);
                     inferred = true;
                 }

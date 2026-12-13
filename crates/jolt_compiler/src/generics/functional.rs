@@ -22,13 +22,15 @@
  * or visit www.oracle.com if you need additional information or have any
  * questions.
  */
-// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// Modified for Jolt on 2026-12-13. Rust port of OpenJDK javac 25.0.3.
 // See licenses/openjdk for source files and additional notices.
 
 //! Functional operands contribute constraints after overload selection (JLS §18.2.1).
 use super::{
     Bounds, FunctionalOperand, Inference, InferenceContext, MethodType, Signature, Variables,
 };
+use crate::types::InferenceScope;
+use crate::types::{InferenceVar, TypeVar};
 use crate::{Node, Required, Result, symbols::Symbols, types::Ty};
 use std::{
     collections::{HashMap, HashSet},
@@ -50,7 +52,7 @@ impl InferenceContext<'_> {
             return;
         }
         if let [Ty::Applied(_, args)] = &method.params[index..]
-            && let Ty::Variable(name, _) = &method.result
+            && let Ty::Variable(TypeVar::Signature(name), _) = &method.result
             && args.contains(&method.result)
             && let Some(binding) = self.bindings.get_mut(name)
             && Some(&*binding) == site.target
@@ -64,7 +66,7 @@ impl InferenceContext<'_> {
         site: Inference<'_>,
         bindings: &HashMap<String, Ty>,
     ) -> Option<String> {
-        if let Ty::Variable(name, _) = output {
+        if let Ty::Variable(TypeVar::Signature(name), _) = output {
             return match bindings.get(name)? {
                 Ty::Class(_) | Ty::Applied(..)
                     if site.functional == FunctionalOperand::Reference
@@ -98,9 +100,9 @@ impl InferenceContext<'_> {
     /// unresolved recursive bounds with Object.
     fn dependent_bounds(&self, later: &[Ty]) -> Option<Variables<'_>> {
         let mut bindings = self.bindings.clone();
-        let open = open_variables(&self.variables, |_| true);
+        let open = open_variables(self.scope, &self.variables, |_| true);
         for arg in later.iter().flat_map(Ty::arguments) {
-            if let Ty::Variable(name, _) = arg
+            if let Ty::Variable(TypeVar::Signature(name), _) = arg
                 && let Some(var) = open.get(name)
             {
                 bindings.entry(name.clone()).or_insert_with(|| var.clone());
@@ -109,7 +111,7 @@ impl InferenceContext<'_> {
         for (_, bounds) in &self.method.variables {
             if bounds
                 .iter()
-                .any(|ty| ty.any_variable(|name| !bindings.contains_key(name)))
+                .any(|ty| ty.any_parameter(|name| !bindings.contains_key(name)))
             {
                 return None;
             }
@@ -132,7 +134,7 @@ impl MethodType {
         for (name, bounds) in &self.variables {
             if let Some(Ty::Variable(from, _)) = open.get(name) {
                 for bound in bounds {
-                    if let Ty::Variable(name, _) = bound
+                    if let Ty::Variable(TypeVar::Signature(name), _) = bound
                         && let Some(Ty::Variable(to, _)) = open.get(name)
                     {
                         edges.entry(from).or_default().push(to);
@@ -160,16 +162,16 @@ impl MethodType {
 
     /// Keep a single free result variable open when examining the
     /// arguments of a nested invocation (JLS §18.5.2.1).
-    pub(crate) fn free_inputs(&self) -> Option<Vec<Ty>> {
+    pub(crate) fn free_inputs(&self, scope: InferenceScope) -> Option<Vec<Ty>> {
         let [(name, bounds)] = self.variables.as_slice() else {
             return None;
         };
         if !matches!(bounds.as_slice(), [Ty::Class(n)] if n == "java/lang/Object")
-            || !matches!(&self.result, Ty::Variable(n, _) if n == name)
+            || !matches!(&self.result, Ty::Variable(TypeVar::Signature(n), _) if n == name)
         {
             return None;
         }
-        let open = open_variables(&self.bounds(&HashMap::new()), |_| true);
+        let open = open_variables(scope, &self.bounds(&HashMap::new()), |_| true);
         Some(self.parameters(&open))
     }
 
@@ -185,7 +187,7 @@ impl MethodType {
                 .iter()
                 .chain(bounds)
                 .any(|ty| ty.any_variable(|_| true))
-            || !matches!(&self.result, Ty::Variable(n, _) if n == name)
+            || !matches!(&self.result, Ty::Variable(TypeVar::Signature(n), _) if n == name)
             || !matches!(formal.arguments(), [arg] if arg == &self.result)
         {
             return None;
@@ -194,16 +196,23 @@ impl MethodType {
     }
 }
 
-fn open_variables(variables: &Variables<'_>, open: impl Fn(&str) -> bool) -> HashMap<String, Ty> {
+fn open_variables(
+    scope: InferenceScope,
+    variables: &Variables<'_>,
+    open: impl Fn(&str) -> bool,
+) -> HashMap<String, Ty> {
     let mut bindings = HashMap::new();
-    for (name, bounds) in variables {
+    for (slot, (name, bounds)) in variables.iter().enumerate() {
         if let [bound] = &bounds[..]
             && let Some(owner) = bound.class_name()
             && open(name)
         {
             bindings.insert(
                 (*name).into(),
-                Ty::Variable(format!("#inv:{name}"), owner.into()),
+                Ty::Variable(
+                    TypeVar::Inference(InferenceVar { scope, slot }),
+                    owner.into(),
+                ),
             );
         }
     }
@@ -213,7 +222,8 @@ fn open_variables(variables: &Variables<'_>, open: impl Fn(&str) -> bool) -> Has
 /// One view of the candidate's formal types with inference variables
 /// left open. Input constraints are kept separately on the candidate.
 pub(crate) struct OpenMethod {
-    pub(crate) declaration: Arc<MethodType>,
+    pub(super) declaration: Arc<MethodType>,
+    pub(crate) scope: InferenceScope,
     pub(crate) params: Vec<Ty>,
     throws: Vec<Ty>,
 }
@@ -230,14 +240,27 @@ impl OpenMethod {
 
     /// A direct return T adds an upper bound only. An invariant argument
     /// of the result can supply an equality before lower bounds are solved.
-    pub(crate) fn equalities(&self, target: Option<&Ty>) -> HashMap<String, Ty> {
+    pub(crate) fn equalities(&self, target: Option<&Ty>) -> HashMap<InferenceVar, Ty> {
         if let Some(target @ Ty::Applied(..)) = target
             && matches!(self.declaration.result, Ty::Applied(..) | Ty::Inner(..))
         {
-            return Bounds::result(&self.declaration.result, target)
-                .equal
-                .into_iter()
-                .map(|(name, ty)| (format!("#inv:{name}"), ty))
+            let mut equal = Bounds::result(&self.declaration.result, target).equal;
+            return self
+                .declaration
+                .variables
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, (name, _))| {
+                    equal.remove(name).map(|ty| {
+                        (
+                            InferenceVar {
+                                scope: self.scope,
+                                slot,
+                            },
+                            ty,
+                        )
+                    })
+                })
                 .collect();
         }
         HashMap::new()
@@ -286,7 +309,7 @@ pub(crate) struct FunctionalTargets {
     throws: Vec<Ty>,
     /// Inferred value and the operand that supplied it. Keep the latter
     /// to distinguish a result target from a later operand's equality.
-    bindings: HashMap<String, (Ty, usize)>,
+    bindings: HashMap<InferenceVar, (Ty, usize)>,
 }
 
 impl FunctionalTargets {
@@ -350,7 +373,7 @@ impl FunctionalTargets {
         }
         if let (Some(formal), Ty::Applied(_, args)) = (self.formals.get(i), target) {
             for (arg, pattern) in args.iter_mut().zip(formal.arguments()) {
-                if let Ty::Variable(name, bound) = pattern
+                if let Ty::Variable(TypeVar::Inference(name), bound) = pattern
                     && let Some((ty, producer)) = self.bindings.get(name)
                     && (matches!(arg, Ty::Class(owner) if owner == bound)
                         || self.result_upper(*producer) == Some(arg))
@@ -375,16 +398,16 @@ impl FunctionalTargets {
                 continue;
             }
             match pattern {
-                Ty::Variable(name, _) => {
+                Ty::Variable(TypeVar::Inference(name), _) => {
                     self.bindings
-                        .entry(name.clone())
+                        .entry(*name)
                         .or_insert_with(|| (value.clone(), i));
                 }
                 Ty::Applied(owner, nested) if value.class_name() == Some(owner) => {
                     for (key, val) in nested.iter().zip(value.arguments()) {
-                        if let Ty::Variable(name, _) = key {
+                        if let Ty::Variable(TypeVar::Inference(name), _) = key {
                             self.bindings
-                                .entry(name.clone())
+                                .entry(*name)
                                 .or_insert_with(|| (val.clone(), i));
                         }
                     }
@@ -423,18 +446,20 @@ impl Symbols<'_> {
                 throws: method.throws.clone(),
             });
         }
-        let bindings = open_variables(&method.bounds(&HashMap::new()), |_| true);
+        let scope = site.deferred_scope.at(at)?;
+        let bindings = open_variables(scope, &method.bounds(&HashMap::new()), |_| true);
         let params = method.parameters(&bindings);
         let throws = method
             .throws
             .iter()
             .filter_map(|ty| match ty {
-                Ty::Variable(name, _) => bindings.get(name).cloned(),
+                Ty::Variable(TypeVar::Signature(name), _) => bindings.get(name).cloned(),
                 _ => None,
             })
             .collect();
         Ok(Some(OpenMethod {
             declaration: method,
+            scope,
             params,
             throws,
         }))
@@ -572,7 +597,7 @@ impl Symbols<'_> {
         {
             return Ok(None);
         }
-        let open = open_variables(variables, |name| {
+        let open = open_variables(context.scope, variables, |name| {
             !bindings.contains_key(name) || upper.as_deref() == Some(name)
         });
         let mut formal = parameter.clone();
@@ -587,7 +612,7 @@ impl Symbols<'_> {
             return Ok(None);
         };
         let later = &inputs.params[slot + 1..];
-        let shared = |name: &str| later.iter().any(|t| t.any_variable(|n| n == name));
+        let shared = |name: &str| later.iter().any(|t| t.any_parameter(|n| n == name));
         // Both Function<A,R> and Function<A,? extends R> can infer R
         // from the boxed body result. Only a free variable can do so.
         let nested_result = match result {
@@ -597,8 +622,9 @@ impl Symbols<'_> {
         // In IntFunction<T[]> the descriptor depends on the inferred
         // component type. Preserve its array rank during attribution.
         if let Ty::Array(component) = nested_result
-            && let Ty::Variable(name, bound) = &**component
-            && let Some(var) = name.strip_prefix("#inv:")
+            && let Ty::Variable(TypeVar::Inference(id), bound) = &**component
+            && id.scope == context.scope
+            && let Some(&(var, _)) = variables.get(id.slot)
             && !bindings.contains_key(var)
             && !inputs.repeated(var)
         {
@@ -609,8 +635,9 @@ impl Symbols<'_> {
                 instantiate: true,
             }));
         }
-        if let Ty::Variable(name, bound) = nested_result
-            && let Some(var) = name.strip_prefix("#inv:")
+        if let Ty::Variable(TypeVar::Inference(id), bound) = nested_result
+            && id.scope == context.scope
+            && let Some(&(var, _)) = variables.get(id.slot)
             && (site.functional == FunctionalOperand::Reference
                 || bound == "java/lang/Object"
                 || nested_result.exception_bound()
@@ -623,12 +650,9 @@ impl Symbols<'_> {
                 Some(ty) if unique => ty.clone(),
                 Some(ty @ Ty::Applied(..)) if consumed => ty.clone(),
                 Some(_) => return Ok(None),
-                None if site.functional == FunctionalOperand::Reference => variables
-                    .iter()
-                    .find(|(n, _)| *n == var)
-                    .and_then(|(_, bounds)| bounds.first())
-                    .at(at)?
-                    .clone(),
+                None if site.functional == FunctionalOperand::Reference => {
+                    variables[id.slot].1.first().at(at)?.clone()
+                }
                 None => Ty::Class(bound.clone()),
             };
             return Ok(Some(OpenResult {
@@ -641,11 +665,12 @@ impl Symbols<'_> {
         // descriptor inputs are proper. A variable shared with an input
         // cannot be solved by checking that same lambda's return value.
         if let Ty::Applied(container, nested) = nested_result
-            && let [Ty::Variable(name, bound)] = &nested[..]
+            && let [Ty::Variable(TypeVar::Inference(id), bound)] = &nested[..]
             && bound == "java/lang/Object"
-            && name
-                .strip_prefix("#inv:")
-                .is_some_and(|n| !bindings.contains_key(n) && !shared(n))
+            && id.scope == context.scope
+            && let Some(&(var, _)) = variables.get(id.slot)
+            && !bindings.contains_key(var)
+            && !shared(var)
         {
             let method = method.clone();
             let descriptor = self.function_type(&formal, &method, at)?;

@@ -22,7 +22,7 @@
  * or visit www.oracle.com if you need additional information or have any
  * questions.
  */
-// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// Modified for Jolt on 2026-12-13. Rust port of OpenJDK javac 25.0.3.
 // See licenses/openjdk for source files and additional notices.
 
 //! Java numeric promotion, comparisons, short-circuiting and conversions.
@@ -66,8 +66,7 @@ impl<'s> Body<'s, '_, '_> {
         let Ty::Variable(name, _) = source else {
             return Ok(false);
         };
-        let Some(list) = crate::generics::variable(name, at).and_then(j::TypeParameter::bounds)
-        else {
+        let Some(list) = name.declaration(at).and_then(j::TypeParameter::bounds) else {
             return Ok(false);
         };
         for ty in crate::generics::bounds(list)?.into_iter().skip(1) {

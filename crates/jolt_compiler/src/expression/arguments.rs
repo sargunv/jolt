@@ -22,7 +22,7 @@
  * or visit www.oracle.com if you need additional information or have any
  * questions.
  */
-// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// Modified for Jolt on 2026-12-13. Rust port of OpenJDK javac 25.0.3.
 // See licenses/openjdk for source files and additional notices.
 
 //! Argument evaluation and conversion. Lower a trailing chain of implicit
@@ -42,7 +42,7 @@ use crate::{
     item,
     lambda::FunctionalSelection,
     symbols::{Invocation, MethodLookup, MethodSearch, Phase, Resolved},
-    types::Ty,
+    types::{InferenceScope, Ty},
 };
 use jolt_classfile::{Code, Op, access};
 use jolt_java_syntax as j;
@@ -259,6 +259,7 @@ impl<'s> Body<'s, '_, '_> {
         candidate: &Resolved,
         expressions: &[j::Expression<'s>],
         nested_diamond: bool,
+        scope: InferenceScope,
         at: Node<'_>,
     ) -> Option<Vec<Ty>> {
         let sig = candidate.member.signature.as_deref()?;
@@ -269,7 +270,7 @@ impl<'s> Body<'s, '_, '_> {
             .symbols
             .method_type(sig, at)
             .ok()?
-            .invariant_parameters()?;
+            .invariant_parameters(scope)?;
         let mut hints = Vec::new();
         for ((i, &expr), formal) in expressions.iter().enumerate().skip(1).zip(parameters) {
             if nested_diamond && matches!(formal, Ty::Variable(..)) {

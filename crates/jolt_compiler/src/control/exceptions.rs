@@ -22,7 +22,7 @@
  * or visit www.oracle.com if you need additional information or have any
  * questions.
  */
-// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// Modified for Jolt on 2026-12-13. Rust port of OpenJDK javac 25.0.3.
 // See licenses/openjdk for source files and additional notices.
 
 //! Checked exception flow (JLS §§11.2.2, 11.2.3). Collect a try body's
@@ -272,8 +272,7 @@ impl<'s> Body<'s, '_, '_> {
         let mut budget = 4096;
         while let Some(ty) = bounds.pop() {
             if let Ty::Variable(name, _) = &ty
-                && let Some(list) =
-                    crate::generics::variable(name, at).and_then(j::TypeParameter::bounds)
+                && let Some(list) = name.declaration(at).and_then(j::TypeParameter::bounds)
                 && visited.insert(name.clone())
             {
                 for bound in crate::generics::bounds(list)? {

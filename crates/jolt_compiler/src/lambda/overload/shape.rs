@@ -22,7 +22,7 @@
  * or visit www.oracle.com if you need additional information or have any
  * questions.
  */
-// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// Modified for Jolt on 2026-12-13. Rust port of OpenJDK javac 25.0.3.
 // See licenses/openjdk for source files and additional notices.
 
 //! Inspect each lambda result once before probing the overloads. A shape
@@ -38,7 +38,7 @@ use crate::{
     lambda::statement_expression,
     literals,
     symbols::{MethodLookup, Resolved, Symbols, dimensions},
-    types::Ty,
+    types::{InferenceVar, Ty, TypeVar},
     unsupported,
 };
 use jolt_classfile::{Kind, access};
@@ -380,7 +380,7 @@ impl<'s> Body<'s, '_, '_> {
         &mut self,
         expr: E<'s>,
         open: &Ty,
-        bindings: &mut std::collections::HashMap<String, Ty>,
+        bindings: &mut std::collections::HashMap<InferenceVar, Ty>,
     ) -> Result<Option<Vec<Ty>>> {
         match expr {
             E::LambdaExpression(l) => {
@@ -509,7 +509,9 @@ impl<'s> Body<'s, '_, '_> {
             return Ok(None);
         };
         let sam = self.symbols.functional(formal, at)?;
-        if !matches!(sam.result, Ty::Variable(..)) || sam.parameters.contains(&sam.result) {
+        if !matches!(sam.result, Ty::Variable(TypeVar::Inference(_), _))
+            || sam.parameters.contains(&sam.result)
+        {
             return Ok(None);
         }
         let Some(slot) = formal.arguments().iter().position(|arg| *arg == sam.result) else {
@@ -546,7 +548,7 @@ impl<'s> Body<'s, '_, '_> {
         }
         let mut slots = vec![Ty::Null; formal.arguments().len()];
         for (parameter, actual) in sam.parameters.iter().zip(inputs) {
-            if !matches!(parameter, Ty::Variable(..)) {
+            if !matches!(parameter, Ty::Variable(TypeVar::Inference(_), _)) {
                 continue;
             }
             for (slot, arg) in slots.iter_mut().zip(formal.arguments()) {
@@ -1051,7 +1053,7 @@ impl<'s> Body<'s, '_, '_> {
         method: &crate::generics::MethodType,
         args: Option<j::ArgumentList<'s>>,
     ) -> Result<Option<Vec<Ty>>> {
-        let Some(inputs) = method.free_inputs() else {
+        let Some(inputs) = method.free_inputs(self.symbols.fresh_scope()) else {
             return Ok(None);
         };
         let Some(list) = args.and_then(j::ArgumentList::arguments) else {
@@ -1298,10 +1300,14 @@ impl Symbols<'_> {
             {
                 continue;
             }
+            let scope = self.fresh_scope();
             let mut open = args.clone();
             for (slot, arg) in open.iter_mut().enumerate() {
                 if matches!(arg, Ty::Wildcard | Ty::Super(_) | Ty::Extends(_)) {
-                    *arg = Ty::Variable(format!("#lambda{slot}"), "java/lang/Object".into());
+                    *arg = Ty::Variable(
+                        TypeVar::Inference(InferenceVar { scope, slot }),
+                        "java/lang/Object".into(),
+                    );
                 }
             }
             let probe = Ty::Applied(name.clone(), open.clone());
@@ -1314,7 +1320,8 @@ impl Symbols<'_> {
             }
             let mut grounded = args.clone();
             for (slot, arg) in grounded.iter_mut().zip(&open) {
-                if let Ty::Variable(var, _) = arg
+                if let Ty::Variable(TypeVar::Inference(var), _) = arg
+                    && var.scope == scope
                     && let Some(input) = bindings.get(var)
                 {
                     slot.clone_from(input);
@@ -1339,14 +1346,14 @@ impl Symbols<'_> {
 pub(super) fn constrain_result(
     formal: &Ty,
     actual: &Ty,
-    bindings: &mut std::collections::HashMap<String, Ty>,
+    bindings: &mut std::collections::HashMap<InferenceVar, Ty>,
 ) {
     match (formal, actual) {
-        (Ty::Variable(name, _), ty)
+        (Ty::Variable(TypeVar::Inference(name), _), ty)
             if ty.kind() == Kind::Ref
                 && !matches!(ty, Ty::Wildcard | Ty::Extends(_) | Ty::Super(_)) =>
         {
-            bindings.entry(name.clone()).or_insert_with(|| ty.clone());
+            bindings.entry(*name).or_insert_with(|| ty.clone());
         }
         (Ty::Array(t), Ty::Array(u))
         | (Ty::Extends(t), Ty::Extends(u))

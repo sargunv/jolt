@@ -22,7 +22,7 @@
  * or visit www.oracle.com if you need additional information or have any
  * questions.
  */
-// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// Modified for Jolt on 2026-12-13. Rust port of OpenJDK javac 25.0.3.
 // See licenses/openjdk for source files and additional notices.
 
 //! Shared result variables (JLS §§18.2.1, 18.4, 18.5.2.2).
@@ -33,6 +33,7 @@
 use super::{
     Body, Choice, HashMap, Node, Required, Result, Shape, Symbols, Ty, functional_operand,
 };
+use crate::types::{InferenceVar, TypeVar};
 use jolt_java_syntax::Expression as E;
 use std::collections::HashSet;
 
@@ -57,13 +58,13 @@ struct Bounds {
     thrown: Vec<(usize, usize)>,
     inputs: Vec<(usize, usize)>,
     dependent: bool,
-    dependencies: Vec<String>,
+    dependencies: Vec<InferenceVar>,
 }
 
 impl Bounds {
     /// A deferred producer cannot constrain an input whose resolution it
     /// needs itself. Follow edges from outputs to inputs, once per vertex.
-    fn cyclic(&self, name: &str, groups: &HashMap<String, Self>) -> bool {
+    fn cyclic(&self, name: &InferenceVar, groups: &HashMap<InferenceVar, Self>) -> bool {
         let mut pending: Vec<_> = self.dependencies.iter().collect();
         let mut seen = HashSet::new();
         while let Some(input) = pending.pop() {
@@ -84,7 +85,7 @@ impl Choice {
     fn bind_producers(
         &mut self,
         producers: &[Producer],
-        name: String,
+        name: InferenceVar,
         ty: Ty,
         at: Node<'_>,
     ) -> Result<()> {
@@ -94,7 +95,9 @@ impl Choice {
                 for (i, (arg, formal)) in
                     args.iter_mut().zip(formals[index].arguments()).enumerate()
                 {
-                    if i == slot || matches!(formal, Ty::Variable(var, _) if var == &name) {
+                    if i == slot
+                        || matches!(formal, Ty::Variable(TypeVar::Inference(var), _) if var == &name)
+                    {
                         arg.clone_from(&ty);
                     }
                 }
@@ -222,7 +225,7 @@ impl<'s> Body<'s, '_, '_> {
             {
                 continue;
             }
-            choice.bind_producers(&group.producers, name.clone(), ty, at)?;
+            choice.bind_producers(&group.producers, *name, ty, at)?;
         }
         Ok(())
     }
@@ -232,7 +235,7 @@ impl<'s> Body<'s, '_, '_> {
     fn shared_throws(
         &mut self,
         choice: &mut Choice,
-        name: &str,
+        name: &InferenceVar,
         group: &Bounds,
         expressions: &[E<'s>],
         shapes: &[Shape],
@@ -289,7 +292,7 @@ impl<'s> Body<'s, '_, '_> {
                     self.refine_throws(&target, &sam, &thrown, &mut refined, at)?
                     && self.symbols.assignable(ty, upper, at)?
                 {
-                    choice.inputs.insert(name.to_owned(), ty.clone());
+                    choice.inputs.insert(*name, ty.clone());
                 }
             }
         }
@@ -300,7 +303,7 @@ impl<'s> Body<'s, '_, '_> {
         &mut self,
         sig: &super::OpenMethod,
         params: &mut [Ty],
-        inputs: &mut HashMap<String, Ty>,
+        inputs: &mut HashMap<InferenceVar, Ty>,
         expressions: &[E<'s>],
         shapes: &[Shape],
     ) -> Result<()> {
@@ -494,51 +497,47 @@ impl Symbols<'_> {
         formals: &[Ty],
         expressions: &[E<'_>],
         at: Node<'_>,
-    ) -> HashMap<String, Bounds> {
-        let mut groups = HashMap::<String, Bounds>::new();
+    ) -> HashMap<InferenceVar, Bounds> {
+        let mut groups = HashMap::<InferenceVar, Bounds>::new();
         for (i, (formal, &expr)) in formals.iter().zip(expressions).enumerate() {
-            if let Ty::Variable(name, _) = formal {
-                groups.entry(name.clone()).or_default().ordinary.push(i);
+            if let Ty::Variable(TypeVar::Inference(name), _) = formal {
+                groups.entry(*name).or_default().ordinary.push(i);
             } else if functional_operand(expr) {
-                if !formal
-                    .arguments()
-                    .iter()
-                    .any(|arg| matches!(arg, Ty::Variable(..) | Ty::Extends(_)))
-                {
+                if !formal.arguments().iter().any(|arg| {
+                    matches!(arg, Ty::Variable(TypeVar::Inference(_), _) | Ty::Extends(_))
+                }) {
                     continue;
                 }
                 let Ok(sam) = self.functional(formal, at) else {
                     continue;
                 };
                 for thrown in &sam.throws {
-                    if let Ty::Variable(name, _) = thrown
+                    if let Ty::Variable(TypeVar::Inference(name), _) = thrown
                         && thrown.exception_bound()
                         && let Some(slot) = formal.arguments().iter().position(|arg| arg == thrown)
                     {
-                        groups
-                            .entry(name.clone())
-                            .or_default()
-                            .thrown
-                            .push((i, slot));
+                        groups.entry(*name).or_default().thrown.push((i, slot));
                     }
                 }
                 for (slot, input) in sam.parameters.iter().enumerate() {
-                    if let Ty::Variable(name, _) = input {
-                        let group = groups.entry(name.clone()).or_default();
+                    if let Ty::Variable(TypeVar::Inference(name), _) = input {
+                        let group = groups.entry(*name).or_default();
                         group.inputs.push((i, slot));
                         group.dependent |= matches!(sam.result, Ty::Applied(..))
-                            && sam.result.any_variable(|n| n == name);
+                            && sam
+                                .result
+                                .any_variable(|n| matches!(n,TypeVar::Inference(id) if id == name));
                     }
                 }
-                if let Ty::Variable(name, _) = &sam.result
+                if let Ty::Variable(TypeVar::Inference(name), _) = &sam.result
                     && let Some(slot) = formal.arguments().iter().position(|a| {
                         a == &sam.result || matches!(a, Ty::Extends(t) if t.as_ref() == &sam.result)
                     })
                 {
-                    let group = groups.entry(name.clone()).or_default();
+                    let group = groups.entry(*name).or_default();
                     for param in &sam.parameters {
-                        if let Ty::Variable(input, _) = param {
-                            group.dependencies.push(input.clone());
+                        if let Ty::Variable(TypeVar::Inference(input), _) = param {
+                            group.dependencies.push(*input);
                         }
                     }
                     group.producers.push(Producer {
@@ -553,12 +552,8 @@ impl Symbols<'_> {
                         Ty::Extends(t) | Ty::Super(t) => t.as_ref(),
                         _ => arg,
                     };
-                    if let Ty::Variable(name, _) = nested {
-                        groups
-                            .entry(name.clone())
-                            .or_default()
-                            .projected
-                            .push((i, slot));
+                    if let Ty::Variable(TypeVar::Inference(name), _) = nested {
+                        groups.entry(*name).or_default().projected.push((i, slot));
                     }
                 }
             }

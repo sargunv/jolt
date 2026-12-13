@@ -22,13 +22,88 @@
  * or visit www.oracle.com if you need additional information or have any
  * questions.
  */
-// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// Modified for Jolt on 2026-12-13. Rust port of OpenJDK javac 25.0.3.
 // See licenses/openjdk for source files and additional notices.
 
 //! JVM descriptors at linkage boundaries, Java types during attribution.
 use crate::{Node, Result, declarations::Lexical, error};
 use jolt_classfile::{Kind, Op};
-use std::borrow::Cow;
+use jolt_java_syntax::TypeParameter;
+use jolt_syntax::{AstNode, NodeId};
+use std::{borrow::Cow, sync::Arc};
+
+/// A declaration in a parsed compilation unit. Node IDs are local to one
+/// syntax tree. The units borrow stable trees for the compilation lifetime.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct SourceParameter {
+    tree: usize,
+    node: NodeId,
+    name: String,
+}
+
+/// Signature variables are unbound syntax. A source declaration, a fresh
+/// capture and a variable in a particular inference scope are distinct
+/// even when their spellings and erased bounds agree.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum TypeVar {
+    Signature(String),
+    Source(Arc<SourceParameter>),
+    Capture(usize),
+    Descriptor(usize),
+    Projection(usize),
+    Inference(InferenceVar),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct InferenceScope(pub usize);
+
+/// The ordinal is meaningful only in the declaration opened in this scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct InferenceVar {
+    pub scope: InferenceScope,
+    pub slot: usize,
+}
+
+impl TypeVar {
+    pub(super) fn source(parameter: TypeParameter<'_>, name: String) -> Self {
+        let node = parameter.syntax();
+        Self::Source(Arc::new(SourceParameter {
+            tree: std::ptr::from_ref(node.tree()).addr(),
+            node: node.id(),
+            name,
+        }))
+    }
+
+    pub(super) fn declaration<'s>(&self, site: Node<'s>) -> Option<TypeParameter<'s>> {
+        match self {
+            Self::Source(parameter) if parameter.tree == std::ptr::from_ref(site.tree()).addr() => {
+                TypeParameter::cast(site.node(parameter.node))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn name(&self) -> Option<&str> {
+        match self {
+            Self::Source(parameter) => Some(&parameter.name),
+            Self::Signature(name) => Some(name),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for TypeVar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Source(parameter) => f.write_str(&parameter.name),
+            Self::Signature(name) => f.write_str(name),
+            Self::Capture(id) => write!(f, "capture#{id}"),
+            Self::Descriptor(slot) => write!(f, "descriptor#{slot}"),
+            Self::Projection(slot) => write!(f, "projection#{slot}"),
+            Self::Inference(var) => write!(f, "inference#{}", var.slot),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum Ty {
@@ -46,8 +121,8 @@ pub(super) enum Ty {
     /// A non-static member selected through a parameterized enclosing type.
     /// The binary name still uses '$', including in erased descriptors.
     Inner(String, Box<InnerType>),
-    /// Source type parameter name and the JVM internal name of its erasure.
-    Variable(String, String),
+    /// Type parameter identity and the JVM internal name of its erasure.
+    Variable(TypeVar, String),
     Wildcard,
     Extends(Box<Self>),
     Super(Box<Self>),

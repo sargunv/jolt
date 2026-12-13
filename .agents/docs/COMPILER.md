@@ -63,12 +63,19 @@ tree copy per pass.
    saved context after testing each target. Never cache a solved substitution by
    signature or source position.
 
-   Give declaration variables identity by owner and parameter index and allocate
-   fresh inference variables per instantiation. Keep equality, lower, upper and
-   throws bounds on those variables, including conflicting bounds needed for
-   diagnostics. A Java wildcard, a missing constraint and the null type have
-   different meanings. Retire string keys such as `#inv:T` and the use of
-   `Ty::Super` to carry internal constructor bounds as their callers migrate.
+   `TypeVar` distinguishes syntax in a signature, source declarations, captures,
+   descriptor parameters, projections and free inference variables. The latter
+   carry a candidate scope and a formal position through deferred operands. A
+   scope identifies references across attempts. The bounds and solutions belong
+   to the attempt.
+
+   Replace the remaining name tables inside the solver with slots for the
+   declaring class and method. Follow `Resolve.findDiamond` so a synthetic
+   constructor can quantify both sets of variables even when one shadows the
+   other. Keep equality, lower, upper and throws bounds on those variables,
+   including conflicting bounds needed for diagnostics. A Java wildcard, a
+   missing constraint and the null type have different meanings. Retire the use
+   of `Ty::Super` to carry internal constructor bounds as its callers migrate.
 
 2. **Make attribution able to suspend work.** Follow `Resolve`,
    `Infer.instantiateMethod`, `InferenceContext` and

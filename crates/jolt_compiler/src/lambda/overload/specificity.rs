@@ -2,16 +2,21 @@
 //! are inferred. Its generic SAM parameters are universally quantified
 //! and must never escape into an invocation-level binding.
 use super::Functional;
+use crate::types::{InferenceVar, TypeVar};
 use crate::{Node, Result, symbols::Symbols, types::Ty, unsupported};
 use std::collections::HashMap;
 
 #[derive(Default)]
 pub(super) struct Constraints {
-    equal: HashMap<String, Ty>,
+    equal: HashMap<InferenceVar, Ty>,
 }
 
-fn mentions(ty: &Ty, prefix: &str) -> bool {
-    ty.any_variable(|name| name.starts_with(prefix))
+fn descriptor(ty: &Ty) -> bool {
+    ty.any_variable(|v| matches!(v, TypeVar::Descriptor(_)))
+}
+
+fn inferred(ty: &Ty) -> bool {
+    ty.any_variable(|v| matches!(v, TypeVar::Inference(_)))
 }
 
 impl Constraints {
@@ -31,7 +36,7 @@ impl Constraints {
         }
         for (a, b) in left.bounds.iter().zip(&right.bounds) {
             if a.len() != b.len()
-                || a.iter().any(|t| mentions(t, "#sam:")) && b.iter().any(|t| mentions(t, "#inv:"))
+                || a.iter().any(descriptor) && b.iter().any(inferred)
                 || !self.same_bounds(a, b)
             {
                 return Ok(false);
@@ -43,7 +48,7 @@ impl Constraints {
             .zip(&right.parameters)
             .zip(&captured.parameters)
         {
-            if mentions(bound, "#sam:") && mentions(b, "#inv:")
+            if descriptor(bound) && inferred(b)
                 || !self.equate(a, b)
                 || a != bound && !symbols.assignable(a, bound, at)?
             {
@@ -68,20 +73,16 @@ impl Constraints {
     }
 
     fn equate(&mut self, left: &Ty, right: &Ty) -> bool {
-        if let Ty::Variable(name, _) = right
-            && name.starts_with("#inv:")
-        {
-            return self
-                .equal
-                .entry(name.clone())
-                .or_insert_with(|| left.clone())
-                == left;
+        if let Ty::Variable(TypeVar::Inference(name), _) = right {
+            return self.equal.entry(*name).or_insert_with(|| left.clone()) == left;
         }
         if left == right {
             return true;
         }
         match (left, right) {
-            (Ty::Variable(x, _), Ty::Variable(y, _)) => x == y && x.starts_with("#sam:"),
+            (Ty::Variable(x, _), Ty::Variable(y, _)) => {
+                x == y && matches!(x, TypeVar::Descriptor(_))
+            }
             (Ty::Array(x), Ty::Array(y))
             | (Ty::Extends(x), Ty::Extends(y))
             | (Ty::Super(x), Ty::Super(y)) => self.equate(x, y),
@@ -108,13 +109,13 @@ impl Constraints {
         b: &Ty,
         at: Node<'_>,
     ) -> Result<bool> {
-        if !mentions(b, "#inv:") {
+        if !inferred(b) {
             return symbols.assignable(a, b, at);
         }
-        if mentions(a, "#sam:") {
+        if descriptor(a) {
             return Ok(false);
         }
-        if let Ty::Variable(name, _) = b {
+        if let Ty::Variable(TypeVar::Inference(name), _) = b {
             return match self.equal.get(name) {
                 Some(ty) => symbols.assignable(a, ty, at),
                 None => Ok(true),
