@@ -10,7 +10,7 @@ verification and execution are independent checks.
 
 These are separate, overlapping selections. The generated inputs use seed 2501
 and 512 methods per family. The measurements used native debug builds on macOS
-arm64. The combined run compared `0fbf9ded` against two fresh javac builds for
+arm64. The combined run compared `4d49cc90` against two fresh javac builds for
 every case. The default, extended, core and library rows select their case names
 from that run. The OpenJDK selections reuse verified pairs of javac builds via
 `--reference`. The separate client compilation run used two fresh javac builds
@@ -19,13 +19,13 @@ paths or harness failures.
 
 | Selection                          | Exact cases | Javac classes | Identical | Changed | Missing |
 | ---------------------------------- | ----------: | ------------: | --------: | ------: | ------: |
-| Default parity                     |     508/508 |           953 |       953 |       0 |       0 |
-| Extended parity                    |     488/493 |           559 |       558 |       1 |       0 |
-| Combined `all` selection           | 1,525/2,102 |        11,384 |    11,310 |      74 |       0 |
+| Default parity                     |     519/519 |           964 |       964 |       0 |       0 |
+| Extended parity                    |     499/505 |           572 |       570 |       2 |       0 |
+| Combined `all` selection           | 1,555/2,114 |        11,397 |    11,341 |      56 |       0 |
 | Core                               |       20/20 |           395 |       395 |       0 |       0 |
 | Local `flow-cleanup-*`             |         6/6 |             7 |         7 |       0 |       0 |
-| OpenJDK compile actions            |   924/1,517 |         2,231 |     2,189 |      38 |       4 |
-| OpenJDK main actions, compile only |     416/508 |         1,701 |     1,619 |      82 |       0 |
+| OpenJDK compile actions            |   927/1,517 |         2,231 |     2,192 |      35 |       4 |
+| OpenJDK main actions, compile only |     419/508 |         1,701 |     1,623 |      78 |       0 |
 | OpenJDK multi-file compile actions |       20/30 |            80 |        80 |       0 |       0 |
 | All library builds                 |       46/46 |         8,638 |     8,638 |       0 |       0 |
 | SLF4J API 2.0.17, 47 sources       |         1/1 |            53 |        53 |       0 |       0 |
@@ -49,11 +49,11 @@ language conformance. The compiler checkpoint for comparison is `38f7f50c`.
 The `all` selection takes the union of the extended cases, the local semantic
 cases, standalone Spring inputs and the library suite. It counts each case name
 once. It excludes the separate OpenJDK actions and cross-compiler clients. Both
-compilers agree on acceptance and output paths for all 2,102 cases.
+compilers agree on acceptance and output paths for all 2,114 cases.
 
 | Javac outcome | Cases | Exact | Classfile differences | Diagnostic differences |
 | ------------- | ----: | ----: | --------------------: | ---------------------: |
-| Accepted      |   950 |   878 |                    72 |                      1 |
+| Accepted      |   962 |   908 |                    54 |                      1 |
 | Rejected      | 1,152 |   647 |                     0 |                    505 |
 
 The one successful case with different diagnostics also has a different
@@ -93,12 +93,12 @@ upstream expectation. The `main` row measures compilation only.
 
 | Selection  | Excluded paths | Isolated disagreements | Exact javac successes | Exact javac rejections |
 | ---------- | -------------: | ---------------------: | --------------------: | ---------------------: |
-| Compile    |          4,037 |                     25 |               585/625 |                339/892 |
-| Main       |          5,046 |                     25 |               415/483 |                   1/25 |
+| Compile    |          4,037 |                     25 |               588/625 |                339/892 |
+| Main       |          5,046 |                     25 |               418/483 |                   1/25 |
 | Multi-file |          5,524 |                      0 |                 16/16 |                   4/14 |
 
-All three selections agree on acceptance. Of the 40 nonmatching successful
-compile actions, 37 have classfile differences and three have different warnings
+All three selections agree on acceptance. Of the 37 nonmatching successful
+compile actions, 34 have classfile differences and three have different warnings
 or notes. Of the 553 nonmatching rejections, 398 have no decoded Jolt error. The
 first decoded error differs in key for 64, in position for 17 and in arguments
 for 33. The other 41 have matching first errors and differences elsewhere in
@@ -145,17 +145,23 @@ function of one parameter and receives a lambda with two. The diagnostic
 includes all three lambda positions, even though checking stops at the first
 lambda.
 
-In the main selection, the 68 nonmatching successful builds differ only in
+In the main selection, the 65 nonmatching successful builds differ only in
 classfile contents. All 25 isolated rejections in that selection correspond to
 tests that expect to compile in their upstream environment.
 
 ## Independent checks
 
+On `4d49cc90`, the independent oracle agrees on 30 accepted and 47 rejected
+cases across `flow-type-switch-*`, `flow-unnamed-*`, `switch-enum-*`,
+`switch-guarded-*`, `switch-null-*` and `deconstruct-*`. The 151 reviewed
+OpenJDK programs pass, including `patterns/T8326404.java`, which exercises
+fallthrough into record cases. All 33 library clients pass with both compilers
+in each producer and consumer role.
+
 On `0fbf9ded`, the independent oracle agrees on 14 accepted and 53 rejected
 cases across `flow-alive-*`, `local-early-*`, `local-static-*`, `inner-deep-*`,
 `binding-bad-class-*`, `functional-bad-early-*`, `adversarial-static-*` and
-`conformance-isolated-lambda-*`. All 33 library clients pass with both compilers
-in each producer and consumer role.
+`conformance-isolated-lambda-*`.
 
 On `0f5e4389`, the independent oracle agrees on 31 accepted and 29 rejected
 cases across `flow-exception-*`, `flow-cleanup-*`, `empty-finally-*`,
@@ -188,8 +194,8 @@ reviewed set. These counts measure behavior separately from byte equality.
 
 - The extended selection includes four rejected calls involving a shared result
   type variable. The first diagnostic differs in its key for one call and in its
-  arguments for three. The fifth mismatch is `pattern-constant-local`, described
-  below under javac and the Java specification.
+  arguments for three. The other differences are in `pattern-dispatch-record`
+  and `pattern-constant-local`, described below.
 - The `switch-jump-matrix` case checks 630 methods in a single classfile. They
   combine seven first cases, six second cases, five default clauses and three
   enclosing statements. The semantic oracle executes each method on eight
@@ -219,18 +225,56 @@ reviewed set. These counts measure behavior separately from byte equality.
 
 ## Pattern switch dispatch
 
-In 25 of the 74 differing classfiles in the combined selection, the JDK
-classfile API finds an `invokedynamic` instruction linked to
-`java.lang.runtime.SwitchBootstraps` only in javac's output. The bootstrap is
-`typeSwitch` in 24 files and `enumSwitch` in one. The same difference occurs in
-five classfiles in the OpenJDK compile selection and 18 in the main selection.
-Other byte differences can occur in the same files.
+The eleven default `pattern-dispatch-*` cases match on every byte, including the
+ordered bootstrap arguments, guard restarts, branch targets, stack maps and
+source lines. In `pattern-dispatch-qualified-enum`, the `typeSwitch` bootstrap
+receives a dynamic constant for `DayOfWeek.MONDAY` that refers to another
+dynamic constant for its declaring class.
 
-In `flow-type-switch-null`, javac stores the selector and a restart index before
-invoking `typeSwitch`. Null maps to key −1. Jolt tests the selector directly and
-branches on `instanceof`. In guarded switches, `TransPatterns.handleSwitch`
-resumes dispatch with the next index when a guard fails. The selector is
-evaluated once.
+The extended case `pattern-dispatch-record` matches on `Pair.class`. In
+`Dispatch.class` javac reserves both bindings before reading the components. It
+uses two temporary slots for the tests and emits the `MatchException` handler
+after the return. Jolt stores the components directly into their bindings and
+emits the handler inside the case.
+
+The JDK classfile API finds `SwitchBootstraps` calls in seven of the 56
+differing classfiles in the combined selection. Both compilers emit such calls
+in each of the seven. In `deconstruct-product`, javac generates a nested switch
+on a component. Jolt tests the component separately for each case.
+
+In the OpenJDK main selection, 14 differing classfiles contain calls linked to
+`SwitchBootstraps`. Of 129 javac methods with such calls in those files, 16
+differ in the sequence of switch descriptors or bootstrap arguments. One cause
+is `TransPatterns.processCases`, which combines adjacent record cases into a
+nested switch on the first component.
+
+A separate execution probe makes the difference observable. With this source,
+both builds verify and select the second case. The javac build prints `v2` and
+the Jolt build prints `vv2`. An intervening `case Long _ -> 4;` makes both
+builds print `vv2`. This probe is outside the measured selections.
+
+```java
+record Box(Object value) {
+    public Object value() {
+        System.out.print("v");
+        return value;
+    }
+}
+
+class Example {
+    public static void main(String[] args) {
+        System.out.println(pick(new Box(1)));
+    }
+
+    static int pick(Object x) {
+        return switch (x) {
+            case Box(String s) -> 1;
+            case Box(Integer i) -> 2;
+            default -> 3;
+        };
+    }
+}
+```
 
 ## Reproducing library decisions
 
