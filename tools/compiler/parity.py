@@ -8,6 +8,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import tempfile
 from collections import Counter
@@ -233,13 +234,84 @@ def inputs(root, cp, mp):
     }
 
 
-def reference(case, root, report, upstream_test=None):
+def saved_references(path, summary, cases):
+    """Accept only original reports from the same isolated OpenJDK suite."""
+    original = json.loads(path.read_bytes())
+    for key in ("jdk", "cwd", "platform", "environment"):
+        if original[key] != summary[key]:
+            raise ValueError(f"reference {key} changed")
+    if (
+        original["options"]["suite"] != summary["options"]["suite"]
+        or original["options"].get("reference")
+        or "failure" in original
+        or original["langtools"]["sha256"] != SHA256
+    ):
+        raise ValueError(
+            "expected a fresh reference for the same OpenJDK suite"
+        )
+    roots = {}
+    for case in cases:
+        entry = original["cases"].get(case.name)
+        if not entry or entry["status"] not in ("identical", "different"):
+            raise ValueError(f"missing or failed reference for {case.name}")
+        roots[case.name] = path.parent / str(int(entry["directory"]))
+    return roots
+
+
+def reuse_pair(case, saved, root, report):
+    # Regenerate every command from the current selector. Never execute a
+    # command from a report. Use the original source paths for both compilers.
+    old = json.loads((saved / "case.json").read_bytes())
+    files = [saved / "src" / name for name in case.sources]
+    cp = saved / "empty"
+    expected = {
+        "sources": manifest(root / "src"),
+        "classpath": [{"path": str(cp), "sha256": {}}],
+        "module_path": [],
+    }
+    if (
+        old["name"] != case.name
+        or old["inputs"] != expected
+        or inputs(saved, cp, "") != expected
+    ):
+        raise ValueError("reference inputs changed")
+    report["reference_root"] = str(saved)
+    report["inputs"] = expected
+    for side in ("javac", "repeat"):
+        run = old["runs"][side]
+        src, dst = saved / side, root / side
+        command = oracle.compile_command(None, src / "out", cp, files)
+        if (
+            run["command"] != list(map(str, command))
+            or run["path"] != os.environ["PATH"]
+        ):
+            raise ValueError(f"{side} invocation changed")
+        dst.mkdir()
+        for stream in ("stdout", "stderr"):
+            shutil.copyfile(src / stream, dst / stream)
+            if digest(dst / stream) != run[stream]:
+                raise ValueError(f"{side} {stream} changed")
+        if manifest(src / "out") != run["outputs"]:
+            raise ValueError(f"{side} outputs changed")
+        shutil.copytree(src / "out", dst / "out")
+        if manifest(dst / "out") != run["outputs"]:
+            raise ValueError(f"{side} outputs changed during copy")
+        run["diagnostics"] = list(diagnostics((dst / "stderr").read_bytes()))
+        report["runs"][side] = run
+    return files, cp, ""
+
+
+def reference(case, root, report, upstream_test=None, saved=None):
     files = oracle.write_sources(root / "src", case.sources)
-    cp, mp, _ = oracle.dependency_paths(case, root)
     runs = report["runs"] = {}
-    report["inputs"] = inputs(root, cp, mp)
-    runs["javac"] = ref = compile_once(root / "javac", None, files, cp, mp)
-    runs["repeat"] = compile_once(root / "repeat", None, files, cp, mp)
+    if saved:
+        files, cp, mp = reuse_pair(case, saved, root, report)
+    else:
+        cp, mp, _ = oracle.dependency_paths(case, root)
+        report["inputs"] = inputs(root, cp, mp)
+        for side in ("javac", "repeat"):
+            runs[side] = compile_once(root / side, None, files, cp, mp)
+    ref = runs["javac"]
     if mismatch := compare(root, runs, "repeat"):
         report["unstable_reference"] = mismatch
         explain(root, "repeat", mismatch)
@@ -281,7 +353,7 @@ def reference(case, root, report, upstream_test=None):
     return files, cp, mp
 
 
-def check(case, root, jolt, *, client=False, upstream_test=None):
+def check(case, root, jolt, *, client=False, upstream_test=None, saved=None):
     report = {"name": case.name, "expected_error": case.error}
     try:
         if client:
@@ -302,13 +374,13 @@ def check(case, root, jolt, *, client=False, upstream_test=None):
                 ),
             )
 
-        files, cp, mp = reference(case, root, report, upstream_test)
+        files, cp, mp = reference(case, root, report, upstream_test, saved)
         runs = report["runs"]
         runs["candidate"] = compile_once(
             root / "candidate", jolt, files, cp, mp
         )
         report["differences"] = compare(root, runs, "candidate")
-        if inputs(root, cp, mp) != report["inputs"]:
+        if inputs(saved or root, cp, mp) != report["inputs"]:
             raise ValueError("compiler inputs changed")
         explain(root, "candidate", report["differences"])
         report["status"] = "different" if report["differences"] else "identical"
@@ -456,6 +528,11 @@ def main():
             "all",
         ],
     )
+    parser.add_argument(
+        "--reference",
+        type=Path,
+        help="reuse a verified pair of javac runs from a fresh langtools summary.json",
+    )
     parser.add_argument("--case", default="*", help="case name or glob")
     parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 1, 4))
     parser.add_argument("--seed", type=int, default=2501)
@@ -465,6 +542,12 @@ def main():
     args = parser.parse_args()
     if args.jobs < 1 or not 1 <= args.count <= 512:
         parser.error("jobs must be positive and count must be in 1..512")
+    if args.reference and (
+        args.self_test or not args.suite.startswith("langtools-")
+    ):
+        parser.error(
+            "--reference requires a native candidate and a langtools suite"
+        )
     jolt = None if args.self_test else args.jolt.resolve()
     base = ROOT / "target/compiler-parity"
     base.mkdir(parents=True, exist_ok=True)
@@ -522,6 +605,13 @@ def main():
     if not cases or len({case.name for case in cases}) != len(cases):
         parser.error("empty or duplicate case selection")
 
+    saved = {}
+    if args.reference:
+        try:
+            saved = saved_references(args.reference.resolve(), summary, cases)
+        except (OSError, ValueError, KeyError) as error:
+            parser.error(str(error))
+
     def check_case(item):
         index, case = item
         root = work / str(index)
@@ -532,6 +622,7 @@ def main():
             jolt,
             client=args.suite == "clients",
             upstream_test=tests.get(case.name),
+            saved=saved.get(case.name),
         )
         (root / "case.json").write_text(
             json.dumps(report, indent=2), encoding="utf-8"

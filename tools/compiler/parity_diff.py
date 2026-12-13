@@ -25,7 +25,8 @@ def read(path):
         # Only the scratch directory varies in the javac command. Compare
         # every recorded output digest, including raw stderr, as stored.
         command = tuple(
-            arg.replace(str(root), "$CASE") for arg in reference["command"]
+            arg.replace(case.get("reference_root", str(root)), "$CASE")
+            for arg in reference["command"]
         )
         inputs = case["inputs"]
         dependencies = tuple(

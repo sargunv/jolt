@@ -81,6 +81,22 @@ hashes. The compiler sees an empty executable search path. Each case uses fresh
 output directories. Two independent javac builds must agree. The candidate is
 Jolt, or a third javac process with `--self-test`.
 
+For another native run on the same OpenJDK selection or a subset of it, pass the
+original report to `--reference`.
+
+```sh
+mise run compiler:parity --suite langtools-compile --reference BEFORE/summary.json
+```
+
+This option reuses the two javac builds from a fresh run. It checks the JDK,
+platform, environment, working directory, archive digest, selected sources,
+empty classpath and javac commands. The candidate reads the same paths as javac.
+The runner verifies both saved output trees and streams against their digests
+and compares the two builds again. A missing case or changed input fails the
+run. A replay report identifies the original case directory in `reference_root`
+and includes copies of both reference outputs. Only fresh reports can serve as
+references.
+
 Every difference in exit code, stdout, stderr, output paths or file bytes fails
 the run. Each directory under `target/compiler-parity/` contains a
 `summary.json` and numbered cases. Open the corresponding `case.json` for
