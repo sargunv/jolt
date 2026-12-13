@@ -48,7 +48,7 @@ use jolt_syntax::AstNode;
 
 /// Invocation conversions are known only after overload resolution.
 enum Fragment<'s> {
-    Code(Code, Option<Ty>, Node<'s>),
+    Code(Code, Option<super::Erasure>, Node<'s>),
     Immediate(Immediate, Node<'s>),
 }
 
@@ -603,9 +603,9 @@ impl<'s> Body<'s, '_, '_> {
         let targets = if polymorphic { &types } else { &params };
         for ((fragment, from), to) in fragments.iter_mut().zip(&types).zip(targets) {
             if let Fragment::Code(code, Some(erased), _) = fragment
-                && let Some(name) = self.coercion(from, erased, to, at)?
+                && let Some(name) = self.coercion(from, &erased.ty, to, at)?
             {
-                code.checkcast(&name);
+                erased.checkcast(code, &name);
             }
         }
         if polymorphic {

@@ -90,6 +90,11 @@ pub(super) enum Detail {
         name: String,
         owner: String,
     },
+    BinaryOperator {
+        op: String,
+        left: String,
+        right: String,
+    },
     DuplicateLocal {
         name: String,
         method: String,
@@ -169,6 +174,10 @@ impl fmt::Display for Detail {
             Self::MissingVariable { name, owner } => write!(
                 f,
                 "compiler.err.cant.resolve.location: kindname.variable, {name}, , , (compiler.misc.location: kindname.class, {owner}, null)"
+            ),
+            Self::BinaryOperator { op, left, right } => write!(
+                f,
+                "compiler.err.operator.cant.be.applied.1: {op}, {left}, {right}"
             ),
             Self::DuplicateLocal { name, method } => write!(
                 f,

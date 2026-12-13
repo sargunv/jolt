@@ -197,7 +197,15 @@ impl<'s, 'p> Body<'s, '_, 'p> {
                 &mut annotations,
             )?;
         }
-        self.code.annotate(annotations);
+        if matches!(
+            annotations.first().map(|a| a.target),
+            Some(Target::MethodArgument(_))
+        ) {
+            self.code
+                .annotate_at(args.syntax().id().index(), annotations);
+        } else {
+            self.code.annotate(annotations);
+        }
         Ok(())
     }
 

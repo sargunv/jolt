@@ -10,6 +10,8 @@ mise run compiler:parity --count 512
 mise exec -- python tools/compiler/parity.py --self-test --suite extended
 mise run compiler:parity --suite core --count 512
 mise run compiler:parity --suite local --case 'flow-cleanup-*'
+mise run compiler:parity --suite langtools-compile
+mise run compiler:parity --suite langtools-main
 mise run compiler:parity --suite langtools-multi
 mise run compiler:parity --suite library
 mise run compiler:parity --suite library --case slf4j
@@ -42,15 +44,21 @@ exceptions on the JVM.
 
 CI generates 512 methods per family. A separate CI step downloads the pinned
 SLF4J API sources and checks the complete library with the same byte comparison.
-`extended` combines `parity()` with probes for expression recovery, type
-annotations on generic calls and nested locals, lambda numbering across
-initializers and constructors, and a constant-local pattern that fails
-verification with javac. `core` combines handwritten cases with seeded integer
-arithmetic, mixed numeric and lexical binding generators. `local` and `all` use
-the semantic suite selections below. `all` also includes the extended parity
-cases. `langtools-compile`, `langtools-main` and `langtools-multi` use the
+The default suite also checks expression recovery, type annotations on generic
+calls and nested locals, lambda numbering across initializers and constructors,
+and synthetic accessors for protected members. `extended` combines `parity()`
+with a constant-local pattern that fails verification with javac. `core`
+combines handwritten cases with seeded integer arithmetic, mixed numeric and
+lexical binding generators. `local` and `all` use the semantic suite selections
+below. `all` also includes the extended parity cases. `langtools-compile`,
+`langtools-main` and `langtools-multi` use the
 [OpenJDK source selectors](langtools.md) separately and record every excluded
-path and reason.
+path and reason. For these three selections the runner compares every selected
+compilation against isolated javac. It also checks whether isolated javac agrees
+with the upstream expectation, including the first error's file, line, column
+and key. The `isolated_disagreement` count and each affected `case.json` record
+discrepancies separately. A match on an isolated input establishes only that
+both compilers produced the same results under these options.
 
 The separate `clients` suite selects [local clients](clients/) by library name
 or glob. Two fresh javac builds of each pinned library must match. Both

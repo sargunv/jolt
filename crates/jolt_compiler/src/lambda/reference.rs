@@ -293,13 +293,14 @@ impl<'s> Body<'s, '_, '_> {
         // MemberReferenceToLambda eagerly saves a bound reference's
         // null-checked receiver in a synthetic LetExpr local.
         let first = self.next_slot;
-        if binding == Binding::Bound && matches!(implementation, Link::Adapter { .. }) {
+        let adapted = matches!(implementation, Link::Adapter { .. });
+        if binding == Binding::Bound && adapted {
             let slot = self.temp(&ty, at)?;
             self.code.store(Kind::Ref, slot);
             self.code.load(Kind::Ref, slot);
         }
         let implementation = self.finish_reference(implementation, &result, &sam, at)?;
-        sam.bind(self, at, &captures, implementation)?;
+        sam.bind(self, at, &captures, adapted, implementation)?;
         self.end_scopes(first);
         Ok(refinement)
     }

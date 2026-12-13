@@ -64,19 +64,24 @@ const MAX_LAMBDA_DEPTH: usize = 32;
 // shared end), since Gen emits field initializers inside constructors
 // and <clinit>, out of declaration order.
 type Position = (TextSize, Reverse<TextSize>);
+type Methods = BTreeMap<Position, (Member, Code, Vec<TypeAnnotation>)>;
 
 #[derive(Default)]
 pub(super) struct Lambdas<'s> {
     pending: Option<Box<chain::Child<'s>>>,
     projections: HashMap<jolt_syntax::NodeId, Ty>,
-    methods: BTreeMap<Position, (Member, Code, Vec<TypeAnnotation>)>,
+    methods: Methods,
     names: Option<Box<Names>>,
     depth: usize,
     serialization: Option<Box<serialization::Serialization>>,
 }
 
 impl Lambdas<'_> {
-    pub(super) fn write(self, out: &mut Class) {
+    pub(super) fn write(mut self, out: &mut Class) {
+        if let Some(mut names) = self.names {
+            names.number(&mut self.methods);
+            out.deferred_methods(&names.handles);
+        }
         if let Some(serialization) = self.serialization {
             serialization.write(out);
         }
@@ -105,8 +110,58 @@ impl Lambdas<'_> {
 #[derive(Default)]
 struct Names {
     owner: String,
-    next: HashMap<String, usize>,
     reserved: HashSet<String>,
+    sites: BTreeMap<TextSize, (Position, usize)>,
+    handles: Vec<MethodHandle>,
+}
+
+impl Names {
+    // LambdaToMethod allocates a name before visiting a lambda body.
+    // A converted method reference follows evaluation of its qualifier
+    // (TransTypes.MemberReferenceToLambda). Direct handles take no number.
+    fn bind(&mut self, at: Node<'_>, handle: MethodHandle) -> usize {
+        let range = at.text_range();
+        let order = if j::LambdaExpression::cast(at).is_some() {
+            range.start()
+        } else {
+            range.end()
+        };
+        self.sites
+            .entry(order)
+            .or_insert_with(|| {
+                let slot = self.handles.len();
+                self.handles.push(handle);
+                (crate::constants::position(at), slot)
+            })
+            .1
+    }
+
+    // Only attribution can determine which references became lambdas.
+    // Assign ordinals once all sites are known, before pool assembly.
+    fn number(&mut self, methods: &mut Methods) {
+        let mut counters = HashMap::new();
+        for &(position, slot) in self.sites.values() {
+            // An erroneous body can leave its attribution incomplete.
+            let Some((method, ..)) = methods.get_mut(&position) else {
+                continue;
+            };
+            let handle = &mut self.handles[slot];
+            let next = counters
+                .entry(std::mem::take(&mut handle.name))
+                .or_insert(0_usize);
+            let prefix = method.name.len();
+            loop {
+                use std::fmt::Write;
+                let _ = write!(method.name, "{next}");
+                *next += 1;
+                if !self.reserved.contains(&method.name) {
+                    break;
+                }
+                method.name.truncate(prefix);
+            }
+            handle.name.clone_from(&method.name);
+        }
+    }
 }
 
 impl Body<'_, '_, '_> {
@@ -127,25 +182,35 @@ impl Body<'_, '_, '_> {
             Box::new(names)
         });
         if self.lambdas.depth == 0 {
-            let owner = match self.method.member.name.as_str() {
-                "<init>" => "new",
-                "<clinit>" => "static",
-                name => name,
+            // Attr.lambdaEnv gives a field lambda an initializer method.
+            // A reference becomes a lambda only in TransTypes and keeps
+            // the original field owner, including in a multi-declarator.
+            let field = if self.initializing.is_some()
+                && j::MethodReferenceExpression::cast(at).is_some()
+            {
+                std::iter::successors(at.parent(), |n| n.parent())
+                    .take_while(|n| n.id() != self.class.header.node.id())
+                    .find_map(|node| {
+                        let var = j::VariableDeclarator::cast(node)?;
+                        j::FieldDeclaration::cast(node.parent()?.parent()?)?;
+                        var.name().map(j::lexical_text)
+                    })
+            } else {
+                None
             };
+            let owner = field
+                .as_deref()
+                .unwrap_or(match self.method.member.name.as_str() {
+                    "<init>" => "new",
+                    "<clinit>" => "static",
+                    name => name,
+                });
             owner.clone_into(&mut names.owner);
         }
         if serializable {
             return self.serialized_name(at);
         }
-        let next = names.next.entry(names.owner.clone()).or_default();
-        loop {
-            let name = format!("lambda${}${next}", names.owner);
-            *next += 1;
-            // Emitting the same method twice would produce an invalid class.
-            if !names.reserved.contains(&name) {
-                return Ok(name);
-            }
-        }
+        Ok(format!("lambda${}$", names.owner))
     }
 }
 
@@ -379,6 +444,7 @@ impl<'s> Body<'s, '_, '_> {
             self,
             method.node,
             captures,
+            true,
             MethodHandle {
                 kind,
                 owner: self.class.name.clone(),

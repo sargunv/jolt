@@ -43,33 +43,159 @@ use jolt_syntax::AstNode;
 use std::collections::{HashMap, HashSet};
 
 /// Only the subclass can issue invokespecial on its superclass or access
-/// protected members across packages (JVMS §§4.10.1.9, 5.4.4). Forward
-/// through a private static method on the enclosing subclass.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+/// protected members across packages (JVMS §§4.10.1.9, 5.4.4).
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Access {
     Call,
     Super,
-    Read,
-    Write,
+    Read {
+        qualified_super: bool,
+    },
+    Write {
+        qualified_super: bool,
+    },
+    Step {
+        qualified_super: bool,
+        postfix: bool,
+        increment: bool,
+    },
 }
 
+impl Access {
+    // Symbol.OperatorSymbol.AccessCode. Lower.accessSymbol adds one
+    // for qualified super, including a field selected via Outer.super.
+    fn code(self) -> u8 {
+        match self {
+            Self::Call => 0,
+            Self::Super => 1,
+            Self::Read { qualified_super } => u8::from(qualified_super),
+            Self::Write { qualified_super } => 2 + u8::from(qualified_super),
+            Self::Step {
+                qualified_super,
+                postfix,
+                increment,
+            } => 4 + 4 * u8::from(postfix) + 2 * u8::from(!increment) + u8::from(qualified_super),
+        }
+    }
+
+    fn field_body(
+        self,
+        body: &mut Code,
+        link: &str,
+        member: &Member,
+        result: &Ty,
+        at: Node<'_>,
+    ) -> Result<()> {
+        let is_static = member.access & access::STATIC != 0;
+        let get = if is_static {
+            Field::GetStatic
+        } else {
+            Field::GetField
+        };
+        let put = if is_static {
+            Field::PutStatic
+        } else {
+            Field::PutField
+        };
+        let stash = match (is_static, result.wide()) {
+            (true, true) => Op::Dup2,
+            (true, false) => Op::Dup,
+            (false, true) => Op::Dup2X1,
+            (false, false) => Op::DupX1,
+        };
+        if matches!(self, Self::Read { .. }) {
+            body.field(get, link, &member.name, &member.descriptor);
+            return Ok(());
+        }
+        if let Self::Step {
+            postfix, increment, ..
+        } = self
+        {
+            if !is_static {
+                body.emit(Op::Dup);
+            }
+            body.field(get, link, &member.name, &member.descriptor);
+            if postfix {
+                body.emit(stash);
+            }
+            crate::expression::step(body, result, increment, at)?;
+        }
+        if !matches!(self, Self::Step { postfix: true, .. }) {
+            body.emit(stash);
+        }
+        body.field(put, link, &member.name, &member.descriptor);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Accessors {
-    reserved: HashSet<String>,
-    methods: HashMap<(Access, String, String, String), usize>,
-    emitted: Vec<(String, String, Code)>,
     next: usize,
+    owners: HashMap<String, Vec<Accessor>>,
+}
+
+struct Accessor {
+    name: String,
+    descriptor: String,
+    exceptions: Vec<String>,
+    body: Code,
 }
 
 impl Accessors {
-    pub(super) fn emit(self, out: &mut Writer) {
-        for (name, descriptor, body) in self.emitted {
-            out.method(
-                access::PRIVATE | access::STATIC | access::SYNTHETIC,
-                &name,
-                &descriptor,
-                Some(body),
-            );
+    pub(super) fn emit(&mut self, decl: &Declaration<'_>, out: &mut Writer) -> Result<()> {
+        fn signature(s: &str) -> &str {
+            s.split_once(')').map_or(s, |(args, _)| args)
         }
+        let Some(methods) = self.owners.remove(&decl.name) else {
+            return Ok(());
+        };
+        let reserved: HashSet<_> = decl
+            .methods
+            .iter()
+            .map(|m| &m.member)
+            .filter(|m| m.name.starts_with("access$"))
+            .map(|m| (m.name.as_str(), signature(&m.descriptor)))
+            .collect();
+        if !reserved.is_empty()
+            && methods
+                .iter()
+                .any(|m| reserved.contains(&(m.name.as_str(), signature(&m.descriptor))))
+        {
+            return Err(error(
+                decl.header.node,
+                "method conflicts with synthetic accessor",
+            ));
+        }
+        // Lower.accessDef constructs the method at the owner's class keyword.
+        let line = decl
+            .unit
+            .lexical
+            .line(decl.generated_constructor_position());
+        let flags = access::STATIC
+            | access::SYNTHETIC
+            | if decl.header.flags & access::INTERFACE != 0 {
+                access::PUBLIC
+            } else {
+                0
+            };
+        out.emit_accessors(|out| {
+            for method in methods {
+                let mut code = Code::new();
+                if let Some(line) = line {
+                    code.line(line);
+                }
+                code.append(method.body);
+                out.method_with_metadata(
+                    flags,
+                    &method.name,
+                    &method.descriptor,
+                    Some(code),
+                    &method.exceptions,
+                    MethodMetadata::default(),
+                );
+            }
+        });
+        Ok(())
     }
 }
 
@@ -82,83 +208,61 @@ impl Symbols<'_> {
         code: &mut Code,
         at: Node<'_>,
     ) -> Result<()> {
+        // Lower.accessSymbol clones a member onto the enclosing subclass
+        // on each use. The clone is a fresh symbol, so even two calls to
+        // the same protected method receive distinct nest-wide numbers.
         let member = &target.member;
-        let accessors = self
-            .accessors
-            .entry(owner.into())
-            .or_insert_with(|| Accessors {
-                reserved: self.source[owner]
-                    .methods
-                    .iter()
-                    .filter(|m| m.name.starts_with("access$"))
-                    .map(|m| m.name.clone())
-                    .collect(),
-                methods: HashMap::new(),
-                emitted: vec![],
-                next: 0,
-            });
-        let key = (
-            op,
-            target.owner.clone(),
-            member.name.clone(),
-            member.descriptor.clone(),
-        );
-        let index = if let Some(&index) = accessors.methods.get(&key) {
-            index
-        } else {
-            let name = loop {
-                let candidate = format!("access${}", accessors.next);
-                accessors.next += 1;
-                if !accessors.reserved.contains(&candidate) {
-                    break candidate;
-                }
-            };
-            let is_static = member.access & access::STATIC != 0;
-            let value = &member.descriptor;
-            let mut descriptor = match op {
-                Access::Call | Access::Super => value.clone(),
-                Access::Read => format!("(){value}"),
-                Access::Write => format!("({value})V"),
-            };
-            if !is_static {
-                descriptor.insert_str(1, &format!("L{owner};"));
-            }
-            let mut body = Code::new();
-            let (params, result) = Ty::method(&descriptor, at)?;
-            let mut slot = 0;
-            for param in params {
-                body.load(param.kind(), slot);
-                slot += 1 + u16::from(param.wide());
-            }
-            match op {
-                Access::Call | Access::Super => {
-                    let dispatch = if is_static {
-                        Invoke::Static
-                    } else if op == Access::Super {
-                        Invoke::Special
-                    } else {
-                        Invoke::Virtual
-                    };
-                    body.invoke(dispatch, &target.owner, &member.name, value);
-                }
-                Access::Read | Access::Write => {
-                    let field = match (op == Access::Read, is_static) {
-                        (true, true) => Field::GetStatic,
-                        (true, false) => Field::GetField,
-                        (false, true) => Field::PutStatic,
-                        (false, false) => Field::PutField,
-                    };
-                    body.field(field, &target.owner, &member.name, value);
-                }
-            }
-            body.return_value(result.kind());
-            let index = accessors.emitted.len();
-            accessors.methods.insert(key, index);
-            accessors.emitted.push((name, descriptor, body));
-            index
+        let name = format!("access${}{:02}", self.accessors.next, op.code());
+        self.accessors.next += 1;
+        let is_static = member.access & access::STATIC != 0;
+        let value = &member.descriptor;
+        let mut descriptor = match op {
+            Access::Call | Access::Super => value.clone(),
+            Access::Read { .. } | Access::Step { .. } => format!("(){value}"),
+            Access::Write { .. } => format!("({value}){value}"),
         };
-        let (name, descriptor, _) = &accessors.emitted[index];
-        code.invoke(Invoke::Static, owner, name, descriptor);
+        if !is_static {
+            descriptor.insert_str(1, &format!("L{owner};"));
+        }
+        let mut body = Code::new();
+        let (params, result) = Ty::method(&descriptor, at)?;
+        let mut slot = 0;
+        for param in params {
+            body.load(param.kind(), slot);
+            slot += 1 + u16::from(param.wide());
+        }
+        match op {
+            Access::Call | Access::Super => {
+                let dispatch = if is_static {
+                    Invoke::Static
+                } else if op == Access::Super {
+                    Invoke::Special
+                } else {
+                    Invoke::Virtual
+                };
+                body.invoke(dispatch, &target.owner, &member.name, value);
+            }
+            _ => {
+                let link = if op.code() % 2 == 1 {
+                    &target.owner
+                } else {
+                    owner
+                };
+                op.field_body(&mut body, link, member, &result, at)?;
+            }
+        }
+        body.return_value(result.kind());
+        code.invoke(Invoke::Static, owner, &name, &descriptor);
+        self.accessors
+            .owners
+            .entry(owner.into())
+            .or_default()
+            .push(Accessor {
+                name,
+                descriptor,
+                exceptions: member.exceptions.clone(),
+                body,
+            });
         Ok(())
     }
 }

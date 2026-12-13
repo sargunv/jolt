@@ -1570,6 +1570,270 @@ class Lambdas {
 
 def parity():
     yield Case(
+        "annotation-invocation-cast",
+        {
+            "Casts.java": """import java.lang.annotation.*;
+@Target(ElementType.TYPE_USE) @interface Mark {}
+class Casts {
+    static <T> T use(T t) { return t; }
+    static String cast(String s) { return Casts.<@Mark String>use(s); }
+    static Object erased(String s) { return Casts.<@Mark String>use(s); }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "annotation-nested-locals",
+        {
+            "Locals.java": """import java.lang.annotation.*;
+@Target(ElementType.TYPE_USE) @interface Mark { int value(); }
+class Locals {
+    static Object nested(Object s) {
+        @Mark(1) Object outer = s;
+        {
+            @Mark(2) Object inner = outer;
+            outer = inner;
+        }
+        return outer;
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "multiple-operands",
+        {"Bad.java": "class Bad { int f() { return first + second; } }\n"},
+        None,
+        "cant.resolve.location",
+    )
+    yield Case(
+        "lambda-ordinal-constructor",
+        {
+            "Ordinal.java": """class Ordinal {
+    Ordinal() {
+        Runnable a = () -> {};
+    }
+    Runnable field = () -> {};
+    Ordinal(int x) {
+        Runnable b = () -> {};
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "protected-accessors",
+        {
+            "p/Base.java": """package p;
+public class Base {
+    protected int val;
+    protected static long number;
+    protected int method(int n) throws Exception { return n; }
+    protected static int other() { return 10; }
+}
+""",
+            "q/Test.java": """package q;
+public class Test extends p.Base {
+    static long init = 3;
+    Runnable run = () -> System.out.println(10);
+    int a() { return 1; }
+    class Inner {
+        int b() throws Exception { return method(5) + method(7) + other() + Test.super.method(1); }
+        int c() { return val + val; }
+        int d() { return val = 15; }
+        long e() { return number = 16; }
+        void f() { number = 8; }
+    }
+    int last() { return 2; }
+}
+""",
+            "q/Steps.java": """package q;
+class Steps extends p.Base {
+    static long number = 2;
+    int val = 3;
+    class Inner {
+        long a() { return Steps.super.number; }
+        int b() { return Steps.super.val; }
+        long c() { return Steps.super.number = 10; }
+        int d() { return Steps.super.val = 20; }
+        long e() { return ++Steps.super.number; }
+        int f() { return Steps.super.val++; }
+        long g() { return --Steps.super.number; }
+        int h() { return Steps.super.val--; }
+        void i() { Steps.super.number++; }
+    }
+}
+""",
+        },
+        None,
+    )
+    yield Case(
+        "lambda-ordinal-initializers",
+        {
+            "Composite.java": """import java.util.function.*;
+class Composite {
+    Composite() {
+        Runnable a = () -> {};
+    }
+    Supplier<Runnable> field = () -> () -> {};
+    Runnable direct = this::task;
+    IntFunction<int[]> array = int[]::new;
+    {
+        Runnable b = () -> {};
+    }
+    Composite(int i) {
+        Runnable c = () -> {};
+    }
+    void task() { }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "lambda-ordinal-delegation",
+        {
+            "Delegating.java": """import java.util.function.*;
+class Delegating {
+    Delegating() {
+        this(() -> {});
+    }
+    Delegating(Runnable task) {
+        task.run();
+    }
+    Runnable field = () -> {};
+    static Supplier<String> one() { return () -> "x"; }
+    static Supplier<String> one(int i) { return () -> "y"; }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "lambda-ordinal-for-step",
+        {
+            "Loop.java": """import java.util.function.*;
+class Loop {
+    static void run(Runnable r) { r.run(); }
+    void task() {
+        for (int i = 0; i < 3; run(() -> {})) {
+            run(() -> {});
+            i++;
+        }
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "lambda-ordinal-reference-owners",
+        {
+            "Targets.java": """import java.util.function.*;
+class Targets {
+    static IntFunction<String[]> first = String[]::new,
+                                 second = String[]::new;
+    IntFunction<String[]> third = String[]::new;
+    void third() {
+        Runnable normal = () -> {};
+    }
+    public static void main(String[] args) {
+        System.out.println(first.apply(1).length + second.apply(2).length
+            + new Targets().third.apply(3).length);
+    }
+}
+"""
+        },
+        "Targets",
+    )
+    yield Case(
+        "independent-binary-operands",
+        {
+            "Operands.java": """class Operands {
+    int mixed(int scale) { return scale * a + (b - c) / 2 + d; }
+    boolean compare(int limit) { return limit + low < high + delta; }
+    String concat(String s) { return s + (name + "," + value) + suffix; }
+    int chain() { int x = a << b; return x + c ^ d % e; }
+}
+"""
+        },
+        None,
+        "cant.resolve.location",
+    )
+    yield Case(
+        "independent-conditional-operands",
+        {
+            "Conditions.java": """class Conditions {
+    int choose() { return condition ? left + one : right - two; }
+    int branch() { if (low < high) return yes; else return no; }
+    boolean test(Object input) {
+        return missing && input instanceof String s && s.length() > limit || fallback;
+    }
+    boolean unresolved() { return false && x && y || !z; }
+}
+"""
+        },
+        None,
+        "cant.resolve.location",
+    )
+    yield Case(
+        "unresolved-operator-cascades",
+        {
+            "Cascade.java": """class Cascade {
+    int value() { return first && last; }
+    boolean logical() { return missing || 1 || later; }
+    int nested() { return 1 + x * (2 + y) - z; }
+}
+"""
+        },
+        None,
+        "cant.resolve.location",
+    )
+    yield Case(
+        "nested-operator-errors",
+        {
+            "Independent.java": """class Independent {
+    boolean nested() { return first || true && 1 || last; }
+    boolean grouped() { return left && (true && 1) && right; }
+    boolean direct() { return 1 || missing; }
+    boolean other() { return (1 && 2) && unknown; }
+}
+"""
+        },
+        None,
+        "cant.resolve.location",
+    )
+    yield Case(
+        "annotation-retyped-operands",
+        {
+            "Calls.java": """import java.lang.annotation.*;
+import java.util.*;
+@Target(ElementType.TYPE_USE) @interface A {int value();}
+class Calls {
+    static <T> T id(T x) { return x; }
+    static String take(String x) { return x; }
+    static String nest(String s) { return Calls.<@A(1) String>id(Calls.<@A(2) String>id(s)); }
+    static String parens(String s) { return (Calls.<@A(3) String>id(s)); }
+    static int receiver(String s) { return Calls.<@A(4) String>id(s).length(); }
+    static int sum(int n) { return Calls.<@A(5) Integer>id(n) + Calls.<@A(6) Integer>id(n); }
+    static String arg(String s) { return take(Calls.<@A(7) String>id(s)); }
+    static String concat(String s) { return Calls.<@A(8) String>id(s) + Calls.<@A(9) String>id(s); }
+    static String explicit(String s) { return (String) Calls.<@A(10) String>id(s); }
+    static List<String> list(List<String> x) { return Calls.<@A(11) List<@A(12) String>>id(x); }
+    static String mixed(String s) {
+        @A(13) String x = Calls.<@A(14) String>id(s);
+        { @A(15) String y = x; x = Calls.<@A(16) String>id(y); }
+        return Calls.<@A(17) String>id(x);
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
         "signature-annotation-order",
         {
             "Order.java": """import java.lang.annotation.*;
@@ -3181,45 +3445,6 @@ class Resources {
 
 def extended():
     yield from parity()
-    yield Case(
-        "annotation-invocation-cast",
-        {
-            "Casts.java": """import java.lang.annotation.*;
-@Target(ElementType.TYPE_USE) @interface Mark {}
-class Casts {
-    static <T> T use(T t) { return t; }
-    static String cast(String s) { return Casts.<@Mark String>use(s); }
-    static Object erased(String s) { return Casts.<@Mark String>use(s); }
-}
-"""
-        },
-        None,
-    )
-    yield Case(
-        "annotation-nested-locals",
-        {
-            "Locals.java": """import java.lang.annotation.*;
-@Target(ElementType.TYPE_USE) @interface Mark { int value(); }
-class Locals {
-    static Object nested(Object s) {
-        @Mark(1) Object outer = s;
-        {
-            @Mark(2) Object inner = outer;
-            outer = inner;
-        }
-        return outer;
-    }
-}
-"""
-        },
-        None,
-    )
-    yield Case(
-        "multiple-operands",
-        {"Bad.java": "class Bad { int f() { return first + second; } }\n"},
-        None,
-        "cant.resolve.location",
-    )
     # The CLI test verifies the same fixture independently. The pinned
     # javac accepts this source but the JVM rejects its output.
     pattern = (
@@ -3228,21 +3453,5 @@ class Locals {
     yield Case(
         "pattern-constant-local",
         {"Main.java": pattern.read_text(encoding="utf-8")},
-        None,
-    )
-    yield Case(
-        "lambda-ordinal-constructor",
-        {
-            "Ordinal.java": """class Ordinal {
-    Ordinal() {
-        Runnable a = () -> {};
-    }
-    Runnable field = () -> {};
-    Ordinal(int x) {
-        Runnable b = () -> {};
-    }
-}
-"""
-        },
         None,
     )

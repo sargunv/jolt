@@ -58,9 +58,11 @@ fixed-arity call to a varargs method can produce a warning when its last
 argument can also stand for a single element of the array. The platform loader
 identifies classes from `jdk.unsupported` by their defining module. Uses of
 these internal APIs can produce mandatory warnings even on an import. Jolt
-recognizes declaration-scoped `@SuppressWarnings`. Warning coverage and recovery
-after errors are incomplete. For example, a single expression with two
-unresolved names can report only the first.
+recognizes declaration-scoped `@SuppressWarnings`. After an unresolved name, the
+compiler can still check independent operands in a binary expression and both
+arms of a conditional. Short-circuit expressions keep the pattern bindings in
+scope on each path. Warning coverage and recovery after errors are incomplete,
+especially during overload resolution.
 
 ## Compile a library and its client
 
@@ -275,10 +277,13 @@ readability and exports.
    order can differ. For example, the implicit canonical constructor of a record
    generates code first, while source constructors precede it in the class file.
    Ordinary lambda methods share a counter per source method name, including
-   overloads. Jolt orders the implementation methods by source end position,
-   with an inner lambda first when it shares an end with its parent. It writes
-   that sequence in reverse, then writes the static initializer. Constructors
-   that run the same field initializer share its lambda method.
+   overloads. Once attribution determines which method references need adapters,
+   Jolt assigns ordinary lambda names in source order. Call sites refer to
+   implementation handles by index until those names are available. Jolt orders
+   the implementation methods by source end position, with an inner lambda first
+   when it shares an end with its parent. It writes that sequence in reverse,
+   then writes the static initializer. Constructors that run the same field
+   initializer share its lambda method.
 7. **Publish results.** The in-memory `Compilation` holds both class files and
    diagnostics. Workers can assemble classes ahead of the compiler queue. When
    there are diagnostics, Jolt follows javac's `BY_TODO` policy to decide which
@@ -357,9 +362,13 @@ method through `Interface.super` name the direct superinterface in the JVM
 instruction. A method inherited from an ancestor can therefore run without
 dispatching back to the override. The compiler rejects a qualifier that would
 bypass a more specific override. A nested class calls `Outer.super.method()`
-through a private static helper on `Outer`. This lets the JVM dispatch directly
-to the superclass implementation. The same mechanism gives nested code access to
-protected members inherited by `Outer` from a different package.
+through a synthetic static helper on `Outer`. This lets the JVM dispatch
+directly to the superclass implementation. The same mechanism gives nested code
+access to protected members inherited by `Outer` from a different package. The
+compiler numbers helpers across the top-level nest. The final two digits of the
+name encode the operation, including whether it uses a qualified `super`.
+Generation visits these helpers first in reverse order. The class file lists
+them in entry order after the source methods and bridges.
 
 Overload resolution considers functional arguments together. It uses lambda
 arity, explicit parameter types, return expressions and the signatures of exact
@@ -500,7 +509,10 @@ annotations.
 
 Type annotations in method bodies can describe casts, `instanceof` tests, object
 and array creation, explicit method type arguments, catch parameters, local
-variables, resources and method references. Assembly resolves instruction
+variables, resources and method references. The compiler collects annotations on
+expressions first, then those on variables in declaration order. A cast inserted
+after erasure shares the invocation's source position, so annotations on its
+type arguments follow the cast when one is needed. Assembly resolves instruction
 offsets, handler indices and local variable ranges after laying out the code.
 For an explicit constructor type argument in an anonymous class creation, Jolt
 follows javac 25.0.3 and writes `CLASS_EXTENDS` on the enclosing method. This

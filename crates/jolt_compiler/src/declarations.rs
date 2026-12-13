@@ -1747,6 +1747,7 @@ impl<'s> Declaration<'s> {
         } else if j::EnumDeclaration::cast(at).is_some() {
             out.order_enum_methods();
         }
+        out.mark_accessor_position();
         lambdas.write(&mut out);
         // Gen.normalizeDefs appends <clinit> after the methods synthesized
         // by TransTypes and LambdaToMethod.
@@ -1776,9 +1777,7 @@ impl Lowered<'_, '_> {
             generated,
         } = self;
         decl.check_capture_conflict(symbols)?;
-        if let Some(accessors) = symbols.accessors.remove(&decl.name) {
-            accessors.emit(&mut out);
-        }
+        symbols.accessors.emit(decl, &mut out)?;
         if decl.is_inner {
             decl.emit_inner(symbols, &mut out)?;
         }

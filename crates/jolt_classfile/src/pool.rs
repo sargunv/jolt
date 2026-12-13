@@ -32,7 +32,7 @@ use std::hash::BuildHasher;
 
 use hashbrown::{HashMap, HashTable, hash_table};
 
-use super::{Bootstrap, BootstrapArg, Constant, Invoke, Result, count, u2};
+use super::{Bootstrap, BootstrapArg, Constant, Invoke, MethodHandle, Result, count, u2};
 
 pub(super) struct Pool {
     pub(super) referenced: Vec<String>,
@@ -47,6 +47,7 @@ pub(super) struct Pool {
     bytes: Vec<u8>,
     overflow: bool,
     bootstraps: Vec<BootstrapKey>,
+    deferred_methods: Vec<Item>,
     bootstrap_indices: HashTable<u16>,
 }
 
@@ -109,6 +110,7 @@ impl Pool {
             bytes: Vec::with_capacity(256),
             overflow: false,
             bootstraps: Vec::new(),
+            deferred_methods: Vec::new(),
             bootstrap_indices: HashTable::new(),
         }
     }
@@ -350,8 +352,21 @@ impl Pool {
         self.intern(Item::NameAndType(name, descriptor))
     }
 
-    fn bootstrap_argument(&mut self, arg: &BootstrapArg) -> Item {
-        match arg {
+    fn handle_key(&mut self, handle: &MethodHandle) -> Item {
+        let tag = match handle.kind {
+            Invoke::StaticInterface | Invoke::SpecialInterface | Invoke::Interface => 11,
+            _ => 10,
+        };
+        let member = self.member_key(tag, &handle.owner, &handle.name, &handle.descriptor);
+        Item::Handle(handle.reference_kind(), member)
+    }
+
+    pub(super) fn deferred_methods(&mut self, handles: &[MethodHandle]) {
+        self.deferred_methods = handles.iter().map(|h| self.handle_key(h)).collect();
+    }
+
+    fn bootstrap_argument(&mut self, arg: &BootstrapArg) -> Result<Item> {
+        Ok(match arg {
             BootstrapArg::Int(value) => Item::Bits32(3, value.to_be_bytes()),
             BootstrapArg::Class(name) => Item::Named(7, self.name(name)),
             BootstrapArg::String(text) => Item::Named(8, self.spelling(text)),
@@ -362,15 +377,12 @@ impl Pool {
                 descriptor,
             } => Item::Handle(1, self.member_key(9, owner, name, descriptor)),
             BootstrapArg::MethodType(signature) => Item::Named(16, self.name(signature)),
-            BootstrapArg::Method(handle) => {
-                let tag = match handle.kind {
-                    Invoke::StaticInterface | Invoke::SpecialInterface | Invoke::Interface => 11,
-                    _ => 10,
-                };
-                let member = self.member_key(tag, &handle.owner, &handle.name, &handle.descriptor);
-                Item::Handle(handle.reference_kind(), member)
-            }
-        }
+            BootstrapArg::Method(handle) => self.handle_key(handle),
+            BootstrapArg::DeferredMethod(index) => *self
+                .deferred_methods
+                .get(*index)
+                .ok_or("unresolved bootstrap method handle")?,
+        })
     }
 
     pub(super) fn dynamic(
@@ -386,7 +398,7 @@ impl Pool {
                 .arguments
                 .iter()
                 .map(|a| self.bootstrap_argument(a))
-                .collect(),
+                .collect::<Result<_>>()?,
         };
         let hasher = self.items.hasher();
         let index = match self.bootstrap_indices.entry(

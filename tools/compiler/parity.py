@@ -233,7 +233,7 @@ def inputs(root, cp, mp):
     }
 
 
-def reference(case, root, report):
+def reference(case, root, report, upstream_test=None):
     files = oracle.write_sources(root / "src", case.sources)
     cp, mp, _ = oracle.dependency_paths(case, root)
     runs = report["runs"] = {}
@@ -249,7 +249,24 @@ def reference(case, root, report):
         for d in ref["diagnostics"]
         if d["key"].startswith("compiler.err.")
     ]
-    if case.error:
+    if upstream_test:
+        # A jtreg action can depend on neighboring files or test options.
+        # Compare the isolated compilation even if its result differs from
+        # jtreg, preserving both expectations and flagging every disagreement.
+        stderr = (root / "javac/stderr").read_text(encoding="utf-8")
+        first = oracle.REFERENCE.search(stderr)
+        observed = first.groups() if first else None
+        if (
+            ref["exit"] not in (0, 1)
+            or "An exception has occurred in the compiler" in stderr
+            or bool(ref["exit"]) != bool(observed)
+            or (not ref["exit"] and not ref["outputs"])
+        ):
+            raise ValueError("invalid isolated javac result")
+        report["upstream_diagnostic"] = upstream_test.diagnostic
+        if observed != upstream_test.diagnostic:
+            report["isolated_disagreement"] = observed
+    elif case.error:
         if ref["exit"] != 1 or errors[:1] != ["compiler.err." + case.error]:
             raise ValueError(
                 f"expected javac rejection {case.error}, got exit {ref['exit']} and {errors}"
@@ -264,7 +281,7 @@ def reference(case, root, report):
     return files, cp, mp
 
 
-def check(case, root, jolt, *, client=False):
+def check(case, root, jolt, *, client=False, upstream_test=None):
     report = {"name": case.name, "expected_error": case.error}
     try:
         if client:
@@ -285,7 +302,7 @@ def check(case, root, jolt, *, client=False):
                 ),
             )
 
-        files, cp, mp = reference(case, root, report)
+        files, cp, mp = reference(case, root, report, upstream_test)
         runs = report["runs"]
         runs["candidate"] = compile_once(
             root / "candidate", jolt, files, cp, mp
@@ -314,6 +331,8 @@ def counts(reports):
     }
     for report in reports:
         totals[report["status"]] += 1
+        if "isolated_disagreement" in report:
+            totals["isolated_disagreement"] += 1
         if "differences" not in report:
             continue
         differences = report["differences"]
@@ -343,6 +362,7 @@ def upstream(work, suite, pattern):
     extract(cache, tree)
     selected, excluded = inventory(tree, suite)
     cases = []
+    tests = {}
     for test in selected:
         if not fnmatchcase(test.path, pattern):
             excluded[test.path] = "outside selector"
@@ -353,13 +373,18 @@ def upstream(work, suite, pattern):
         }
         key = test.diagnostic[3] if test.diagnostic else None
         cases.append(Case(test.path, sources, None, key))
-    return cases, {
-        "tag": TAG,
-        "archive": URL,
-        "sha256": SHA256,
-        "candidates": len(selected),
-        "excluded": excluded,
-    }
+        tests[test.path] = test
+    return (
+        cases,
+        tests,
+        {
+            "tag": TAG,
+            "archive": URL,
+            "sha256": SHA256,
+            "candidates": len(selected),
+            "excluded": excluded,
+        },
+    )
 
 
 def main():
@@ -433,6 +458,7 @@ def main():
         "cases": {},
     }
 
+    tests = {}
     if args.suite == "clients":
         cases = [
             client_case(name)
@@ -440,7 +466,7 @@ def main():
             if fnmatchcase(name, args.case)
         ]
     elif args.suite.startswith("langtools-"):
-        cases, summary["langtools"] = upstream(
+        cases, tests, summary["langtools"] = upstream(
             work, args.suite.removeprefix("langtools-"), args.case
         )
     else:
@@ -460,7 +486,13 @@ def main():
         index, case = item
         root = work / str(index)
         root.mkdir()
-        report = check(case, root, jolt, client=args.suite == "clients")
+        report = check(
+            case,
+            root,
+            jolt,
+            client=args.suite == "clients",
+            upstream_test=tests.get(case.name),
+        )
         (root / "case.json").write_text(
             json.dumps(report, indent=2), encoding="utf-8"
         )
@@ -474,6 +506,8 @@ def main():
             detail = report.get("failure") or ", ".join(
                 report.get("differences", {})
             )
+            if "isolated_disagreement" in report:
+                detail += " (isolated javac differs from jtreg)"
             print(
                 f"{entry['directory']} {report['name']}: {entry['status']} {detail}".rstrip(),
                 flush=True,

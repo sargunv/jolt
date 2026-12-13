@@ -829,21 +829,27 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
     /// attribution with that type. The environment cannot reach Gen.
     /// Lambda and local-class probes must instead propagate the failure.
     pub(super) fn check_value(&mut self, value: Result<()>) -> Result<()> {
-        use crate::diagnostic::Detail;
         match value {
-            Err(e)
-                if self.lambda_context.is_none()
-                    && self.symbols.local_types.get(&self.class.name).is_none()
-                    && matches!(
-                        e.detail.as_deref(),
-                        Some(Detail::MissingVariable { .. } | Detail::Incompatible { .. })
-                    ) =>
-            {
+            Err(e) if self.can_recover(&e) => {
                 self.symbols.log.at(self.class.unit.source, e);
                 Ok(())
             }
             other => other,
         }
+    }
+
+    fn can_recover(&self, failure: &crate::Error) -> bool {
+        use crate::diagnostic::Detail;
+        self.lambda_context.is_none()
+            && self.symbols.local_types.get(&self.class.name).is_none()
+            && matches!(
+                failure.detail.as_deref(),
+                Some(
+                    Detail::MissingVariable { .. }
+                        | Detail::Incompatible { .. }
+                        | Detail::BinaryOperator { .. }
+                )
+            )
     }
 
     pub(super) fn statement(&mut self, s: j::Statement<'s>) -> Result<bool> {
@@ -1677,9 +1683,9 @@ impl<'s> Body<'s, '_, '_> {
         if test.is_none() {
             self.expression_line(positive);
         }
-        let (yes, yes_item) = self.with_pruned_arm(test == Some(false), |body| {
+        let first = self.with_pruned_arm(test == Some(false), |body| {
             body.deferred_operand(positive, target)
-        })?;
+        });
         self.locals.truncate(base);
         let after = self.assigned();
         self.follow(negative);
@@ -1687,12 +1693,13 @@ impl<'s> Body<'s, '_, '_> {
         if test.is_none() {
             self.expression_line(alternative);
         }
-        let (no, no_item) = self.with_pruned_arm(test == Some(true), |body| {
+        let second = self.with_pruned_arm(test == Some(true), |body| {
             body.deferred_operand(alternative, target)
-        })?;
+        });
         let fragment = std::mem::replace(&mut self.code, outer);
         self.locals.truncate(base);
         self.merge(&after);
+        let ((yes, yes_item), (no, no_item)) = self.arm_values(first, second)?;
         let generic = yes.generic_result || no.generic_result;
         let (left, right) = (yes, no);
         let (yes, no) = (&left.ty, &right.ty);
@@ -1748,6 +1755,18 @@ impl<'s> Body<'s, '_, '_> {
         Ok((ty, phase))
     }
 
+    // Attr.visitConditional attributes both arms in their own scope
+    // before computing their common type.
+    fn arm_values<T>(&mut self, first: Result<T>, second: Result<T>) -> Result<(T, T)> {
+        match (first, second) {
+            (Err(first), Err(second)) => {
+                self.check_value(Err(first))?;
+                Err(second)
+            }
+            (first, second) => Ok((first?, second?)),
+        }
+    }
+
     // Each arm reaches the join with the conditional's type. Restore
     // an erased reference before unboxing it or widening a primitive.
     fn convert_arm(
@@ -1768,8 +1787,9 @@ impl<'s> Body<'s, '_, '_> {
         let base = self.locals.len();
         let no = self.code.label();
         let done = self.code.label();
-        let negative = self.condition(expr, false, no)?;
+        let negative = self.test_operand(expr, false, no);
         self.locals.truncate(base);
+        let negative = negative?;
         self.merge(&negative.assigned);
         self.code.int(1);
         self.code.goto(done);
@@ -1780,6 +1800,30 @@ impl<'s> Body<'s, '_, '_> {
     }
 
     pub(super) fn condition(
+        &mut self,
+        expr: j::Expression<'s>,
+        sense: bool,
+        target: Label,
+    ) -> Result<Guard<'s>> {
+        match self.test_operand(expr, sense, target) {
+            Ok(guard) => Ok(guard),
+            Err(failure) => {
+                self.check_value(Err(failure))?;
+                Ok(self.unknown_guard())
+            }
+        }
+    }
+
+    fn unknown_guard(&self) -> Guard<'s> {
+        Guard {
+            constant: None,
+            owners: Vec::new(),
+            assigned: self.assigned(),
+            bindings: Vec::new(),
+        }
+    }
+
+    fn test_operand(
         &mut self,
         expr: j::Expression<'s>,
         sense: bool,
@@ -1816,10 +1860,10 @@ impl<'s> Body<'s, '_, '_> {
                 });
             }
             E::ParenthesizedExpression(p) => {
-                return self.condition(p.expression().at(at)?, sense, target);
+                return self.test_operand(p.expression().at(at)?, sense, target);
             }
             E::UnaryExpression(u) if u.operator().is_some_and(|op| j::lexical_text(op) == "!") => {
-                let mut guard = self.condition(u.operand().at(at)?, !sense, target)?;
+                let mut guard = self.test_operand(u.operand().at(at)?, !sense, target)?;
                 guard.constant = guard.constant.map(|b| !b);
                 return Ok(guard);
             }
@@ -1934,6 +1978,48 @@ impl<'s> Body<'s, '_, '_> {
         Ok(taken)
     }
 
+    /// Keep attributing short-circuit operands with their pattern bindings.
+    /// A failed name lookup prevents operator resolution, so a conversion
+    /// to boolean requested only by the operator is then immaterial.
+    fn logical_operand(
+        &mut self,
+        expr: j::Expression<'s>,
+        sense: bool,
+        target: Label,
+        failure: &mut Option<crate::Error>,
+        binary: Option<j::BinaryExpression<'s>>,
+    ) -> Result<Guard<'s>> {
+        let (guard, current) = match self.test_operand(expr, sense, target) {
+            Ok(guard) if failure.is_none() => return Ok(guard),
+            Ok(guard) => (guard, None),
+            Err(err) if self.can_recover(&err) => (self.unknown_guard(), Some(err)),
+            Err(err) => return Err(err),
+        };
+        if let Some(err) = &current
+            && err.boolean_mismatch().is_none()
+        {
+            self.symbols.log.at(self.class.unit.source, err.clone());
+            *failure = current;
+        } else if failure
+            .as_ref()
+            .is_none_or(|e| e.boolean_mismatch().is_some())
+        {
+            // Operators.reportErrorIfNeeded requires two resolved operands.
+            // Until the right side is known, retain the left type mismatch.
+            *failure = if let Some(binary) = binary {
+                let left = failure.as_ref().and_then(crate::Error::boolean_mismatch);
+                let right = current.as_ref().and_then(crate::Error::boolean_mismatch);
+                let token = binary.operator().at(binary.syntax())?;
+                let err = crate::operators::invalid_logical(token, left, right);
+                self.symbols.log.at(self.class.unit.source, err.clone());
+                Some(err)
+            } else {
+                current
+            };
+        }
+        Ok(guard)
+    }
+
     fn logical(
         &mut self,
         b: j::BinaryExpression<'s>,
@@ -1958,13 +2044,15 @@ impl<'s> Body<'s, '_, '_> {
             if op != if short { "||" } else { "&&" } {
                 break;
             }
-            operands.push(inner.right().at(at)?);
+            operands.push(inner);
             expr = inner.left().at(at)?;
         }
-        let mut left = self.condition(expr, short, skip)?;
-        for operand in operands.into_iter().rev() {
+        let mut failure = None;
+        let mut left = self.logical_operand(expr, short, skip, &mut failure, None)?;
+        for inner in operands.into_iter().rev() {
+            let operand = inner.right().at(at)?;
             let mut next = self.with_pruned_arm(left.constant == Some(short), |body| {
-                body.condition(operand, short, skip)
+                body.logical_operand(operand, short, skip, &mut failure, Some(inner))
             })?;
             if left.constant == Some(!short) {
                 left.constant = next.constant;
@@ -1974,7 +2062,7 @@ impl<'s> Body<'s, '_, '_> {
         }
         let in_scope = self.locals.len();
         let mut right = self.with_pruned_arm(left.constant == Some(short), |body| {
-            body.condition(b.right().at(at)?, sense, target)
+            body.logical_operand(b.right().at(at)?, sense, target, &mut failure, Some(b))
         })?;
         if left.constant == Some(!short) {
             left.constant = right.constant;
@@ -1982,7 +2070,7 @@ impl<'s> Body<'s, '_, '_> {
         }
         if short == sense {
             left.merge_short(right, at)?;
-            return Ok(left);
+            return failure.map_or(Ok(left), Err);
         }
         right.constant = left.constant;
         left.check_bindings(&self.locals[in_scope..], at)?;
@@ -1996,7 +2084,7 @@ impl<'s> Body<'s, '_, '_> {
         right.assigned.truncate(self.finals.assigned.len() + base);
         self.code.bind(skip);
         self.merge(&left.assigned);
-        Ok(right)
+        failure.map_or(Ok(right), Err)
     }
 
     /// TransPatterns.visitTypeTest reuses local variables, including
@@ -2018,7 +2106,7 @@ impl<'s> Body<'s, '_, '_> {
             ));
         }
         let value = self.operand(expr, None)?;
-        Ok((value.ty, PatternValue::Stack(value.erased)))
+        Ok((value.ty, PatternValue::Stack(value.erased.map(|e| e.ty))))
     }
 
     fn pattern_slot(&mut self, value: &PatternValue, source: &Ty, at: Node<'_>) -> Result<u16> {
@@ -2178,7 +2266,7 @@ impl Declaration<'_> {
             )
     }
 
-    fn generated_constructor_position(&self) -> jolt_syntax::TextSize {
+    pub(super) fn generated_constructor_position(&self) -> jolt_syntax::TextSize {
         let at = self.header.node;
         j::ClassDeclaration::cast(at)
             .and_then(j::ClassDeclaration::class_keyword)

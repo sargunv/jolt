@@ -36,46 +36,73 @@ use crate::{Pool, Result, TypeAnnotation, TypeTarget as Target, annotations::Pos
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct Sites {
-    entries: Vec<(Location, TypeAnnotation)>,
-    open: Vec<(usize, TypeAnnotation)>,
+    // Annotate.TypeAnnotate scans expressions on the method. TypeAnnotations
+    // later appends annotations from variable symbols in declaration order.
+    instructions: Vec<(usize, TypeAnnotation)>,
+    variables: Vec<(Location, TypeAnnotation)>,
+    open: Vec<usize>,
+    positions: HashMap<usize, std::ops::Range<usize>>,
     method: Vec<TypeAnnotation>,
 }
 
 impl Sites {
     pub(super) fn relocate(&mut self, offset: impl Fn(usize) -> usize) {
-        for (start, _) in &mut self.open {
-            *start = offset(*start);
+        for (pc, _) in &mut self.instructions {
+            *pc = offset(*pc);
         }
-        for (location, _) in &mut self.entries {
-            match location {
-                Location::Instruction(i) | Location::ScopeEnd(i) => *i = offset(*i),
-                Location::Handler(_) => (),
+        for (location, _) in &mut self.variables {
+            if let Location::Scope { start, end } = location {
+                *start = offset(*start);
+                *end = end.map(&offset);
             }
         }
     }
 
     pub(super) fn local_slots(&mut self) -> impl Iterator<Item = &mut u16> {
-        fn local(t: &mut TypeAnnotation) -> Option<&mut u16> {
-            match &mut t.target {
+        self.variables
+            .iter_mut()
+            .filter_map(|(_, t)| match &mut t.target {
                 Target::Local(slot) | Target::Resource(slot) => Some(slot),
                 _ => None,
-            }
-        }
-        self.entries
-            .iter_mut()
-            .filter_map(|(_, t)| local(t))
-            .chain(self.open.iter_mut().filter_map(|(_, t)| local(t)))
+            })
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 enum Location {
-    Instruction(usize),
     Handler(usize),
-    ScopeEnd(usize),
+    Scope { start: usize, end: Option<usize> },
 }
 
 impl Code {
+    /// Record the expression's identity as well as the current instruction.
+    /// A later synthetic cast can share the expression's source position.
+    pub fn annotate_at(&mut self, source: usize, types: Vec<TypeAnnotation>) {
+        if types.is_empty() {
+            return;
+        }
+        let sites = self.sites.get_or_insert_with(Box::default);
+        let start = sites.instructions.len();
+        sites
+            .instructions
+            .extend(types.into_iter().map(|t| (self.insns.len(), t)));
+        sites
+            .positions
+            .insert(source, start..sites.instructions.len());
+    }
+
+    /// Gen.setTypeAnnotationPositions updates all annotations at the
+    /// original expression when Gen visits the cast introduced by `TransTypes`.
+    pub fn update_annotation_position(&mut self, source: usize) {
+        if let Some(sites) = &mut self.sites
+            && let Some(range) = sites.positions.remove(&source)
+        {
+            for (pc, _) in &mut sites.instructions[range] {
+                *pc = self.insns.len();
+            }
+        }
+    }
+
     /// Attach type uses to the next instruction, upcoming catch alternatives,
     /// or a local's slot. The slot's lifetime begins after its first store.
     pub fn annotate(&mut self, types: Vec<TypeAnnotation>) {
@@ -84,18 +111,23 @@ impl Code {
         }
         let sites = self.sites.get_or_insert_with(Box::default);
         for t in types {
-            let site = match t.target {
+            match t.target {
                 Target::Local(_) | Target::Resource(_) => {
-                    sites.open.push((self.insns.len(), t));
-                    continue;
+                    sites.open.push(sites.variables.len());
+                    sites.variables.push((
+                        Location::Scope {
+                            start: self.insns.len(),
+                            end: None,
+                        },
+                        t,
+                    ));
                 }
                 // ClassWriter.writeTypeAnnotations partitions by target.
                 // A non-local target from the body belongs to method_info.
-                Target::Superclass => {
-                    sites.method.push(t);
-                    continue;
-                }
-                Target::Catch(i) => Location::Handler(self.catches.len().saturating_add(i)),
+                Target::Superclass => sites.method.push(t),
+                Target::Catch(i) => sites
+                    .variables
+                    .push((Location::Handler(self.catches.len().saturating_add(i)), t)),
                 Target::New
                 | Target::InstanceOf
                 | Target::ConstructorReference
@@ -104,13 +136,12 @@ impl Code {
                 | Target::MethodReferenceArgument(_)
                 | Target::Cast(_)
                 | Target::ConstructorArgument(_)
-                | Target::MethodArgument(_) => Location::Instruction(self.insns.len()),
+                | Target::MethodArgument(_) => sites.instructions.push((self.insns.len(), t)),
                 _ => {
                     self.invalid = true;
                     return;
                 }
-            };
-            sites.entries.push((site, t));
+            }
         }
     }
 
@@ -127,35 +158,39 @@ impl Code {
             return;
         }
         self.resolve_pending();
-        let end = self.insns.len();
+        let limit = self.insns.len();
         self.hints
-            .extend(slots.clone().map(|slot| FrameHint::LocalEnd(end, slot)));
+            .extend(slots.clone().map(|slot| FrameHint::LocalEnd(limit, slot)));
         if let Some(sites) = self.sites.as_mut() {
-            while let Some((start, t)) = sites.open.pop_if(|(_, t)| {
-                matches!(t.target, Target::Local(i) | Target::Resource(i) if slots.contains(&i))
+            while let Some(i) = sites.open.pop_if(|i| {
+                matches!(sites.variables[*i].1.target, Target::Local(slot) | Target::Resource(slot) if slots.contains(&slot))
             }) {
-                // An empty scope can end at the very same instruction as
-                // its predecessor. It cannot have an initialized range.
-                if start < end {
-                    sites.entries.push((Location::ScopeEnd(end), t));
+                if let Location::Scope { end, .. } = &mut sites.variables[i].0 {
+                    *end = Some(limit);
                 }
             }
         }
     }
 
     pub(super) fn append_sites(&mut self, mut other: Sites) {
-        for (start, _) in &mut other.open {
-            *start += self.insns.len();
-        }
-        for (loc, _) in &mut other.entries {
-            match loc {
-                Location::Instruction(i) | Location::ScopeEnd(i) => *i += self.insns.len(),
-                Location::Handler(i) => *i = i.saturating_add(self.catches.len()),
+        other.relocate(|i| i + self.insns.len());
+        for (loc, _) in &mut other.variables {
+            if let Location::Handler(i) = loc {
+                *i = i.saturating_add(self.catches.len());
             }
         }
         let sites = self.sites.get_or_insert_with(Box::default);
-        sites.entries.append(&mut other.entries);
-        sites.open.append(&mut other.open);
+        let base = sites.instructions.len();
+        sites.positions.extend(
+            other
+                .positions
+                .into_iter()
+                .map(|(source, r)| (source, base + r.start..base + r.end)),
+        );
+        let base = sites.variables.len();
+        sites.open.extend(other.open.into_iter().map(|i| base + i));
+        sites.instructions.append(&mut other.instructions);
+        sites.variables.append(&mut other.variables);
         sites.method.append(&mut other.method);
     }
 
@@ -227,24 +262,19 @@ impl CodeAnnotations {
 
 impl Sites {
     pub(super) fn resolve(
-        mut self,
+        self,
         code: &Code,
         flow: &Flow<'_>,
         offsets: &[u16],
     ) -> Result<CodeAnnotations> {
-        let end = Location::ScopeEnd(code.insns.len());
-        self.entries.extend(
-            self.open
-                .into_iter()
-                .filter(|(start, _)| *start < code.insns.len())
-                .map(|(_, t)| (end, t)),
-        );
         let mut locals = HashMap::new();
-        for (location, t) in &self.entries {
-            if let (Location::ScopeEnd(i), Target::Local(slot) | Target::Resource(slot)) =
+        for (location, t) in &self.variables {
+            if let (Location::Scope { end, .. }, Target::Local(slot) | Target::Resource(slot)) =
                 (location, t.target)
             {
-                locals.entry((usize::from(slot), *i)).or_default();
+                locals
+                    .entry((usize::from(slot), end.unwrap_or(code.insns.len())))
+                    .or_default();
             }
         }
         if !locals.is_empty() {
@@ -258,23 +288,27 @@ impl Sites {
                 next += 1;
             }
         }
-        let mut result = Vec::with_capacity(self.entries.len());
-        for (location, t) in self.entries {
+        let mut result = Vec::with_capacity(self.instructions.len() + self.variables.len());
+        for (i, t) in self.instructions {
+            let next = offsets.get(i + 1).ok_or("missing annotated instruction")?;
+            if offsets[i] != *next {
+                result.push((Resolved::Instruction(offsets[i]), t));
+            }
+        }
+        for (location, t) in self.variables {
             let pos = match location {
-                Location::Instruction(i) => {
-                    let next = offsets.get(i + 1).ok_or("missing annotated instruction")?;
-                    if offsets[i] == *next {
-                        continue;
-                    }
-                    Resolved::Instruction(offsets[i])
-                }
                 Location::Handler(i) => {
                     let Some(index) = exceptions.get(i).ok_or("missing annotated catch")? else {
                         continue;
                     };
                     Resolved::Handler(*index)
                 }
-                Location::ScopeEnd(end) => {
+                Location::Scope { start, end } => {
+                    let end = end.unwrap_or(code.insns.len());
+                    // Two consecutive scopes can end at the same instruction.
+                    if start >= end {
+                        continue;
+                    }
                     let (Target::Local(slot) | Target::Resource(slot)) = t.target else {
                         return Err("invalid local variable annotation".into());
                     };

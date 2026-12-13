@@ -87,6 +87,24 @@ impl Update {
     }
 }
 
+/// Gen.visitUnary narrows after arithmetic and before boxing.
+pub(super) fn step(code: &mut Code, ty: &Ty, increment: bool, at: Node<'_>) -> Result<()> {
+    let result = ty.promote(&Ty::Int, at)?;
+    code.constant(match result {
+        Ty::Double => jolt_classfile::Constant::Double(1.0),
+        Ty::Float => jolt_classfile::Constant::Float(1.0),
+        Ty::Long => jolt_classfile::Constant::Long(1),
+        _ => jolt_classfile::Constant::Int(1),
+    });
+    code.emit(crate::operators::arithmetic(
+        &result,
+        if increment { "+" } else { "-" },
+        at,
+    )?);
+    result.convert(ty, code);
+    Ok(())
+}
+
 enum Place {
     Local(usize),
     Capture(usize),
@@ -100,7 +118,7 @@ enum Place {
 enum FieldAccess {
     Declared,
     Qualified(Box<str>),
-    Accessor(Box<str>),
+    Accessor(Box<str>, bool),
 }
 
 pub(super) enum Receiver {
@@ -206,10 +224,26 @@ impl Receiver {
 /// `TransTypes` chooses any required checkcast only once the use is known.
 pub(super) struct Operand {
     pub ty: Ty,
-    pub erased: Option<Ty>,
+    pub erased: Option<Erasure>,
     // A method type parameter makes ?: a reference conditional even
     // when inference produces a numeric wrapper (§15.25).
     pub generic_result: bool,
+}
+
+/// TransTypes.cast preserves the source position of the erased expression.
+/// Keep its identity through target typing and argument fragment assembly.
+pub(super) struct Erasure {
+    pub ty: Ty,
+    invocation: Option<jolt_syntax::NodeId>,
+}
+
+impl Erasure {
+    pub(super) fn checkcast(&self, code: &mut Code, name: &str) {
+        if let Some(id) = self.invocation {
+            code.update_annotation_position(id.index());
+        }
+        code.checkcast(name);
+    }
 }
 
 impl Operand {
@@ -218,7 +252,10 @@ impl Operand {
         // its descriptor agrees with the source type. A type variable
         // can be consumed through a bound other than its first.
         let erased = match &ty {
-            Ty::Variable(_, bound) => Some(Ty::Class(bound.clone())),
+            Ty::Variable(_, bound) => Some(Erasure {
+                ty: Ty::Class(bound.clone()),
+                invocation: None,
+            }),
             _ => None,
         };
         Self {
@@ -231,7 +268,10 @@ impl Operand {
     fn member(ty: Ty, descriptor: &str, at: Node<'_>) -> Result<Self> {
         let mut value = Self::plain(ty);
         if value.ty.kind() == Kind::Ref && descriptor != value.ty.descriptor() {
-            value.erased = Some(Ty::parse(descriptor, at)?);
+            value.erased = Some(Erasure {
+                ty: Ty::parse(descriptor, at)?,
+                invocation: None,
+            });
         }
         Ok(value)
     }
@@ -297,9 +337,9 @@ impl<'s> Body<'s, '_, '_> {
 
     pub(super) fn retype(&mut self, value: &Operand, target: &Ty, at: Node<'_>) -> Result<()> {
         if let Some(erased) = &value.erased
-            && let Some(name) = self.coercion(&value.ty, erased, target, at)?
+            && let Some(name) = self.coercion(&value.ty, &erased.ty, target, at)?
         {
-            self.code.checkcast(&name);
+            erased.checkcast(&mut self.code, &name);
         }
         Ok(())
     }
@@ -344,7 +384,7 @@ impl<'s> Body<'s, '_, '_> {
                 if op == "!" {
                     self.boolean_value(expr)
                 } else if matches!(op, "++" | "--") {
-                    self.increment(operand, op, Update::Prefix.keeping(keep))
+                    self.increment(operand, op, Update::Prefix, keep)
                 } else {
                     self.unary(operand, op)
                 }
@@ -352,7 +392,8 @@ impl<'s> Body<'s, '_, '_> {
             E::PostfixExpression(p) => self.increment(
                 p.operand().at(at)?,
                 &j::lexical_text(p.operator().at(at)?),
-                Update::Postfix.keeping(keep),
+                Update::Postfix,
+                keep,
             ),
             E::CastExpression(c) => self.cast_expression(c),
             E::InstanceofExpression(i)
@@ -390,7 +431,7 @@ impl<'s> Body<'s, '_, '_> {
                 Place::Field(r, ..) => Operand::member(ty, &r.member.descriptor, at)?,
                 _ => Operand::plain(ty),
             };
-            let storage = result.erased.as_ref().unwrap_or(&result.ty);
+            let storage = result.erased.as_ref().map_or(&result.ty, |e| &e.ty);
             self.assignment_conversion(rhs, &result.ty, storage)?;
             self.write(&place, storage, lhs.syntax(), keep)?;
             return Ok(if keep {
@@ -468,7 +509,7 @@ impl<'s> Body<'s, '_, '_> {
                     self.code
                         .checkcast(target.class_name().unwrap_or(&target.descriptor()));
                 } else {
-                    self.reference_cast(&from, value.erased.as_ref(), &target, at)?;
+                    self.reference_cast(&from, value.erased.as_ref().map(|e| &e.ty), &target, at)?;
                     if from != target
                         && !target.reifiable()
                         && !(matches!(target, Ty::Variable(..))
@@ -1306,13 +1347,16 @@ impl<'s> Body<'s, '_, '_> {
         at: Node<'_>,
     ) -> Result<FieldAccess> {
         let flags = member.member.access;
-        if flags & access::PROTECTED != 0
-            && crate::symbols::package(&member.owner) != self.class.unit.package
+        let qualified_super = matches!(receiver, Receiver::OuterSuper { .. });
+        if (qualified_super
+            || flags & access::PROTECTED != 0
+                && crate::symbols::package(&member.owner) != self.class.unit.package)
             && let Some(outer) = receiver.enclosing(self.symbols, &self.class.name)
         {
-            let owner = self.owner(receiver, at)?.to_owned();
-            member.qualify(self.symbols, &self.class.name, &owner, at)?;
-            return Ok(FieldAccess::Accessor(outer.into()));
+            if let Receiver::OuterSuper { parent, .. } = receiver {
+                member.owner.clone_from(parent);
+            }
+            return Ok(FieldAccess::Accessor(outer.into(), qualified_super));
         }
         let owner = self.owner(receiver, at)?;
         if member.owner == owner {
@@ -1344,10 +1388,11 @@ impl<'s> Body<'s, '_, '_> {
         let owner = match link {
             FieldAccess::Declared => &field.owner,
             FieldAccess::Qualified(owner) => owner.as_ref(),
-            FieldAccess::Accessor(outer) => {
+            FieldAccess::Accessor(outer, special) => {
+                let qualified_super = *special;
                 let access = match op {
-                    Field::GetField | Field::GetStatic => Access::Read,
-                    Field::PutField | Field::PutStatic => Access::Write,
+                    Field::GetField | Field::GetStatic => Access::Read { qualified_super },
+                    Field::PutField | Field::PutStatic => Access::Write { qualified_super },
                 };
                 return self
                     .symbols
@@ -1487,7 +1532,9 @@ impl<'s> Body<'s, '_, '_> {
     }
 
     fn write(&mut self, p: &Place, ty: &Ty, at: Node<'_>, keep: bool) -> Result<()> {
-        if keep {
+        // Lower.accessDef returns the stored value from the accessor.
+        let accessor = matches!(p, Place::Field(_, _, FieldAccess::Accessor(..), _));
+        if keep && !accessor {
             self.duplicate(p, ty);
         }
         match p {
@@ -1516,6 +1563,9 @@ impl<'s> Body<'s, '_, '_> {
                     Field::PutField
                 };
                 self.emit_field(r, link, op, at)?;
+                if accessor && !keep {
+                    self.code.emit(if ty.wide() { Op::Pop2 } else { Op::Pop });
+                }
             }
             Place::Element(t) => self.code.emit(t.array_ops().1),
             Place::Capture(_) => return Err(error(at, "cannot assign to captured variable")),
@@ -1582,9 +1632,32 @@ impl<'s> Body<'s, '_, '_> {
         Ok(update.result(Ty::Int))
     }
 
-    fn increment(&mut self, operand: j::Expression<'s>, op: &str, update: Update) -> Result<Ty> {
+    fn increment(
+        &mut self,
+        operand: j::Expression<'s>,
+        op: &str,
+        update: Update,
+        keep: bool,
+    ) -> Result<Ty> {
         let at = operand.syntax();
         let place = self.place(operand)?;
+        // Lower.visitUnary rewrites a primitive accessor update as a
+        // single invocation. A discarded postfix still uses its own code.
+        if let Place::Field(field, ty, FieldAccess::Accessor(owner, qualified_super), _) = &place
+            && ty.numeric()
+            && field.member.access & access::FINAL == 0
+            && self.guard_start.is_none()
+        {
+            let access = Access::Step {
+                qualified_super: *qualified_super,
+                postfix: update == Update::Postfix,
+                increment: op == "++",
+            };
+            self.symbols
+                .access_outer(owner, field, access, &mut self.code, at)?;
+            return Ok(ty.clone());
+        }
+        let update = update.keeping(keep);
         // Smaller integral types still require narrowing after arithmetic.
         if let Place::Local(i) = place
             && self.locals[i].ty == Ty::Int
@@ -1600,21 +1673,8 @@ impl<'s> Body<'s, '_, '_> {
         if update == Update::Postfix {
             self.duplicate(&place, &ty);
         }
-        let result = numeric.promote(&Ty::Int, at)?;
-        ty.adapt(&result, &mut self.code);
-        self.code.constant(match result {
-            Ty::Double => jolt_classfile::Constant::Double(1.0),
-            Ty::Float => jolt_classfile::Constant::Float(1.0),
-            Ty::Long => jolt_classfile::Constant::Long(1),
-            _ => jolt_classfile::Constant::Int(1),
-        });
-        self.code.emit(crate::operators::arithmetic(
-            &result,
-            if op == "++" { "+" } else { "-" },
-            at,
-        )?);
-        // JLS §15.14.2 narrows before boxing, even for Byte and Character.
-        self.cast(&result, numeric, at)?;
+        ty.adapt(numeric, &mut self.code);
+        step(&mut self.code, numeric, op == "++", at)?;
         numeric.adapt(&ty, &mut self.code);
         self.write(&place, &ty, at, update == Update::Prefix)?;
         Ok(update.result(ty))
@@ -1857,6 +1917,7 @@ impl<'s> Body<'s, '_, '_> {
             self.symbols
                 .capture_parameters(&owner, type_args.to_mut(), at)?;
         }
+        let invocation = explicit.map(|args| args.syntax().id());
         let explicit = self
             .symbols
             .invocation_types(self.class.unit, explicit, at)?;
@@ -1889,7 +1950,11 @@ impl<'s> Body<'s, '_, '_> {
         } else {
             lookup
         };
-        self.emit_call(receiver, lookup, resolved, args, at)
+        let mut value = self.emit_call(receiver, lookup, resolved, args, at)?;
+        if let Some(erased) = &mut value.erased {
+            erased.invocation = invocation;
+        }
+        Ok(value)
     }
 
     // Gen.visitApply sets the call position after evaluating the

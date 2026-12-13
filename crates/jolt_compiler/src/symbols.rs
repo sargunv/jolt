@@ -114,7 +114,7 @@ pub(super) struct Symbols<'a> {
     pub outer_cache: crate::outer_cache::OuterCache,
     pub local_types: crate::local::LocalTypes,
     pub nests: Table<'a, crate::inner::Nest>,
-    pub accessors: HashMap<String, crate::inner::Accessors>,
+    pub accessors: crate::inner::Accessors,
     /// Local and anonymous classes can use variables from the enclosing class
     /// or method that are absent from their own type parameter list.
     pub local_scopes: HashMap<String, crate::generics::LocalScope>,
@@ -172,7 +172,7 @@ impl<'a> Symbols<'a> {
             headers: Headers::default(),
             path,
             nests: Table::new(),
-            accessors: HashMap::new(),
+            accessors: crate::inner::Accessors::default(),
             local_scopes: HashMap::new(),
             local_types: crate::local::LocalTypes::default(),
             captures: crate::generics::Captures::default(),
@@ -219,6 +219,7 @@ impl Symbols<'_> {
     /// Generated binary names do not enter the source scope of later
     /// top-level classes, even when those classes share the same worker.
     pub(super) fn finish_nest(&mut self, files: &mut Vec<crate::ClassFile>) {
+        self.accessors = crate::inner::Accessors::default();
         self.captures = crate::generics::Captures::default();
         self.local_types = crate::local::LocalTypes::default();
         for file in self.generated.drain(..) {

@@ -259,12 +259,18 @@ impl<'s> Body<'s, '_, '_> {
 
     pub(super) fn binary(&mut self, b: j::BinaryExpression<'s>) -> Result<Ty> {
         let at = b.syntax();
-        let op = &*j::lexical_text(b.operator().at(at)?);
+        let token = b.operator().at(at)?;
+        let op = &*j::lexical_text(token);
         if matches!(op, "&&" | "||") {
             // Lower.visitBinary replaces a constant left operand with
             // the right-hand tree when evaluation always continues.
             if self.constant_boolean(b.left().at(at)?)? == Some(op == "&&") {
-                self.expect(b.right().at(at)?, &Ty::Boolean)?;
+                if let Err(err) = self.expect(b.right().at(at)?, &Ty::Boolean) {
+                    if let Some(found) = err.boolean_mismatch() {
+                        return Err(invalid_logical(token, None, Some(found)));
+                    }
+                    return Err(err);
+                }
                 return Ok(Ty::Boolean);
             }
             return self.boolean_value(j::Expression::BinaryExpression(b));
@@ -305,24 +311,55 @@ impl<'s> Body<'s, '_, '_> {
             spine.push(inner);
             l = inner.left().at(at)?;
         }
-        let (mut left, mut value) = if let Some(item) = constants::prefix(self, l, &mut spine)? {
-            (item.ty.clone(), Pending::Constant(item))
+        let mut result = if let Some(item) = constants::prefix(self, l, &mut spine)? {
+            Ok((item.ty.clone(), Pending::Constant(item)))
         } else if crate::body::null_arm(l) {
-            (Ty::Null, Pending::Null)
+            Ok((Ty::Null, Pending::Null))
         } else {
-            self.operator_operand(l)?
+            self.operator_operand(l)
         };
-        for inner in spine.into_iter().rev().chain(include_root.then_some(b)) {
+        let mut remaining = spine.into_iter().rev().chain(std::iter::once(b));
+        while let Some(inner) = remaining.next() {
+            let (left, value) = match result {
+                Ok(pair) => pair,
+                Err(failure) => {
+                    return self
+                        .remaining_operands(failure, std::iter::once(inner).chain(remaining));
+                }
+            };
+            if !include_root && inner == b {
+                return Ok((left, value));
+            }
             let at = inner.syntax();
             let op = j::lexical_text(inner.operator().at(at)?);
-            if op == "+" {
-                (left, value) = self.add(&left, value, inner.right().at(at)?, at)?;
+            result = if op == "+" {
+                self.add(&left, value, inner.right().at(at)?, at)
             } else {
-                left = self.binary_value(&left, value, &op, inner)?;
-                value = Pending::Stack;
-            }
+                self.binary_value(&left, value, &op, inner)
+                    .map(|ty| (ty, Pending::Stack))
+            };
         }
-        Ok((left, value))
+        result
+    }
+
+    /// Attr.visitBinary attributes both operands before resolving the
+    /// operator. Once the left type is erroneous, visit the remaining
+    /// right subtrees once each, without applying the enclosing operators.
+    #[cold]
+    fn remaining_operands(
+        &mut self,
+        failure: crate::Error,
+        remaining: impl Iterator<Item = j::BinaryExpression<'s>>,
+    ) -> Result<(Ty, Pending)> {
+        // Report the first error before its siblings, including at the
+        // diagnostic limit. Log rejects repeat reports at the same site.
+        self.check_value(Err(failure.clone()))?;
+        for binary in remaining {
+            let rhs = binary.right().at(binary.syntax())?;
+            let value = self.expr(rhs);
+            self.check_value(value.map(drop))?;
+        }
+        Err(failure)
     }
 
     /// The assignment target is already duplicated and loaded by the caller.
@@ -359,7 +396,15 @@ impl<'s> Body<'s, '_, '_> {
             args
         } else {
             let mut args = Vec::with_capacity(2);
-            value.collect(&mut args, left, Code::new(), at)?;
+            // The first operand is already in the enclosing method.
+            if let Pending::Erased(erased) = &value
+                && is_string(left)
+            {
+                erased.checkcast(&mut self.code, "java/lang/String");
+                Pending::Stack.collect(&mut args, left, Code::new(), at)?;
+            } else {
+                value.collect(&mut args, left, Code::new(), at)?;
+            }
             args
         };
         right_value.collect(&mut args, &right, fragment, at)?;
@@ -380,15 +425,16 @@ impl<'s> Body<'s, '_, '_> {
             return Ok((Ty::Null, Pending::Null, Code::new()));
         }
         let outer = std::mem::take(&mut self.code);
-        let (ty, pending) = if concat
+        let value = if concat
             && let j::Expression::BinaryExpression(b) = rhs
             && j::lexical_text(b.operator().at(b.syntax())?) == "+"
         {
-            self.nested_expression(rhs.syntax(), |body| body.binary_chain(b, true))?
+            self.nested_expression(rhs.syntax(), |body| body.binary_chain(b, true))
         } else {
-            self.operator_operand(rhs)?
+            self.operator_operand(rhs)
         };
-        Ok((ty, pending, std::mem::replace(&mut self.code, outer)))
+        let fragment = std::mem::replace(&mut self.code, outer);
+        value.map(|(ty, pending)| (ty, pending, fragment))
     }
 
     pub(super) fn compound(
@@ -550,6 +596,37 @@ impl<'s> Body<'s, '_, '_> {
     }
 }
 
+impl crate::Error {
+    pub(super) fn boolean_mismatch(&self) -> Option<&str> {
+        match self.detail.as_deref() {
+            Some(crate::diagnostic::Detail::Incompatible {
+                found, required, ..
+            }) if required == "boolean" => Some(found),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn invalid_logical(
+    token: jolt_syntax::SyntaxToken<'_>,
+    left: Option<&str>,
+    right: Option<&str>,
+) -> crate::Error {
+    let op = j::lexical_text(token).into_owned();
+    let left = left.unwrap_or("boolean").to_owned();
+    let right = right.unwrap_or("boolean").to_owned();
+    crate::Error {
+        offset: token.text_range().start(),
+        kind: crate::DiagnosticKind::Error,
+        message: format!("cannot apply {op} to {left} and {right}"),
+        detail: Some(Box::new(crate::diagnostic::Detail::BinaryOperator {
+            op,
+            left,
+            right,
+        })),
+    }
+}
+
 pub(super) fn comparison(op: &str) -> bool {
     matches!(op, "==" | "!=" | "<" | ">" | "<=" | ">=")
 }
@@ -569,7 +646,7 @@ pub(super) fn unparenthesized(mut expr: j::Expression<'_>) -> Result<j::Expressi
 /// and string additions until their enclosing operator is known.
 enum Pending {
     Stack,
-    Erased(Ty),
+    Erased(crate::expression::Erasure),
     Null,
     Constant(Immediate),
     Concat(Vec<Argument>),
@@ -590,9 +667,9 @@ impl Pending {
             from.adapt_item(Some(item), to, &mut body.code, body.class.unit.lexical, at);
         } else {
             if let Self::Erased(erased) = &self
-                && let Some(name) = body.coercion(from, erased, to, at)?
+                && let Some(name) = body.coercion(from, &erased.ty, to, at)?
             {
-                body.code.checkcast(&name);
+                erased.checkcast(&mut body.code, &name);
             }
             self.load(&mut body.code);
             from.adapt_item(None, to, &mut body.code, body.class.unit.lexical, at);
@@ -614,9 +691,9 @@ impl Pending {
                 // Only String operands select a String parameter. All other
                 // references use the Object concatenation operator.
                 if is_string(ty) {
-                    fragment.checkcast("java/lang/String");
+                    erased.checkcast(&mut fragment, "java/lang/String");
                 } else {
-                    actual = erased;
+                    actual = erased.ty;
                 }
                 None
             }

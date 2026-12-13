@@ -127,6 +127,7 @@ pub struct Class {
     fields: Vec<FieldInfo>,
     methods: Vec<MethodInfo<Code>>,
     method_order: MethodOrder,
+    accessors: std::ops::Range<usize>,
     signature: Option<String>,
     source: Option<String>,
     annotations: Annotations,
@@ -212,6 +213,7 @@ impl Class {
             fields: Vec::new(),
             methods: Vec::new(),
             method_order: MethodOrder::Source,
+            accessors: 0..0,
             signature: None,
             source: None,
             annotations: Annotations::default(),
@@ -359,6 +361,12 @@ impl Class {
         self.pool.class(owner);
     }
 
+    /// Resolve [`BootstrapArg::DeferredMethod`] indices before assembly.
+    /// Pool entries are still allocated in first-use order.
+    pub fn deferred_methods(&mut self, handles: &[MethodHandle]) {
+        self.pool.deferred_methods(handles);
+    }
+
     /// Serialize this class, including all code attributes.
     ///
     /// # Errors
@@ -385,7 +393,9 @@ impl Class {
             return Err("module-info cannot declare interfaces, fields or methods".into());
         }
         let pool = &mut self.pool;
-        let methods = self.method_order.prepare(self.methods, pool, &self.name)?;
+        let methods = self
+            .method_order
+            .prepare(self.methods, self.accessors, pool, &self.name)?;
         let mut data = Vec::new();
         let out = &mut data;
         u2(out, self.flags);
@@ -395,13 +405,7 @@ impl Class {
         if let Some(nest) = &self.nest {
             nest.enter_inner(pool);
         }
-        u2(out, count(self.fields.len(), "too many fields")?);
-        for field in self.fields {
-            code::types::field(&field.component.descriptor, field.value.as_ref())
-                .map_err(|error| Error::Invalid(format!("{}: {error}", field.component.name)))?;
-            u2(out, field.flags);
-            field.component.write(out, pool, field.value.as_ref())?;
-        }
+        write_fields(out, pool, self.fields)?;
         u2(out, count(methods.len(), "too many methods")?);
         for method in methods {
             method.write(out, pool)?;
@@ -595,6 +599,17 @@ impl Nest {
     }
 }
 
+fn write_fields(out: &mut Vec<u8>, pool: &mut Pool, fields: Vec<FieldInfo>) -> Result<()> {
+    u2(out, count(fields.len(), "too many fields")?);
+    for field in fields {
+        code::types::field(&field.component.descriptor, field.value.as_ref())
+            .map_err(|error| Error::Invalid(format!("{}: {error}", field.component.name)))?;
+        u2(out, field.flags);
+        field.component.write(out, pool, field.value.as_ref())?;
+    }
+    Ok(())
+}
+
 fn write_signature(out: &mut Vec<u8>, pool: &mut Pool, signature: &str) {
     inner::signature(pool, signature);
     u2(out, pool.utf8("Signature"));
@@ -603,6 +618,24 @@ fn write_signature(out: &mut Vec<u8>, pool: &mut Pool, signature: &str) {
 }
 
 impl Class {
+    /// Lower enters accessors after source members and bridges, before
+    /// lambda bodies and the static initializer. The nest is still open.
+    pub fn mark_accessor_position(&mut self) {
+        let start = self.methods.len();
+        self.accessors = start..start;
+    }
+
+    /// Lower.makeAccessible prepends each definition in turn, so Gen
+    /// visits the new methods first, in reverse order of entry.
+    pub fn emit_accessors(&mut self, emit: impl FnOnce(&mut Self)) {
+        let first = self.methods.len();
+        emit(self);
+        let count = self.methods.len() - first;
+        self.methods[first..].reverse();
+        self.methods.rotate_right(count);
+        self.accessors.end += count;
+    }
+
     /// The synthetic enum array factory is generated first, but enters
     /// the class after the public enum methods and all source members.
     pub fn order_enum_methods(&mut self) {
@@ -625,6 +658,7 @@ impl MethodOrder {
     fn prepare(
         self,
         methods: Vec<MethodInfo<Code>>,
+        accessors: std::ops::Range<usize>,
         pool: &mut Pool,
         owner: &str,
     ) -> Result<Vec<MethodInfo<code::Prepared>>> {
@@ -643,6 +677,10 @@ impl MethodOrder {
                 exceptions: m.exceptions,
                 metadata: m.metadata,
             });
+        }
+        if !accessors.is_empty() {
+            prepared[..accessors.len()].reverse();
+            prepared[..accessors.end].rotate_left(accessors.len());
         }
         match self {
             Self::Enum { end } if end > 0 => prepared[..end].rotate_left(1),

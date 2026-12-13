@@ -259,6 +259,9 @@ pub enum BootstrapArg {
     },
     MethodType(String),
     Method(MethodHandle),
+    /// Index into the class's deferred method handles. Used when the
+    /// implementation name is assigned after lowering the call site.
+    DeferredMethod(usize),
 }
 
 #[derive(Clone, Debug)]
