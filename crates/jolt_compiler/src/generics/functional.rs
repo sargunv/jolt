@@ -26,15 +26,18 @@
 // See licenses/openjdk for source files and additional notices.
 
 //! Functional operands contribute constraints after overload selection (JLS §18.2.1).
-use super::{FunctionalOperand, Inference, ReadMode, Signature, Variables};
+use super::{
+    Bounds, FunctionalOperand, Inference, InferenceContext, ReadMode, Signature, Variables,
+};
 use crate::{Node, Required, Result, symbols::Symbols, types::Ty};
 use std::collections::{HashMap, HashSet};
 
-impl<'a> Signature<'a> {
+impl InferenceContext<'_> {
     /// A nested generic call can have an input `S<R>` and direct result `R`.
     /// Its assignment target bounds `R` from above, so preserve `S<? extends R>`
     /// for the inner invocation instead of imposing equality (§18.5.2.1).
-    pub(super) fn nested_upper(&mut self, site: Inference<'_>) {
+    pub(super) fn nested_upper(&mut self, index: usize, site: Inference<'_>) {
+        let method = &self.method;
         if site.functional != FunctionalOperand::None
             || !site.explicit.is_empty()
             || !site.prior.is_empty()
@@ -43,14 +46,10 @@ impl<'a> Signature<'a> {
         {
             return;
         }
-        let mut formal = Self::new(self.rest);
-        formal.mode = ReadMode::Preserve;
-        if let Some(Ty::Applied(_, args)) = formal.read(None, 0)
-            && formal.eat(')')
-            && let Some(result @ Ty::Variable(..)) = formal.read(None, 0)
-            && args.contains(&result)
-            && let Ty::Variable(name, _) = result
-            && let Some(binding) = self.bindings.get_mut(&name)
+        if let [Ty::Applied(_, args)] = &method.params[index..]
+            && let Ty::Variable(name, _) = &method.result
+            && args.contains(&method.result)
+            && let Some(binding) = self.bindings.get_mut(name)
             && Some(&*binding) == site.target
         {
             *binding = Ty::Extends(Box::new(binding.clone()));
@@ -58,12 +57,11 @@ impl<'a> Signature<'a> {
     }
 
     fn upper_variable(
-        inputs: &'a str,
+        output: &Ty,
         site: Inference<'_>,
         bindings: &HashMap<String, Ty>,
     ) -> Option<String> {
-        let output = inputs.split_once(')')?.1;
-        if let Some((name, _)) = output.strip_prefix('T').and_then(|s| s.split_once(';')) {
+        if let Ty::Variable(name, _) = output {
             return match bindings.get(name)? {
                 Ty::Class(_) | Ty::Applied(..)
                     if site.functional == FunctionalOperand::Reference
@@ -83,16 +81,12 @@ impl<'a> Signature<'a> {
         {
             return None;
         }
-        let mut reader = Self::new(output);
-        reader.mode = ReadMode::Target(Vec::new());
-        reader.read(Some(target), 0)?;
-        let ReadMode::Target(ranges) = reader.mode else {
-            return None;
-        };
-        let (name, _) = ranges
-            .iter()
-            .find(|(n, t)| matches!(t, Ty::Extends(_)) && !reader.bindings.contains_key(n))?;
-        Some(name.clone())
+        let result = Bounds::result(output, target);
+        result
+            .upper
+            .into_iter()
+            .map(|(name, _)| name)
+            .find(|n| !result.equal.contains_key(n))
     }
 
     /// The target and earlier arguments can supply equality constraints
@@ -102,32 +96,31 @@ impl<'a> Signature<'a> {
     fn dependent_bounds<'s>(
         &self,
         signature: &'s str,
+        later: &[Ty],
         variables: &Variables<'_>,
     ) -> Option<Variables<'s>> {
         let mut closed = Signature::new(signature);
         closed.bindings.clone_from(&self.bindings);
         closed.mode = ReadMode::Closed;
-        let mut later = Self::new(self.rest);
-        later.read(None, 0)?;
-        if !later.rest.starts_with(')') {
-            later.open_variables(variables, |_| true);
-            while !later.eat(')') {
-                let next = later.read(None, 0)?;
-                for arg in next.arguments() {
-                    if let Ty::Variable(key, _) = arg
-                        && let Some(name) = key.strip_prefix("#inv:")
-                    {
-                        closed
-                            .bindings
-                            .entry(name.into())
-                            .or_insert_with(|| arg.clone());
-                    }
+        let mut open = Signature::new(signature);
+        open.open_variables(variables, |_| true);
+        for param in later {
+            for arg in param.arguments() {
+                if let Ty::Variable(name, _) = arg
+                    && let Some(var) = open.bindings.get(name)
+                {
+                    closed
+                        .bindings
+                        .entry(name.clone())
+                        .or_insert_with(|| var.clone());
                 }
             }
         }
         closed.declarations()
     }
+}
 
+impl Signature<'_> {
     /// Direct bounds U <: T induce both an upper bound of U and a lower
     /// bound of T. Solving an input visits the whole connected component
     /// of open variables (Infer.GraphSolver). Visit each edge at most twice.
@@ -254,11 +247,11 @@ impl FunctionalTargets {
                 && reader.eat('(')
             {
                 reader.open_variables(&vars, |_| true);
-                if let Some(inputs) = reader.inputs(ReadMode::Infer) {
+                if let Some(inputs) = reader.inputs(ReadMode::Erase) {
                     formals = inputs;
-                    if !results.is_empty() && reader.read(None, 0).is_some() {
+                    if !results.is_empty() && reader.read().is_some() {
                         while reader.eat('^') {
-                            if let Some(var @ Ty::Variable(..)) = reader.read(None, 0) {
+                            if let Some(var @ Ty::Variable(..)) = reader.read() {
                                 throws.push(var);
                             }
                         }
@@ -361,14 +354,13 @@ impl Symbols<'_> {
             return None;
         }
         reader.open_variables(&vars, |_| true);
-        let params = reader.inputs(ReadMode::Infer)?;
+        let params = reader.inputs(ReadMode::Erase)?;
         if let Some(target @ Ty::Applied(..)) = target
             && reader.rest.starts_with('L')
         {
             let mut result = Signature::new(reader.rest);
-            result.mode = ReadMode::Target(Vec::new());
-            result.read(Some(target), 0)?;
-            for (name, ty) in result.bindings {
+            result.mode = ReadMode::Preserve;
+            for (name, ty) in Bounds::result(&result.read()?, target).equal {
                 equalities.insert(format!("#inv:{name}"), ty);
             }
         }
@@ -389,7 +381,7 @@ impl Symbols<'_> {
             return None;
         }
         reader.open_variables(&vars, |_| true);
-        let inputs = reader.inputs(ReadMode::Infer)?;
+        let inputs = reader.inputs(ReadMode::Erase)?;
         let result = reader.rest.strip_prefix('T')?.split_once(';')?.0;
         (result == *name).then_some(inputs)
     }
@@ -438,14 +430,14 @@ impl Symbols<'_> {
             return None;
         }
         for _ in 1..arity {
-            reader.read(None, 0)?;
+            reader.read()?;
         }
         reader.open_variables(&variables, |_| true);
-        let formal = reader.read(None, 0)?;
+        let formal = reader.read()?;
         if !reader.eat(')') {
             return None;
         }
-        let result = reader.read(None, 0)?;
+        let result = reader.read()?;
         (matches!(result, Ty::Variable(..)) && formal.arguments() == [result]).then_some(formal)
     }
 
@@ -454,28 +446,32 @@ impl Symbols<'_> {
     /// Two independent suppliers of the same variable can still widen it.
     fn consumes_result(
         &mut self,
-        reader: &mut Signature<'_>,
+        later: &[Ty],
+        bindings: &HashMap<String, Ty>,
         result: &Ty,
         at: Node<'_>,
-    ) -> Result<bool> {
-        while !reader.eat(')') {
-            let param = reader.read(None, 0).at(at)?;
+    ) -> bool {
+        for param in later {
+            let mut param = param.clone();
+            param.instantiate(bindings, None);
             if param.arguments().contains(result) {
-                return Ok(self.functional_input(&param, result, at));
+                return self.functional_input(&param, result, at);
             }
         }
-        Ok(false)
+        false
     }
 
     pub(super) fn open_result(
         &mut self,
         owner: &str,
         sig: &str,
-        reader: &Signature<'_>,
-        variables: &Variables<'_>,
+        context: &InferenceContext<'_>,
+        index: usize,
         site: Inference<'_>,
         at: Node<'_>,
     ) -> Result<Option<OpenResult>> {
+        let variables = &context.variables;
+        let method = &context.method;
         if site.functional == FunctionalOperand::None || !site.explicit.is_empty() {
             return Ok(None);
         }
@@ -493,13 +489,14 @@ impl Symbols<'_> {
                 resolved = Signature::new(&signature).declarations().at(at)?;
                 vars = &resolved;
             } else if variables.len() > 1
-                && let Some(bounds) = reader.dependent_bounds(sig, variables)
+                && let Some(bounds) =
+                    context.dependent_bounds(sig, &method.params[index + 1..], variables)
             {
                 resolved = bounds;
                 vars = &resolved;
             }
         }
-        self.functional_result(reader.rest, sig, vars, &reader.bindings, site, at)
+        self.functional_result(context, index, sig, vars, site, at)
     }
 
     fn descriptor_result(
@@ -523,21 +520,23 @@ impl Symbols<'_> {
     /// expression supplies R. Its input A keeps its exact binding.
     fn functional_result(
         &mut self,
-        parameter: &str,
+        context: &InferenceContext<'_>,
+        slot: usize,
         sig: &str,
         variables: &Variables<'_>,
-        bindings: &HashMap<String, Ty>,
         site: Inference<'_>,
         at: Node<'_>,
     ) -> Result<Option<OpenResult>> {
-        if variables.is_empty() || !parameter.starts_with('L') {
+        let bindings = &context.bindings;
+        let inputs = &context.method;
+        let parameter = &inputs.params[slot];
+        if variables.is_empty() || !matches!(parameter, Ty::Applied(..)) {
             return Ok(None);
         }
-        let (_, inputs) = sig.split_once('(').at(at)?;
-        let mut reader = Signature::new(parameter);
+        let mut reader = Signature::new(sig);
         // A direct invocation result R gives R <: target. The target
         // guides diamond inference, but a supplier can still narrow R.
-        let upper = Signature::upper_variable(inputs, site, bindings);
+        let upper = InferenceContext::upper_variable(&inputs.result, site, bindings);
         if upper.is_none()
             && variables
                 .iter()
@@ -548,7 +547,8 @@ impl Symbols<'_> {
         reader.open_variables(variables, |name| {
             !bindings.contains_key(name) || upper.as_deref() == Some(name)
         });
-        let formal = reader.read(None, 0).at(at)?;
+        let mut formal = parameter.clone();
+        formal.instantiate(&reader.bindings, None);
         let Ty::Applied(owner, args) = &formal else {
             return Ok(None);
         };
@@ -558,22 +558,21 @@ impl Symbols<'_> {
         let Some(result) = args.get(index) else {
             return Ok(None);
         };
-        let later = reader.rest.split_once(')').at(at)?.0;
-        let shared = |name: &str| later.contains(&format!("T{name};"));
+        let later = &inputs.params[slot + 1..];
+        let shared = |name: &str| later.iter().any(|t| t.any_variable(|n| n == name));
         // Both Function<A,R> and Function<A,? extends R> can infer R
         // from the boxed body result. Only a free variable can do so.
         let nested_result = match result {
             Ty::Extends(inner) => inner.as_ref(),
             other => other,
         };
-        let operands = inputs.split_once(')').at(at)?.0;
         // In IntFunction<T[]> the descriptor depends on the inferred
         // component type. Preserve its array rank during attribution.
         if let Ty::Array(component) = nested_result
             && let Ty::Variable(name, bound) = &**component
             && let Some(var) = name.strip_prefix("#inv:")
             && !bindings.contains_key(var)
-            && operands.matches(&format!("T{var};")).nth(1).is_none()
+            && !inputs.repeated(var)
         {
             let array = Ty::Array(Box::new(Ty::Class(bound.clone())));
             return Ok(Some(OpenResult {
@@ -590,9 +589,9 @@ impl Symbols<'_> {
                 || result == nested_result && shared(var))
             && args.iter().filter(|arg| *arg == result).count() == 1
         {
-            let consumed = shared(var) && self.consumes_result(&mut reader, nested_result, at)?;
-            let variable = format!("T{var};");
-            let unique = operands.matches(&variable).nth(1).is_none();
+            let consumed =
+                shared(var) && self.consumes_result(later, &reader.bindings, nested_result, at);
+            let unique = !inputs.repeated(var);
             let provisional = match bindings.get(var) {
                 Some(ty) if unique => ty.clone(),
                 Some(ty @ Ty::Applied(..)) if consumed => ty.clone(),

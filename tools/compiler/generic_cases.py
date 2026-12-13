@@ -1,5 +1,7 @@
 """Generic signatures, type argument inference and JVM erasure."""
 
+from itertools import permutations
+
 from cases import Case, invalid, program
 
 
@@ -1250,6 +1252,39 @@ def argument_conversions():
 
 
 def dependency_cases():
+    # The same constraint graph in every declaration order. Projecting C
+    # onto List<D> must propagate String through D and B all the way to A.
+    bounds = ("A", "B extends A", "C extends java.util.List<D>", "D extends B")
+    methods, calls = [], []
+    for index, order in enumerate(permutations(bounds)):
+        methods.append(
+            f"static <{', '.join(order)}> A head{index}(C xs) {{ return xs.get(0); }}"
+        )
+        calls.append(f"System.out.println(head{index}(xs).length());")
+    yield program(
+        "infer-incorporation-order",
+        "\n".join(['var xs = java.util.List.of("value");', *calls]),
+        "\n".join(methods),
+    )
+    # The array allocated for a spread invocation makes the solution
+    # observable even when the assignment target is wider than the result.
+    yield program(
+        "infer-incorporation-array",
+        """
+        Integer[] ints = {1};
+        Number[] narrow = first(ints);
+        Number[] mixed = first(ints, new Number[]{2});
+        Number[] empty = first();
+        System.out.println(narrow[0] + " " + mixed[0] + " " + empty);
+        """,
+        """
+        @SafeVarargs
+        static <E extends Number> E[] first(E[]... rows) {
+            System.out.println(rows.getClass().getName());
+            return rows.length == 0 ? null : rows[0];
+        }
+        """,
+    )
     yield program(
         "infer-dependent-projected",
         """

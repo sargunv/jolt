@@ -602,21 +602,42 @@ user-defined deserialization method as unsupported. The tests cover round trips
 within a single build. Avoid using serialized lambdas as a persistent data
 format.
 
-A generic call uses the receiver's inherited type arguments and constraints from
-the arguments and result context. For an inherited member of `Outer<T>.Inner`,
-the declaring type includes the enclosing instance's argument for `T`, even when
-`Inner` declares no type parameters. Capture conversion keeps separate upper and
-lower bounds for wildcard arguments. In an array component, matching
-`Rule<? super Number>` against `Rule<? super T>` constrains `T` to be a subtype
-of `Number`. The compiler discards fresh captures after each nest. For a common
-type of several arguments, it finds the minimal shared supertypes and retains
-their intersection. It preserves identical type arguments and computes upper
-wildcard bounds for differing arguments. Recursive parameterizations can feed
-the same pair of arguments back through an interface such as `Comparable<T>`.
-The compiler widens to `?` after two levels of nested projections or sixteen
-branches in one join. Conditional expressions in an assignment or invocation
-context can pass the target type to both branches. A generic call returning a
-boxed number can then keep a null result without an implicit unboxing step.
+Each attempt to instantiate a generic method or constructor has its own
+`InferenceContext`. The signature reader decodes the declared parameter and
+result types without inferring bindings. Receiver substitutions and explicit
+type arguments belong to the candidate. A method parameter shadows a class
+parameter with the same name. For an inherited member of `Outer<T>.Inner`, the
+declaring type includes the enclosing instance's argument for `T`, even when
+`Inner` declares no type parameters.
+
+Argument and target types supply equality, lower and upper bounds. For example,
+when a method returns `T[]`, assignment to `Number[]` constrains `T` from above.
+An `Integer` argument can still fix `T` to `Integer`. In contrast, assigning
+`List<T>` to `List<Number>` requires equality. A variable-arity call contributes
+one constraint per supplied trailing argument. An empty tail contributes none.
+
+A queue propagates lower bounds along direct dependencies and projects known
+types onto parameterized bounds. For `C extends List<D>`, a value of type
+`ArrayList<String>` fixes `D` to `String`. A changed binding schedules its
+declaration again. Each incorporation pass allows 65,536 visits to declared
+bounds and 4,096 bytes of projected substitutions in signature form. A deferred
+operand can ask for a provisional target. The compiler repeats inference with
+the completed argument list. Candidate state does not yet persist across those
+requests, and some functional targets still represent open variables by
+generated names.
+
+Capture conversion keeps separate upper and lower bounds for wildcard arguments.
+In an array component, matching `Rule<? super Number>` against `Rule<? super T>`
+constrains `T` to be a subtype of `Number`. The compiler discards fresh captures
+after each nest. For a common type of several arguments, it finds the minimal
+shared supertypes and retains their intersection. It preserves identical type
+arguments and computes upper wildcard bounds for differing arguments. Recursive
+parameterizations can feed the same pair of arguments back through an interface
+such as `Comparable<T>`. The compiler widens to `?` after two levels of nested
+projections or sixteen branches in one join. Conditional expressions in an
+assignment or invocation context can pass the target type to both branches. A
+generic call returning a boxed number can then keep a null result without an
+implicit unboxing step.
 
 A wildcard stands for one unknown type at each use of a receiver. For
 `Box<T extends Number>`, both `Box<?>` and `Box<? super Integer>` give `T` an

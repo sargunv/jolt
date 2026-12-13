@@ -47,14 +47,16 @@ tree copy per pass.
 
 ## Migration order
 
-1. **Give each invocation one inference context per candidate.** Start with the
-   method type after receiver substitution. Give declaration variables identity
-   by owner and parameter index and allocate fresh inference variables per
-   instantiation. Keep equality, lower, upper and throws bounds on those
-   variables. A Java wildcard, a missing constraint and the null type have
-   different meanings. Decode signatures at the source and binary boundary. Stop
-   using signature parsing to solve constraints. Retire the overlapping
-   `ReadMode` inference paths, string keys such as `#inv:T`, and the use of
+1. **Keep one inference context per candidate throughout attribution.**
+   `generics/context.rs` separates signature decoding from constraint reduction.
+   `parameter_target` and `specialize_to` use the same solver but construct
+   separate contexts. Move the lifetime of that state to overload resolution.
+   Decode the method type once at the source or binary boundary. Give
+   declaration variables identity by owner and parameter index and allocate
+   fresh inference variables per instantiation. Keep equality, lower, upper and
+   throws bounds on those variables, including conflicting bounds needed for
+   diagnostics. A Java wildcard, a missing constraint and the null type have
+   different meanings. Retire string keys such as `#inv:T` and the use of
    `Ty::Super` to carry internal constructor bounds as their callers migrate.
 
 2. **Make attribution able to suspend work.** Follow `Resolve`,

@@ -187,7 +187,7 @@ util/ByteBuffer.java, jvm/ByteCodes.java
  * questions.
  */
 
-comp/Operators.java, jvm/StringConcat.java
+comp/InferenceContext.java, comp/Operators.java, jvm/StringConcat.java
 
 /*
  * Copyright (c) 2015, 2024, Oracle and/or its affiliates. All rights reserved.
