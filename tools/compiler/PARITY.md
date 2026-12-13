@@ -10,7 +10,7 @@ verification and execution are independent checks.
 
 These are separate, overlapping selections. The generated inputs use seed 2501
 and 512 methods per family. The measurements used native debug builds on macOS
-arm64. The runner checked `be7f4859` with `--reference` against verified pairs
+arm64. The runner checked `25d99658` with `--reference` against verified pairs
 of javac builds. The combined and client selections each have two fresh javac
 builds per input. The default, extended, core and library rows select their case
 names from the combined run. No reference changed between repeats. There were no
@@ -18,12 +18,12 @@ extra output paths or harness failures.
 
 | Selection                          | Exact cases | Javac classes | Identical | Changed | Missing |
 | ---------------------------------- | ----------: | ------------: | --------: | ------: | ------: |
-| Default parity                     |     537/537 |           993 |       993 |       0 |       0 |
-| Extended parity                    |     517/522 |           599 |       598 |       1 |       0 |
-| Combined `all` selection           | 1,583/2,136 |        11,442 |    11,392 |      50 |       0 |
+| Default parity                     |     550/550 |           997 |       997 |       0 |       0 |
+| Extended parity                    |     530/535 |           603 |       602 |       1 |       0 |
+| Combined `all` selection           | 1,652/2,149 |        11,446 |    11,396 |      50 |       0 |
 | Core                               |       20/20 |           395 |       395 |       0 |       0 |
 | Local `flow-cleanup-*`             |         6/6 |             7 |         7 |       0 |       0 |
-| OpenJDK compile actions            |   930/1,517 |         2,231 |     2,195 |      32 |       4 |
+| OpenJDK compile actions            |   948/1,517 |         2,231 |     2,195 |      32 |       4 |
 | OpenJDK main actions, compile only |     427/508 |         1,701 |     1,632 |      69 |       0 |
 | OpenJDK multi-file compile actions |       20/30 |            80 |        80 |       0 |       0 |
 | All library builds                 |       46/46 |         8,638 |     8,638 |       0 |       0 |
@@ -37,8 +37,8 @@ The library suite includes six Spring modules individually and together in
 classfiles out of 6,880. All 46 builds agree on acceptance, output paths and
 diagnostic streams, including 100 warnings and 34 notes.
 
-The default selection includes all of core and 231 rejected programs. The
-diagnostic streams match on 538 displayed errors, 72 warnings and 66 notes. One
+The default selection includes all of core and 243 rejected programs. The
+diagnostic streams match on 569 displayed errors, 75 warnings and 66 notes. One
 program triggers 103 errors and checks javac's summary at the display limit. CI
 also runs the independent semantic oracle. Neither selection establishes Java
 language conformance. The compiler checkpoint for comparison is `38f7f50c`.
@@ -48,24 +48,23 @@ language conformance. The compiler checkpoint for comparison is `38f7f50c`.
 The `all` selection takes the union of the extended cases, the local semantic
 cases, standalone Spring inputs and the library suite. It counts each case name
 once. It excludes the separate OpenJDK actions and cross-compiler clients. Both
-compilers agree on acceptance and output paths for all 2,136 cases.
+compilers agree on acceptance and output paths for all 2,149 cases.
 
 | Javac outcome | Cases | Exact | Classfile differences | Diagnostic differences |
 | ------------- | ----: | ----: | --------------------: | ---------------------: |
-| Accepted      |   978 |   930 |                    48 |                      1 |
-| Rejected      | 1,158 |   653 |                     0 |                    505 |
+| Accepted      |   979 |   931 |                    48 |                      1 |
+| Rejected      | 1,170 |   721 |                     0 |                    449 |
 
 The one successful case with different diagnostics also has a different
 classfile. In `reference-secondary-receiver`, javac emits two unchecked
 operation notes for a program that casts an `Object` to an intersection
 containing `Right<String>`. Jolt emits neither note.
 
-Of the 505 nonmatching rejections, 430 lack a decoded Jolt error. The first
+Of the 449 nonmatching rejections, 373 lack a decoded Jolt error. The first
 decoded error differs in key for 21, position for eight and arguments for 42.
-Four have matching first errors and other differences in stderr. The largest
+Five have matching first errors and other differences in stderr. The largest
 groups of nonmatching rejections start with `prob.found.req` (59),
-`cant.apply.symbol` (32), `mod.not.allowed.here` (18) and `already.defined`
-(18).
+`cant.apply.symbol` (32) and `already.defined` (18).
 
 The `receiver-*` and `static-type-*` cases check 38 programs, including
 overloads where only the less specific method is static, local records whose
@@ -92,15 +91,15 @@ upstream expectation. The `main` row measures compilation only.
 
 | Selection  | Excluded paths | Isolated disagreements | Exact javac successes | Exact javac rejections |
 | ---------- | -------------: | ---------------------: | --------------------: | ---------------------: |
-| Compile    |          4,037 |                     25 |               591/625 |                339/892 |
+| Compile    |          4,037 |                     25 |               591/625 |                357/892 |
 | Main       |          5,046 |                     25 |               426/483 |                   1/25 |
 | Multi-file |          5,524 |                      0 |                 16/16 |                   4/14 |
 
 All three selections agree on acceptance. Of the 34 nonmatching successful
 compile actions, 31 have classfile differences and three have different warnings
-or notes. Of the 553 nonmatching rejections, 398 have no decoded Jolt error. The
-first decoded error differs in key for 64, in position for 17 and in arguments
-for 33. The other 41 have matching first errors and differences elsewhere in
+or notes. Of the 535 nonmatching rejections, 380 have no decoded Jolt error. The
+first decoded error differs in key for 62, in position for 15 and in arguments
+for 36. The other 42 have matching first errors and differences elsewhere in
 stderr. Four rejections also lack a classfile.
 
 One source of different errors is the scope of switch labels. `T4704365.java`
@@ -110,7 +109,7 @@ missing constant where javac reports a variable that might not have been
 initialized.
 
 The compile selection has 181 distinct first error keys. Of 892 rejections, 355
-produce multiple javac errors. Jolt matches the first error in 380 cases. The
+produce multiple javac errors. Jolt matches the first error in 399 cases. The
 table uses `rejections_by_key` in the compile report to group rejections by
 javac's first key, even if the compilers disagree on that key.
 
@@ -149,6 +148,13 @@ classfile contents. All 25 isolated rejections in that selection correspond to
 tests that expect to compile in their upstream environment.
 
 ## Independent checks
+
+On `25d99658`, the independent oracle agrees on 63 accepted and 252 rejected
+cases across `enum-*`, `sealed-*`, `record-*`, `local-*` and `adversarial-*`.
+The first execution of `local-anonymous-member-generic` timed out after five
+seconds. The saved output files were identical to javac's. Both direct execution
+of the saved classes with verification enabled and a fresh run of the case
+passed.
 
 On `be7f4859` the independent oracle agrees on 23 accepted and 26 rejected cases
 across `projection-var-*`, `deconstruct-*` and `flow-unnamed-*`. All 151
@@ -232,6 +238,28 @@ reviewed set. These counts measure behavior separately from byte equality.
   `Function.hashCode` in Guava's `Converter.FunctionBasedConverter.hashCode`.
   The `interface-object-lookup` case checks that multiple copies of a call from
   the same `finally` block share one entry.
+
+## Declaration modifiers
+
+All 13 `modifiers-*` cases match. They include 31 errors, three warnings and
+four classfiles. In `modifiers-repeat`, repeated keywords in a method, its
+parameter and a field prevent the compiler from entering the enclosing
+`abstract final` class. In `modifiers-disjoint`, each field name gets its own
+error. Javac checks pairs of conflicting sets in a fixed order. Within each set
+it reports the lowest flag bit present, regardless of source order.
+
+A separate generated sweep varied the modifiers and declaration context in 8,362
+distinct sources. It compared acceptance and raw diagnostics. Both compilers
+accepted 983 and rejected 7,379. The diagnostic streams match on 6,503 inputs.
+The other 1,859 include recovery after an illegal local class modifier,
+contextual uses of `sealed` and errors on initializer blocks. For example, both
+report an illegal start of expression at `public` in
+`void f() { public class Item {} }`. Javac also reports an error at the closing
+brace of the enclosing class.
+
+A separate set of 34 `strictfp` probes matches in 30 cases. The differences
+involve an unresolved return type, duplicate methods, a malformed field and the
+order of a local class's warning relative to a member error.
 
 ## Wildcard projection
 
@@ -338,6 +366,16 @@ captured variables. The deserialization switch models ordinary hash buckets.
 Ordering with tree-shaped collision buckets remains untested.
 
 ## Javac and the Java specification
+
+[JLS §14.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.3)
+forbids an explicit `static` modifier on a local class. The pinned javac rejects
+`static class Item {}` at the start of a block statement but accepts
+`final static class Item {}`. Both compilers also accept `default` on an
+initializer block, outside the grammar in
+[JLS §§8.6 and 8.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.6).
+A probe with the local class, two static initializers and an instance
+initializer produced two identical classfiles and the same output under
+`java -Xverify:all`. These behaviors are javac compatibility quirks.
 
 [JLS §14.30.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.30.2)
 requires a `MatchException` when a record component accessor throws during
