@@ -10,23 +10,23 @@ verification and execution are independent checks.
 
 These are separate, overlapping selections. The generated inputs use seed 2501
 and 512 methods per family. The measurements used native debug builds on macOS
-arm64. The runner checked `5cbc9278` against recorded, verified pairs of javac
+arm64. The runner checked `c503e5af` against recorded, verified pairs of javac
 builds. The combined row replays 2,207 inputs from one report, two
-`infer-incorporation-*` inputs from a second report and three `infer-identity-*`
-inputs from a third report. The default, extended, core and library rows select
-their case names from the combined selection. No reference changed between
-repeats. There were no extra output paths or harness failures in the parity
-runs.
+`infer-incorporation-*` inputs from a second report, three `infer-identity-*`
+inputs from a third and five `infer-deferred-*` inputs from a fourth. The
+default, extended, core and library rows select their case names from the
+combined selection. No reference changed between repeats. There were no extra
+output paths or harness failures in the parity runs.
 
 | Selection                          | Exact cases | Javac classes | Identical | Changed | Missing |
 | ---------------------------------- | ----------: | ------------: | --------: | ------: | ------: |
 | Default parity                     |     630/630 |         1,077 |     1,077 |       0 |       0 |
 | Extended parity                    |     610/615 |           683 |       682 |       1 |       0 |
-| Combined `all` selection           | 1,811/2,212 |        11,515 |    11,514 |       1 |       0 |
+| Combined `all` selection           | 1,815/2,217 |        11,522 |    11,521 |       1 |       0 |
 | Core                               |       20/20 |           395 |       395 |       0 |       0 |
 | Local `flow-cleanup-*`             |         6/6 |             7 |         7 |       0 |       0 |
 | OpenJDK compile actions            | 1,017/1,517 |         2,231 |     2,210 |      17 |       4 |
-| OpenJDK main actions, compile only |     455/508 |         1,701 |     1,669 |      32 |       0 |
+| OpenJDK main actions, compile only |     456/508 |         1,701 |     1,670 |      31 |       0 |
 | OpenJDK multi-file compile actions |       20/30 |            80 |        80 |       0 |       0 |
 | All library builds                 |       46/46 |         8,638 |     8,638 |       0 |       0 |
 | SLF4J API 2.0.17, 47 sources       |         1/1 |            53 |        53 |       0 |       0 |
@@ -50,23 +50,23 @@ language conformance. The compiler checkpoint for comparison is `38f7f50c`.
 The `all` selection takes the union of the extended cases, the local semantic
 cases, standalone Spring inputs and the library suite. It counts each case name
 once. It excludes the separate OpenJDK actions and cross-compiler clients. Both
-compilers agree on acceptance and output paths for all 2,212 cases.
+compilers agree on acceptance and output paths for all 2,217 cases.
 
 | Javac outcome | Cases | Exact | Classfile differences | Diagnostic differences |
 | ------------- | ----: | ----: | --------------------: | ---------------------: |
-| Accepted      | 1,014 | 1,013 |                     1 |                      0 |
-| Rejected      | 1,198 |   798 |                     0 |                    400 |
+| Accepted      | 1,018 | 1,017 |                     1 |                      0 |
+| Rejected      | 1,199 |   798 |                     0 |                    401 |
 
 The one differing classfile is `Main.class` in `pattern-constant-local`. The
 pinned javac's output fails JVM verification. The
 [specification notes](#javac-and-the-java-specification) describe the conflict.
 This case counts against exact parity.
 
-Of the 400 nonmatching rejections, 331 lack a decoded Jolt error. The first
-decoded error differs in key for 16, position for six and arguments for 43. Four
+Of the 401 nonmatching rejections, 331 lack a decoded Jolt error. The first
+decoded error differs in key for 16, position for six and arguments for 44. Four
 have matching first errors and other differences in stderr. The largest groups
 of nonmatching rejections start with `prob.found.req` (60), `cant.apply.symbol`
-(32) and `cant.resolve.location` (13).
+(33) and `cant.resolve.location` (13).
 
 The `receiver-*` and `static-type-*` cases check 38 programs, including
 overloads where only the less specific method is static, local records whose
@@ -93,7 +93,7 @@ upstream expectation. The `main` row measures compilation only.
 | Selection  | Excluded paths | Isolated disagreements | Exact javac successes | Exact javac rejections |
 | ---------- | -------------: | ---------------------: | --------------------: | ---------------------: |
 | Compile    |          4,037 |                     25 |               606/625 |                411/892 |
-| Main       |          5,046 |                     25 |               454/483 |                   1/25 |
+| Main       |          5,046 |                     25 |               455/483 |                   1/25 |
 | Multi-file |          5,524 |                      0 |                 16/16 |                   4/14 |
 
 All three selections agree on acceptance. Of the 19 nonmatching successful
@@ -144,16 +144,16 @@ function of one parameter and receives a lambda with two. The diagnostic
 includes all three lambda positions, even though checking stops at the first
 lambda.
 
-In the main selection, the 29 nonmatching successful builds differ only in
+In the main selection, the 28 nonmatching successful builds differ only in
 classfile contents. All 25 isolated rejections in that selection correspond to
 tests that expect to compile in their upstream environment.
 
 ## Independent checks
 
-On `5cbc9278`, the semantic oracle agrees on 79 accepted and 81 rejected cases
-across `infer-identity-*`, `infer-diamond-*`, `infer-incorporation-*`,
-`reference-*`, `flow-exception-*`, `flow-pattern-*`, `flow-constant-*`,
-`intersection-*`, `functional-input-*`, `deconstruct-*`,
+On `c503e5af`, the semantic oracle agrees on 83 accepted and 82 rejected cases
+across `infer-deferred-*`, `infer-identity-*`, `infer-diamond-*`,
+`infer-incorporation-*`, `reference-*`, `flow-exception-*`, `flow-pattern-*`,
+`flow-constant-*`, `intersection-*`, `functional-input-*`, `deconstruct-*`,
 `conformance-conditional-*` and `conformance-super-*`. The 151 reviewed OpenJDK
 main programs pass verification and execution. The runtime selector excludes the
 other 5,403 paths. The enum replacement check agrees on the original, reordered,
@@ -170,47 +170,52 @@ four classfiles and the program's output match. Both `infer-identity-field-*`
 programs are rejected at the same position with `prob.found.req`. Jolt reports
 inconvertible types where javac lists incompatible inference bounds.
 
-Across the five replay selections, `5cbc9278` preserved every matching exit
-status, output file and diagnostic stream measured at `6659ee7a`.
+The four successful `infer-deferred-*` programs match on all seven classfiles
+and execution. They exercise runtime varargs array types, sibling expressions in
+both orders, projections through arrays and diamond constructors, and repeated
+dependencies in a chain of 24 nested calls. For the rejection, both compilers
+report `cant.apply.symbol` at the same position. Javac describes conflicting
+bounds and Jolt reports a conversion failure in the lambda.
 
-Four independent, uncommitted probe sets measured invocation inference. All 920
-programs ran. They are outside the suite totals. The first three sets have the
-same exit statuses, output files and diagnostic streams as `6659ee7a`.
+Across the five replay selections, `c503e5af` preserved every matching exit
+status, output file and diagnostic stream measured at `5cbc9278`.
+`MethodReferenceIntersectionInducedTest.class` gained an exact match in the
+OpenJDK main selection.
+
+Five independent, uncommitted probe sets measured invocation inference. All
+1,208 programs ran outside the suite totals. Of those, 627 match exactly, 39
+more than at `5cbc9278`. No program lost an exact match. Jolt rejects 13 valid
+programs and accepts none of the invalid ones.
 
 | Probe set                                       | Exact programs | False rejections | False acceptances | First error key matches |
 | ----------------------------------------------- | -------------: | ---------------: | ----------------: | ----------------------: |
 | Bounds, inheritance, arrays and wildcards       |        122/256 |                5 |                 0 |                 125/157 |
 | Recursive bounds, variable renaming and varargs |         71/120 |                0 |                 0 |                   53/57 |
-| Invocation order, scope and overloads           |        125/256 |                9 |                 0 |                  90/112 |
-| Type parameter identity and shadowing           |        144/288 |                0 |                 0 |                 112/148 |
+| Invocation order, scope and overloads           |        133/256 |                8 |                 0 |                  88/112 |
+| Type parameter identity and shadowing           |        146/288 |                0 |                 0 |                 112/148 |
+| Nested calls and argument order                 |        155/288 |                0 |                 0 |                 120/130 |
 
-The third set contains 128 pairs. Each variant has its own javac reference. Of
-144 javac acceptances, 116 match, 19 differ in classfiles and nine are rejected.
-Of 112 rejections, nine match exactly. The other 103 differ in diagnostic
-streams. One pair changes acceptance when the arguments are exchanged. For
-`<T> T merge(T left, T right)`, javac accepts
-`merge(List.of(i), identity(strings))` in either order. `JavacTask.analyze()`
-gives the nested calls types `List<Integer>` and `List<String>` in both orders.
-Jolt rejects the call with `identity(strings)` first because the target passed
-to `List.of` conflicts with `Integer`. Other false rejections involve the target
-of a nested `id(null)` and specificity between `Function<T,R>` and
-`UnaryOperator<T>` overloads.
+The third set contains 128 pairs, each with a javac reference for each order.
+The compilers agree on the effect of swapping the arguments in every pair. For
+`<T> T merge(T left, T right)`, both accept
+`merge(List.of(i), identity(strings))` in either order. Two rejections lost a
+matching first error key. Given a method taking `Collection<T>` and
+`Function<T,R>`, both orders of `List.of(i)` and `String::length` with an
+`Integer i` fail. Javac reports `cant.apply.symbol` on the outer call. Jolt
+reports a failed method lookup for `String.length(Integer)` without a key.
 
 The fourth set contains 144 pairs across 12 families. Renaming a type parameter
-preserves acceptance in every pair. Five invalid programs accepted at `6659ee7a`
-are rejected. Of 140 successful compilations, 134 match exactly and six differ
-in classfiles. Of 148 rejections, ten match exactly and 138 differ in
-diagnostics. The number of exact results is unchanged. The remaining differences
-include internal names for generic functional descriptor parameters in error
-messages.
+preserves acceptance in every pair. Of 140 successful compilations, 136 match
+exactly and four differ in classfiles. Of 148 rejections, ten match exactly and
+138 differ in diagnostics.
 
-In the first two sets, seven programs gained an exact match over `548a3085` and
-none lost one. One rejection lost a matching first error key. With
-`A extends Base<A>`, `C extends Base<A>` and
-`<T extends Base<? super T>> T pick(T v)`, assigning `pick(c)` to `A` fails when
-`c` has type `C`. Javac reports `cant.apply.symbol` with incompatible bounds.
-Jolt reports the violated declaration bound without a diagnostic key. The solver
-needs to retain conflicting bounds through diagnostic rendering.
+The fifth set contains 144 more pairs. The compilers agree on acceptance in both
+orders for all pairs. At `5cbc9278`, ten valid programs were rejected and eight
+pairs disagreed on the effect of reversing the arguments. Of the 158 successful
+builds, three differ in cast placement for calls with dependent type parameters.
+For example, in `Object value = relay(combine(s, relay(null)))` Jolt inserts a
+cast to `String` before the outer call. All 130 rejections differ in
+diagnostics. Twenty gained a matching first error key.
 
 Separate probes outside the selections above check the following decisions.
 
@@ -485,19 +490,20 @@ classfiles matched javac. Median times are milliseconds per build.
 | SLF4J |   442.668 |   11.090 |     42.798 |     6.266 |
 | Guava |  2408.976 |  190.015 |    977.824 |   177.298 |
 
-Two comparisons alternated native Guava builds of `6659ee7a` and `5cbc9278`,
-reversing the order after each pair. The first started with `6659ee7a` and the
-second with `5cbc9278`. Each batch used two warmups and five measured builds.
-All 140 outputs matched the pinned javac classfiles. The differences between
-medians were smaller than the variation between batches.
+Two comparisons alternated warm native Guava builds of `5cbc9278` and
+`c503e5af`, reversing the order after each pair. The first started with
+`5cbc9278` and the second with `c503e5af`. Each batch used two warmups and five
+measured builds. All 140 outputs matched the pinned javac classfiles. The median
+differences changed direction between comparisons and were smaller than the
+variation between batches.
 
-| Measured builds per revision | `6659ee7a` | `5cbc9278` |
+| Measured builds per revision | `5cbc9278` | `c503e5af` |
 | ---------------------------: | ---------: | ---------: |
-|                           20 |    171.985 |    169.980 |
-|                           30 |    170.980 |    170.549 |
+|                           20 |    172.927 |    171.752 |
+|                           30 |    172.968 |    176.028 |
 
-On the third Guava build in each instrumented process, allocator calls fell from
-7,802,251 to 7,368,645. Requested bytes rose from 967,371,428 to 971,137,986.
+On the third Guava build in each instrumented process, allocator calls rose from
+7,368,645 to 7,396,350. Requested bytes rose from 971,137,986 to 973,497,258.
 These counts include reallocations at their full requested size. They measure
 allocation traffic. Peak memory use is unknown.
 
