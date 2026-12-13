@@ -375,7 +375,7 @@ pub(super) struct Captured<'s> {
     pub source: Capture,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Capture {
     Local(usize),
     Enclosing(usize),
@@ -473,12 +473,7 @@ impl<'s> Body<'s, '_, '_> {
         {
             class.clone_into(entry);
         }
-        if let Some(actual) = refinement.as_mut()
-            && context.refine_inputs(expr, target, actual)
-        {
-            sam = self.symbols.functional(actual, at)?;
-            method.member.descriptor = sam.implementation_descriptor(&locals);
-        } else if sam.instantiate_lambda_result(context, refinement.as_ref()) {
+        if sam.instantiate_lambda_result(context, refinement.as_ref()) {
             let descriptor = &mut method.member.descriptor;
             descriptor.truncate(descriptor.find(')').at(at)? + 1);
             descriptor.push_str(&sam.result.descriptor());
@@ -602,53 +597,52 @@ impl<'s> Body<'s, '_, '_> {
             .locals
             .iter()
             .enumerate()
-            .map(|(i, l)| (l.name, Some(i)))
+            .map(|(i, l)| (l.name, Capture::Local(i)))
             .collect();
-        // Capture an enclosing local's value directly, even if this
-        // method gets it from a local or anonymous class's synthetic field.
-        let mut enclosing: HashMap<_, _> = self
-            .class
-            .captures
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.lexical && c.constant.is_none())
-            .map(|(i, c)| (c.name.as_str(), i))
-            .collect();
+        for (index, capture) in self.class.captures.iter().enumerate() {
+            if capture.lexical && capture.constant.is_none() {
+                by_name
+                    .entry(&capture.name)
+                    .or_insert(Capture::Enclosing(index));
+            }
+        }
+
+        // LambdaCaptureScanner sees the lowered argument list, including
+        // synthetic constructor arguments. Merge these uses with explicit
+        // references before deduplicating in first-use order.
+        let forwarded = self.forward_lambda_captures(expr, &by_name)?;
+        let mut direct = crate::anonymous::free_references(self.class.unit, expr.syntax())
+            .filter_map(|(name, at)| Some((at.text_range().start(), by_name.remove(name)?)))
+            .peekable();
+        let mut seen = HashSet::new();
         let mut captured = Vec::new();
         let mut constants = Vec::new();
-        for (name, _) in crate::anonymous::free_references(self.class.unit, expr.syntax()) {
-            let Some(index) = by_name.get_mut(name) else {
-                if let Some(index) = enclosing.remove(name) {
-                    captured.push(Captured {
-                        // A class capture can be shadowed by a lambda local.
-                        // Resolve its uses through the class's lexical index.
-                        name: "_",
-                        ty: self.class.captures[index].ty.clone(),
-                        source: Capture::Enclosing(index),
-                    });
+        let mut record = |source: Capture| {
+            if !forwarded.is_empty() && !seen.insert(source) {
+                return;
+            }
+            let (name, ty) = match source {
+                Capture::Enclosing(i) => ("_", self.class.captures[i].ty.clone()),
+                Capture::Local(i) => {
+                    let local = &mut self.locals[i];
+                    if local.constant.is_some() {
+                        constants.push(i);
+                        return;
+                    }
+                    local.binding(&mut self.symbols.capture_flow);
+                    (local.name, local.ty.clone())
                 }
-                continue;
             };
-            let Some(index) = index.take() else {
-                continue;
-            };
-            let local = &mut self.locals[index];
-
-            if local.constant.is_some() {
-                constants.push(index);
-                continue;
+            captured.push(Captured { name, ty, source });
+        };
+        for &(site, source) in &forwarded {
+            while let Some((_, value)) = direct.next_if(|(at, _)| *at < site) {
+                record(value);
             }
-            captured.push(Captured {
-                name,
-                ty: local.ty.clone(),
-                source: Capture::Local(index),
-            });
+            record(source);
         }
-        self.forward_lambda_captures(expr, &mut by_name, &mut captured)?;
-        for capture in &captured {
-            if let Capture::Local(index) = capture.source {
-                self.locals[index].binding(&mut self.symbols.capture_flow);
-            }
+        for (_, value) in direct {
+            record(value);
         }
         Ok((captured, constants))
     }
@@ -656,44 +650,30 @@ impl<'s> Body<'s, '_, '_> {
     fn forward_lambda_captures(
         &self,
         expr: j::LambdaExpression<'s>,
-        by_name: &mut HashMap<&str, Option<usize>>,
-        captured: &mut Vec<Captured<'s>>,
-    ) -> Result<()> {
+        by_name: &HashMap<&str, Capture>,
+    ) -> Result<Vec<(TextSize, Capture)>> {
+        let mut uses = vec![];
         if !self.symbols.local_types.has_bindings() {
-            return Ok(());
+            return Ok(uses);
         }
-        let mut remaining: HashMap<_, _> = self
+        let enclosing: HashMap<_, _> = self
             .class
             .captures
             .iter()
             .enumerate()
-            .map(|(i, c)| ((c.origin, c.name.as_str()), i))
+            .map(|(i, c)| ((c.origin, c.name.as_str()), Capture::Enclosing(i)))
             .collect();
-        for value in captured.iter() {
-            if let Capture::Enclosing(index) = value.source {
-                let c = &self.class.captures[index];
-                remaining.remove(&(c.origin, c.name.as_str()));
-            }
-        }
-        self.forward_captures(expr.syntax(), None, |_, c| {
-            let (name, source) = if c.origin == self.class.header.node.id() {
-                let Some(index) = by_name.get_mut(c.name.as_str()).and_then(Option::take) else {
-                    return;
-                };
-                (self.locals[index].name, Capture::Local(index))
+        self.forward_captures(expr.syntax(), None, |at, c| {
+            let source = if c.origin == self.class.header.node.id() {
+                by_name.get(c.name.as_str())
             } else {
-                let Some(index) = remaining.remove(&(c.origin, c.name.as_str())) else {
-                    return;
-                };
-                // An indirect capture has no lexical use in this body.
-                ("_", Capture::Enclosing(index))
+                enclosing.get(&(c.origin, c.name.as_str()))
             };
-            captured.push(Captured {
-                name,
-                source,
-                ty: c.ty.clone(),
-            });
-        })
+            if let Some(&source) = source {
+                uses.push((at, source));
+            }
+        })?;
+        Ok(uses)
     }
 
     fn lambda_parameters(

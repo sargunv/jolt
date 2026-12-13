@@ -46,7 +46,7 @@ use std::collections::{HashMap, HashSet};
 /// Only the subclass can issue invokespecial on its superclass or access
 /// protected members across packages (JVMS §§4.10.1.9, 5.4.4).
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Access {
+pub(super) enum Access<'a> {
     Call,
     Super,
     Read {
@@ -55,6 +55,13 @@ pub(super) enum Access {
     Write {
         qualified_super: bool,
     },
+    Compound {
+        qualified_super: bool,
+        slot: AccessSlot,
+        opcode: Op,
+        promoted: &'a Ty,
+        argument: &'a Ty,
+    },
     Step {
         qualified_super: bool,
         postfix: bool,
@@ -62,7 +69,7 @@ pub(super) enum Access {
     },
 }
 
-impl Access {
+impl Access<'_> {
     // Symbol.OperatorSymbol.AccessCode. Lower.accessSymbol adds one
     // for qualified super, including a field selected via Outer.super.
     fn code(self) -> u8 {
@@ -71,6 +78,20 @@ impl Access {
             Self::Super => 1,
             Self::Read { qualified_super } => u8::from(qualified_super),
             Self::Write { qualified_super } => 2 + u8::from(qualified_super),
+            Self::Compound {
+                qualified_super,
+                opcode,
+                argument,
+                ..
+            } => {
+                // AccessCode.from places long-distance shifts after string_add.
+                let code = if shift(opcode) && *argument == Ty::Long {
+                    Op::LXor as u8 + 2 + (opcode as u8 - Op::IShl as u8)
+                } else {
+                    opcode as u8
+                };
+                12 + 2 * (code - Op::IAdd as u8) + u8::from(qualified_super)
+            }
             Self::Step {
                 qualified_super,
                 postfix,
@@ -108,14 +129,36 @@ impl Access {
             body.field(get, link, &member.name, &member.descriptor);
             return Ok(());
         }
-        if let Self::Step {
-            postfix, increment, ..
-        } = self
-        {
+        if matches!(self, Self::Step { .. } | Self::Compound { .. }) {
             if !is_static {
                 body.emit(Op::Dup);
             }
             body.field(get, link, &member.name, &member.descriptor);
+        }
+        if let Self::Compound {
+            opcode,
+            promoted,
+            argument,
+            ..
+        } = self
+        {
+            result.convert(promoted, body);
+            body.load(argument.kind(), u16::from(!is_static));
+            if shift(opcode) && *argument == Ty::Long {
+                body.emit(Op::L2I);
+            }
+            body.emit(opcode);
+            if *result == Ty::Boolean {
+                // Gen.visitAssignop coerces an int bitwise result to byte.
+                body.emit(Op::I2B);
+            } else {
+                promoted.convert(result, body);
+            }
+        }
+        if let Self::Step {
+            postfix, increment, ..
+        } = self
+        {
             if postfix {
                 body.emit(stash);
             }
@@ -129,10 +172,23 @@ impl Access {
     }
 }
 
+fn shift(op: Op) -> bool {
+    matches!(
+        op,
+        Op::IShl | Op::LShl | Op::IShr | Op::LShr | Op::IUShr | Op::LUShr
+    )
+}
+
 #[derive(Default)]
 pub(super) struct Accessors {
     next: usize,
-    owners: HashMap<String, Vec<Accessor>>,
+    owners: HashMap<String, Vec<Option<Accessor>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct AccessSlot {
+    number: usize,
+    index: usize,
 }
 
 struct Accessor {
@@ -143,6 +199,19 @@ struct Accessor {
 }
 
 impl Accessors {
+    // Lower assigns names and method order on the LHS, even when
+    // resolving the operator requires the type of a nested RHS.
+    pub(super) fn reserve(&mut self, owner: &str) -> AccessSlot {
+        let methods = self.owners.entry(owner.into()).or_default();
+        let slot = AccessSlot {
+            number: self.next,
+            index: methods.len(),
+        };
+        self.next += 1;
+        methods.push(None);
+        slot
+    }
+
     pub(super) fn emit(&mut self, decl: &Declaration<'_>, out: &mut Writer) -> Result<()> {
         fn signature(s: &str) -> &str {
             s.split_once(')').map_or(s, |(args, _)| args)
@@ -160,6 +229,7 @@ impl Accessors {
         if !reserved.is_empty()
             && methods
                 .iter()
+                .flatten()
                 .any(|m| reserved.contains(&(m.name.as_str(), signature(&m.descriptor))))
         {
             return Err(error(
@@ -180,7 +250,7 @@ impl Accessors {
                 0
             };
         out.emit_accessors(|out| {
-            for method in methods {
+            for method in methods.into_iter().flatten() {
                 let mut code = Code::new();
                 if let Some(line) = line {
                     code.line(line);
@@ -205,7 +275,7 @@ impl Symbols<'_> {
         &mut self,
         owner: &str,
         target: &Resolved,
-        op: Access,
+        op: Access<'_>,
         code: &mut Code,
         at: Node<'_>,
     ) -> Result<()> {
@@ -213,20 +283,28 @@ impl Symbols<'_> {
         // on each use. The clone is a fresh symbol, so even two calls to
         // the same protected method receive distinct nest-wide numbers.
         let member = &target.member;
-        let name = format!("access${}{:02}", self.accessors.next, op.code());
-        self.accessors.next += 1;
+        let reserved = match op {
+            Access::Compound { slot, .. } => slot,
+            _ => self.accessors.reserve(owner),
+        };
+        let name = format!("access${}{:02}", reserved.number, op.code());
         let is_static = member.access & access::STATIC != 0;
         let value = &member.descriptor;
         let mut descriptor = match op {
             Access::Call | Access::Super => value.clone(),
             Access::Read { .. } | Access::Step { .. } => format!("(){value}"),
             Access::Write { .. } => format!("({value}){value}"),
+            Access::Compound { argument, .. } => format!("({}){value}", argument.descriptor()),
         };
         if !is_static {
             descriptor.insert_str(1, &format!("L{owner};"));
         }
         let mut body = Code::new();
-        let (params, result) = Ty::method(&descriptor, at)?;
+        let (mut params, result) = Ty::method(&descriptor, at)?;
+        if matches!(op, Access::Compound { .. }) {
+            // Gen.visitAssignop loads the argument after the old field value.
+            params.pop();
+        }
         let mut slot = 0;
         for param in params {
             body.load(param.kind(), slot);
@@ -254,16 +332,12 @@ impl Symbols<'_> {
         }
         body.return_value(result.kind());
         code.invoke(Invoke::Static, owner, &name, &descriptor);
-        self.accessors
-            .owners
-            .entry(owner.into())
-            .or_default()
-            .push(Accessor {
-                name,
-                descriptor,
-                exceptions: member.exceptions.clone(),
-                body,
-            });
+        self.accessors.owners.get_mut(owner).at(at)?[reserved.index] = Some(Accessor {
+            name,
+            descriptor,
+            exceptions: member.exceptions.clone(),
+            body,
+        });
         Ok(())
     }
 }

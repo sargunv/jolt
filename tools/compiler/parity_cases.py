@@ -1485,6 +1485,191 @@ class Erased {
     )
 
 
+def capture_order():
+    yield Case(
+        "local-nested-arguments",
+        {
+            "Order.java": """class Order {
+    static void run(int x, long y, double z) {
+        class A { A(long n) { System.out.println(x + n); } }
+        class B { B(double d) { System.out.println(y + d); } long k() { return y; } }
+        Runnable r = () -> new A(new B(z).k());
+        r.run();
+    }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "qualified-super-assignment",
+        {
+            "Outer.java": """class Parent {
+    int n = 1, m = 2;
+    short s = 3;
+    long l = 5;
+    byte b = 7;
+    char c = 'a';
+    boolean flag;
+}
+class Outer extends Parent {
+    class Inner {
+        void run() {
+            Outer.super.l += 2L;
+            System.out.println(Outer.super.l <<= 3L);
+            System.out.println(Outer.super.b -= 4.2);
+            System.out.println(Outer.super.s *= 3);
+            System.out.println(Outer.super.c += 2L);
+            System.out.println(Outer.super.n /= 1.5f);
+            System.out.println(Outer.super.flag ^= true);
+            System.out.println(Outer.super.n += Outer.super.m++);
+            System.out.println(Outer.super.n += (Outer.super.n = 4));
+        }
+    }
+}
+"""
+        },
+        None,
+    )
+
+
+def deferred_inputs():
+    # An implicit parameter must be solved before its own return is checked.
+    # An independent result, a target or a sibling can supply the constraint.
+    for name, expr in (
+        ("implicit", "x -> src"),
+        ("var", "(var x) -> src"),
+        ("block", "x -> { return src; }"),
+        ("paths", "x -> { if (x == null) return src; return src; }"),
+        ("cast", "x -> (Supplier<String>) src"),
+        ("conditional", "x -> flag ? src : any"),
+        (
+            "switch",
+            "x -> switch (flag ? 1 : 0) { case 1 -> src; default -> any; }",
+        ),
+    ):
+        yield deferred(
+            name, f"var value = pick({expr})", error="prob.found.req"
+        )
+    for name, witness in (("witness", ""), ("varargs", "...")):
+        yield deferred(
+            name,
+            "var value = Entry.<Object>pick(x -> src)",
+            params=f"Function<T, Supplier<T>>{witness} f",
+            error="cant.apply.symbol",
+        )
+    for name, expr in (
+        ("target", "Supplier<String> value = pick(x -> src)"),
+        ("explicit", "var value = pick((String x) -> src)"),
+        ("reference", "var value = pick(Entry::make)"),
+        ("nested", 'var value = pick(x -> () -> "ok")'),
+    ):
+        yield deferred(name, expr)
+    for name, variables, params, args, error in (
+        ("first-fixed", "T", "Supplier<T> g", "src", None),
+        ("first-extends", "T", "Supplier<? extends T> g", "src", None),
+        ("first-super", "T", "Supplier<? super T> g", "src", None),
+        ("first-producer", "T", "Supplier<T> g", '() -> "ok"', None),
+        ("first-independent", "T, U", "Function<U, T> g", 's -> "ok"', None),
+        (
+            "cycle-first",
+            "T, U",
+            "Function<T, U> g, Function<U, T> h",
+            's -> s, s -> "ok"',
+            "prob.found.req",
+        ),
+    ):
+        yield deferred(
+            name,
+            f"var value = pick(x -> src, {args})",
+            params=f"Function<T, Supplier<T>> f, {params}",
+            variables=variables,
+            error=error,
+        )
+        yield deferred(
+            name.replace("first", "last"),
+            f"var value = pick({args}, x -> src)",
+            params=f"{params}, Function<T, Supplier<T>> f",
+            variables=variables,
+            error=error,
+        )
+    for name, arg, result in (("upper", "U", "T"), ("lower", "T", "U")):
+        yield deferred(
+            name,
+            "var value = pick(x -> src)",
+            params=f"Function<{arg}, Supplier<{result}>> f",
+            variables="T, U extends T",
+            result=result,
+            error="prob.found.req",
+        )
+    for name, a, b in (
+        ("forward", "src", "pick(x -> src)"),
+        ("reverse", "pick(x -> src)", "src"),
+    ):
+        yield deferred(
+            name,
+            f"var value = wrap((String s) -> {{ if (flag) return {a}; return {b}; }})",
+            extra="    static <U> U wrap(Function<String, Supplier<U>> fn) { return null; }\n",
+        )
+    yield Case(
+        "intersection-boxing-annotations",
+        {
+            "Marked.java": """import java.io.Serializable;
+class Marked {
+    @java.lang.annotation.Target(java.lang.annotation.ElementType.TYPE_USE) @interface Use {}
+    static Object box() { return (@Use Serializable & @Use Comparable<Integer>) 42; }
+    static Object str() { return (@Use Serializable & @Use Comparable<String>) "text"; }
+    static Object empty() { return (@Use Serializable & @Use Comparable<String>) null; }
+}
+"""
+        },
+        None,
+    )
+    yield Case(
+        "intersection-bridge-order",
+        {
+            "Order.java": """class Order {
+    interface A<T> { T f(T t); }
+    interface B<T extends CharSequence> { T f(T t); }
+    interface C { String f(String t); }
+    interface S extends A<String> {}
+    interface T extends B<String> {}
+    interface L extends T, S, C {}
+    interface R extends C, S, T {}
+    L left = String::trim;
+    R right = String::trim;
+    Object both = (T & S & C) String::trim;
+}
+"""
+        },
+        None,
+    )
+
+
+def deferred(
+    name,
+    expression,
+    *,
+    params="Function<T, Supplier<T>> f",
+    variables="T",
+    result="T",
+    extra="",
+    error=None,
+):
+    source = f"""import java.util.function.*;
+class Entry {{
+    static Supplier<String> src = () -> "abc";
+    static Supplier<Object> any = () -> "ok";
+    static Supplier<String> make(Object x) {{ return src; }}
+    static <{variables}> Supplier<{result}> pick({params}) {{ return null; }}
+{extra}    static void test(boolean flag) {{
+        {expression};
+    }}
+}}
+"""
+    return Case(f"deferred-input-{name}", {"Entry.java": source}, None, error)
+
+
 def functional_results():
     yield Case(
         "lambda-order-fields",
@@ -4686,6 +4871,8 @@ abstract class More<T> {
     yield from initializers()
     yield from type_tests()
     yield from functional_results()
+    yield from deferred_inputs()
+    yield from capture_order()
     yield from line_numbers()
     yield pattern_ladders()
     if include_shared:

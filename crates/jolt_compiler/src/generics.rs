@@ -152,6 +152,23 @@ impl Ty {
         }
     }
 
+    pub(super) fn any_variable(&self, test: impl Fn(&str) -> bool + Copy) -> bool {
+        match self {
+            Self::Variable(name, _) => test(name),
+            Self::Array(ty) | Self::Extends(ty) | Self::Super(ty) => ty.any_variable(test),
+            _ => {
+                self.arguments().iter().any(|ty| ty.any_variable(test))
+                    || self
+                        .enclosing_type()
+                        .is_some_and(|ty| ty.any_variable(test))
+            }
+        }
+    }
+
+    pub(super) fn shares_variable(&self, inputs: &[Ty]) -> bool {
+        self.any_variable(|name| inputs.iter().any(|ty| ty.any_variable(|var| var == name)))
+    }
+
     /// An unconstrained variable in a covariant result may still be
     /// inferred from the operand, e.g. Stream<? extends R> in flatMap.
     pub(super) fn has_open_argument(&self) -> bool {

@@ -645,7 +645,7 @@ impl<'s> Body<'s, '_, '_> {
         for (_, value) in direct {
             merged.insert(value);
         }
-        Ok(merged.values)
+        Ok(merged.finish())
     }
 
     pub(super) fn forward_captures<'a>(
@@ -660,40 +660,33 @@ impl<'s> Body<'s, '_, '_> {
         // A constructor or subclass nested in this body may need an
         // enclosing value even without a direct reference to its name.
         let mut forwarded = HashSet::new();
-        let mut forward = |site, owner: &str| {
+        let mut forward = |site, owner: &str, arguments: bool| {
             let Some(parent) = self.symbols.local_types.get(owner) else {
                 return;
             };
             if !forwarded.insert(parent.site) {
                 return;
             }
-            // javac visits the superclass constructor before the body
-            // and walks its free-variable list in reverse parameter order.
-            for capture in parent.captures.iter().rev() {
-                visit(site, capture);
+            // LambdaToMethod sees constructor arguments after Lower.
+            // While lowering a class itself, FreeVarCollector walks
+            // the superclass's free variables in the opposite order.
+            if arguments {
+                for capture in &*parent.captures {
+                    visit(site, capture);
+                }
+            } else {
+                for capture in parent.captures.iter().rev() {
+                    visit(site, capture);
+                }
             }
         };
         if let Some(base) = base {
-            forward(body.text_range().start(), base);
+            forward(body.text_range().start(), base, false);
         }
-        for node in body
+        for (ty, position, arguments) in body
             .descendants()
-            .filter_map(jolt_syntax::SyntaxElement::as_node)
+            .filter_map(|element| capture_site(element, base.is_none()))
         {
-            let ty = if let Some(reference) = j::MethodReferenceExpression::cast(node)
-                && reference.target().at(node)?.kind() == j::JavaSyntaxKind::NewKw.to_raw()
-            {
-                reference.receiver().at(node)?.syntax()
-            } else if node.parent().is_some_and(|p| {
-                j::ObjectCreationExpression::cast(p).is_some()
-                    || p.parent()
-                        .is_some_and(|n| j::ExtendsClause::cast(n).is_some())
-            }) && j::ClassType::cast(node).is_some()
-            {
-                node
-            } else {
-                continue;
-            };
             // A simple constructor reference has an expression receiver.
             // An explicit class type may also carry type arguments.
             let token = if let Some(name) = j::NameExpression::cast(ty) {
@@ -710,24 +703,55 @@ impl<'s> Body<'s, '_, '_> {
             if let Some(owner) = self
                 .symbols
                 .local_types
-                .resolve(self.class.unit.text(token), node)
+                .resolve(self.class.unit.text(token), ty)
             {
-                forward(node.text_range().start(), owner);
+                forward(position, owner, arguments);
             }
         }
         Ok(())
     }
 }
 
+/// `FreeVarCollector` visits a class type before its arguments. A lambda
+/// sees the lowered tree, with free variables appended to the arguments,
+/// so match its closing parenthesis after any nested constructor calls.
+fn capture_site(
+    element: jolt_syntax::SyntaxElement<'_>,
+    lambda: bool,
+) -> Option<(crate::Node<'_>, TextSize, bool)> {
+    if lambda && element.kind() == j::JavaSyntaxKind::RParen.to_raw() {
+        let args = j::ArgumentList::cast(element.as_token()?.parent())?;
+        let expr = j::ObjectCreationExpression::cast(args.syntax().parent()?)?;
+        return Some((
+            expr.r#type()?.syntax(),
+            args.syntax().text_range().end(),
+            expr.body().is_none(),
+        ));
+    }
+    let node = element.as_node()?;
+    let ty = if let Some(reference) = j::MethodReferenceExpression::cast(node)
+        && reference.target()?.kind() == j::JavaSyntaxKind::NewKw.to_raw()
+    {
+        reference.receiver()?.syntax()
+    } else {
+        j::ClassType::cast(node)?;
+        let parent = node.parent()?;
+        if lambda || j::ObjectCreationExpression::cast(parent).is_none() {
+            j::ExtendsClause::cast(parent.parent()?)?;
+        }
+        node
+    };
+    Some((ty, node.text_range().start(), lambda))
+}
+
 #[derive(Default)]
 struct CaptureOrder {
     values: Vec<Capture>,
     seen: HashMap<(jolt_syntax::NodeId, String), usize>,
-    fields: HashMap<String, usize>,
 }
 
 impl CaptureOrder {
-    fn insert(&mut self, mut capture: Capture) {
+    fn insert(&mut self, capture: Capture) {
         let index = self
             .seen
             .entry((capture.origin, capture.name.clone()))
@@ -736,19 +760,34 @@ impl CaptureOrder {
             self.values[*index].lexical |= capture.lexical;
             return;
         }
-        if self.fields.contains_key(&capture.field) {
-            let base = capture.field.clone();
-            loop {
-                let next = self.fields.get_mut(&base).expect("captured field");
+        self.values.push(capture);
+    }
+
+    /// Lower.freevarDefs names proxies in reverse order of first use,
+    /// then prepends each definition to recover constructor argument order.
+    /// Start from the lexical name even when forwarding a renamed proxy.
+    fn finish(mut self) -> Vec<Capture> {
+        let mut fields = HashMap::new();
+        for capture in self
+            .values
+            .iter_mut()
+            .rev()
+            .filter(|c| c.constant.is_none())
+        {
+            // Reuse the storage of any forwarded proxy. Only a
+            // collision needs a new string.
+            capture.field.truncate("val$".len() + capture.name.len());
+            while let Some(next) = fields.get_mut(capture.field.as_str()) {
                 *next += 1;
-                capture.field = format!("{base}${next}");
-                if !self.fields.contains_key(&capture.field) {
+                let field = format!("{}${next}", capture.field);
+                if !fields.contains_key(field.as_str()) {
+                    capture.field = field;
                     break;
                 }
             }
+            fields.insert(capture.field.as_str(), 0usize);
         }
-        self.fields.insert(capture.field.clone(), 0);
-        self.values.push(capture);
+        self.values
     }
 }
 

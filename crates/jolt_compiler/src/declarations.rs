@@ -1508,7 +1508,15 @@ impl<'s> Declaration<'s> {
                 continue;
             };
             if !local.member {
-                let pos = self.header.node.node(local.site).text_range().start();
+                // Lower.visitNewClass translates the arguments before the
+                // anonymous body. Its opening brace follows any nested
+                // allocations in the qualifier or constructor arguments.
+                let site = self.header.node.node(local.site);
+                let pos = j::ObjectCreationExpression::cast(site)
+                    .and_then(j::ObjectCreationExpression::body)
+                    .map_or(site, jolt_syntax::AstNode::syntax)
+                    .text_range()
+                    .start();
                 locals
                     .entry(&local.owner)
                     .or_default()

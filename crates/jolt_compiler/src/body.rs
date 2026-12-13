@@ -32,7 +32,7 @@ use crate::{
     capture::Finality,
     control::{Control, intersect},
     declarations::{Declaration, Finals, Implementation, Initializer, Method},
-    diagnostic::{AssignmentIssue, variable_position},
+    diagnostic::{AssignmentIssue, Conversion, variable_position},
     error, feature, item,
     symbols::{Phase, Symbols, dimensions},
     types::Ty,
@@ -239,6 +239,16 @@ pub(super) enum ConditionalContext<'a> {
     Standalone,
     Assignment(&'a Ty),
     Argument(Option<&'a Ty>),
+}
+
+impl<'a> ConditionalContext<'a> {
+    fn target(self) -> Option<&'a Ty> {
+        match self {
+            Self::Standalone => None,
+            Self::Assignment(ty) => Some(ty),
+            Self::Argument(ty) => ty,
+        }
+    }
 }
 
 /// The current value of a type test. An expression on the stack can have
@@ -2347,11 +2357,7 @@ impl<'s> Body<'s, '_, '_> {
         c: j::ConditionalExpression<'s>,
         context: ConditionalContext<'_>,
     ) -> Result<(Ty, Phase)> {
-        let target = match context {
-            ConditionalContext::Standalone => None,
-            ConditionalContext::Assignment(ty) => Some(ty),
-            ConditionalContext::Argument(ty) => ty,
-        };
+        let target = context.target();
         let at = c.syntax();
         // The shared parser can represent an assignment in either arm.
         // Only the middle operand admits an unparenthesized assignment
@@ -2386,7 +2392,7 @@ impl<'s> Body<'s, '_, '_> {
             self.expression_line(positive);
         }
         let first = self.with_pruned_arm(test == Some(false), |body| {
-            body.deferred_operand(positive, target)
+            body.deferred_operand(positive, target, Conversion::Conditional)
         });
         self.locals.truncate(base);
         let after = self.assigned();
@@ -2396,19 +2402,24 @@ impl<'s> Body<'s, '_, '_> {
             self.expression_line(alternative);
         }
         let second = self.with_pruned_arm(test == Some(true), |body| {
-            body.deferred_operand(alternative, target)
+            body.deferred_operand(alternative, target, Conversion::Conditional)
         });
         let fragment = std::mem::replace(&mut self.code, outer);
         self.locals.truncate(base);
         self.merge(&after);
-        let ((yes, yes_item), (no, no_item)) = self.arm_values(first, second)?;
-        let generic = yes.generic_result || no.generic_result;
-        let (left, right) = (yes, no);
+        let ((left, yes_item), (right, no_item)) = self.arm_values(first, second)?;
+        let generic = left.generic_result || right.generic_result;
         let (yes, no) = (&left.ty, &right.ty);
         if *yes == Ty::Void || *no == Ty::Void {
             return Err(error(at, "void conditional expression"));
         }
         let primitive_arm = (yes.kind() == Kind::Ref) != (no.kind() == Kind::Ref);
+        // Attr.isBooleanOrNumeric includes null literals and boxed values.
+        // When both arms qualify, javac reports a failed assignment on
+        // the joined type. A generic invocation may depend on the target.
+        let scalar = |t: &Ty| *t == Ty::Null || t.kind() != Kind::Ref || t.primitive().is_some();
+        let check_arms = matches!(context, ConditionalContext::Assignment(_))
+            && (generic || !scalar(yes) || !scalar(no));
         let mut phase = Phase::Strict;
         let ty = if generic && primitive_arm && !matches!(context, ConditionalContext::Standalone) {
             // One arm must box or unbox for every possible target. Strict
@@ -2422,8 +2433,8 @@ impl<'s> Body<'s, '_, '_> {
         } else if let Some(target) = target
             && target.kind() == Kind::Ref
             && (generic || reference_conditional(yes, no))
-            && self.assignment_compatible(yes, target, at)?
-            && self.assignment_compatible(no, target, at)?
+            && self.compatible_arm(positive, yes, target, check_arms)?
+            && self.compatible_arm(alternative, no, target, check_arms)?
         {
             if yes.kind() != Kind::Ref || no.kind() != Kind::Ref {
                 phase = Phase::Loose;
@@ -2457,6 +2468,29 @@ impl<'s> Body<'s, '_, '_> {
         // Gen.visitLetExpr releases the binding after loading the result.
         self.end_expression_bindings(first_slot, j::Expression::ConditionalExpression(c));
         Ok((ty, phase))
+    }
+
+    /// Attr.visitConditional checks a poly expression against its target
+    /// one arm at a time. An invocation probe may still change the target.
+    fn compatible_arm(
+        &mut self,
+        expr: j::Expression<'_>,
+        ty: &Ty,
+        target: &Ty,
+        check_arms: bool,
+    ) -> Result<bool> {
+        let at = expr.syntax();
+        let compatible = self.assignment_compatible(ty, target, at)?;
+        if !compatible && check_arms {
+            return Err(crate::diagnostic::incompatible(
+                at,
+                ty.clone(),
+                target,
+                Conversion::Conditional,
+                self.symbols,
+            ));
+        }
+        Ok(compatible)
     }
 
     // Gen.visitConditional starts at the translated condition. A local

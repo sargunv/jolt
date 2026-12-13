@@ -1,8 +1,34 @@
+/*
+ * Copyright (c) 2012, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! Functional operands contribute constraints after overload selection (JLS §18.2.1).
 use super::{FunctionalOperand, Inference, ReadMode, Signature, Variables};
-use crate::{Node, Required, Result, item, symbols::Symbols, types::Ty};
-use jolt_java_syntax as j;
-use std::collections::HashMap;
+use crate::{Node, Required, Result, symbols::Symbols, types::Ty};
+use std::collections::{HashMap, HashSet};
 
 impl<'a> Signature<'a> {
     /// A nested generic call can have an input `S<R>` and direct result `R`.
@@ -102,6 +128,50 @@ impl<'a> Signature<'a> {
         closed.declarations()
     }
 
+    /// Direct bounds U <: T induce both an upper bound of U and a lower
+    /// bound of T. Solving an input visits the whole connected component
+    /// of open variables (Infer.GraphSolver). Visit each edge at most twice.
+    fn input_dependency(&self, sig: &str, result: &Ty, inputs: &[Ty]) -> bool {
+        if result.shares_variable(inputs) {
+            return true;
+        }
+        if self.bindings.len() < 2 {
+            return false;
+        }
+        let mut reader = Signature::new(sig);
+        reader.mode = ReadMode::Preserve;
+        reader.bindings.clone_from(&self.bindings);
+        let Some(declarations) = reader.declarations() else {
+            return false;
+        };
+        let mut edges = HashMap::<_, Vec<_>>::new();
+        for (name, bounds) in &declarations {
+            if let Some(Ty::Variable(from, _)) = reader.bindings.get(*name) {
+                for bound in bounds {
+                    if let Ty::Variable(to, _) = bound {
+                        edges.entry(from).or_default().push(to);
+                        edges.entry(to).or_default().push(from);
+                    }
+                }
+            }
+        }
+        let mut pending: Vec<_> = edges
+            .keys()
+            .copied()
+            .filter(|&name| result.any_variable(|n| n == name))
+            .collect();
+        let mut seen = HashSet::new();
+        while let Some(name) = pending.pop() {
+            if seen.insert(name) {
+                if inputs.iter().any(|ty| ty.any_variable(|n| n == name)) {
+                    return true;
+                }
+                pending.extend(&edges[name]);
+            }
+        }
+        false
+    }
+
     fn open_variables(&mut self, variables: &Variables<'_>, open: impl Fn(&str) -> bool) {
         for (name, bounds) in variables {
             if let [bound] = &bounds[..]
@@ -137,52 +207,6 @@ pub(crate) struct FunctionalContext<'a> {
 }
 
 impl FunctionalContext<'_> {
-    /// An invariant result in `Function<T, Supplier<T>>` can fix an
-    /// implicitly typed input. Apply the equality to this operand before
-    /// emitting either descriptor. A written parameter is already fixed.
-    pub(crate) fn refine_inputs(
-        self,
-        lambda: j::LambdaExpression<'_>,
-        target: &Ty,
-        actual: &mut Ty,
-    ) -> bool {
-        let (Some(formal), Ty::Applied(_, args)) = (self.formal, actual) else {
-            return false;
-        };
-        let Some(index) = target
-            .arguments()
-            .iter()
-            .position(|arg| matches!(arg, Ty::Extends(upper) if upper.has_open_argument()))
-        else {
-            return false;
-        };
-        let (Some(Ty::Applied(owner, nested)), Some(Ty::Applied(result, values))) =
-            (formal.arguments().get(index), args.get(index))
-        else {
-            return false;
-        };
-        let ([variable @ Ty::Variable(_, bound)], [value]) = (nested.as_slice(), values.as_slice())
-        else {
-            return false;
-        };
-        if owner != result
-            || !lambda
-                .parameters()
-                .is_some_and(|ps| ps.elements().filter_map(item).all(|p| p.r#type().is_none()))
-        {
-            return false;
-        }
-        let value = value.clone();
-        let mut changed = false;
-        for (arg, pattern) in args.iter_mut().zip(formal.arguments()) {
-            if pattern == variable && matches!(arg, Ty::Class(name) if name == bound) {
-                arg.clone_from(&value);
-                changed = true;
-            }
-        }
-        changed
-    }
-
     /// A supplier of E can determine the enclosing invocation's throws E,
     /// even though the supplier itself declares no exceptions.
     pub(crate) fn throws_result(self) -> bool {
@@ -437,8 +461,23 @@ impl Symbols<'_> {
                 vars = &resolved;
             }
         }
-        let (_, inputs) = sig.split_once('(').at(at)?;
-        self.functional_result(reader.rest, inputs, vars, &reader.bindings, site, at)
+        self.functional_result(reader.rest, sig, vars, &reader.bindings, site, at)
+    }
+
+    fn descriptor_result(
+        &mut self,
+        owner: &str,
+        at: Node<'_>,
+    ) -> Result<Option<(usize, &jolt_classpath::Member)>> {
+        let class = self.get(owner, at)?;
+        let Some(signature) = class.signature.as_deref() else {
+            return Ok(None);
+        };
+        Ok(class
+            .methods
+            .iter()
+            .filter(|m| m.access & jolt_classfile::access::ABSTRACT != 0)
+            .find_map(|m| Signature::new(signature).result_slot(m).map(|i| (i, m))))
     }
 
     /// Open the SAM result alone. For `Function<A, Supplier<R>>`, the
@@ -447,7 +486,7 @@ impl Symbols<'_> {
     fn functional_result(
         &mut self,
         parameter: &str,
-        inputs: &str,
+        sig: &str,
         variables: &Variables<'_>,
         bindings: &HashMap<String, Ty>,
         site: Inference<'_>,
@@ -456,6 +495,7 @@ impl Symbols<'_> {
         if variables.is_empty() || !parameter.starts_with('L') {
             return Ok(None);
         }
+        let (_, inputs) = sig.split_once('(').at(at)?;
         let mut reader = Signature::new(parameter);
         // A direct invocation result R gives R <: target. The target
         // guides diamond inference, but a supplier can still narrow R.
@@ -470,19 +510,11 @@ impl Symbols<'_> {
         reader.open_variables(variables, |name| {
             !bindings.contains_key(name) || upper.as_deref() == Some(name)
         });
-        let Ty::Applied(owner, args) = reader.read(None, 0).at(at)? else {
+        let formal = reader.read(None, 0).at(at)?;
+        let Ty::Applied(owner, args) = &formal else {
             return Ok(None);
         };
-        let class = self.get(&owner, at)?;
-        let Some(signature) = class.signature.as_deref() else {
-            return Ok(None);
-        };
-        let Some(index) = class
-            .methods
-            .iter()
-            .filter(|m| m.access & jolt_classfile::access::ABSTRACT != 0)
-            .find_map(|m| Signature::new(signature).result_slot(m))
-        else {
+        let Some((index, method)) = self.descriptor_result(owner, at)? else {
             return Ok(None);
         };
         let Some(result) = args.get(index) else {
@@ -541,9 +573,9 @@ impl Symbols<'_> {
                 instantiate: consumed || unique,
             }));
         }
-        // An invariant nested result may fix its own implicit input.
-        // Keep the original contextual target if a later operand also
-        // consumes that nested variable and can impose an equality.
+        // DeferredAttr.CheckStuckPolicy defers a lambda until its
+        // descriptor inputs are proper. A variable shared with an input
+        // cannot be solved by checking that same lambda's return value.
         if let Ty::Applied(container, nested) = nested_result
             && let [Ty::Variable(name, bound)] = &nested[..]
             && bound == "java/lang/Object"
@@ -551,6 +583,11 @@ impl Symbols<'_> {
                 .strip_prefix("#inv:")
                 .is_some_and(|n| !bindings.contains_key(n) && !shared(n))
         {
+            let method = method.clone();
+            let descriptor = self.function_type(&formal, &method, at)?;
+            if reader.input_dependency(sig, nested_result, &descriptor.parameters) {
+                return Ok(None);
+            }
             let slot = Ty::Extends(Box::new(Ty::Class(bound.clone())));
             let open = Ty::Applied(container.clone(), vec![slot]);
             return Ok(Some(OpenResult {

@@ -30,31 +30,36 @@
 //! loads may be repeated. A mutable receiver or array index is evaluated
 //! once and saved before the next part of the address is evaluated.
 
-use super::{Body, Code, Node, Place, Receiver, Required, Result, Ty};
+use super::{Body, Code, FieldAccess, Node, Place, Receiver, Required, Result, Ty};
 use crate::operators::unparenthesized;
 use jolt_java_syntax::Expression as E;
 use jolt_syntax::AstNode;
 
 impl<'s> Body<'s, '_, '_> {
     /// A primitive update already has its address on the operand stack.
-    /// A boxed update returns a small fragment for reloading the address.
-    pub(super) fn update_place(&mut self, expr: E<'s>) -> Result<(Place, Option<Box<Code>>)> {
+    /// Boxed and dependent updates return a fragment for reloading it.
+    pub(super) fn update_place(
+        &mut self,
+        expr: E<'s>,
+        rhs: Option<E<'s>>,
+    ) -> Result<(Place, Option<Box<Code>>)> {
         let expr = unparenthesized(expr)?;
         let at = expr.syntax();
-        let (place, code) = match expr {
+        let (place, code, split) = match expr {
             E::FieldAccessExpression(f) => {
                 let selected = f.receiver().at(at)?;
                 let name = self.class.unit.text(f.name().at(at)?);
                 let (receiver, mut code) = self.code_fragment(|body| body.receiver(selected))?;
                 let (place, prepare) =
                     self.code_fragment(|body| body.field_place(&receiver, name, at))?;
+                let split = self.split_update(&place, rhs);
                 if let Receiver::Value(ty) = &receiver
-                    && self.place_type(&place).primitive().is_some()
+                    && split
                 {
                     code = self.abstract_rval(selected, ty, code)?;
                 }
                 code.append(prepare);
-                (place, code)
+                (place, code, split)
             }
             E::ArrayAccessExpression(a) => {
                 let indexed = a.array().at(at)?;
@@ -68,14 +73,48 @@ impl<'s> Body<'s, '_, '_> {
                 address.append(self.abstract_rval(a.index().at(at)?, &Ty::Int, index)?);
                 return Ok((place, Some(Box::new(address))));
             }
-            _ => self.code_fragment(|body| body.place(expr))?,
+            _ => {
+                let (place, code) = self.code_fragment(|body| body.place(expr))?;
+                let split = self.split_update(&place, rhs);
+                (place, code, split)
+            }
         };
-        if self.place_type(&place).primitive().is_some() {
+        if split {
             Ok((place, Some(Box::new(code))))
         } else {
             self.code.append(code);
             Ok((place, None))
         }
+    }
+
+    /// Lower.AssignopDependencyScanner splits an access when the RHS
+    /// applies a compound or unary operator to the same field. Before
+    /// attributing the RHS, conservatively match the selected name.
+    fn split_update(&self, place: &Place, rhs: Option<E<'s>>) -> bool {
+        if self.place_type(place).primitive().is_some() {
+            return true;
+        }
+        let (Place::Field(field, _, FieldAccess::Accessor(..), _), Some(rhs)) = (place, rhs) else {
+            return false;
+        };
+        rhs.syntax()
+            .descendants()
+            .filter_map(jolt_syntax::SyntaxElement::as_node)
+            .filter_map(E::cast)
+            .filter_map(|expr| match expr {
+                E::AssignmentExpression(a) if self.class.unit.text(a.operator()?) != "=" => {
+                    E::cast(a.left()?.syntax())
+                }
+                E::PostfixExpression(p) => p.operand(),
+                E::UnaryExpression(u) => u.operand(),
+                _ => None,
+            })
+            .filter_map(|expr| match unparenthesized(expr).ok()? {
+                E::FieldAccessExpression(f) => f.name(),
+                E::NameExpression(n) => n.identifier(),
+                _ => None,
+            })
+            .any(|name| self.class.unit.text(name) == field.member.name)
     }
 
     fn abstract_rval(&mut self, expr: E<'s>, ty: &Ty, mut code: Code) -> Result<Code> {

@@ -745,7 +745,8 @@ impl Symbols<'_> {
         name: &str,
         at: Node<'_>,
     ) -> Result<Ty> {
-        let parents = Declaration::inherited(None, self, vec![left.clone(), right.clone()], at)?;
+        let parents =
+            Declaration::inherited(None, self, vec![left.clone(), right.clone()], false, at)?;
         let mut group = parents.iter().filter(|m| m.member.name == name);
         let mut best = group.next().at(at)?;
         for candidate in group {
@@ -793,7 +794,7 @@ impl Symbols<'_> {
         }
         // Invocation lowering must cast the erased result to its target.
         let bounds = vec![target.clone(), declared.clone()];
-        Declaration::inherited(None, self, bounds.clone(), at)?;
+        Declaration::inherited(None, self, bounds.clone(), false, at)?;
         Ok(self.intersection(bounds))
     }
 
@@ -806,7 +807,7 @@ impl Symbols<'_> {
         functional: bool,
         at: Node<'_>,
     ) -> Result<Vec<(String, Member)>> {
-        let parents = Declaration::inherited(None, self, roots, at)?;
+        let parents = Declaration::inherited(None, self, roots, functional, at)?;
         let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
         for parent in &parents {
             groups
@@ -852,6 +853,7 @@ impl Declaration<'_> {
         declaration: Option<&Self>,
         symbols: &mut Symbols<'_>,
         mut queue: Vec<Ty>,
+        functional: bool,
         at: Node<'_>,
     ) -> Result<Vec<Inherited>> {
         // A subclass nested in its superclass can need a bridge for
@@ -863,7 +865,13 @@ impl Declaration<'_> {
         let mut seen = HashMap::new();
         let mut inherited = Vec::new();
         let mut budget = 4096_usize;
-        queue.reverse();
+        // Types.membersClosure prepends each interface's scope. When
+        // several abstracts tie, mergeAbstracts takes the first in this
+        // order, which determines the erased SAM and its bridges. Walk
+        // right to left at every level, before deduplicating diamonds.
+        if !functional {
+            queue.reverse();
+        }
         while let Some(ty) = queue.pop() {
             let name = ty.class_name().at(at)?.to_owned();
             if declaration.is_some_and(|d| name == d.name) {
@@ -880,7 +888,9 @@ impl Declaration<'_> {
             }
             let start = queue.len();
             symbols.direct_supertypes(&ty, &mut queue, &mut budget, at)?;
-            queue[start..].reverse();
+            if !functional {
+                queue[start..].reverse();
+            }
             seen.insert(name.clone(), ty);
             let parent = symbols.get(&name, at)?;
             // A superclass can introduce an interface whose abstract
@@ -1125,7 +1135,7 @@ impl Declaration<'_> {
         let receiver = symbols.implicit_type(&self.name);
         let mut roots = vec![];
         symbols.direct_supertypes(&receiver, &mut roots, &mut 4096, at)?;
-        let parents = Self::inherited(Some(self), symbols, roots, at)?;
+        let parents = Self::inherited(Some(self), symbols, roots, false, at)?;
         self.check_specializations(&parents, symbols, at)?;
         self.check_overrides(&parents, concrete, symbols)?;
         self.order_bridges(symbols, &parents);

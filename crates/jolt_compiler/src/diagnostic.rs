@@ -270,6 +270,28 @@ pub(super) enum Conversion {
     Cast,
     LambdaReturn,
     ReferenceReturn,
+    Conditional,
+    Switch,
+}
+
+impl Error {
+    /// Attr.conditionalContext and switchExpressionContext pass a failed
+    /// conversion to the enclosing check. Assignments inside an arm have
+    /// their own context and stop that propagation.
+    pub(super) fn enclosing_result(mut self, parent: Conversion) -> Self {
+        if let Some(Detail::Problem(Fragment::Incompatible {
+            context, branches, ..
+        })) = self.detail.as_deref_mut()
+        {
+            branches.push(match context {
+                Conversion::Conditional => "conditional",
+                Conversion::Switch => "switch.expression",
+                _ => return self,
+            });
+            *context = parent;
+        }
+        self
+    }
 }
 
 pub(super) fn incompatible(
@@ -297,6 +319,7 @@ pub(super) fn incompatible(
         required,
         lossy,
         context,
+        branches: Vec::new(),
     }))
 }
 
@@ -414,6 +437,7 @@ fn write_conversion_fragment(
     required: &str,
     lossy: bool,
     context: Conversion,
+    branches: &[&str],
 ) -> fmt::Result {
     let reason = if lossy {
         "possible.loss.of.precision"
@@ -428,8 +452,11 @@ fn write_conversion_fragment(
     if let Some(kind) = result {
         write!(f, "(compiler.misc.incompatible.ret.type.in.{kind}: ")?;
     }
+    for branch in branches.iter().rev() {
+        write!(f, "(compiler.misc.incompatible.type.in.{branch}: ")?;
+    }
     write!(f, "(compiler.misc.{reason}: {found}, {required})")?;
-    if result.is_some() {
+    for _ in 0..branches.len() + usize::from(result.is_some()) {
         f.write_str(")")?;
     }
     Ok(())
@@ -454,6 +481,7 @@ pub(super) enum Fragment {
         required: String,
         lossy: bool,
         context: Conversion,
+        branches: Vec<&'static str>,
     },
     LambdaParameters,
     LambdaStatement,
@@ -469,7 +497,8 @@ impl fmt::Display for Fragment {
                 required,
                 lossy,
                 context,
-            } => write_conversion_fragment(f, found, required, *lossy, *context),
+                branches,
+            } => write_conversion_fragment(f, found, required, *lossy, *context, branches),
             Self::LambdaParameters => {
                 f.write_str("(compiler.misc.incompatible.arg.types.in.lambda)")
             }

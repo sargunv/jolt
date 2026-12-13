@@ -511,7 +511,10 @@ impl<'s> Body<'s, '_, '_> {
                 .position(|c| c.source == crate::lambda::Capture::Enclosing(index))
         {
             self.code.load(c.ty.kind(), self.locals[slot].slot);
-        } else if self.before_super {
+        } else if self.method.member.name == "<init>" && self.initializing.is_none() {
+            // Lower.visitMethodDefInternal keeps the parameter proxies
+            // active throughout the constructor. Instance initializers
+            // are translated in class scope, where the fields are visible.
             let offset: u16 = self.class.captures[..index]
                 .iter()
                 .filter(|p| p.constant.is_none())

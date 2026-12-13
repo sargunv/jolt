@@ -521,6 +521,30 @@ instantiates the supplier with `IOException`. A supplier that only returns
 `null` supplies no lower bound. An open throws variable with only the standard
 exception bounds defaults to `RuntimeException` under JLS §18.4.
 
+For an implicitly typed lambda, the compiler must determine the parameter types
+before it can check the body. Consider this declaration and call.
+
+```java
+static <T> Supplier<T> pick(Function<T, Supplier<T>> fn) {
+    return fn.apply(null);
+}
+
+void test(Supplier<String> src) {
+    var a = pick(x -> src);                  // error
+    var b = pick((String x) -> src);         // OK
+    Supplier<String> c = pick(x -> src);     // OK
+}
+```
+
+The first call has no constraint on the input, so `T` resolves to `Object`. The
+return must then be a `Supplier<Object>`. The second call fixes `T` with the
+written parameter type. The third fixes it with the assignment target. Direct
+bounds such as `U extends T` can make two variables depend on each other. A
+sibling lambda can supply a result bound if its own parameters can be resolved
+independently. When a block returns both a value of known type and a nested
+generic invocation, the known return can constrain the invocation in either
+source order.
+
 For a constructor reference such as `TreeMap::new` with a result bound of
 `Map<K, V>`, another argument can determine `V`. The compiler keeps that
 variable open until it incorporates the other argument's constraints.
@@ -538,8 +562,12 @@ An intersection such as `(Runnable & Serializable)` combines the abstract
 methods and defaults of all its bounds. The compiler checks the combined
 contract and uses the interface that declares the functional method as the
 erased factory result. It asks `LambdaMetafactory.altMetafactory` for additional
-interfaces and bridge methods. Casts check the other bounds in order and leave
-the first bound on the stack.
+interfaces and bridge methods. When several inherited methods tie, the interface
+traversal visits the rightmost superinterface first. This affects the order of
+bridge signatures. A cast checks the other bounds in order and leaves the first
+bound on the stack. For a primitive operand, the compiler checks the bounds
+against the boxed class. A type annotation can mark a bytecode offset even when
+the cast needs no instruction.
 
 For serializable lambdas, the method name includes a hash of the enclosing
 signature, descriptor owner, variable being initialized and ordered captures.

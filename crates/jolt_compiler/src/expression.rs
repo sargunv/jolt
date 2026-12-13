@@ -442,13 +442,15 @@ impl<'s> Body<'s, '_, '_> {
                 _ => Operand::plain(ty),
             };
             let storage = result.erased.as_ref().map_or(&result.ty, |e| &e.ty);
-            self.assignment_conversion(
-                rhs,
-                &result.ty,
-                storage,
-                crate::diagnostic::Conversion::Assignment,
-            )?;
-            self.write(&place, storage, lhs.syntax(), keep)?;
+            self.store_after(&place, storage, lhs.syntax(), keep, |body| {
+                body.assignment_conversion(
+                    rhs,
+                    &result.ty,
+                    storage,
+                    crate::diagnostic::Conversion::Assignment,
+                )
+                .map(drop)
+            })?;
             return Ok(if keep {
                 result
             } else {
@@ -456,7 +458,7 @@ impl<'s> Body<'s, '_, '_> {
             });
         }
         let first = self.next_slot;
-        let (place, address) = self.update_place(lhs)?;
+        let (place, address) = self.update_place(lhs, Some(rhs))?;
         let ty = self.place_type(&place).clone();
         if let Place::Local(i) = place
             && ty == Ty::Int
@@ -475,16 +477,39 @@ impl<'s> Body<'s, '_, '_> {
                 .increment_local(i, lhs.syntax(), delta, Update::Prefix.keeping(keep))
                 .map(Operand::plain);
         }
+        // Lower.visitAssignop keeps an independent primitive update
+        // inside one accessor. A dependent update reloads the address.
+        if let Place::Field(field, _, FieldAccess::Accessor(owner, special), _) = &place
+            && (ty.numeric() || ty == Ty::Boolean)
+            && address.is_none()
+            && field.member.access & access::FINAL == 0
+            && self.guard_start.is_none()
+        {
+            let slot = self.symbols.accessors.reserve(owner);
+            let (opcode, promoted, argument) =
+                self.accessor_operand(&ty, op.trim_end_matches('='), rhs, at)?;
+            let access = Access::Compound {
+                slot,
+                qualified_super: *special,
+                opcode,
+                promoted: &promoted,
+                argument: &argument,
+            };
+            self.symbols
+                .access_outer(owner, field, access, &mut self.code, at)?;
+            return Ok(Operand::plain(ty));
+        }
         // Gen.visitLetExpr loads its result even in statement context.
         let keep = keep || address.is_some() && self.next_slot > first;
-        self.read_update(&place, address, lhs.syntax())?;
-        let result = if op == "+=" {
-            self.add_assign(&ty, rhs, at)?
-        } else {
-            self.compound(&ty, op.trim_end_matches('='), rhs, at)?
-        };
-        self.cast(&result, &ty, at)?;
-        self.write(&place, &ty, lhs.syntax(), keep)?;
+        self.store_after(&place, &ty, lhs.syntax(), keep, |body| {
+            body.read_update(&place, address, lhs.syntax())?;
+            let result = if op == "+=" {
+                body.add_assign(&ty, rhs, at)?
+            } else {
+                body.compound(&ty, op.trim_end_matches('='), rhs, at)?
+            };
+            body.cast(&result, &ty, at)
+        })?;
         self.end_scopes(first);
         Ok(Operand::plain(if keep { ty } else { Ty::Void }))
     }
@@ -766,7 +791,7 @@ impl<'s> Body<'s, '_, '_> {
         destination: &Ty,
         context: crate::diagnostic::Conversion,
     ) -> Result<Ty> {
-        let (operand, item) = self.deferred_operand(expr, Some(target))?;
+        let (operand, item) = self.deferred_operand(expr, Some(target), context)?;
         let at = expr.syntax();
         self.retype(&operand, destination, at)?;
         self.assign_value(operand.ty, item, target, at, context)
@@ -1620,6 +1645,28 @@ impl<'s> Body<'s, '_, '_> {
         });
     }
 
+    /// Lower.visitAssign translates the destination before the RHS.
+    /// Reserve its synthetic accessor first, then invoke it only once
+    /// the RHS has actually left the new value on the stack.
+    fn store_after(
+        &mut self,
+        place: &Place,
+        ty: &Ty,
+        at: Node<'_>,
+        keep: bool,
+        value: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        if matches!(place, Place::Field(_, _, FieldAccess::Accessor(..), _)) {
+            let ((), store) = self.code_fragment(|body| body.write(place, ty, at, keep))?;
+            value(self)?;
+            self.code.append(store);
+            Ok(())
+        } else {
+            value(self)?;
+            self.write(place, ty, at, keep)
+        }
+    }
+
     fn write(&mut self, p: &Place, ty: &Ty, at: Node<'_>, keep: bool) -> Result<()> {
         // Lower.accessDef returns the stored value from the accessor.
         let accessor = matches!(p, Place::Field(_, _, FieldAccess::Accessor(..), _));
@@ -1798,7 +1845,7 @@ impl<'s> Body<'s, '_, '_> {
     ) -> Result<Ty> {
         let at = operand.syntax();
         let first = self.next_slot;
-        let (place, address) = self.update_place(operand)?;
+        let (place, address) = self.update_place(operand, None)?;
         // Lower.visitUnary rewrites a primitive accessor update as a
         // single invocation. A discarded postfix still uses its own code.
         if let Place::Field(field, ty, FieldAccess::Accessor(owner, qualified_super), _) = &place
@@ -1835,19 +1882,22 @@ impl<'s> Body<'s, '_, '_> {
         {
             return self.increment_local(i, at, if op == "++" { 1 } else { -1 }, update);
         }
-        let ty = self.read_update(&place, address, at)?;
-        let unboxed = ty.primitive();
-        let numeric = unboxed.as_ref().unwrap_or(&ty);
-        if !numeric.numeric() {
-            return Err(error(at, "increment requires a numeric variable"));
-        }
-        if update == Update::Postfix && old.is_none() {
-            self.duplicate(&place, &ty);
-        }
-        ty.adapt(numeric, &mut self.code);
-        step(&mut self.code, numeric, op == "++", at)?;
-        numeric.adapt(&ty, &mut self.code);
-        self.write(&place, &ty, at, update == Update::Prefix)?;
+        let ty = self.place_type(&place).clone().read_type();
+        self.store_after(&place, &ty, at, update == Update::Prefix, |body| {
+            body.read_update(&place, address, at)?;
+            let unboxed = ty.primitive();
+            let numeric = unboxed.as_ref().unwrap_or(&ty);
+            if !numeric.numeric() {
+                return Err(error(at, "increment requires a numeric variable"));
+            }
+            if update == Update::Postfix && old.is_none() {
+                body.duplicate(&place, &ty);
+            }
+            ty.adapt(numeric, &mut body.code);
+            step(&mut body.code, numeric, op == "++", at)?;
+            numeric.adapt(&ty, &mut body.code);
+            Ok(())
+        })?;
         if let Some(slot) = old {
             self.code.load(Kind::Ref, slot);
         }
@@ -1860,7 +1910,8 @@ impl<'s> Body<'s, '_, '_> {
         expr: j::Expression<'s>,
         target: Option<&Ty>,
     ) -> Result<Operand> {
-        let (operand, item) = self.deferred_operand(expr, target)?;
+        let (operand, item) =
+            self.deferred_operand(expr, target, crate::diagnostic::Conversion::Assignment)?;
 
         if let Some(value) = item {
             value.load(&mut self.code);
@@ -1872,6 +1923,7 @@ impl<'s> Body<'s, '_, '_> {
         &mut self,
         expr: j::Expression<'s>,
         target: Option<&Ty>,
+        context: crate::diagnostic::Conversion,
     ) -> Result<(Operand, Option<Immediate>)> {
         use j::Expression as E;
         let expr = crate::operators::unparenthesized(expr)?;
@@ -1889,13 +1941,16 @@ impl<'s> Body<'s, '_, '_> {
             (E::ObjectCreationExpression(o), _) => {
                 self.nested_expression(at, |body| body.create_object(o, target))?
             }
-            (E::SwitchExpression(s), Some(target)) => self.nested_expression(at, |body| {
-                body.switch_expr(s, SwitchResult::Assignment(target.clone()))
-            })?,
+            (E::SwitchExpression(s), Some(target)) => self
+                .nested_expression(at, |body| {
+                    body.switch_expr(s, SwitchResult::Assignment(target.clone()))
+                })
+                .map_err(|e| e.enclosing_result(context))?,
             (E::ConditionalExpression(c), Some(target)) => {
                 self.nested_expression(at, |body| {
                     body.conditional(c, ConditionalContext::Assignment(target))
-                })?
+                })
+                .map_err(|e| e.enclosing_result(context))?
                 .0
             }
             (E::LambdaExpression(lambda), Some(target)) => {

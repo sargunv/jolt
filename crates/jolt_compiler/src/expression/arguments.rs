@@ -121,6 +121,7 @@ struct Arguments<'s> {
 /// Delay rendering until the trailing arguments have types. Keep only
 /// indices for the failed candidates until the diagnostic needs their types.
 struct RejectedLambda {
+    argument: usize,
     method: usize,
     wrong_arity: Vec<usize>,
     deferred: bool,
@@ -471,6 +472,7 @@ impl<'s> Body<'s, '_, '_> {
                     return Err(failure);
                 };
                 *rejected = Some(Box::new(RejectedLambda {
+                    argument: index,
                     method: selection.method,
                     wrong_arity: std::mem::take(&mut selection.wrong_arity),
                     deferred,
@@ -639,6 +641,8 @@ impl<'s> Body<'s, '_, '_> {
             Context {
                 source: self.class.unit.source,
                 deferred: rejected.deferred,
+                explicit: !site.explicit.is_empty(),
+                argument: rejected.argument,
             },
         ))
     }

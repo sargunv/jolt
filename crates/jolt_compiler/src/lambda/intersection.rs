@@ -107,7 +107,9 @@ impl<'s> Body<'s, '_, '_> {
                 }
             }
             from.adapt(&target, &mut self.code);
-            from
+            // Lower.boxPrimitive leaves the wrapper on the stack. Gen
+            // tests the reference casts against that class.
+            from.wrapper().map_or(from, |name| Ty::Class(name.into()))
         };
         // TransTypes.visitTypeCast coerces successive components, starting
         // with the erased descriptor owner for a functional expression.
@@ -119,14 +121,15 @@ impl<'s> Body<'s, '_, '_> {
                 erased = next;
             }
         }
-        let annotated = self.class.unit.lexical.annotated.contains(&at.id());
-        if annotated {
+        if self.class.unit.lexical.annotated.contains(&at.id()) {
             for (index, ty) in syntax.into_iter().enumerate() {
                 self.annotate_type(at, ty, TypeTarget::Cast(index))?;
             }
         }
         let first = target.class_name().at(at)?;
-        if annotated
+        // Gen.visitTypeCast records annotation positions even when it
+        // elides the cast. Null is assignable but has no declared supertype.
+        if erased == Ty::Null
             || !self
                 .symbols
                 .assignable(&erased, &Ty::Class(first.to_owned()), at)?

@@ -169,6 +169,8 @@ pub(crate) enum Actual<'a> {
 pub(crate) struct Context<'a> {
     pub source: &'a Source,
     pub deferred: bool,
+    pub explicit: bool,
+    pub argument: usize,
 }
 
 struct Failure<'a> {
@@ -183,7 +185,7 @@ enum Mismatch<'a> {
     VarargsAccess(&'a str),
     Arity,
     Conversion(usize, &'a Ty),
-    Functional(&'a Fragment),
+    Functional(usize, &'a Fragment),
     Type(&'a TypeArgumentError),
 }
 
@@ -307,7 +309,7 @@ impl Printer<'_, '_, '_> {
         args: &[Actual<'_>],
         actuals: &[String],
     ) -> Result<Reason> {
-        let mut varargs = false;
+        let varargs;
         let detail = match failure.reason {
             Mismatch::Access => {
                 return Ok(Reason::Access(AccessError::member(
@@ -336,7 +338,13 @@ impl Printer<'_, '_, '_> {
                     }
                 });
             }
-            Mismatch::Functional(detail) => detail.clone(),
+            Mismatch::Functional(index, detail) => {
+                // Resolve.methodCheckResult selects the diagnostic per argument.
+                // A functional expression cannot target the varargs array itself.
+                varargs = failure.method.member.access & access::VARARGS != 0
+                    && index + 1 >= failure.params.len();
+                detail.clone()
+            }
             Mismatch::Conversion(index, required) => {
                 let Actual::Typed(found) = args[index] else {
                     return Err(error(self.at, "expected attributed argument"));
@@ -360,6 +368,7 @@ impl Printer<'_, '_, '_> {
                     required: self.ty(required)?,
                     lossy: found.numeric() && required.numeric(),
                     context: Conversion::Assignment,
+                    branches: Vec::new(),
                 }
             }
         };
@@ -467,7 +476,7 @@ pub(crate) fn functional(
             reason: if c.wrong_arity {
                 Mismatch::Arity
             } else {
-                Mismatch::Functional(detail)
+                Mismatch::Functional(context.argument, detail)
             },
         })
         .collect();
@@ -476,7 +485,9 @@ pub(crate) fn functional(
         symbols,
         types: symbol::TypePrinter::default(),
     }
-    .application(&rejected, actuals, false, Some(context))
+    // Resolve.reportMC includes the method variables only when this
+    // invocation is inferring them. Deferral still determines the position.
+    .application(&rejected, actuals, context.explicit, Some(context))
     .unwrap_or_else(|e| e)
 }
 

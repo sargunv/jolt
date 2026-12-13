@@ -575,24 +575,44 @@ impl Eval<'_, '_> {
             .expression_qualifier(scope.class.unit, &parts.join("/"), at)
             .ok()??;
         let name = scope.class.unit.text(f.name()?);
-        if let Receiver::Type(owner) = &qualifier {
-            self.refs.owners.push(owner.clone());
-        }
-        let field = match qualifier {
-            Receiver::Type(owner) => self
-                .symbols
-                .field(&scope.class.name, &owner, name, true, at),
-            Receiver::TypeVariable(variable, owner) => self.symbols.variable_field(
-                scope.class.unit,
-                &scope.class.name,
-                &variable,
-                &owner,
-                name,
-                at,
-            ),
+        let (field, owner) = match qualifier {
+            Receiver::Type(owner) => {
+                let field = self
+                    .symbols
+                    .field(&scope.class.name, &owner, name, true, at)
+                    .ok()??;
+                (field, owner)
+            }
+            Receiver::TypeVariable(variable, owner) => {
+                let field = self
+                    .symbols
+                    .variable_field(
+                        scope.class.unit,
+                        &scope.class.name,
+                        &variable,
+                        &owner,
+                        name,
+                        at,
+                    )
+                    .ok()??;
+                // TransTypes.visitSelect coerces the primary erasure to
+                // the declaring type when it lacks a secondary bound.
+                // Gen.ClassReferenceVisitor records that selected class.
+                let owner = if owner != field.owner
+                    && !self
+                        .symbols
+                        .hierarchy(&owner, at, |c| c.name == field.owner)
+                        .ok()?
+                {
+                    field.owner.clone()
+                } else {
+                    owner
+                };
+                (field, owner)
+            }
             _ => return None,
-        }
-        .ok()??;
+        };
+        self.refs.owners.push(owner);
         self.constant_field(field, true, at, depth)
     }
 

@@ -449,6 +449,37 @@ impl<'s> Body<'s, '_, '_> {
         value.map(|(ty, pending)| (ty, pending, fragment))
     }
 
+    /// Lower.accessSymbol uses the promoted right parameter of the
+    /// binary operator. Shift distances have their own unary promotion.
+    pub(super) fn accessor_operand(
+        &mut self,
+        left: &Ty,
+        op: &str,
+        rhs: j::Expression<'s>,
+        at: Node<'_>,
+    ) -> Result<(Op, Ty, Ty)> {
+        let (right, value, code) = self.right_operand(rhs, false)?;
+        let promoted = arithmetic_type(left, &right, op, at)?;
+        let opcode = arithmetic(&promoted, op, at)?;
+        let mut argument = if matches!(op, "<<" | ">>" | ">>>") {
+            right
+                .primitive()
+                .as_ref()
+                .unwrap_or(&right)
+                .promote(&Ty::Int, at)?
+        } else {
+            promoted.clone()
+        };
+        self.code.append(code);
+        value.adapt(&right, &argument, self, rhs.syntax())?;
+        // Lower.accessSymbol uses the integer bitwise operator
+        // for the synthetic method's binary parameter.
+        if argument == Ty::Boolean {
+            argument = Ty::Int;
+        }
+        Ok((opcode, promoted, argument))
+    }
+
     pub(super) fn compound(
         &mut self,
         left: &Ty,
@@ -573,21 +604,8 @@ impl<'s> Body<'s, '_, '_> {
         (r, rv, fragment): (&Ty, Pending, Code),
         at: Node<'_>,
     ) -> Result<Ty> {
-        let left = l.primitive();
-        let right = r.primitive();
-        let x = left.as_ref().unwrap_or(l);
-        let y = right.as_ref().unwrap_or(r);
+        let ty = arithmetic_type(l, r, op, at)?;
         let shift = matches!(op, "<<" | ">>" | ">>>");
-        let ty = if shift {
-            if !x.integral() || !y.integral() {
-                return Err(error(at, "shift requires integers"));
-            }
-            x.promote(&Ty::Int, at)?
-        } else if x == &Ty::Boolean && y == x && matches!(op, "&" | "|" | "^") {
-            Ty::Boolean
-        } else {
-            x.promote(y, at)?
-        };
         let (lhs, rhs) = if let Some(binary) = j::BinaryExpression::cast(at) {
             (
                 binary.left().at(at)?.syntax(),
@@ -785,6 +803,25 @@ fn emit_concat(code: &mut Code, args: Vec<Argument>) {
             Vec::new(),
         );
     }
+}
+
+fn arithmetic_type(l: &Ty, r: &Ty, op: &str, at: Node<'_>) -> Result<Ty> {
+    let left = l.primitive();
+    let right = r.primitive();
+    let x = left.as_ref().unwrap_or(l);
+    let y = right.as_ref().unwrap_or(r);
+    let shift = matches!(op, "<<" | ">>" | ">>>");
+    let ty = if shift {
+        if !x.integral() || !y.integral() {
+            return Err(error(at, "shift requires integers"));
+        }
+        x.promote(&Ty::Int, at)?
+    } else if x == &Ty::Boolean && y == x && matches!(op, "&" | "|" | "^") {
+        Ty::Boolean
+    } else {
+        x.promote(y, at)?
+    };
+    Ok(ty)
 }
 
 pub(super) fn arithmetic(ty: &Ty, op: &str, at: Node<'_>) -> Result<Op> {

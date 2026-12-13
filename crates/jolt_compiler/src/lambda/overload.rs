@@ -564,10 +564,12 @@ impl Symbols<'_> {
                     && (primitive.is_some() || matches!(arg, Ty::Class(n) if n == bound))
                     && (bound == "java/lang/Object" || self.assignable(&actual, arg, at)?)
                 {
-                    arg.clone_from(&actual);
-                    bindings
+                    // An invariant method reference result can fix a
+                    // narrower input than the referenced parameter.
+                    let resolved = bindings
                         .entry(name.clone())
                         .or_insert_with(|| actual.clone());
+                    arg.clone_from(resolved);
                     inferred = true;
                 }
             }

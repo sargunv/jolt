@@ -11,14 +11,7 @@ pub(super) struct Constraints {
 }
 
 fn mentions(ty: &Ty, prefix: &str) -> bool {
-    match ty {
-        Ty::Variable(name, _) => name.starts_with(prefix),
-        Ty::Array(t) | Ty::Extends(t) | Ty::Super(t) => mentions(t, prefix),
-        _ => {
-            ty.arguments().iter().any(|t| mentions(t, prefix))
-                || ty.enclosing_type().is_some_and(|t| mentions(t, prefix))
-        }
-    }
+    ty.any_variable(|name| name.starts_with(prefix))
 }
 
 impl Constraints {

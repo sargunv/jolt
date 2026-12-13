@@ -1,3 +1,30 @@
+/*
+ * Copyright (c) 2012, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! Inspect each lambda result once before probing the overloads. A shape
 //! can contain nested functions, never a speculatively lowered body.
 use super::Functional;
@@ -390,6 +417,13 @@ impl<'s> Body<'s, '_, '_> {
                 if let Some(ty) = written {
                     let result = self.symbols.ty(self.class.unit, ty)?;
                     let sam = self.symbols.functional(open, l.syntax())?;
+                    // A written cast can fix an independent result variable.
+                    // The return of a stuck lambda cannot constrain its inputs.
+                    if inputs.iter().any(|(_, ty)| ty.is_none())
+                        && sam.result.shares_variable(&sam.parameters)
+                    {
+                        return Ok(None);
+                    }
                     if !matches!(body, Some(E::CastExpression(_)))
                         || matches!(sam.result, Ty::Applied(..))
                     {
@@ -413,7 +447,9 @@ impl<'s> Body<'s, '_, '_> {
                         let sam = self.symbols.functional(open, r.syntax())?;
                         // A constructor result is only a lower bound. In
                         // BiFunction<U,T,T> the input can require a wider T.
-                        if !sam.parameters.contains(&sam.result) {
+                        if !sam.parameters.contains(&sam.result)
+                            && (shape.exact() || !sam.result.shares_variable(&sam.parameters))
+                        {
                             constrain_result(&sam.result, &method.result, bindings);
                         }
                     }
@@ -972,7 +1008,16 @@ impl<'s> Body<'s, '_, '_> {
                     self.symbols
                         .simple_field(self.class.unit, &self.class.name, name, at)?
                 {
-                    Some(Ty::parse(&field.member.descriptor, at)?)
+                    Some(
+                        self.symbols
+                            .field_type(
+                                self.class.unit,
+                                &field,
+                                Some(&self.this_type(&self.class.name)),
+                                at,
+                            )?
+                            .0,
+                    )
                 } else {
                     None
                 }
@@ -1241,7 +1286,7 @@ impl Symbols<'_> {
 
 /// Nested invariant slots and array components in a standalone result
 /// constrain an invocation's open variables (JLS §18.2.1).
-fn constrain_result(
+pub(super) fn constrain_result(
     formal: &Ty,
     actual: &Ty,
     bindings: &mut std::collections::HashMap<String, Ty>,

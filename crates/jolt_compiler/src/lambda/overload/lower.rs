@@ -1,3 +1,30 @@
+/*
+ * Copyright (c) 2012, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! Shared result variables (JLS §§18.2.1, 18.4, 18.5.2.2).
 //! A lambda's returned expression supplies a lower bound on T even
 //! with invariant `Supplier<T>`. A value of type `Supplier<String>`
@@ -5,11 +32,19 @@
 
 use super::{Body, Choice, HashMap, Node, Result, Shape, Symbols, Ty, functional_operand};
 use jolt_java_syntax::Expression as E;
+use std::collections::HashSet;
 
+#[derive(Clone, Copy)]
 struct Producer {
     index: usize,
     slot: usize,
     arity: usize,
+}
+
+struct Constraints {
+    fixed: Option<Ty>,
+    lower: Vec<Ty>,
+    upper: Option<Ty>,
 }
 
 #[derive(Default)]
@@ -18,11 +53,33 @@ struct Bounds {
     projected: Vec<(usize, usize)>,
     producers: Vec<Producer>,
     inputs: Vec<(usize, usize)>,
+    dependent: bool,
+    dependencies: Vec<String>,
+}
+
+impl Bounds {
+    /// A deferred producer cannot constrain an input whose resolution it
+    /// needs itself. Follow edges from outputs to inputs, once per vertex.
+    fn cyclic(&self, name: &str, groups: &HashMap<String, Self>) -> bool {
+        let mut pending: Vec<_> = self.dependencies.iter().collect();
+        let mut seen = HashSet::new();
+        while let Some(input) = pending.pop() {
+            if input == name {
+                return true;
+            }
+            if seen.insert(input)
+                && let Some(group) = groups.get(input)
+            {
+                pending.extend(&group.dependencies);
+            }
+        }
+        false
+    }
 }
 
 impl Choice {
-    fn bind_producers(&mut self, producers: Vec<Producer>, formals: &[Ty], name: String, ty: Ty) {
-        for Producer { index, slot, .. } in producers {
+    fn bind_producers(&mut self, producers: &[Producer], formals: &[Ty], name: String, ty: Ty) {
+        for &Producer { index, slot, .. } in producers {
             if let Ty::Applied(_, args) = &mut self.params[index] {
                 for (i, (arg, formal)) in
                     args.iter_mut().zip(formals[index].arguments()).enumerate()
@@ -54,35 +111,48 @@ impl<'s> Body<'s, '_, '_> {
     ) -> Result<()> {
         let alternatives =
             |e: &E<'_>| matches!(e, E::ConditionalExpression(_) | E::SwitchExpression(_));
-        let Some(sig) = choice.generic.as_deref().filter(|_| {
-            (expressions.len() > 1 || expressions.first().is_some_and(alternatives))
-                && !choice.spread
-        }) else {
+        let Some(sig) = choice.generic.as_deref().filter(|_| !choice.spread) else {
             return Ok(());
         };
+        self.nested_results(
+            sig,
+            &mut choice.params,
+            &mut choice.inputs,
+            expressions,
+            shapes,
+        )?;
+        if expressions.len() == 1 && !alternatives(&expressions[0]) {
+            return Ok(());
+        }
         let mut equalities = HashMap::new();
         let Some(formals) = Symbols::functional_formals(sig, target, &mut equalities) else {
             return Ok(());
         };
         let groups = self.symbols.result_groups(&formals, expressions, at);
-        'group: for (name, group) in groups {
-            if group.producers.is_empty()
-                || group.ordinary.len() + group.producers.len() + group.projected.len() < 2
-                    && !alternatives(&expressions[group.producers[0].index])
+        'group: for (name, group) in &groups {
+            let count = group.ordinary.len() + group.producers.len() + group.projected.len();
+            if count == 0
+                || group.dependent && group.cyclic(name, &groups)
+                || !group.dependent
+                    && (group.producers.is_empty()
+                        || count < 2 && !alternatives(&expressions[group.producers[0].index]))
             {
                 continue;
             }
             // Infer.InferenceStep.EQ. A written lambda parameter, an
             // invariant argument or an assignment to List<T> can fix T.
             // Leave dependent SAM inputs with the ordered solver.
-            let mut fixed = equalities.remove(&name);
+            let mut fixed = equalities.remove(name);
             for &(i, slot) in &group.inputs {
                 // A method reference's parameter supplies an upper bound,
                 // not an equality. The same variable can also be its result.
                 if matches!(expressions[i], E::MethodReferenceExpression(_))
                     && group.producers.iter().any(|p| p.index == i)
-                    && choice.inputs.contains_key(&name)
+                    && choice.inputs.contains_key(name)
                 {
+                    continue;
+                }
+                if group.dependent && !group.producers.iter().any(|p| p.index == i) {
                     continue;
                 }
                 let E::LambdaExpression(lambda) = expressions[i] else {
@@ -97,28 +167,22 @@ impl<'s> Body<'s, '_, '_> {
                 }
                 fixed = Some(ty.clone());
             }
-            let Some(mut lower) = self.lower_bounds(&group, expressions, prior, shapes) else {
+            let Some(lower) = self.lower_bounds(group, &formals, expressions, prior, shapes) else {
                 continue;
             };
-            for &(i, slot) in &group.projected {
-                let Some(owner) = formals[i].class_name() else {
-                    continue 'group;
-                };
-                let Some(ty) =
-                    self.projected_bound(expressions[i], prior.get(i), owner, slot, at)?
-                else {
-                    continue 'group;
-                };
-                if matches!(formals[i].arguments()[slot], Ty::Extends(_)) {
-                    lower.push(ty.read_type());
-                } else if fixed.as_ref().is_some_and(|t| *t != ty)
-                    || matches!(ty, Ty::Wildcard | Ty::Extends(_) | Ty::Super(_))
-                {
-                    continue 'group;
-                } else {
-                    fixed = Some(ty);
-                }
+            let mut constraints = Constraints {
+                fixed,
+                lower,
+                upper: None,
+            };
+            if !self.projected_bounds(group, &formals, expressions, prior, &mut constraints, at)? {
+                continue;
             }
+            let Constraints {
+                fixed,
+                lower,
+                upper,
+            } = constraints;
             // An unbound reference on a generic class can have a known
             // result erasure, while its type arguments depend on the SAM
             // input. Let attribution substitute those arguments once.
@@ -127,7 +191,7 @@ impl<'s> Body<'s, '_, '_> {
                 && lower.iter().all(|ty| ty == &lower[0])
                 && self.symbols.raw_receiver(owner, &[], at)?
             {
-                for Producer { index, slot, .. } in group.producers {
+                for &Producer { index, slot, .. } in &group.producers {
                     if choice.results.len() <= index {
                         choice.results.resize(index + 1, None);
                     }
@@ -135,18 +199,106 @@ impl<'s> Body<'s, '_, '_> {
                 }
                 continue;
             }
-            let Some(ty) = self.solve_lower(lower, fixed, at)? else {
+            let Some(ty) = self.solve_lower(lower, fixed, upper, at)? else {
                 continue;
             };
             if !group.inputs.is_empty()
-                && let Some(upper) = choice.inputs.get(&name)
+                && let Some(upper) = choice.inputs.get(name)
                 && !self.symbols.assignable(&ty, upper, at)?
             {
                 continue;
             }
-            choice.bind_producers(group.producers, &formals, name, ty);
+            choice.bind_producers(&group.producers, &formals, name.clone(), ty);
         }
         Ok(())
+    }
+
+    fn nested_results(
+        &mut self,
+        sig: &str,
+        params: &mut [Ty],
+        inputs: &mut HashMap<String, Ty>,
+        expressions: &[E<'s>],
+        shapes: &[Shape],
+    ) -> Result<()> {
+        // Generate equality constraints from proper lambda returns before
+        // checking poly returns against the same descriptor (JLS §18.5.2.2).
+        for (index, (param, &expr)) in params.iter_mut().zip(expressions).enumerate() {
+            if let Ty::Applied(_, args) = param
+                && let Some(slot) = args
+                    .iter()
+                    .position(|arg| matches!(arg, Ty::Extends(t) if t.has_open_argument()))
+                && let Some(formal) = Symbols::functional_formal(sig, index)
+                && let Some(pattern @ Ty::Applied(..)) = formal.arguments().get(slot)
+                && let E::LambdaExpression(lambda) = expr
+            {
+                let probed;
+                let shape = if let Some(shape) = shapes.get(index) {
+                    shape
+                } else {
+                    probed = self.argument_shape(E::LambdaExpression(lambda), &[])?;
+                    &probed
+                };
+                if let Shape::Lambda { returns, .. } = shape {
+                    for result in returns {
+                        if let Shape::Argument(Some(ty)) = result {
+                            super::shape::constrain_result(pattern, ty, inputs);
+                        }
+                    }
+                }
+                let mut bound = args[slot].clone().read_type();
+                bound.substitute_functional(pattern, Some(inputs));
+                if !bound.has_open_argument() {
+                    args[slot] = bound;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn projected_bounds(
+        &mut self,
+        group: &Bounds,
+        formals: &[Ty],
+        expressions: &[E<'s>],
+        prior: &[Ty],
+        constraints: &mut Constraints,
+        at: Node<'_>,
+    ) -> Result<bool> {
+        let Constraints {
+            fixed,
+            lower,
+            upper,
+        } = constraints;
+        for &(i, slot) in &group.projected {
+            let Some(owner) = formals[i].class_name() else {
+                return Ok(false);
+            };
+            let Some(ty) = self.projected_bound(expressions[i], prior.get(i), owner, slot, at)?
+            else {
+                return Ok(false);
+            };
+            if matches!(formals[i].arguments()[slot], Ty::Extends(_)) {
+                lower.push(ty.read_type());
+            } else if matches!(formals[i].arguments()[slot], Ty::Super(_)) {
+                if let Some(previous) = upper {
+                    if self.symbols.assignable(previous, &ty, at)? {
+                        continue;
+                    }
+                    if !self.symbols.assignable(&ty, previous, at)? {
+                        return Ok(false);
+                    }
+                }
+                *upper = Some(ty);
+            } else if fixed.as_ref().is_some_and(|t| *t != ty)
+                || matches!(ty, Ty::Wildcard | Ty::Extends(_) | Ty::Super(_))
+            {
+                return Ok(false);
+            } else {
+                *fixed = Some(ty);
+            }
+        }
+        Ok(true)
     }
 
     fn projected_bound(
@@ -179,6 +331,7 @@ impl<'s> Body<'s, '_, '_> {
     fn lower_bounds(
         &mut self,
         group: &Bounds,
+        formals: &[Ty],
         expressions: &[E<'s>],
         prior: &[Ty],
         shapes: &[Shape],
@@ -198,6 +351,13 @@ impl<'s> Body<'s, '_, '_> {
         }
         for producer in &group.producers {
             let i = producer.index;
+            if group.dependent
+                && let E::LambdaExpression(lambda) = expressions[i]
+                && let Some(value) = self.lambda_hint(lambda, &formals[i]).ok()?
+            {
+                lower.push(value.arguments().get(producer.slot)?.clone());
+                continue;
+            }
             let probed;
             let shape = if let Some(shape) = shapes.get(i) {
                 shape
@@ -216,6 +376,7 @@ impl<'s> Body<'s, '_, '_> {
         &mut self,
         lower: Vec<Ty>,
         fixed: Option<Ty>,
+        upper: Option<Ty>,
         at: Node<'_>,
     ) -> Result<Option<Ty>> {
         let mut inferred = None;
@@ -240,7 +401,7 @@ impl<'s> Body<'s, '_, '_> {
                 });
             }
         }
-        Ok(fixed.or(inferred))
+        Ok(fixed.or(inferred).or(upper))
     }
 }
 
@@ -268,11 +429,10 @@ impl Symbols<'_> {
                 };
                 for (slot, input) in sam.parameters.iter().enumerate() {
                     if let Ty::Variable(name, _) = input {
-                        groups
-                            .entry(name.clone())
-                            .or_default()
-                            .inputs
-                            .push((i, slot));
+                        let group = groups.entry(name.clone()).or_default();
+                        group.inputs.push((i, slot));
+                        group.dependent |= matches!(sam.result, Ty::Applied(..))
+                            && sam.result.any_variable(|n| n == name);
                     }
                 }
                 if let Ty::Variable(name, _) = &sam.result
@@ -280,20 +440,22 @@ impl Symbols<'_> {
                         a == &sam.result || matches!(a, Ty::Extends(t) if t.as_ref() == &sam.result)
                     })
                 {
-                    groups
-                        .entry(name.clone())
-                        .or_default()
-                        .producers
-                        .push(Producer {
-                            index: i,
-                            slot,
-                            arity: sam.parameters.len(),
-                        });
+                    let group = groups.entry(name.clone()).or_default();
+                    for param in &sam.parameters {
+                        if let Ty::Variable(input, _) = param {
+                            group.dependencies.push(input.clone());
+                        }
+                    }
+                    group.producers.push(Producer {
+                        index: i,
+                        slot,
+                        arity: sam.parameters.len(),
+                    });
                 }
             } else {
                 for (slot, arg) in formal.arguments().iter().enumerate() {
                     let nested = match arg {
-                        Ty::Extends(t) => t.as_ref(),
+                        Ty::Extends(t) | Ty::Super(t) => t.as_ref(),
                         _ => arg,
                     };
                     if let Ty::Variable(name, _) = nested {
@@ -304,6 +466,15 @@ impl Symbols<'_> {
                             .push((i, slot));
                     }
                 }
+            }
+        }
+        for group in groups.values_mut() {
+            // An upper bound can resolve a stuck input. It cannot act
+            // as a lower bound for an independent producer.
+            if !group.dependent {
+                group
+                    .projected
+                    .retain(|&(i, slot)| !matches!(formals[i].arguments()[slot], Ty::Super(_)));
             }
         }
         groups

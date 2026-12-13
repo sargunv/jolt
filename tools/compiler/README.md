@@ -46,9 +46,12 @@ They include positive cases where a later candidate wins or two imports refer to
 the same member. The `apply-*` cases check rejected overloads, argument
 conversions, varargs, explicit type arguments, receiver and enclosing types, and
 the positions of deferred lambdas. Valid calls check which overload wins when
-explicit type arguments rule out a candidate. The `conversion-*` cases cover
-casts, wildcard captures and lambda returns. The `diamond-*` cases check
-constructor overloads with inferred and explicit class arguments, wildcard
+explicit type arguments rule out a candidate. The `deferred-input-*` cases check
+when a lambda parameter becomes fixed, including target types, nested returns,
+bounds between variables and cycles between sibling lambdas. They compare both
+orders of arguments and both orders of return statements. The `conversion-*`
+cases cover casts, wildcard captures and lambda returns. The `diamond-*` cases
+check constructor overloads with inferred and explicit class arguments, wildcard
 targets, local and member classes, anonymous subclasses and constructor
 references. `string-switch-lowering` and `switch-primitive-dispatch` cover
 collisions, label indices, empty switches and nullable selectors. The `slots-*`

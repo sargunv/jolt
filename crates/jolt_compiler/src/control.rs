@@ -193,6 +193,7 @@ struct SwitchValue {
     exit: Label,
     scope: usize,
     values: Vec<(Ty, Option<constants::Immediate>)>,
+    operands: Vec<Ty>,
     assigned: Option<Vec<Assignment>>,
 }
 
@@ -660,7 +661,8 @@ impl<'s> Body<'s, '_, '_> {
         let standalone = matches!(target.result, SwitchResult::Standalone);
         let (ty, immediate) = match &target.result {
             SwitchResult::Standalone => {
-                let (value, item) = self.deferred_operand(expr, None)?;
+                let (value, item) =
+                    self.deferred_operand(expr, None, crate::diagnostic::Conversion::Assignment)?;
                 self.retype(&value, &value.ty, at)?;
                 let ty = value.ty;
                 if ty == Ty::Void {
@@ -671,29 +673,40 @@ impl<'s> Body<'s, '_, '_> {
             SwitchResult::Assignment(ty) | SwitchResult::Argument(ty) => {
                 let ty = ty.clone();
                 let argument = matches!(target.result, SwitchResult::Argument(_));
-                let (value, item) = self.deferred_operand(expr, Some(&ty))?;
+                let (value, item) =
+                    self.deferred_operand(expr, Some(&ty), crate::diagnostic::Conversion::Switch)?;
                 // TransTypes.visitYield first converts the expression to
                 // its own erasure, then the switch result type. The second
                 // conversion can require a secondary interface bound.
                 self.retype(&value, &value.ty, at)?;
                 let result = Operand::plain(value.ty);
-                self.retype(&result, &ty, at)?;
-                if argument {
+                let cast = self.retype(&result, &ty, at)?;
+                let from = if argument {
                     let from = result.ty;
                     if !self.assignment_compatible(&from, &ty, at)? {
                         return Err(error(at, format!("cannot convert {from} to {ty}")));
                     }
                     from.adapt_item(item, &ty, &mut self.code, self.class.unit.lexical, at);
+                    from
                 } else {
                     self.assign_value(
                         result.ty,
                         item,
                         &ty,
                         at,
-                        crate::diagnostic::Conversion::Assignment,
-                    )?;
-                }
-                (ty, None)
+                        crate::diagnostic::Conversion::Switch,
+                    )?
+                };
+                // A checkcast or narrowing before boxing leaves the
+                // target type. Otherwise retain the actual stack operand.
+                let operand = if cast || ty.kind() != Kind::Ref || ty.primitive().is_some() {
+                    ty
+                } else if let Some(wrapper) = from.wrapper() {
+                    Ty::Class(wrapper.into())
+                } else {
+                    from
+                };
+                (operand, None)
             }
         };
         let target = self.control.expressions.last_mut().at(at)?;
@@ -702,6 +715,8 @@ impl<'s> Body<'s, '_, '_> {
             // the conversion at the yield, including inside a try range.
             self.code.defer_conversion(1 + target.values.len());
             target.values.push((ty, immediate));
+        } else if ty.kind() == Kind::Ref && ty != Ty::Null {
+            target.operands.push(ty);
         }
         self.transfer(Transfer::Yield, self.assigned(), at)?;
         Ok(false)
@@ -774,6 +789,7 @@ impl<'s> Body<'s, '_, '_> {
                 exit,
                 scope: self.control.targets.len(),
                 values: vec![],
+                operands: vec![],
                 assigned: None,
             });
         } else {
@@ -1310,7 +1326,19 @@ impl<'s> Body<'s, '_, '_> {
             self.code
                 .insert_conversions(std::iter::once(reload).chain(conversions));
         }
-        self.bind_result(exit, &ty);
+        // Code.resolve joins the pending yields from last to first.
+        // A protected switch reloads its declared result local instead.
+        let mut operands = value.operands.into_iter().rev();
+        if let Some(mut frame) = operands.next() {
+            for operand in operands {
+                if frame != operand {
+                    frame = self.symbols.frame_join(&frame, &operand, at)?;
+                }
+            }
+            self.bind_result(exit, &frame);
+        } else {
+            self.bind_result(exit, &ty);
+        }
         if let Some(prefix) = value.prefix {
             self.end_region(*prefix);
         }
