@@ -58,7 +58,9 @@ method order, invocation targets, exceptions and annotations. The
 and paths across class, field and method signatures, including arrays and
 varargs. The `retype-*` cases check cast placement after erasure, including
 secondary bounds and switch expressions. The `pattern-*` cases check local
-slots, side effects and erased operands. `interface-object-lookup` checks
+slots, side effects and erased operands. The `pattern-dispatch-*` cases check
+the switch bootstrap, qualified enum constants, guard restarts, fallthrough and
+the default target for a group of alternatives. `interface-object-lookup` checks
 constant pool identity across repeated calls, generic bounds and copies of a
 `finally` block. The semantic oracle also executes that case, the pattern
 lifetime cases, `dependent-sam-results` and `constructor-reference-receivers`.
@@ -90,11 +92,12 @@ invalid streams. `pattern-generated` combines 128 patterns of control flow in
 three-branch ladders. The shared execution cases also cover nested finalizers,
 boxed updates, captured bindings, constructor positions and inference from
 several arguments. `extended` combines `parity()` with four rejected calls
-involving shared result variables and a constant-local pattern that fails
-verification with javac. `core` combines handwritten cases with seeded integer
-arithmetic, mixed numeric and lexical binding generators. `local` and `all` use
-the semantic suite selections below. `all` also includes the extended parity
-cases. `langtools-compile`, `langtools-main` and `langtools-multi` use the
+involving shared result variables, a record deconstruction switch and a
+constant-local pattern that fails verification with javac. `core` combines
+handwritten cases with seeded integer arithmetic, mixed numeric and lexical
+binding generators. `local` and `all` use the semantic suite selections below.
+`all` also includes the extended parity cases. `langtools-compile`,
+`langtools-main` and `langtools-multi` use the
 [OpenJDK source selectors](langtools.md) separately and record every excluded
 path and reason. For these three selections the runner compares every selected
 compilation against isolated javac. It also checks whether isolated javac agrees

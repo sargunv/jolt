@@ -3706,6 +3706,7 @@ class A<T> {
 
 
 def parity(*, include_shared=True):
+    yield from pattern_dispatch()
     yield from static_types()
     yield from receiver_lookup()
     yield from annotation_errors()
@@ -6605,8 +6606,132 @@ class Receiver implements Parent {
         )
 
 
+def pattern_dispatch():
+    for name, params, arms in (
+        (
+            "bindings",
+            "Object value",
+            """case String s -> {
+                int size = s.length();
+                yield size;
+            }
+            case Number n -> n.intValue();
+            default -> 0;""",
+        ),
+        (
+            "restart",
+            "Object value, int limit",
+            """case null -> -1;
+            case String s when s.length() > limit -> 1;
+            case String s when s.isEmpty() -> 2;
+            case String s -> s.length();
+            default -> 0;""",
+        ),
+        (
+            "guard-scope",
+            "Object value, Object other",
+            """case CharSequence s when other instanceof String t
+                    && t.startsWith(s.toString()) -> t.length();
+            case String t -> t.length();
+            default -> 0;""",
+        ),
+        (
+            "alternatives",
+            "Object value, boolean enabled",
+            """case String _, Integer _ when enabled -> 1;
+            case Number _ -> 2;
+            default -> 0;""",
+        ),
+        (
+            "unconditional",
+            "Number value",
+            """case Integer i -> i;
+            case Number n -> n.intValue();""",
+        ),
+        (
+            "null",
+            "Object value",
+            """case Object o -> o.hashCode();
+            case null -> 0;""",
+        ),
+        (
+            "arrays",
+            "Object value",
+            """case long[] a -> a.length;
+            case String[][] a -> a[0].length;
+            case null, default -> 0;""",
+        ),
+        (
+            "enum",
+            "java.time.DayOfWeek value",
+            """case SATURDAY, SUNDAY -> 0;
+            case java.time.DayOfWeek day -> day.getValue();""",
+        ),
+        (
+            "qualified-enum",
+            "Object value",
+            """case java.time.DayOfWeek.MONDAY -> 1;
+            case java.time.DayOfWeek day -> day.getValue();
+            default -> 0;""",
+        ),
+        (
+            "alternatives-default",
+            "Object value",
+            """case Integer i -> i;
+            case String _, Object _ -> 1;""",
+        ),
+    ):
+        source = f"""class Dispatch {{
+    static int pick({params}) {{
+        return switch (value) {{
+            {arms}
+        }};
+    }}
+}}
+"""
+        yield Case("pattern-dispatch-" + name, {"Dispatch.java": source}, None)
+    yield Case(
+        "pattern-dispatch-fallthrough",
+        {
+            "Dispatch.java": """class Dispatch {
+    static int pick(Object value) {
+        int n = 0;
+        switch (value) {
+            case String s:
+                n = s.length();
+                break;
+            case Number s:
+                n = s.intValue();
+            default:
+                n++;
+        }
+        return n;
+    }
+}
+"""
+        },
+        None,
+    )
+
+
 def extended(*, include_shared=True):
     yield from parity(include_shared=include_shared)
+    yield Case(
+        "pattern-dispatch-record",
+        {
+            "Dispatch.java": """class Dispatch {
+    static int pick(Object value) {
+        return switch (value) {
+            case Pair(int a, int b) -> a + b;
+            default -> 0;
+        };
+    }
+}
+record Pair(int x, int y) {}
+"""
+        },
+        None,
+    )
     yield lower_bound_case(
         "invariant",
         """

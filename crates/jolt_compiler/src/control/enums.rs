@@ -29,9 +29,7 @@
 //! the constant, even when its class body defines an anonymous subclass.
 use super::{Arm, Cases, LabelTest};
 use crate::{Node, Required, Result, body::Body, error, expression::Receiver, types::Ty};
-use jolt_classfile::{
-    BootstrapArg, Code, Condition, Constant, Field, Invoke, Kind, Label, Op, access,
-};
+use jolt_classfile::{Code, Field, Invoke, Label, Op, access};
 use jolt_java_syntax::Expression;
 use jolt_syntax::AstNode;
 use std::collections::HashMap;
@@ -145,22 +143,11 @@ impl<'s> Body<'s, '_, '_> {
         entries: &[Arm<'s>],
         default: Label,
         at: Node<'_>,
-    ) -> Result<()> {
+    ) {
         let variants = cases.tests.iter().filter_map(|(arm, test)| match test {
             LabelTest::Variant { name, .. } => Some((*name, entries[*arm].label)),
             _ => None,
         });
-        if let Some(null) = cases.null {
-            self.code.append(selector);
-            return self.nullable_dispatch(
-                "enumSwitch",
-                owner,
-                variants.map(|(name, label)| (BootstrapArg::String(name.into()), label)),
-                null,
-                default,
-                at,
-            );
-        }
         let direct = self.symbols.outer_cache.pruned
             || self.symbols.nest_host(&self.class.name) == self.symbols.nest_host(owner)
                 && self
@@ -200,7 +187,6 @@ impl<'s> Body<'s, '_, '_> {
                 default,
             );
         }
-        Ok(())
     }
 
     fn enum_qualifier(&mut self, expr: Expression<'s>) -> Result<String> {
@@ -223,32 +209,5 @@ impl<'s> Body<'s, '_, '_> {
             Receiver::Value(ty) => ty.class_name().map(str::to_owned).ok_or_else(invalid),
             _ => Err(invalid()),
         }
-    }
-
-    pub(super) fn test_variant(&mut self, slot: u16, owner: &str, name: &str, target: Label) {
-        // Match by declaring enum and name. Reading the static field here
-        // would initialize unrelated enums and fail on a deleted constant.
-        let miss = self.code.label();
-        self.code.load(Kind::Ref, slot);
-        self.code.instance_of(owner);
-        self.code.jump(Condition::Eq, miss);
-        self.code.load(Kind::Ref, slot);
-        self.code.checkcast("java/lang/Enum");
-        self.code.invoke(
-            Invoke::Virtual,
-            "java/lang/Enum",
-            "name",
-            "()Ljava/lang/String;",
-        );
-        self.code
-            .constant(Constant::Utf16(name.encode_utf16().collect()));
-        self.code.invoke(
-            Invoke::Virtual,
-            "java/lang/String",
-            "equals",
-            "(Ljava/lang/Object;)Z",
-        );
-        self.code.jump(Condition::Ne, target);
-        self.code.bind(miss);
     }
 }

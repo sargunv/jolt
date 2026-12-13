@@ -1,17 +1,43 @@
+/*
+ * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ */
+// Modified for Jolt on 2026-12-12. Rust port of OpenJDK javac 25.0.3.
+// See licenses/openjdk for source files and additional notices.
+
 //! Reference patterns in switches (JLS §§14.11, 14.30). Dispatch runs
 //! independently of the arm bodies so colon groups retain fall-through.
 use std::collections::{HashMap, HashSet};
 
-use jolt_classfile::{Condition, Invoke, Kind, Label, Op, access};
-use jolt_classpath::Constant;
+use jolt_classfile::{Bootstrap, BootstrapArg, Kind, Label, access};
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
 
 use super::{Arm, Cases, LabelTest};
 use crate::{
     Node, Required, Result,
-    body::{Body, PatternValue},
-    constants, error, feature, item,
+    body::{Body, verification_type},
+    error, feature, item,
     patterns::{Component, Restriction},
     symbols::Symbols,
     types::Ty,
@@ -19,24 +45,13 @@ use crate::{
 
 mod exhaustiveness;
 
-/// A binding is harmless in a group of trailing labels because
-/// they have no statements in which it could be used.
-fn label_group(arm: &Arm<'_>, at: Node<'_>) -> Result<(bool, bool)> {
-    let j::SwitchEntrySyntax::SwitchBlockStatementGroup(group) = arm.entry else {
-        return Ok((false, false));
-    };
-    let trailing = group
-        .statements()
-        .is_none_or(|s| s.elements().next().is_none());
-    let grouped = !trailing
-        && group
-            .labels()
-            .at(at)?
-            .elements()
-            .filter_map(item)
-            .nth(1)
-            .is_some();
-    Ok((trailing, grouped))
+/// A binding on a trailing label has no uses. `TransPatterns` skips its
+/// assignment when the preceding colon label can complete normally.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Binding {
+    Emit,
+    Trailing,
+    Forbidden,
 }
 
 /// Unguarded patterns indexed by array rank and erased class. Testing a
@@ -158,152 +173,341 @@ impl Coverage {
     }
 }
 
-impl<'s> Body<'s, '_, '_> {
-    pub(super) fn pattern_dispatch(
-        &mut self,
-        ty: &Ty,
-        mut cases: Cases<'s>,
-        entries: &mut [Arm<'s>],
+/// A switch bootstrap tests the primary type or constant. The selected
+/// arm then binds variables, tests record components and evaluates guards.
+pub(super) enum Check<'s> {
+    Constant(Option<String>, Node<'s>),
+    Pattern {
+        patterns: Vec<(j::Pattern<'s>, Ty)>,
+        guard: Option<j::Expression<'s>>,
+        next: i32,
+    },
+}
+
+impl Check<'_> {
+    pub(super) fn has_guard(&self) -> bool {
+        matches!(self, Self::Pattern { patterns, guard, .. } if guard.is_some() ||
+            patterns.iter().any(|(pattern, _)| matches!(pattern, j::Pattern::RecordPattern(_))))
+    }
+}
+
+pub(super) struct Dispatch<'a> {
+    selector: &'a Ty,
+    slot: u16,
+    index: u16,
+    top: Label,
+    coverage: Coverage,
+    retries: bool,
+}
+
+#[derive(Default)]
+struct Table {
+    arguments: Vec<BootstrapArg>,
+    keys: Vec<(i32, Label)>,
+    default: Option<Label>,
+}
+
+impl Table {
+    fn add(&mut self, value: BootstrapArg, label: Label, at: Node<'_>) -> Result<()> {
+        let index = self.next(at)?;
+        self.keys.push((index, label));
+        self.arguments.push(value);
+        Ok(())
+    }
+
+    fn next(&self, at: Node<'_>) -> Result<i32> {
+        i32::try_from(self.arguments.len()).map_err(|_| error(at, "too many switch labels"))
+    }
+
+    fn emit(
+        self,
+        code: &mut jolt_classfile::Code,
+        selector: &Ty,
+        enum_selector: bool,
         fallback: Label,
-        at: Node<'_>,
-    ) -> Result<()> {
-        // Preserve the selector even when a guard changes the source of
-        // the expression. A default or a total type pattern excludes null.
-        let slot = self.temp(ty, at)?;
-        self.code.store(Kind::Ref, slot);
-        self.code.load(Kind::Ref, slot);
-        if let Some(null) = cases.null.take() {
-            self.code.jump(Condition::Null, null);
+    ) {
+        let name = if enum_selector {
+            "enumSwitch"
         } else {
-            self.code.invoke(
-                Invoke::Static,
-                "java/util/Objects",
-                "requireNonNull",
-                "(Ljava/lang/Object;)Ljava/lang/Object;",
-            );
-            self.code.emit(Op::Pop);
+            "typeSwitch"
+        };
+        code.invoke_dynamic(
+            name,
+            &format!("({}I)I", selector.descriptor()),
+            Bootstrap {
+                owner: "java/lang/runtime/SwitchBootstraps".into(),
+                name: name.into(),
+                descriptor: concat!(
+                    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;",
+                    "Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;"
+                )
+                .into(),
+                arguments: self.arguments,
+            },
+        );
+        code.switch(self.keys, fallback);
+    }
+}
+
+impl<'s> Body<'s, '_, '_> {
+    /// TransPatterns.handleSwitch keeps the evaluated selector and the
+    /// next bootstrap argument in locals across guard failures.
+    pub(super) fn pattern_dispatch<'a>(
+        &mut self,
+        selector: &'a Ty,
+        cases: Cases<'s>,
+        entries: &mut [Arm<'s>],
+        at: Node<'_>,
+    ) -> Result<Dispatch<'a>> {
+        let mut table = Table {
+            default: cases.default,
+            ..Default::default()
+        };
+        if let Some(null) = cases.null {
+            table.keys.push((-1, null));
         }
-        let tests = std::mem::take(&mut cases.tests);
-        // The maps detect duplicate constants across the whole switch.
-        // Only the initial run can use one hash or integer dispatch.
-        for (_, test) in &tests {
+        // A switch can have integer or string constants, never both.
+        // The duplicate-checking maps preserve their source order.
+        let mut constants = cases
+            .names
+            .into_keys()
+            .map(BootstrapArg::Utf16)
+            .chain(cases.integers.into_keys().map(BootstrapArg::Int));
+        let count = entries.len();
+        for (i, test) in cases.tests {
+            let arm = &mut entries[i];
             match test {
-                LabelTest::Integer(value, _) => {
-                    cases.integers.swap_remove(value);
+                LabelTest::Pattern(case) => {
+                    self.collect_patterns(selector, case, arm, &mut table, i + 1 == count)?;
                 }
-                LabelTest::String(value, _) => {
-                    cases.names.swap_remove(value);
+                LabelTest::Constant(site) => {
+                    table.add(constants.next().at(site)?, arm.label, site)?;
+                    arm.checks.push(Check::Constant(None, site));
                 }
-                _ => (),
+                LabelTest::Variant { owner, name, at } => {
+                    let arg = if cases.enum_selector {
+                        BootstrapArg::String(name.into())
+                    } else {
+                        BootstrapArg::EnumDesc {
+                            owner: owner.clone(),
+                            name: name.into(),
+                        }
+                    };
+                    table.add(arg, arm.label, at)?;
+                    arm.checks.push(Check::Constant(Some(owner), at));
+                }
             }
         }
-        let default = cases.default.is_some();
         let mut coverage = Coverage::default();
-        for (owner, labels) in cases.enums.drain() {
+        for (owner, labels) in cases.enums {
             if labels.complete() {
                 coverage.enums.insert(owner);
             }
         }
-        if !cases.names.is_empty() || !cases.integers.is_empty() {
-            let next = self.code.label();
-            self.code.load(Kind::Ref, slot);
-            self.dispatch(ty, cases, next, at)?;
-            self.code.bind(next);
+
+        let slot = self.temp(selector, at)?;
+        let index = self.temp(&Ty::Int, at)?;
+        if cases.null.is_none() {
+            crate::inner::check_qualifier(&mut self.code, None);
         }
-        for (index, test) in tests {
-            let arm = &mut entries[index];
-            match test {
-                LabelTest::Pattern(case) => {
-                    self.pattern_label(ty, slot, case, arm, &mut coverage)?;
-                }
-                LabelTest::Integer(_, at) | LabelTest::String(_, at)
-                    if coverage.covers(self.symbols, ty, at)? =>
-                {
-                    return Err(error(at, "constant dominated by an earlier case"));
-                }
-                LabelTest::Integer(value, _) => {
-                    self.code.load(Kind::Ref, slot);
-                    ty.unbox(&mut self.code);
-                    self.code.constant(jolt_classfile::Constant::Int(value));
-                    self.code.jump(Condition::IntEq, arm.label);
-                }
-                LabelTest::String(value, _) => {
-                    self.code.load(Kind::Ref, slot);
-                    self.code.constant(jolt_classfile::Constant::Utf16(value));
-                    self.code.invoke(
-                        Invoke::Virtual,
-                        "java/lang/String",
-                        "equals",
-                        "(Ljava/lang/Object;)Z",
-                    );
-                    self.code.jump(Condition::Ne, arm.label);
-                }
-                LabelTest::Variant { owner, name, at } => {
-                    if coverage.covers(self.symbols, &Ty::Class(owner.clone()), at)? {
-                        return Err(error(at, "enum constant dominated by an earlier case"));
-                    }
-                    self.test_variant(slot, &owner, name, arm.label);
-                }
+        self.code.reference_local(
+            slot,
+            verification_type(selector).unwrap_or_else(|| "java/lang/Object".into()),
+        );
+        self.code.store(Kind::Ref, slot);
+        self.code.int(0);
+        self.code.store(Kind::Int, index);
+        let top = self.code.label();
+        self.code.bind(top);
+        self.code.entry_point();
+        self.code.load(Kind::Ref, slot);
+        self.code.load(Kind::Int, index);
+        let unmatched = table.default.is_none().then(|| self.code.label());
+        let fallback = table.default.or(unmatched).at(at)?;
+        table.emit(&mut self.code, selector, cases.enum_selector, fallback);
+        if let Some(label) = unmatched {
+            self.unmatched_switch(label);
+        }
+        Ok(Dispatch {
+            selector,
+            slot,
+            index,
+            top,
+            coverage,
+            retries: false,
+        })
+    }
+
+    fn collect_patterns(
+        &mut self,
+        selector: &Ty,
+        case: j::SwitchLabel<'s>,
+        arm: &mut Arm<'s>,
+        table: &mut Table,
+        last: bool,
+    ) -> Result<()> {
+        let at = case.syntax();
+        let guard = match case.guard() {
+            Some(j::SwitchGuardSyntax::Guard(g)) => Some(g.condition().at(at)?),
+            Some(_) => return Err(feature(at)),
+            None => None,
+        };
+        let first_key = table.keys.len();
+        let mut patterns = Vec::new();
+        let mut total = false;
+        for part in case.items().at(at)?.elements().filter_map(item) {
+            let j::SwitchLabelItem::CasePattern(p) = part else {
+                return Err(error(at, "mixed patterns and constants"));
+            };
+            let pattern = p.pattern().at(at)?;
+            let ty = self.switch_pattern_type(selector, pattern)?;
+            // TransPatterns.toLoadableConstant narrows a supertype label
+            // to the selector. The null type uses Object as its indy site.
+            let supertype = *selector != Ty::Null && self.symbols.assignable(selector, &ty, at)?;
+            let principal = if supertype { selector } else { &ty };
+            let name = verification_type(principal).at(at)?;
+            table.add(BootstrapArg::Class(name), arm.label, at)?;
+            total = matches!(pattern, j::Pattern::TypePattern(_))
+                && (supertype || *selector == Ty::Null);
+            patterns.push((pattern, ty));
+        }
+        // The last unconditional pattern supplies the default offset,
+        // but remains in the static bootstrap argument list.
+        if last
+            && total
+            && table.default.is_none()
+            && match guard {
+                None => true,
+                Some(expr) => self.constant_boolean(expr)? == Some(true),
             }
+        {
+            table.default = Some(arm.label);
+            table.keys.truncate(first_key);
         }
-        self.code.goto(fallback);
-        if coverage.covers(self.symbols, ty, at)? {
+        arm.checks.push(Check::Pattern {
+            patterns,
+            guard,
+            next: table.next(at)?,
+        });
+        Ok(())
+    }
+
+    pub(super) fn finish_dispatch(
+        &mut self,
+        mut plan: Dispatch<'_>,
+        default: bool,
+        at: Node<'_>,
+    ) -> Result<()> {
+        // Gen.handleSwitch resolves continues before the pending breaks.
+        if plan.retries {
+            self.code.resolve_pending();
+        }
+        if plan.coverage.covers(self.symbols, plan.selector, at)? {
             if default {
                 return Err(error(
                     at,
                     "unconditional pattern and default label in switch",
                 ));
             }
-        } else if !default && !coverage.exhaustive(self.symbols, ty, at)? {
+        } else if !default && !plan.coverage.exhaustive(self.symbols, plan.selector, at)? {
             return Err(error(at, "non-exhaustive switch"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn case_checks(
+        &mut self,
+        plan: &mut Dispatch<'_>,
+        arm: Arm<'s>,
+        falls: bool,
+    ) -> Result<()> {
+        let at = arm.entry.syntax();
+        let trailing = matches!(arm.entry, j::SwitchEntrySyntax::SwitchBlockStatementGroup(g)
+            if g.statements().is_none_or(|s| s.elements().next().is_none()));
+        let binding = match (falls, trailing) {
+            (false, _) => Binding::Emit,
+            (true, true) => Binding::Trailing,
+            (true, false) => Binding::Forbidden,
+        };
+        let base = self.locals.len();
+        for check in arm.checks {
+            match check {
+                Check::Constant(owner, site) => {
+                    let ty = owner.map(Ty::Class);
+                    if plan.coverage.covers(
+                        self.symbols,
+                        ty.as_ref().unwrap_or(plan.selector),
+                        site,
+                    )? {
+                        return Err(error(site, "constant dominated by an earlier case"));
+                    }
+                }
+                Check::Pattern {
+                    patterns,
+                    guard,
+                    next,
+                } => {
+                    self.pattern_label(plan, patterns, guard, next, binding, at)?;
+                    if arm.empty_label && !trailing && self.locals.len() != base {
+                        return Err(error(
+                            at,
+                            "cannot share a switch arm with a pattern binding",
+                        ));
+                    }
+                    if trailing {
+                        self.locals.truncate(base);
+                    }
+                }
+            }
         }
         Ok(())
     }
 
     fn pattern_label(
         &mut self,
-        selector: &Ty,
-        slot: u16,
-        case: j::SwitchLabel<'s>,
-        arm: &mut Arm<'s>,
-        coverage: &mut Coverage,
+        plan: &mut Dispatch<'_>,
+        patterns: Vec<(j::Pattern<'s>, Ty)>,
+        guard: Option<j::Expression<'s>>,
+        next_index: i32,
+        binding: Binding,
+        site: Node<'_>,
     ) -> Result<()> {
-        let at = case.syntax();
-        let (trailing, grouped) = label_group(arm, at)?;
-        let guard = match case.guard() {
-            Some(j::SwitchGuardSyntax::Guard(g)) => Some(g.condition().at(at)?),
-            Some(_) => return Err(feature(at)),
-            None => None,
-        };
+        let (first, primary) = patterns.first().at(site)?;
+        let at = first.syntax();
         let base = self.locals.len();
         let miss = self.code.label();
         let matched = self.code.label();
-        let mut items = case.items().at(at)?.elements().filter_map(item).peekable();
-        let mut first = true;
-        // A guard applies to the entire label. Its alternatives dominate
-        // later alternatives within that label, even when the guard can
-        // fail and leave the selector available to another label.
+        let skip = binding != Binding::Emit;
+        let retest = !skip
+            && patterns
+                .iter()
+                .skip(1)
+                .any(|(_, ty)| ty.erasure() != primary.erasure());
+        if retest {
+            self.line(at);
+        }
+        let mut failed_test = retest;
         let mut alternatives = Coverage::default();
+        let coverage = &mut plan.coverage;
         let mut comparisons = coverage.comparisons;
         let mut unconditional = guard.is_none();
-        while let Some(part) = items.next() {
-            let j::SwitchLabelItem::CasePattern(p) = part else {
-                return Err(error(at, "mixed patterns and constants"));
-            };
-            let more = items.peek().is_some();
+        let count = patterns.len();
+        for (i, (pattern, ty)) in patterns.into_iter().enumerate() {
+            let more = i + 1 < count;
             let next = if more { self.code.label() } else { miss };
-            let (ty, record) = match p.pattern().at(at)? {
-                j::Pattern::TypePattern(pattern) => (
-                    self.test_pattern(selector, &PatternValue::Slot(slot), pattern, next)?,
-                    None,
-                ),
-                j::Pattern::RecordPattern(pattern) => {
-                    let (ty, fields) = self.test_record(selector, slot, pattern, next)?;
-                    (ty, Some(fields))
+            let record = if skip && let j::Pattern::TypePattern(p) = pattern {
+                let id = self.class.unit.text(p.name().at(at)?);
+                self.local_modifiers(p.modifiers())?;
+                self.check_local_name(id, pattern.syntax())?;
+                if id != "_" && (count > 1 || binding == Binding::Forbidden) {
+                    return Err(error(at, "cannot fall through into a pattern binding"));
                 }
-                _ => return Err(feature(at)),
+                None
+            } else {
+                self.bind_switch_pattern(plan.selector, plan.slot, pattern, &ty, next, retest)?
             };
-            if (grouped || more || !first) && self.locals.len() != base {
+            failed_test |= record.is_some();
+            if count > 1 && self.locals.len() != base {
                 return Err(error(
                     at,
                     "cannot share a switch arm with a pattern binding",
@@ -314,49 +518,52 @@ impl<'s> Body<'s, '_, '_> {
                     self.symbols,
                     &ty,
                     record.as_deref(),
-                    p.syntax(),
+                    pattern.syntax(),
                     &mut comparisons,
                 )
             };
-            if dominated_by(coverage)? || !unconditional && !first && dominated_by(&alternatives)? {
-                return Err(error(p.syntax(), "pattern dominated by an earlier case"));
+            if dominated_by(coverage)? || !unconditional && i != 0 && dominated_by(&alternatives)? {
+                return Err(error(
+                    pattern.syntax(),
+                    "pattern dominated by an earlier case",
+                ));
             }
-            // Resolve a shared guard once, with the pattern in scope.
-            if first && let Some(expr) = guard {
-                unconditional = match constants::expression(self, expr)? {
-                    Some((Ty::Boolean, Constant::Integer(0))) => {
-                        return Err(error(expr.syntax(), "guard is always false"));
-                    }
-                    Some((Ty::Boolean, Constant::Integer(_))) => true,
-                    _ => false,
+            if i == 0
+                && let Some(expr) = guard
+            {
+                unconditional = match self.constant_boolean(expr)? {
+                    Some(false) => return Err(error(expr.syntax(), "guard is always false")),
+                    Some(true) => true,
+                    None => false,
                 };
             }
             if unconditional {
-                coverage.include(self.symbols, selector, ty, record, at)?;
+                coverage.include(self.symbols, plan.selector, ty, record, at)?;
             } else if more {
-                alternatives.include(self.symbols, selector, ty, record, at)?;
+                alternatives.include(self.symbols, plan.selector, ty, record, at)?;
             }
-            if more {
+            if more && !skip {
                 self.code.goto(matched);
                 self.code.bind(next);
             }
-            first = false;
         }
         coverage.comparisons = comparisons;
         self.code.bind(matched);
-        if let Some(expr) = guard {
-            self.guard_condition(expr, miss)?;
+        if !unconditional || failed_test {
+            let success = self.code.label();
+            if let Some(expr) = guard.filter(|_| !unconditional) {
+                self.guard_condition(expr, success)?;
+            } else {
+                self.code.goto(success);
+            }
+            self.code.bind(miss);
+            self.line(at);
+            self.code.int(next_index);
+            self.code.store(Kind::Int, plan.index);
+            self.code.loop_back(plan.top);
+            self.code.bind(success);
+            plan.retries = true;
         }
-        if grouped && self.locals.len() != base {
-            return Err(error(at, "cannot share a switch arm with a guard binding"));
-        }
-        if trailing {
-            self.locals.truncate(base);
-        } else {
-            arm.bindings = self.locals.split_off(base);
-        }
-        self.code.goto(arm.label);
-        self.code.bind(miss);
         Ok(())
     }
 }

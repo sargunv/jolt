@@ -253,6 +253,12 @@ pub enum BootstrapArg {
     Int(i32),
     Class(String),
     String(String),
+    /// A qualified enum label for a type switch. The owner is the
+    /// declaring enum's JVM internal name, even for a constant with a body.
+    EnumDesc {
+        owner: String,
+        name: String,
+    },
     /// A string constant whose Java code units can include lone surrogates.
     Utf16(Vec<u16>),
     GetField {

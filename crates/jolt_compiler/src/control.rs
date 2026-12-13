@@ -40,13 +40,13 @@ use exceptions::{Catch, Effects};
 use indexmap::IndexMap;
 use std::collections::HashMap;
 
-use jolt_classfile::{Bootstrap, BootstrapArg, Code, Condition, Constant, Invoke, Kind, Label, Op};
+use jolt_classfile::{Code, Condition, Constant, Invoke, Kind, Label, Op};
 use jolt_java_syntax as j;
 use jolt_syntax::AstNode;
 
 use crate::{
     Node, Required, Result,
-    body::{Assignment, Body, Liveness, Local},
+    body::{Assignment, Body, Liveness},
     constants, error,
     expression::Operand,
     feature, item,
@@ -82,13 +82,13 @@ pub(super) struct Target<'s> {
 struct Arm<'s> {
     entry: j::SwitchEntrySyntax<'s>,
     label: Label,
-    bindings: Vec<Local<'s>>,
+    empty_label: bool,
+    checks: Vec<patterns::Check<'s>>,
 }
 
 enum LabelTest<'s> {
     Pattern(j::SwitchLabel<'s>),
-    Integer(i32, Node<'s>),
-    String(Vec<u16>, Node<'s>),
+    Constant(Node<'s>),
     Variant {
         owner: String,
         name: &'s str,
@@ -111,10 +111,11 @@ struct Cases<'s> {
 impl Cases<'_> {
     fn requires_pattern_dispatch(&self) -> bool {
         self.enhanced
+            || self.null.is_some()
             || self
                 .tests
                 .iter()
-                .any(|(_, test)| !matches!(test, LabelTest::Variant { .. }))
+                .any(|(_, test)| matches!(test, LabelTest::Pattern(_)))
     }
 }
 
@@ -731,22 +732,20 @@ impl<'s> Body<'s, '_, '_> {
         let typed = cases.requires_pattern_dispatch();
         // Lower replaces enum and string switches with new trees that
         // have the position of the switch keyword and no closing position.
-        let replaced = !typed
-            && cases.null.is_none()
-            && (cases.enum_selector || selector_ty.class_name() == Some("java/lang/String"));
-        let exhaustive = expression || cases.null.is_some() || typed;
-        let unmatched = (exhaustive && cases.default.is_none()).then(|| self.code.label());
-        let default = cases.default.or(unmatched);
-        if typed {
+        let replaced =
+            !typed && (cases.enum_selector || selector_ty.class_name() == Some("java/lang/String"));
+        let default = cases.default;
+        let mut dispatch = if typed {
             self.code.append(selector_code);
-            self.pattern_dispatch(&selector_ty, cases, &mut entries, default.at(at)?, at)?;
+            Some(self.pattern_dispatch(&selector_ty, cases, &mut entries, at)?)
         } else {
+            let unmatched = (expression && default.is_none()).then(|| self.code.label());
             if unmatched.is_some()
                 && !(cases.enum_selector && cases.enums.values().all(enums::EnumLabels::complete))
             {
                 return Err(error(at, "non-exhaustive switch"));
             }
-            let fallback = default.unwrap_or(exit);
+            let fallback = default.or(unmatched).unwrap_or(exit);
             if cases.enum_selector {
                 self.enum_dispatch(
                     (selector_ty.class_name().at(at)?, selector_code),
@@ -754,15 +753,16 @@ impl<'s> Body<'s, '_, '_> {
                     &entries,
                     fallback,
                     at.parent().unwrap_or(at),
-                )?;
+                );
             } else {
                 self.code.append(selector_code);
                 self.dispatch(&selector_ty, cases, fallback, at)?;
             }
-        }
-        if let Some(label) = unmatched {
-            self.unmatched_switch(label);
-        }
+            if let Some(label) = unmatched {
+                self.unmatched_switch(label);
+            }
+            None
+        };
         if let Some(result) = result {
             self.control.expressions.push(SwitchValue {
                 cleanup_depth: self.control.cleanups.len(),
@@ -785,7 +785,10 @@ impl<'s> Body<'s, '_, '_> {
         let result_slot = self.next_slot;
         let selector_locals = result_slot > switch_slot;
         let empty = entries.is_empty();
-        let live = self.switch_entries(entries, expression, &before, exit)?;
+        let live = self.switch_entries(entries, expression, &before, exit, dispatch.as_mut())?;
+        if let Some(plan) = dispatch {
+            self.finish_dispatch(plan, default.is_some(), at)?;
+        }
         // Each case starts with the selector's state. Only variables with
         // open ranges in the last case can resolve a pending break here.
         let initialized = selector_locals
@@ -807,7 +810,7 @@ impl<'s> Body<'s, '_, '_> {
             }
             return Ok((Liveness::Alive, Some(ty)));
         }
-        let unmatched = default.is_none().then_some(before);
+        let unmatched = (!typed && default.is_none()).then_some(before);
         let completion = self.switch_exits(at, exit, live, unmatched, empty)?;
         self.end_scope_ranges(switch_slot, initialized);
         Ok((completion, None))
@@ -884,27 +887,33 @@ impl<'s> Body<'s, '_, '_> {
         }
         let mut arrow = None;
         for entry in block.entries().at(at)?.items() {
-            let label = self.code.label();
             let rule = matches!(entry, j::SwitchEntrySyntax::SwitchRule(_));
             if arrow.replace(rule).is_some_and(|prior| prior != rule) {
                 return Err(error(entry.syntax(), "mixed switch label styles"));
             }
-            let mut add =
-                |case| self.switch_label(case, label, entries.len(), selector, ty, &mut cases);
+            // Each colon label has its own dispatch target, even if its
+            // statements are shared with the next label.
+            let mut add = |case, empty_label| -> Result<()> {
+                let label = self.code.label();
+                self.switch_label(case, label, entries.len(), selector, ty, &mut cases)?;
+                entries.push(Arm {
+                    entry,
+                    label,
+                    empty_label,
+                    checks: Vec::new(),
+                });
+                Ok(())
+            };
             match entry {
-                j::SwitchEntrySyntax::SwitchRule(r) => add(r.label().at(at)?)?,
+                j::SwitchEntrySyntax::SwitchRule(r) => add(r.label().at(at)?, false)?,
                 j::SwitchEntrySyntax::SwitchBlockStatementGroup(g) => {
-                    for case in g.labels().at(at)?.elements().filter_map(item) {
-                        add(case)?;
+                    let mut labels = g.labels().at(at)?.elements().filter_map(item).peekable();
+                    while let Some(case) = labels.next() {
+                        add(case, labels.peek().is_some())?;
                     }
                 }
                 j::SwitchEntrySyntax::Bogus(_) => return Err(feature(at)),
             }
-            entries.push(Arm {
-                entry,
-                label,
-                bindings: Vec::new(),
-            });
         }
         Ok((entries, cases))
     }
@@ -977,7 +986,10 @@ impl<'s> Body<'s, '_, '_> {
             if cases.enum_selector || cases.enhanced {
                 self.switch_variant(expr, selector, cases, arm)?;
             } else {
-                self.switch_constant(expr, ty, cases, arm, label)?;
+                self.switch_constant(expr, ty, cases, label)?;
+                if selector.kind() == Kind::Ref {
+                    cases.tests.push((arm, LabelTest::Constant(expr.syntax())));
+                }
             }
         }
         Ok(())
@@ -988,7 +1000,6 @@ impl<'s> Body<'s, '_, '_> {
         expr: j::Expression<'s>,
         ty: &Ty,
         cases: &mut Cases<'s>,
-        arm: usize,
         label: Label,
     ) -> Result<()> {
         use jolt_classpath::Constant as C;
@@ -1010,9 +1021,6 @@ impl<'s> Body<'s, '_, '_> {
                     if !valid {
                         return Err(error(at, "case value outside selector range"));
                     }
-                    if !cases.tests.is_empty() {
-                        cases.tests.push((arm, LabelTest::Integer(n, at)));
-                    }
                     if cases.integers.insert(n, label).is_some() {
                         return Err(error(at, "duplicate case label"));
                     }
@@ -1021,9 +1029,6 @@ impl<'s> Body<'s, '_, '_> {
                 _ => return Err(error(at, "expected compatible case constant")),
             }
         };
-        if !cases.tests.is_empty() {
-            cases.tests.push((arm, LabelTest::String(key.clone(), at)));
-        }
         // Lower expands comma-separated labels and counts the default
         // arm when assigning each constant its position.
         let index = i32::try_from(cases.names.len() + usize::from(cases.default.is_some()))
@@ -1037,18 +1042,6 @@ impl<'s> Body<'s, '_, '_> {
     fn dispatch(&mut self, ty: &Ty, cases: Cases<'s>, default: Label, at: Node<'_>) -> Result<()> {
         if ty.class_name() == Some("java/lang/String") {
             let names = cases.names;
-            if let Some(null) = cases.null {
-                return self.nullable_dispatch(
-                    "typeSwitch",
-                    "java/lang/String",
-                    names
-                        .into_iter()
-                        .map(|(name, (_, label))| (BootstrapArg::Utf16(name), label)),
-                    null,
-                    default,
-                    at,
-                );
-            }
             if names.is_empty() && cases.default.is_none() {
                 crate::inner::check_qualifier(&mut self.code, None);
                 self.code.emit(Op::Pop);
@@ -1058,19 +1051,6 @@ impl<'s> Body<'s, '_, '_> {
             let position = self.temp(&Ty::Int, at)?;
             string_dispatch(&mut self.code, selector, position, names, default);
             return Ok(());
-        }
-        if let Some(null) = cases.null {
-            return self.nullable_dispatch(
-                "typeSwitch",
-                ty.class_name().at(at)?,
-                cases
-                    .integers
-                    .into_iter()
-                    .map(|(key, label)| (BootstrapArg::Int(key), label)),
-                null,
-                default,
-                at,
-            );
         }
         ty.unbox(&mut self.code);
         if cases.integers.is_empty() && cases.default.is_none() {
@@ -1082,47 +1062,33 @@ impl<'s> Body<'s, '_, '_> {
         Ok(())
     }
 
-    /// `TransPatterns` translates null-aware switches before Lower.
-    /// The bootstrap returns -1 for null and a zero-based label index otherwise.
-    fn nullable_dispatch(
-        &mut self,
-        bootstrap: &str,
-        owner: &str,
-        variants: impl Iterator<Item = (BootstrapArg, Label)>,
-        null: Label,
-        default: Label,
-        at: Node<'_>,
-    ) -> Result<()> {
-        let selector = self.temp(&Ty::Class(owner.into()), at)?;
-        let restart = self.temp(&Ty::Int, at)?;
-        self.code.store(Kind::Ref, selector);
-        self.code.int(0);
-        self.code.store(Kind::Int, restart);
+    fn enter_case(&mut self, arm: &Arm<'_>, before: &[Assignment], falls: bool) -> Option<Label> {
+        // Fall-through enters the statements directly. Only the
+        // dispatch edge evaluates pattern components and guards.
+        let skip = (falls && arm.checks.iter().any(patterns::Check::has_guard)).then(|| {
+            let target = self.code.label();
+            self.code.goto(target);
+            target
+        });
+        // Code.entryPoint fixes the case offset before its statements
+        // are generated. Even an empty case separates adjacent breaks.
         self.code.entry_point();
-        self.code.load(Kind::Ref, selector);
-        self.code.load(Kind::Int, restart);
-        let mut keys = vec![(-1, null)];
-        let mut arguments = Vec::new();
-        for (index, (name, label)) in (0..).zip(variants) {
-            keys.push((index, label));
-            arguments.push(name);
+        self.code.resolve_pending();
+        self.code.bind(arm.label);
+        if falls {
+            self.merge(before);
+        } else {
+            self.restore(before);
         }
-        self.code.invoke_dynamic(
-            bootstrap,
-            &format!("(L{owner};I)I"),
-            Bootstrap {
-                owner: "java/lang/runtime/SwitchBootstraps".into(),
-                name: bootstrap.into(),
-                descriptor: concat!(
-                    "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;",
-                    "Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;"
-                )
-                .into(),
-                arguments,
-            },
-        );
-        self.code.switch(keys, default);
-        Ok(())
+        let local_count = before.len() - self.finals.assigned.len();
+        for local in &mut self.locals[local_count..] {
+            if falls {
+                local.assigned.merge(Assignment::Never);
+            } else {
+                local.assigned = Assignment::Never;
+            }
+        }
+        skip
     }
 
     fn switch_entries(
@@ -1131,47 +1097,30 @@ impl<'s> Body<'s, '_, '_> {
         expression: bool,
         before: &[Assignment],
         exit: Label,
+        mut dispatch: Option<&mut patterns::Dispatch<'_>>,
     ) -> Result<Liveness> {
         let mut live = Liveness::Dead;
-        for Arm {
-            entry,
-            label,
-            bindings,
-        } in entries
-        {
+        for arm in entries {
+            let entry = arm.entry;
             let at = entry.syntax();
-            // Code.entryPoint fixes the case offset before its statements
-            // are generated. Even an empty case separates adjacent breaks.
-            self.code.entry_point();
-            self.code.resolve_pending();
-            self.code.bind(label);
+            let empty_label = arm.empty_label;
             let falls = live.completes();
-            if falls && !bindings.is_empty() {
+            let skip = self.enter_case(&arm, before, falls);
+            let start = self.locals.len();
+            if let Some(plan) = &mut dispatch {
+                self.case_checks(plan, arm, falls && skip.is_none())?;
+            }
+            let end = self.locals.len();
+            if falls && start != end {
                 return Err(error(at, "cannot fall through into a pattern binding"));
             }
-            if falls {
-                self.merge(before);
-            } else {
-                self.restore(before);
+            if let Some(target) = skip {
+                self.code.bind(target);
             }
-            let local_count = before.len() - self.finals.assigned.len();
-            for local in &mut self.locals[local_count..] {
-                if falls {
-                    local.assigned.merge(Assignment::Never);
-                } else {
-                    local.assigned = Assignment::Never;
-                }
+            if empty_label {
+                live = Liveness::Alive;
+                continue;
             }
-            let start = self.locals.len();
-            let end = start + bindings.len();
-            if !bindings.is_empty()
-                && self.locals[local_count..]
-                    .iter()
-                    .any(|local| bindings.iter().any(|b| local.name == b.name))
-            {
-                return Err(error(at, "pattern redeclares a switch local"));
-            }
-            self.locals.extend(bindings);
             match entry {
                 j::SwitchEntrySyntax::SwitchBlockStatementGroup(g) => {
                     live = Liveness::Alive;

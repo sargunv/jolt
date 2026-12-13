@@ -678,10 +678,24 @@ release their temporary bindings when the result is on the stack.
 
 In an assignment, each arm of a switch expression receives the target type, so
 it can yield a lambda or a method reference. A standalone switch expression
-computes a common result type from its arms. Constants before the first pattern
-can share an integer or hash dispatch. Constants after a guarded pattern must
-wait for the guard to fail. Enum labels identify the declaring enum and the
-constant name, including through a sealed interface.
+computes a common result type from its arms.
+
+For a switch with reference patterns or a `case null` label, the compiler saves
+the selector and a restart index in local variables. It checks the selector for
+null unless the switch handles null. An `invokedynamic` call links to
+`SwitchBootstraps.enumSwitch` for an enum selector and
+`SwitchBootstraps.typeSwitch` otherwise. Its bootstrap arguments list the
+primary types and constants in source order. An enum label uses the constant's
+name for an enum selector. Through an interface or `Object`, it uses an
+`EnumDesc` dynamic constant that identifies both the enum and the constant.
+
+The call returns −1 for null or the index of a matching argument. An integer
+switch directs control to the selected label. There the compiler binds pattern
+variables, tests record components and evaluates the guard. If a test fails,
+dispatch resumes at the index after the label's last alternative. The selector
+is evaluated only once. A final unconditional type pattern supplies the default
+branch and keeps its bootstrap argument. Falling through from another case
+enters the statements without repeating the label tests.
 
 For an ordinary string switch, `Lower` saves the selector and initializes a
 label index to −1. The first switch groups labels by the Java hash of their
@@ -697,11 +711,7 @@ The synthetic class initializes one entry per referenced constant and catches
 `NoSuchFieldError` at each store. Reordering or removing constants therefore
 preserves the meaning of the other labels in a previously compiled client. New
 constants select the default branch. In an exhaustive switch without a source
-default, the compiler generates a branch that throws `MatchException`. An enum
-switch with `case null` and no patterns uses `SwitchBootstraps.enumSwitch`. For
-strings and boxed integral values, the corresponding bootstrap is
-`SwitchBootstraps.typeSwitch`. Both return −1 for a null selector and a
-zero-based index for a matching constant.
+default, the compiler generates a branch that throws `MatchException`.
 
 For record patterns, Jolt infers component types from the selector. It checks
 dominance against individual unguarded patterns. To check exhaustiveness, it

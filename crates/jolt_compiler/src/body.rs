@@ -593,7 +593,7 @@ impl<'s, 'b, 'p> Body<'s, 'b, 'p> {
         self.bind_local(name, ty, is_final, assigned, at)
     }
 
-    fn check_local_name(&self, name: &str, at: Node<'_>) -> Result<()> {
+    pub(super) fn check_local_name(&self, name: &str, at: Node<'_>) -> Result<()> {
         // Lambdas share the enclosing method's local namespace (§6.4).
         // This includes unused variables with no runtime capture. Entering
         // a class body starts a new chain, even inside a lambda.
@@ -2605,18 +2605,6 @@ impl<'s> Body<'s, '_, '_> {
         Ok((value.ty, PatternValue::Stack(value.erased.map(|e| e.ty))))
     }
 
-    fn pattern_slot(&mut self, value: &PatternValue, source: &Ty, at: Node<'_>) -> Result<u16> {
-        if let PatternValue::Slot(slot) = value {
-            return Ok(*slot);
-        }
-        if let PatternValue::Captured(i) = value {
-            self.read_capture(*i, at)?;
-        }
-        let slot = self.temp(source, at)?;
-        self.code.store(Kind::Ref, slot);
-        Ok(slot)
-    }
-
     fn pattern(
         &mut self,
         test: j::InstanceofExpression<'s>,
@@ -2657,81 +2645,20 @@ impl<'s> Body<'s, '_, '_> {
         })
     }
 
-    /// A failed test branches with the original locals. On success the
-    /// typed binding is available to the guard and the matching branch.
-    pub(super) fn test_pattern(
+    pub(super) fn guard_condition(
         &mut self,
-        source: &Ty,
-        value: &PatternValue,
-        pattern: j::TypePattern<'s>,
-        miss: Label,
-    ) -> Result<Ty> {
-        let at = pattern.syntax();
-        let syntax = j::Type::cast(pattern.r#type().at(at)?.syntax()).at(at)?;
-        let ty = self
-            .symbols
-            .ty(self.class.unit, syntax)?
-            .array(dimensions(pattern.dimensions()), at)?;
-        let name =
-            verification_type(&ty).ok_or_else(|| unsupported(at, "primitive type pattern"))?;
-        self.check_type_test(source, &ty, at)?;
-        // BasicBindingContext hoists the binding outside the temporary
-        // for the operand. The store still runs only on the matching edge.
-        let id = self.class.unit.text(pattern.name().at(at)?);
-        let is_final = self.local_modifiers(pattern.modifiers())?;
-        let binding = (id != "_")
-            .then(|| self.declare(id, ty.clone(), is_final, true, at))
-            .transpose()?;
-        let temp = if let PatternValue::Captured(i) = value {
-            self.read_capture(*i, at)?;
-            None
-        } else {
-            let slot = self.pattern_slot(value, source, at)?;
-            self.code.load(Kind::Ref, slot);
-            Some(slot)
-        };
-        self.code.instance_of(&name);
-        self.code.jump(Condition::Eq, miss);
-        if let Some(slot) = binding {
-            // TransPatterns.visitBindingPattern emits the assignment as
-            // an expression statement at the start of the pattern.
-            if at
-                .parent()
-                .and_then(j::InstanceofExpression::cast)
-                .is_some()
-            {
-                self.line(at);
-            }
-            if let PatternValue::Captured(i) = value {
-                self.load_capture(*i, at)?;
-            } else {
-                self.code.load(Kind::Ref, temp.at(at)?);
-            }
-            // TransPatterns.convert compares erased types. A generic call
-            // returning String at the source can still require checkcast.
-            let erased = match value {
-                PatternValue::Stack(Some(t)) => std::borrow::Cow::Borrowed(t),
-                _ => source.erasure(),
-            };
-            if !self.symbols.assignable(&erased, &ty.erasure(), at)? {
-                self.code.checkcast(&name);
-            }
-            self.code.store(Kind::Ref, slot);
-        }
-        // Gen.genCond closes the operand's let-expression on both edges.
-        if matches!(value, PatternValue::Stack(_)) {
-            self.end_scopes(temp.at(at)?);
-        }
-        Ok(ty)
-    }
-
-    pub(super) fn guard_condition(&mut self, expr: j::Expression<'s>, miss: Label) -> Result<()> {
+        expr: j::Expression<'s>,
+        matched: Label,
+    ) -> Result<()> {
         // Slots allocated before the guard include the case pattern, but
         // exclude bindings introduced inside the guard itself (§6.5.6.1).
         let outer = self.guard_start.replace(self.next_slot);
-        let result = self.condition(expr, false, miss);
+        let start = self.locals.len();
+        let result = self.condition(expr, true, matched);
         self.guard_start = outer;
-        result.map(drop)
+        self.locals.truncate(start);
+        self.follow(result?);
+        Ok(())
     }
 }
 

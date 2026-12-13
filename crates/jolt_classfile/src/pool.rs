@@ -45,7 +45,7 @@ pub(super) struct Pool {
     pending: Vec<Item>,
     slots: usize,
     bytes: Vec<u8>,
-    overflow: bool,
+    overflow: Option<&'static str>,
     bootstraps: Vec<BootstrapKey>,
     deferred_methods: Vec<Item>,
     bootstrap_indices: HashTable<u16>,
@@ -87,7 +87,9 @@ enum Item {
     Member(Member),
     Handle(u8, Member),
     NameAndType(Name, Name),
-    Dynamic(u16, Name, Name),
+    InvokeDynamic(u16, Name, Name),
+    // A ClassDesc for the binary name, or an EnumDesc for its constant.
+    Descriptor(Name, Option<Name>),
     Bits32(u8, [u8; 4]),
     Bits64(u8, [u8; 8]),
 }
@@ -111,7 +113,7 @@ impl Pool {
             pending: Vec::with_capacity(7),
             slots: 0,
             bytes: Vec::with_capacity(256),
-            overflow: false,
+            overflow: None,
             bootstraps: Vec::new(),
             deferred_methods: Vec::new(),
             bootstrap_indices: HashTable::new(),
@@ -147,7 +149,7 @@ impl Pool {
 
     fn encoded(&mut self, text: &[u8]) -> Name {
         let Ok(length) = u16::try_from(text.len()) else {
-            self.overflow = true;
+            self.overflow = Some("UTF-8 constant exceeds 65535 bytes");
             return self.encoded(&[]);
         };
         let hasher = self.items.hasher();
@@ -238,8 +240,15 @@ impl Pool {
                 self.reference(Item::Utf8(name));
                 self.reference(Item::Utf8(descriptor));
             }
-            Item::Dynamic(bootstrap, name, descriptor) => {
+            Item::InvokeDynamic(bootstrap, name, descriptor) => {
                 self.bytes.push(18);
+                u2(&mut self.bytes, bootstrap);
+                self.reference(Item::NameAndType(name, descriptor));
+            }
+            Item::Descriptor(owner, constant) => {
+                let (bootstrap, descriptor) = self.descriptor_bootstrap(owner, constant);
+                let name = self.spelling("invoke");
+                self.bytes.push(17);
                 u2(&mut self.bytes, bootstrap);
                 self.reference(Item::NameAndType(name, descriptor));
             }
@@ -383,6 +392,10 @@ impl Pool {
             BootstrapArg::Int(value) => Item::Bits32(3, value.to_be_bytes()),
             BootstrapArg::Class(name) => Item::Named(7, self.name(name)),
             BootstrapArg::String(text) => Item::Named(8, self.spelling(text)),
+            BootstrapArg::EnumDesc { owner, name } => Item::Descriptor(
+                self.spelling(&owner.replace('/', ".")),
+                Some(self.spelling(name)),
+            ),
             BootstrapArg::Utf16(units) => Item::Named(8, self.modified(units.iter().copied())),
             BootstrapArg::GetField {
                 owner,
@@ -413,23 +426,76 @@ impl Pool {
                 .map(|a| self.bootstrap_argument(a))
                 .collect::<Result<_>>()?,
         };
+        let index = self.bootstrap_index(key);
+        let name = self.spelling(name);
+        let descriptor = self.name(descriptor);
+        Ok(self.intern(Item::InvokeDynamic(index, name, descriptor)))
+    }
+
+    /// `TransPatterns.createEnumDesc` wraps EnumDesc.of(ClassDesc.of(owner),
+    /// constant) in two calls to ConstantBootstraps.invoke. The class
+    /// descriptor is itself a loadable constant shared by all its labels.
+    fn descriptor_bootstrap(&mut self, owner: Name, constant: Option<Name>) -> (u16, Name) {
+        let (descriptor, arguments) = if let Some(constant) = constant {
+            let factory = self.member_key(
+                10,
+                "java/lang/Enum$EnumDesc",
+                "of",
+                "(Ljava/lang/constant/ClassDesc;Ljava/lang/String;)Ljava/lang/Enum$EnumDesc;",
+            );
+            (
+                "Ljava/lang/Enum$EnumDesc;",
+                vec![
+                    Item::Handle(6, factory),
+                    Item::Descriptor(owner, None),
+                    Item::Named(8, constant),
+                ],
+            )
+        } else {
+            let factory = self.member_key(
+                11,
+                "java/lang/constant/ClassDesc",
+                "of",
+                "(Ljava/lang/String;)Ljava/lang/constant/ClassDesc;",
+            );
+            (
+                "Ljava/lang/constant/ClassDesc;",
+                vec![Item::Handle(6, factory), Item::Named(8, owner)],
+            )
+        };
+        let method = self.member_key(
+            10,
+            "java/lang/invoke/ConstantBootstraps",
+            "invoke",
+            concat!(
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;",
+                "Ljava/lang/Class;Ljava/lang/invoke/MethodHandle;[Ljava/lang/Object;)",
+                "Ljava/lang/Object;"
+            ),
+        );
+        let index = self.bootstrap_index(BootstrapKey { method, arguments });
+        (index, self.name(descriptor))
+    }
+
+    fn bootstrap_index(&mut self, key: BootstrapKey) -> u16 {
         let hasher = self.items.hasher();
-        let index = match self.bootstrap_indices.entry(
+        match self.bootstrap_indices.entry(
             hasher.hash_one(&key),
             |id| self.bootstraps[usize::from(*id)] == key,
             |id| hasher.hash_one(&self.bootstraps[usize::from(*id)]),
         ) {
             hash_table::Entry::Occupied(entry) => *entry.get(),
             hash_table::Entry::Vacant(entry) => {
-                let id = count(self.bootstraps.len() + 1, "too many bootstrap methods")? - 1;
+                let Ok(len) = u16::try_from(self.bootstraps.len() + 1) else {
+                    self.overflow = Some("too many bootstrap methods");
+                    return 0;
+                };
+                let id = len - 1;
                 self.bootstraps.push(key);
                 entry.insert(id);
                 id
             }
-        };
-        let name = self.spelling(name);
-        let descriptor = self.name(descriptor);
-        Ok(self.intern(Item::Dynamic(index, name, descriptor)))
+        }
     }
 
     pub(super) fn take_bootstraps(&mut self) -> Vec<u16> {
@@ -437,20 +503,28 @@ impl Pool {
             return Vec::new();
         }
         // ClassWriter.writeBootstrapMethods first enters every static
-        // argument, then writes the bootstrap handles in encounter order.
+        // argument. A dynamic argument can append another bootstrap to
+        // this queue. Visit each exactly once before writing any handles.
         self.utf8("BootstrapMethods");
-        let methods = std::mem::take(&mut self.bootstraps);
-        self.bootstrap_indices.clear();
-        let size = 1 + methods
+        let size = 1 + self
+            .bootstraps
             .iter()
             .map(|key| 2 + key.arguments.len())
             .sum::<usize>();
         let mut words = Vec::with_capacity(size);
-        words.push(u16::try_from(methods.len()).unwrap_or_default());
-        for key in &methods {
-            words.extend([0, u16::try_from(key.arguments.len()).unwrap_or_default()]);
-            words.extend(key.arguments.iter().map(|&arg| self.intern(arg)));
+        words.push(0);
+        let mut index = 0;
+        while index < self.bootstraps.len() {
+            let len = self.bootstraps[index].arguments.len();
+            words.extend([0, u16::try_from(len).unwrap_or_default()]);
+            for i in 0..len {
+                words.push(self.intern(self.bootstraps[index].arguments[i]));
+            }
+            index += 1;
         }
+        let methods = std::mem::take(&mut self.bootstraps);
+        self.bootstrap_indices.clear();
+        words[0] = u16::try_from(methods.len()).unwrap_or_default();
         let mut offset = 1;
         for key in methods {
             words[offset] = self.intern(Item::Handle(6, key.method));
@@ -464,8 +538,8 @@ impl Pool {
     }
 
     pub(super) fn write(self, out: &mut Vec<u8>) -> Result<()> {
-        if self.overflow {
-            return Err(crate::Error::limit("UTF-8 constant exceeds 65535 bytes"));
+        if let Some(reason) = self.overflow {
+            return Err(crate::Error::limit(reason));
         }
         u2(
             out,
