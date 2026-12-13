@@ -10,33 +10,84 @@ verification and execution are independent checks.
 
 These are separate, overlapping selections. The generated inputs use seed 2501
 and 512 methods per family. All rows used the same native debug build on macOS
-arm64. No reference changed between repeats. There were no extra output paths or
-harness failures.
+arm64. The OpenJDK selections reuse verified pairs of javac builds via
+`--reference`. No reference changed between repeats. There were no extra output
+paths or harness failures.
 
 | Selection                          | Exact cases | Javac classes | Identical | Changed | Missing |
 | ---------------------------------- | ----------: | ------------: | --------: | ------: | ------: |
-| Default parity                     |     203/203 |           679 |       679 |       0 |       0 |
-| Extended parity                    |     183/188 |           290 |       286 |       4 |       0 |
+| Default parity                     |     235/235 |           706 |       706 |       0 |       0 |
+| Extended parity                    |     215/216 |           312 |       311 |       1 |       0 |
 | Core                               |       20/20 |           395 |       395 |       0 |       0 |
-| Local `flow-cleanup-*`             |         3/6 |             7 |         5 |       2 |       0 |
+| Local `flow-cleanup-*`             |         4/6 |             7 |         5 |       2 |       0 |
+| OpenJDK compile actions            |   647/1,517 |         2,231 |     2,171 |      56 |       4 |
+| OpenJDK main actions, compile only |     385/508 |         1,701 |     1,583 |     118 |       0 |
 | OpenJDK multi-file compile actions |       17/30 |            80 |        80 |       0 |       0 |
-| All library builds                 |       21/46 |         8,638 |     8,333 |     305 |       0 |
+| All library builds                 |       22/46 |         8,638 |     8,362 |     276 |       0 |
 | SLF4J API 2.0.17, 47 sources       |         1/1 |            53 |        53 |       0 |       0 |
-| Guava 33.4.8-jre, 615 sources      |         0/1 |         1,914 |     1,882 |      32 |       0 |
-| Spring combined, 1,325 sources     |         0/1 |         1,758 |     1,648 |     110 |       0 |
+| Guava 33.4.8-jre, 615 sources      |         0/1 |         1,914 |     1,886 |      28 |       0 |
+| Spring combined, 1,325 sources     |         0/1 |         1,758 |     1,657 |     101 |       0 |
 | Library clients                    |       33/33 |            62 |        62 |       0 |       0 |
 
 The library suite includes six Spring modules individually and together in
-`spring-combined`. Counting only the 45 individual builds gives 6,685 identical
+`spring-combined`. Counting only the 45 individual builds gives 6,705 identical
 classfiles out of 6,880. All 46 builds agree on acceptance, output paths and
-diagnostic streams, including 100 warnings and 34 notes. The remaining 25 builds
+diagnostic streams, including 100 warnings and 34 notes. The remaining 24 builds
 differ only in classfile contents.
 
-The default selection includes all of core and 36 rejected programs. The
-diagnostic streams match on 158 displayed errors, 67 warnings and 40 notes. One
+The default selection includes all of core and 52 rejected programs. The
+diagnostic streams match on 245 displayed errors, 67 warnings and 40 notes. One
 program triggers 103 errors and checks javac's summary at the display limit. CI
 also runs the independent semantic oracle. Neither selection establishes Java
 language conformance. The compiler checkpoint for comparison is `38f7f50c`.
+
+## Isolated OpenJDK results
+
+The selectors use the 5,554 Java files at tag `jdk-25+36`. Each selects test
+descriptions, some of which use other paths as sources. Each report records the
+excluded paths and reasons. The runner compares every selected action with the
+pinned javac, including actions where javac in isolation disagrees with the
+upstream expectation. The `main` row measures compilation only.
+
+| Selection  | Excluded paths | Isolated disagreements | Exact javac successes | Exact javac rejections |
+| ---------- | -------------: | ---------------------: | --------------------: | ---------------------: |
+| Compile    |          4,037 |                     25 |               568/625 |                 79/892 |
+| Main       |          5,046 |                     25 |               384/483 |                   1/25 |
+| Multi-file |          5,524 |                      0 |                 16/16 |                   1/14 |
+
+All three selections agree on acceptance. Of the 57 nonmatching successful
+compile actions, 54 have classfile differences and three have different warnings
+or notes. Of the 813 nonmatching rejections, 679 have no decoded Jolt error. The
+first decoded error differs in key for 57, in position for 29 and in arguments
+for 16. The other 32 have matching first errors and differences elsewhere in
+stderr. Four rejections also lack a classfile.
+
+One source of different errors is the scope of switch labels. `T4704365.java`
+uses a constant from an earlier switch arm in a later case label. Jolt checks
+the labels before entering the preceding arm's declarations. It reports a
+missing constant where javac reports a variable that might not have been
+initialized.
+
+The compile selection has 181 distinct first error keys. The largest groups of
+mismatches involve conversion and overload resolution. Each row groups
+rejections by javac's first key, even if the compilers disagree on that key.
+
+| First javac error                    | Rejections | Exact cases | No decoded Jolt error | Multiple javac errors |
+| ------------------------------------ | ---------: | ----------: | --------------------: | --------------------: |
+| `compiler.err.prob.found.req`        |        105 |           8 |                    68 |                    44 |
+| `compiler.err.ref.ambiguous`         |         56 |           0 |                    56 |                    20 |
+| `compiler.err.cant.apply.symbol`     |         48 |           0 |                    43 |                    17 |
+| `compiler.err.cant.resolve.location` |         50 |          13 |                    14 |                    33 |
+
+In 50 of the 56 ambiguous references Jolt diagnoses an ambiguous call. The
+resolver discards the two competing declarations when it constructs the error.
+Javac's `Resolve.AmbiguityError` retains the ordered symbols, so the diagnostic
+can identify each declaration, signature and owner. The other six references
+involve fields, imports, a member type and a lambda.
+
+In the main selection, the 99 nonmatching successful builds differ only in
+classfile contents. All 25 isolated rejections in that selection correspond to
+tests that expect to compile in their upstream environment.
 
 ## Independent checks
 
@@ -46,13 +97,14 @@ verification, API comparison and source order checks. All 33 library clients and
 the module-path checks pass with both compilers in each producer and consumer
 role. The platform check agrees on 992 accessible and 959 inaccessible inputs.
 
-The [OpenJDK compile sweep](langtools.md) selects 1,517 of 5,554 paths and
-excludes 25 more actions whose isolated javac results differ from the upstream
-expectations. All 1,492 acceptance decisions agree. All 625 positive programs
-pass verification and API comparison. Of 867 negative programs, 844 match on
-rejection, diagnostic file and line, and class paths. There are 19 diagnostic
-location differences. Four programs leave different class paths because the
-shared parser rejects constructs that javac checks during attribution.
+The [OpenJDK compile sweep](langtools.md) selects 1,517 of 5,554 paths. It
+excludes the 25 selected actions whose isolated javac results differ from the
+upstream expectations. All 1,492 acceptance decisions agree. All 625 positive
+programs pass verification and API comparison. Of 867 negative programs, 844
+match on rejection, diagnostic file and line, and class paths. There are 19
+diagnostic location differences. Four programs leave different class paths
+because the shared parser rejects constructs that javac checks during
+attribution.
 
 The [OpenJDK execution suite](langtools-runtime.md) passes all 151 reviewed
 programs. It excludes 5,403 paths, including helpers and programs outside the
@@ -60,41 +112,20 @@ reviewed set. These counts measure behavior separately from byte equality.
 
 ## What the differences mean
 
-- In `multiple-operands`, Jolt reports only the first unresolved name. This
-  accounts for the extended suite's one diagnostic mismatch.
-- In `annotation-invocation-cast`, javac records the position of the call and
-  then updates it when emitting a synthetic `checkcast` at the same source
-  position. Jolt keeps the initial offset. Both compilers agree when the result
-  goes to `Object` and the cast is unnecessary.
-- In `annotation-nested-locals`, javac records the annotations in declaration
-  order. Jolt records them as each scope closes, placing the inner local first.
-  The slot numbers and ranges agree.
-- In `lambda-ordinal-constructor`, a constructor precedes an instance field
-  initializer. Both contain lambdas. Javac numbers them in declaration order.
-  Jolt assigns the field's lambda a number when generating the constructor's
-  initializers, ahead of the lambda in the constructor body. The other extended
-  class difference is `pattern-constant-local` below.
+- The extended selection's only mismatch is `pattern-constant-local`, described
+  below under javac and the Java specification.
 - All six `flow-cleanup-*` cases agree on acceptance and observable behavior.
   The generated matrix executes 216 nesting combinations on five inputs each.
   Some methods use a different temporary slot count and different jump targets.
   The protected switch in `flow-cleanup-pending-locals` has wide jumps and extra
-  handler code. The unassigned-local diagnostic points to the same position but
-  lacks javac's key.
-- The multi-file selector uses 30 descriptions from 5,554 Java files at OpenJDK
-  tag `jdk-25+36`. It excludes 5,524 paths as descriptions. Some are sources
-  named by selected actions. The report records the reason for each path. All 30
-  acceptance decisions and output paths agree. Thirteen rejected batches have
-  different diagnostic streams. All 80 generated class files match.
+  handler code.
 - The 33 clients use javac-built libraries. Their class paths, bytes and
   diagnostics all match. This selection measures client compilation separately
   from the libraries' own output.
 - SLF4J API matches on all files and all nine warnings. Guava's 46 warnings and
   four notes match. All 13 Guava and 11 Spring switch mapping classes match
   javac. Guava's `Converter.FunctionBasedConverter.hashCode` uses two constant
-  pool entries for the same interface method in javac and one in Jolt. Guava's
-  `AbstractNavigableMap.firstEntry` illustrates the same difference as
-  `annotation-invocation-cast`. Javac places the `@Nullable` annotation at the
-  `checkcast` at bytecode offset 8. Jolt places it at offset 0.
+  pool entries for the same interface method in javac and one in Jolt.
 
 ## Locating library differences
 
@@ -105,36 +136,39 @@ instruction length also changes subsequent line table offsets.
 
 | First reported clue                          | Classes |
 | -------------------------------------------- | ------: |
-| Line table offset or line number             |      46 |
-| Instruction opcode, type or member reference |      33 |
-| Method signature or order                    |      10 |
-| Local slot count                             |      15 |
-| Type annotation in method code               |       7 |
-| Branch target                                |       5 |
+| Line table offset or line number             |      47 |
+| Instruction opcode, type or member reference |      22 |
+| Method signature or order                    |       5 |
+| Local slot count                             |      16 |
+| Type annotation in method code               |       0 |
+| Branch target                                |       6 |
 | Other byte difference in method code         |      45 |
 | Other classfile difference                   |      34 |
 
-Six hints about method signatures or order involve a synthetic lambda method.
-Four involve a synthetic accessor for a protected member. For example, javac
-uses `access$000` in SnakeYAML's `EnvScalarConstructor` and Jolt uses
-`access$0`.
+All five method signature hints involve a synthetic lambda method. For example,
+in Guava's `Comparators.least`, javac uses `TopKSelector` as the result type of
+the supplier's implementation method. Jolt uses `Object`.
 
 ## Clean build timings
 
 The [benchmark](README.md#measuring-clean-builds) used the release CLI and warm
-example on macOS 27.0.1 arm64 with 12 logical CPUs. Each row gives median
-milliseconds for 11 full builds after 12 warmups. The CLI timings include
-startup. Warm builds reuse a file manager or classpath and write to fresh
-directories. All 100 generated classes and all 53 SLF4J classes match byte for
-byte.
+example on macOS 27.0.1 arm64 with 12 logical CPUs. The timings are median
+milliseconds per full build. The CLI includes process startup. Warm builds reuse
+the compiler's file manager or classpath. Every build writes to a fresh
+directory. Generated inputs and SLF4J use 12 warmups and 11 measured runs. Guava
+and Spring use three warmups and five measured runs.
 
-| Input             | javac CLI | Jolt CLI | javac warm | Jolt warm |
-| ----------------- | --------: | -------: | ---------: | --------: |
-| `--files 100`     |   232.718 |    6.806 |     19.517 |     3.687 |
-| `--library slf4j` |   385.688 |   10.541 |     41.534 |     5.138 |
+| Input                       | javac CLI | Jolt CLI | javac warm | Jolt warm | Identical classes |
+| --------------------------- | --------: | -------: | ---------: | --------: | ----------------: |
+| `--files 100`               |   232.561 |    6.827 |     18.961 |     3.858 |           100/100 |
+| `--library slf4j`           |   398.957 |   10.576 |     40.769 |     5.258 |             53/53 |
+| `--library guava`           |  2439.716 |  196.669 |    975.464 |   177.890 |       1,886/1,914 |
+| `--library spring-combined` |  2214.651 |  163.501 |    800.884 |   135.005 |       1,657/1,758 |
 
-These small inputs do not measure incremental builds or predict performance on
-large applications.
+JVM verification, API comparison, repeatability and Jolt's source-order checks
+run outside the timed interval. Each compiler's warm outputs must match its own
+CLI results byte for byte. The Guava and Spring differences count against
+parity. These measurements cover clean builds only.
 
 ## Limits of constant and lambda lowering
 
