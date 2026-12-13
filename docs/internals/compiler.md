@@ -602,13 +602,18 @@ user-defined deserialization method as unsupported. The tests cover round trips
 within a single build. Avoid using serialized lambdas as a persistent data
 format.
 
-Each attempt to instantiate a generic method or constructor has its own
-`InferenceContext`. The signature reader decodes the declared parameter and
-result types without inferring bindings. Receiver substitutions and explicit
-type arguments belong to the candidate. A method parameter shadows a class
-parameter with the same name. For an inherited member of `Outer<T>.Inner`, the
-declaring type includes the enclosing instance's argument for `T`, even when
-`Inner` declares no type parameters.
+A `MethodSearch` keeps the ordered declarations for a call. Deferred arguments,
+overload selection and diagnostics use that order. Each worker decodes a generic
+method signature into a symbolic `MethodType` on first use. The parameter types,
+result, variable bounds and thrown types can be shared by declarations with
+identical signatures. The declaring class and the receiver's projection onto
+that class belong to the member lookup.
+
+Each attempt to instantiate a candidate has its own `InferenceContext`. Receiver
+substitutions and explicit arguments enter that context. A method parameter
+shadows a class parameter with the same name. For an inherited member of
+`Outer<T>.Inner`, the declaring type includes the enclosing instance's argument
+for `T`, even when `Inner` declares no type parameters.
 
 Argument and target types supply equality, lower and upper bounds. For example,
 when a method returns `T[]`, assignment to `Number[]` constrains `T` from above.
@@ -620,11 +625,13 @@ A queue propagates lower bounds along direct dependencies and projects known
 types onto parameterized bounds. For `C extends List<D>`, a value of type
 `ArrayList<String>` fixes `D` to `String`. A changed binding schedules its
 declaration again. Each incorporation pass allows 65,536 visits to declared
-bounds and 4,096 bytes of projected substitutions in signature form. A deferred
-operand can ask for a provisional target. The compiler repeats inference with
-the completed argument list. Candidate state does not yet persist across those
-requests, and some functional targets still represent open variables by
-generated names.
+bounds and 4,096 bytes of projected substitutions in signature form. For a
+candidate with several functional operands, the compiler uses one provisional
+context to compute their descriptor results before substituting defaults. A
+default for one operand cannot determine another operand's result. Checking the
+completed argument list starts a fresh attempt. The compiler still uses
+generated variable names in functional targets. It cannot yet suspend an
+arbitrary nested call and propagate its constraints to the enclosing invocation.
 
 Capture conversion keeps separate upper and lower bounds for wildcard arguments.
 In an array component, matching `Rule<? super Number>` against `Rule<? super T>`

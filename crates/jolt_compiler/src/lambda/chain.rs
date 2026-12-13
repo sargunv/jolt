@@ -8,7 +8,7 @@ use crate::{
     declarations::{Implementation, Method},
     expression::Receiver,
     item,
-    symbols::{MethodLookup, Symbols},
+    symbols::MethodLookup,
     types::Ty,
 };
 use jolt_classfile::access;
@@ -67,11 +67,11 @@ impl<'s> Body<'s, '_, '_> {
             if Ty::method(&member.descriptor, at)?.0.len() != arity {
                 continue;
             }
-            let Some(param) = member
-                .signature
-                .as_deref()
-                .and_then(|s| Symbols::projected_parameter(s, arity))
-            else {
+            let Some(sig) = member.signature.as_deref() else {
+                return Ok(None);
+            };
+            let method = self.symbols.method_type(sig, at)?;
+            let Some(param) = method.projected_parameter(arity) else {
                 return Ok(None);
             };
             let Some(interface) = param.class_name() else {
@@ -82,7 +82,7 @@ impl<'s> Body<'s, '_, '_> {
                     return Ok(None);
                 }
             } else {
-                let Ok(sam) = self.symbols.functional(&param, at) else {
+                let Ok(sam) = self.symbols.functional(param, at) else {
                     return Ok(None);
                 };
                 if !sam.parameters.is_empty()

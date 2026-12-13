@@ -26,7 +26,10 @@
 // See licenses/openjdk for source files and additional notices.
 
 //! Collect and solve invocation constraints, then check the specialized signature.
-use super::{Bounds, Inference, InferenceContext, Operands, ReadMode, Signature, Variables};
+use super::{
+    Bounds, Inference, InferenceContext, MethodType, Operands, Variables,
+    context::substituted_bounds,
+};
 use crate::{Node, Required, Result, error, symbols::Symbols, types::Ty, unsupported};
 use jolt_classpath::Member;
 use std::collections::HashMap;
@@ -78,17 +81,16 @@ impl Symbols<'_> {
     /// both contribute upper bounds. An invariant `Class<E>` fixes E instead.
     pub(super) fn defaults_to_runtime(
         &mut self,
-        sig: &str,
+        method: &MethodType,
         name: &str,
         bounds: &[Ty],
         upper: Option<&Ty>,
         at: Node<'_>,
     ) -> Result<bool> {
-        if !sig.contains('^')
+        if !method.throws_variable(name)
             || !bounds
                 .iter()
                 .all(|b| b.exception_bound() || b.class_name() == Some("java/lang/Object"))
-            || !sig.contains(&format!("^T{name};"))
         {
             return Ok(false);
         }
@@ -105,19 +107,19 @@ impl Symbols<'_> {
     pub(super) fn solve_bounds(
         &mut self,
         context: &mut InferenceContext<'_>,
-        class_variables: Variables<'_>,
+        class_variables: &Variables<'_>,
         Bounds {
             mut equal,
             lower,
             upper,
         }: Bounds,
-        declarations: &Variables<'_>,
+        declarations: &[(&str, &[Ty])],
         nested: bool,
         at: Node<'_>,
     ) -> Result<()> {
         let mut variables = std::borrow::Cow::Borrowed(&context.variables);
         if !class_variables.is_empty() {
-            variables.to_mut().extend(class_variables);
+            variables.to_mut().extend_from_slice(class_variables);
         }
         let variables = variables.as_ref();
         // A target such as Box<Object> can be a provisional erasure of
@@ -188,7 +190,7 @@ impl Symbols<'_> {
     /// Bound both edge visits and the total size of new substitutions.
     fn incorporate(
         &mut self,
-        declarations: &Variables<'_>,
+        declarations: &[(&str, &[Ty])],
         targets: &HashMap<String, Ty>,
         upper: &[(String, Ty)],
         equal: &mut HashMap<String, Ty>,
@@ -211,7 +213,7 @@ impl Symbols<'_> {
         let mut visits = 0;
         while let Some(i) = queue.pop_front() {
             queued[i] = false;
-            let (name, bounds) = &declarations[i];
+            let (name, bounds) = declarations[i];
             let mut enqueue = |next: usize| {
                 if !std::mem::replace(&mut queued[next], true) {
                     queue.push_back(next);
@@ -222,7 +224,7 @@ impl Symbols<'_> {
                 if visits > 65_536 {
                     return Err(unsupported(at, "generic bound incorporation too large"));
                 }
-                let witness = equal.get(*name).or_else(|| lower.get(*name));
+                let witness = equal.get(name).or_else(|| lower.get(name));
                 if let Ty::Variable(key, _) = bound {
                     // A <: S and S <: T imply A <: T. A target S <: B
                     // alone does not imply B <: T.
@@ -249,7 +251,7 @@ impl Symbols<'_> {
                     continue;
                 }
                 let Some(ty) = witness
-                    .or_else(|| targets.get(*name))
+                    .or_else(|| targets.get(name))
                     .or_else(|| upper.iter().find(|(n, _)| n == name).map(|(_, t)| t))
                 else {
                     continue;
@@ -349,13 +351,7 @@ impl Symbols<'_> {
                 continue;
             };
             if !context.bindings.contains_key(*name)
-                && self.defaults_to_runtime(
-                    context.method.throws,
-                    name,
-                    bounds,
-                    Some(&candidate),
-                    at,
-                )?
+                && self.defaults_to_runtime(context.method, name, bounds, Some(&candidate), at)?
             {
                 candidate = Ty::Class("java/lang/RuntimeException".into());
             }
@@ -450,7 +446,7 @@ impl Symbols<'_> {
     ) -> Result<bool> {
         let signature = inherited.signature.as_deref().at(at)?;
         let mut reader = self.member_reader(receiver.class_name().at(at)?, signature);
-        self.bind_enclosing(&mut reader, Some(receiver), at)?;
+        self.bind_enclosing(&mut reader.bindings, Some(receiver), at)?;
         reader.positional_parameters(at)?;
         reader.rest = reader.rest.split_once(')').at(at)?.1;
         let expected = reader.read().at(at)?;
@@ -484,31 +480,33 @@ impl Symbols<'_> {
     /// reading any right-hand sides (JLS §18.4).
     pub(super) fn close_parameterized_bounds(
         &mut self,
-        sig: &str,
+        variables: &[(String, Vec<Ty>)],
         bindings: &mut HashMap<String, Ty>,
-        free: &[String],
+        free: &[&str],
         at: Node<'_>,
     ) -> Result<()> {
-        let mut input = Signature::new(sig);
-        input.mode = ReadMode::References {
-            names: std::collections::HashSet::new(),
-            dependent: false,
-        };
-        let declarations = input.declarations().at(at)?;
-        let ReadMode::References {
-            names: references, ..
-        } = std::mem::replace(&mut input.mode, ReadMode::Erase)
-        else {
-            unreachable!()
-        };
-        let mut slots: HashMap<_, _> = free.iter().map(|s| (s.as_str(), None)).collect();
-        for (name, bounds) in declarations {
+        let mut references = std::collections::HashSet::new();
+        let mut dependent = Vec::new();
+        for (name, bounds) in variables {
+            let mut linked = false;
+            for bound in bounds {
+                bound.any_variable(|n| {
+                    references.insert(n.to_owned());
+                    linked = true;
+                    false
+                });
+            }
+            if linked && bounds.iter().any(|b| !b.arguments().is_empty()) {
+                dependent.push((name.as_str(), bounds));
+            }
+        }
+        let mut slots: HashMap<_, _> = free.iter().map(|&name| (name, None)).collect();
+        for (name, bounds) in dependent {
             if let Some(slot) = slots.get_mut(name)
-                && let Some(first) = bounds.first()
-                && bounds.iter().any(|bound| !bound.arguments().is_empty())
                 && references.contains(name)
             {
                 let id = self.captures.fresh();
+                let first = bounds.first().at(at)?;
                 bindings.insert(
                     name.into(),
                     Ty::Variable(id.clone(), first.class_name().at(at)?.to_owned()),
@@ -516,11 +514,7 @@ impl Symbols<'_> {
                 *slot = Some(id);
             }
         }
-        input.rest = sig;
-        input.bindings = std::mem::take(bindings);
-        let declarations = input.declarations().at(at)?;
-        *bindings = input.bindings;
-        for (name, bounds) in declarations {
+        for (name, bounds) in substituted_bounds(variables, bindings) {
             if let Some(slot) = slots.remove(name) {
                 if let Some(id) = slot {
                     self.captures.wildcard_bounds.insert(id, bounds.into());
@@ -540,18 +534,15 @@ impl Symbols<'_> {
     /// unchecked conversion before the grounded descriptor is validated.
     pub(crate) fn unchecked_input_bounds(
         &mut self,
-        sig: &str,
+        method: &MethodType,
         parameters: &[Ty],
         inputs: &HashMap<String, Ty>,
         at: Node<'_>,
     ) -> Result<bool> {
-        if sig
-            .split_once('(')
-            .is_none_or(|(vars, _)| vars.matches('<').nth(1).is_none())
-        {
+        if !method.parameterized_bounds() {
             return Ok(false);
         }
-        let mut reader = Signature::new(sig);
+        let mut bindings = HashMap::new();
         // Only parameter equalities constrain the method variable here.
         // A provisional result from a constructor reference can still
         // acquire arguments during target typing.
@@ -560,11 +551,11 @@ impl Symbols<'_> {
                 && let Some(name) = key.strip_prefix("#inv:")
                 && let Some(actual) = inputs.get(key)
             {
-                reader.bindings.insert(name.to_owned(), actual.clone());
+                bindings.insert(name.to_owned(), actual.clone());
             }
         }
-        for (name, bounds) in reader.declarations().at(at)? {
-            if let Some(actual) = reader.bindings.get(name) {
+        for (name, bounds) in method.bounds(&bindings) {
+            if let Some(actual) = bindings.get(name) {
                 for bound in bounds {
                     if self.unchecked_conversion(actual, &bound, at)?
                         && self.assignable(actual, &bound, at)?
@@ -580,7 +571,6 @@ impl Symbols<'_> {
     fn instantiate_variables(
         &mut self,
         context: &mut InferenceContext<'_>,
-        sig: &str,
         target: Option<&Ty>,
         at: Node<'_>,
     ) -> Result<()> {
@@ -607,21 +597,16 @@ impl Symbols<'_> {
                 .any(|(name, _)| !context.bindings.contains_key(*name))
             && !context.bindings.is_empty()
         {
-            let mut declaration = Signature::new(sig);
-            declaration.bindings = std::mem::take(&mut context.bindings);
-            variables = declaration.declarations().at(at)?;
-            context.bindings = declaration.bindings;
+            variables = context.method.bounds(&context.bindings);
         }
         let mut free = Vec::new();
-        let parameterized = sig
-            .split_once('(')
-            .is_some_and(|(header, _)| header.matches('<').nth(1).is_some());
+        let parameterized = context.method.parameterized_bounds();
         for (name, bounds) in variables {
             if context.bindings.contains_key(name) {
                 continue;
             }
             let result_target = target.filter(|_| result_name == Some(name));
-            if self.defaults_to_runtime(context.method.throws, name, &bounds, result_target, at)? {
+            if self.defaults_to_runtime(context.method, name, &bounds, result_target, at)? {
                 context.bindings.insert(
                     name.to_owned(),
                     Ty::Class("java/lang/RuntimeException".into()),
@@ -634,40 +619,41 @@ impl Symbols<'_> {
                 context.bindings.insert(name.to_owned(), result);
             } else if bounds.len() > 1 && bounds.iter().all(|b| b.class_name().is_some()) {
                 if parameterized {
-                    free.push(name.to_owned());
+                    free.push(name);
                 }
                 context
                     .bindings
                     .insert(name.to_owned(), self.intersection(bounds));
             } else if let Some(first) = bounds.into_iter().next() {
                 if parameterized {
-                    free.push(name.to_owned());
+                    free.push(name);
                 }
                 context.bindings.insert(name.to_owned(), first);
             }
         }
         if !free.is_empty() {
-            self.close_parameterized_bounds(sig, &mut context.bindings, &free, at)?;
+            self.close_parameterized_bounds(
+                &context.method.variables,
+                &mut context.bindings,
+                &free,
+                at,
+            )?;
         }
         Ok(())
     }
 
     /// Explicit and inferred arguments both need the final substitution
     /// in recursive and dependent bounds (JLS §15.12.2.2, §18.4).
-    pub(super) fn unsatisfied_bound<'m>(
+    pub(super) fn unsatisfied_bound(
         &mut self,
-        reader: &mut Signature<'m>,
-        sig: &'m str,
+        method: &MethodType,
+        bindings: &HashMap<String, Ty>,
         at: Node<'_>,
     ) -> Result<Option<(Ty, Ty)>> {
-        let rest = std::mem::replace(&mut reader.rest, sig);
-        let variables = reader
-            .declarations()
-            .ok_or_else(|| unsupported(at, "method bounds"))?;
-        reader.rest = rest;
-        for (name, bounds) in variables {
-            if let Some(actual) = reader.bindings.get(name) {
-                for bound in bounds {
+        for (name, bounds) in &method.variables {
+            if let Some(actual) = bindings.get(name) {
+                for mut bound in bounds.iter().cloned() {
+                    bound.instantiate(bindings, None);
                     if !self.assignable(actual, &bound, at)? {
                         return Ok(Some((actual.clone(), bound)));
                     }
@@ -681,7 +667,7 @@ impl Symbols<'_> {
     /// conversions. A variable-arity argument uses the instantiated component.
     fn instantiate_parameters(
         &mut self,
-        formals: Vec<Ty>,
+        formals: &[Ty],
         bindings: &HashMap<String, Ty>,
         args: &[Ty],
         Parameters { types, spread }: Parameters<'_>,
@@ -689,7 +675,7 @@ impl Symbols<'_> {
     ) -> Result<bool> {
         let (fixed_args, tail) = args.split_at(spread.as_ref().map_or(args.len(), |(n, _)| *n));
         let mut unchecked = false;
-        let mut formals = formals.into_iter();
+        let mut formals = formals.iter().cloned();
         for (index, arg) in fixed_args.iter().enumerate() {
             let mut required = formals.next().at(at)?;
             required.instantiate(bindings, (*arg != Ty::Null).then_some(arg));
@@ -736,9 +722,10 @@ impl Symbols<'_> {
         {
             return Ok((None, Vec::new(), erased_parameters(member, sig, at)?));
         }
+        let method = self.method_type(sig, at)?;
         let mut context = self.infer_candidate(
             owner,
-            sig,
+            &method,
             site,
             Operands::Complete {
                 args,
@@ -748,9 +735,9 @@ impl Symbols<'_> {
         )?;
         let has_variables = !context.variables.is_empty();
         let target = site.target.filter(|_| !context.unchecked);
-        self.instantiate_variables(&mut context, sig, target, at)?;
+        self.instantiate_variables(&mut context, target, at)?;
         context.unchecked |= self.instantiate_parameters(
-            std::mem::take(&mut context.method.params),
+            &context.method.params,
             &context.bindings,
             args,
             Parameters { types, spread },
@@ -763,18 +750,16 @@ impl Symbols<'_> {
             unchecked,
             ..
         } = context;
-        let mut reader = Signature::new(method.throws);
-        reader.bindings = bindings;
         if has_variables
-            && let Some((actual, bound)) = self.unsatisfied_bound(&mut reader, sig, at)?
+            && let Some((actual, bound)) = self.unsatisfied_bound(method, &bindings, at)?
         {
             return Err(error(
                 at,
                 format!("type argument {actual} violates bound {bound}"),
             ));
         }
-        let mut ret = method.result;
-        ret.instantiate(&reader.bindings, None);
+        let mut ret = method.result.clone();
+        ret.instantiate(&bindings, None);
         let ret = match ret {
             Ty::Wildcard | Ty::Super(_) => {
                 let (_, descriptor) = member.descriptor.split_once(')').at(at)?;
@@ -782,9 +767,9 @@ impl Symbols<'_> {
             }
             other => other.read_type(),
         };
-        let exceptions = Self::read_exceptions(&mut reader, member, at)?;
+        let exceptions = method.exceptions(&bindings, member, at)?;
         let result = if site.diamond {
-            self.complete_diamond(owner, site.receiver, &reader.bindings, at)?
+            self.complete_diamond(owner, site.receiver, &bindings, at)?
         } else if unchecked {
             ret.erasure().into_owned()
         } else {

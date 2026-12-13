@@ -41,7 +41,7 @@ use crate::{
     generics::{FunctionalContext, Inference, MethodBound},
     inner::Access,
     item, literals,
-    symbols::{MethodLookup, Phase, Resolved, dimensions},
+    symbols::{MethodLookup, MethodSearch, Phase, Resolved, dimensions},
     types::Ty,
 };
 use jolt_classfile::{Code, Field, Invoke, Kind, Op, TypeTarget, access};
@@ -2361,18 +2361,18 @@ impl<'s> Body<'s, '_, '_> {
     /// still-applicable signature supplies the same parameter type.
     fn argument_target(
         &mut self,
-        lookup: MethodLookup<'_>,
-        name: &str,
+        search: &MethodSearch<'_>,
         expressions: &[j::Expression<'s>],
         receiver: Option<&Receiver>,
         site: Inference<'_>,
         at: Node<'_>,
     ) -> Result<Option<Ty>> {
+        let name = search.name;
         let arity = expressions.len();
-        let owner = lookup.owner(at)?;
+        let owner = search.lookup.owner(at)?;
         let prior = site.prior;
         let index = prior.len();
-        let candidates = self.symbols.candidates(lookup, name, at)?;
+        let candidates = &search.methods;
         let arg = expressions[index];
         let result = match arg {
             // The return type of a nested invocation can rule out a
@@ -2386,14 +2386,7 @@ impl<'s> Body<'s, '_, '_> {
                         c.member.signature.is_none() && c.member.access & access::VARARGS == 0
                     })
                 {
-                    return self.deferred_target(
-                        lookup,
-                        name,
-                        site.receiver,
-                        &candidates,
-                        upper,
-                        at,
-                    );
+                    return self.deferred_target(search, site.receiver, upper, at);
                 }
                 result.known()
             }
@@ -2411,7 +2404,7 @@ impl<'s> Body<'s, '_, '_> {
         let mut target = None;
         for candidate in candidates {
             let descriptor = &candidate.member.descriptor;
-            let (params, _) =
+            let (mut params, _) =
                 self.symbols
                     .source_parameters(&candidate.owner, name, descriptor, at)?;
             // With more arguments than formals only a spread invocation
@@ -2446,22 +2439,32 @@ impl<'s> Body<'s, '_, '_> {
             let nested_diamond = unique
                 && matches!(arg, j::Expression::ObjectCreationExpression(o) if uses_diamond(o));
             let hints = (unique && index == 0 && arity > 1 && site.explicit.is_empty())
-                .then(|| self.sibling_bounds(&candidate, expressions, nested_diamond))
+                .then(|| self.sibling_bounds(candidate, expressions, nested_diamond, at))
                 .flatten();
             let site = Inference {
                 hints: hints.as_deref().unwrap_or(site.hints),
                 nested_diamond,
                 ..site
             };
-            let (mut param, _) = self
-                .symbols
-                .contextual_parameter(owner, &candidate, slot, &params, site, at)?;
-            if spread && slot + 1 == params.len() {
-                let Ty::Array(element) = param else {
+            self.symbols.contextual_parameters(
+                owner,
+                candidate,
+                &mut params,
+                std::iter::once((slot, site.functional)),
+                Inference {
+                    prior: &prior[..slot],
+                    ..site
+                },
+                at,
+            )?;
+            let param = if spread && slot + 1 == params.len() {
+                let Ty::Array(element) = params.swap_remove(slot) else {
                     continue;
                 };
-                param = *element;
-            }
+                *element
+            } else {
+                params.swap_remove(slot)
+            };
             if let Some(erasure) = &result
                 && !self.symbols.convertible(erasure, &param, at)?
             {

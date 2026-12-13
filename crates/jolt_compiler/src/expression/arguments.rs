@@ -41,7 +41,7 @@ use crate::{
     generics::{FunctionalOperand, Inference},
     item,
     lambda::FunctionalSelection,
-    symbols::{Invocation, MethodLookup, Phase, Resolved, Symbols},
+    symbols::{Invocation, MethodLookup, MethodSearch, Phase, Resolved},
     types::Ty,
 };
 use jolt_classfile::{Code, Op, access};
@@ -182,16 +182,14 @@ impl<'s> Body<'s, '_, '_> {
     /// against the upper bounds propagated from nested constructors.
     pub(super) fn deferred_target(
         &mut self,
-        lookup: MethodLookup<'_>,
-        name: &str,
+        search: &MethodSearch<'_>,
         receiver: &[Ty],
-        candidates: &[Resolved],
         upper: &[Ty],
         at: Node<'_>,
     ) -> Result<Option<Ty>> {
         // Primitive arguments depend on the inferred wrapper and can
         // require unboxing. Defer that choice until attribution.
-        for c in candidates {
+        for c in &search.methods {
             let (params, _) = Ty::method(&c.member.descriptor, at)?;
             if let [ty] = params.as_slice()
                 && ty.kind() != jolt_classfile::Kind::Ref
@@ -199,10 +197,9 @@ impl<'s> Body<'s, '_, '_> {
                 return Ok(None);
             }
         }
-        let mut call = self.symbols.overload(
+        let mut call = self.symbols.resolve_overload(
             &self.class.name,
-            lookup,
-            name,
+            search.clone(),
             Invocation {
                 args: &[Ty::Null],
                 receiver,
@@ -262,12 +259,17 @@ impl<'s> Body<'s, '_, '_> {
         candidate: &Resolved,
         expressions: &[j::Expression<'s>],
         nested_diamond: bool,
+        at: Node<'_>,
     ) -> Option<Vec<Ty>> {
         let sig = candidate.member.signature.as_deref()?;
         if candidate.member.access & access::VARARGS != 0 || !sig.starts_with('<') {
             return None;
         }
-        let parameters = Symbols::invariant_parameters(sig)?;
+        let parameters = self
+            .symbols
+            .method_type(sig, at)
+            .ok()?
+            .invariant_parameters()?;
         let mut hints = Vec::new();
         for ((i, &expr), formal) in expressions.iter().enumerate().skip(1).zip(parameters) {
             if nested_diamond && matches!(formal, Ty::Variable(..)) {
@@ -411,11 +413,12 @@ impl<'s> Body<'s, '_, '_> {
         site: Inference<'_>,
         at: Node<'s>,
     ) -> Result<(Resolved, Code, Ty)> {
-        let (mut operands, tail) = self.evaluate_arguments(lookup, name, args, site, at)?;
+        let search = self.symbols.search(lookup, name, at)?;
+        let (mut operands, tail) = self.evaluate_arguments(&search, args, site, at)?;
         if tail.is_some() {
             self.trailing_calls(tail, &mut operands)?;
         }
-        self.finish_arguments(lookup, name, operands, site, at)
+        self.finish_arguments(search, operands, site, at)
     }
 
     fn trailing_calls(&mut self, mut tail: Tail<'s>, outer: &mut Arguments<'s>) -> Result<()> {
@@ -437,22 +440,24 @@ impl<'s> Body<'s, '_, '_> {
                 target: target.as_ref(),
                 ..context
             };
-            let (arguments, next) =
-                self.evaluate_arguments(lookup, call.name, call.args, site, call.at)?;
-            pending.push((call, target, arguments));
+            let search = self.symbols.search(lookup, call.name, call.at)?;
+            let (arguments, next) = self.evaluate_arguments(&search, call.args, site, call.at)?;
+            pending.push((call, target, search, arguments));
             tail = next;
         }
-        while let Some((call, target, arguments)) = pending.pop() {
+        while let Some((call, target, search, arguments)) = pending.pop() {
             let site = Inference {
                 target: target.as_ref(),
                 ..context
             };
-            let resolved = self.finish_arguments(lookup, call.name, arguments, site, call.at)?;
+            let resolved = self.finish_arguments(search, arguments, site, call.at)?;
             let previous = std::mem::take(&mut self.code);
             let result =
                 self.emit_call(&Receiver::Implicit, lookup, resolved, call.args, call.at)?;
             check_chain_type(&result.ty, call.at)?;
-            let parent = pending.last_mut().map_or(&mut *outer, |(_, _, args)| args);
+            let parent = pending
+                .last_mut()
+                .map_or(&mut *outer, |(_, _, _, args)| args);
             parent.types.push(result.ty);
             parent.fragments.push(Fragment::Code(
                 std::mem::replace(&mut self.code, previous),
@@ -503,8 +508,7 @@ impl<'s> Body<'s, '_, '_> {
 
     fn evaluate_arguments(
         &mut self,
-        lookup: MethodLookup<'_>,
-        name: &str,
+        search: &MethodSearch<'_>,
         args: Option<j::ArgumentList<'s>>,
         site: Inference<'_>,
         at: Node<'s>,
@@ -538,8 +542,7 @@ impl<'s> Body<'s, '_, '_> {
                 let selected = match &mut targets {
                     Some(targets) => targets,
                     None => targets.insert(self.functional_targets(
-                        lookup,
-                        name,
+                        search,
                         &expressions,
                         &types,
                         Inference {
@@ -562,7 +565,7 @@ impl<'s> Body<'s, '_, '_> {
                 // outer overloads (§15.12.2).
                 self.nested_expression(call.syntax(), |body| {
                     body.qualified_call(q, call.syntax(), |body, receiver| {
-                        body.argument_target(lookup, name, &expressions, Some(receiver), nested, at)
+                        body.argument_target(search, &expressions, Some(receiver), nested, at)
                     })
                 })?
             } else if matches!(
@@ -572,7 +575,7 @@ impl<'s> Body<'s, '_, '_> {
                     | j::Expression::ConditionalExpression(_)
                     | j::Expression::SwitchExpression(_)
             ) {
-                let target = self.argument_target(lookup, name, &expressions, None, nested, at)?;
+                let target = self.argument_target(search, &expressions, None, nested, at)?;
                 if types.len() + 1 == expressions.len()
                     && let Some(call) = self.implicit_invocation(arg)?
                 {
@@ -608,15 +611,14 @@ impl<'s> Body<'s, '_, '_> {
     #[cold]
     fn rejected_lambda(
         &mut self,
-        lookup: MethodLookup<'_>,
-        name: &str,
+        search: &MethodSearch<'_>,
         arguments: &Arguments<'s>,
         rejected: RejectedLambda,
         site: Inference<'_>,
         at: Node<'s>,
     ) -> Result<crate::Error> {
-        let owner = lookup.owner(at)?;
-        let methods = self.symbols.candidates(lookup, name, at)?;
+        let owner = search.lookup.owner(at)?;
+        let methods = &search.methods;
         let mut indices = rejected.wrong_arity;
         if rejected.deferred {
             indices.clear();
@@ -667,15 +669,14 @@ impl<'s> Body<'s, '_, '_> {
 
     fn resolve_arguments(
         &mut self,
-        lookup: MethodLookup<'_>,
-        name: &str,
+        search: MethodSearch<'_>,
         arguments: &mut Arguments<'s>,
         site: Inference<'_>,
         at: Node<'s>,
     ) -> Result<(crate::symbols::Call, Vec<Ty>)> {
-        let owner = lookup.owner(at)?;
+        let owner = search.lookup.owner(at)?;
         if let Some(rejected) = arguments.rejected.take() {
-            return Err(self.rejected_lambda(lookup, name, arguments, *rejected, site, at)?);
+            return Err(self.rejected_lambda(&search, arguments, *rejected, site, at)?);
         }
         let types = &arguments.types;
         let site = Inference {
@@ -696,7 +697,8 @@ impl<'s> Body<'s, '_, '_> {
             types.iter().chain(site.target),
             at,
             |symbols| {
-                let mut call = symbols.overload(&self.class.name, lookup, name, invocation, at)?;
+                let mut call =
+                    symbols.resolve_overload(&self.class.name, search, invocation, at)?;
                 let thrown = symbols
                     .specialize_call(owner, &mut call, site, types, at)
                     .map_err(|e| {
@@ -730,14 +732,13 @@ impl<'s> Body<'s, '_, '_> {
 
     fn finish_arguments(
         &mut self,
-        lookup: MethodLookup<'_>,
-        name: &str,
+        search: MethodSearch<'_>,
         mut arguments: Arguments<'s>,
         site: Inference<'_>,
         at: Node<'s>,
     ) -> Result<(Resolved, Code, Ty)> {
-        let owner = lookup.owner(at)?;
-        let (call, thrown) = self.resolve_arguments(lookup, name, &mut arguments, site, at)?;
+        let owner = search.lookup.owner(at)?;
+        let (call, thrown) = self.resolve_arguments(search, &mut arguments, site, at)?;
         let Arguments {
             types,
             mut fragments,

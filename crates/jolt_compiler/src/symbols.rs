@@ -122,6 +122,7 @@ pub(super) struct Symbols<'a> {
     /// or method that are absent from their own type parameter list.
     pub local_scopes: HashMap<String, crate::generics::LocalScope>,
     pub captures: crate::generics::Captures,
+    pub method_types: Table<'a, std::sync::Arc<crate::generics::MethodType>>,
     pub path: &'a mut ClassPath,
 }
 
@@ -203,6 +204,7 @@ impl<'a> Symbols<'a> {
             local_scopes: HashMap::new(),
             local_types: crate::local::LocalTypes::default(),
             captures: crate::generics::Captures::default(),
+            method_types: Table::new(),
             generated: Vec::new(),
             maker_position: jolt_syntax::TextSize::default(),
             pruned_trees: HashMap::new(),
@@ -220,6 +222,7 @@ impl Symbols<'_> {
             nests: self.nests.worker(),
             source: self.source.worker(),
             type_parameters: self.type_parameters.worker(),
+            method_types: self.method_types.worker(),
             ..Symbols::new(path, self.readable)
         }
     }
@@ -288,6 +291,16 @@ pub(super) enum MethodLookup<'a> {
         caller: &'a str,
     },
     Imported(&'a [Resolved]),
+}
+
+/// One lookup per invocation. Candidates retain their declaration order
+/// through deferred operand checks, overload selection and diagnostics.
+/// Each applicability phase still gets fresh inference variables.
+#[derive(Clone)]
+pub(super) struct MethodSearch<'a> {
+    pub lookup: MethodLookup<'a>,
+    pub name: &'a str,
+    pub methods: Vec<Resolved>,
 }
 
 impl<'a> MethodLookup<'a> {
@@ -1714,54 +1727,6 @@ impl Symbols<'_> {
         Ok((actual.len() != formal.len()).then_some(Rejection::Arity))
     }
 
-    pub(super) fn contextual_parameter(
-        &mut self,
-        owner: &str,
-        candidate: &Resolved,
-        index: usize,
-        params: &[Ty],
-        site: crate::generics::Inference<'_>,
-        at: Node<'_>,
-    ) -> Result<(Ty, Option<usize>)> {
-        let declaring = &candidate.owner;
-        let is_static = candidate.member.access & access::STATIC != 0;
-        if let Some(sig) = candidate.member.signature.as_deref() {
-            let inherited;
-            let (receiver, enclosing) = if owner == declaring || is_static {
-                (site.receiver, site.enclosing)
-            } else {
-                inherited = self
-                    .supertype(&site.receiver_type(owner), declaring, at)?
-                    .at(at)?;
-                (inherited.arguments(), inherited.enclosing_type())
-            };
-            if !is_static && !site.diamond && self.raw_member(declaring, receiver, enclosing, at)? {
-                return Ok((params[index].clone(), None));
-            }
-            let boxed;
-            let prior = if site.prior.iter().any(|t| t.wrapper().is_some()) {
-                boxed = Self::boxed_arguments(site.prior, params);
-                &boxed[..]
-            } else {
-                site.prior
-            };
-            self.parameter_target(
-                declaring,
-                sig,
-                index,
-                crate::generics::Inference {
-                    receiver,
-                    enclosing,
-                    prior,
-                    ..site
-                },
-                at,
-            )
-        } else {
-            Ok((params[index].clone(), None))
-        }
-    }
-
     /// Variable arity specificity includes the element type even when
     /// no arguments were packed. Distinct declarations can expand to the
     /// same parameter list and still be ambiguous (JLS §15.12.2.5).
@@ -2032,8 +1997,35 @@ impl Symbols<'_> {
         invocation: Invocation<'_>,
         at: Node<'_>,
     ) -> Result<Call> {
+        let search = self.search(lookup, name, at)?;
+        self.resolve_overload(caller, search, invocation, at)
+    }
+
+    pub(super) fn search<'a>(
+        &mut self,
+        lookup: MethodLookup<'a>,
+        name: &'a str,
+        at: Node<'_>,
+    ) -> Result<MethodSearch<'a>> {
+        Ok(MethodSearch {
+            lookup,
+            name,
+            methods: self.candidates(lookup, name, at)?,
+        })
+    }
+
+    pub(super) fn resolve_overload(
+        &mut self,
+        caller: &str,
+        MethodSearch {
+            lookup,
+            name,
+            methods: candidates,
+        }: MethodSearch<'_>,
+        invocation: Invocation<'_>,
+        at: Node<'_>,
+    ) -> Result<Call> {
         let owner = lookup.owner(at)?;
-        let candidates = self.candidates(lookup, name, at)?;
         let overloaded = candidates.len() > 1;
         // Resolve.findDiamond quantifies the class variables alongside
         // each constructor's own variables. The assignment target only

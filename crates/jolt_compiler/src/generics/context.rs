@@ -31,7 +31,7 @@
 use super::{FunctionalOperand, Inference, ReadMode, Signature, Variables};
 use crate::{Node, Required, Result, symbols::Symbols, types::Ty};
 use jolt_classfile::Kind;
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 #[derive(Default)]
 pub(super) struct Bounds {
@@ -155,13 +155,18 @@ pub(super) enum Operands<'a> {
     },
 }
 
-pub(super) struct MethodType<'a> {
-    pub params: Vec<Ty>,
-    pub result: Ty,
-    pub throws: &'a str,
+/// Symbolic method type from a JVMS §4.7.9 signature. It contains
+/// declaration names only. In particular, identical signature strings
+/// may be shared by different owners and unrelated overload attempts.
+#[derive(Debug)]
+pub(crate) struct MethodType {
+    pub(super) variables: Vec<(String, Vec<Ty>)>,
+    pub(super) params: Vec<Ty>,
+    pub(crate) result: Ty,
+    pub(super) throws: Vec<Ty>,
 }
 
-impl<'a> MethodType<'a> {
+impl MethodType {
     /// An input and a result within the same functional interface
     /// can be correlated just like two separate operands.
     pub(super) fn repeated(&self, name: &str) -> bool {
@@ -174,16 +179,128 @@ impl<'a> MethodType<'a> {
         })
     }
 
-    fn decode(parameters: &'a str, at: Node<'_>) -> Result<Self> {
-        let mut reader = Signature::new(parameters);
+    fn decode(sig: &str, at: Node<'_>) -> Result<Self> {
+        let mut reader = Signature::new(sig);
+        let variables = reader.symbolic_variables().at(at)?;
+        if !reader.eat('(') {
+            return Err(crate::unsupported(at, "generic method signature"));
+        }
         let params = reader.inputs(ReadMode::Preserve).at(at)?;
         let result = reader.read().at(at)?;
+        let mut throws = Vec::new();
+        while reader.eat('^') {
+            throws.push(reader.read().at(at)?);
+        }
+        if !reader.rest.is_empty() {
+            return Err(crate::unsupported(at, "invalid generic method signature"));
+        }
         Ok(Self {
+            variables,
             params,
             result,
-            throws: reader.rest,
+            throws,
         })
     }
+
+    /// Invariant type arguments in later parameters can supply equality
+    /// constraints before the first poly expression has a type. A direct
+    /// T or ? extends T contributes a lower bound and cannot pin T alone.
+    pub(crate) fn invariant_parameters(&self) -> Option<Vec<Ty>> {
+        let (first, rest) = self.params.split_first()?;
+        if !first.arguments().iter().any(
+            |a| matches!(a, Ty::Variable(n, _) if self.variables.iter().any(|(var, _)| var == n)),
+        ) {
+            return None;
+        }
+        let mut bindings = HashMap::new();
+        for (name, bounds) in &self.variables {
+            let owner = bounds.first()?.class_name()?;
+            bindings.insert(name.clone(), Ty::Variable(name.clone(), owner.into()));
+        }
+        Some(instantiate_types(rest, &bindings))
+    }
+
+    pub(super) fn parameterized_bounds(&self) -> bool {
+        self.variables
+            .iter()
+            .any(|(_, bounds)| bounds.iter().any(|b| !b.arguments().is_empty()))
+    }
+
+    pub(super) fn closed_params(&self, bindings: &HashMap<String, Ty>) -> Option<Vec<Ty>> {
+        if self
+            .params
+            .iter()
+            .any(|param| param.any_variable(|name| !bindings.contains_key(name)))
+        {
+            return None;
+        }
+        Some(self.parameters(bindings))
+    }
+
+    pub(super) fn parameters(&self, bindings: &HashMap<String, Ty>) -> Vec<Ty> {
+        instantiate_types(&self.params, bindings)
+    }
+
+    pub(super) fn throws_variable(&self, name: &str) -> bool {
+        self.throws
+            .iter()
+            .any(|ty| matches!(ty, Ty::Variable(n, _) if n == name))
+    }
+
+    pub(super) fn bounds(&self, bindings: &HashMap<String, Ty>) -> Variables<'_> {
+        substituted_bounds(&self.variables, bindings)
+    }
+
+    /// During applicability keep receiver substitutions and intersection
+    /// bounds intact, and use the erasure of a single parameterized bound.
+    pub(super) fn provisional_bounds(&self, bindings: &HashMap<String, Ty>) -> Variables<'_> {
+        self.variables
+            .iter()
+            .map(|(name, bounds)| {
+                let values = if let [Ty::Applied(owner, _)] = bounds.as_slice() {
+                    vec![Ty::Class(owner.clone())]
+                } else {
+                    instantiate_types(bounds, bindings)
+                };
+                (name.as_str(), values)
+            })
+            .collect()
+    }
+
+    pub(super) fn exceptions(
+        &self,
+        bindings: &HashMap<String, Ty>,
+        member: &jolt_classpath::Member,
+        at: Node<'_>,
+    ) -> Result<Vec<Ty>> {
+        self.throws
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, mut ty)| {
+                ty.instantiate(bindings, None);
+                super::exception_type(ty, member, index, at)
+            })
+            .collect()
+    }
+}
+
+fn instantiate_types(types: &[Ty], bindings: &HashMap<String, Ty>) -> Vec<Ty> {
+    let mut values = types.to_vec();
+    for bound in &mut values {
+        bound.instantiate(bindings, None);
+    }
+    values
+}
+
+pub(super) fn substituted_bounds<'a>(
+    variables: &'a [(String, Vec<Ty>)],
+    bindings: &HashMap<String, Ty>,
+) -> Variables<'a> {
+    variables
+        .iter()
+        .map(|(name, bounds)| (name.as_str(), instantiate_types(bounds, bindings)))
+        .collect()
 }
 
 /// The substitution belongs to a single attempt to instantiate one
@@ -192,32 +309,32 @@ pub(super) struct InferenceContext<'a> {
     pub bindings: HashMap<String, Ty>,
     pub unchecked: bool,
     pub variables: Variables<'a>,
-    pub method: MethodType<'a>,
+    pub method: &'a MethodType,
 }
 
 impl Symbols<'_> {
+    pub(crate) fn method_type(&mut self, sig: &str, at: Node<'_>) -> Result<Arc<MethodType>> {
+        if let Some(method) = self.method_types.get(sig) {
+            return Ok(Arc::clone(method));
+        }
+        let method = Arc::new(MethodType::decode(sig, at)?);
+        self.method_types.insert(sig.into(), Arc::clone(&method));
+        Ok(method)
+    }
+
     pub(super) fn infer_candidate<'a>(
         &mut self,
         owner: &str,
-        sig: &'a str,
+        sig: &'a MethodType,
         site: Inference<'_>,
         operands: Operands<'_>,
         at: Node<'_>,
     ) -> Result<InferenceContext<'a>> {
-        let (reader, mut variables) = self.declared_method(owner, sig, site, at)?;
-        let mut declared = if variables
-            .iter()
-            .any(|(_, b)| b.iter().any(|t| t.any_variable(|_| true)))
-        {
-            variables.clone()
-        } else {
-            Vec::new()
-        };
-        Self::provisional_bounds(&reader, &mut variables);
-        let method = MethodType::decode(reader.rest, at)?;
+        let bindings = self.declared_method(owner, sig, site, at)?;
+        let variables = sig.provisional_bounds(&bindings);
         let mut context = InferenceContext {
-            bindings: reader.bindings,
-            method,
+            bindings,
+            method: sig,
             variables,
             unchecked: site.unchecked,
         };
@@ -230,12 +347,24 @@ impl Symbols<'_> {
         let mut target = if context.unchecked {
             Bounds::default()
         } else {
-            self.constrain_result(&context.variables, &context.method, site, at)?
+            self.constrain_result(&context.variables, context.method, site, at)?
         };
         context.bindings.extend(target.equal);
         // Resolve constructs a synthetic generic constructor for diamond.
         // Its variables come from both declarations. Filter the class
         // slots by receiver substitution and method shadowing.
+        let mut declared = Vec::new();
+        if sig
+            .variables
+            .iter()
+            .any(|(_, b)| b.iter().any(|t| t.any_variable(|_| true)))
+        {
+            declared.extend(
+                sig.variables
+                    .iter()
+                    .map(|(n, b)| (n.as_str(), b.as_slice())),
+            );
+        }
         let class_sig;
         let mut class_variables = Vec::new();
         if site.diamond && site.receiver.iter().any(Ty::is_wildcard) {
@@ -250,7 +379,6 @@ impl Symbols<'_> {
                 if let Ty::Super(t) = arg {
                     target.lower.push((name.into(), *t.clone()));
                 }
-                declared.push((name, bounds.clone()));
                 class_variables.push((name, bounds));
             }
         }
@@ -277,9 +405,10 @@ impl Symbols<'_> {
             } else {
                 bounds.upper.append(&mut target.upper);
             }
+            declared.extend(class_variables.iter().map(|(n, b)| (*n, b.as_slice())));
             self.solve_bounds(
                 &mut context,
-                class_variables,
+                &class_variables,
                 bounds,
                 &declared,
                 site.nested_diamond,
@@ -343,29 +472,45 @@ impl Symbols<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Unbound {
+    Preserve,
+    Erase,
+}
+
 impl Ty {
     /// Instantiate a declaration type once. A substitution is a type in
     /// the caller's scope, even if it uses the same variable spelling.
     pub(super) fn instantiate(&mut self, bindings: &HashMap<String, Ty>, actual: Option<&Ty>) {
+        self.substitute(bindings, actual, Unbound::Erase);
+    }
+
+    pub(super) fn substitute(
+        &mut self,
+        bindings: &HashMap<String, Ty>,
+        actual: Option<&Ty>,
+        unbound: Unbound,
+    ) {
         match self {
             Ty::Variable(name, _) => {
-                *self = match actual {
-                    Some(Ty::Null) => Ty::Null,
-                    _ => bindings
-                        .get(name)
-                        .cloned()
-                        .unwrap_or_else(|| Ty::Class("java/lang/Object".into())),
-                };
+                if matches!(actual, Some(Ty::Null)) {
+                    *self = Ty::Null;
+                } else if let Some(ty) = bindings.get(name) {
+                    self.clone_from(ty);
+                } else if matches!(unbound, Unbound::Erase) {
+                    *self = Ty::Class("java/lang/Object".into());
+                }
             }
-            Ty::Array(inner) => inner.instantiate(
+            Ty::Array(inner) => inner.substitute(
                 bindings,
                 match actual {
                     Some(Ty::Array(a)) => Some(a),
                     _ => None,
                 },
+                unbound,
             ),
             Ty::Super(inner) | Ty::Extends(inner) => {
-                inner.instantiate(bindings, actual);
+                inner.substitute(bindings, actual, unbound);
                 if let Ty::Super(t) = self
                     && let Ty::Extends(bound) | Ty::Super(bound) = &**t
                 {
@@ -375,17 +520,22 @@ impl Ty {
             Ty::Inner(_, inner) => {
                 inner
                     .owner
-                    .instantiate(bindings, actual.and_then(Ty::enclosing_type));
-                Self::instantiate_args(&mut inner.arguments, bindings, actual);
+                    .substitute(bindings, actual.and_then(Ty::enclosing_type), unbound);
+                Self::instantiate_args(&mut inner.arguments, bindings, actual, unbound);
             }
-            Ty::Applied(_, args) => Self::instantiate_args(args, bindings, actual),
+            Ty::Applied(_, args) => Self::instantiate_args(args, bindings, actual, unbound),
             _ => {}
         }
     }
 
-    fn instantiate_args(args: &mut [Ty], bindings: &HashMap<String, Ty>, actual: Option<&Ty>) {
+    fn instantiate_args(
+        args: &mut [Ty],
+        bindings: &HashMap<String, Ty>,
+        actual: Option<&Ty>,
+        unbound: Unbound,
+    ) {
         for (i, arg) in args.iter_mut().enumerate() {
-            arg.instantiate(bindings, actual.and_then(|a| a.arguments().get(i)));
+            arg.substitute(bindings, actual.and_then(|a| a.arguments().get(i)), unbound);
         }
     }
 }

@@ -30,7 +30,9 @@
 //! with invariant `Supplier<T>`. A value of type `Supplier<String>`
 //! supplied as an ordinary argument fixes T by equality instead.
 
-use super::{Body, Choice, HashMap, Node, Result, Shape, Symbols, Ty, functional_operand};
+use super::{
+    Body, Choice, HashMap, Node, Required, Result, Shape, Symbols, Ty, functional_operand,
+};
 use jolt_java_syntax::Expression as E;
 use std::collections::HashSet;
 
@@ -79,7 +81,14 @@ impl Bounds {
 }
 
 impl Choice {
-    fn bind_producers(&mut self, producers: &[Producer], formals: &[Ty], name: String, ty: Ty) {
+    fn bind_producers(
+        &mut self,
+        producers: &[Producer],
+        name: String,
+        ty: Ty,
+        at: Node<'_>,
+    ) -> Result<()> {
+        let formals = &self.generic.as_ref().at(at)?.params;
         for &Producer { index, slot, .. } in producers {
             if let Ty::Applied(_, args) = &mut self.params[index] {
                 for (i, (arg, formal)) in
@@ -95,6 +104,7 @@ impl Choice {
             }
         }
         self.inputs.insert(name, ty);
+        Ok(())
     }
 }
 
@@ -112,7 +122,7 @@ impl<'s> Body<'s, '_, '_> {
     ) -> Result<()> {
         let alternatives =
             |e: &E<'_>| matches!(e, E::ConditionalExpression(_) | E::SwitchExpression(_));
-        let Some(sig) = choice.generic.as_deref().filter(|_| !choice.spread) else {
+        let Some(sig) = choice.generic.as_ref().filter(|_| !choice.spread) else {
             return Ok(());
         };
         self.nested_results(
@@ -125,11 +135,8 @@ impl<'s> Body<'s, '_, '_> {
         if expressions.len() == 1 && !alternatives(&expressions[0]) {
             return Ok(());
         }
-        let mut equalities = HashMap::new();
-        let Some(formals) = Symbols::functional_formals(sig, target, &mut equalities) else {
-            return Ok(());
-        };
-        let groups = self.symbols.result_groups(&formals, expressions, at);
+        let mut equalities = sig.equalities(target);
+        let groups = self.symbols.result_groups(&sig.params, expressions, at);
         'group: for (name, group) in &groups {
             let count = group.ordinary.len() + group.producers.len() + group.projected.len();
             if count == 0 {
@@ -173,7 +180,8 @@ impl<'s> Body<'s, '_, '_> {
                 }
                 fixed = Some(ty.clone());
             }
-            let Some(lower) = self.lower_bounds(group, &formals, expressions, prior, shapes) else {
+            let formals = &choice.generic.as_ref().at(at)?.params;
+            let Some(lower) = self.lower_bounds(group, formals, expressions, prior, shapes) else {
                 continue;
             };
             let mut constraints = Constraints {
@@ -181,7 +189,7 @@ impl<'s> Body<'s, '_, '_> {
                 lower,
                 upper: None,
             };
-            if !self.projected_bounds(group, &formals, expressions, prior, &mut constraints, at)? {
+            if !self.projected_bounds(group, formals, expressions, prior, &mut constraints, at)? {
                 continue;
             }
             let Constraints {
@@ -214,7 +222,7 @@ impl<'s> Body<'s, '_, '_> {
             {
                 continue;
             }
-            choice.bind_producers(&group.producers, &formals, name.clone(), ty);
+            choice.bind_producers(&group.producers, name.clone(), ty, at)?;
         }
         Ok(())
     }
@@ -290,7 +298,7 @@ impl<'s> Body<'s, '_, '_> {
 
     fn nested_results(
         &mut self,
-        sig: &str,
+        sig: &super::OpenMethod,
         params: &mut [Ty],
         inputs: &mut HashMap<String, Ty>,
         expressions: &[E<'s>],
@@ -303,7 +311,7 @@ impl<'s> Body<'s, '_, '_> {
                 && let Some(slot) = args
                     .iter()
                     .position(|arg| matches!(arg, Ty::Extends(t) if t.has_open_argument()))
-                && let Some(formal) = Symbols::functional_formal(sig, index)
+                && let Some(formal) = sig.params.get(index)
                 && let Some(pattern @ Ty::Applied(..)) = formal.arguments().get(slot)
                 && let E::LambdaExpression(lambda) = expr
             {

@@ -1048,10 +1048,10 @@ impl<'s> Body<'s, '_, '_> {
     /// no bound, and nested constructor variables can remain free.
     fn open_result_bounds(
         &mut self,
-        sig: &str,
+        method: &crate::generics::MethodType,
         args: Option<j::ArgumentList<'s>>,
     ) -> Result<Option<Vec<Ty>>> {
-        let Some(inputs) = Symbols::free_inputs(sig) else {
+        let Some(inputs) = method.free_inputs() else {
             return Ok(None);
         };
         let Some(list) = args.and_then(j::ArgumentList::arguments) else {
@@ -1170,26 +1170,27 @@ impl<'s> Body<'s, '_, '_> {
             if ret.kind() == Kind::Ref
                 && let Some(sig) = method.member.signature.as_deref()
             {
-                let (_, output) = sig.split_once(')').at(at)?;
+                let declaration = self.symbols.method_type(sig, at)?;
+                let output = &declaration.result;
                 // A supplier chain must have the same lexical bindings at
                 // its leaf as at the call. Leave other lambda inputs open.
                 if bindings.is_empty()
-                    && output.starts_with('T')
+                    && matches!(output, Ty::Variable(..))
                     && matches!(mode, CallMode::LambdaResult)
                 {
                     return Ok(self.supplier_result(m)?.into());
                 }
                 if unique
-                    && output.starts_with('T')
+                    && matches!(output, Ty::Variable(..))
                     && matches!(mode, CallMode::Argument(_))
                     && inferred
-                    && let Some(upper) = self.open_result_bounds(sig, args)?
+                    && let Some(upper) = self.open_result_bounds(&declaration, args)?
                 {
                     return Ok(CallResult::Deferred(upper));
                 }
-                if !(matches!(mode, CallMode::Argument(_)) && output.starts_with('L'))
-                    && output.split('^').next()
-                        != method.member.descriptor.split_once(')').map(|(_, r)| r)
+                if !(matches!(mode, CallMode::Argument(_))
+                    && matches!(output, Ty::Class(_) | Ty::Applied(..) | Ty::Inner(..)))
+                    && output != &ret
                 {
                     return Ok(CallResult::Unknown);
                 }
@@ -1234,14 +1235,10 @@ impl<'s> Body<'s, '_, '_> {
             functional: FunctionalOperand::Lambda,
             ..Inference::default()
         };
-        let choices = self.symbols.potential_targets(
-            &self.class.name,
-            lookup,
-            name,
-            &expressions,
-            site,
-            at,
-        )?;
+        let search = self.symbols.search(lookup, name, at)?;
+        let choices =
+            self.symbols
+                .potential_targets(&self.class.name, &search, &expressions, site, at)?;
         if choices
             .potential
             .iter()

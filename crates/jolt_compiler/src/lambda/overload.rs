@@ -39,8 +39,8 @@ use crate::{
     body::Body,
     error,
     expression::functional_operand,
-    generics::{FunctionalOperand, FunctionalTargets, Inference},
-    symbols::{MethodLookup, Phase, Resolved, Selection, Symbols, most_specific, resolution_order},
+    generics::{FunctionalOperand, FunctionalTargets, Inference, OpenMethod},
+    symbols::{MethodSearch, Phase, Resolved, Selection, Symbols, most_specific, resolution_order},
     types::Ty,
     unsupported,
 };
@@ -53,8 +53,8 @@ use shape::Shape;
 
 // Keep the declarations separate from their instantiated targets. A
 // diagnostic names the original signatures, even after varargs expansion.
-struct Choices {
-    methods: Vec<Resolved>,
+struct Choices<'a> {
+    methods: &'a [Resolved],
     potential: Vec<Choice>,
     wrong_arity: Vec<usize>,
 }
@@ -77,7 +77,7 @@ struct Choice {
     result: Ty,
     spread: bool,
     can_spread: bool,
-    generic: Option<String>,
+    generic: Option<OpenMethod>,
     inputs: HashMap<String, Ty>,
 }
 
@@ -86,10 +86,10 @@ impl Choice {
     /// a supplier or implicitly typed lambda elsewhere in the same invocation.
     fn select(mut self) -> FunctionalSelection {
         self.params.truncate(self.arity);
-        if let Some(sig) = self.generic.as_deref().filter(|_| !self.inputs.is_empty()) {
+        if let Some(sig) = self.generic.as_ref().filter(|_| !self.inputs.is_empty()) {
             for (i, param) in self.params.iter_mut().enumerate() {
-                if let Some(formal) = Symbols::functional_formal(sig, i) {
-                    param.substitute_functional(&formal, Some(&self.inputs));
+                if let Some(formal) = sig.params.get(i) {
+                    param.substitute_functional(formal, Some(&self.inputs));
                 }
             }
         }
@@ -121,22 +121,22 @@ struct Recovery<'a> {
 }
 
 impl Symbols<'_> {
-    fn potential_targets(
+    fn potential_targets<'a>(
         &mut self,
         caller: &str,
-        lookup: MethodLookup<'_>,
-        name: &str,
+        search: &'a MethodSearch<'_>,
         expressions: &[j::Expression<'_>],
         site: Inference<'_>,
         at: Node<'_>,
-    ) -> Result<Choices> {
+    ) -> Result<Choices<'a>> {
+        let lookup = search.lookup;
+        let name = search.name;
         let owner = lookup.owner(at)?;
         let arity = expressions.len();
         let mut potential = vec![];
         let mut wrong_arity = vec![];
-        let mut methods = self.candidates(lookup, name, at)?;
-        let overloaded = methods.len() > 1;
-        for (index, method) in methods.iter_mut().enumerate() {
+        let methods = &search.methods;
+        for (index, method) in methods.iter().enumerate() {
             if !self.accessible(lookup.caller(caller), method, at)? {
                 continue;
             }
@@ -164,34 +164,30 @@ impl Symbols<'_> {
                 wrong_arity.push(index);
                 continue;
             }
-            let mut results = Vec::new();
-            for i in 0..params.len() {
-                if expressions.get(i).is_some_and(|&e| {
+            let count = params.len();
+            let slots = (0..count).filter_map(|i| {
+                let expr = expressions.get(i).copied();
+                if matches!(expr, Some(j::Expression::MethodReferenceExpression(_))) {
+                    Some(FunctionalOperand::Reference)
+                } else if expr.is_some_and(|e| {
                     functional_operand(e) || matches!(e, j::Expression::ClassLiteralExpression(_))
-                }) || spread && i + 1 == params.len()
+                }) || spread && i + 1 == count
                 {
-                    // An already evaluated class literal fixes Class<E> by
-                    // equality. Test applicability with that binding before
-                    // comparing a later lambda against competing overloads.
-                    let mut context = site;
-                    if i < site.prior.len() && !spread {
-                        context.hints = site.prior;
-                    }
-                    if matches!(
-                        expressions.get(i),
-                        Some(j::Expression::MethodReferenceExpression(_))
-                    ) {
-                        context.functional = FunctionalOperand::Reference;
-                    }
-                    let (param, result_slot) =
-                        self.contextual_parameter(owner, method, i, &params, context, at)?;
-                    params[i] = param;
-                    if let Some(slot) = result_slot {
-                        results.resize(i + 1, None);
-                        results[i] = Some(slot);
-                    }
+                    Some(FunctionalOperand::Lambda)
+                } else {
+                    None
                 }
+                .map(|kind| (i, kind))
+            });
+            // An already evaluated class literal supplies Class<E> by
+            // equality. A spread operand targets the component, so only
+            // fixed parameters contribute to this provisional prefix.
+            let mut provisional = site;
+            if spread {
+                provisional.prior = &site.prior[..site.prior.len().min(count.saturating_sub(1))];
             }
+            let results =
+                self.contextual_parameters(owner, method, &mut params, slots, provisional, at)?;
             if spread {
                 let Some(Ty::Array(element)) = params.pop() else {
                     return Err(unsupported(at, "functional varargs signature"));
@@ -207,11 +203,7 @@ impl Symbols<'_> {
             {
                 continue;
             }
-            let signature = if overloaded {
-                method.member.signature.clone()
-            } else {
-                method.member.signature.take()
-            };
+            let signature = method.member.signature.as_deref();
             potential.push(Choice {
                 method: index,
                 recovered: false,
@@ -222,7 +214,7 @@ impl Symbols<'_> {
                 spread,
                 can_spread: varargs && !spread,
                 inputs: HashMap::new(),
-                generic: self.functional_signature(owner, signature, site, at)?,
+                generic: self.open_method(owner, signature, site, at)?,
             });
         }
         Ok(Choices {
@@ -251,9 +243,12 @@ impl<'s> Body<'s, '_, '_> {
                     && matches!(expr, j::Expression::MethodReferenceExpression(_))
                     && ty.arguments().iter().any(|arg| arg.primitive().is_some())
                 {
-                    Symbols::functional_formal(sig, i).filter(|p| p.class_name() == ty.class_name())
+                    sig.params
+                        .get(i)
+                        .cloned()
+                        .filter(|p| p.class_name() == ty.class_name())
                 } else {
-                    Symbols::open_functional_parameter(sig, i, ty)
+                    sig.parameter(i, ty)
                 };
                 let Some(open) = formal else {
                     continue;
@@ -303,7 +298,7 @@ impl<'s> Body<'s, '_, '_> {
             }
             for (i, open, inputs) in upper {
                 self.bind_inputs(
-                    choice.generic.as_deref().at(at)?,
+                    choice.generic.as_ref().at(at)?,
                     inputs,
                     &open,
                     &mut choice.params[i],
@@ -317,7 +312,7 @@ impl<'s> Body<'s, '_, '_> {
 
     fn bind_inputs(
         &mut self,
-        sig: &str,
+        sig: &OpenMethod,
         inputs: Vec<Ty>,
         open: &Ty,
         ty: &mut Ty,
@@ -326,9 +321,12 @@ impl<'s> Body<'s, '_, '_> {
     ) -> Result<()> {
         let inferred = self.symbols.infer_inputs(inputs, open, ty, bindings, at)?;
         if let Some(sam) = inferred
-            && self
-                .symbols
-                .unchecked_input_bounds(sig, &sam.parameters, bindings, at)?
+            && self.symbols.unchecked_input_bounds(
+                &sig.declaration,
+                &sam.parameters,
+                bindings,
+                at,
+            )?
         {
             crate::diagnostic::lint::unchecked(self.class, self.symbols, at, &self.locals);
         }
@@ -345,13 +343,16 @@ impl<'s> Body<'s, '_, '_> {
         mut lower: HashMap<String, Ty>,
         at: Node<'_>,
     ) -> Result<()> {
-        let sig = choice.generic.as_deref().at(at)?;
+        let sig = choice.generic.as_ref().at(at)?;
         for (i, (ty, &expr)) in choice.params.iter().zip(expressions).enumerate() {
             if !functional_operand(expr) || !matches!(ty, Ty::Applied(..)) {
                 continue;
             }
-            let Some(formal) =
-                Symbols::functional_formal(sig, i).filter(|p| p.class_name() == ty.class_name())
+            let Some(formal) = sig
+                .params
+                .get(i)
+                .cloned()
+                .filter(|p| p.class_name() == ty.class_name())
             else {
                 continue;
             };
@@ -383,8 +384,7 @@ impl<'s> Body<'s, '_, '_> {
 
     pub(crate) fn functional_targets(
         &mut self,
-        lookup: MethodLookup<'_>,
-        name: &str,
+        search: &MethodSearch<'_>,
         expressions: &[j::Expression<'s>],
         prior: &[Ty],
         site: Inference<'_>,
@@ -392,8 +392,7 @@ impl<'s> Body<'s, '_, '_> {
     ) -> Result<FunctionalSelection> {
         let mut choices = self.symbols.potential_targets(
             &self.class.name,
-            lookup,
-            name,
+            search,
             expressions,
             Inference { prior, ..site },
             at,
@@ -419,13 +418,13 @@ impl<'s> Body<'s, '_, '_> {
             });
         }
         let mut choice = self.symbols.select_functional(
-            name,
+            search.name,
             choices,
             &shapes,
             expressions[prior.len()].syntax(),
             Some(Recovery {
                 source: self.class.unit.source,
-                owner: lookup.owner(at)?,
+                owner: search.lookup.owner(at)?,
                 site: Inference { prior, ..site },
             }),
             at,
@@ -441,7 +440,7 @@ impl Symbols<'_> {
         name: &str,
         Choices {
             methods, potential, ..
-        }: Choices,
+        }: Choices<'_>,
         shapes: &[Shape],
         operand: Node<'_>,
         recovery: Option<Recovery<'_>>,
@@ -536,24 +535,23 @@ impl Symbols<'_> {
                 _ => Ty::Null,
             })
             .collect();
-        for (i, shape) in shapes.iter().enumerate() {
-            if matches!(shape, Shape::Argument(_)) || shape.exact() {
-                continue;
-            }
-            let (target, result) = self.contextual_parameter(
-                owner,
-                method,
-                i,
-                &choice.params,
-                Inference {
-                    hints: &hints,
-                    ..site
-                },
-                at,
-            )?;
-            choice.params[i] = target;
+        let slots = shapes.iter().enumerate().filter_map(|(i, shape)| {
+            (!matches!(shape, Shape::Argument(_)) && !shape.exact()).then_some((i, site.functional))
+        });
+        let results = self.contextual_parameters(
+            owner,
+            method,
+            &mut choice.params,
+            slots.clone(),
+            Inference {
+                hints: &hints,
+                ..site
+            },
+            at,
+        )?;
+        for (i, _) in slots {
             if let Some(slot) = choice.results.get_mut(i) {
-                *slot = result;
+                *slot = results.get(i).copied().flatten();
             }
         }
         Ok(())
@@ -651,7 +649,7 @@ impl Symbols<'_> {
             }
             let declared = if let Some(sig) = &choice.generic
                 && let Some(inputs) = shape.inputs()
-                && let Some(open) = Self::open_functional_parameter(sig, i, target)
+                && let Some(open) = sig.parameter(i, target)
             {
                 match self.infer_inputs(inputs, &open, target, &mut choice.inputs, at) {
                     Ok(declared) => declared,

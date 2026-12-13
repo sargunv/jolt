@@ -47,12 +47,23 @@ tree copy per pass.
 
 ## Migration order
 
-1. **Keep one inference context per candidate throughout attribution.**
-   `generics/context.rs` separates signature decoding from constraint reduction.
-   `parameter_target` and `specialize_to` use the same solver but construct
-   separate contexts. Move the lifetime of that state to overload resolution.
-   Decode the method type once at the source or binary boundary. Give
-   declaration variables identity by owner and parameter index and allocate
+1. **Scope inference to one instantiation attempt.** `MethodSearch` retains
+   ordered declarations for an invocation. Each worker shares immutable
+   `MethodType` values by full signature. `contextual_parameters` projects
+   sibling functional operands together. `specialize_to` checks the completed
+   argument types. The remaining work is to keep constraints alive as deferred
+   expressions are attributed.
+
+   Follow `Resolve.selectBest`, `rawInstantiate` and `checkMethod`.
+   Applicability, specificity and checking the selected method can all
+   instantiate the same declaration with fresh variables. Within one
+   `Infer.instantiateMethod`, carry one context through argument constraints,
+   incorporation, target constraints when applicable, deferred completion and
+   solving. For `anyPoly`, follow `PartiallyInferredMethodType` and restore the
+   saved context after testing each target. Never cache a solved substitution by
+   signature or source position.
+
+   Give declaration variables identity by owner and parameter index and allocate
    fresh inference variables per instantiation. Keep equality, lower, upper and
    throws bounds on those variables, including conflicting bounds needed for
    diagnostics. A Java wildcard, a missing constraint and the null type have
