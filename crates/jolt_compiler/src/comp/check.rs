@@ -715,7 +715,19 @@ fn first_flag(f: u64) -> u64 {
 /// Format a symbol's display name for diagnostics.
 pub(crate) fn sym_display_name(ctx: &CompilerContext<'_>, sym: SymId) -> String {
     match &ctx.syms[sym].detail {
-        SymKind::Class(c) => ctx.names.as_str(c.fullname).to_owned(),
+        SymKind::Class(c) => {
+            let full = ctx.names.as_str(c.fullname);
+            if full.is_empty() {
+                let flat = ctx.names.as_str(c.flatname);
+                if flat.is_empty() {
+                    "<anonymous>".to_owned()
+                } else {
+                    format!("<anonymous {flat}>")
+                }
+            } else {
+                full.to_owned()
+            }
+        }
         SymKind::Package(p) => {
             let s = ctx.names.as_str(p.fullname);
             if s.is_empty() {
@@ -1915,6 +1927,32 @@ pub(crate) fn check_class(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId) 
             && types::first_unimplemented_abstract(ctx, csym).is_some()
         {
             ctx.syms[csym].flags |= flags::ABSTRACT;
+            if let Some(cdef) = cdef_opt
+                && let TreeKind::ClassDecl { ref defs, .. } = ctx.trees[cdef].kind
+            {
+                let defs = defs.clone();
+                for d in defs {
+                    if let TreeKind::VarDecl {
+                        mods,
+                        init: Some(init_tree),
+                        ..
+                    } = ctx.trees[d].kind
+                        && (tree_info::flags(&ctx.trees, mods) & flags::ENUM) != 0
+                        && matches!(
+                            ctx.trees[init_tree].kind,
+                            TreeKind::NewClass { def: None, .. }
+                        )
+                    {
+                        let cname = sym_display_name(ctx, csym);
+                        ctx.log.error(
+                            ctx.trees[d].pos,
+                            "compiler.err.abstract.cant.be.instantiated",
+                            vec![cname.clone()],
+                            format!("{cname} is abstract; cannot be instantiated"),
+                        );
+                    }
+                }
+            }
         }
     }
     let cflags = ctx.syms[csym].flags;
@@ -1949,7 +1987,7 @@ pub(crate) fn check_class(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId) 
             check_non_cyclic_elements(ctx, cdef, csym);
         }
         check_class_decl_members(ctx, cdef, cenv, csym);
-        annotate::organize_type_annotations_class(ctx, cdef, cenv, csym);
+        annotate::organize_type_annotations_signatures_class(ctx, cdef, cenv, csym);
     }
 }
 
@@ -3129,11 +3167,72 @@ fn check_inherited_clashes(
         if list.len() < 2 {
             continue;
         }
+        // Check bridge-method erasure clashes (`Check.checkOverrideClashes`,
+        // `compiler.err.name.clash.same.erasure.no.override.1`): when `m` in `csym` overrides
+        // `sup_m` with a different erased parameter signature, the bridge for `sup_m` cannot
+        // clash with another unrelated method `other` in `csym`'s closure.
+        for &m in &list {
+            if ctx.syms[m].owner != Some(csym) || (ctx.syms[m].flags & flags::STATIC) != 0 {
+                continue;
+            }
+            let m_erased = types::erasure(ctx, ctx.syms[m].ty);
+            let mut reported_bridge = false;
+            for &sup_m in &list {
+                if sup_m == m
+                    || ctx.syms[sup_m].owner == Some(csym)
+                    || (ctx.syms[sup_m].flags & flags::STATIC) != 0
+                {
+                    continue;
+                }
+                if !types::overrides_ex(ctx, m, sup_m, csym, false, false) {
+                    continue;
+                }
+                let sup_erased = types::erasure(ctx, ctx.syms[sup_m].ty);
+                if types::has_same_args(ctx, m_erased, sup_erased) {
+                    continue;
+                }
+                for &other in &list {
+                    if other == m || other == sup_m || (ctx.syms[other].flags & flags::STATIC) != 0
+                    {
+                        continue;
+                    }
+                    let other_erased = types::erasure(ctx, ctx.syms[other].ty);
+                    if !types::has_same_args(ctx, other_erased, sup_erased) {
+                        continue;
+                    }
+                    if types::overrides_ex(ctx, m, other, csym, false, false)
+                        || types::overrides_ex(ctx, other, sup_m, csym, false, false)
+                        || types::overrides_ex(ctx, sup_m, other, csym, false, false)
+                    {
+                        continue;
+                    }
+                    let err_pos = method_positions.get(&m).copied().unwrap_or(pos);
+                    let mname = ctx.names.as_str(name).to_owned();
+                    let l_m = sym_location_name(ctx, m);
+                    let l_o = sym_location_name(ctx, other);
+                    ctx.log.error(
+                        err_pos,
+                        "compiler.err.name.clash.same.erasure.no.override.1",
+                        vec![mname.clone(), l_m.clone(), mname.clone(), l_o.clone()],
+                        format!(
+                            "name clash: {mname} in {l_m} clashes with {mname} in {l_o}; both methods have the same erasure, yet neither overrides the other"
+                        ),
+                    );
+                    reported_bridge = true;
+                    break;
+                }
+                if reported_bridge {
+                    break;
+                }
+            }
+        }
+
+        let mut reported_concrete_conflict = false;
         for i in 0..list.len() {
             for j in (i + 1)..list.len() {
                 let m1 = list[i];
                 let m2 = list[j];
-                if m1 == m2 || ctx.syms[m1].owner == ctx.syms[m2].owner {
+                if m1 == m2 {
                     continue;
                 }
                 if (ctx.syms[m1].flags & flags::CLASH) != 0
@@ -3143,12 +3242,113 @@ fn check_inherited_clashes(
                 }
                 let t1 = types::member_type(ctx, cty, m1);
                 let t2 = types::member_type(ctx, cty, m2);
+                let o1 = ctx.syms[m1].owner;
+                let o2 = ctx.syms[m2].owner;
+
+                // Check concrete inheritance conflict (`Check.checkCompatibleConcretes`, JLS §8.4.8.4):
+                // two distinct inherited methods that collapse to override-equivalent signatures in
+                // `csym` without one overriding the other in its declaring class.
+                if !reported_concrete_conflict
+                    && o1 != Some(csym)
+                    && o2 != Some(csym)
+                    && (ctx.syms[m1].flags & flags::STATIC) == 0
+                    && (ctx.syms[m2].flags & flags::STATIC) == 0
+                    && types::override_equivalent(ctx, t1, t2)
+                {
+                    let f1_abs = (ctx.syms[m1].flags & flags::ABSTRACT) != 0;
+                    let f2_abs = (ctx.syms[m2].flags & flags::ABSTRACT) != 0;
+                    let same_owner = o1 == o2;
+                    let both_class_concrete = !f1_abs
+                        && !f2_abs
+                        && o1.is_some_and(|s| (ctx.syms[s].flags & flags::INTERFACE) == 0)
+                        && o2.is_some_and(|s| (ctx.syms[s].flags & flags::INTERFACE) == 0);
+                    let one_concrete_same_owner = same_owner && (!f1_abs || !f2_abs) && {
+                        if !f1_abs && !f2_abs {
+                            true
+                        } else {
+                            // If one is concrete and one is abstract in the same generic class
+                            // (e.g. `abstract String apply(T)` and `String apply(String)` in `Base<T>`),
+                            // the concrete method implements the abstract one if its return type is
+                            // return-type-substitutable for the abstract method's return type.
+                            let (conc_ty, abs_ty) = if !f1_abs { (t1, t2) } else { (t2, t1) };
+                            let r_conc = types::return_type(ctx, conc_ty);
+                            let r_abs = types::return_type(ctx, abs_ty);
+                            let ret_sub = if types::is_primitive(ctx, r_conc)
+                                || types::is_primitive(ctx, r_abs)
+                                || ctx.types[r_conc].tag == TypeTag::Void
+                                || ctx.types[r_abs].tag == TypeTag::Void
+                            {
+                                types::is_same_type(ctx, r_conc, r_abs)
+                            } else {
+                                types::is_subtype(ctx, r_conc, r_abs)
+                            };
+                            !ret_sub
+                        }
+                    };
+                    if both_class_concrete || one_concrete_same_owner {
+                        let resolved_in_csym = list.iter().any(|&own_m| {
+                            ctx.syms[own_m].owner == Some(csym)
+                                && (ctx.syms[own_m].flags & flags::STATIC) == 0
+                                && {
+                                    let ot = types::member_type(ctx, cty, own_m);
+                                    types::override_equivalent(ctx, ot, t1)
+                                }
+                        });
+                        if resolved_in_csym {
+                            continue;
+                        }
+                        let o1_overrides_o2 = !same_owner
+                            && o1.is_some_and(|s1| {
+                                types::overrides_ex(ctx, m1, m2, s1, false, false)
+                            });
+                        let o2_overrides_o1 = !same_owner
+                            && o2.is_some_and(|s2| {
+                                types::overrides_ex(ctx, m2, m1, s2, false, false)
+                            });
+                        if !o1_overrides_o2 && !o2_overrides_o1 {
+                            let mname = ctx.names.as_str(name).to_owned();
+                            let l1 = sym_location_name(ctx, m1);
+                            let l2 = sym_location_name(ctx, m2);
+                            ctx.log.error(
+                                pos,
+                                "compiler.err.concrete.inheritance.conflict",
+                                vec![mname.clone(), l1.clone(), l2.clone()],
+                                format!(
+                                    "methods {mname} from {l1} and {mname} from {l2} are inherited with the same signature"
+                                ),
+                            );
+                            reported_concrete_conflict = true;
+                            continue;
+                        }
+                    }
+                }
+
+                if o1 == o2 {
+                    continue;
+                }
                 if types::is_subsignature(ctx, t1, t2) || types::is_subsignature(ctx, t2, t1) {
                     continue;
                 }
                 let e1 = types::erasure(ctx, t1);
                 let e2 = types::erasure(ctx, t2);
                 if types::has_same_args(ctx, e1, e2) {
+                    // If `csym` itself declares a method whose signature is a subsignature of both
+                    // `t1` and `t2` (e.g. a raw override `count(List)` overriding `count(List<String>)`
+                    // and `count(List<Integer>)`), it overrides both and resolves the clash.
+                    let resolved_by_subsig = o1 != Some(csym)
+                        && o2 != Some(csym)
+                        && list.iter().any(|&own_m| {
+                            ctx.syms[own_m].owner == Some(csym)
+                                && (ctx.syms[own_m].flags & flags::STATIC) == 0
+                                && {
+                                    let ot = types::member_type(ctx, cty, own_m);
+                                    types::is_subsignature(ctx, ot, t1)
+                                        && types::is_subsignature(ctx, ot, t2)
+                                }
+                        });
+                    if resolved_by_subsig {
+                        continue;
+                    }
                     let err_pos = method_positions
                         .get(&m1)
                         .or_else(|| method_positions.get(&m2))
@@ -3201,20 +3401,31 @@ fn check_class_decl_members(ctx: &mut CompilerContext<'_>, cdef: TreeId, cenv: E
     }
     let anon_prechecked = CHECKED_ANON_TREES.with(|s| s.borrow().contains(&cdef));
 
-    let (cdef_pos, extending, implementing, defs) = match &ctx.trees[cdef].kind {
+    let (cdef_pos, class_typarams, extending, implementing, defs) = match &ctx.trees[cdef].kind {
         TreeKind::ClassDecl {
+            typarams,
             extending,
             implementing,
             defs,
             ..
         } => (
             ctx.trees[cdef].pos,
+            typarams.clone(),
             *extending,
             implementing.clone(),
             defs.clone(),
         ),
         _ => return,
     };
+
+    for &tp in &class_typarams {
+        if let TreeKind::TypeParameter { ref bounds, .. } = ctx.trees[tp].kind
+            && bounds.len() >= 2
+        {
+            let bounds = bounds.clone();
+            check_intersection_bounds(ctx, ctx.trees[tp].pos, &bounds);
+        }
+    }
 
     let cflags = ctx.syms[csym].flags;
     let is_intf = (cflags & flags::INTERFACE) != 0;
@@ -3282,6 +3493,7 @@ fn check_class_decl_members(ctx: &mut CompilerContext<'_>, cdef: TreeId, cenv: E
             TreeKind::MethodDecl {
                 typarams,
                 restype,
+                recvparam,
                 params,
                 thrown,
                 body,
@@ -3293,6 +3505,73 @@ fn check_class_decl_members(ctx: &mut CompilerContext<'_>, cdef: TreeId, cenv: E
                 let mflags = ctx.syms[msym].flags;
                 let mlint = effective_lint(ctx, msym);
                 let is_ctor = ctx.syms[msym].name == ctx.names.init;
+
+                for &tp in &typarams {
+                    if let Some(tv) = ctx.trees[tp].ty {
+                        check_non_cyclic_tvar(ctx, ctx.trees[tp].pos, tv);
+                    }
+                    if let TreeKind::TypeParameter { ref bounds, .. } = ctx.trees[tp].kind
+                        && bounds.len() >= 2
+                    {
+                        let bounds = bounds.clone();
+                        check_intersection_bounds(ctx, ctx.trees[tp].pos, &bounds);
+                    }
+                }
+
+                // Validate explicit receiver parameter (`Check.validateReceiver`, JLS §8.4.1 / §8.8.1).
+                if let Some(rp) = recvparam
+                    && let TreeKind::VarDecl {
+                        vartype: Some(rp_vt),
+                        ..
+                    } = ctx.trees[rp].kind
+                    && let Some(rp_ty) = ctx.trees[rp_vt].ty
+                    && !types::is_erroneous(ctx, rp_ty)
+                {
+                    let expected_ty = if is_ctor {
+                        let encl = types::enclosing_type(ctx, ctx.syms[csym].ty);
+                        if ctx.types[encl].tag == TypeTag::Class
+                            && (ctx.syms[csym].flags & flags::STATIC) == 0
+                        {
+                            Some(encl)
+                        } else if (ctx.syms[csym].flags & flags::STATIC) == 0
+                            && let Some(owner) = ctx.syms[csym].owner
+                            && ctx.syms[owner].kind == Kind::Mth
+                            && (ctx.syms[owner].flags & flags::STATIC) == 0
+                            && let Some(ec) = encl_class(ctx, owner)
+                        {
+                            Some(ctx.syms[ec].ty)
+                        } else {
+                            None
+                        }
+                    } else if (mflags & flags::STATIC) != 0 {
+                        None
+                    } else {
+                        Some(ctx.syms[csym].ty)
+                    };
+                    match expected_ty {
+                        Some(exp) if types::is_same_type(ctx, rp_ty, exp) => {}
+                        Some(exp) => {
+                            let found_s = type_display_name(ctx, rp_ty);
+                            let exp_s = type_display_name(ctx, exp);
+                            ctx.log.error(
+                                ctx.trees[rp_vt].pos,
+                                "compiler.err.incorrect.receiver.type",
+                                vec![exp_s.clone(), found_s.clone()],
+                                format!(
+                                    "the receiver type does not match the enclosing class type; required: {exp_s}, found: {found_s}"
+                                ),
+                            );
+                        }
+                        None => {
+                            ctx.log.error(
+                                ctx.trees[rp].pos,
+                                "compiler.err.receiver.parameter.not.applicable.constructor.toplevel.class",
+                                Vec::new(),
+                                "receiver parameter not applicable for static method or top-level constructor".to_owned(),
+                            );
+                        }
+                    }
+                }
 
                 // Method body checks (`modifiers-interface-methods`, `modifiers-annotation-method`,
                 // `Attr.java:1188-1199`).
@@ -3606,13 +3885,14 @@ fn check_record_method(
     if ctx.syms[msym].name == ctx.names.init && (mflags & flags::GENERATEDCONSTR) == 0 {
         let is_canonical = (mflags & flags::RECORD) != 0;
         let is_compact = (mflags & flags::COMPACT_RECORD_CONSTRUCTOR) != 0;
-        let first_stat = body.and_then(|b| match &ctx.trees[b].kind {
-            TreeKind::Block { stats, .. } => stats.first().copied(),
-            _ => None,
-        });
-        let has_this_call =
-            first_stat.is_some_and(|st| tree_info::is_self_call(&ctx.trees, st, &ctx.names));
-        let has_any_ctor_call = first_stat.is_some_and(|st| {
+        let body_stats: &[TreeId] = match body.map(|b| &ctx.trees[b].kind) {
+            Some(TreeKind::Block { stats, .. }) => stats.as_slice(),
+            _ => &[],
+        };
+        let has_this_call = body_stats
+            .iter()
+            .any(|&st| tree_info::is_self_call(&ctx.trees, st, &ctx.names));
+        let has_any_ctor_call = body_stats.iter().any(|&st| {
             tree_info::is_self_call(&ctx.trees, st, &ctx.names)
                 || tree_info::is_super_call(&ctx.trees, st, &ctx.names)
         });
@@ -3850,7 +4130,8 @@ fn validate_type_tree_bounds(ctx: &mut CompilerContext<'_>, tree: TreeId) {
             {
                 let decl_ty = ctx.syms[tsym].ty;
                 let formals = types::all_params(ctx, decl_ty);
-                let actuals = types::all_params(ctx, ty);
+                let cap_ty = types::capture(ctx, ty);
+                let actuals = types::all_params(ctx, cap_ty);
                 let forms = types::type_args(ctx, decl_ty);
                 let args_ty = types::type_args(ctx, ty);
 
@@ -3933,14 +4214,21 @@ fn check_extends_bound(ctx: &mut CompilerContext<'_>, a: TypeId, bound: TypeId) 
             ..
         } => {
             let mut warn = false;
-            types::is_castable(ctx, bound, inner, &mut warn)
+            if !types::is_castable(ctx, bound, inner, &mut warn) {
+                return false;
+            }
+            // JLS §4.5 / §5.1.10 / §4.9: the captured intersection `glb(inner, bound)` is
+            // ill-formed if a non-interface component of `inner` and a non-interface component
+            // of `bound` (e.g. a class `Item` and a captured/type variable `CAP#1`) are not
+            // subtypes of one another.
+            glb_components_compatible(ctx, inner, bound)
         }
         TypeKind::Wildcard {
             kind: crate::code::BoundKind::Super,
             ty: inner,
             ..
         } => {
-            if ctx.types[bound].tag == TypeTag::Class {
+            if matches!(ctx.types[bound].tag, TypeTag::Class | TypeTag::TypeVar) {
                 types::is_subtype(ctx, inner, bound)
             } else {
                 true
@@ -3951,6 +4239,45 @@ fn check_extends_bound(ctx: &mut CompilerContext<'_>, a: TypeId, bound: TypeId) 
             types::is_subtype(ctx, upper, bound)
         }
     }
+}
+
+fn non_interface_components(ctx: &mut CompilerContext<'_>, ty: TypeId) -> Vec<TypeId> {
+    if types::is_compound(ctx, ty) {
+        types::direct_supertypes(ctx, ty)
+            .into_iter()
+            .filter(|&c| {
+                ctx.types[c].tag == TypeTag::TypeVar
+                    || ctx.types[c].tag == TypeTag::Array
+                    || (ctx.types[c].tag == TypeTag::Class
+                        && !ctx.types[c]
+                            .tsym
+                            .is_some_and(|s| ctx.syms[s].is_interface()))
+            })
+            .collect()
+    } else if ctx.types[ty].tag == TypeTag::TypeVar
+        || ctx.types[ty].tag == TypeTag::Array
+        || (ctx.types[ty].tag == TypeTag::Class
+            && !ctx.types[ty]
+                .tsym
+                .is_some_and(|s| ctx.syms[s].is_interface()))
+    {
+        vec![ty]
+    } else {
+        Vec::new()
+    }
+}
+
+fn glb_components_compatible(ctx: &mut CompilerContext<'_>, t1: TypeId, t2: TypeId) -> bool {
+    let c1s = non_interface_components(ctx, t1);
+    let c2s = non_interface_components(ctx, t2);
+    for &c1 in &c1s {
+        for &c2 in &c2s {
+            if !types::is_subtype(ctx, c1, c2) && !types::is_subtype(ctx, c2, c1) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Pre-check Javadoc `@deprecated` without `@Deprecated` on members of anonymous classes
@@ -5572,6 +5899,41 @@ fn scan_type_annotations(
                 scan_type_annotations(ctx, a, env, inside_body);
             }
         }
+        TreeKind::Select { selected, sym, .. } => {
+            // Check JLS §9.7.4: a scoping construct (package or enclosing class of a `static`
+            // nested type) cannot be annotated with a type-use annotation.
+            let sel_is_static_type = sym.is_some_and(|s| {
+                ctx.syms[s].kind == Kind::Typ && (ctx.syms[s].flags & flags::STATIC) != 0
+            });
+            let qual_is_pkg = tree_info::symbol(&ctx.trees, selected)
+                .is_some_and(|s| ctx.syms[s].kind == Kind::Pck);
+            if sel_is_static_type || qual_is_pkg {
+                let mut q = selected;
+                loop {
+                    match ctx.trees[q].kind.clone() {
+                        TreeKind::TypeApply { clazz, .. } => q = clazz,
+                        TreeKind::AnnotatedType { annotations, .. } => {
+                            let apos = annotations
+                                .first()
+                                .map_or(ctx.trees[q].pos, |&a| ctx.trees[a].pos);
+                            ctx.log.error(
+                                apos,
+                                "compiler.err.type.annotation.inadmissible",
+                                Vec::new(),
+                                "scoping construct cannot be annotated with type-use annotation"
+                                    .to_owned(),
+                            );
+                            break;
+                        }
+                        TreeKind::Select {
+                            selected: inner, ..
+                        } => q = inner,
+                        _ => break,
+                    }
+                }
+            }
+            scan_type_annotations(ctx, selected, env, inside_body);
+        }
         TreeKind::Wildcard { inner: Some(i), .. } => {
             scan_type_annotations(ctx, i, env, inside_body);
         }
@@ -5811,9 +6173,6 @@ fn scan_type_annotations(
                 }
             }
         }
-        TreeKind::Select { selected, .. } => {
-            scan_type_annotations(ctx, selected, env, inside_body);
-        }
         TreeKind::Indexed { indexed, index } => {
             scan_type_annotations(ctx, indexed, env, inside_body);
             scan_type_annotations(ctx, index, env, inside_body);
@@ -5853,5 +6212,1023 @@ pub(crate) fn local_class_name(ctx: &mut CompilerContext<'_>, csym: SymId) -> Na
             return flat;
         }
         i += 1;
+    }
+}
+
+// =========================================================================
+// Intersection bounds & body AST rules (`Check.checkIntersection`, JLS §8.9.2,
+// §15.9.2, §15.12.1, §15.27.3)
+// =========================================================================
+
+fn check_intersection_bounds(ctx: &mut CompilerContext<'_>, err_pos: Pos, bound_trees: &[TreeId]) {
+    let mut seen_erased: HashSet<SymId> = HashSet::new();
+    let mut bound_tys: Vec<TypeId> = Vec::with_capacity(bound_trees.len());
+    for (idx, &bt) in bound_trees.iter().enumerate() {
+        let Some(bty) = ctx.trees[bt].ty else {
+            return;
+        };
+        if types::is_erroneous(ctx, bty) {
+            return;
+        }
+        let erased = types::erasure(ctx, bty);
+        if idx >= 1 {
+            let is_intf = ctx.types[erased].tag == TypeTag::Class
+                && ctx.types[erased]
+                    .tsym
+                    .is_some_and(|s| (ctx.syms[s].flags & flags::INTERFACE) != 0);
+            if !is_intf {
+                ctx.log.error(
+                    ctx.trees[bt].pos,
+                    "compiler.err.intf.expected.here",
+                    Vec::new(),
+                    "interface expected here".to_owned(),
+                );
+                return;
+            }
+        }
+        let prev_len = seen_erased.len();
+        check_not_repeated(ctx, ctx.trees[bt].pos, erased, &mut seen_erased);
+        if seen_erased.len() == prev_len && ctx.types[erased].tsym.is_some() {
+            return;
+        }
+        bound_tys.push(bty);
+    }
+
+    if bound_tys.len() < 2 {
+        return;
+    }
+
+    // 1. Check compatible generic supertype parameterizations across all bounds
+    // (`Check.checkCompatibleSupertypes`, e.g. `String & Comparable<Bad>`).
+    let mut seen_supers: HashMap<SymId, TypeId> = HashMap::new();
+    for &bty in &bound_tys {
+        for sup_ty in types::closure(ctx, bty) {
+            let Some(ssym) = ctx.types[sup_ty].tsym else {
+                continue;
+            };
+            if let Some(&prev_ty) = seen_supers.get(&ssym) {
+                if !types::is_raw(ctx, prev_ty)
+                    && !types::is_raw(ctx, sup_ty)
+                    && !types::is_same_type(ctx, prev_ty, sup_ty)
+                {
+                    let sname = sym_display_name(ctx, ssym);
+                    let a1 = type_display_name(ctx, prev_ty);
+                    let a2 = type_display_name(ctx, sup_ty);
+                    ctx.log.error(
+                        err_pos,
+                        "compiler.err.cant.inherit.diff.arg",
+                        vec![sname.clone(), a1.clone(), a2.clone()],
+                        format!("{sname} cannot be inherited with different arguments: <{a1}> and <{a2}>"),
+                    );
+                    return;
+                }
+            } else {
+                seen_supers.insert(ssym, sup_ty);
+            }
+        }
+    }
+
+    // 2. Check method compatibility across all bounds (`Check.checkCompatibleAbstracts`,
+    // `Check.checkOverrideClashes`, `Check.checkDefaultMethodClashes`).
+    let mut methods_by_name: HashMap<NameId, Vec<(SymId, TypeId, SymId)>> = HashMap::new();
+    for &bty in &bound_tys {
+        let cap_ty = if ctx.types[bty].tag == TypeTag::Class {
+            types::capture(ctx, bty)
+        } else {
+            bty
+        };
+        for sup_ty in types::closure(ctx, cap_ty) {
+            let Some(ssym) = ctx.types[sup_ty].tsym else {
+                continue;
+            };
+            if ssym
+                == ctx.types[ctx.symtab.object_type]
+                    .tsym
+                    .unwrap_or(ctx.symtab.no_symbol)
+            {
+                continue;
+            }
+            ctx.complete(ssym);
+            let members = match &ctx.syms[ssym].detail {
+                SymKind::Class(c) => c.members_field,
+                _ => None,
+            };
+            let Some(sc) = members else { continue };
+            for m in ctx.scopes.local_symbols(sc) {
+                let mflags = ctx.syms[m].flags;
+                if ctx.syms[m].kind != Kind::Mth
+                    || ctx.syms[m].name == ctx.names.init
+                    || ctx.syms[m].name == ctx.names.clinit
+                    || (mflags
+                        & (flags::STATIC | flags::PRIVATE | flags::SYNTHETIC | flags::BRIDGE))
+                        != 0
+                {
+                    continue;
+                }
+                let mt = types::member_type(ctx, cap_ty, m);
+                let list = methods_by_name.entry(ctx.syms[m].name).or_default();
+                if !list.iter().any(|&(em, _, _)| em == m) {
+                    list.push((m, mt, ssym));
+                }
+            }
+        }
+    }
+
+    for (name, list) in methods_by_name {
+        if list.len() < 2 {
+            continue;
+        }
+        for i in 0..list.len() {
+            for j in (i + 1)..list.len() {
+                let (m1, t1, o1) = list[i];
+                let (m2, t2, o2) = list[j];
+                if m1 == m2 || o1 == o2 {
+                    continue;
+                }
+                let o1_sub_o2 = types::as_super(ctx, ctx.syms[o1].ty, o2).is_some();
+                let o2_sub_o1 = types::as_super(ctx, ctx.syms[o2].ty, o1).is_some();
+                if (o1_sub_o2 && types::overrides_ex(ctx, m1, m2, o1, false, false))
+                    || (o2_sub_o1 && types::overrides_ex(ctx, m2, m1, o2, false, false))
+                {
+                    continue;
+                }
+                let subsig =
+                    types::is_subsignature(ctx, t1, t2) || types::is_subsignature(ctx, t2, t1);
+                if !subsig {
+                    let e1 = types::erasure(ctx, t1);
+                    let e2 = types::erasure(ctx, t2);
+                    if types::has_same_args(ctx, e1, e2) {
+                        let mname = ctx.names.as_str(name).to_owned();
+                        let l1 = sym_display_name(ctx, o1);
+                        let l2 = sym_display_name(ctx, o2);
+                        ctx.log.error(
+                            err_pos,
+                            "compiler.err.name.clash.same.erasure.no.override",
+                            vec![mname.clone(), l1.clone(), mname.clone(), l2.clone()],
+                            format!(
+                                "name clash: {mname} in {l1} and {mname} in {l2} have the same erasure, yet neither overrides the other"
+                            ),
+                        );
+                        return;
+                    }
+                    continue;
+                }
+                // Override-equivalent methods from unrelated bounds:
+                let f1_abs = (ctx.syms[m1].flags & flags::ABSTRACT) != 0;
+                let f2_abs = (ctx.syms[m2].flags & flags::ABSTRACT) != 0;
+                let o1_intf = (ctx.syms[o1].flags & flags::INTERFACE) != 0;
+                let o2_intf = (ctx.syms[o2].flags & flags::INTERFACE) != 0;
+                if !f1_abs && !f2_abs && o1_intf && o2_intf {
+                    let mname = ctx.names.as_str(name).to_owned();
+                    let l1 = sym_display_name(ctx, o1);
+                    let l2 = sym_display_name(ctx, o2);
+                    ctx.log.error(
+                        err_pos,
+                        "compiler.err.types.incompatible",
+                        vec![l1.clone(), l2.clone(), mname.clone()],
+                        format!("types {l1} and {l2} are incompatible; both define {mname}, but with unrelated defaults"),
+                    );
+                    return;
+                }
+                // Return-type-substitutability check.
+                let r1 = types::return_type(ctx, t1);
+                let r2 = types::return_type(ctx, t2);
+                let ret_ok = if types::is_primitive(ctx, r1)
+                    || types::is_primitive(ctx, r2)
+                    || ctx.types[r1].tag == TypeTag::Void
+                    || ctx.types[r2].tag == TypeTag::Void
+                {
+                    types::is_same_type(ctx, r1, r2)
+                } else {
+                    types::is_subtype(ctx, r1, r2) || types::is_subtype(ctx, r2, r1)
+                };
+                if !ret_ok {
+                    let mname = ctx.names.as_str(name).to_owned();
+                    let l1 = sym_display_name(ctx, o1);
+                    let l2 = sym_display_name(ctx, o2);
+                    ctx.log.error(
+                        err_pos,
+                        "compiler.err.types.incompatible",
+                        vec![l1.clone(), l2.clone(), mname.clone()],
+                        format!("types {l1} and {l2} are incompatible; incompatible return types for {mname}"),
+                    );
+                    return;
+                }
+            }
+        }
+    }
+}
+
+struct BodyRuleCtx {
+    csym: SymId,
+    in_static: bool,
+    forbid_enum_static_ref: Option<SymId>,
+    forbid_self_enum_const: Option<SymId>,
+}
+
+/// Post-attribution body validation pass called from `JavaCompiler::attribute_env`
+/// after `Attr` has attributed all expressions and nested/local/anonymous classes in `env`.
+pub(crate) fn check_attributed_env(ctx: &mut CompilerContext<'_>, env: EnvId) {
+    let root = ctx.envs[env].tree;
+    let mut classes = Vec::new();
+    collect_attributed_classes(ctx, root, &mut classes);
+    for (cdef, csym) in classes {
+        check_class_body_rules(ctx, cdef, csym);
+    }
+}
+
+fn collect_attributed_classes(
+    ctx: &CompilerContext<'_>,
+    tree: TreeId,
+    out: &mut Vec<(TreeId, SymId)>,
+) {
+    let mut stack = vec![tree];
+    while let Some(cur) = stack.pop() {
+        match &ctx.trees[cur].kind {
+            TreeKind::ClassDecl { sym, defs, .. } => {
+                if let Some(csym) = *sym {
+                    out.push((cur, csym));
+                }
+                for &d in defs.iter().rev() {
+                    stack.push(d);
+                }
+            }
+            TreeKind::CompilationUnit { defs, .. } => {
+                for &d in defs.iter().rev() {
+                    stack.push(d);
+                }
+            }
+            TreeKind::MethodDecl { body: Some(b), .. } => stack.push(*b),
+            TreeKind::Block { stats, .. } => {
+                for &s in stats.iter().rev() {
+                    stack.push(s);
+                }
+            }
+            TreeKind::VarDecl { init: Some(e), .. } => stack.push(*e),
+            TreeKind::NewClass {
+                encl, args, def, ..
+            } => {
+                if let Some(d) = *def {
+                    stack.push(d);
+                }
+                for &a in args.iter().rev() {
+                    stack.push(a);
+                }
+                if let Some(e) = *encl {
+                    stack.push(e);
+                }
+            }
+            TreeKind::Apply { meth, args, .. } => {
+                for &a in args.iter().rev() {
+                    stack.push(a);
+                }
+                stack.push(*meth);
+            }
+            TreeKind::Select { selected, .. }
+            | TreeKind::Exec { expr: selected }
+            | TreeKind::Throw { expr: selected }
+            | TreeKind::Parens { expr: selected }
+            | TreeKind::Yield {
+                value: selected, ..
+            }
+            | TreeKind::Unary { arg: selected, .. }
+            | TreeKind::TypeCast { expr: selected, .. }
+            | TreeKind::InstanceOf { expr: selected, .. }
+            | TreeKind::MemberReference { expr: selected, .. }
+            | TreeKind::LabeledStatement { body: selected, .. } => stack.push(*selected),
+            TreeKind::Return { expr: Some(e) } => stack.push(*e),
+            TreeKind::Assign { lhs, rhs }
+            | TreeKind::AssignOp { lhs, rhs, .. }
+            | TreeKind::Binary { lhs, rhs, .. }
+            | TreeKind::Indexed {
+                indexed: lhs,
+                index: rhs,
+            } => {
+                stack.push(*rhs);
+                stack.push(*lhs);
+            }
+            TreeKind::Conditional {
+                cond,
+                truepart,
+                falsepart,
+                ..
+            } => {
+                stack.push(*falsepart);
+                stack.push(*truepart);
+                stack.push(*cond);
+            }
+            TreeKind::If {
+                cond,
+                thenpart,
+                elsepart,
+            } => {
+                if let Some(el) = *elsepart {
+                    stack.push(el);
+                }
+                stack.push(*thenpart);
+                stack.push(*cond);
+            }
+            TreeKind::WhileLoop { cond, body } | TreeKind::DoWhileLoop { body, cond } => {
+                stack.push(*body);
+                stack.push(*cond);
+            }
+            TreeKind::ForLoop {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                stack.push(*body);
+                for &s in step.iter().rev() {
+                    stack.push(s);
+                }
+                if let Some(c) = *cond {
+                    stack.push(c);
+                }
+                for &i in init.iter().rev() {
+                    stack.push(i);
+                }
+            }
+            TreeKind::EnhancedForLoop { expr, body, .. } => {
+                stack.push(*body);
+                stack.push(*expr);
+            }
+            TreeKind::Switch {
+                selector, cases, ..
+            }
+            | TreeKind::SwitchExpression {
+                selector, cases, ..
+            } => {
+                for &c in cases.iter().rev() {
+                    if let TreeKind::Case { guard, stats, .. } = &ctx.trees[c].kind {
+                        for &s in stats.iter().rev() {
+                            stack.push(s);
+                        }
+                        if let Some(g) = *guard {
+                            stack.push(g);
+                        }
+                    }
+                }
+                stack.push(*selector);
+            }
+            TreeKind::Try {
+                resources,
+                body,
+                catchers,
+                finalizer,
+                ..
+            } => {
+                if let Some(f) = *finalizer {
+                    stack.push(f);
+                }
+                for &c in catchers.iter().rev() {
+                    if let TreeKind::Catch { body: cb, .. } = ctx.trees[c].kind {
+                        stack.push(cb);
+                    }
+                }
+                stack.push(*body);
+                for &r in resources.iter().rev() {
+                    stack.push(r);
+                }
+            }
+            TreeKind::Synchronized { lock, body } => {
+                stack.push(*body);
+                stack.push(*lock);
+            }
+            TreeKind::Assert { cond, detail } => {
+                if let Some(d) = *detail {
+                    stack.push(d);
+                }
+                stack.push(*cond);
+            }
+            TreeKind::NewArray { dims, elems, .. } => {
+                if let Some(el) = elems {
+                    for &e in el.iter().rev() {
+                        stack.push(e);
+                    }
+                }
+                for &d in dims.iter().rev() {
+                    stack.push(d);
+                }
+            }
+            TreeKind::Lambda { body, .. } => stack.push(*body),
+            _ => {}
+        }
+    }
+}
+
+fn check_class_body_rules(ctx: &mut CompilerContext<'_>, cdef: TreeId, csym: SymId) {
+    let defs = match &ctx.trees[cdef].kind {
+        TreeKind::ClassDecl { defs, .. } => defs.clone(),
+        _ => return,
+    };
+    let cflags = ctx.syms[csym].flags;
+    let is_enum = (cflags & flags::ENUM) != 0;
+    let anon_enum_parent = if is_anonymous(ctx, csym) {
+        let st = types::supertype(ctx, ctx.syms[csym].ty);
+        ctx.types[st]
+            .tsym
+            .filter(|&s| (ctx.syms[s].flags & flags::ENUM) != 0)
+    } else {
+        None
+    };
+
+    for def in defs {
+        match ctx.trees[def].kind.clone() {
+            TreeKind::ClassDecl { .. } => {
+                // Nested classes are checked by their own `check_class_decl_members`.
+            }
+            TreeKind::Block {
+                flags: bflags,
+                stats,
+                ..
+            } => {
+                let is_static = (bflags & flags::STATIC) != 0;
+                let mut rctx = BodyRuleCtx {
+                    csym,
+                    in_static: is_static,
+                    forbid_enum_static_ref: if !is_static {
+                        anon_enum_parent.or_else(|| is_enum.then_some(csym))
+                    } else {
+                        None
+                    },
+                    forbid_self_enum_const: None,
+                };
+                for st in stats {
+                    scan_body_rules(ctx, st, &mut rctx);
+                }
+            }
+            TreeKind::MethodDecl {
+                body: Some(b),
+                sym: Some(msym),
+                ..
+            } => {
+                let mflags = ctx.syms[msym].flags;
+                let is_ctor = ctx.syms[msym].name == ctx.names.init;
+                let is_static = (mflags & flags::STATIC) != 0;
+                let mut rctx = BodyRuleCtx {
+                    csym,
+                    in_static: is_static,
+                    forbid_enum_static_ref: if is_ctor && is_enum { Some(csym) } else { None },
+                    forbid_self_enum_const: None,
+                };
+                scan_body_rules(ctx, b, &mut rctx);
+            }
+            TreeKind::VarDecl {
+                init: Some(init_expr),
+                sym: Some(vsym),
+                ..
+            } => {
+                let vflags = ctx.syms[vsym].flags;
+                let is_enum_const = (vflags & flags::ENUM) != 0;
+                let is_static = (vflags & flags::STATIC) != 0;
+                if is_enum_const {
+                    if let TreeKind::NewClass { args, .. } = ctx.trees[init_expr].kind.clone() {
+                        let mut rctx = BodyRuleCtx {
+                            csym,
+                            in_static: true,
+                            forbid_enum_static_ref: None,
+                            forbid_self_enum_const: Some(vsym),
+                        };
+                        for a in args {
+                            scan_body_rules(ctx, a, &mut rctx);
+                        }
+                    }
+                } else {
+                    let mut rctx = BodyRuleCtx {
+                        csym,
+                        in_static: is_static,
+                        forbid_enum_static_ref: if !is_static {
+                            anon_enum_parent.or_else(|| is_enum.then_some(csym))
+                        } else {
+                            None
+                        },
+                        forbid_self_enum_const: None,
+                    };
+                    scan_body_rules(ctx, init_expr, &mut rctx);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_super_expr(ctx: &CompilerContext<'_>, tree: TreeId) -> bool {
+    match ctx.trees[tree].kind {
+        TreeKind::Ident { name, .. } | TreeKind::Select { name, .. } => name == ctx.names._super,
+        _ => false,
+    }
+}
+
+fn check_lambda_object_override(ctx: &mut CompilerContext<'_>, pos: Pos, fi_ty: TypeId) {
+    let erased = types::erasure(ctx, fi_ty);
+    if ctx.types[erased].tag != TypeTag::Class {
+        return;
+    }
+    let Some(obj_sym) = ctx.types[ctx.symtab.object_type].tsym else {
+        return;
+    };
+    ctx.complete(obj_sym);
+    let obj_scope = match &ctx.syms[obj_sym].detail {
+        SymKind::Class(c) => c.members_field,
+        _ => None,
+    };
+    let Some(obj_sc) = obj_scope else { return };
+    for sup_ty in types::closure(ctx, fi_ty) {
+        let Some(ssym) = ctx.types[sup_ty].tsym else {
+            continue;
+        };
+        if (ctx.syms[ssym].flags & flags::INTERFACE) == 0 {
+            continue;
+        }
+        ctx.complete(ssym);
+        let members = match &ctx.syms[ssym].detail {
+            SymKind::Class(c) => c.members_field,
+            _ => None,
+        };
+        let Some(sc) = members else { continue };
+        for m in ctx.scopes.local_symbols(sc) {
+            let mflags = ctx.syms[m].flags;
+            if ctx.syms[m].kind != Kind::Mth
+                || (mflags & flags::DEFAULT) == 0
+                || (mflags & (flags::STATIC | flags::PRIVATE | flags::SYNTHETIC | flags::BRIDGE))
+                    != 0
+            {
+                continue;
+            }
+            let mname = ctx.syms[m].name;
+            let me = types::erasure(ctx, ctx.syms[m].ty);
+            for obj_m in ctx.scopes.get_symbols_by_name(obj_sc, mname) {
+                if ctx.syms[obj_m].kind != Kind::Mth {
+                    continue;
+                }
+                let oflags = ctx.syms[obj_m].flags;
+                if (oflags & (flags::STATIC | flags::PRIVATE)) != 0 {
+                    continue;
+                }
+                let oe = types::erasure(ctx, ctx.syms[obj_m].ty);
+                if types::has_same_args(ctx, me, oe)
+                    && access_rank(oflags) < access_rank(mflags | flags::PUBLIC)
+                {
+                    let frag = cannot_override_frag(ctx, obj_m, m);
+                    ctx.log.error(
+                        pos,
+                        "compiler.err.override.weaker.access",
+                        vec![frag, "public".to_owned()],
+                        format!(
+                            "{} in java.lang.Object cannot implement {} in {}: attempting to assign weaker access privileges",
+                            ctx.names.as_str(mname),
+                            ctx.names.as_str(mname),
+                            sym_display_name(ctx, ssym)
+                        ),
+                    );
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn check_super_call_rules(
+    ctx: &mut CompilerContext<'_>,
+    apply_tree: TreeId,
+    meth: TreeId,
+    selected: TreeId,
+    msym: SymId,
+    csym: SymId,
+) {
+    let mflags = ctx.syms[msym].flags;
+    // Check if `selected` is `T.super` where `T` is an interface.
+    let qual_intf_sym =
+        match ctx.trees[selected].kind {
+            TreeKind::Select {
+                selected: qual,
+                name,
+                ..
+            } if name == ctx.names._super => ctx.trees[qual]
+                .ty
+                .and_then(|t| ctx.types[t].tsym)
+                .filter(|&s| {
+                    ctx.syms[s].kind == Kind::Typ && (ctx.syms[s].flags & flags::INTERFACE) != 0
+                }),
+            _ => None,
+        };
+
+    if let Some(tsym) = qual_intf_sym {
+        if (mflags & flags::STATIC) != 0 {
+            ctx.log.error(
+                ctx.trees[apply_tree].pos,
+                "compiler.err.illegal.static.intf.meth.call",
+                Vec::new(),
+                "illegal static interface method call".to_owned(),
+            );
+            return;
+        }
+        if (mflags & (flags::ABSTRACT | flags::DEFAULT)) == flags::ABSTRACT {
+            let mname = method_display_name(ctx, msym);
+            let oname = ctx.syms[msym]
+                .owner
+                .map_or_else(String::new, |o| sym_display_name(ctx, o));
+            ctx.log.error(
+                ctx.trees[meth].pos,
+                "compiler.err.abstract.cant.be.accessed.directly",
+                vec![mname.clone(), oname.clone()],
+                format!("abstract method {mname} in {oname} cannot be accessed directly"),
+            );
+            return;
+        }
+        // Find nearest enclosing class/interface implementing `tsym` directly.
+        let mut encl = Some(csym);
+        let mut direct_encl = None;
+        while let Some(cur) = encl {
+            if ctx.syms[cur].kind == Kind::Typ {
+                let itfs = types::interfaces(ctx, ctx.syms[cur].ty);
+                if itfs.iter().any(|&it| ctx.types[it].tsym == Some(tsym)) {
+                    direct_encl = Some(cur);
+                    break;
+                }
+            }
+            encl = ctx.syms[cur].owner;
+        }
+        if let Some(ec) = direct_encl {
+            let direct_supers = types::direct_supertypes(ctx, ctx.syms[ec].ty);
+            // 1. Redundant superinterface check (JLS §15.12.1): another direct supertype
+            //    of `ec` is a subtype of `tsym`.
+            for &sup_ty in &direct_supers {
+                let Some(sup_sym) = ctx.types[sup_ty].tsym else {
+                    continue;
+                };
+                if sup_sym != tsym && types::as_super(ctx, sup_ty, tsym).is_some() {
+                    ctx.log.error(
+                        ctx.trees[selected].pos,
+                        "compiler.err.illegal.default.super.call",
+                        vec![sym_display_name(ctx, tsym)],
+                        format!(
+                            "bad type qualifier {}; redundant interface",
+                            sym_display_name(ctx, tsym)
+                        ),
+                    );
+                    return;
+                }
+            }
+            // 2. Overridden default method check (JLS §15.12.1): another direct supertype
+            //    has a more specific method overriding `msym`.
+            let t_closure: HashSet<SymId> = types::closure(ctx, ctx.syms[tsym].ty)
+                .into_iter()
+                .filter_map(|t| ctx.types[t].tsym)
+                .collect();
+            let mname = ctx.syms[msym].name;
+            for &sup_ty in &direct_supers {
+                let Some(sup_sym) = ctx.types[sup_ty].tsym else {
+                    continue;
+                };
+                if sup_sym == tsym || t_closure.contains(&sup_sym) {
+                    continue;
+                }
+                for s_ty in types::closure(ctx, sup_ty) {
+                    let Some(osym) = ctx.types[s_ty].tsym else {
+                        continue;
+                    };
+                    if t_closure.contains(&osym) {
+                        continue;
+                    }
+                    ctx.complete(osym);
+                    let members = match &ctx.syms[osym].detail {
+                        SymKind::Class(c) => c.members_field,
+                        _ => None,
+                    };
+                    let Some(sc) = members else { continue };
+                    for other_m in ctx.scopes.get_symbols_by_name(sc, mname) {
+                        if other_m == msym
+                            || ctx.syms[other_m].kind != Kind::Mth
+                            || (ctx.syms[other_m].flags
+                                & (flags::STATIC | flags::PRIVATE | flags::ABSTRACT))
+                                != 0
+                        {
+                            continue;
+                        }
+                        if types::overrides_ex(ctx, other_m, msym, osym, false, false) {
+                            ctx.log.error(
+                                ctx.trees[apply_tree].pos,
+                                "compiler.err.illegal.default.super.call",
+                                vec![sym_display_name(ctx, tsym)],
+                                format!(
+                                    "bad type qualifier {}; overridden method",
+                                    sym_display_name(ctx, tsym)
+                                ),
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    } else if (mflags & (flags::ABSTRACT | flags::DEFAULT)) == flags::ABSTRACT {
+        let mname = method_display_name(ctx, msym);
+        let oname = ctx.syms[msym]
+            .owner
+            .map_or_else(String::new, |o| sym_display_name(ctx, o));
+        ctx.log.error(
+            ctx.trees[meth].pos,
+            "compiler.err.abstract.cant.be.accessed.directly",
+            vec![mname.clone(), oname.clone()],
+            format!("abstract method {mname} in {oname} cannot be accessed directly"),
+        );
+    }
+}
+
+fn scan_body_rules(ctx: &mut CompilerContext<'_>, root: TreeId, rctx: &mut BodyRuleCtx) {
+    enum Step {
+        Visit(TreeId),
+        RestoreEnum(Option<SymId>),
+    }
+    let mut stack = vec![Step::Visit(root)];
+    while let Some(step) = stack.pop() {
+        let tree = match step {
+            Step::RestoreEnum(prev) => {
+                rctx.forbid_enum_static_ref = prev;
+                continue;
+            }
+            Step::Visit(t) => t,
+        };
+        match ctx.trees[tree].kind.clone() {
+            TreeKind::ClassDecl { .. } => {
+                // Checked in its own `check_class_decl_members`.
+            }
+            TreeKind::Ident { sym: Some(s), .. } => {
+                check_var_ref_rules(ctx, ctx.trees[tree].pos, s, rctx);
+            }
+            TreeKind::Select { selected, sym, .. } => {
+                if let Some(s) = sym {
+                    check_var_ref_rules(ctx, ctx.trees[tree].pos, s, rctx);
+                }
+                stack.push(Step::Visit(selected));
+            }
+            TreeKind::TypeCast { clazz, expr } => {
+                if let TreeKind::TypeIntersection { ref bounds } = ctx.trees[clazz].kind {
+                    let bounds = bounds.clone();
+                    check_intersection_bounds(ctx, ctx.trees[tree].pos, &bounds);
+                }
+                stack.push(Step::Visit(expr));
+            }
+            TreeKind::Lambda { body, .. } => {
+                if let Some(ty) = ctx.trees[tree].ty {
+                    check_lambda_object_override(ctx, ctx.trees[tree].pos, ty);
+                }
+                let prev_enum = rctx.forbid_enum_static_ref.take();
+                stack.push(Step::RestoreEnum(prev_enum));
+                stack.push(Step::Visit(body));
+            }
+            TreeKind::MemberReference { expr, .. } => {
+                if let Some(ty) = ctx.trees[tree].ty {
+                    check_lambda_object_override(ctx, ctx.trees[tree].pos, ty);
+                }
+                stack.push(Step::Visit(expr));
+            }
+            TreeKind::NewClass {
+                encl,
+                clazz,
+                args,
+                def,
+                ..
+            } => {
+                if let Some(cty) = ctx.trees[clazz].ty
+                    && !types::is_erroneous(ctx, cty)
+                    && ctx.types[cty].tag == TypeTag::Class
+                    && let Some(target_sym) = ctx.types[cty].tsym
+                {
+                    let tflags = ctx.syms[target_sym].flags;
+                    if def.is_none() && (tflags & (flags::ABSTRACT | flags::INTERFACE)) != 0 {
+                        let cname = sym_display_name(ctx, target_sym);
+                        ctx.log.error(
+                            ctx.trees[tree].pos,
+                            "compiler.err.abstract.cant.be.instantiated",
+                            vec![cname.clone()],
+                            format!("{cname} is abstract; cannot be instantiated"),
+                        );
+                    }
+                    // JLS §15.9.2 (`local.cant.be.inst.static`): a non-static local class cannot be
+                    // instantiated from a static context inside itself (or a nested static class).
+                    if rctx.in_static
+                        && (tflags
+                            & (flags::STATIC | flags::INTERFACE | flags::ENUM | flags::RECORD))
+                            == 0
+                        && ctx.syms[target_sym]
+                            .owner
+                            .is_some_and(|o| ctx.syms[o].kind == Kind::Mth)
+                    {
+                        let mut cur = Some(rctx.csym);
+                        let mut inside_local = false;
+                        while let Some(c) = cur {
+                            if c == target_sym {
+                                inside_local = true;
+                                break;
+                            }
+                            cur = ctx.syms[c].owner;
+                        }
+                        if inside_local {
+                            let cname = sym_display_name(ctx, target_sym);
+                            ctx.log.error(
+                                ctx.trees[tree].pos,
+                                "compiler.err.local.cant.be.inst.static",
+                                vec![cname.clone()],
+                                format!(
+                                    "local class {cname} cannot be instantiated from a static context"
+                                ),
+                            );
+                        }
+                    }
+                }
+                for a in args.into_iter().rev() {
+                    stack.push(Step::Visit(a));
+                }
+                if let Some(e) = encl {
+                    stack.push(Step::Visit(e));
+                }
+            }
+            TreeKind::Apply { meth, args, .. } => {
+                if let TreeKind::Select {
+                    selected,
+                    sym: Some(msym),
+                    ..
+                } = ctx.trees[meth].kind
+                    && ctx.syms[msym].kind == Kind::Mth
+                    && is_super_expr(ctx, selected)
+                {
+                    check_super_call_rules(ctx, tree, meth, selected, msym, rctx.csym);
+                }
+                for a in args.into_iter().rev() {
+                    stack.push(Step::Visit(a));
+                }
+                stack.push(Step::Visit(meth));
+            }
+            TreeKind::Block { stats, .. } => {
+                for s in stats.into_iter().rev() {
+                    stack.push(Step::Visit(s));
+                }
+            }
+            TreeKind::VarDecl { init: Some(e), .. } => {
+                stack.push(Step::Visit(e));
+            }
+            TreeKind::Exec { expr }
+            | TreeKind::Throw { expr }
+            | TreeKind::Parens { expr }
+            | TreeKind::Yield { value: expr, .. }
+            | TreeKind::Unary { arg: expr, .. }
+            | TreeKind::InstanceOf { expr, .. }
+            | TreeKind::Return { expr: Some(expr) }
+            | TreeKind::LabeledStatement { body: expr, .. } => {
+                stack.push(Step::Visit(expr));
+            }
+            TreeKind::Assign { lhs, rhs }
+            | TreeKind::AssignOp { lhs, rhs, .. }
+            | TreeKind::Binary { lhs, rhs, .. }
+            | TreeKind::Indexed {
+                indexed: lhs,
+                index: rhs,
+            } => {
+                stack.push(Step::Visit(rhs));
+                stack.push(Step::Visit(lhs));
+            }
+            TreeKind::Conditional {
+                cond,
+                truepart,
+                falsepart,
+                ..
+            } => {
+                stack.push(Step::Visit(falsepart));
+                stack.push(Step::Visit(truepart));
+                stack.push(Step::Visit(cond));
+            }
+            TreeKind::If {
+                cond,
+                thenpart,
+                elsepart,
+            } => {
+                if let Some(el) = elsepart {
+                    stack.push(Step::Visit(el));
+                }
+                stack.push(Step::Visit(thenpart));
+                stack.push(Step::Visit(cond));
+            }
+            TreeKind::WhileLoop { cond, body } | TreeKind::DoWhileLoop { body, cond } => {
+                stack.push(Step::Visit(body));
+                stack.push(Step::Visit(cond));
+            }
+            TreeKind::ForLoop {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                stack.push(Step::Visit(body));
+                for s in step.into_iter().rev() {
+                    stack.push(Step::Visit(s));
+                }
+                if let Some(c) = cond {
+                    stack.push(Step::Visit(c));
+                }
+                for i in init.into_iter().rev() {
+                    stack.push(Step::Visit(i));
+                }
+            }
+            TreeKind::EnhancedForLoop { expr, body, .. } => {
+                stack.push(Step::Visit(body));
+                stack.push(Step::Visit(expr));
+            }
+            TreeKind::Switch {
+                selector, cases, ..
+            }
+            | TreeKind::SwitchExpression {
+                selector, cases, ..
+            } => {
+                for c in cases.into_iter().rev() {
+                    if let TreeKind::Case { guard, stats, .. } = ctx.trees[c].kind.clone() {
+                        for s in stats.into_iter().rev() {
+                            stack.push(Step::Visit(s));
+                        }
+                        if let Some(g) = guard {
+                            stack.push(Step::Visit(g));
+                        }
+                    }
+                }
+                stack.push(Step::Visit(selector));
+            }
+            TreeKind::Try {
+                resources,
+                body,
+                catchers,
+                finalizer,
+                ..
+            } => {
+                if let Some(f) = finalizer {
+                    stack.push(Step::Visit(f));
+                }
+                for c in catchers.into_iter().rev() {
+                    if let TreeKind::Catch { body: cb, .. } = ctx.trees[c].kind {
+                        stack.push(Step::Visit(cb));
+                    }
+                }
+                stack.push(Step::Visit(body));
+                for r in resources.into_iter().rev() {
+                    stack.push(Step::Visit(r));
+                }
+            }
+            TreeKind::Synchronized { lock, body } => {
+                stack.push(Step::Visit(body));
+                stack.push(Step::Visit(lock));
+            }
+            TreeKind::Assert { cond, detail } => {
+                if let Some(d) = detail {
+                    stack.push(Step::Visit(d));
+                }
+                stack.push(Step::Visit(cond));
+            }
+            TreeKind::NewArray { dims, elems, .. } => {
+                if let Some(el) = elems {
+                    for e in el.into_iter().rev() {
+                        stack.push(Step::Visit(e));
+                    }
+                }
+                for d in dims.into_iter().rev() {
+                    stack.push(Step::Visit(d));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn check_var_ref_rules(ctx: &mut CompilerContext<'_>, pos: Pos, sym: SymId, rctx: &BodyRuleCtx) {
+    if ctx.syms[sym].kind != Kind::Var {
+        return;
+    }
+    if let Some(self_const) = rctx.forbid_self_enum_const
+        && sym == self_const
+    {
+        ctx.log.error(
+            pos,
+            "compiler.err.illegal.self.ref",
+            Vec::new(),
+            "self-reference in initializer".to_owned(),
+        );
+        return;
+    }
+    if let Some(enum_sym) = rctx.forbid_enum_static_ref
+        && ctx.syms[sym].owner == Some(enum_sym)
+        && (ctx.syms[sym].flags & flags::STATIC) != 0
+    {
+        let is_const = matches!(
+            &ctx.syms[sym].detail,
+            SymKind::Var(v) if v.const_value.is_some()
+        );
+        if !is_const {
+            ctx.log.error(
+                pos,
+                "compiler.err.illegal.enum.static.ref",
+                Vec::new(),
+                "illegal reference to static field from initializer".to_owned(),
+            );
+        }
     }
 }

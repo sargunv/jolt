@@ -755,8 +755,12 @@ pub(crate) fn is_accessible(
     match access {
         flags::PUBLIC => true,
         flags::PRIVATE => {
-            // Same top-level class (nestmates per JLS §6.6.1 / JEP 181)
+            // Same top-level class (nestmates per JLS §6.6.1 / JEP 181),
+            // and private members are not inherited by subclasses or type variables (JLS §4.4, §8.2).
             outermost_class(ctx, cur_class) == outermost_class(ctx, owner)
+                && (site == ctx.symtab.no_type
+                    || (ctx.types[site].tag != TypeTag::TypeVar
+                        && ctx.types[site].tsym == Some(owner)))
         }
         flags::PROTECTED => {
             // Same package?
@@ -775,14 +779,17 @@ pub(crate) fn is_accessible(
             {
                 return true;
             }
+            // JLS §6.6.2.2: a protected constructor cannot be accessed from a different package
+            // except via `super(...)` or an anonymous subclass (`select_super` above).
+            if ctx.syms[sym].is_constructor(ctx.names.init) {
+                return false;
+            }
             // Subclass check (JLS §6.6.2): walk enclosing classes of `env`
-            let is_static_or_ctor = (f & flags::STATIC) != 0
-                || ctx.syms[sym].is_constructor(ctx.names.init)
-                || ctx.syms[sym].kind == Kind::Typ;
+            let is_static_or_type = (f & flags::STATIC) != 0 || ctx.syms[sym].kind == Kind::Typ;
             let mut cur = Some(cur_class);
             while let Some(c) = cur {
                 if types::is_subclass(ctx, c, owner) {
-                    if is_static_or_ctor || site == ctx.symtab.no_type {
+                    if is_static_or_type || site == ctx.symtab.no_type {
                         return true;
                     }
                     // For instance field/method, qualifier type `site` must be a subtype of `c`
@@ -1040,14 +1047,22 @@ pub(crate) fn find_ident_in_package(
                 }
             }
         }
-        // Try loading from classpath / compiled table
+        // Try loading from classpath / compiled table (must be a top-level class owned by a package,
+        // never a nested class accessed via its binary `$` flatname per JLS §13.1).
         let loaded = load_class(ctx, env, fullname);
         if is_valid_sym(ctx, loaded) && ctx.syms[loaded].kind == Kind::Typ {
-            if is_accessible(ctx, env, ctx.symtab.no_type, loaded) {
-                return loaded;
+            ctx.complete(loaded);
+            if ctx.syms[loaded]
+                .owner
+                .is_some_and(|o| ctx.syms[o].kind == Kind::Pck)
+                && ctx.syms[loaded].name == name
+            {
+                if is_accessible(ctx, env, ctx.symtab.no_type, loaded) {
+                    return loaded;
+                }
+                let ae = access_error(ctx, loaded);
+                best = pick_better(ctx, best, ae);
             }
-            let ae = access_error(ctx, loaded);
-            best = pick_better(ctx, best, ae);
         }
     }
 
@@ -1294,15 +1309,22 @@ pub(crate) fn find_global_type(
 ) -> SymId {
     let mut best = absent_type(ctx);
     let toplevel = ctx.envs[env].toplevel;
-    let (packge, named_import_scope, star_import_scope) = match ctx.trees[toplevel].kind {
-        TreeKind::CompilationUnit {
-            packge,
-            named_import_scope,
-            star_import_scope,
-            ..
-        } => (packge, named_import_scope, star_import_scope),
-        _ => (None, None, None),
-    };
+    let (packge, named_import_scope, star_import_scope, module_import_scope) =
+        match ctx.trees[toplevel].kind {
+            TreeKind::CompilationUnit {
+                packge,
+                named_import_scope,
+                star_import_scope,
+                module_import_scope,
+                ..
+            } => (
+                packge,
+                named_import_scope,
+                star_import_scope,
+                module_import_scope,
+            ),
+            _ => (None, None, None, None),
+        };
 
     // 1. Toplevel scope (declarations in current compilation unit)
     if let Some(ts) = toplevel_scope {
@@ -1347,8 +1369,12 @@ pub(crate) fn find_global_type(
         best = pick_better(ctx, best, sym);
     }
 
-    // 4. Star import scope (on-demand package & static imports)
-    if let Some(sis) = star_import_scope {
+    // 4. Star import scope (on-demand package & static imports, plus implicit `java.lang.*`),
+    // followed by 4b. Module import scope (`import module M;`, strictly lower priority per JEP 511 / JLS §7.5.5).
+    for scope_opt in [star_import_scope, module_import_scope] {
+        let Some(sis) = scope_opt else {
+            continue;
+        };
         let sub_scopes: Vec<ScopeId> = match &ctx.scopes[sis].kind {
             ScopeKind::Compound { sub_scopes } => sub_scopes.clone(),
             _ => vec![sis],
@@ -1397,8 +1423,16 @@ pub(crate) fn find_global_type(
     // 5. Fallback to `java.lang.<name>` (implicit `import java.lang.*;`)
     let java_lang_name = ctx.names.append_sep(ctx.names.java_lang, '.', name);
     let jl = load_class(ctx, env, java_lang_name);
-    if is_valid_sym(ctx, jl) && is_accessible(ctx, env, ctx.symtab.no_type, jl) {
-        return jl;
+    if is_valid_sym(ctx, jl) {
+        ctx.complete(jl);
+        if ctx.syms[jl]
+            .owner
+            .is_some_and(|o| ctx.syms[o].kind == Kind::Pck)
+            && ctx.syms[jl].name == name
+            && is_accessible(ctx, env, ctx.symtab.no_type, jl)
+        {
+            return jl;
+        }
     }
 
     best
@@ -1559,48 +1593,60 @@ pub(crate) fn find_field(
     name: NameId,
     csym: SymId,
 ) -> SymId {
-    if ctx.types[site].tag == TypeTag::Error {
+    find_field_with_access_site(ctx, env, site, site, name, csym)
+}
+
+fn find_field_with_access_site(
+    ctx: &mut CompilerContext<'_>,
+    env: EnvId,
+    access_site: TypeId,
+    target_ty: TypeId,
+    name: NameId,
+    csym: SymId,
+) -> SymId {
+    if ctx.types[target_ty].tag == TypeTag::Error {
         return ctx.symtab.err_symbol;
     }
     // Array `.length`
-    if ctx.types[site].tag == TypeTag::Array {
+    if ctx.types[target_ty].tag == TypeTag::Array {
         if name == ctx.names.length {
             return ctx.symtab.length_var;
         }
         return find_field_rec(
             ctx,
             env,
-            site,
+            access_site,
             name,
             ctx.symtab.array_class,
             &mut HashSet::new(),
         );
     }
-    // TypeVar / Captured / Wildcard -> search upper bound
+    // TypeVar / Captured / Wildcard -> search upper bound, preserving `access_site` so private
+    // members of the upper bound remain inaccessible through a type variable (JLS §4.4, §6.6.1).
     if matches!(
-        ctx.types[site].tag,
+        ctx.types[target_ty].tag,
         TypeTag::TypeVar | TypeTag::Wildcard | TypeTag::UndetVar
     ) {
-        let ub = types::upper_bound(ctx, site);
-        if ub != site {
+        let ub = types::upper_bound(ctx, target_ty);
+        if ub != target_ty {
             let ubsym = ctx.types[ub].tsym.unwrap_or(ctx.symtab.no_symbol);
-            return find_field(ctx, env, ub, name, ubsym);
+            return find_field_with_access_site(ctx, env, access_site, ub, name, ubsym);
         }
         return absent_var(ctx);
     }
-    // Intersection type -> search superclass + all interfaces
-    if types::is_intersection(ctx, site) {
+    // Intersection type -> search superclass + all interfaces, preserving `access_site`
+    if types::is_intersection(ctx, target_ty) {
         let mut best = absent_var(ctx);
-        let st = types::supertype(ctx, site);
+        let st = types::supertype(ctx, target_ty);
         if st != ctx.symtab.no_type
             && let Some(ssym) = ctx.types[st].tsym
         {
-            let found = find_field(ctx, env, st, name, ssym);
+            let found = find_field_with_access_site(ctx, env, access_site, st, name, ssym);
             best = combine_member(ctx, best, found);
         }
-        for intf in types::interfaces(ctx, site) {
+        for intf in types::interfaces(ctx, target_ty) {
             if let Some(isym) = ctx.types[intf].tsym {
-                let found = find_field(ctx, env, intf, name, isym);
+                let found = find_field_with_access_site(ctx, env, access_site, intf, name, isym);
                 best = combine_member(ctx, best, found);
             }
         }
@@ -1610,7 +1656,7 @@ pub(crate) fn find_field(
     if csym == ctx.symtab.no_symbol {
         return absent_var(ctx);
     }
-    find_field_rec(ctx, env, site, name, csym, &mut HashSet::new())
+    find_field_rec(ctx, env, access_site, name, csym, &mut HashSet::new())
 }
 
 fn find_field_rec(
@@ -1645,7 +1691,18 @@ fn find_field_rec(
     if st != ctx.symtab.no_type
         && let Some(st_sym) = ctx.types[st].tsym
     {
-        let res = find_field_rec(ctx, env, site, name, st_sym, visited);
+        let mut res = find_field_rec(ctx, env, site, name, st_sym, visited);
+        // JLS §8.2 / §8.3: a package-private field is only inherited by subclasses in the
+        // same package as its declaring class (`Symbol.isInheritedIn`). If an intermediate
+        // superclass in a foreign package sits between `csym` and the declaring class, the
+        // field is not inherited through that chain.
+        if ctx.syms[res].kind == Kind::Var
+            && (ctx.syms[res].flags & flags::ACCESS_FLAGS) == 0
+            && let Some(owner) = ctx.syms[res].owner
+            && packge_of(ctx, csym) != packge_of(ctx, owner)
+        {
+            res = access_error(ctx, res);
+        }
         best = combine_member(ctx, best, res);
     }
 
@@ -1669,32 +1726,44 @@ pub(crate) fn find_member_type(
     name: NameId,
     csym: SymId,
 ) -> SymId {
-    if ctx.types[site].tag == TypeTag::Error {
+    find_member_type_with_access_site(ctx, env, site, site, name, csym)
+}
+
+fn find_member_type_with_access_site(
+    ctx: &mut CompilerContext<'_>,
+    env: EnvId,
+    access_site: TypeId,
+    target_ty: TypeId,
+    name: NameId,
+    csym: SymId,
+) -> SymId {
+    if ctx.types[target_ty].tag == TypeTag::Error {
         return ctx.symtab.err_symbol;
     }
     if matches!(
-        ctx.types[site].tag,
+        ctx.types[target_ty].tag,
         TypeTag::TypeVar | TypeTag::Wildcard | TypeTag::UndetVar
     ) {
-        let ub = types::upper_bound(ctx, site);
-        if ub != site {
+        let ub = types::upper_bound(ctx, target_ty);
+        if ub != target_ty {
             let ubsym = ctx.types[ub].tsym.unwrap_or(ctx.symtab.no_symbol);
-            return find_member_type(ctx, env, ub, name, ubsym);
+            return find_member_type_with_access_site(ctx, env, access_site, ub, name, ubsym);
         }
         return absent_type(ctx);
     }
-    if types::is_intersection(ctx, site) {
+    if types::is_intersection(ctx, target_ty) {
         let mut best = absent_type(ctx);
-        let st = types::supertype(ctx, site);
+        let st = types::supertype(ctx, target_ty);
         if st != ctx.symtab.no_type
             && let Some(ssym) = ctx.types[st].tsym
         {
-            let found = find_member_type(ctx, env, st, name, ssym);
+            let found = find_member_type_with_access_site(ctx, env, access_site, st, name, ssym);
             best = combine_member(ctx, best, found);
         }
-        for intf in types::interfaces(ctx, site) {
+        for intf in types::interfaces(ctx, target_ty) {
             if let Some(isym) = ctx.types[intf].tsym {
-                let found = find_member_type(ctx, env, intf, name, isym);
+                let found =
+                    find_member_type_with_access_site(ctx, env, access_site, intf, name, isym);
                 best = combine_member(ctx, best, found);
             }
         }
@@ -1704,7 +1773,7 @@ pub(crate) fn find_member_type(
     if csym == ctx.symtab.no_symbol {
         return absent_type(ctx);
     }
-    find_member_type_rec(ctx, env, site, name, csym, &mut HashSet::new())
+    find_member_type_rec(ctx, env, access_site, name, csym, &mut HashSet::new())
 }
 
 /// Look up a direct (non-inherited) member type `name` declared on `csym`
@@ -1890,18 +1959,7 @@ struct CandidateMatch {
     is_varargs: bool,
 }
 
-fn is_implicit_lambda(ctx: &CompilerContext<'_>, tree: TreeId) -> bool {
-    let inner = tree_info::skip_parens(&ctx.trees, tree);
-    matches!(
-        ctx.trees[inner].kind,
-        TreeKind::Lambda {
-            param_kind: LambdaParamKind::Implicit,
-            ..
-        }
-    )
-}
-
-/// JLS §15.12.2.1 potential compatibility check for an implicitly typed lambda during
+/// JLS §15.12.2.1 potential compatibility check for a non-pertinent lambda during
 /// `Speculative` overload applicability: verifies functional interface, parameter arity, and
 /// void/value compatibility without attributing the lambda body.
 fn check_implicit_lambda_potential_compat(
@@ -2209,7 +2267,11 @@ pub(crate) fn raw_instantiate(
             } else {
                 return Err("varargs parameter is not an array type".to_owned());
             };
-            if mode == DeferredAttrMode::Speculative && is_implicit_lambda(ctx, arg_tree) {
+            let arg_inner = tree_info::skip_parens(&ctx.trees, arg_tree);
+            if (mode == DeferredAttrMode::Speculative || ctx.envs[env].info.is_speculative)
+                && matches!(ctx.trees[arg_inner].kind, TreeKind::Lambda { .. })
+                && !deferred_attr::is_pertinent_to_applicability(ctx, arg_tree)
+            {
                 if let Err(reason) =
                     check_implicit_lambda_potential_compat(ctx, arg_tree, formal_ty)
                 {
@@ -2677,48 +2739,68 @@ pub(crate) fn most_specific(
         return m2;
     }
 
-    // JLS §15.12.2.5 tie-breaking when both are equally specific (override-equivalent signatures):
-    if m1_more && m2_more {
-        let r1 = types::return_type(ctx, mt1);
-        let r2 = types::return_type(ctx, mt2);
-        let m1_abstract = (ctx.syms[m1].flags & flags::ABSTRACT) != 0;
-        let m2_abstract = (ctx.syms[m2].flags & flags::ABSTRACT) != 0;
+    // JLS §15.12.2.5 tie-breaking when both are equally specific with override-equivalent
+    // signatures at `site`:
+    // - If exactly one method is concrete (neither `abstract` nor `default`), it wins
+    //   (even when declared signatures differ in erasure, e.g. `Base<String>`'s
+    //   `abstract apply(T)` vs concrete `apply(String)`).
+    // - If both are concrete, the call is ambiguous (e.g. `Pick<String>` with concrete
+    //   `pick(T)` and concrete `pick(String)`).
+    // - If both are `abstract` or `default` and have override-equivalent declared signatures,
+    //   choose by return type / class-over-interface / arbitrary choice.
+    let site_override_equiv =
+        types::is_subsignature(ctx, mt1, mt2) || types::is_subsignature(ctx, mt2, mt1);
+    if m1_more && m2_more && site_override_equiv {
+        let m1_concrete = (ctx.syms[m1].flags & (flags::ABSTRACT | flags::DEFAULT)) == 0;
+        let m2_concrete = (ctx.syms[m2].flags & (flags::ABSTRACT | flags::DEFAULT)) == 0;
+        if m1_concrete && !m2_concrete {
+            return m1;
+        }
+        if m2_concrete && !m1_concrete {
+            return m2;
+        }
 
-        // Non-abstract beats abstract
-        if !m1_abstract && m2_abstract {
+        let decl_override_equiv = types::is_subsignature(ctx, ctx.syms[m1].ty, ctx.syms[m2].ty)
+            || types::is_subsignature(ctx, ctx.syms[m2].ty, ctx.syms[m1].ty);
+        if !m1_concrete && !m2_concrete && decl_override_equiv {
+            let r1 = types::return_type(ctx, mt1);
+            let r2 = types::return_type(ctx, mt2);
+            let m1_abstract = (ctx.syms[m1].flags & flags::ABSTRACT) != 0;
+            let m2_abstract = (ctx.syms[m2].flags & flags::ABSTRACT) != 0;
+
+            // Non-abstract (default) beats abstract
+            if !m1_abstract && m2_abstract {
+                return m1;
+            }
+            if !m2_abstract && m1_abstract {
+                return m2;
+            }
+            // More specific return type wins
+            let r1_sub_r2 = types::is_subtype(ctx, r1, r2);
+            let r2_sub_r1 = types::is_subtype(ctx, r2, r1);
+            if r1_sub_r2 && !r2_sub_r1 {
+                return m1;
+            }
+            if r2_sub_r1 && !r1_sub_r2 {
+                return m2;
+            }
+            // Class method beats interface method
+            let o1_intf = ctx.syms[m1]
+                .owner
+                .is_some_and(|o| ctx.syms[o].is_interface());
+            let o2_intf = ctx.syms[m2]
+                .owner
+                .is_some_and(|o| ctx.syms[o].is_interface());
+            if !o1_intf && o2_intf {
+                return m1;
+            }
+            if !o2_intf && o1_intf {
+                return m2;
+            }
+            // Both abstract/default with identical erased signatures: arbitrary choice per JLS §15.12.2.5
+            let _ = allow_boxing;
             return m1;
         }
-        if !m2_abstract && m1_abstract {
-            return m2;
-        }
-        // More specific return type wins
-        let r1_sub_r2 = types::is_subtype(ctx, r1, r2);
-        let r2_sub_r1 = types::is_subtype(ctx, r2, r1);
-        if r1_sub_r2 && !r2_sub_r1 {
-            return m1;
-        }
-        if r2_sub_r1 && !r1_sub_r2 {
-            return m2;
-        }
-        // Class method beats interface method
-        let o1_intf = ctx.syms[m1]
-            .owner
-            .is_some_and(|o| ctx.syms[o].is_interface());
-        let o2_intf = ctx.syms[m2]
-            .owner
-            .is_some_and(|o| ctx.syms[o].is_interface());
-        if !o1_intf && o2_intf {
-            return m1;
-        }
-        if !o2_intf && o1_intf {
-            return m2;
-        }
-        // If both are abstract with identical erased signatures, arbitrary choice is allowed by JLS §15.12.2.5
-        if m1_abstract && m2_abstract {
-            return m1;
-        }
-        // In boxing/varargs phase, prefer non-varargs if somehow compared
-        let _ = allow_boxing;
     }
 
     ambiguous_error(ctx, m1, m2)
@@ -2859,19 +2941,128 @@ fn expand_varargs_params(
 
 fn is_functional_expr(ctx: &CompilerContext<'_>, tree: TreeId) -> bool {
     let inner = tree_info::skip_parens(&ctx.trees, tree);
-    matches!(
-        ctx.trees[inner].kind,
-        TreeKind::Lambda { .. } | TreeKind::MemberReference { .. }
-    )
+    match &ctx.trees[inner].kind {
+        TreeKind::Lambda { .. } | TreeKind::MemberReference { .. } => true,
+        TreeKind::Conditional {
+            truepart,
+            falsepart,
+            ..
+        } => is_functional_expr(ctx, *truepart) && is_functional_expr(ctx, *falsepart),
+        _ => false,
+    }
+}
+
+/// Ground a functional interface target type for JLS §15.12.2.5 specificity:
+/// `? super L` yields `L` (exact contravariant ground type per JLS §9.9), while
+/// `? extends U` and `?` undergo capture conversion so existential wildcards do not
+/// falsely equate to concrete parameter types (`functional-bad-capture`).
+fn ground_fi_for_specificity(ctx: &mut CompilerContext<'_>, ty: TypeId) -> TypeId {
+    if ctx.types[ty].tag != TypeTag::Class || types::is_compound(ctx, ty) {
+        return ty;
+    }
+    let TypeKind::Class(ref c) = ctx.types[ty].kind else {
+        return ty;
+    };
+    let has_super_wc = c.typarams_field.iter().any(|&a| {
+        matches!(
+            ctx.types[a].kind,
+            TypeKind::Wildcard {
+                kind: crate::code::BoundKind::Super,
+                ..
+            }
+        )
+    });
+    let replaced = if has_super_wc {
+        let outer = c.outer_field;
+        let tsym = ctx.types[ty].tsym.unwrap_or(ctx.symtab.no_symbol);
+        let new_args: Vec<TypeId> = c
+            .typarams_field
+            .clone()
+            .into_iter()
+            .map(|a| match ctx.types[a].kind {
+                TypeKind::Wildcard {
+                    ty: wty,
+                    kind: crate::code::BoundKind::Super,
+                    ..
+                } => wty,
+                _ => a,
+            })
+            .collect();
+        ctx.types.alloc_class(outer, new_args, tsym)
+    } else {
+        ty
+    };
+    types::capture(ctx, replaced)
+}
+
+/// Collect all return expression trees of a lambda body without descending into nested lambdas or classes.
+fn collect_lambda_return_expr_trees(ctx: &CompilerContext<'_>, body: TreeId) -> Vec<TreeId> {
+    let mut out = Vec::new();
+    fn walk_stmt(ctx: &CompilerContext<'_>, id: TreeId, out: &mut Vec<TreeId>) {
+        match &ctx.trees[id].kind {
+            TreeKind::Return { expr: Some(e) } => out.push(*e),
+            TreeKind::Lambda { .. } | TreeKind::ClassDecl { .. } => {}
+            TreeKind::Block { stats, .. } => {
+                for &s in stats {
+                    walk_stmt(ctx, s, out);
+                }
+            }
+            TreeKind::If {
+                thenpart, elsepart, ..
+            } => {
+                walk_stmt(ctx, *thenpart, out);
+                if let Some(ep) = elsepart {
+                    walk_stmt(ctx, *ep, out);
+                }
+            }
+            TreeKind::WhileLoop { body, .. }
+            | TreeKind::DoWhileLoop { body, .. }
+            | TreeKind::ForLoop { body, .. }
+            | TreeKind::EnhancedForLoop { body, .. }
+            | TreeKind::LabeledStatement { body, .. }
+            | TreeKind::Synchronized { body, .. }
+            | TreeKind::Catch { body, .. } => walk_stmt(ctx, *body, out),
+            TreeKind::Try {
+                body,
+                catchers,
+                finalizer,
+                ..
+            } => {
+                walk_stmt(ctx, *body, out);
+                for &c in catchers {
+                    walk_stmt(ctx, c, out);
+                }
+                if let Some(fin) = finalizer {
+                    walk_stmt(ctx, *fin, out);
+                }
+            }
+            TreeKind::Switch { cases, .. } => {
+                for &c in cases {
+                    if let TreeKind::Case { stats, .. } = &ctx.trees[c].kind {
+                        for &s in stats {
+                            walk_stmt(ctx, s, out);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if matches!(ctx.trees[body].kind, TreeKind::Block { .. }) {
+        walk_stmt(ctx, body, &mut out);
+    } else {
+        out.push(body);
+    }
+    out
 }
 
 /// JLS §15.12.2.5 functional expression specificity:
 /// Given functional interface formal types `s_i` (of `m1`) and `t_i` (of `m2`):
 /// 1. If `s_i <: t_i`, `s_i` is more specific.
-/// 2. Otherwise, if `s_i` and `t_i` are both functional interfaces with the same parameter types:
-///    - If `m2`'s descriptor returns `void`, `m1` is more specific.
-///    - If `m1`'s return type is a subtype of `m2`'s return type (or `m1` returns primitive and
-///      `m2` returns reference for a primitive-returning lambda body), `m1` is more specific!
+/// 2. For poly conditionals/switches, every branch must be more specific for `s_i` than `t_i`.
+/// 3. Otherwise, for explicitly typed lambdas or exact method references, compare captured
+///    descriptors with identical parameter types (checking generic descriptor type-var escape,
+///    primitive vs reference return expressions, and nested functional return expressions).
 fn is_more_specific_functional_arg(
     ctx: &mut CompilerContext<'_>,
     env: EnvId,
@@ -2884,18 +3075,34 @@ fn is_more_specific_functional_arg(
     if types::is_subtype(ctx, s_i, t_u) {
         return true;
     }
-    let Some(d1) = types::find_descriptor_type(ctx, s_i) else {
+
+    let inner = tree_info::skip_parens(&ctx.trees, arg_tree);
+    if let TreeKind::Conditional {
+        truepart,
+        falsepart,
+        ..
+    } = ctx.trees[inner].kind
+    {
+        return is_more_specific_functional_arg(ctx, env, truepart, s_i, t_i, inf_ctx)
+            && is_more_specific_functional_arg(ctx, env, falsepart, s_i, t_i, inf_ctx);
+    }
+
+    // JLS §15.12.2.5: ground `? super L` -> `L` and capture `? extends U` / `?` before extracting descriptors
+    let s_cap = ground_fi_for_specificity(ctx, s_i);
+    let t_cap = ground_fi_for_specificity(ctx, t_i);
+    let Some(d1) = types::find_descriptor_type(ctx, s_cap) else {
         return false;
     };
-    let Some(d2) = types::find_descriptor_type(ctx, t_i) else {
+    let Some(d2) = types::find_descriptor_type(ctx, t_cap) else {
         return false;
     };
 
     // Only applies to explicitly typed lambdas or exact method references (JLS §15.12.2.5)
-    let inner = tree_info::skip_parens(&ctx.trees, arg_tree);
     let eligible = match ctx.trees[inner].kind {
         TreeKind::Lambda { param_kind, .. } => param_kind == LambdaParamKind::Explicit,
-        TreeKind::MemberReference { .. } => true,
+        TreeKind::MemberReference { .. } => {
+            deferred_attr::is_exact_method_reference(ctx, inner, env)
+        }
         _ => false,
     };
     if !eligible {
@@ -2944,9 +3151,31 @@ fn is_more_specific_functional_arg(
     let r1 = types::return_type(ctx, m1_ty);
     let r2 = types::return_type(ctx, m2_adapted);
 
+    // Helper: ensure none of descriptor's local type variables `tvars1` escaped into `inf_ctx` bounds
+    let check_no_tvar_escape = |ctx: &CompilerContext<'_>, inf_ctx: &InferenceContext| -> bool {
+        if tvars1.is_empty() {
+            return true;
+        }
+        for &uv in &inf_ctx.undetvars {
+            if let TypeKind::UndetVar(ref d) = ctx.types[uv].kind {
+                for &b in
+                    d.eq.iter()
+                        .chain(d.lower.iter())
+                        .chain(d.upper.iter())
+                        .chain(d.inst.iter())
+                {
+                    if tvars1.iter().any(|&tv| types::contains(ctx, b, tv)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    };
+
     // Value-returning beats void-returning
     if ctx.types[r2].tag == TypeTag::Void {
-        return true;
+        return check_no_tvar_escape(ctx, inf_ctx);
     }
     if ctx.types[r1].tag == TypeTag::Void {
         return false;
@@ -2954,16 +3183,74 @@ fn is_more_specific_functional_arg(
 
     let r2_u = inf_ctx.as_undet_var(ctx, r2);
     if types::is_primitive(ctx, r1) != types::is_primitive(ctx, r2_u) {
-        // JLS §15.12.2.5: primitive vs boxed reference return depends on whether the lambda body
-        // produces a primitive or reference expression!
-        let (spec_ty, diags) = deferred_attr::attrib_speculative(ctx, arg_tree, env, s_i);
-        if !deferred_attr::has_error_diag(&diags) && ctx.types[spec_ty].tag != TypeTag::Error {
-            return types::is_primitive(ctx, r1);
+        // JLS §15.12.2.5: primitive return wins iff all result expressions are primitive;
+        // reference return wins iff all result expressions are reference types.
+        let (spec_ty, cloned, diags) =
+            deferred_attr::attrib_speculative_with_tree(ctx, arg_tree, env, s_i);
+        if deferred_attr::has_error_diag(&diags) || ctx.types[spec_ty].tag == TypeTag::Error {
+            return false;
         }
-        return false;
+        let cloned_inner = tree_info::skip_parens(&ctx.trees, cloned);
+        let res_types: Vec<TypeId> = match ctx.trees[cloned_inner].kind.clone() {
+            TreeKind::MemberReference {
+                mode,
+                expr,
+                referent_type,
+                ..
+            } => {
+                if mode == RefMode::New {
+                    ctx.trees[expr].ty.into_iter().collect()
+                } else {
+                    referent_type
+                        .map(|mt| types::return_type(ctx, mt))
+                        .into_iter()
+                        .collect()
+                }
+            }
+            TreeKind::Lambda { body, .. } => collect_lambda_return_expr_trees(ctx, body)
+                .into_iter()
+                .filter_map(|e| ctx.trees[e].ty)
+                .collect(),
+            _ => Vec::new(),
+        };
+        if res_types.is_empty() {
+            return false;
+        }
+        let want_prim = types::is_primitive(ctx, r1);
+        let matches_kind = if want_prim {
+            res_types.iter().all(|&t| types::is_primitive(ctx, t))
+        } else {
+            res_types.iter().all(|&t| {
+                !types::is_primitive(ctx, t)
+                    && ctx.types[t].tag != TypeTag::Void
+                    && ctx.types[t].tag != TypeTag::Error
+            })
+        };
+        return matches_kind && check_no_tvar_escape(ctx, inf_ctx);
     }
 
-    types::is_subtype(ctx, r1, r2_u)
+    if types::is_subtype(ctx, r1, r2_u) {
+        return check_no_tvar_escape(ctx, inf_ctx);
+    }
+
+    // JLS §15.12.2.5: if `r1` and `r2` are both functional interface types and `arg_tree` is an
+    // explicitly typed lambda, recursively check each return expression against `(r1, r2)`.
+    if let TreeKind::Lambda { body, .. } = ctx.trees[inner].kind.clone()
+        && types::find_descriptor_type(ctx, r1).is_some()
+        && types::find_descriptor_type(ctx, r2).is_some()
+    {
+        let ret_exprs = collect_lambda_return_expr_trees(ctx, body);
+        if !ret_exprs.is_empty()
+            && ret_exprs.iter().all(|&e| {
+                is_functional_expr(ctx, e)
+                    && is_more_specific_functional_arg(ctx, env, e, r1, r2, inf_ctx)
+            })
+        {
+            return check_no_tvar_escape(ctx, inf_ctx);
+        }
+    }
+
+    false
 }
 
 /// Return true if `sym` is not overridden in `site` (`Resolve.notOverriddenIn`).
@@ -3094,18 +3381,46 @@ pub(crate) fn find_method(
     allow_boxing: bool,
     use_varargs: bool,
 ) -> SymId {
-    if ctx.types[site].tag == TypeTag::Error {
+    find_method_with_access_site(
+        ctx,
+        env,
+        site,
+        site,
+        name,
+        argtypes,
+        typeargtypes,
+        allow_boxing,
+        use_varargs,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches javac Resolve.findMethod preserving original access site"
+)]
+fn find_method_with_access_site(
+    ctx: &mut CompilerContext<'_>,
+    env: EnvId,
+    access_site: TypeId,
+    target_ty: TypeId,
+    name: NameId,
+    argtypes: &[TypeId],
+    typeargtypes: &[TypeId],
+    allow_boxing: bool,
+    use_varargs: bool,
+) -> SymId {
+    if ctx.types[target_ty].tag == TypeTag::Error {
         return ctx.symtab.err_symbol;
     }
 
     // Handle array types (methods of `Array` like `clone()` and `Object`)
-    if ctx.types[site].tag == TypeTag::Array {
+    if ctx.types[target_ty].tag == TypeTag::Array {
         let mut best = absent_method(ctx);
         let mut visited = HashSet::new();
         best = find_method_in_class(
             ctx,
             env,
-            site,
+            access_site,
             name,
             argtypes,
             typeargtypes,
@@ -3118,16 +3433,18 @@ pub(crate) fn find_method(
         return best;
     }
 
-    // Handle TypeVar / Captured / Wildcard -> search upper bound
+    // Handle TypeVar / Captured / Wildcard -> search upper bound, preserving `access_site` so
+    // private members of the upper bound remain inaccessible through a type variable (JLS §4.4, §6.6.1).
     if matches!(
-        ctx.types[site].tag,
+        ctx.types[target_ty].tag,
         TypeTag::TypeVar | TypeTag::Wildcard | TypeTag::UndetVar
     ) {
-        let ub = types::upper_bound(ctx, site);
-        if ub != site {
-            return find_method(
+        let ub = types::upper_bound(ctx, target_ty);
+        if ub != target_ty {
+            return find_method_with_access_site(
                 ctx,
                 env,
+                access_site,
                 ub,
                 name,
                 argtypes,
@@ -3142,17 +3459,17 @@ pub(crate) fn find_method(
     // Handle intersection types -> search class supertype first, then interfaces;
     // concrete class methods (e.g. `Object.equals`) win over abstract interface declarations
     // (matching javac `Resolve.findMethod` lines 1900-1924).
-    if types::is_intersection(ctx, site) {
+    if types::is_intersection(ctx, target_ty) {
         let mut best = absent_method(ctx);
         let mut visited = HashSet::new();
-        let st = types::supertype(ctx, site);
+        let st = types::supertype(ctx, target_ty);
         if st != ctx.symtab.no_type
             && let Some(ssym) = ctx.types[st].tsym
         {
             best = find_method_in_class(
                 ctx,
                 env,
-                site,
+                access_site,
                 name,
                 argtypes,
                 typeargtypes,
@@ -3168,12 +3485,12 @@ pub(crate) fn find_method(
         } else {
             None
         };
-        for intf in types::interfaces(ctx, site) {
+        for intf in types::interfaces(ctx, target_ty) {
             if let Some(isym) = ctx.types[intf].tsym {
                 best = find_method_in_class(
                     ctx,
                     env,
-                    site,
+                    access_site,
                     name,
                     argtypes,
                     typeargtypes,
@@ -3195,7 +3512,7 @@ pub(crate) fn find_method(
         return best;
     }
 
-    let Some(csym) = ctx.types[site].tsym else {
+    let Some(csym) = ctx.types[target_ty].tsym else {
         return absent_method(ctx);
     };
     let best = absent_method(ctx);
@@ -3203,7 +3520,7 @@ pub(crate) fn find_method(
     find_method_in_class(
         ctx,
         env,
-        site,
+        access_site,
         name,
         argtypes,
         typeargtypes,
@@ -3242,11 +3559,12 @@ fn find_method_in_class(
         let syms = ctx.scopes.get_symbols_by_name(mscope, name);
         for sym in syms {
             if ctx.syms[sym].kind == Kind::Mth {
-                // Static methods on interfaces are NOT inherited by subtypes (JLS §8.4.8)
-                let sym_is_static_intf = ctx.syms[sym].is_static()
+                // Static and private methods on interfaces are NOT inherited by subtypes (JLS §8.4.8, §9.2)
+                let sym_is_noninherited_intf = (ctx.syms[sym].is_static()
+                    || (ctx.syms[sym].flags & flags::PRIVATE) != 0)
                     && ctx.syms[csym].is_interface()
                     && ctx.types[site].tsym != Some(csym);
-                if sym_is_static_intf {
+                if sym_is_noninherited_intf {
                     continue;
                 }
                 best = select_best(
@@ -3333,8 +3651,12 @@ fn find_method_in_class(
     // 4. Interface fallback to `java.lang.Object` (`Resolve.findMethod` lines 1926-1938):
     // when looking up a method on an interface (not an intersection) and no interface method
     // matched, search `Object` and clone the matched symbol with `owner = csym` (the interface).
+    let site_is_csym = ctx.types[site].tsym == Some(csym) || {
+        let skipped = types::skip_type_vars(ctx, site, false);
+        ctx.types[skipped].tsym == Some(csym)
+    };
     if ctx.syms[csym].is_interface()
-        && ctx.types[site].tsym == Some(csym)
+        && site_is_csym
         && !is_valid_sym(ctx, best)
         && ctx.syms[best].kind != Kind::Ambiguous
         && let Some(obj_sym) = ctx.types[ctx.symtab.object_type].tsym
@@ -3836,6 +4158,11 @@ fn finalize_method_match(
         ctx.log.push_deferred();
     }
     let errs_before = ctx.log.nerrors();
+    let inst_mode = if ctx.envs[env].info.is_speculative {
+        DeferredAttrMode::Speculative
+    } else {
+        DeferredAttrMode::Check
+    };
     let inst_res = raw_instantiate(
         ctx,
         env,
@@ -3846,7 +4173,7 @@ fn finalize_method_match(
         phase.is_boxing_required(),
         phase.is_varargs_required(),
         pt,
-        DeferredAttrMode::Check,
+        inst_mode,
     );
     let check_diags = if should_intercept_diags {
         ctx.log.pop_deferred()
@@ -4165,14 +4492,36 @@ pub(crate) fn find_diamond(
             ftv
         })
         .collect();
+    let raw_outer = types::enclosing_type(ctx, raw_site);
+    let decl_outer = types::enclosing_type(ctx, decl_ty);
+    let base_outer = if ctx.types[raw_outer].tag == TypeTag::Class {
+        raw_outer
+    } else {
+        decl_outer
+    };
+    let outer_from = if base_outer != decl_outer && ctx.types[decl_outer].tag == TypeTag::Class {
+        types::all_params(ctx, decl_outer)
+    } else {
+        Vec::new()
+    };
+    let outer_to = if !outer_from.is_empty() {
+        types::all_params(ctx, base_outer)
+    } else {
+        Vec::new()
+    };
     for (&old_tv, &new_tv) in class_tvars.iter().zip(fresh_class_tvars.iter()) {
-        let ub = types::upper_bound(ctx, old_tv);
+        let mut ub = types::upper_bound(ctx, old_tv);
+        if !outer_from.is_empty() && outer_from.len() == outer_to.len() {
+            ub = types::subst(ctx, ub, &outer_from, &outer_to);
+        }
         let new_ub = types::subst(ctx, ub, &class_tvars, &fresh_class_tvars);
         if let TypeKind::TypeVar { ref mut bound, .. } = ctx.types[new_tv].kind {
             *bound = Some(new_ub);
         }
     }
-    let fresh_decl_ty = types::subst(ctx, decl_ty, &class_tvars, &fresh_class_tvars);
+    let fresh_decl_ty = ctx
+        .types
+        .alloc_class(base_outer, fresh_class_tvars.clone(), csym);
 
     // Collect accessible constructors of `csym`
     let ctors: Vec<SymId> = class_members_scope(ctx, csym)
@@ -4207,7 +4556,7 @@ pub(crate) fn find_diamond(
             if phase.is_varargs_required() && (ctx.syms[ctor].flags & flags::VARARGS) == 0 {
                 continue;
             }
-            let ctor_mt = ctx.syms[ctor].ty;
+            let ctor_mt = types::member_type(ctx, fresh_decl_ty, ctor);
             let (ctor_tvars, base_mt) = match ctx.types[ctor_mt].kind.clone() {
                 TypeKind::ForAll { tvars, qtype } => (tvars, qtype),
                 _ => (Vec::new(), ctor_mt),
@@ -4216,15 +4565,9 @@ pub(crate) fn find_diamond(
                 continue;
             }
 
-            // Build synthetic diamond constructor type: `<FreshClassTVars, CtorTVars>(params) -> DeclClass<FreshClassTVars>`
-            let synth_params: Vec<TypeId> = types::param_types(ctx, base_mt)
-                .into_iter()
-                .map(|p| types::subst(ctx, p, &class_tvars, &fresh_class_tvars))
-                .collect();
-            let synth_thrown: Vec<TypeId> = types::thrown_types(ctx, base_mt)
-                .into_iter()
-                .map(|t| types::subst(ctx, t, &class_tvars, &fresh_class_tvars))
-                .collect();
+            // Build synthetic diamond constructor type: `<FreshClassTVars, CtorTVars>(params) -> BaseOuter.DeclClass<FreshClassTVars>`
+            let synth_params: Vec<TypeId> = types::param_types(ctx, base_mt);
+            let synth_thrown: Vec<TypeId> = types::thrown_types(ctx, base_mt);
             let synth_base = ctx.types.alloc_method(
                 synth_params.clone(),
                 fresh_decl_ty,
@@ -4420,6 +4763,43 @@ pub(crate) fn resolve_method_reference(
 
     // Case 2: Class constructor reference `ClassName::new`
     if mode == RefMode::New {
+        // JLS §15.13.1: raw class constructor reference cannot have explicit type arguments
+        if types::is_raw(ctx, site) && !typeargtypes.is_empty() {
+            ctx.log.error(
+                pos,
+                "compiler.err.invalid.mref",
+                vec!["kindname.constructor".to_owned()],
+                "invalid constructor reference: raw type cannot have explicit type arguments"
+                    .to_owned(),
+            );
+            return MethodRefResolution {
+                sym: ctx.symtab.err_symbol,
+                mtype: ctx.symtab.err_type,
+                ref_kind: ReferenceKind::Toplevel,
+                overload_kind: OverloadKind::Error,
+                varargs_element: None,
+            };
+        }
+        // JLS §15.13.1: wildcard type argument is not allowed in class constructor reference
+        if types::type_args(ctx, site)
+            .iter()
+            .any(|&ta| ctx.types[ta].tag == TypeTag::Wildcard)
+        {
+            ctx.log.error(
+                pos,
+                "compiler.err.type.found.req",
+                vec![format_type_name(ctx, site), "kindname.class".to_owned()],
+                "unexpected type: wildcard cannot be instantiated in constructor reference"
+                    .to_owned(),
+            );
+            return MethodRefResolution {
+                sym: ctx.symtab.err_symbol,
+                mtype: ctx.symtab.err_type,
+                ref_kind: ReferenceKind::Toplevel,
+                overload_kind: OverloadKind::Error,
+                varargs_element: None,
+            };
+        }
         let csym = ctx.types[site].tsym.unwrap_or(ctx.symtab.no_symbol);
         let is_inner_nonstatic = csym != ctx.symtab.no_symbol
             && !ctx.syms[csym].is_static()
@@ -4466,12 +4846,58 @@ pub(crate) fn resolve_method_reference(
 
     if !recv_is_type {
         // Bound (`expr::m`) or Super (`super::m`)
+        ctx.log.push_deferred();
         let res =
             resolve_qualified_method(ctx, pos, env, site, name, &desc_params, typeargtypes, pt);
+        let bound_diags = ctx.log.pop_deferred();
+        if !is_valid_sym(ctx, res.sym) {
+            if matches!(ctx.syms[res.sym].kind, Kind::AbsentMth | Kind::AbsentVar) {
+                ctx.log.error(
+                    pos,
+                    "compiler.err.invalid.mref",
+                    vec!["kindname.method".to_owned()],
+                    format!(
+                        "invalid method reference: cannot find symbol {} in {}",
+                        ctx.names.as_str(name),
+                        format_type_name(ctx, site)
+                    ),
+                );
+            } else {
+                ctx.log.report_deferred(bound_diags);
+            }
+            return MethodRefResolution {
+                sym: res.sym,
+                mtype: res.mtype,
+                ref_kind: ReferenceKind::Bound,
+                overload_kind: OverloadKind::Error,
+                varargs_element: None,
+            };
+        }
+        ctx.log.report_deferred(bound_diags);
+        // JLS §15.13.1: a static method cannot be referenced via an expression receiver (`expr::staticMethod`).
+        if !recv_is_super && ctx.syms[res.sym].is_static() {
+            ctx.log.error(
+                pos,
+                "compiler.err.prob.found.req",
+                vec![format!(
+                    "(compiler.misc.invalid.mref: kindname.method, (compiler.misc.static.bound.mref: {}))",
+                    ctx.names.as_str(name)
+                )],
+                format!(
+                    "incompatible types: invalid method reference (static method {} cannot be referenced from expression)",
+                    ctx.names.as_str(name)
+                ),
+            );
+            return MethodRefResolution {
+                sym: ctx.symtab.err_symbol,
+                mtype: ctx.symtab.err_type,
+                ref_kind: ReferenceKind::Static,
+                overload_kind: OverloadKind::Error,
+                varargs_element: None,
+            };
+        }
         let ref_kind = if recv_is_super {
             ReferenceKind::Super
-        } else if is_valid_sym(ctx, res.sym) && ctx.syms[res.sym].is_static() {
-            ReferenceKind::Static
         } else {
             ReferenceKind::Bound
         };
@@ -4498,6 +4924,7 @@ pub(crate) fn resolve_method_reference(
 
     let mut unbound_ok = false;
     let mut unbound_res: Option<MethodResolutionResult> = None;
+    let mut second_lookup_site: Option<(TypeId, &[TypeId])> = None;
     if let Some((&first_param, rest_params)) = desc_params.split_first() {
         let erased_fp = types::erasure(ctx, first_param);
         let erased_site = types::erasure(ctx, site);
@@ -4515,6 +4942,12 @@ pub(crate) fn resolve_method_reference(
             } else {
                 site
             };
+            let lookup_site = if ctx.types[lookup_site].tag == TypeTag::Class {
+                types::capture(ctx, lookup_site)
+            } else {
+                lookup_site
+            };
+            second_lookup_site = Some((lookup_site, rest_params));
             ctx.log.push_deferred();
             let ures = resolve_qualified_method(
                 ctx,
@@ -4537,6 +4970,47 @@ pub(crate) fn resolve_method_reference(
         }
     }
 
+    // JLS §15.13.1: first search succeeds only if NO non-static method is applicable for second search;
+    // second search succeeds only if NO static method is applicable for first search.
+    let mixed_conflict_on_first = static_ok
+        && !unbound_ok
+        && second_lookup_site.is_some_and(|(ls, rp)| {
+            has_applicable_method_with_staticness(ctx, env, ls, name, rp, typeargtypes, false)
+        });
+    let mixed_conflict_on_second = unbound_ok
+        && !static_ok
+        && has_applicable_method_with_staticness(
+            ctx,
+            env,
+            site,
+            name,
+            &desc_params,
+            typeargtypes,
+            true,
+        );
+
+    if mixed_conflict_on_first || mixed_conflict_on_second {
+        ctx.log.error(
+            pos,
+            "compiler.err.prob.found.req",
+            vec![format!(
+                "(compiler.misc.invalid.mref: kindname.method, (compiler.misc.ref.ambiguous: {}))",
+                ctx.names.as_str(name)
+            )],
+            format!(
+                "incompatible types: invalid method reference ({} matches both static and instance methods)",
+                ctx.names.as_str(name)
+            ),
+        );
+        return MethodRefResolution {
+            sym: ctx.symtab.err_symbol,
+            mtype: ctx.symtab.err_type,
+            ref_kind: ReferenceKind::Static,
+            overload_kind: OverloadKind::Error,
+            varargs_element: None,
+        };
+    }
+
     if static_ok && unbound_ok {
         ctx.log.error(
             pos,
@@ -4556,6 +5030,28 @@ pub(crate) fn resolve_method_reference(
         };
     }
     if static_ok {
+        // JLS §15.13.1: static method cannot be referenced via an explicitly parameterized type qualifier
+        if types::is_parameterized(ctx, site)
+            && ctx.types[site].tsym.is_none_or(|s| site != ctx.syms[s].ty)
+        {
+            ctx.log.error(
+                pos,
+                "compiler.err.invalid.mref",
+                vec!["kindname.method".to_owned()],
+                format!(
+                    "invalid method reference: static method {} referenced through parameterized qualifier {}",
+                    ctx.names.as_str(name),
+                    format_type_name(ctx, site)
+                ),
+            );
+            return MethodRefResolution {
+                sym: ctx.symtab.err_symbol,
+                mtype: ctx.symtab.err_type,
+                ref_kind: ReferenceKind::Static,
+                overload_kind: OverloadKind::Error,
+                varargs_element: None,
+            };
+        }
         return MethodRefResolution {
             sym: static_res.sym,
             mtype: static_res.mtype,
@@ -4598,6 +5094,51 @@ pub(crate) fn resolve_method_reference(
         overload_kind: OverloadKind::Error,
         varargs_element: None,
     }
+}
+
+/// Check whether `site` has at least one accessible method named `name` with `is_static() == want_static`
+/// that is applicable to `(argtypes, typeargtypes)` in any resolution phase (JLS §15.13.1).
+fn has_applicable_method_with_staticness(
+    ctx: &mut CompilerContext<'_>,
+    env: EnvId,
+    site: TypeId,
+    name: NameId,
+    argtypes: &[TypeId],
+    typeargtypes: &[TypeId],
+    want_static: bool,
+) -> bool {
+    let members = types::members_closure_symbols(ctx, site, false);
+    for sym in members {
+        if ctx.syms[sym].kind != Kind::Mth
+            || ctx.syms[sym].name != name
+            || ctx.syms[sym].is_static() != want_static
+            || (ctx.syms[sym].flags & (flags::BRIDGE | flags::SYNTHETIC)) != 0
+        {
+            continue;
+        }
+        if !is_accessible(ctx, env, site, sym) {
+            continue;
+        }
+        for (allow_boxing, use_varargs) in [(false, false), (true, false), (true, true)] {
+            ctx.log.push_deferred();
+            let ok = check_method(
+                ctx,
+                env,
+                site,
+                sym,
+                argtypes,
+                typeargtypes,
+                allow_boxing,
+                use_varargs,
+            )
+            .is_ok();
+            let diags = ctx.log.pop_deferred();
+            if ok && !deferred_attr::has_error_diag(&diags) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Classify whether `site` has 0 (`Error`), 1 non-generic (`Unoverloaded`), or multiple/generic
@@ -4688,6 +5229,16 @@ pub(crate) fn resolve_ident(
     }
     let site = encl_class_sym(ctx, env).map_or(ctx.symtab.no_type, |c| ctx.syms[c].ty);
     access_base(ctx, sym, pos, site, name, false, &[], &[])
+}
+
+/// Report an access error for an inaccessible type symbol `sym` (`Resolve.reportAccess`).
+pub(crate) fn report_inaccessible_type(ctx: &mut CompilerContext<'_>, pos: Pos, sym: SymId) {
+    let ae = access_error(ctx, sym);
+    let name = ctx.syms[sym].name;
+    let site = ctx.syms[sym]
+        .owner
+        .map_or(ctx.symtab.no_type, |o| ctx.syms[o].ty);
+    access_base(ctx, ae, pos, site, name, false, &[], &[]);
 }
 
 /// Resolve `this` or `super` in `env` (`Resolve.resolveSelf`).

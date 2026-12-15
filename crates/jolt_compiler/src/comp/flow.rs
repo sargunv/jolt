@@ -21,7 +21,7 @@
 
 use hashbrown::{HashMap, HashSet};
 
-use crate::code::{ConstValue, Kind, SymId, TypeId, TypeTag, flags, types};
+use crate::code::{ConstValue, Kind, SymId, SymKind, TypeId, TypeTag, flags, types};
 use crate::comp::env::EnvId;
 use crate::context::CompilerContext;
 use crate::tree::{BinaryOp, CaseKind, TreeId, TreeKind, UnaryOp, tree_info};
@@ -336,6 +336,11 @@ struct AliveAnalyzer {
     /// Stack of enclosing `SwitchExpression` scopes; each set records statement targets declared
     /// inside that switch expression so `break`/`continue`/`return` attempting to escape are caught.
     switch_expr_targets: Vec<HashSet<TreeId>>,
+    /// Stack of enclosing `Lambda` scopes; each set records statement targets declared inside
+    /// that lambda so `break`/`continue` attempting to escape a lambda boundary are caught.
+    lambda_targets: Vec<HashSet<TreeId>>,
+    /// True while scanning statements in a constructor prologue before `super(...)`/`this(...)` (JEP 513).
+    in_ctor_prologue: bool,
 }
 
 impl AliveAnalyzer {
@@ -345,6 +350,17 @@ impl AliveAnalyzer {
             pending_exits: Vec::new(),
             enclosing_labels: Vec::new(),
             switch_expr_targets: Vec::new(),
+            lambda_targets: Vec::new(),
+            in_ctor_prologue: false,
+        }
+    }
+
+    fn record_target(&mut self, tree: TreeId) {
+        if let Some(top) = self.switch_expr_targets.last_mut() {
+            top.insert(tree);
+        }
+        if let Some(top) = self.lambda_targets.last_mut() {
+            top.insert(tree);
         }
     }
 
@@ -416,6 +432,8 @@ impl AliveAnalyzer {
                 let prev_alive = self.alive;
                 let prev_exits = std::mem::take(&mut self.pending_exits);
                 let prev_switch_targets = std::mem::take(&mut self.switch_expr_targets);
+                let prev_lambda_targets = std::mem::take(&mut self.lambda_targets);
+                let prev_prologue = std::mem::replace(&mut self.in_ctor_prologue, false);
                 for def in defs {
                     self.alive = Liveness::Alive;
                     self.pending_exits.clear();
@@ -443,6 +461,8 @@ impl AliveAnalyzer {
                 self.alive = prev_alive;
                 self.pending_exits = prev_exits;
                 self.switch_expr_targets = prev_switch_targets;
+                self.lambda_targets = prev_lambda_targets;
+                self.in_ctor_prologue = prev_prologue;
             }
             TreeKind::MethodDecl {
                 name, body, sym, ..
@@ -450,11 +470,30 @@ impl AliveAnalyzer {
                 let Some(body_tree) = body else { return };
                 let prev_alive = self.alive;
                 let prev_exits = std::mem::take(&mut self.pending_exits);
+                let prev_prologue = std::mem::replace(&mut self.in_ctor_prologue, false);
                 self.alive = Liveness::Alive;
 
-                self.scan_stat(ctx, body_tree);
-
                 let is_ctor = name == ctx.names.init;
+                if is_ctor
+                    && let TreeKind::Block { ref stats, .. } = ctx.trees[body_tree].kind
+                    && let Some(ctor_call_idx) = stats
+                        .iter()
+                        .position(|&s| tree_info::is_constructor_call(&ctx.trees, s, &ctx.names))
+                    && ctor_call_idx > 0
+                {
+                    let stats = stats.clone();
+                    self.in_ctor_prologue = true;
+                    for &s in &stats[..ctor_call_idx] {
+                        self.scan_stat(ctx, s);
+                    }
+                    self.in_ctor_prologue = false;
+                    for &s in &stats[ctor_call_idx..] {
+                        self.scan_stat(ctx, s);
+                    }
+                } else {
+                    self.scan_stat(ctx, body_tree);
+                }
+
                 let ret_ty = sym
                     .map(|s| types::return_type(ctx, ctx.syms[s].ty))
                     .unwrap_or(ctx.symtab.void_type);
@@ -475,6 +514,7 @@ impl AliveAnalyzer {
 
                 self.alive = prev_alive;
                 self.pending_exits = prev_exits;
+                self.in_ctor_prologue = prev_prologue;
             }
             _ => self.scan_stat(ctx, tree),
         }
@@ -513,9 +553,7 @@ impl AliveAnalyzer {
                 self.scan_stats(ctx, &stats);
             }
             TreeKind::DoWhileLoop { body, cond } => {
-                if let Some(top) = self.switch_expr_targets.last_mut() {
-                    top.insert(tree);
-                }
+                self.record_target(tree);
                 self.scan_stat(ctx, body);
                 self.resolve_jumps(tree, JumpKind::Continue);
                 self.scan_expr(ctx, cond);
@@ -536,9 +574,7 @@ impl AliveAnalyzer {
                 self.resolve_jumps(tree, JumpKind::Break);
             }
             TreeKind::WhileLoop { cond, body } => {
-                if let Some(top) = self.switch_expr_targets.last_mut() {
-                    top.insert(tree);
-                }
+                self.record_target(tree);
                 self.scan_expr(ctx, cond);
                 self.alive = if is_const_bool(ctx, cond, false) {
                     Liveness::Dead
@@ -569,9 +605,7 @@ impl AliveAnalyzer {
                 step,
                 body,
             } => {
-                if let Some(top) = self.switch_expr_targets.last_mut() {
-                    top.insert(tree);
-                }
+                self.record_target(tree);
                 self.scan_stats(ctx, &init);
                 if let Some(c) = cond {
                     self.scan_expr(ctx, c);
@@ -612,9 +646,7 @@ impl AliveAnalyzer {
                 self.resolve_jumps(tree, JumpKind::Break);
             }
             TreeKind::EnhancedForLoop { expr, body, .. } => {
-                if let Some(top) = self.switch_expr_targets.last_mut() {
-                    top.insert(tree);
-                }
+                self.record_target(tree);
                 self.scan_expr(ctx, expr);
                 self.scan_stat(ctx, body);
                 self.resolve_jumps(tree, JumpKind::Continue);
@@ -622,9 +654,7 @@ impl AliveAnalyzer {
                 self.resolve_jumps(tree, JumpKind::Break);
             }
             TreeKind::LabeledStatement { body, .. } => {
-                if let Some(top) = self.switch_expr_targets.last_mut() {
-                    top.insert(tree);
-                }
+                self.record_target(tree);
                 self.enclosing_labels.push((tree, body));
                 self.scan_stat(ctx, body);
                 self.enclosing_labels.pop();
@@ -636,16 +666,17 @@ impl AliveAnalyzer {
                 has_total_pattern,
                 ..
             } => {
-                if let Some(top) = self.switch_expr_targets.last_mut() {
-                    top.insert(tree);
-                }
+                self.record_target(tree);
                 self.scan_expr(ctx, selector);
+                check_switch_rules(ctx, tree, selector, &cases, false);
                 let mut has_default = has_total_pattern;
                 let mut any_rule_completes = false;
                 let mut last_case_kind = CaseKind::Statement;
                 let mut last_alive = Liveness::Alive;
+                let mut prev_had_stats = false;
 
-                for &case_tree in &cases {
+                for (ci, &case_tree) in cases.iter().enumerate() {
+                    let prev_alive = last_alive;
                     self.alive = Liveness::Alive;
                     let (case_kind, labels, guard, stats) = match ctx.trees[case_tree].kind.clone()
                     {
@@ -658,6 +689,25 @@ impl AliveAnalyzer {
                         } => (case_kind, labels, guard, stats),
                         _ => continue,
                     };
+                    let has_following_stats =
+                        cases[ci..].iter().any(|&c| match &ctx.trees[c].kind {
+                            TreeKind::Case { stats, .. } => !stats.is_empty(),
+                            _ => false,
+                        });
+                    if ci > 0
+                        && case_kind == CaseKind::Statement
+                        && prev_alive == Liveness::Alive
+                        && (prev_had_stats || has_following_stats)
+                        && labels.iter().any(|&l| label_has_named_pattern(ctx, l))
+                    {
+                        ctx.log.error(
+                            ctx.trees[case_tree].pos,
+                            "compiler.err.flows.through.to.pattern",
+                            Vec::new(),
+                            "illegal fall-through to a pattern".to_owned(),
+                        );
+                    }
+                    prev_had_stats = !stats.is_empty();
                     last_case_kind = case_kind;
                     for &lbl in &labels {
                         match ctx.trees[lbl].kind {
@@ -667,7 +717,7 @@ impl AliveAnalyzer {
                                 }
                             }
                             TreeKind::ConstantCaseLabel { expr } => self.scan_expr(ctx, expr),
-                            TreeKind::PatternCaseLabel { .. } => {}
+                            TreeKind::PatternCaseLabel { pat } => check_pattern_validity(ctx, pat),
                             _ => {}
                         }
                     }
@@ -809,8 +859,19 @@ impl AliveAnalyzer {
                 };
             }
             TreeKind::Exec { expr } => self.scan_expr(ctx, expr),
-            TreeKind::Break { target, .. } => {
-                if let Some(top) = self.switch_expr_targets.last()
+            TreeKind::Break { label, target } => {
+                if let Some(top) = self.lambda_targets.last()
+                    && let Some(t) = target
+                    && !top.contains(&t)
+                {
+                    let lname = label.map_or_else(String::new, |n| ctx.names.as_str(n).to_owned());
+                    ctx.log.error(
+                        ctx.trees[tree].pos,
+                        "compiler.err.undef.label",
+                        vec![lname.clone()],
+                        format!("undefined label: {lname}"),
+                    );
+                } else if let Some(top) = self.switch_expr_targets.last()
                     && let Some(t) = target
                     && !top.contains(&t)
                 {
@@ -823,8 +884,19 @@ impl AliveAnalyzer {
                 }
                 self.record_exit(JumpKind::Break, target);
             }
-            TreeKind::Continue { target, .. } => {
-                if let Some(top) = self.switch_expr_targets.last()
+            TreeKind::Continue { label, target } => {
+                if let Some(top) = self.lambda_targets.last()
+                    && let Some(t) = target
+                    && !top.contains(&t)
+                {
+                    let lname = label.map_or_else(String::new, |n| ctx.names.as_str(n).to_owned());
+                    ctx.log.error(
+                        ctx.trees[tree].pos,
+                        "compiler.err.undef.label",
+                        vec![lname.clone()],
+                        format!("undefined label: {lname}"),
+                    );
+                } else if let Some(top) = self.switch_expr_targets.last()
                     && let Some(t) = target
                     && !top.contains(&t)
                 {
@@ -842,6 +914,15 @@ impl AliveAnalyzer {
                 self.record_exit(JumpKind::Yield, target);
             }
             TreeKind::Return { expr } => {
+                if self.in_ctor_prologue {
+                    ctx.log.error(
+                        ctx.trees[tree].pos,
+                        "compiler.err.return.before.superclass.initialized",
+                        Vec::new(),
+                        "return statement not allowed before superclass constructor has been called"
+                            .to_owned(),
+                    );
+                }
                 if !self.switch_expr_targets.is_empty() {
                     ctx.log.error(
                         ctx.trees[tree].pos,
@@ -875,6 +956,8 @@ impl AliveAnalyzer {
                 let prev_alive = self.alive;
                 let prev_exits = std::mem::take(&mut self.pending_exits);
                 let prev_switch_targets = std::mem::take(&mut self.switch_expr_targets);
+                let prev_prologue = std::mem::replace(&mut self.in_ctor_prologue, false);
+                self.lambda_targets.push(HashSet::new());
                 self.alive = Liveness::Alive;
 
                 let is_block = matches!(ctx.trees[body].kind, TreeKind::Block { .. });
@@ -915,21 +998,26 @@ impl AliveAnalyzer {
                     }
                 }
 
+                self.lambda_targets.pop();
                 self.alive = prev_alive;
                 self.pending_exits = prev_exits;
                 self.switch_expr_targets = prev_switch_targets;
+                self.in_ctor_prologue = prev_prologue;
             }
             TreeKind::SwitchExpression {
                 selector, cases, ..
             } => {
                 self.scan_expr(ctx, selector);
+                check_switch_rules(ctx, tree, selector, &cases, true);
                 let prev_alive = self.alive;
                 let prev_exits = std::mem::take(&mut self.pending_exits);
                 self.switch_expr_targets.push(HashSet::new());
 
                 let mut last_case_kind = CaseKind::Statement;
                 let mut last_case_alive = Liveness::Dead;
-                for &case_tree in &cases {
+                let mut prev_had_stats = false;
+                for (ci, &case_tree) in cases.iter().enumerate() {
+                    let prev_case_alive = last_case_alive;
                     self.alive = Liveness::Alive;
                     let (case_kind, labels, guard, stats) = match ctx.trees[case_tree].kind.clone()
                     {
@@ -942,10 +1030,31 @@ impl AliveAnalyzer {
                         } => (case_kind, labels, guard, stats),
                         _ => continue,
                     };
+                    let has_following_stats =
+                        cases[ci..].iter().any(|&c| match &ctx.trees[c].kind {
+                            TreeKind::Case { stats, .. } => !stats.is_empty(),
+                            _ => false,
+                        });
+                    if ci > 0
+                        && case_kind == CaseKind::Statement
+                        && prev_case_alive == Liveness::Alive
+                        && (prev_had_stats || has_following_stats)
+                        && labels.iter().any(|&l| label_has_named_pattern(ctx, l))
+                    {
+                        ctx.log.error(
+                            ctx.trees[case_tree].pos,
+                            "compiler.err.flows.through.to.pattern",
+                            Vec::new(),
+                            "illegal fall-through to a pattern".to_owned(),
+                        );
+                    }
+                    prev_had_stats = !stats.is_empty();
                     last_case_kind = case_kind;
                     for &lbl in &labels {
-                        if let TreeKind::ConstantCaseLabel { expr } = ctx.trees[lbl].kind {
-                            self.scan_expr(ctx, expr);
+                        match ctx.trees[lbl].kind {
+                            TreeKind::ConstantCaseLabel { expr } => self.scan_expr(ctx, expr),
+                            TreeKind::PatternCaseLabel { pat } => check_pattern_validity(ctx, pat),
+                            _ => {}
                         }
                     }
                     if let Some(g) = guard {
@@ -1038,10 +1147,13 @@ impl AliveAnalyzer {
                     }
                 }
             }
+            TreeKind::InstanceOf { expr, pattern, .. } => {
+                self.scan_expr(ctx, expr);
+                check_pattern_validity(ctx, pattern);
+            }
             TreeKind::Parens { expr }
             | TreeKind::Unary { arg: expr, .. }
             | TreeKind::TypeCast { expr, .. }
-            | TreeKind::InstanceOf { expr, .. }
             | TreeKind::MemberReference { expr, .. } => {
                 self.scan_expr(ctx, expr);
             }
@@ -3541,7 +3653,8 @@ impl FlowAnalyzer {
                             }
                             let pos = ctx.trees[step].pos;
                             if let Some(mty) = ctx.trees[meth].ty {
-                                for exc in types::thrown_types(ctx, mty) {
+                                let thrown = self.effective_call_thrown(ctx, meth, mty);
+                                for exc in thrown {
                                     self.mark_thrown(ctx, pos, exc);
                                 }
                             }
@@ -3673,4 +3786,812 @@ impl FlowAnalyzer {
             _ => {}
         }
     }
+
+    fn effective_call_thrown(
+        &self,
+        ctx: &mut CompilerContext<'_>,
+        meth: TreeId,
+        mty: TypeId,
+    ) -> Vec<TypeId> {
+        let base_thrown = types::thrown_types(ctx, mty);
+        if base_thrown.is_empty() {
+            return base_thrown;
+        }
+        let Some(msym) = tree_info::symbol(&ctx.trees, meth) else {
+            return base_thrown;
+        };
+        if ctx.syms[msym].kind != Kind::Mth
+            || (ctx.syms[msym].flags & (flags::ABSTRACT | flags::STATIC)) != flags::ABSTRACT
+        {
+            return base_thrown;
+        }
+        let site_ty = match ctx.trees[meth].kind {
+            TreeKind::Select { selected, .. } => ctx.trees[selected].ty,
+            TreeKind::Ident { .. } => self.class_def.and_then(|c| match ctx.trees[c].kind {
+                TreeKind::ClassDecl { sym: Some(cs), .. } => Some(ctx.syms[cs].ty),
+                _ => None,
+            }),
+            _ => None,
+        };
+        let Some(site_ty) = site_ty else {
+            return base_thrown;
+        };
+        let erased_site = types::erasure(ctx, site_ty);
+        if ctx.types[erased_site].tag != TypeTag::Class {
+            return base_thrown;
+        }
+        let mname = ctx.syms[msym].name;
+        let closure = types::closure(ctx, site_ty);
+        let mut all_thrown: Vec<Vec<TypeId>> = Vec::new();
+        for sup_ty in closure {
+            let Some(ssym) = ctx.types[sup_ty].tsym else {
+                continue;
+            };
+            ctx.complete(ssym);
+            let members = match &ctx.syms[ssym].detail {
+                SymKind::Class(c) => c.members_field,
+                _ => None,
+            };
+            let Some(sc) = members else { continue };
+            for other in ctx.scopes.get_symbols_by_name(sc, mname) {
+                if ctx.syms[other].kind != Kind::Mth
+                    || (ctx.syms[other].flags & (flags::STATIC | flags::PRIVATE)) != 0
+                {
+                    continue;
+                }
+                let oty = types::member_type(ctx, site_ty, other);
+                if !types::override_equivalent(ctx, mty, oty) {
+                    continue;
+                }
+                if (ctx.syms[other].flags & flags::ABSTRACT) == 0 {
+                    // Concrete method overrides abstract ones.
+                    return base_thrown;
+                }
+                all_thrown.push(types::thrown_types(ctx, oty));
+            }
+        }
+        if all_thrown.len() <= 1 {
+            return base_thrown;
+        }
+        // JLS §15.12.2.5 / §8.4.8.4: intersection of checked exceptions across all
+        // maximally specific inherited abstract methods.
+        let mut result = Vec::new();
+        for tl in &all_thrown {
+            for &exc in tl {
+                let allowed_by_all = all_thrown
+                    .iter()
+                    .all(|other_tl| other_tl.iter().any(|&oe| types::is_subtype(ctx, exc, oe)));
+                if allowed_by_all && !result.iter().any(|&r| types::is_same_type(ctx, r, exc)) {
+                    result.push(exc);
+                }
+            }
+        }
+        result
+    }
+}
+
+// ============================================================================
+// Switch & Pattern Validation (`Attr.handleSwitch` / `Flow.AliveAnalyzer`)
+// ============================================================================
+
+fn check_pattern_validity(ctx: &mut CompilerContext<'_>, tree: TreeId) {
+    match ctx.trees[tree].kind.clone() {
+        TreeKind::RecordPattern {
+            deconstructor,
+            nested,
+            ..
+        } => {
+            let dty = ctx.trees[deconstructor].ty.or(ctx.trees[tree].ty);
+            if let Some(ty) = dty
+                && !types::is_erroneous(ctx, ty)
+            {
+                let erased = types::erasure(ctx, ty);
+                let is_record = ctx.types[erased].tag == TypeTag::Class
+                    && ctx.types[erased]
+                        .tsym
+                        .is_some_and(|s| ctx.syms[s].is_record());
+                if !is_record {
+                    let tname = format_type_name(ctx, ty);
+                    ctx.log.error(
+                        ctx.trees[deconstructor].pos,
+                        "compiler.err.deconstruction.pattern.only.records",
+                        vec![tname.clone()],
+                        format!("{tname} cannot be deconstructed as it is not a record"),
+                    );
+                }
+            }
+            for sub in nested {
+                check_pattern_validity(ctx, sub);
+            }
+        }
+        TreeKind::BindingPattern { .. } | TreeKind::AnyPattern => {}
+        _ => {}
+    }
+}
+
+fn pattern_has_named_binding(ctx: &CompilerContext<'_>, pat: TreeId) -> bool {
+    match &ctx.trees[pat].kind {
+        TreeKind::BindingPattern { var } => match ctx.trees[*var].kind {
+            TreeKind::VarDecl { name, .. } => name != ctx.names.empty,
+            _ => false,
+        },
+        TreeKind::RecordPattern { nested, .. } => {
+            nested.iter().any(|&p| pattern_has_named_binding(ctx, p))
+        }
+        _ => false,
+    }
+}
+
+fn label_has_named_pattern(ctx: &CompilerContext<'_>, lbl: TreeId) -> bool {
+    match ctx.trees[lbl].kind {
+        TreeKind::PatternCaseLabel { pat } => pattern_has_named_binding(ctx, pat),
+        _ => false,
+    }
+}
+
+fn is_null_label_expr(ctx: &CompilerContext<'_>, expr: TreeId) -> bool {
+    let inner = tree_info::skip_parens(&ctx.trees, expr);
+    matches!(
+        ctx.trees[inner].kind,
+        TreeKind::Literal {
+            typetag: TypeTag::Bot,
+            ..
+        }
+    )
+}
+
+#[derive(Clone)]
+enum PatNode {
+    Type(TypeId),
+    Record(SymId, TypeId, Vec<PatNode>),
+}
+
+fn pattern_to_node(ctx: &mut CompilerContext<'_>, pat: TreeId, fallback_ty: TypeId) -> PatNode {
+    match ctx.trees[pat].kind.clone() {
+        TreeKind::AnyPattern => PatNode::Type(fallback_ty),
+        TreeKind::BindingPattern { var } => {
+            let ty = ctx.trees[var]
+                .ty
+                .or(ctx.trees[pat].ty)
+                .unwrap_or(fallback_ty);
+            PatNode::Type(ty)
+        }
+        TreeKind::RecordPattern {
+            deconstructor,
+            nested,
+            ..
+        } => {
+            let rty = ctx.trees[pat]
+                .ty
+                .or(ctx.trees[deconstructor].ty)
+                .unwrap_or(fallback_ty);
+            let erased = types::erasure(ctx, rty);
+            let Some(rsym) = ctx.types[erased].tsym else {
+                return PatNode::Type(rty);
+            };
+            let comp_syms: Vec<SymId> = match &ctx.syms[rsym].detail {
+                SymKind::Class(c) => c.record_components.clone(),
+                _ => Vec::new(),
+            };
+            let subs = nested
+                .into_iter()
+                .enumerate()
+                .map(|(i, sub)| {
+                    let cty = comp_syms
+                        .get(i)
+                        .map(|&cs| ctx.syms[cs].ty)
+                        .unwrap_or(ctx.symtab.object_type);
+                    pattern_to_node(ctx, sub, cty)
+                })
+                .collect();
+            PatNode::Record(rsym, rty, subs)
+        }
+        _ => PatNode::Type(ctx.trees[pat].ty.unwrap_or(fallback_ty)),
+    }
+}
+
+fn type_covers(ctx: &mut CompilerContext<'_>, sub_ty: TypeId, pat_ty: TypeId) -> bool {
+    if types::is_erroneous(ctx, sub_ty) || types::is_erroneous(ctx, pat_ty) {
+        return false;
+    }
+    if types::is_primitive(ctx, sub_ty) && types::is_primitive(ctx, pat_ty) {
+        return types::is_same_type(ctx, sub_ty, pat_ty);
+    }
+    if types::is_primitive(ctx, sub_ty) && !types::is_primitive(ctx, pat_ty) {
+        let boxed_sym = types::boxed_class(ctx, sub_ty);
+        let eb = types::erasure(ctx, ctx.syms[boxed_sym].ty);
+        let ep = types::erasure(ctx, pat_ty);
+        return types::is_subtype(ctx, eb, ep);
+    }
+    if !types::is_primitive(ctx, sub_ty) && types::is_primitive(ctx, pat_ty) {
+        return false;
+    }
+    let es = types::erasure(ctx, sub_ty);
+    let ep = types::erasure(ctx, pat_ty);
+    types::is_subtype(ctx, es, ep)
+}
+
+fn pat_dominates(ctx: &mut CompilerContext<'_>, p1: &PatNode, p2: &PatNode) -> bool {
+    match (p1, p2) {
+        (PatNode::Type(t1), PatNode::Type(t2)) => type_covers(ctx, *t2, *t1),
+        (PatNode::Type(t1), PatNode::Record(_, r2, _)) => type_covers(ctx, *r2, *t1),
+        (PatNode::Record(s1, r1, sub1), PatNode::Record(s2, r2, sub2)) => {
+            *s1 == *s2
+                && type_covers(ctx, *r2, *r1)
+                && sub1.len() == sub2.len()
+                && sub1
+                    .iter()
+                    .zip(sub2.iter())
+                    .all(|(a, b)| pat_dominates(ctx, a, b))
+        }
+        (PatNode::Record(..), PatNode::Type(_)) => false,
+    }
+}
+
+fn pat_dominates_const_type(ctx: &mut CompilerContext<'_>, p: &PatNode, const_ty: TypeId) -> bool {
+    match p {
+        PatNode::Type(t1) => type_covers(ctx, const_ty, *t1),
+        PatNode::Record(..) => false,
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum ConstKey {
+    Null,
+    Int(i32),
+    Long(i64),
+    Float(u32),
+    Double(u64),
+    Str(String),
+    Utf16(Vec<u16>),
+    Enum(SymId),
+}
+
+fn const_key_for_expr(ctx: &CompilerContext<'_>, expr: TreeId) -> Option<ConstKey> {
+    let inner = tree_info::skip_parens(&ctx.trees, expr);
+    if is_null_label_expr(ctx, inner) {
+        return Some(ConstKey::Null);
+    }
+    if let Some(sym) = tree_info::symbol(&ctx.trees, inner)
+        && ctx.syms[sym].kind == Kind::Var
+        && ctx.syms[sym].is_enum()
+    {
+        return Some(ConstKey::Enum(sym));
+    }
+    let cv = ctx.trees[inner]
+        .ty
+        .and_then(|t| ctx.types[t].metadata.const_value.clone())
+        .or_else(|| match &ctx.trees[inner].kind {
+            TreeKind::Literal { value, .. } => value.clone(),
+            _ => None,
+        })?;
+    Some(match cv {
+        ConstValue::Int(v) => ConstKey::Int(v),
+        ConstValue::Long(v) => ConstKey::Long(v),
+        ConstValue::Float(v) => ConstKey::Float(v.to_bits()),
+        ConstValue::Double(v) => ConstKey::Double(v.to_bits()),
+        ConstValue::String(s) => ConstKey::Str(s),
+        ConstValue::Utf16(u) => ConstKey::Utf16(u),
+    })
+}
+
+fn check_switch_rules(
+    ctx: &mut CompilerContext<'_>,
+    switch_tree: TreeId,
+    selector: TreeId,
+    cases: &[TreeId],
+    is_expr: bool,
+) {
+    let sel_ty = match ctx.trees[selector].ty {
+        Some(t) if !types::is_erroneous(ctx, t) => t,
+        _ => return,
+    };
+    let erased_sel = types::erasure(ctx, sel_ty);
+    let sel_is_classic_prim_or_str =
+        matches!(
+            ctx.types[erased_sel].tag,
+            TypeTag::Byte | TypeTag::Short | TypeTag::Char | TypeTag::Int
+        ) || types::is_same_type(ctx, erased_sel, ctx.symtab.string_type)
+            || types::is_same_type(ctx, erased_sel, ctx.symtab.boxed_byte_type)
+            || types::is_same_type(ctx, erased_sel, ctx.symtab.boxed_short_type)
+            || types::is_same_type(ctx, erased_sel, ctx.symtab.boxed_char_type)
+            || types::is_same_type(ctx, erased_sel, ctx.symtab.boxed_int_type);
+    let sel_is_enum = ctx.types[erased_sel]
+        .tsym
+        .is_some_and(|s| ctx.syms[s].is_enum());
+
+    let mut seen_default = false;
+    let mut default_pos: Option<Pos> = None;
+    let mut seen_consts: HashSet<ConstKey> = HashSet::new();
+    let mut covered_enums: HashSet<SymId> = HashSet::new();
+    let mut unguarded_pats: Vec<PatNode> = Vec::new();
+    let mut has_unconditional_pat = false;
+    let mut unconditional_pat_pos: Option<Pos> = None;
+    let mut is_enhanced_switch = is_expr || (!sel_is_classic_prim_or_str && !sel_is_enum);
+
+    for &case_tree in cases {
+        let (labels, guard) = match ctx.trees[case_tree].kind.clone() {
+            TreeKind::Case { labels, guard, .. } => (labels, guard),
+            _ => continue,
+        };
+
+        let guard_const_false = guard.is_some_and(|g| is_const_bool(ctx, g, false));
+        let guard_const_true = guard.is_some_and(|g| is_const_bool(ctx, g, true));
+        if let Some(g) = guard
+            && guard_const_false
+        {
+            ctx.log.error(
+                ctx.trees[g].pos,
+                "compiler.err.guard.has.constant.expression.false",
+                Vec::new(),
+                "guard has constant expression false".to_owned(),
+            );
+        }
+        let is_unguarded = guard.is_none() || guard_const_true;
+
+        let mut case_has_pattern = false;
+        let mut case_has_named_pattern = false;
+        let mut case_has_non_null_const = false;
+        let mut case_has_null = false;
+        let mut case_has_default = false;
+        let mut case_pats_so_far: Vec<PatNode> = Vec::new();
+
+        for &lbl in &labels {
+            let lpos = ctx.trees[lbl].pos;
+            match ctx.trees[lbl].kind {
+                TreeKind::DefaultCaseLabel => {
+                    case_has_default = true;
+                    if seen_default {
+                        ctx.log.error(
+                            lpos,
+                            "compiler.err.duplicate.default.label",
+                            Vec::new(),
+                            "duplicate default label".to_owned(),
+                        );
+                    } else {
+                        seen_default = true;
+                        default_pos = Some(lpos);
+                    }
+                    if case_has_pattern || case_has_non_null_const {
+                        ctx.log.error(
+                            lpos,
+                            "compiler.err.invalid.case.label.combination",
+                            Vec::new(),
+                            "invalid case label combination".to_owned(),
+                        );
+                    }
+                }
+                TreeKind::ConstantCaseLabel { expr } => {
+                    let inner = tree_info::skip_parens(&ctx.trees, expr);
+                    if is_null_label_expr(ctx, inner) {
+                        is_enhanced_switch = true;
+                        case_has_null = true;
+                        if case_has_pattern || case_has_non_null_const {
+                            ctx.log.error(
+                                lpos,
+                                "compiler.err.invalid.case.label.combination",
+                                Vec::new(),
+                                "invalid case label combination".to_owned(),
+                            );
+                        }
+                        if !seen_consts.insert(ConstKey::Null) {
+                            ctx.log.error(
+                                lpos,
+                                "compiler.err.duplicate.case.label",
+                                Vec::new(),
+                                "duplicate case label".to_owned(),
+                            );
+                        }
+                    } else {
+                        case_has_non_null_const = true;
+                        if case_has_pattern || case_has_null || case_has_default {
+                            ctx.log.error(
+                                lpos,
+                                "compiler.err.invalid.case.label.combination",
+                                Vec::new(),
+                                "invalid case label combination".to_owned(),
+                            );
+                        }
+                        // Validate enum constant / non-enum selector compatibility.
+                        let sym_opt = tree_info::symbol(&ctx.trees, inner);
+                        let is_enum_const = sym_opt.is_some_and(|s| {
+                            ctx.syms[s].kind == Kind::Var && ctx.syms[s].is_enum()
+                        });
+                        if !sel_is_classic_prim_or_str && !sel_is_enum && !is_enum_const {
+                            ctx.log.error(
+                                lpos,
+                                "compiler.err.pattern.or.enum.req",
+                                Vec::new(),
+                                "constant expression, pattern or null is required".to_owned(),
+                            );
+                        } else if is_enum_const
+                            && let Some(esym) = sym_opt
+                            && let Some(eowner) = ctx.syms[esym].owner
+                        {
+                            let ety = types::erasure(ctx, ctx.syms[eowner].ty);
+                            if !types::is_subtype(ctx, ety, erased_sel)
+                                && !types::is_subtype(ctx, erased_sel, ety)
+                            {
+                                let found_s = format_type_name(ctx, ety);
+                                let req_s = format_type_name(ctx, erased_sel);
+                                ctx.log.error(
+                                    lpos,
+                                    "compiler.err.prob.found.req",
+                                    vec![found_s.clone(), req_s.clone()],
+                                    format!("incompatible types: {found_s} cannot be converted to {req_s}"),
+                                );
+                            }
+                        }
+
+                        // Check duplicate constant.
+                        if let Some(key) = const_key_for_expr(ctx, inner) {
+                            if let ConstKey::Enum(esym) = key
+                                && is_unguarded
+                            {
+                                covered_enums.insert(esym);
+                            }
+                            if !seen_consts.insert(key) {
+                                ctx.log.error(
+                                    lpos,
+                                    "compiler.err.duplicate.case.label",
+                                    Vec::new(),
+                                    "duplicate case label".to_owned(),
+                                );
+                            }
+                        }
+
+                        // Check dominance by earlier unguarded pattern.
+                        if let Some(cty) = ctx.trees[inner].ty
+                            && !types::is_erroneous(ctx, cty)
+                            && unguarded_pats
+                                .iter()
+                                .any(|p| pat_dominates_const_type(ctx, p, cty))
+                        {
+                            ctx.log.error(
+                                lpos,
+                                "compiler.err.pattern.dominated",
+                                Vec::new(),
+                                "this case label is dominated by a preceding case label".to_owned(),
+                            );
+                        }
+                    }
+                }
+                TreeKind::PatternCaseLabel { pat } => {
+                    is_enhanced_switch = true;
+                    let this_named = pattern_has_named_binding(ctx, pat);
+                    if case_has_non_null_const || case_has_null || case_has_default {
+                        ctx.log.error(
+                            lpos,
+                            "compiler.err.invalid.case.label.combination",
+                            Vec::new(),
+                            "invalid case label combination".to_owned(),
+                        );
+                    } else if case_has_pattern && (case_has_named_pattern || this_named) {
+                        ctx.log.error(
+                            lpos,
+                            "compiler.err.flows.through.from.pattern",
+                            Vec::new(),
+                            "illegal fall-through from a pattern".to_owned(),
+                        );
+                    }
+                    case_has_pattern = true;
+                    if this_named {
+                        case_has_named_pattern = true;
+                    }
+
+                    let node = pattern_to_node(ctx, pat, sel_ty);
+                    let dominated_by_prev = seen_default
+                        || unguarded_pats.iter().any(|p| pat_dominates(ctx, p, &node))
+                        || case_pats_so_far
+                            .iter()
+                            .any(|p| pat_dominates(ctx, p, &node));
+                    if dominated_by_prev {
+                        ctx.log.error(
+                            lpos,
+                            "compiler.err.pattern.dominated",
+                            Vec::new(),
+                            "this case label is dominated by a preceding case label".to_owned(),
+                        );
+                    }
+                    if is_unguarded {
+                        if let PatNode::Type(pt) = &node
+                            && type_covers(ctx, sel_ty, *pt)
+                        {
+                            has_unconditional_pat = true;
+                            if unconditional_pat_pos.is_none() {
+                                unconditional_pat_pos = Some(lpos);
+                            }
+                        }
+                        unguarded_pats.push(node.clone());
+                    }
+                    case_pats_so_far.push(node);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Check unconditional pattern + default combination.
+    if seen_default && has_unconditional_pat {
+        let pos = default_pos
+            .or(unconditional_pat_pos)
+            .unwrap_or(ctx.trees[switch_tree].pos);
+        ctx.log.error(
+            pos,
+            "compiler.err.unconditional.pattern.and.default",
+            Vec::new(),
+            "switch has both an unconditional pattern and a default label".to_owned(),
+        );
+    }
+
+    // Exhaustiveness check (`Flow.AliveAnalyzer.checkSwitchExhaustiveness`, JLS §14.11.1.1).
+    if is_enhanced_switch
+        && !seen_default
+        && !covers_type(ctx, sel_ty, &unguarded_pats, &covered_enums, 0)
+    {
+        ctx.log.error(
+            ctx.trees[switch_tree].pos,
+            "compiler.err.not.exhaustive",
+            Vec::new(),
+            "the switch expression does not cover all possible input values".to_owned(),
+        );
+    }
+}
+
+fn covers_type(
+    ctx: &mut CompilerContext<'_>,
+    target_ty: TypeId,
+    pats: &[PatNode],
+    covered_enums: &HashSet<SymId>,
+    depth: usize,
+) -> bool {
+    if depth > 16 || types::is_erroneous(ctx, target_ty) {
+        return true;
+    }
+    // 1. Direct unconditional type pattern coverage.
+    if pats.iter().any(|p| match p {
+        PatNode::Type(pt) => type_covers(ctx, target_ty, *pt),
+        PatNode::Record(..) => false,
+    }) {
+        return true;
+    }
+    let erased = types::erasure(ctx, target_ty);
+    if ctx.types[erased].tag != TypeTag::Class {
+        return false;
+    }
+    let Some(tsym) = ctx.types[erased].tsym else {
+        return false;
+    };
+    ctx.complete(tsym);
+
+    // 2. Enum exhaustiveness: every declared enum constant covered.
+    if ctx.syms[tsym].is_enum() {
+        let members = match &ctx.syms[tsym].detail {
+            SymKind::Class(c) => c.members_field,
+            _ => None,
+        };
+        let Some(sc) = members else { return false };
+        let consts: Vec<SymId> = ctx
+            .scopes
+            .local_symbols(sc)
+            .into_iter()
+            .filter(|&s| ctx.syms[s].kind == Kind::Var && ctx.syms[s].is_enum())
+            .collect();
+        return consts.iter().all(|c| covered_enums.contains(c));
+    }
+
+    // 3. Record deconstruction exhaustiveness.
+    if ctx.syms[tsym].is_record() {
+        let comp_syms: Vec<SymId> = match &ctx.syms[tsym].detail {
+            SymKind::Class(c) => c.record_components.clone(),
+            _ => Vec::new(),
+        };
+        let rows: Vec<Vec<PatNode>> = pats
+            .iter()
+            .filter_map(|p| match p {
+                PatNode::Record(rsym, _, subs)
+                    if *rsym == tsym && subs.len() == comp_syms.len() =>
+                {
+                    Some(subs.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        if rows.is_empty() {
+            return false;
+        }
+        let comp_tys: Vec<TypeId> = comp_syms
+            .iter()
+            .map(|&cs| types::member_type(ctx, target_ty, cs))
+            .collect();
+        return covers_tuple(ctx, &comp_tys, &rows, covered_enums, depth + 1);
+    }
+
+    // 4. Sealed hierarchy exhaustiveness.
+    if (ctx.syms[tsym].flags & flags::SEALED) != 0 {
+        let permitted: Vec<SymId> = match &ctx.syms[tsym].detail {
+            SymKind::Class(c) => c.permitted.clone(),
+            _ => Vec::new(),
+        };
+        if permitted.is_empty() {
+            return false;
+        }
+        for psym in permitted {
+            if !permitted_subtype_applicable(ctx, psym, target_ty, tsym) {
+                continue;
+            }
+            let pty = ctx.syms[psym].ty;
+            if !covers_type(ctx, pty, pats, covered_enums, depth + 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    false
+}
+
+fn is_concrete_type_arg(ctx: &CompilerContext<'_>, ty: TypeId) -> bool {
+    match ctx.types[ty].tag {
+        TypeTag::Class => match &ctx.types[ty].kind {
+            crate::code::type_rep::TypeKind::Class(c) => c
+                .typarams_field
+                .iter()
+                .all(|&a| is_concrete_type_arg(ctx, a)),
+            _ => true,
+        },
+        TypeTag::Array => match &ctx.types[ty].kind {
+            crate::code::type_rep::TypeKind::Array { elemtype } => {
+                is_concrete_type_arg(ctx, *elemtype)
+            }
+            _ => true,
+        },
+        _ => false,
+    }
+}
+
+fn permitted_subtype_applicable(
+    ctx: &mut CompilerContext<'_>,
+    psym: SymId,
+    target_ty: TypeId,
+    tsym: SymId,
+) -> bool {
+    let target_args: Vec<TypeId> = match &ctx.types[target_ty].kind {
+        crate::code::type_rep::TypeKind::Class(c) => c.typarams_field.clone(),
+        _ => return true,
+    };
+    if target_args.is_empty() {
+        return true;
+    }
+    let pty = ctx.syms[psym].ty;
+    let Some(sty) = types::as_super(ctx, pty, tsym) else {
+        return true;
+    };
+    let super_args: Vec<TypeId> = match &ctx.types[sty].kind {
+        crate::code::type_rep::TypeKind::Class(c) => c.typarams_field.clone(),
+        _ => return true,
+    };
+    if super_args.len() != target_args.len() {
+        return true;
+    }
+    for (sa, ta) in super_args.into_iter().zip(target_args) {
+        if is_concrete_type_arg(ctx, sa)
+            && is_concrete_type_arg(ctx, ta)
+            && !types::is_same_type(ctx, sa, ta)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn covers_tuple(
+    ctx: &mut CompilerContext<'_>,
+    comp_tys: &[TypeId],
+    rows: &[Vec<PatNode>],
+    _covered_enums: &HashSet<SymId>,
+    depth: usize,
+) -> bool {
+    if rows.is_empty() {
+        return false;
+    }
+    if comp_tys.is_empty() {
+        return true;
+    }
+    if depth > 16 {
+        return true;
+    }
+    let t0 = comp_tys[0];
+    let rest_tys = &comp_tys[1..];
+    let erased0 = types::erasure(ctx, t0);
+    let tsym0 = if ctx.types[erased0].tag == TypeTag::Class {
+        ctx.types[erased0].tsym
+    } else {
+        None
+    };
+
+    // Fast path: rows whose col 0 unconditionally covers `t0`.
+    let uncond_rest: Vec<Vec<PatNode>> = rows
+        .iter()
+        .filter(|r| matches!(r[0], PatNode::Type(pt) if type_covers(ctx, t0, pt)))
+        .map(|r| r[1..].to_vec())
+        .collect();
+    if covers_tuple(ctx, rest_tys, &uncond_rest, _covered_enums, depth + 1) {
+        return true;
+    }
+
+    let Some(tsym) = tsym0 else { return false };
+    ctx.complete(tsym);
+
+    // If `t0` is a record `R(A_1, ..., A_k)`, expand col 0 into `(A_1, ..., A_k, rest...)`.
+    if ctx.syms[tsym].is_record() {
+        let sub_syms: Vec<SymId> = match &ctx.syms[tsym].detail {
+            SymKind::Class(c) => c.record_components.clone(),
+            _ => Vec::new(),
+        };
+        let sub_tys: Vec<TypeId> = sub_syms
+            .iter()
+            .map(|&cs| types::member_type(ctx, t0, cs))
+            .collect();
+        let mut expanded_tys = sub_tys.clone();
+        expanded_tys.extend_from_slice(rest_tys);
+        let mut expanded_rows = Vec::new();
+        for r in rows {
+            match &r[0] {
+                PatNode::Type(pt) if type_covers(ctx, t0, *pt) => {
+                    let mut nr: Vec<PatNode> =
+                        sub_tys.iter().map(|&st| PatNode::Type(st)).collect();
+                    nr.extend_from_slice(&r[1..]);
+                    expanded_rows.push(nr);
+                }
+                PatNode::Record(rsym, _, subs) if *rsym == tsym && subs.len() == sub_tys.len() => {
+                    let mut nr = subs.clone();
+                    nr.extend_from_slice(&r[1..]);
+                    expanded_rows.push(nr);
+                }
+                _ => {}
+            }
+        }
+        return covers_tuple(
+            ctx,
+            &expanded_tys,
+            &expanded_rows,
+            _covered_enums,
+            depth + 1,
+        );
+    }
+
+    // If `t0` is sealed, partition by every permitted direct subtype `P`.
+    if (ctx.syms[tsym].flags & flags::SEALED) != 0 {
+        let permitted: Vec<SymId> = match &ctx.syms[tsym].detail {
+            SymKind::Class(c) => c.permitted.clone(),
+            _ => Vec::new(),
+        };
+        if permitted.is_empty() {
+            return false;
+        }
+        for psym in permitted {
+            if !permitted_subtype_applicable(ctx, psym, t0, tsym) {
+                continue;
+            }
+            let pty = ctx.syms[psym].ty;
+            let mut next_tys = Vec::with_capacity(comp_tys.len());
+            next_tys.push(pty);
+            next_tys.extend_from_slice(rest_tys);
+            let filtered_rows: Vec<Vec<PatNode>> = rows
+                .iter()
+                .filter(|r| match &r[0] {
+                    PatNode::Type(pt) => type_covers(ctx, pty, *pt),
+                    PatNode::Record(rsym, rty, _) => *rsym == psym || type_covers(ctx, *rty, pty),
+                })
+                .cloned()
+                .collect();
+            if !covers_tuple(ctx, &next_tys, &filtered_rows, _covered_enums, depth + 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    false
 }

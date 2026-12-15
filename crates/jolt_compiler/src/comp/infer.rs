@@ -909,7 +909,11 @@ impl InferenceContext {
                             let s = self.as_undet_var(ctx, e);
                             let t = self.as_undet_var(ctx, up);
                             let mut warn = false;
-                            if !types::is_subtype_unchecked(ctx, s, t, &mut warn) {
+                            let ok = types::is_subtype_unchecked(ctx, s, t, &mut warn);
+                            if warn {
+                                self.unchecked = true;
+                            }
+                            if !ok {
                                 let frag = format_incompatible_bounds(
                                     ctx,
                                     q,
@@ -922,9 +926,6 @@ impl InferenceContext {
                                     "compiler.misc.incompatible.bounds",
                                     frag,
                                 ));
-                            }
-                            if warn {
-                                self.unchecked = true;
                             }
                         }
                     }
@@ -941,7 +942,11 @@ impl InferenceContext {
                             let s = self.as_undet_var(ctx, l);
                             let t = self.as_undet_var(ctx, e);
                             let mut warn = false;
-                            if !types::is_subtype_unchecked(ctx, s, t, &mut warn) {
+                            let ok = types::is_subtype_unchecked(ctx, s, t, &mut warn);
+                            if warn {
+                                self.unchecked = true;
+                            }
+                            if !ok {
                                 let frag = format_incompatible_bounds(
                                     ctx,
                                     q,
@@ -954,9 +959,6 @@ impl InferenceContext {
                                     "compiler.misc.incompatible.bounds",
                                     frag,
                                 ));
-                            }
-                            if warn {
-                                self.unchecked = true;
                             }
                         }
                     }
@@ -980,7 +982,11 @@ impl InferenceContext {
                                 continue;
                             }
                             let mut warn = false;
-                            if !types::is_subtype_unchecked(ctx, s, t, &mut warn) {
+                            let ok = types::is_subtype_unchecked(ctx, s, t, &mut warn);
+                            if warn {
+                                self.unchecked = true;
+                            }
+                            if !ok {
                                 // If `uppers` includes a return-target upper bound (added via
                                 // `incorporate_return_constraint`, so `uppers.len() > declared_bounds_count`)
                                 // and all proper lower bounds conform to the declared upper bounds,
@@ -1035,9 +1041,6 @@ impl InferenceContext {
                                     "compiler.misc.incompatible.bounds",
                                     frag,
                                 ));
-                            }
-                            if warn {
-                                self.unchecked = true;
                             }
                         }
                     }
@@ -1163,8 +1166,18 @@ impl InferenceContext {
         }
         self.do_incorporation(ctx)?;
 
+        // JLS §18.5.2.2: solve the entire dependency closure of `target_vars`, so if a multi-var
+        // SCC like `{T, U}` (with `U <: T`) commits `T` first and leaves `U` for the next step,
+        // `U` is still solved before `solve_subset_excluding` returns.
+        let mut work_targets = self.dependency_closure(ctx, target_vars);
+        for &tv in target_vars {
+            if !work_targets.contains(&tv) {
+                work_targets.push(tv);
+            }
+        }
+
         for _step in 0..MAX_SOLVE_STEPS {
-            // Collect unsolved vars that are reachable from `target_vars`
+            // Collect unsolved vars that are reachable from `work_targets`
             let unsolved = self.unsolved_undetvars(ctx);
             if unsolved.is_empty() {
                 break;
@@ -1175,7 +1188,7 @@ impl InferenceContext {
                 .enumerate()
                 .filter_map(|(i, v)| {
                     let u = self.undetvars[i];
-                    if target_vars.contains(v)
+                    if work_targets.contains(v)
                         && unsolved.contains(&u)
                         && !excluded_undets.contains(&u)
                     {
@@ -1371,7 +1384,8 @@ impl InferenceContext {
                 .iter()
                 .all(|&t| !types::contains_any(ctx, t, &rest_vars));
             let proper_uppers: Vec<TypeId> = grounded_uppers
-                .into_iter()
+                .iter()
+                .copied()
                 .filter(|&t| !types::contains_any(ctx, t, &rest_vars))
                 .collect();
 
@@ -1387,22 +1401,53 @@ impl InferenceContext {
                 }
             }
 
-            // If this local variable has no proper Eq/Lower bounds and only a trivial Object upper
-            // bound, but is equated to an unsolved outer inference variable `R`, bind it to `R`
-            // so the outer call can finish solving `R` without prematurely locking it to `Object`.
-            let obj_sym = ctx.types[ctx.symtab.object_type].tsym;
-            let only_trivial_upper = all_uppers_proper
-                && proper_uppers.iter().all(|&up| {
-                    ctx.types[up].tag == TypeTag::Class
-                        && !types::is_compound(ctx, up)
-                        && ctx.types[up].tsym == obj_sym
-                });
-            if only_trivial_upper
-                && !outer_qtypes.is_empty()
-                && let Some(&outer_eq) = inst_eqs.iter().find(|&&t| outer_qtypes.contains(&t))
-            {
-                chosen[pos] = Some(outer_eq);
-                continue;
+            // If this local variable has no proper Eq/Lower bounds, check if it is equated to an
+            // unsolved outer inference variable `R` (with trivial Object upper bound) or bounded
+            // above by an outer type `outer_up` that satisfies all of its proper upper bounds
+            // (e.g. `show(i, relay(null))` / `bounded(l, nil())` where `U <: T <: Number`).
+            if !outer_qtypes.is_empty() {
+                let obj_sym = ctx.types[ctx.symtab.object_type].tsym;
+                let only_trivial_upper = all_uppers_proper
+                    && proper_uppers.iter().all(|&up| {
+                        ctx.types[up].tag == TypeTag::Class
+                            && !types::is_compound(ctx, up)
+                            && ctx.types[up].tsym == obj_sym
+                    });
+                if only_trivial_upper
+                    && let Some(&outer_eq) = inst_eqs.iter().find(|&&t| outer_qtypes.contains(&t))
+                {
+                    chosen[pos] = Some(outer_eq);
+                    continue;
+                }
+                let local_rest_vars: Vec<TypeId> = rest_vars
+                    .iter()
+                    .copied()
+                    .filter(|v| !outer_qtypes.contains(v))
+                    .collect();
+                let outer_satisfies =
+                    |ctx: &mut CompilerContext<'_>, cand: TypeId, up: TypeId| -> bool {
+                        if types::is_subtype_no_capture(ctx, cand, up) {
+                            return true;
+                        }
+                        if let Some(cu) = self.undet_for(cand)
+                            && let TypeKind::UndetVar(d) = &ctx.types[cu].kind
+                        {
+                            let cu_uppers = d.upper.clone();
+                            return cu_uppers
+                                .iter()
+                                .any(|&u| types::is_subtype_no_capture(ctx, u, up));
+                        }
+                        false
+                    };
+                if let Some(&outer_up) = grounded_uppers.iter().find(|&&t| {
+                    (outer_qtypes.contains(&t)
+                        || (types::contains_any(ctx, t, &outer_qtypes)
+                            && !types::contains_any(ctx, t, &local_rest_vars)))
+                        && proper_uppers.iter().all(|&up| outer_satisfies(ctx, t, up))
+                }) {
+                    chosen[pos] = Some(outer_up);
+                    continue;
+                }
             }
 
             // Only pick from `proper_uppers` when ALL upper bounds are proper; if any upper bound
@@ -1414,56 +1459,119 @@ impl InferenceContext {
                 } else {
                     types::glb(ctx, &proper_uppers)
                 };
-                if ctx.types[glb_ty].tag != TypeTag::Error {
+                if ctx.types[glb_ty].tag == TypeTag::Error {
+                    if !proper_uppers
+                        .iter()
+                        .any(|&u| ctx.types[u].tag == TypeTag::Error)
+                    {
+                        return Err(InferenceException::new(
+                            "compiler.misc.infer.no.conforming.instance.exists",
+                            "incompatible upper bounds: cannot form greatest lower bound",
+                        ));
+                    }
+                } else {
                     chosen[pos] = Some(glb_ty);
                     continue;
                 }
             }
         }
 
-        // Handle cyclic / F-bounded SCCs where no proper upper bound existed (e.g. `T extends Comparable<T>`).
-        // Per JLS §18.4, instantiate remaining vars in the SCC via fresh type variables or erased upper bounds.
-        for (pos, &idx) in scc.iter().enumerate() {
-            if chosen[pos].is_some() {
-                continue;
+        // Handle cyclic / F-bounded SCCs where no proper upper bound existed (e.g. `T extends Node<T>`,
+        // `T extends Comparable<? super T>`, or mutual cycles `A extends Node<B>, B extends Node<A>`).
+        // Per JLS §18.4, allocate a fresh type variable `Z_i` for each remaining var in the SCC and
+        // instantiate its upper bound to `glb([Z_k/α_k] U_i)`.
+        let cyclic_positions: Vec<(usize, usize)> = scc
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, &idx)| chosen[pos].is_none().then_some((pos, idx)))
+            .collect();
+        if !cyclic_positions.is_empty() && chosen.iter().all(Option::is_none) {
+            let scc_qtypes: Vec<TypeId> = cyclic_positions
+                .iter()
+                .map(|&(_, idx)| self.inferencevars[idx])
+                .collect();
+            let mut fresh_zs: Vec<TypeId> = Vec::with_capacity(cyclic_positions.len());
+            for &(_, idx) in &cyclic_positions {
+                let q = self.inferencevars[idx];
+                let qname = ctx.types[q]
+                    .tsym
+                    .map_or(ctx.names.empty, |s| ctx.syms[s].name);
+                let zsym = ctx.syms.alloc(crate::code::SymData {
+                    kind: crate::code::Kind::Typ,
+                    flags: crate::code::flags::SYNTHETIC,
+                    name: qname,
+                    owner: None,
+                    ty: ctx.symtab.no_type,
+                    erasure_field: None,
+                    completer: crate::code::Completer::None,
+                    metadata: crate::code::SymbolMetadata::default(),
+                    detail: crate::code::SymKind::TypeVariable,
+                });
+                let zty = ctx.types.alloc(crate::code::TypeData {
+                    tag: TypeTag::TypeVar,
+                    tsym: Some(zsym),
+                    metadata: Default::default(),
+                    kind: TypeKind::TypeVar {
+                        bound: Some(ctx.symtab.object_type),
+                        lower: ctx.symtab.bot_type,
+                    },
+                });
+                ctx.syms[zsym].ty = zty;
+                fresh_zs.push(zty);
             }
-            let u = self.undetvars[idx];
-            let uppers = match &ctx.types[u].kind {
-                TypeKind::UndetVar(d) => d.upper.clone(),
-                _ => Vec::new(),
-            };
-            let inst_ty = if uppers.is_empty() {
-                ctx.symtab.object_type
-            } else {
-                // Break self/SCC cycle by substituting unsolved vars in upper bounds with wildcards or Object
-                let scc_qtypes: Vec<TypeId> = scc.iter().map(|&i| self.inferencevars[i]).collect();
-                let mut fixed_uppers = Vec::with_capacity(uppers.len());
+            for (k, &(pos, idx)) in cyclic_positions.iter().enumerate() {
+                let u = self.undetvars[idx];
+                let uppers = match &ctx.types[u].kind {
+                    TypeKind::UndetVar(d) => d.upper.clone(),
+                    _ => Vec::new(),
+                };
+                if uppers.is_empty() {
+                    chosen[pos] = Some(ctx.symtab.object_type);
+                    continue;
+                }
+                let mut subst_uppers = Vec::with_capacity(uppers.len());
+                let mut had_err_input = false;
                 for up in uppers {
                     let up_inst = self.as_inst_type(ctx, up);
-                    if types::contains_any(ctx, up_inst, &scc_qtypes) {
-                        let erased = types::erasure(ctx, up_inst);
-                        if ctx.types[erased].tag != TypeTag::Error {
-                            fixed_uppers.push(erased);
-                        }
-                    } else {
-                        fixed_uppers.push(up_inst);
+                    if ctx.types[up_inst].tag == TypeTag::Error {
+                        had_err_input = true;
+                        continue;
                     }
+                    let up_z = types::subst(ctx, up_inst, &scc_qtypes, &fresh_zs);
+                    subst_uppers.push(up_z);
                 }
-                if fixed_uppers.is_empty() {
+                let bound_ty = if subst_uppers.is_empty() {
                     ctx.symtab.object_type
-                } else if fixed_uppers.len() == 1 {
-                    fixed_uppers[0]
+                } else if subst_uppers.len() == 1 {
+                    subst_uppers[0]
                 } else {
-                    types::glb(ctx, &fixed_uppers)
+                    types::glb(ctx, &subst_uppers)
+                };
+                if ctx.types[bound_ty].tag == TypeTag::Error && !had_err_input {
+                    return Err(InferenceException::new(
+                        "compiler.misc.infer.no.conforming.instance.exists",
+                        "incompatible upper bounds: cannot form greatest lower bound",
+                    ));
                 }
-            };
-            chosen[pos] = Some(inst_ty);
+                let zty = fresh_zs[k];
+                if let TypeKind::TypeVar { ref mut bound, .. } = ctx.types[zty].kind {
+                    *bound = Some(bound_ty);
+                }
+                chosen[pos] = Some(zty);
+            }
         }
 
-        // Commit instantiations
+        // Commit instantiations (if only a subset of the SCC was chosen, leave the rest unsolved
+        // so the next iteration of `solve_subset_excluding` re-evaluates their bounds with the
+        // newly solved variables instead of defaulting them to `Object`).
+        let any_chosen = chosen.iter().any(Option::is_some);
         for (pos, &idx) in scc.iter().enumerate() {
             let u = self.undetvars[idx];
-            let inst = chosen[pos].unwrap_or(ctx.symtab.object_type);
+            let Some(inst) =
+                chosen[pos].or_else(|| (!any_chosen).then_some(ctx.symtab.object_type))
+            else {
+                continue;
+            };
             if let TypeKind::UndetVar(ref mut d) = ctx.types[u].kind {
                 d.inst = Some(inst);
             }
@@ -1964,7 +2072,9 @@ fn instantiate_method_inferred(
         }
     });
 
-    if let Some(target_pt) = pt
+    let target_is_primitive = pt.is_some_and(|t| types::is_primitive(ctx, t));
+    if !target_is_primitive
+        && let Some(target_pt) = pt
         && let Err(e) = incorporate_return_constraint(ctx, qtype, target_pt, inf_ctx)
     {
         return report_upper_bound_error_or_err(ctx, qtype, check_call_pos, e);
@@ -1972,6 +2082,16 @@ fn instantiate_method_inferred(
 
     if let Some(dctx) = deferred_ctx.as_deref_mut()
         && let Err(e) = dctx.complete_with_context(ctx, inf_ctx, pt.is_some(), outer_undets)
+    {
+        return report_upper_bound_error_or_err(ctx, qtype, check_call_pos, e);
+    }
+
+    // JLS §18.5.2.1: when target type `pt` is primitive, incorporate the return constraint AFTER
+    // deferred arguments (e.g. lambdas) have contributed bounds to the return inference variable,
+    // so a wrapper lower bound like `Integer` can unbox and widen to `long` without conflicting with `Long`.
+    if target_is_primitive
+        && let Some(target_pt) = pt
+        && let Err(e) = incorporate_return_constraint(ctx, qtype, target_pt, inf_ctx)
     {
         return report_upper_bound_error_or_err(ctx, qtype, check_call_pos, e);
     }
@@ -2007,6 +2127,56 @@ fn instantiate_method_inferred(
     }
 
     let inst_mt = inf_ctx.as_inst_type(ctx, qtype);
+    // JLS §18.5.1 / §18.5.2.1: after solving inference variables, re-verify non-deferred,
+    // non-captured actual arguments against the solved formal parameter types so solutions that
+    // violate strict type-argument containment (e.g. `order(Enum[], Comparator<Enum<?>>)` solving
+    // `T = raw Enum`, where `Comparator<Enum<?>>` is NOT convertible to `Comparator<? super Enum>`)
+    // are rejected even though top-level unchecked subtyping `Enum <: Enum<?>` held during incorporation.
+    if !argtypes.is_empty() && outer_undets.is_empty() {
+        let formals = types::param_types(ctx, inst_mt);
+        let check_pair = |ctx: &mut CompilerContext<'_>, actual: TypeId, formal: TypeId| -> bool {
+            if matches!(
+                ctx.types[actual].tag,
+                TypeTag::Error | TypeTag::Deferred | TypeTag::Bot
+            ) || matches!(ctx.types[actual].kind, TypeKind::Captured { .. })
+                || ctx.types[formal].tag == TypeTag::Error
+                || types::all_params(ctx, actual)
+                    .iter()
+                    .any(|&a| ctx.types[a].tag == TypeTag::Wildcard)
+                || types::all_params(ctx, formal)
+                    .iter()
+                    .any(|&a| types::is_captured(ctx, a))
+            {
+                return true;
+            }
+            let mut w = false;
+            if allow_boxing {
+                types::is_convertible(ctx, actual, formal, &mut w)
+            } else {
+                types::is_subtype_unchecked(ctx, actual, formal, &mut w)
+            }
+        };
+        let post_ok = if use_varargs && !formals.is_empty() {
+            let fixed = formals.len() - 1;
+            let va_elem = types::elemtype(ctx, formals[fixed]);
+            argtypes.len() >= fixed
+                && (0..fixed).all(|i| check_pair(ctx, argtypes[i], formals[i]))
+                && va_elem
+                    .is_some_and(|ve| argtypes[fixed..].iter().all(|&a| check_pair(ctx, a, ve)))
+        } else {
+            argtypes.len() == formals.len()
+                && argtypes
+                    .iter()
+                    .zip(formals.iter())
+                    .all(|(&a, &f)| check_pair(ctx, a, f))
+        };
+        if !post_ok {
+            return Err(InferenceException::new(
+                "compiler.misc.infer.no.conforming.instance.exists",
+                "actual arguments do not conform to instantiated formal parameter types",
+            ));
+        }
+    }
     if type_node_count_exceeds(ctx, inst_mt, MAX_INFERRED_TYPE_NODES) {
         let pos = check_call_pos.unwrap_or(0);
         ctx.log.unsupported(
@@ -2062,6 +2232,28 @@ pub(crate) fn incorporate_return_constraint(
     }
 
     let restype_u = inf_ctx.as_undet_var(ctx, restype);
+    // JLS §18.5.2.1: if `R` is an inference variable `α` and `pt` is primitive, do NOT add
+    // `α <: box(pt)` when `α` already has a proper primitive-wrapper bound (e.g. `Integer`
+    // unboxing to `int` and widening to `long` in `long wide = identity(42)`).
+    if types::is_primitive(ctx, pt) && ctx.types[restype_u].tag == TypeTag::UndetVar {
+        let bounds: Vec<TypeId> = if let TypeKind::UndetVar(ref d) = ctx.types[restype_u].kind {
+            d.lower
+                .iter()
+                .chain(d.eq.iter())
+                .chain(d.upper.iter())
+                .chain(d.inst.iter())
+                .copied()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let has_wrapper_bound = bounds
+            .into_iter()
+            .any(|b| types::unboxed_type(ctx, b) != ctx.symtab.no_type);
+        if has_wrapper_bound {
+            return Ok(());
+        }
+    }
     let target = if types::is_primitive(ctx, pt) && !types::is_primitive(ctx, restype_u) {
         types::boxed_type_or_type(ctx, pt)
     } else {
@@ -2070,7 +2262,64 @@ pub(crate) fn incorporate_return_constraint(
 
     // Capture return type if parameterized before subtyping (or record upper bound directly on UndetVar)
     if ctx.types[restype_u].tag == TypeTag::UndetVar {
-        inf_ctx.prepend_upper_bound(ctx, restype_u, target);
+        // JLS §18.5.2.1 / JDK-8039214: when a nested poly call's return inference variable `α`
+        // already has proper lower/eq bounds whose solution is a wildcard-parameterized type
+        // (e.g. `first(List<Item<?>>)` -> `Item<?>`, or `choose(Cell<Integer>, Cell<Long>)` ->
+        // `Cell<? extends Number & Comparable<...>>`), and the outer target `target` is a
+        // parameterized type containing outer inference variables (e.g. `Item<X>`, `Cell<N>`),
+        // capture the inferred result BEFORE constraining against `target` so `X`/`N` can be
+        // inferred to the capture variable rather than forcing incompatible equality bounds!
+        let mut handled_via_capture = false;
+        if ctx.types[target].tag == TypeTag::Class
+            && types::is_parameterized(ctx, target)
+            && types::contains_undet_var(ctx, target)
+        {
+            let rest = inf_ctx.restvars(ctx);
+            let (eqs, lowers) = match &ctx.types[restype_u].kind {
+                TypeKind::UndetVar(d) => (d.eq.clone(), d.lower.clone()),
+                _ => (Vec::new(), Vec::new()),
+            };
+            let proper_eq = eqs.iter().copied().find(|&t| {
+                ctx.types[t].tag != TypeTag::Bot
+                    && ctx.types[t].tag != TypeTag::Error
+                    && !types::contains_any(ctx, t, &rest)
+            });
+            let proper_lowers: Vec<TypeId> = lowers
+                .into_iter()
+                .filter(|&t| {
+                    ctx.types[t].tag != TypeTag::Bot
+                        && ctx.types[t].tag != TypeTag::Error
+                        && !types::contains_any(ctx, t, &rest)
+                })
+                .collect();
+            let candidate = proper_eq.or_else(|| {
+                if proper_lowers.is_empty() {
+                    None
+                } else if proper_lowers.len() == 1 {
+                    Some(proper_lowers[0])
+                } else {
+                    Some(types::lub(ctx, &proper_lowers))
+                }
+            });
+            if let Some(cand) = candidate
+                && ctx.types[cand].tag == TypeTag::Class
+                && types::all_params(ctx, cand)
+                    .iter()
+                    .any(|&a| ctx.types[a].tag == TypeTag::Wildcard)
+            {
+                let captured = types::capture(ctx, cand);
+                let mut warn = false;
+                if types::is_subtype_unchecked(ctx, captured, target, &mut warn) {
+                    if warn {
+                        inf_ctx.unchecked = true;
+                    }
+                    handled_via_capture = true;
+                }
+            }
+        }
+        if !handled_via_capture {
+            inf_ctx.prepend_upper_bound(ctx, restype_u, target);
+        }
     } else {
         let mut warn = false;
         let ok = types::is_convertible(ctx, restype_u, target, &mut warn);
@@ -2331,21 +2580,20 @@ pub(crate) fn instantiate_polymorphic_signature_call(
     pt: TypeId,
 ) -> TypeId {
     let thrown = types::thrown_types(ctx, ctx.syms[msym].ty);
-    let restype = if pt == ctx.symtab.no_type
+    let orig_ret = types::return_type(ctx, ctx.syms[msym].ty);
+    let restype = if (ctx.syms[msym].flags & flags::SIGNATURE_POLYMORPHIC) != 0
+        && !types::is_same_type(ctx, orig_ret, ctx.symtab.object_type)
+    {
+        // JLS §15.12.3: a `@PolymorphicSignature` method whose declared return type is not
+        // `java.lang.Object` (e.g. `void` on `VarHandle.setRelease`, `boolean` on
+        // `VarHandle.compareAndSet`) has a fixed return type rather than a polymorphic one.
+        orig_ret
+    } else if pt == ctx.symtab.no_type
         || pt == ctx.symtab.unknown_type
         || ctx.types[pt].tag == TypeTag::None
         || ctx.types[pt].tag == TypeTag::Error
     {
-        if (ctx.syms[msym].flags & flags::SIGNATURE_POLYMORPHIC) != 0 {
-            let orig_ret = types::return_type(ctx, ctx.syms[msym].ty);
-            if ctx.types[orig_ret].tag == TypeTag::Void {
-                ctx.symtab.void_type
-            } else {
-                ctx.symtab.object_type
-            }
-        } else {
-            ctx.symtab.object_type
-        }
+        ctx.symtab.object_type
     } else {
         pt
     };
@@ -2353,7 +2601,9 @@ pub(crate) fn instantiate_polymorphic_signature_call(
         .iter()
         .map(|&a| {
             if ctx.types[a].tag == TypeTag::Bot {
-                ctx.symtab.void_type
+                // JLS §15.12.3 / `Infer.instantiatePolymorphicSignatureInstance`:
+                // `null` argument to a `@PolymorphicSignature` method has descriptor `Ljava/lang/Void;`.
+                ctx.symtab.boxed_void_type
             } else {
                 types::erasure(ctx, a)
             }

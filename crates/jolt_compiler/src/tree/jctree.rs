@@ -181,6 +181,7 @@ pub(crate) enum TreeKind {
         packge: Option<SymId>,
         named_import_scope: Option<ScopeId>,
         star_import_scope: Option<ScopeId>,
+        module_import_scope: Option<ScopeId>,
         modle: Option<SymId>,
         toplevel_scope: Option<ScopeId>,
     },

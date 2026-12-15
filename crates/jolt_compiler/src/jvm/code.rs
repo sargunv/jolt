@@ -2452,27 +2452,22 @@ impl Code {
         }
     }
 
-    pub(crate) fn fill_exception_parameter_positions(&mut self, ctx: &CompilerContext<'_>) {
-        let vars = self.var_buffer.clone();
-        for lv in &vars {
-            let sym = &ctx.syms[lv.sym];
-            if sym.metadata.type_attributes.is_empty() {
+    pub(crate) fn fill_exception_parameter_positions(&mut self, _ctx: &CompilerContext<'_>) {
+        for ta in &mut self.code_type_annotations {
+            if ta.position.target_type != TargetType::ExceptionParameter
+                || ta.position.exception_index >= 0
+            {
                 continue;
             }
-            for ta in &sym.metadata.type_attributes {
-                if ta.position.target_type != TargetType::ExceptionParameter {
-                    continue;
-                }
-                let mut filled = ta.clone();
-                if filled.position.type_index >= 0 {
-                    let catch_type = filled.position.type_index as u16;
-                    let start_pos = filled.position.offset;
-                    if let Some(idx) = self.catch_info.iter().position(|c| {
-                        c.catch_type == catch_type && i32::from(c.start_pc) == start_pos
-                    }) {
-                        filled.position.exception_index = idx as i32;
-                        self.code_type_annotations.push(filled);
-                    }
+            if ta.position.type_index >= 0 {
+                let catch_type = ta.position.type_index as u16;
+                let start_pos = ta.position.offset;
+                if let Some(idx) = self
+                    .catch_info
+                    .iter()
+                    .position(|c| c.catch_type == catch_type && i32::from(c.start_pc) == start_pos)
+                {
+                    ta.position.exception_index = idx as i32;
                 }
             }
         }

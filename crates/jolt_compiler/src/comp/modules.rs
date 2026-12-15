@@ -17,9 +17,10 @@ use hashbrown::{HashMap, HashSet};
 
 use crate::code::{
     ClassSymData, Completer, ExportsDirective, Kind, ModuleSymData, OpensDirective,
-    ProvidesDirective, RequiresDirective, SymData, SymId, SymKind, TypeData, TypeKind,
-    TypeMetadata, TypeTag, flags,
+    ProvidesDirective, RequiresDirective, SymData, SymId, SymKind, TypeData, TypeId, TypeKind,
+    TypeMetadata, TypeTag, flags, types,
 };
+use crate::comp::{attr, check};
 use crate::context::CompilerContext;
 use crate::tree::{TreeId, TreeKind, tree_info};
 use crate::util::{NameId, convert};
@@ -1039,6 +1040,225 @@ fn resolve_module_services(ctx: &mut CompilerContext<'_>, sym: SymId) {
         mdata.uses = uses;
         mdata.provides = provides;
     }
+}
+
+/// Validate source module directives (`exports`, `opens`, `uses`, `provides`) after `Enter`
+/// and `TypeEnter` have discovered all source packages, imports, and class hierarchies
+/// (matching `Attr.visitModuleDef` / `Check.checkModule`).
+pub(crate) fn check_source_modules(ctx: &mut CompilerContext<'_>) {
+    let entries: Vec<(SymId, TreeId, usize)> = MODULE_DECLS.with(|m| {
+        m.borrow()
+            .iter()
+            .map(|(&sym, &(tree, src_idx))| (sym, tree, src_idx))
+            .collect()
+    });
+    for (msym, mdecl, src_idx) in entries {
+        let prev_src = ctx.log.use_source(Some(src_idx));
+        let menv = ctx.type_envs.get(&msym).copied();
+        let directives = match &ctx.trees[mdecl].kind {
+            TreeKind::ModuleDecl { directives, .. } => directives.clone(),
+            _ => {
+                ctx.log.use_source(prev_src);
+                continue;
+            }
+        };
+
+        let mut seen_uses: HashSet<SymId> = HashSet::new();
+        let mut resolved_uses: Vec<SymId> = Vec::new();
+        let mut resolved_provides: Vec<ProvidesDirective> = Vec::new();
+        let mut seen_provides: HashSet<SymId> = HashSet::new();
+
+        for dir in directives {
+            match ctx.trees[dir].kind.clone() {
+                TreeKind::Exports { qualid, .. } | TreeKind::Opens { qualid, .. } => {
+                    let pkg_name = tree_info::full_name(&ctx.trees, qualid, &mut ctx.names);
+                    if pkg_name == ctx.names.empty {
+                        continue;
+                    }
+                    let has_types = ctx
+                        .symtab
+                        .packages
+                        .get(&(msym, pkg_name))
+                        .copied()
+                        .is_some_and(|psym| {
+                            ctx.complete(psym);
+                            match &ctx.syms[psym].detail {
+                                SymKind::Package(p) => p.members_field.is_some_and(|sc| {
+                                    ctx.scopes
+                                        .local_symbols(sc)
+                                        .into_iter()
+                                        .any(|s| ctx.syms[s].kind == Kind::Typ)
+                                }),
+                                _ => false,
+                            }
+                        });
+                    if !has_types {
+                        let pstr = ctx.names.as_str(pkg_name).to_owned();
+                        ctx.log.error(
+                            ctx.trees[qualid].pos,
+                            "compiler.err.package.empty.or.not.found",
+                            vec![pstr.clone()],
+                            format!("package is empty or does not exist: {pstr}"),
+                        );
+                    }
+                }
+                TreeKind::Uses { qualid } => {
+                    let svc_sym = if let Some(env) = menv {
+                        let ty = attr::attrib_type(ctx, qualid, env);
+                        if ctx.types[ty].tag == TypeTag::Class {
+                            ctx.types[ty].tsym
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let Some(csym) = svc_sym else { continue };
+                    if !seen_uses.insert(csym) {
+                        let cname = check::sym_display_name(ctx, csym);
+                        ctx.log.error(
+                            ctx.trees[qualid].pos,
+                            "compiler.err.duplicate.uses",
+                            vec![cname.clone()],
+                            format!("duplicate uses: {cname}"),
+                        );
+                        continue;
+                    }
+                    resolved_uses.push(csym);
+                }
+                TreeKind::Provides {
+                    service_name,
+                    impl_names,
+                } => {
+                    let Some(env) = menv else { continue };
+                    let svc_ty = attr::attrib_type(ctx, service_name, env);
+                    if ctx.types[svc_ty].tag != TypeTag::Class {
+                        continue;
+                    }
+                    let Some(service_sym) = ctx.types[svc_ty].tsym else {
+                        continue;
+                    };
+                    ctx.complete(service_sym);
+                    if !seen_provides.insert(service_sym) {
+                        let sname = check::sym_display_name(ctx, service_sym);
+                        ctx.log.error(
+                            ctx.trees[service_name].pos,
+                            "compiler.err.duplicate.provides",
+                            vec![sname.clone()],
+                            format!("duplicate provides: {sname}"),
+                        );
+                    }
+
+                    let mut impls = Vec::with_capacity(impl_names.len());
+                    let mut seen_impls: HashSet<SymId> = HashSet::new();
+                    for imp in impl_names {
+                        let imp_ty = attr::attrib_type(ctx, imp, env);
+                        if ctx.types[imp_ty].tag != TypeTag::Class {
+                            continue;
+                        }
+                        let Some(imp_sym) = ctx.types[imp_ty].tsym else {
+                            continue;
+                        };
+                        ctx.complete(imp_sym);
+                        if !seen_impls.insert(imp_sym) {
+                            let iname = check::sym_display_name(ctx, imp_sym);
+                            ctx.log.error(
+                                ctx.trees[imp].pos,
+                                "compiler.err.duplicate.provides.impl",
+                                vec![iname.clone()],
+                                format!("duplicate provides implementation: {iname}"),
+                            );
+                            continue;
+                        }
+                        // Check provider is defined in this module.
+                        let imp_mod = symbol_module(ctx, imp_sym);
+                        if imp_mod != Some(msym) {
+                            let iname = check::sym_display_name(ctx, imp_sym);
+                            ctx.log.error(
+                                ctx.trees[imp].pos,
+                                "compiler.err.service.implementation.not.in.right.module",
+                                vec![iname.clone()],
+                                format!(
+                                    "service implementation must be defined in the same module as the provides directive: {iname}"
+                                ),
+                            );
+                            continue;
+                        }
+                        // Check provider is a subtype of service OR has `public static S provider()`.
+                        let has_provider_method = has_valid_provider_method(ctx, imp_sym, svc_ty);
+                        if !has_provider_method && !types::is_subtype(ctx, imp_ty, svc_ty) {
+                            let iname = check::sym_display_name(ctx, imp_sym);
+                            let sname = check::sym_display_name(ctx, service_sym);
+                            ctx.log.error(
+                                ctx.trees[imp].pos,
+                                "compiler.err.service.implementation.must.be.subtype.of.service.interface",
+                                vec![iname.clone(), sname.clone()],
+                                format!(
+                                    "the service implementation type must be a subtype of the service interface type, or have a public static no-args method named \"provider\" returning the service implementation: {iname}"
+                                ),
+                            );
+                            continue;
+                        }
+                        impls.push(imp_sym);
+                    }
+                    if !impls.is_empty() {
+                        resolved_provides.push(ProvidesDirective {
+                            service: service_sym,
+                            impls,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let SymKind::Module(mdata) = &mut ctx.syms[msym].detail {
+            if !resolved_uses.is_empty() {
+                mdata.uses = resolved_uses;
+            }
+            if !resolved_provides.is_empty() {
+                mdata.provides = resolved_provides;
+            }
+        }
+        ctx.log.use_source(prev_src);
+    }
+}
+
+fn symbol_module(ctx: &CompilerContext<'_>, mut sym: SymId) -> Option<SymId> {
+    for _ in 0..64 {
+        match &ctx.syms[sym].detail {
+            SymKind::Package(p) => return p.modle,
+            SymKind::Module(_) => return Some(sym),
+            _ => sym = ctx.syms[sym].owner?,
+        }
+    }
+    None
+}
+
+fn has_valid_provider_method(
+    ctx: &mut CompilerContext<'_>,
+    imp_sym: SymId,
+    svc_ty: TypeId,
+) -> bool {
+    let provider_name = ctx.names.from_str("provider");
+    let mscope = match &ctx.syms[imp_sym].detail {
+        SymKind::Class(c) => c.members_field,
+        _ => None,
+    };
+    let Some(sc) = mscope else { return false };
+    for s in ctx.scopes.get_symbols_by_name(sc, provider_name) {
+        if ctx.syms[s].kind == Kind::Mth
+            && (ctx.syms[s].flags & flags::PUBLIC) != 0
+            && ctx.syms[s].is_static()
+            && types::param_types(ctx, ctx.syms[s].ty).is_empty()
+        {
+            let ret = types::return_type(ctx, ctx.syms[s].ty);
+            if types::is_subtype(ctx, ret, svc_ty) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Set up readability for the unnamed module (reads `java.base` and default platform

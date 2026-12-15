@@ -52,6 +52,9 @@ pub(crate) fn complete(ctx: &mut CompilerContext<'_>, roots: &[TreeId]) {
         }
     }
 
+    // Phase 1b: check clashes between entered source top-level classes and packages of the same name.
+    check_class_package_clashes(ctx, roots);
+
     // Phase 2: complete all uncompleted source classes via TypeEnter.
     if ctx.type_enter_enabled {
         while let Some(csym) = ctx.uncompleted.pop_front() {
@@ -59,10 +62,55 @@ pub(crate) fn complete(ctx: &mut CompilerContext<'_>, roots: &[TreeId]) {
         }
         type_enter::ensure_imports_checked(ctx, roots);
         type_enter::refresh_class_imports(ctx, roots);
+        crate::comp::modules::check_source_modules(ctx);
     }
 
     // Flush deferred declaration annotations & default values.
     annotate::unblock_annotations(ctx);
+}
+
+fn check_class_package_clashes(ctx: &mut CompilerContext<'_>, roots: &[TreeId]) {
+    for &unit in roots {
+        let (src_idx, defs, modle) = match &ctx.trees[unit].kind {
+            TreeKind::CompilationUnit {
+                source_index,
+                defs,
+                modle,
+                ..
+            } => (
+                *source_index,
+                defs.clone(),
+                modle.unwrap_or(ctx.current_module),
+            ),
+            _ => continue,
+        };
+        let prev = ctx.log.use_source(Some(src_idx));
+        for def in defs {
+            if let TreeKind::ClassDecl {
+                sym: Some(csym), ..
+            } = ctx.trees[def].kind
+                && let SymKind::Class(ref cd) = ctx.syms[csym].detail
+            {
+                let full = cd.fullname;
+                // JLS §7.1 / `Enter`: top-level classes in the unnamed package do not clash
+                // with a same-named package (e.g. `p.java` + `p/package-info.java`).
+                if full != ctx.names.empty
+                    && ctx.names.as_str(full).contains('.')
+                    && let Some(&psym) = ctx.symtab.packages.get(&(modle, full))
+                    && (ctx.syms[psym].flags & flags::EXISTS) != 0
+                {
+                    let cname = ctx.names.as_str(full).to_owned();
+                    ctx.log.error(
+                        ctx.trees[def].pos,
+                        "compiler.err.clash.with.pkg.of.same.name",
+                        vec![cname.clone()],
+                        format!("class {cname} clashes with package of same name"),
+                    );
+                }
+            }
+        }
+        ctx.log.use_source(prev);
+    }
 }
 
 /// Ensure `ctx.predef_class_def` is allocated (`Enter.predefClassDef`).
@@ -186,17 +234,20 @@ pub(crate) fn top_level_env(ctx: &mut CompilerContext<'_>, tree: TreeId) -> EnvI
     let toplevel_scope = ctx.scopes.create_writeable(packge, None);
     let named_import_scope = ctx.scopes.create_compound(packge);
     let star_import_scope = ctx.scopes.create_compound(packge);
+    let module_import_scope = ctx.scopes.create_compound(packge);
 
     if let TreeKind::CompilationUnit {
         toplevel_scope: ref mut tls,
         named_import_scope: ref mut nis,
         star_import_scope: ref mut sis,
+        module_import_scope: ref mut mis,
         ..
     } = ctx.trees[tree].kind
     {
         *tls = Some(toplevel_scope);
         *nis = Some(named_import_scope);
         *sis = Some(star_import_scope);
+        *mis = Some(module_import_scope);
     }
 
     ctx.envs.alloc(EnvData {
@@ -306,6 +357,33 @@ fn visit_top_level(ctx: &mut CompilerContext<'_>, unit_tree: TreeId) {
                 _ => unreachable!(),
             };
             let pkg_fullname = tree_info::full_name(&ctx.trees, pid, &mut ctx.names);
+            // JLS §7.1: a package cannot have the same name as an accessible type (nor have a
+            // prefix that names an accessible type, e.g. `package java.lang.String.sub;`).
+            {
+                let full_str = ctx.names.as_str(pkg_fullname).to_owned();
+                let mut prefix = full_str.as_str();
+                loop {
+                    let slash = crate::util::convert::internalize(prefix);
+                    let clash = !slash.is_empty()
+                        && prefix.contains('.')
+                        && (ctx.compiled.contains_key(&ctx.names.from_str(prefix))
+                            || crate::jvm::class_reader::load_class_by_flatname(ctx, prefix)
+                                .is_some());
+                    if clash {
+                        ctx.log.error(
+                            ctx.trees[pd].pos,
+                            "compiler.err.pkg.clashes.with.class.of.same.name",
+                            vec![prefix.to_owned()],
+                            format!("package {prefix} clashes with class of same name"),
+                        );
+                        break;
+                    }
+                    match prefix.rfind('.') {
+                        Some(dot) => prefix = &prefix[..dot],
+                        None => break,
+                    }
+                }
+            }
             let psym = ctx.symtab.enter_package(
                 modle,
                 pkg_fullname,
@@ -349,6 +427,23 @@ fn visit_top_level(ctx: &mut CompilerContext<'_>, unit_tree: TreeId) {
         let mut package_env: Option<EnvId> = None;
 
         if is_pkg_info {
+            let pi_pos = pkg_decl.map_or(ctx.trees[unit_tree].pos, |pd| ctx.trees[pd].pos);
+            let already_has_pkg_info = match &ctx.syms[pkg_sym].detail {
+                SymKind::Package(p) => p.package_info.is_some(),
+                _ => false,
+            };
+            if already_has_pkg_info && !pkg_annotations.is_empty() {
+                let pname = match &ctx.syms[pkg_sym].detail {
+                    SymKind::Package(p) => ctx.names.as_str(p.fullname).to_owned(),
+                    _ => String::new(),
+                };
+                ctx.log.error(
+                    pi_pos,
+                    "compiler.err.already.annotated",
+                    vec![pname.clone()],
+                    format!("package {pname} has already been annotated"),
+                );
+            }
             mark_package_exists(ctx, pkg_sym);
 
             // Create synthetic `package-info` ClassSymbol (`Enter.visitTopLevel`).
@@ -411,12 +506,13 @@ fn visit_top_level(ctx: &mut CompilerContext<'_>, unit_tree: TreeId) {
 
             // Build synthetic `ClassDecl` for `package-info` so `JavaCompiler` BY_TODO
             // emits `package-info.class` when the package declaration is annotated.
-            let pi_pos = pkg_decl.map_or(ctx.trees[unit_tree].pos, |pd| ctx.trees[pd].pos);
+            // Keep `pi_mods` annotation list empty: annotations are attributed on `pkg_sym`
+            // and mirrored onto `pi_sym` by `annotate.rs` without setting `DEPRECATED` flag.
             ctx.make.at(pi_pos);
             let pi_mods = ctx.make.modifiers(
                 &mut ctx.trees,
                 flags::ABSTRACT | flags::INTERFACE | flags::SYNTHETIC,
-                pkg_annotations.clone(),
+                Vec::new(),
             );
             let pi_decl = ctx.make.make(
                 &mut ctx.trees,
@@ -788,7 +884,7 @@ fn visit_module_def(ctx: &mut CompilerContext<'_>, tree: TreeId, env: EnvId) {
         ctx.make.at(ctx.trees[tree].pos);
         let mi_mods = ctx
             .make
-            .modifiers(&mut ctx.trees, flags::MODULE, annotations);
+            .modifiers(&mut ctx.trees, flags::MODULE, Vec::new());
         let mi_decl = ctx.make.make(
             &mut ctx.trees,
             TreeKind::ClassDecl {

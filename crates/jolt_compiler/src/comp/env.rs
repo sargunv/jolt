@@ -46,6 +46,11 @@ pub(crate) struct AttrContext {
     pub(crate) is_speculative: bool,
     pub(crate) is_ctor_prologue: bool,
     pub(crate) speculative_implicit_lambda_depth: u32,
+    /// When attributing a poly argument in an invocation context (`DeferredAttr`):
+    /// `Some(true)` = strict invocation (no boxing, no constant narrowing, JLS §5.3 / §15.12.2.2);
+    /// `Some(false)` = loose invocation (boxing allowed, no constant narrowing, JLS §5.3 / §15.12.2.3);
+    /// `None` = assignment context (boxing and constant narrowing allowed, JLS §5.2).
+    pub(crate) invocation_strict: Option<bool>,
 }
 
 impl AttrContext {
@@ -62,6 +67,7 @@ impl AttrContext {
             is_speculative: false,
             is_ctor_prologue: false,
             speculative_implicit_lambda_depth: 0,
+            invocation_strict: None,
         }
     }
 }

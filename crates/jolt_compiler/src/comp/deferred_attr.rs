@@ -338,14 +338,16 @@ impl DeferredAttrContext {
             // `return pick(x -> src); return src;`) can propagate up to us in BOTH Speculative
             // and Check modes!
             let inner_node = tree_info::skip_parens(&ctx.trees, tree);
-            let inner_kind_is_lambda_like = matches!(
+            let inner_kind_can_propagate = matches!(
                 ctx.trees[inner_node].kind,
                 TreeKind::Lambda { .. }
                     | TreeKind::Conditional { .. }
                     | TreeKind::SwitchExpression { .. }
+                    | TreeKind::Apply { .. }
+                    | TreeKind::NewClass { .. }
             );
             let push_guard =
-                inner_kind_is_lambda_like && !inf_ctx.unsolved_undetvars(ctx).is_empty();
+                inner_kind_can_propagate && !inf_ctx.unsolved_undetvars(ctx).is_empty();
 
             // For `MemberReference`, `resolve::resolve_method_reference` runs speculative Search 2
             // (`is_subtype(first_param, site)`) and `attr::attrib_member_reference` runs read-only
@@ -375,9 +377,20 @@ impl DeferredAttrContext {
             // canonical `TreeId` and reuse it in O(1) when compatible with `formal_type`, avoiding
             // quadratic/exponential re-attribution of nested generic invocations like
             // `and(p, and(p, ...))`.
+            // Only skip the standalone speculative apply cache when the call contains a
+            // target-dependent poly argument (diamond `new Box<>()`, lambda, or method reference)
+            // inside an active inference context — otherwise standalone attribution of
+            // `combine(mark(), combine(mark(), ...))` caches in O(N) instead of O(2^N).
+            let has_nested_poly = match &ctx.trees[inner_node].kind {
+                TreeKind::Apply { args, .. } => {
+                    args.iter().any(|&a| has_target_dependent_poly(ctx, a))
+                }
+                _ => false,
+            };
             if (self.mode == DeferredAttrMode::Speculative || ctx.envs[env].info.is_speculative)
                 && ctx.envs[env].info.speculative_implicit_lambda_depth == 0
                 && matches!(ctx.trees[inner_node].kind, TreeKind::Apply { ref args, .. } if !args.is_empty())
+                && (inf_ctx.is_empty() || !has_nested_poly)
                 && let Some(standalone_ty) =
                     try_speculative_apply_cache(ctx, tree, env, formal_type, self.phase, inf_ctx)
             {
@@ -386,18 +399,29 @@ impl DeferredAttrContext {
                 continue;
             }
 
+            let arg_env = if matches!(
+                ctx.trees[inner_node].kind,
+                TreeKind::SwitchExpression { .. }
+            ) {
+                let mut info = ctx.envs[env].info.clone();
+                info.invocation_strict = Some(self.phase == MethodResolutionPhase::Basic);
+                ctx.envs.dup(env, tree, info)
+            } else {
+                env
+            };
+
             let (res_ty, attributed_tree, propagated_children) = match self.mode {
                 DeferredAttrMode::Speculative => {
                     let (ty, cloned, diags, children) = if push_guard {
                         let owned = inf_ctx.unsolved_undetvars(ctx);
                         let guard = ParentPropagationGuard::push(owned);
                         let (ty, cloned, diags) =
-                            attrib_speculative_with_tree(ctx, tree, env, target_pt);
+                            attrib_speculative_with_tree(ctx, tree, arg_env, target_pt);
                         let children = guard.drain();
                         (ty, cloned, diags, children)
                     } else {
                         let (ty, cloned, diags) =
-                            attrib_speculative_with_tree(ctx, tree, env, target_pt);
+                            attrib_speculative_with_tree(ctx, tree, arg_env, target_pt);
                         (ty, cloned, diags, Vec::new())
                     };
                     if let Some(saved) = saved_mref_inf {
@@ -423,11 +447,11 @@ impl DeferredAttrContext {
                     let (ty, children) = if push_guard {
                         let owned = inf_ctx.unsolved_undetvars(ctx);
                         let guard = ParentPropagationGuard::push(owned);
-                        let ty = attr::attrib_expr_with_pt(ctx, tree, env, target_pt);
+                        let ty = attr::attrib_expr_with_pt(ctx, tree, arg_env, target_pt);
                         let children = guard.drain();
                         (ty, children)
                     } else {
-                        let ty = attr::attrib_expr_with_pt(ctx, tree, env, target_pt);
+                        let ty = attr::attrib_expr_with_pt(ctx, tree, arg_env, target_pt);
                         (ty, Vec::new())
                     };
                     if let Some(saved) = saved_mref_inf {
@@ -752,6 +776,13 @@ fn map_local_eq_to_outer(
             } else if let Some(&oq) = d.eq.iter().find(|&&e| outer_qtypes.contains(&e)) {
                 from.push(iv);
                 to.push(oq);
+            } else if let Some(&ou) = d
+                .upper
+                .iter()
+                .find(|&&u| outer_qtypes.iter().any(|&oq| types::contains(ctx, u, oq)))
+            {
+                from.push(iv);
+                to.push(ou);
             }
         }
     }
@@ -931,14 +962,10 @@ fn check_structural_stuck(
             check_structural_stuck(ctx, falsepart, formal_type, inf_ctx)
         }
         TreeKind::SwitchExpression { cases, .. } => {
-            for c in cases {
-                if let TreeKind::Case { stats, .. } = ctx.trees[c].kind.clone() {
-                    for s in stats {
-                        if let TreeKind::Yield { value, .. } = ctx.trees[s].kind {
-                            check_structural_stuck(ctx, value, formal_type, inf_ctx)?;
-                        }
-                    }
-                }
+            let mut yields = Vec::new();
+            collect_switch_yield_exprs(ctx, &cases, &mut yields);
+            for value in yields {
+                check_structural_stuck(ctx, value, formal_type, inf_ctx)?;
             }
             Ok(())
         }
@@ -1167,8 +1194,13 @@ fn incorporate_deferred_result(
                         }
                     } else if let Some(ref_mt) = referent_type {
                         let r_ret = types::return_type(ctx, ref_mt);
-                        if ctx.types[r_ret].tag != TypeTag::Void
-                            && ctx.types[r_ret].tag != TypeTag::Error
+                        if ctx.types[r_ret].tag == TypeTag::Void {
+                            return Err(InferenceException::new(
+                                "compiler.misc.incompatible.ret.type.in.mref",
+                                "incompatible return type in method reference: void cannot be converted",
+                            ));
+                        }
+                        if ctx.types[r_ret].tag != TypeTag::Error
                             && ctx.types[r_ret].tag != TypeTag::Bot
                         {
                             constrain_return_expr(ctx, r_ret, f_ret_u, inf_ctx)?;
@@ -1234,6 +1266,61 @@ fn incorporate_deferred_result(
             }
             if ctx.types[formal_u].tag == TypeTag::UndetVar {
                 inf_ctx.add_bound(ctx, formal_u, InferenceBound::Lower, res_ty);
+            }
+        }
+        TreeKind::Conditional {
+            truepart,
+            falsepart,
+            poly_kind,
+            ..
+        } if poly_kind == crate::tree::PolyKind::Poly && !types::is_primitive(ctx, res_ty) => {
+            if let Some(tty) = ctx.trees[truepart].ty {
+                incorporate_deferred_result(ctx, truepart, env, tty, formal_type, phase, inf_ctx)?;
+            }
+            if let Some(fty) = ctx.trees[falsepart].ty {
+                incorporate_deferred_result(ctx, falsepart, env, fty, formal_type, phase, inf_ctx)?;
+            }
+            return Ok(());
+        }
+        TreeKind::SwitchExpression {
+            cases, poly_kind, ..
+        } if poly_kind == crate::tree::PolyKind::Poly && !types::is_primitive(ctx, res_ty) => {
+            let mut yields = Vec::new();
+            collect_switch_yield_exprs(ctx, &cases, &mut yields);
+            for value in yields {
+                if let Some(vty) = ctx.trees[value].ty {
+                    incorporate_deferred_result(ctx, value, env, vty, formal_type, phase, inf_ctx)?;
+                }
+            }
+            return Ok(());
+        }
+        TreeKind::NewClass {
+            clazz,
+            def: Some(_),
+            ..
+        } if matches!(
+            &ctx.trees[clazz].kind,
+            TreeKind::TypeApply { arguments, .. } if arguments.is_empty()
+        ) =>
+        {
+            // JLS §15.9.5: diamond anonymous class expression's type in poly context is its
+            // inferred supertype (not the anonymous subclass `Main$1`), so outer inference gets
+            // the supertype rather than an inaccessible anonymous type.
+            let eff_ty = ctx.trees[clazz].ty.unwrap_or(res_ty);
+            let mut warn = false;
+            let compatible = if phase == MethodResolutionPhase::Basic {
+                types::is_subtype_unchecked(ctx, eff_ty, formal_u, &mut warn)
+            } else {
+                types::is_convertible(ctx, eff_ty, formal_u, &mut warn)
+            };
+            if !compatible {
+                return Err(InferenceException::new(
+                    "compiler.misc.infer.no.conforming.instance.exists",
+                    "deferred argument type is not convertible to formal parameter type",
+                ));
+            }
+            if warn {
+                inf_ctx.unchecked = true;
             }
         }
         _ => {
@@ -1576,20 +1663,62 @@ fn collect_lambda_thrown_types(ctx: &mut CompilerContext<'_>, body: TreeId) -> V
         }
     }
 
+    fn catch_param_reassigned(ctx: &CompilerContext<'_>, id: TreeId, psym: SymId) -> bool {
+        match &ctx.trees[id].kind {
+            TreeKind::Assign { lhs, rhs } | TreeKind::AssignOp { lhs, rhs, .. } => {
+                let l = tree_info::skip_parens(&ctx.trees, *lhs);
+                matches!(ctx.trees[l].kind, TreeKind::Ident { sym: Some(s), .. } if s == psym)
+                    || catch_param_reassigned(ctx, *rhs, psym)
+            }
+            TreeKind::Block { stats, .. } => {
+                stats.iter().any(|&s| catch_param_reassigned(ctx, s, psym))
+            }
+            TreeKind::If {
+                cond,
+                thenpart,
+                elsepart,
+            } => {
+                catch_param_reassigned(ctx, *cond, psym)
+                    || catch_param_reassigned(ctx, *thenpart, psym)
+                    || elsepart.is_some_and(|e| catch_param_reassigned(ctx, e, psym))
+            }
+            TreeKind::Exec { expr }
+            | TreeKind::Parens { expr }
+            | TreeKind::Return { expr: Some(expr) }
+            | TreeKind::Throw { expr } => catch_param_reassigned(ctx, *expr, psym),
+            _ => false,
+        }
+    }
+
     let mut out = Vec::new();
-    fn walk(ctx: &mut CompilerContext<'_>, id: TreeId, caught: &[TypeId], out: &mut Vec<TypeId>) {
+    fn walk(
+        ctx: &mut CompilerContext<'_>,
+        id: TreeId,
+        caught: &[TypeId],
+        precise: &[(SymId, Vec<TypeId>)],
+        out: &mut Vec<TypeId>,
+    ) {
         match ctx.trees[id].kind.clone() {
             TreeKind::Lambda { .. } | TreeKind::ClassDecl { .. } => {}
             TreeKind::Throw { expr } => {
-                walk(ctx, expr, caught, out);
+                walk(ctx, expr, caught, precise, out);
+                let inner = tree_info::skip_parens(&ctx.trees, expr);
+                if let TreeKind::Ident { sym: Some(s), .. } = ctx.trees[inner].kind
+                    && let Some((_, exs)) = precise.iter().rev().find(|(ps, _)| *ps == s)
+                {
+                    for &ex in exs {
+                        add_if_checked_uncaught(ctx, ex, caught, out);
+                    }
+                    return;
+                }
                 if let Some(ty) = ctx.trees[expr].ty {
                     add_if_checked_uncaught(ctx, ty, caught, out);
                 }
             }
             TreeKind::Apply { meth, args, .. } => {
-                walk(ctx, meth, caught, out);
+                walk(ctx, meth, caught, precise, out);
                 for a in args {
-                    walk(ctx, a, caught, out);
+                    walk(ctx, a, caught, precise, out);
                 }
                 if let Some(mt) = ctx.trees[meth].ty {
                     for th in types::thrown_types(ctx, mt) {
@@ -1604,10 +1733,10 @@ fn collect_lambda_thrown_types(ctx: &mut CompilerContext<'_>, body: TreeId) -> V
                 ..
             } => {
                 if let Some(e) = encl {
-                    walk(ctx, e, caught, out);
+                    walk(ctx, e, caught, precise, out);
                 }
                 for a in args {
-                    walk(ctx, a, caught, out);
+                    walk(ctx, a, caught, precise, out);
                 }
                 if let Some(mt) = constructor_type {
                     for th in types::thrown_types(ctx, mt) {
@@ -1617,7 +1746,7 @@ fn collect_lambda_thrown_types(ctx: &mut CompilerContext<'_>, body: TreeId) -> V
             }
             TreeKind::Block { stats, .. } => {
                 for s in stats {
-                    walk(ctx, s, caught, out);
+                    walk(ctx, s, caught, precise, out);
                 }
             }
             TreeKind::Exec { expr }
@@ -1625,25 +1754,25 @@ fn collect_lambda_thrown_types(ctx: &mut CompilerContext<'_>, body: TreeId) -> V
             | TreeKind::Return { expr: Some(expr) }
             | TreeKind::Yield { value: expr, .. }
             | TreeKind::TypeCast { expr, .. }
-            | TreeKind::Unary { arg: expr, .. } => walk(ctx, expr, caught, out),
+            | TreeKind::Unary { arg: expr, .. } => walk(ctx, expr, caught, precise, out),
             TreeKind::VarDecl {
                 init: Some(init), ..
-            } => walk(ctx, init, caught, out),
+            } => walk(ctx, init, caught, precise, out),
             TreeKind::Assign { lhs, rhs }
             | TreeKind::AssignOp { lhs, rhs, .. }
             | TreeKind::Binary { lhs, rhs, .. } => {
-                walk(ctx, lhs, caught, out);
-                walk(ctx, rhs, caught, out);
+                walk(ctx, lhs, caught, precise, out);
+                walk(ctx, rhs, caught, precise, out);
             }
             TreeKind::If {
                 cond,
                 thenpart,
                 elsepart,
             } => {
-                walk(ctx, cond, caught, out);
-                walk(ctx, thenpart, caught, out);
+                walk(ctx, cond, caught, precise, out);
+                walk(ctx, thenpart, caught, precise, out);
                 if let Some(ep) = elsepart {
-                    walk(ctx, ep, caught, out);
+                    walk(ctx, ep, caught, precise, out);
                 }
             }
             TreeKind::Conditional {
@@ -1652,13 +1781,13 @@ fn collect_lambda_thrown_types(ctx: &mut CompilerContext<'_>, body: TreeId) -> V
                 falsepart,
                 ..
             } => {
-                walk(ctx, cond, caught, out);
-                walk(ctx, truepart, caught, out);
-                walk(ctx, falsepart, caught, out);
+                walk(ctx, cond, caught, precise, out);
+                walk(ctx, truepart, caught, precise, out);
+                walk(ctx, falsepart, caught, precise, out);
             }
             TreeKind::WhileLoop { cond, body } | TreeKind::DoWhileLoop { body, cond } => {
-                walk(ctx, cond, caught, out);
-                walk(ctx, body, caught, out);
+                walk(ctx, cond, caught, precise, out);
+                walk(ctx, body, caught, precise, out);
             }
             TreeKind::ForLoop {
                 init,
@@ -1667,22 +1796,22 @@ fn collect_lambda_thrown_types(ctx: &mut CompilerContext<'_>, body: TreeId) -> V
                 body,
             } => {
                 for i in init {
-                    walk(ctx, i, caught, out);
+                    walk(ctx, i, caught, precise, out);
                 }
                 if let Some(c) = cond {
-                    walk(ctx, c, caught, out);
+                    walk(ctx, c, caught, precise, out);
                 }
                 for s in step {
-                    walk(ctx, s, caught, out);
+                    walk(ctx, s, caught, precise, out);
                 }
-                walk(ctx, body, caught, out);
+                walk(ctx, body, caught, precise, out);
             }
             TreeKind::EnhancedForLoop { expr, body, .. } => {
-                walk(ctx, expr, caught, out);
-                walk(ctx, body, caught, out);
+                walk(ctx, expr, caught, precise, out);
+                walk(ctx, body, caught, precise, out);
             }
             TreeKind::LabeledStatement { body, .. } | TreeKind::Synchronized { body, .. } => {
-                walk(ctx, body, caught, out);
+                walk(ctx, body, caught, precise, out);
             }
             TreeKind::Try {
                 resources,
@@ -1692,30 +1821,59 @@ fn collect_lambda_thrown_types(ctx: &mut CompilerContext<'_>, body: TreeId) -> V
                 ..
             } => {
                 let mut inner_caught = caught.to_vec();
+                let mut catch_types: Vec<Vec<TypeId>> = Vec::with_capacity(catchers.len());
                 for &c in &catchers {
+                    let mut alts = Vec::new();
                     if let TreeKind::Catch { param, .. } = ctx.trees[c].kind
                         && let Some(pty) = ctx.trees[param].ty
                     {
                         if let TypeKind::Class(cl) = &ctx.types[pty].kind
                             && cl.is_union
                         {
-                            inner_caught.extend_from_slice(&cl.alternatives);
+                            alts.extend_from_slice(&cl.alternatives);
                         } else {
-                            inner_caught.push(pty);
+                            alts.push(pty);
                         }
                     }
+                    inner_caught.extend_from_slice(&alts);
+                    catch_types.push(alts);
                 }
-                for r in resources {
-                    walk(ctx, r, &inner_caught, out);
+                // Collect checked exceptions thrown by the try block itself for JLS §11.2.2 precise rethrow
+                let mut try_thrown = Vec::new();
+                for &r in &resources {
+                    walk(ctx, r, &[], precise, &mut try_thrown);
                 }
-                walk(ctx, body, &inner_caught, out);
-                for c in catchers {
-                    if let TreeKind::Catch { body: cb, .. } = ctx.trees[c].kind {
-                        walk(ctx, cb, caught, out);
+                walk(ctx, body, &[], precise, &mut try_thrown);
+                for &ex in &try_thrown {
+                    add_if_checked_uncaught(ctx, ex, &inner_caught, out);
+                }
+                let mut prev_caught: Vec<TypeId> = Vec::new();
+                for (c, c_alts) in catchers.into_iter().zip(catch_types) {
+                    if let TreeKind::Catch { param, body: cb } = ctx.trees[c].kind {
+                        let mut next_precise = precise.to_vec();
+                        if let TreeKind::VarDecl {
+                            sym: Some(psym), ..
+                        } = ctx.trees[param].kind
+                            && !catch_param_reassigned(ctx, cb, psym)
+                        {
+                            let rethrown: Vec<TypeId> = try_thrown
+                                .iter()
+                                .copied()
+                                .filter(|&ex| {
+                                    c_alts.iter().any(|&ca| types::is_subtype(ctx, ex, ca))
+                                        && !prev_caught
+                                            .iter()
+                                            .any(|&pc| types::is_subtype(ctx, ex, pc))
+                                })
+                                .collect();
+                            next_precise.push((psym, rethrown));
+                        }
+                        walk(ctx, cb, caught, &next_precise, out);
                     }
+                    prev_caught.extend_from_slice(&c_alts);
                 }
                 if let Some(fin) = finalizer {
-                    walk(ctx, fin, caught, out);
+                    walk(ctx, fin, caught, precise, out);
                 }
             }
             TreeKind::Switch {
@@ -1724,11 +1882,11 @@ fn collect_lambda_thrown_types(ctx: &mut CompilerContext<'_>, body: TreeId) -> V
             | TreeKind::SwitchExpression {
                 selector, cases, ..
             } => {
-                walk(ctx, selector, caught, out);
+                walk(ctx, selector, caught, precise, out);
                 for c in cases {
                     if let TreeKind::Case { stats, .. } = ctx.trees[c].kind.clone() {
                         for s in stats {
-                            walk(ctx, s, caught, out);
+                            walk(ctx, s, caught, precise, out);
                         }
                     }
                 }
@@ -1736,7 +1894,7 @@ fn collect_lambda_thrown_types(ctx: &mut CompilerContext<'_>, body: TreeId) -> V
             _ => {}
         }
     }
-    walk(ctx, body, &[], &mut out);
+    walk(ctx, body, &[], &[], &mut out);
     out
 }
 
@@ -1960,14 +2118,10 @@ fn collect_input_vars(
             collect_input_vars(ctx, falsepart, env, formal_ty, inf_ctx, rest, out);
         }
         TreeKind::SwitchExpression { cases, .. } => {
-            for c in cases {
-                if let TreeKind::Case { stats, .. } = ctx.trees[c].kind.clone() {
-                    for s in stats {
-                        if let TreeKind::Yield { value, .. } = ctx.trees[s].kind {
-                            collect_input_vars(ctx, value, env, formal_ty, inf_ctx, rest, out);
-                        }
-                    }
-                }
+            let mut yields = Vec::new();
+            collect_switch_yield_exprs(ctx, &cases, &mut yields);
+            for value in yields {
+                collect_input_vars(ctx, value, env, formal_ty, inf_ctx, rest, out);
             }
         }
         _ => {}
@@ -1977,7 +2131,11 @@ fn collect_input_vars(
 /// Determine whether a `TreeKind::MemberReference` is an **exact** method reference (JLS §15.13.1):
 /// uniquely resolves to a single non-generic, non-varargs method/constructor without needing target
 /// parameter types.
-fn is_exact_method_reference(ctx: &mut CompilerContext<'_>, tree: TreeId, env: EnvId) -> bool {
+pub(crate) fn is_exact_method_reference(
+    ctx: &mut CompilerContext<'_>,
+    tree: TreeId,
+    env: EnvId,
+) -> bool {
     let inner = tree_info::skip_parens(&ctx.trees, tree);
     let TreeKind::MemberReference {
         mode,
@@ -2164,10 +2322,85 @@ pub(crate) fn is_diamond(ctx: &CompilerContext<'_>, clazz: TreeId) -> bool {
 /// Implicitly-typed lambdas and inexact method references are NOT pertinent to applicability
 /// during overload resolution (they are only checked for shape/arity in applicability and fully
 /// attributed once the target type is grounded).
+/// Collect all `yield <expr>` expressions belonging to a `SwitchExpression` (descending into
+/// blocks, conditionals, loops, try/catch, etc., without entering nested switch expressions,
+/// lambdas, or local/anonymous classes).
+fn collect_switch_yield_exprs(ctx: &CompilerContext<'_>, cases: &[TreeId], out: &mut Vec<TreeId>) {
+    fn walk_stmt(ctx: &CompilerContext<'_>, id: TreeId, out: &mut Vec<TreeId>) {
+        match &ctx.trees[id].kind {
+            TreeKind::Yield { value, .. } => out.push(*value),
+            TreeKind::SwitchExpression { .. }
+            | TreeKind::Lambda { .. }
+            | TreeKind::ClassDecl { .. } => {}
+            TreeKind::Block { stats, .. } => {
+                for &s in stats {
+                    walk_stmt(ctx, s, out);
+                }
+            }
+            TreeKind::If {
+                thenpart, elsepart, ..
+            } => {
+                walk_stmt(ctx, *thenpart, out);
+                if let Some(ep) = elsepart {
+                    walk_stmt(ctx, *ep, out);
+                }
+            }
+            TreeKind::WhileLoop { body, .. }
+            | TreeKind::DoWhileLoop { body, .. }
+            | TreeKind::ForLoop { body, .. }
+            | TreeKind::EnhancedForLoop { body, .. }
+            | TreeKind::LabeledStatement { body, .. }
+            | TreeKind::Synchronized { body, .. }
+            | TreeKind::Catch { body, .. } => walk_stmt(ctx, *body, out),
+            TreeKind::Try {
+                body,
+                catchers,
+                finalizer,
+                ..
+            } => {
+                walk_stmt(ctx, *body, out);
+                for &c in catchers {
+                    walk_stmt(ctx, c, out);
+                }
+                if let Some(fin) = finalizer {
+                    walk_stmt(ctx, *fin, out);
+                }
+            }
+            TreeKind::Switch { cases, .. } => {
+                for &c in cases {
+                    if let TreeKind::Case { stats, .. } = &ctx.trees[c].kind {
+                        for &s in stats {
+                            walk_stmt(ctx, s, out);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for &c in cases {
+        if let TreeKind::Case { stats, .. } = &ctx.trees[c].kind {
+            for &s in stats {
+                walk_stmt(ctx, s, out);
+            }
+        }
+    }
+}
+
 pub(crate) fn is_pertinent_to_applicability(ctx: &CompilerContext<'_>, tree: TreeId) -> bool {
     let inner = tree_info::skip_parens(&ctx.trees, tree);
     match &ctx.trees[inner].kind {
-        TreeKind::Lambda { param_kind, .. } => *param_kind == LambdaParamKind::Explicit,
+        TreeKind::Lambda {
+            param_kind, body, ..
+        } => {
+            if *param_kind != LambdaParamKind::Explicit {
+                return false;
+            }
+            let mut rets = Vec::new();
+            collect_return_expr_trees(ctx, *body, &mut rets);
+            rets.iter()
+                .all(|&re| is_pertinent_to_applicability(ctx, re))
+        }
         TreeKind::MemberReference { .. } => false,
         TreeKind::Conditional {
             truepart,
@@ -2178,18 +2411,11 @@ pub(crate) fn is_pertinent_to_applicability(ctx: &CompilerContext<'_>, tree: Tre
                 && is_pertinent_to_applicability(ctx, *falsepart)
         }
         TreeKind::SwitchExpression { cases, .. } => {
-            for &c in cases {
-                if let TreeKind::Case { stats, .. } = &ctx.trees[c].kind {
-                    for &s in stats {
-                        if let TreeKind::Yield { value, .. } = ctx.trees[s].kind
-                            && !is_pertinent_to_applicability(ctx, value)
-                        {
-                            return false;
-                        }
-                    }
-                }
-            }
-            true
+            let mut yields = Vec::new();
+            collect_switch_yield_exprs(ctx, cases, &mut yields);
+            yields
+                .iter()
+                .all(|&v| is_pertinent_to_applicability(ctx, v))
         }
         _ => true,
     }
@@ -2216,7 +2442,7 @@ pub(crate) fn attrib_speculative(
 
 /// Like `attrib_speculative`, also returning the attributed cloned `TreeId` so callers can inspect
 /// resolved `referent_type`, lambda return expressions, and thrown types without mutating the real AST.
-fn attrib_speculative_with_tree(
+pub(crate) fn attrib_speculative_with_tree(
     ctx: &mut CompilerContext<'_>,
     tree: TreeId,
     env: EnvId,
@@ -2501,9 +2727,53 @@ pub(crate) fn is_deferred_arg(ctx: &CompilerContext<'_>, tree: TreeId) -> bool {
             falsepart,
             ..
         } => is_deferred_arg(ctx, *truepart) || is_deferred_arg(ctx, *falsepart),
+        // JLS §15.28.1 / `DeferredAttr.deferredChecker`: a switch expression in an invocation
+        // context is always a poly expression so it receives the parameter's target type.
         TreeKind::SwitchExpression { .. } => true,
         _ => false,
     }
+}
+
+/// Returns true if `tree` contains a target-dependent poly expression (diamond `new Foo<>()`,
+/// lambda, or method reference) whose standalone attribution without target type would lose
+/// outer inference constraints.
+fn has_target_dependent_poly(ctx: &CompilerContext<'_>, tree: TreeId) -> bool {
+    let mut stack = vec![tree];
+    let mut visited = 0usize;
+    while let Some(cur) = stack.pop() {
+        visited += 1;
+        if visited > 1024 {
+            return true;
+        }
+        let inner = tree_info::skip_parens(&ctx.trees, cur);
+        match &ctx.trees[inner].kind {
+            TreeKind::Lambda { .. } | TreeKind::MemberReference { .. } => return true,
+            TreeKind::NewClass { clazz, args, .. } => {
+                if is_diamond(ctx, *clazz) {
+                    return true;
+                }
+                stack.extend(args.iter().copied());
+            }
+            TreeKind::Apply { args, .. } => {
+                stack.extend(args.iter().copied());
+            }
+            TreeKind::Conditional {
+                truepart,
+                falsepart,
+                ..
+            } => {
+                stack.push(*truepart);
+                stack.push(*falsepart);
+            }
+            TreeKind::SwitchExpression { cases, .. } => {
+                let mut yields = Vec::new();
+                collect_switch_yield_exprs(ctx, cases, &mut yields);
+                stack.extend(yields);
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Allocate a `TypeKind::Deferred` handle wrapping `tree`.
@@ -2585,6 +2855,7 @@ pub(crate) fn clone_tree(ctx: &mut CompilerContext<'_>, root: TreeId) -> TreeId 
                 packge,
                 named_import_scope,
                 star_import_scope,
+                module_import_scope,
                 modle,
                 toplevel_scope,
             } => TreeKind::CompilationUnit {
@@ -2593,6 +2864,7 @@ pub(crate) fn clone_tree(ctx: &mut CompilerContext<'_>, root: TreeId) -> TreeId 
                 packge,
                 named_import_scope,
                 star_import_scope,
+                module_import_scope,
                 modle,
                 toplevel_scope,
             },

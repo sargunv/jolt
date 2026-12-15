@@ -30,10 +30,12 @@ use crate::util::{NOPOS, NameId, Pos};
 pub(crate) fn parse_unit(ctx: &mut CompilerContext<'_>, source_index: usize, text: &str) -> TreeId {
     let parsed = parse_for_compiler(text);
     let root_syn = parsed.syntax();
+    let diag_start = ctx.log.diagnostics.messages.len();
     for diag in parsed.diagnostics() {
         let (pos, key, args, message) = map_syntax_diagnostic(root_syn, diag);
         ctx.log.error(pos, key, args, message);
     }
+    let after_cst = ctx.log.diagnostics.messages.len();
 
     let root = parsed.root();
     let mut bridge = CstBridge {
@@ -45,7 +47,11 @@ pub(crate) fn parse_unit(ctx: &mut CompilerContext<'_>, source_index: usize, tex
         expr_depth: 0,
         array_creation_depth: 0,
     };
-    bridge.convert_compilation_unit(root)
+    let unit = bridge.convert_compilation_unit(root);
+    if ctx.log.diagnostics.messages.len() > after_cst && after_cst > diag_start {
+        ctx.log.diagnostics.messages[diag_start..].sort_by_key(|d| (d.line, d.column));
+    }
+    unit
 }
 
 /// Find the end offset of the last non-trivia token strictly preceding `offset`,
@@ -292,6 +298,28 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
         }
     }
 
+    fn has_array_dimensions(dims: Option<cst::ArrayDimensions<'_>>) -> bool {
+        dims.is_some_and(|d| d.elements().any(|e| matches!(e, ListElement::Item(_))))
+    }
+
+    fn check_unnamed_with_brackets(
+        &mut self,
+        name_tok: Option<SyntaxToken<'_>>,
+        dims: Option<cst::ArrayDimensions<'_>>,
+        pos: Pos,
+    ) {
+        if name_tok.is_some_and(|t| tok_kind(t) == K::UnderscoreKw)
+            && Self::has_array_dimensions(dims)
+        {
+            self.ctx.log.error(
+                pos,
+                "compiler.err.use.of.underscore.not.allowed.with.brackets",
+                Vec::new(),
+                "'_' is not allowed with brackets".to_owned(),
+            );
+        }
+    }
+
     fn ident_tree(&mut self, tok: SyntaxToken<'_>) -> TreeId {
         let name = self.ident_token(tok);
         self.alloc(
@@ -394,6 +422,7 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
                 packge: None,
                 named_import_scope: None,
                 star_import_scope: None,
+                module_import_scope: None,
                 modle: None,
                 toplevel_scope: None,
             },
@@ -1360,6 +1389,26 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
         let (node_pos, end_pos) = node_span(syn);
         let name_tok = comp.name();
         let pos = name_tok.map_or(node_pos, tok_pos);
+        if !as_compact_ctor_param
+            && let Some(ft) = syn.first_token()
+            && decl_has_deprecated_tag(ft)
+        {
+            self.ctx.log.error(
+                tok_pos(ft),
+                "compiler.err.record.cant.declare.field.modifiers",
+                Vec::new(),
+                "record components cannot have modifiers".to_owned(),
+            );
+        }
+        if !as_compact_ctor_param && name_tok.is_some_and(|t| tok_kind(t) == K::UnderscoreKw) {
+            self.ctx.log.error(
+                pos,
+                "compiler.err.use.of.underscore.not.allowed.non.variable",
+                Vec::new(),
+                "as of release 9, '_' is a keyword, and may not be used as an identifier"
+                    .to_owned(),
+            );
+        }
         let name = name_tok.map_or(self.ctx.names.error, |t| self.var_name_token(t));
 
         let is_varargs = comp.ellipsis().is_some();
@@ -1660,6 +1709,13 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
                         Vec::new(),
                         "as of release 9, '_' is a keyword, and may not be used as an identifier"
                             .to_owned(),
+                    );
+                } else if Self::has_array_dimensions(decl.dimensions()) {
+                    self.ctx.log.error(
+                        pos,
+                        "compiler.err.use.of.underscore.not.allowed.with.brackets",
+                        Vec::new(),
+                        "'_' is not allowed with brackets".to_owned(),
                     );
                 }
                 self.ctx.names.empty
@@ -2093,10 +2149,27 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
                 varargs_annos,
                 Some((tok_pos(ellipsis), tok_end(ellipsis))),
             );
+            if Self::has_array_dimensions(param.dimensions()) {
+                self.ctx.log.error(
+                    param.name().map_or(tok_pos(ellipsis), tok_pos),
+                    "compiler.err.varargs.and.old.array.syntax",
+                    Vec::new(),
+                    "legacy array notation not allowed on variable-arity parameter".to_owned(),
+                );
+            }
         }
         ty = self.apply_array_dimensions(ty, param.dimensions());
         let name_tok = param.name();
         let pos = name_tok.map_or(node_pos, tok_pos);
+        if name_tok.is_some_and(|t| tok_kind(t) == K::UnderscoreKw) {
+            self.ctx.log.error(
+                pos,
+                "compiler.err.use.of.underscore.not.allowed.non.variable",
+                Vec::new(),
+                "as of release 9, '_' is a keyword, and may not be used as an identifier"
+                    .to_owned(),
+            );
+        }
         let name = name_tok.map_or(self.ctx.names.error, |t| self.var_name_token(t));
 
         self.alloc(
@@ -2605,6 +2678,7 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
         let mods = self.convert_parameter_modifier_list(syn, var.modifiers(), 0);
         let name_tok = var.name();
         let pos = name_tok.map_or(node_pos, tok_pos);
+        self.check_unnamed_with_brackets(name_tok, var.dimensions(), pos);
         let name = name_tok.map_or(self.ctx.names.error, |t| self.var_name_token(t));
 
         let vartype = match var.r#type() {
@@ -2796,6 +2870,7 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
                 let mods = self.convert_parameter_modifier_list(syn, decl.modifiers(), 0);
                 let name_tok = decl.name();
                 let pos = name_tok.map_or(node_pos, tok_pos);
+                self.check_unnamed_with_brackets(name_tok, decl.dimensions(), pos);
                 let name = name_tok.map_or(self.ctx.names.error, |t| self.var_name_token(t));
                 let vartype = match decl.r#type() {
                     Some(cst::ResourceVariableType::Token(_)) => {
@@ -2955,13 +3030,36 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
 
     fn convert_switch_block(&mut self, block: cst::SwitchBlock<'_>, is_expr: bool) -> Vec<TreeId> {
         let mut cases = Vec::new();
+        let mut first_kind: Option<CaseKind> = None;
         if let Some(entries) = block.entries() {
             for entry in entries.items() {
                 match entry {
                     cst::SwitchEntrySyntax::SwitchBlockStatementGroup(group) => {
+                        if first_kind == Some(CaseKind::Rule) {
+                            let (epos, _) = node_span(group.syntax());
+                            self.ctx.log.error(
+                                epos,
+                                "compiler.err.switch.mixing.case.types",
+                                Vec::new(),
+                                "different case kinds used in the switch".to_owned(),
+                            );
+                        } else if first_kind.is_none() {
+                            first_kind = Some(CaseKind::Statement);
+                        }
                         self.convert_switch_group(group, &mut cases);
                     }
                     cst::SwitchEntrySyntax::SwitchRule(rule) => {
+                        if first_kind == Some(CaseKind::Statement) {
+                            let (epos, _) = node_span(rule.syntax());
+                            self.ctx.log.error(
+                                epos,
+                                "compiler.err.switch.mixing.case.types",
+                                Vec::new(),
+                                "different case kinds used in the switch".to_owned(),
+                            );
+                        } else if first_kind.is_none() {
+                            first_kind = Some(CaseKind::Rule);
+                        }
                         cases.push(self.convert_switch_rule(rule, is_expr));
                     }
                     cst::SwitchEntrySyntax::Bogus(b) => {
@@ -3961,6 +4059,19 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
         self.wrap_parens(expr.open_paren(), expr.close_paren(), inner)
     }
 
+    fn find_annotation_pos_in_type(&self, tree: TreeId) -> Option<Pos> {
+        match &self.ctx.trees[tree].kind {
+            TreeKind::AnnotatedType { annotations, .. } => annotations
+                .first()
+                .map(|&a| self.ctx.trees[a].pos)
+                .or(Some(self.ctx.trees[tree].pos)),
+            TreeKind::TypeArray { elemtype } => self.find_annotation_pos_in_type(*elemtype),
+            TreeKind::Select { selected, .. } => self.find_annotation_pos_in_type(*selected),
+            TreeKind::TypeApply { clazz, .. } => self.find_annotation_pos_in_type(*clazz),
+            _ => None,
+        }
+    }
+
     fn convert_class_literal_expression(
         &mut self,
         expr: cst::ClassLiteralExpression<'_>,
@@ -3981,6 +4092,14 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
             None => self.erroneous(node_pos, end_pos, Vec::new()),
         };
         let selected = self.apply_array_dimensions(base, expr.dimensions());
+        if let Some(ann_pos) = self.find_annotation_pos_in_type(selected) {
+            self.ctx.log.error(
+                ann_pos,
+                "compiler.err.no.annotations.on.dot.class",
+                Vec::new(),
+                "no annotations are allowed in the type of a class literal".to_owned(),
+            );
+        }
         let pos = expr.dot().map_or(node_pos, tok_pos);
         let class_name = self.ctx.names._class;
         self.alloc(
@@ -4017,6 +4136,17 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
                 Some(cst::Expression::ArrayAccessExpression(a)) => {
                     let next = a.array();
                     let span = node_span(a.syntax());
+                    if let Some(cst::Expression::ArrayCreationExpression(ac)) = next
+                        && ac.initializer().is_none()
+                    {
+                        let bpos = a.open_bracket().map_or(span.0, tok_pos);
+                        self.ctx.log.error(
+                            bpos,
+                            "compiler.err.expected",
+                            vec!["']'".to_owned()],
+                            "']' expected".to_owned(),
+                        );
+                    }
                     steps.push(ChainStep::Array(a));
                     if next.is_none() {
                         break self.erroneous(span.0, span.1, Vec::new());
@@ -4602,16 +4732,73 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
             None => self.erroneous(pos, end_pos, Vec::new()),
         };
         self.expr_depth -= 1;
-        self.alloc(
-            pos,
-            end_pos,
-            TreeKind::Conditional {
-                cond,
-                truepart,
-                falsepart,
-                poly_kind: PolyKind::Standalone,
-            },
-        )
+        // JLS §15.25: the third operand of `? :` is a `ConditionalExpression` or `LambdaExpression`,
+        // not an unparenthesized `AssignmentExpression`. Thus `b ? i = 1 : i = 2` parses as
+        // `(b ? (i = 1) : i) = 2` (matching `JavacParser.condExpr`), where the conditional is an
+        // invalid assignment LHS (`compiler.err.unexpected.type`).
+        match self.ctx.trees[falsepart].kind.clone() {
+            TreeKind::Assign { lhs, rhs } => {
+                let assign_pos = self.ctx.trees[falsepart].pos;
+                let cond_end = self.ctx.trees[lhs].end_pos;
+                let cond_tree = self.alloc(
+                    pos,
+                    cond_end,
+                    TreeKind::Conditional {
+                        cond,
+                        truepart,
+                        falsepart: lhs,
+                        poly_kind: PolyKind::Standalone,
+                    },
+                );
+                self.alloc(
+                    assign_pos,
+                    end_pos,
+                    TreeKind::Assign {
+                        lhs: cond_tree,
+                        rhs,
+                    },
+                )
+            }
+            TreeKind::AssignOp {
+                op,
+                lhs,
+                rhs,
+                operator,
+            } => {
+                let assign_pos = self.ctx.trees[falsepart].pos;
+                let cond_end = self.ctx.trees[lhs].end_pos;
+                let cond_tree = self.alloc(
+                    pos,
+                    cond_end,
+                    TreeKind::Conditional {
+                        cond,
+                        truepart,
+                        falsepart: lhs,
+                        poly_kind: PolyKind::Standalone,
+                    },
+                );
+                self.alloc(
+                    assign_pos,
+                    end_pos,
+                    TreeKind::AssignOp {
+                        op,
+                        lhs: cond_tree,
+                        rhs,
+                        operator,
+                    },
+                )
+            }
+            _ => self.alloc(
+                pos,
+                end_pos,
+                TreeKind::Conditional {
+                    cond,
+                    truepart,
+                    falsepart,
+                    poly_kind: PolyKind::Standalone,
+                },
+            ),
+        }
     }
 
     fn convert_instanceof_expression(&mut self, expr: cst::InstanceofExpression<'_>) -> TreeId {
@@ -4914,6 +5101,7 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
 
         let name_tok = param.name();
         let pos = name_tok.map_or(node_pos, tok_pos);
+        self.check_unnamed_with_brackets(name_tok, param.dimensions(), pos);
         let name = name_tok.map_or(self.ctx.names.error, |t| self.var_name_token(t));
 
         let vartype = if has_var {
@@ -4935,6 +5123,14 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
                     varargs_annos,
                     Some((tok_pos(ellipsis), tok_end(ellipsis))),
                 );
+                if Self::has_array_dimensions(param.dimensions()) {
+                    self.ctx.log.error(
+                        pos,
+                        "compiler.err.varargs.and.old.array.syntax",
+                        Vec::new(),
+                        "legacy array notation not allowed on variable-arity parameter".to_owned(),
+                    );
+                }
             }
             t = self.apply_array_dimensions(t, param.dimensions());
             Some(t)
@@ -5025,6 +5221,15 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
         end_pos: Pos,
     ) -> TreeId {
         let raw = lexical_text(tok);
+        if has_illegal_int_underscore(&raw) {
+            self.ctx.log.error(
+                pos,
+                "compiler.err.illegal.underscore",
+                Vec::new(),
+                "illegal underscore".to_owned(),
+            );
+            return self.erroneous(pos, end_pos, Vec::new());
+        }
         let mut cleaned = String::with_capacity(raw.len());
         for ch in raw.chars() {
             if ch != '_' {
@@ -5113,6 +5318,15 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
 
     fn decode_float_literal(&mut self, tok: SyntaxToken<'_>, pos: Pos, end_pos: Pos) -> TreeId {
         let raw = lexical_text(tok);
+        if has_illegal_float_underscore(&raw) {
+            self.ctx.log.error(
+                pos,
+                "compiler.err.illegal.underscore",
+                Vec::new(),
+                "illegal underscore".to_owned(),
+            );
+            return self.erroneous(pos, end_pos, Vec::new());
+        }
         let mut cleaned = String::with_capacity(raw.len());
         for ch in raw.chars() {
             if ch != '_' {
@@ -5280,6 +5494,54 @@ fn node_start(node: SyntaxNode<'_>) -> Pos {
 fn node_span(node: SyntaxNode<'_>) -> (Pos, Pos) {
     let range = node.text_range();
     (to_pos(range.start()), to_pos(range.end()))
+}
+
+fn has_illegal_int_underscore(raw: &str) -> bool {
+    if !raw.contains('_') {
+        return false;
+    }
+    let body = raw.strip_suffix(['l', 'L']).unwrap_or(raw);
+    let digits = body
+        .strip_prefix("0x")
+        .or_else(|| body.strip_prefix("0X"))
+        .or_else(|| body.strip_prefix("0b"))
+        .or_else(|| body.strip_prefix("0B"))
+        .unwrap_or(body);
+    digits.starts_with('_') || digits.ends_with('_')
+}
+
+fn has_illegal_float_underscore(raw: &str) -> bool {
+    if !raw.contains('_') {
+        return false;
+    }
+    let body = raw.strip_suffix(['f', 'F', 'd', 'D']).unwrap_or(raw);
+    let (sig, exp) = if let Some(rest) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X"))
+    {
+        match rest.split_once(['p', 'P']) {
+            Some((s, e)) => (s, Some(e)),
+            None => (rest, None),
+        }
+    } else {
+        match body.split_once(['e', 'E']) {
+            Some((s, e)) => (s, Some(e)),
+            None => (body, None),
+        }
+    };
+    let bad_part = |s: &str| !s.is_empty() && (s.starts_with('_') || s.ends_with('_'));
+    if let Some((whole, frac)) = sig.split_once('.') {
+        if bad_part(whole) || bad_part(frac) {
+            return true;
+        }
+    } else if bad_part(sig) {
+        return true;
+    }
+    if let Some(e) = exp {
+        let e = e.strip_prefix(['+', '-']).unwrap_or(e);
+        if bad_part(e) {
+            return true;
+        }
+    }
+    false
 }
 
 fn modifier_token_flag(tok: SyntaxToken<'_>) -> u64 {

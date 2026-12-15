@@ -200,6 +200,9 @@ struct LambdaScope {
     translated_sym: SymId,
     /// Map from original local/param `SymId` -> synthetic method parameter or remapped local `SymId`.
     var_map: HashMap<SymId, SymId>,
+    /// Synthetic enclosing-instance parameter `(encl_class_sym, param_sym)` when this lambda
+    /// captures `Outer.this` on a `static` lambda method (e.g. JEP 513 early construction).
+    outer_this_param: Option<(SymId, SymId)>,
 }
 
 struct CaptureFlags<'a> {
@@ -2281,14 +2284,24 @@ impl LambdaToMethod {
                 .encl_method_sym
                 .is_some_and(|s| s != ctx.symtab.no_symbol && ctx.syms[s].name == ctx.names.init)
             && self.lambda_scopes.is_empty();
-        let (captures_this, captures_outer_this) = if encl_this
+        let encl_outer_this = self
+            .lambda_scopes
+            .last()
+            .filter(|s| s.owner_class == class_sym)
+            .and_then(|s| s.outer_this_param);
+        let (captures_this, captures_outer_this, outer_this_source) = if encl_this
             && !own_this
             && encl_is_ctor
             && let Some(ec) = encl_cls_opt
         {
-            (false, Some(ec))
+            (false, Some(ec), None)
+        } else if encl_this
+            && !own_this
+            && let Some((ec, outer_psym)) = encl_outer_this
+        {
+            (false, Some(ec), Some(outer_psym))
         } else {
-            (own_this || encl_this, None)
+            (own_this || encl_this, None, None)
         };
 
         // Determine lambda method signature: (captured_locals..., lambda_params...) -> desc_ret.
@@ -2438,6 +2451,7 @@ impl LambdaToMethod {
         let mut synth_param_syms: Vec<SymId> = Vec::new();
         let mut synth_param_trees: Vec<TreeId> = Vec::new();
 
+        let mut created_outer_this_param: Option<(SymId, SymId)> = None;
         if let Some(ec) = captures_outer_this {
             let ety = types::erasure(ctx, ctx.syms[ec].ty);
             let mut nesting_level = 0usize;
@@ -2462,6 +2476,7 @@ impl LambdaToMethod {
                     ..Default::default()
                 }),
             });
+            created_outer_this_param = Some((ec, psym));
             synth_param_syms.push(psym);
             let pmods = ctx.trees.alloc(TreeNode::new(
                 pos,
@@ -2588,24 +2603,59 @@ impl LambdaToMethod {
             m.params = synth_param_syms;
         }
 
+        // Migrate any type annotations attached to the enclosing method/class for this lambda
+        // (lambda formal parameters and body code type annotations) onto `lambda_sym`.
+        let mut sources = Vec::new();
+        if let Some(emsym) = self.encl_method_sym
+            && emsym != ctx.symtab.no_symbol
+        {
+            sources.push(emsym);
+        }
+        if let Some(scope) = self.lambda_scopes.last() {
+            sources.push(scope.translated_sym);
+        }
+        sources.push(class_sym);
+        let mut migrated = Vec::new();
+        for src_sym in sources {
+            let mut keep = Vec::new();
+            let old = std::mem::take(&mut ctx.syms[src_sym].metadata.type_attributes);
+            for mut tc in old {
+                if tc.position.on_lambda == Some(tree) {
+                    tc.position.on_lambda = None;
+                    migrated.push(tc);
+                } else {
+                    keep.push(tc);
+                }
+            }
+            ctx.syms[src_sym].metadata.type_attributes = keep;
+        }
+        ctx.syms[lambda_sym]
+            .metadata
+            .type_attributes
+            .extend(migrated);
+
         // Prepare `indy_args` in the OUTER scope (before pushing `lambda_scope`!).
         let mut indy_args: Vec<TreeId> = Vec::new();
         if captures_this {
             indy_args.push(Self::make_this(ctx, pos, class_sym));
         } else if let Some(ec) = captures_outer_this {
-            let ety = types::erasure(ctx, ctx.syms[ec].ty);
-            let ec_type = Self::make_type_tree(ctx, pos, ety);
-            let outer_this_expr = ctx.trees.alloc(TreeNode {
-                pos,
-                end_pos: pos,
-                ty: Some(ety),
-                kind: TreeKind::Select {
-                    selected: ec_type,
-                    name: ctx.names._this,
-                    sym: Some(ec),
-                },
-            });
-            indy_args.push(outer_this_expr);
+            if let Some(outer_psym) = outer_this_source {
+                indy_args.push(Self::make_ident(ctx, pos, outer_psym));
+            } else {
+                let ety = types::erasure(ctx, ctx.syms[ec].ty);
+                let ec_type = Self::make_type_tree(ctx, pos, ety);
+                let outer_this_expr = ctx.trees.alloc(TreeNode {
+                    pos,
+                    end_pos: pos,
+                    ty: Some(ety),
+                    kind: TreeKind::Select {
+                        selected: ec_type,
+                        name: ctx.names._this,
+                        sym: Some(ec),
+                    },
+                });
+                indy_args.push(outer_this_expr);
+            }
         }
         for &cv in &captured_locals {
             let ident = Self::make_ident(ctx, pos, cv);
@@ -2620,6 +2670,7 @@ impl LambdaToMethod {
             owner_class: class_sym,
             translated_sym: lambda_sym,
             var_map,
+            outer_this_param: created_outer_this_param,
         });
         let translated_body = self.translate(ctx, body);
         self.lambda_scopes.pop();

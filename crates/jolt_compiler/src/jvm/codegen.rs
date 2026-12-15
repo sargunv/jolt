@@ -1929,21 +1929,45 @@ impl Gen {
         }
         let catch_types = collect_catch_types(ctx, param);
         let catch_pos = ctx.trees[catch_tree].pos;
+        let exparam_sym = match ctx.trees[param].kind {
+            TreeKind::VarDecl { sym, .. } => sym,
+            _ => None,
+        };
 
         let mut gi = 0;
         while gi + 1 < gaps.len() {
             let end = gaps[gi];
-            for &cty in &catch_types {
+            for (alt_idx, &cty) in catch_types.iter().enumerate() {
                 let catch_type_idx = self.make_ref(ctx, catch_pos, cty);
+                let prev_len = self.code_ref().catch_info.len();
                 self.register_catch(ctx, catch_pos, startpc, end, handler_pc, catch_type_idx);
+                if self.code_ref().catch_info.len() > prev_len {
+                    self.emit_exception_param_type_annotations(
+                        ctx,
+                        exparam_sym,
+                        alt_idx,
+                        catch_type_idx,
+                        startpc,
+                    );
+                }
             }
             startpc = gaps[gi + 1];
             gi += 2;
         }
         if startpc < endpc {
-            for &cty in &catch_types {
+            for (alt_idx, &cty) in catch_types.iter().enumerate() {
                 let catch_type_idx = self.make_ref(ctx, catch_pos, cty);
+                let prev_len = self.code_ref().catch_info.len();
                 self.register_catch(ctx, catch_pos, startpc, endpc, handler_pc, catch_type_idx);
+                if self.code_ref().catch_info.len() > prev_len {
+                    self.emit_exception_param_type_annotations(
+                        ctx,
+                        exparam_sym,
+                        alt_idx,
+                        catch_type_idx,
+                        startpc,
+                    );
+                }
             }
         }
 
@@ -1964,6 +1988,39 @@ impl Gen {
         self.code_mut().end_scopes(ctx, limit);
         let cbody_end = end_pos_of(ctx, cbody);
         self.code_mut().stat_begin(cbody_end);
+    }
+
+    fn emit_exception_param_type_annotations(
+        &mut self,
+        ctx: &CompilerContext<'_>,
+        exparam_sym: Option<SymId>,
+        alt_idx: usize,
+        catch_type_idx: u16,
+        startpc: usize,
+    ) {
+        let Some(sym) = exparam_sym else { return };
+        let tas = &ctx.syms[sym].metadata.type_attributes;
+        if tas.is_empty() {
+            return;
+        }
+        let mut to_push = Vec::new();
+        for ta in tas {
+            if ta.position.target_type != crate::code::TargetType::ExceptionParameter {
+                continue;
+            }
+            let matches_alt = ta.position.type_index == alt_idx as i32
+                || (ta.position.type_index < 0 && alt_idx == 0);
+            if matches_alt {
+                let mut filled = ta.clone();
+                filled.position.type_index = i32::from(catch_type_idx);
+                filled.position.offset = startpc as i32;
+                filled.position.exception_index = -1;
+                to_push.push(filled);
+            }
+        }
+        if !to_push.is_empty() {
+            self.code_mut().code_type_annotations.extend(to_push);
+        }
     }
 
     fn register_catch(

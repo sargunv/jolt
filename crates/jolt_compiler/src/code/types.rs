@@ -37,6 +37,23 @@ use crate::util::NameId;
 /// Hard recursion bound guarding against pathological F-bounded types or cyclic hierarchies.
 const MAX_RECURSION_DEPTH: usize = 64;
 
+/// Maximum array dimensions handled iteratively (JVM permits up to 255).
+const MAX_ARRAY_PEEL: usize = 1024;
+
+/// Iteratively peel `TypeKind::Array` layers so 255-dimensional JVM arrays never trip
+/// `MAX_RECURSION_DEPTH`.
+fn peel_array(ctx: &CompilerContext<'_>, mut ty: TypeId) -> (TypeId, usize) {
+    let mut dims = 0usize;
+    while let TypeKind::Array { elemtype } = ctx.types[ty].kind {
+        if dims >= MAX_ARRAY_PEEL {
+            break;
+        }
+        ty = elemtype;
+        dims += 1;
+    }
+    (ty, dims)
+}
+
 // ============================================================================
 // Internal helper utilities
 // ============================================================================
@@ -706,17 +723,8 @@ pub(crate) fn elemtype_or_type(ctx: &CompilerContext<'_>, ty: TypeId) -> TypeId 
 }
 
 /// The number of dimensions of an array type (`Types.dimensions`).
-pub(crate) fn dimensions(ctx: &CompilerContext<'_>, mut ty: TypeId) -> usize {
-    let mut dims = 0;
-    while ctx.types[ty].tag == TypeTag::Array && dims < MAX_RECURSION_DEPTH {
-        dims += 1;
-        if let Some(elem) = elemtype(ctx, ty) {
-            ty = elem;
-        } else {
-            break;
-        }
-    }
-    dims
+pub(crate) fn dimensions(ctx: &CompilerContext<'_>, ty: TypeId) -> usize {
+    peel_array(ctx, ty).1
 }
 
 /// Construct an `ArrayType` with component type `elem` (`Types.makeArrayType`).
@@ -729,10 +737,11 @@ pub(crate) fn is_erroneous(ctx: &CompilerContext<'_>, ty: TypeId) -> bool {
     is_erroneous_rec(ctx, ty, 0)
 }
 
-fn is_erroneous_rec(ctx: &CompilerContext<'_>, ty: TypeId, depth: usize) -> bool {
+fn is_erroneous_rec(ctx: &CompilerContext<'_>, mut ty: TypeId, depth: usize) -> bool {
     if depth >= MAX_RECURSION_DEPTH {
         return false;
     }
+    (ty, _) = peel_array(ctx, ty);
     match &ctx.types[ty].kind {
         TypeKind::Error { .. } => true,
         TypeKind::Class(c) => {
@@ -774,10 +783,11 @@ pub(crate) fn is_reifiable(ctx: &CompilerContext<'_>, ty: TypeId) -> bool {
     is_reifiable_rec(ctx, ty, 0)
 }
 
-fn is_reifiable_rec(ctx: &CompilerContext<'_>, ty: TypeId, depth: usize) -> bool {
+fn is_reifiable_rec(ctx: &CompilerContext<'_>, mut ty: TypeId, depth: usize) -> bool {
     if depth >= MAX_RECURSION_DEPTH {
         return false;
     }
+    (ty, _) = peel_array(ctx, ty);
     match &ctx.types[ty].kind {
         TypeKind::Class(_) => {
             if is_compound(ctx, ty) {
@@ -1933,15 +1943,17 @@ fn subst_rec(
             ctx.types[new_ty].metadata = meta;
             new_ty
         }
-        TypeKind::Array { elemtype } => {
-            let e1 = subst_rec(ctx, elemtype, from, to, depth + 1);
-            if e1 == elemtype {
+        TypeKind::Array { .. } => {
+            let (base, dims) = peel_array(ctx, ty);
+            let e1 = subst_rec(ctx, base, from, to, depth + 1);
+            if e1 == base {
                 ty
             } else {
-                let meta = ctx.types[ty].metadata.clone();
-                let new_ty = make_array_type(ctx, e1);
-                ctx.types[new_ty].metadata = meta;
-                new_ty
+                let mut cur = e1;
+                for _ in 0..dims {
+                    cur = make_array_type(ctx, cur);
+                }
+                cur
             }
         }
         TypeKind::Method(m) => {
@@ -2240,12 +2252,17 @@ fn erasure_rec(ctx: &mut CompilerContext<'_>, ty: TypeId, recurse: bool, depth: 
                 erased
             }
         }
-        TypeKind::Array { elemtype } => {
-            let e1 = erasure_rec(ctx, elemtype, recurse, depth + 1);
-            if e1 == elemtype {
+        TypeKind::Array { .. } => {
+            let (base, dims) = peel_array(ctx, ty);
+            let e1 = erasure_rec(ctx, base, recurse, depth + 1);
+            if e1 == base {
                 ty
             } else {
-                make_array_type(ctx, e1)
+                let mut cur = e1;
+                for _ in 0..dims {
+                    cur = make_array_type(ctx, cur);
+                }
+                cur
             }
         }
         TypeKind::Method(m) => {
@@ -2327,7 +2344,12 @@ fn member_type_rec(
             if ub == site {
                 ctx.syms[sym].ty
             } else {
-                member_type_rec(ctx, ub, sym, depth + 1)
+                let cap_ub = if ctx.types[ub].tag == TypeTag::Class {
+                    capture(ctx, ub)
+                } else {
+                    ub
+                };
+                member_type_rec(ctx, cap_ub, sym, depth + 1)
             }
         }
         TypeKind::Array { .. } => {
@@ -2577,16 +2599,28 @@ fn is_same_type_rec(ctx: &mut CompilerContext<'_>, t: TypeId, s: TypeId, depth: 
             let s_args = type_args(ctx, s);
             contains_type_equivalents_rec(ctx, &t_args, &s_args, depth + 1)
         }
-        TypeKind::Array { elemtype: te } => {
+        TypeKind::Array { elemtype: mut te } => {
             if is_partial(ctx, s) {
                 return is_same_type_rec(ctx, s, t, depth + 1);
             }
             if s_tag != TypeTag::Array {
                 return false;
             }
-            let Some(se) = elemtype(ctx, s) else {
+            let Some(mut se) = elemtype(ctx, s) else {
                 return false;
             };
+            let mut peeled = 0usize;
+            while ctx.types[te].tag == TypeTag::Array
+                && ctx.types[se].tag == TypeTag::Array
+                && peeled < MAX_ARRAY_PEEL
+            {
+                let (Some(nte), Some(nse)) = (elemtype(ctx, te), elemtype(ctx, se)) else {
+                    break;
+                };
+                te = nte;
+                se = nse;
+                peeled += 1;
+            }
             if is_primitive(ctx, te) || is_primitive(ctx, se) {
                 return is_primitive(ctx, te)
                     && is_primitive(ctx, se)
@@ -2994,11 +3028,23 @@ fn is_subtype_internal(
             let s_encl = enclosing_type(ctx, s);
             is_subtype_internal(ctx, sup_encl, s_encl, false, cache, depth + 1)
         }
-        TypeKind::Array { elemtype: te } => {
+        TypeKind::Array { elemtype: mut te } => {
             if s_tag == TypeTag::Array {
-                let Some(se) = elemtype(ctx, s) else {
+                let Some(mut se) = elemtype(ctx, s) else {
                     return false;
                 };
+                let mut peeled = 0usize;
+                while ctx.types[te].tag == TypeTag::Array
+                    && ctx.types[se].tag == TypeTag::Array
+                    && peeled < MAX_ARRAY_PEEL
+                {
+                    let (Some(nte), Some(nse)) = (elemtype(ctx, te), elemtype(ctx, se)) else {
+                        break;
+                    };
+                    te = nte;
+                    se = nse;
+                    peeled += 1;
+                }
                 if is_primitive(ctx, te) || is_primitive(ctx, se) {
                     is_primitive(ctx, te)
                         && is_primitive(ctx, se)
@@ -3148,12 +3194,24 @@ fn is_subtype_unchecked_internal(
         return false;
     }
     if ctx.types[t].tag == TypeTag::Array && ctx.types[s].tag == TypeTag::Array {
-        let Some(te) = elemtype(ctx, t) else {
+        let Some(mut te) = elemtype(ctx, t) else {
             return false;
         };
-        let Some(se) = elemtype(ctx, s) else {
+        let Some(mut se) = elemtype(ctx, s) else {
             return false;
         };
+        let mut peeled = 0usize;
+        while ctx.types[te].tag == TypeTag::Array
+            && ctx.types[se].tag == TypeTag::Array
+            && peeled < MAX_ARRAY_PEEL
+        {
+            let (Some(nte), Some(nse)) = (elemtype(ctx, te), elemtype(ctx, se)) else {
+                break;
+            };
+            te = nte;
+            se = nse;
+            peeled += 1;
+        }
         if is_primitive(ctx, te) || is_primitive(ctx, se) {
             is_primitive(ctx, te) && is_primitive(ctx, se) && ctx.types[te].tag == ctx.types[se].tag
         } else {
@@ -3451,13 +3509,26 @@ fn is_castable_visit(
             }
             TypeTag::Class => is_subtype(ctx, t, s),
             TypeTag::Array => {
-                let Some(se) = elemtype(ctx, s) else {
+                let Some(mut se) = elemtype(ctx, s) else {
                     return false;
                 };
-                if is_primitive(ctx, te) || is_primitive(ctx, se) {
-                    ctx.types[te].tag == ctx.types[se].tag
+                let mut te_cur = te;
+                let mut peeled = 0usize;
+                while ctx.types[te_cur].tag == TypeTag::Array
+                    && ctx.types[se].tag == TypeTag::Array
+                    && peeled < MAX_ARRAY_PEEL
+                {
+                    let (Some(nte), Some(nse)) = (elemtype(ctx, te_cur), elemtype(ctx, se)) else {
+                        break;
+                    };
+                    te_cur = nte;
+                    se = nse;
+                    peeled += 1;
+                }
+                if is_primitive(ctx, te_cur) || is_primitive(ctx, se) {
+                    ctx.types[te_cur].tag == ctx.types[se].tag
                 } else {
-                    is_castable_rec(ctx, te, se, warn, depth + 1)
+                    is_castable_rec(ctx, te_cur, se, warn, depth + 1)
                 }
             }
             _ => false,
@@ -6069,6 +6140,7 @@ fn find_descriptor_info(
 ) -> Option<FunctionDescriptorInfo> {
     let o_flags = flags_complete(ctx, origin);
     let origin_ty = ctx.syms[origin].ty;
+    let mut check_ty = origin_ty;
     if (o_flags & flags::COMPOUND) != 0 {
         // Intersection functional interface (JLS §9.8 / javac Attr.targetChecker):
         // supertype must be Object (or absent), and every interface component must be a
@@ -6083,6 +6155,7 @@ fn find_descriptor_info(
         if intfs.is_empty() {
             return None;
         }
+        let mut unspec_comps = Vec::with_capacity(intfs.len());
         for intf in intfs {
             let isym = ctx.types[intf].tsym?;
             let iflags = flags_complete(ctx, isym);
@@ -6092,7 +6165,12 @@ fn find_descriptor_info(
             {
                 return None;
             }
+            unspec_comps.push(ctx.syms[isym].ty);
         }
+        // JLS §9.8 / OpenJDK `Types.findDescriptorInternal`: functional-interface abstract method
+        // compatibility for an intersection `G<String> & S` is checked on the unspecialized
+        // intersection `G<T> & S` so an unrelated specialization cannot merge distinct signatures.
+        check_ty = make_intersection_type(ctx, unspec_comps);
     } else if (o_flags & flags::INTERFACE) == 0
         || (o_flags & flags::ANNOTATION) != 0
         || (o_flags & flags::SEALED) != 0
@@ -6100,7 +6178,7 @@ fn find_descriptor_info(
         return None;
     }
     let mut abstracts: Vec<SymId> = Vec::new();
-    for sym in members_closure_symbols(ctx, origin_ty, false) {
+    for sym in members_closure_symbols(ctx, check_ty, false) {
         let sf = flags_complete(ctx, sym);
         if ctx.syms[sym].kind != Kind::Mth
             || (sf & (flags::ABSTRACT | flags::DEFAULT)) != flags::ABSTRACT
@@ -6108,18 +6186,18 @@ fn find_descriptor_info(
         {
             continue;
         }
-        let cands = interface_candidates(ctx, origin_ty, sym);
+        let cands = interface_candidates(ctx, check_ty, sym);
         if let Some(&first_cand) = cands.first()
             && (flags_complete(ctx, first_cand) & flags::DEFAULT) != 0
         {
             continue;
         }
-        let mtype = member_type(ctx, origin_ty, sym);
+        let mtype = member_type(ctx, check_ty, sym);
         if abstracts.is_empty() {
             abstracts.push(sym);
         } else {
             let first = abstracts[0];
-            let first_mt = member_type(ctx, origin_ty, first);
+            let first_mt = member_type(ctx, check_ty, first);
             if ctx.syms[sym].name == ctx.syms[first].name
                 && override_equivalent(ctx, mtype, first_mt)
             {
@@ -6131,7 +6209,7 @@ fn find_descriptor_info(
                     if !owner_sub {
                         return false;
                     }
-                    let abs_mt = member_type(ctx, origin_ty, msym);
+                    let abs_mt = member_type(ctx, check_ty, msym);
                     is_subsignature(ctx, abs_mt, mtype)
                 });
                 if !already_subsumed {

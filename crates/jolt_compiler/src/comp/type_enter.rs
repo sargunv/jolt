@@ -114,6 +114,10 @@ pub(crate) fn complete_class(ctx: &mut CompilerContext<'_>, sym: SymId) {
         return;
     }
 
+    // Refresh inherited static type imports now that `hierarchy_phase` has populated supertypes
+    // (so `<T extends InheritedStaticImport>` in `header_phase` sees inherited member types).
+    refresh_static_type_imports_for_unit(ctx, toplevel);
+
     // Phase 3: HeaderPhase
     header_phase(ctx, sym, env);
 
@@ -226,7 +230,13 @@ pub(crate) fn refresh_class_imports(ctx: &mut CompilerContext<'_>, roots: &[Tree
                         };
                         let Some(mscope) = members else { continue };
                         for s in ctx.scopes.local_symbols(mscope) {
-                            if ctx.syms[s].is_static() && is_import_accessible(ctx, s, packge) {
+                            let uninherited_intf_mth = ssym != target
+                                && ctx.syms[ssym].is_interface()
+                                && ctx.syms[s].kind == Kind::Mth;
+                            if !uninherited_intf_mth
+                                && ctx.syms[s].is_static()
+                                && is_import_accessible(ctx, s, packge)
+                            {
                                 let sname = ctx.syms[s].name;
                                 for &sub in &sub_scopes {
                                     ctx.scopes.enter_if_absent(sub, sname, s);
@@ -266,6 +276,69 @@ pub(crate) fn refresh_class_imports(ctx: &mut CompilerContext<'_>, roots: &[Tree
             }
         }
         ctx.log.use_source(prev);
+    }
+}
+
+fn refresh_static_type_imports_for_unit(ctx: &mut CompilerContext<'_>, unit: TreeId) {
+    let (defs, packge, modle, named_scope) = match &ctx.trees[unit].kind {
+        TreeKind::CompilationUnit {
+            defs,
+            packge,
+            modle,
+            named_import_scope,
+            ..
+        } => (
+            defs.clone(),
+            packge.unwrap_or(ctx.symtab.unnamed_package),
+            modle.unwrap_or(ctx.current_module),
+            *named_import_scope,
+        ),
+        _ => return,
+    };
+    let Some(named_scope) = named_scope else {
+        return;
+    };
+    for &def in &defs {
+        let TreeKind::Import {
+            qualid,
+            static_import: true,
+            is_module: false,
+        } = ctx.trees[def].kind
+        else {
+            continue;
+        };
+        let TreeKind::Select { selected, name, .. } = ctx.trees[qualid].kind else {
+            continue;
+        };
+        if name == ctx.names.asterisk {
+            continue;
+        }
+        let Some(target) = resolve_import_qualifier(ctx, selected, modle) else {
+            continue;
+        };
+        if ctx.syms[target].kind != Kind::Typ {
+            continue;
+        }
+        let target_ty = ctx.syms[target].ty;
+        let closure = types::closure(ctx, target_ty);
+        for sup_ty in closure {
+            let Some(ssym) = ctx.types[sup_ty].tsym else {
+                continue;
+            };
+            let members = match &ctx.syms[ssym].detail {
+                SymKind::Class(c) => c.members_field,
+                _ => None,
+            };
+            let Some(mscope) = members else { continue };
+            for s in ctx.scopes.get_symbols_by_name(mscope, name) {
+                if ctx.syms[s].kind == Kind::Typ
+                    && ctx.syms[s].is_static()
+                    && is_import_accessible(ctx, s, packge)
+                {
+                    enter_in_named_scope(ctx, named_scope, target, name, s);
+                }
+            }
+        }
     }
 }
 
@@ -333,25 +406,32 @@ fn resolve_imports(ctx: &mut CompilerContext<'_>, unit: TreeId, env: EnvId) {
     }
     IMPORT_ORDER.with(|v| v.borrow_mut().push(unit));
 
-    let (defs, packge, modle, named_scope, star_scope) = match &ctx.trees[unit].kind {
-        TreeKind::CompilationUnit {
-            defs,
-            packge,
-            modle,
-            named_import_scope,
-            star_import_scope,
-            ..
-        } => (
-            defs.clone(),
-            packge.unwrap_or(ctx.symtab.unnamed_package),
-            modle.unwrap_or(ctx.current_module),
-            *named_import_scope,
-            *star_import_scope,
-        ),
-        _ => return,
-    };
+    let (defs, packge, modle, toplevel_scope, named_scope, star_scope, module_scope) =
+        match &ctx.trees[unit].kind {
+            TreeKind::CompilationUnit {
+                defs,
+                packge,
+                modle,
+                toplevel_scope,
+                named_import_scope,
+                star_import_scope,
+                module_import_scope,
+                ..
+            } => (
+                defs.clone(),
+                packge.unwrap_or(ctx.symtab.unnamed_package),
+                modle.unwrap_or(ctx.current_module),
+                *toplevel_scope,
+                *named_import_scope,
+                *star_import_scope,
+                *module_import_scope,
+            ),
+            _ => return,
+        };
 
-    let (Some(named_scope), Some(star_scope)) = (named_scope, star_scope) else {
+    let (Some(named_scope), Some(star_scope), Some(module_scope)) =
+        (named_scope, star_scope, module_scope)
+    else {
         return;
     };
 
@@ -384,11 +464,45 @@ fn resolve_imports(ctx: &mut CompilerContext<'_>, unit: TreeId, env: EnvId) {
             ctx.names.java_base,
             ctx.trees[unit].pos,
             modle,
-            star_scope,
+            module_scope,
         );
     }
 
-    // 3. Process package annotations & module annotations.
+    // 3. Process explicit import declarations in source order before evaluating
+    //    module/package annotations so `@Tag` and static imports on `module-info.java` /
+    //    `package-info.java` are in scope (`TypeEnter.ImportsPhase`).
+    let mut imported_named_types: hashbrown::HashMap<NameId, (SymId, bool)> =
+        hashbrown::HashMap::new();
+    for &def in &defs {
+        let TreeKind::Import {
+            qualid,
+            static_import,
+            is_module,
+        } = ctx.trees[def].kind
+        else {
+            continue;
+        };
+        let pos = ctx.trees[def].pos;
+        if is_module {
+            let mod_name = tree_info::full_name(&ctx.trees, qualid, &mut ctx.names);
+            import_module_by_name(ctx, mod_name, pos, modle, module_scope);
+        } else {
+            do_import(
+                ctx,
+                pos,
+                qualid,
+                static_import,
+                modle,
+                packge,
+                toplevel_scope,
+                named_scope,
+                star_scope,
+                &mut imported_named_types,
+            );
+        }
+    }
+
+    // 4. Process package annotations & module annotations.
     let mut has_module_decl = false;
     for &def in &defs {
         match &ctx.trees[def].kind {
@@ -432,36 +546,6 @@ fn resolve_imports(ctx: &mut CompilerContext<'_>, unit: TreeId, env: EnvId) {
                 }
             }
             _ => {}
-        }
-    }
-
-    // 4. Process explicit import declarations in source order.
-    let mut imported_named_types: hashbrown::HashMap<NameId, SymId> = hashbrown::HashMap::new();
-    for &def in &defs {
-        let TreeKind::Import {
-            qualid,
-            static_import,
-            is_module,
-        } = ctx.trees[def].kind
-        else {
-            continue;
-        };
-        let pos = ctx.trees[def].pos;
-        if is_module {
-            let mod_name = tree_info::full_name(&ctx.trees, qualid, &mut ctx.names);
-            import_module_by_name(ctx, mod_name, pos, modle, star_scope);
-        } else {
-            do_import(
-                ctx,
-                pos,
-                qualid,
-                static_import,
-                modle,
-                packge,
-                named_scope,
-                star_scope,
-                &mut imported_named_types,
-            );
         }
     }
 }
@@ -592,9 +676,10 @@ fn do_import(
     static_import: bool,
     modle: SymId,
     packge: SymId,
+    toplevel_scope: Option<ScopeId>,
     named_scope: ScopeId,
     star_scope: ScopeId,
-    imported_named_types: &mut hashbrown::HashMap<NameId, SymId>,
+    imported_named_types: &mut hashbrown::HashMap<NameId, (SymId, bool)>,
 ) {
     let TreeKind::Select { selected, name, .. } = ctx.trees[qualid].kind else {
         // Single-identifier import (invalid unless erroneous).
@@ -664,7 +749,27 @@ fn do_import(
             return;
         }
         let report_missing = (ctx.syms[target].flags & flags::FROM_SOURCE) == 0;
-        import_named_static(ctx, pos, target, name, packge, named_scope, report_missing);
+        let imported_typ =
+            import_named_static(ctx, pos, target, name, packge, named_scope, report_missing);
+        if let Some(csym) = imported_typ {
+            // JLS §7.5.3: two single-static-import declarations for different types with the
+            // same simple name are allowed until referenced (ambiguity at use site). Only a
+            // conflict with a non-static single-type-import is an error at the import site.
+            if let Some(&(prev, prev_was_static)) = imported_named_types.get(&name)
+                && prev != csym
+                && !prev_was_static
+            {
+                let nstr = ctx.names.as_str(name).to_owned();
+                ctx.log.error(
+                    pos,
+                    "compiler.err.already.defined.single.import",
+                    vec![nstr.clone()],
+                    format!("a type with the same simple name {nstr} is already defined by import"),
+                );
+                return;
+            }
+            imported_named_types.entry(name).or_insert((csym, true));
+        }
     } else {
         // Single-type import (`import pkg.Foo;` or `import pkg.Outer.Inner;`).
         let Some(csym) = resolve_import_type(ctx, qualid, modle) else {
@@ -694,19 +799,40 @@ fn do_import(
             return;
         };
         if ctx.syms[csym].kind == Kind::Typ {
-            if let Some(&prev) = imported_named_types.get(&name)
-                && prev != csym
+            if let Some(tls) = toplevel_scope
+                && ctx
+                    .scopes
+                    .get_symbols_by_name(tls, name)
+                    .into_iter()
+                    .any(|s| ctx.syms[s].kind == Kind::Typ && s != csym)
             {
                 let nstr = ctx.names.as_str(name).to_owned();
                 ctx.log.error(
                     pos,
-                    "compiler.err.already.defined.single.import",
+                    "compiler.err.already.defined.this.unit",
+                    vec![nstr.clone()],
+                    format!("{nstr} is already defined in this compilation unit"),
+                );
+                return;
+            }
+            if let Some(&(prev, prev_was_static)) = imported_named_types.get(&name)
+                && prev != csym
+            {
+                let nstr = ctx.names.as_str(name).to_owned();
+                let key = if prev_was_static {
+                    "compiler.err.already.defined.static.single.import"
+                } else {
+                    "compiler.err.already.defined.single.import"
+                };
+                ctx.log.error(
+                    pos,
+                    key,
                     vec![nstr.clone()],
                     format!("a type with the same simple name {nstr} is already defined by the single-type-import"),
                 );
                 return;
             }
-            imported_named_types.insert(name, csym);
+            imported_named_types.insert(name, (csym, false));
             enter_in_named_scope(ctx, named_scope, packge, name, csym);
         }
     }
@@ -775,7 +901,12 @@ fn import_static_all(
         };
         let Some(mscope) = members else { continue };
         for s in ctx.scopes.local_symbols(mscope) {
-            if ctx.syms[s].is_static() && is_import_accessible(ctx, s, packge) {
+            let uninherited_intf_mth =
+                ssym != target && ctx.syms[ssym].is_interface() && ctx.syms[s].kind == Kind::Mth;
+            if !uninherited_intf_mth
+                && ctx.syms[s].is_static()
+                && is_import_accessible(ctx, s, packge)
+            {
                 let sname = ctx.syms[s].name;
                 ctx.scopes.enter_if_absent(filtered, sname, s);
             }
@@ -792,7 +923,7 @@ fn import_named_static(
     packge: SymId,
     named_scope: ScopeId,
     report_missing: bool,
-) {
+) -> Option<SymId> {
     // During `ImportsPhase` (`!report_missing`), do NOT force-complete uncompleted `FROM_SOURCE`
     // targets (e.g. `ImmutableList` importing `RegularImmutableList.EMPTY`), because doing so
     // would complete the subclass before the importer's own `hierarchy_phase` sets its supertypes!
@@ -803,6 +934,7 @@ fn import_named_static(
         && (ctx.syms[target].flags & flags::FROM_SOURCE) != 0
         && !ctx.type_enter_done.contains(&target)
     {
+        let mut found_typ = None;
         if let SymKind::Class(c) = &ctx.syms[target].detail
             && let Some(mscope) = c.members_field
         {
@@ -812,16 +944,18 @@ fn import_named_static(
                     && is_import_accessible(ctx, s, packge)
                 {
                     enter_in_named_scope(ctx, named_scope, target, name, s);
+                    found_typ = Some(s);
                 }
             }
         }
-        return;
+        return found_typ;
     }
 
     ctx.complete(target);
     let target_ty = ctx.syms[target].ty;
     let closure = types::closure(ctx, target_ty);
     let mut found_any = false;
+    let mut found_typ = None;
     for sup_ty in closure {
         let Some(ssym) = ctx.types[sup_ty].tsym else {
             continue;
@@ -833,9 +967,17 @@ fn import_named_static(
         };
         let Some(mscope) = members else { continue };
         for s in ctx.scopes.get_symbols_by_name(mscope, name) {
-            if ctx.syms[s].is_static() && is_import_accessible(ctx, s, packge) {
+            let uninherited_intf_mth =
+                ssym != target && ctx.syms[ssym].is_interface() && ctx.syms[s].kind == Kind::Mth;
+            if !uninherited_intf_mth
+                && ctx.syms[s].is_static()
+                && is_import_accessible(ctx, s, packge)
+            {
                 enter_in_named_scope(ctx, named_scope, target, name, s);
                 found_any = true;
+                if ctx.syms[s].kind == Kind::Typ {
+                    found_typ = Some(s);
+                }
             }
         }
     }
@@ -848,6 +990,7 @@ fn import_named_static(
             format!("cannot find static symbol {nstr}"),
         );
     }
+    found_typ
 }
 
 fn enter_in_named_scope(
@@ -989,6 +1132,30 @@ fn resolve_package(ctx: &mut CompilerContext<'_>, fullname: NameId, modle: SymId
     None
 }
 
+fn matches_canonical_parts(ctx: &CompilerContext<'_>, csym: SymId, parts: &[NameId]) -> bool {
+    let Some(&last) = parts.last() else {
+        return false;
+    };
+    if ctx.syms[csym].name != last {
+        return false;
+    }
+    let mut cur = csym;
+    for &seg in parts.iter().rev().skip(1) {
+        let Some(owner) = ctx.syms[cur].owner else {
+            break;
+        };
+        if ctx.syms[owner].kind == Kind::Typ {
+            if ctx.syms[owner].name != seg {
+                return false;
+            }
+            cur = owner;
+        } else {
+            break;
+        }
+    }
+    true
+}
+
 fn resolve_parts_as_class(
     ctx: &mut CompilerContext<'_>,
     parts: &[NameId],
@@ -998,6 +1165,20 @@ fn resolve_parts_as_class(
 
     // Try every split `parts[..split]` (package) + `parts[split..]` (Outer$Inner$...).
     for split in (0..parts.len()).rev() {
+        // If any prefix of the package part is shadowed by a source class (e.g. `package java;
+        // class util {}` shadowing `java.util`), `parts[..split]` cannot be treated as a package.
+        let mut prefix_shadowed = false;
+        for k in 1..=split {
+            let prefix_name = join_parts(ctx, &parts[..k], '.');
+            if ctx.compiled.contains_key(&prefix_name) {
+                prefix_shadowed = true;
+                break;
+            }
+        }
+        if prefix_shadowed {
+            continue;
+        }
+
         let pkg_name = join_parts(ctx, &parts[..split], '.');
         let class_part = join_parts(ctx, &parts[split..], '$');
         let flatname = if pkg_name == ctx.names.empty {
@@ -1007,7 +1188,9 @@ fn resolve_parts_as_class(
         };
 
         // 1. Check source-compiled classes first.
-        if let Some(&csym) = ctx.compiled.get(&flatname) {
+        if let Some(&csym) = ctx.compiled.get(&flatname)
+            && matches_canonical_parts(ctx, csym, parts)
+        {
             return Some(csym);
         }
 
@@ -1029,6 +1212,7 @@ fn resolve_parts_as_class(
             ctx.complete(csym);
             if (ctx.syms[csym].flags & (flags::CLASS_SEEN | flags::SOURCE_SEEN | flags::EXISTS))
                 != 0
+                && matches_canonical_parts(ctx, csym, parts)
             {
                 return Some(csym);
             }
@@ -1042,6 +1226,7 @@ fn resolve_parts_as_class(
                 ctx.complete(csym);
                 if (ctx.syms[csym].flags & (flags::CLASS_SEEN | flags::SOURCE_SEEN | flags::EXISTS))
                     != 0
+                    && matches_canonical_parts(ctx, csym, parts)
                 {
                     return Some(csym);
                 }
@@ -1050,7 +1235,9 @@ fn resolve_parts_as_class(
 
         // 4. Try loading binary class from classpath by flatname (visibility-checked).
         let flat_str = ctx.names.as_str(flatname).to_owned();
-        if let Some(csym) = class_reader::load_class_by_flatname(ctx, &flat_str) {
+        if let Some(csym) = class_reader::load_class_by_flatname(ctx, &flat_str)
+            && matches_canonical_parts(ctx, csym, parts)
+        {
             return Some(csym);
         }
     }
@@ -1151,17 +1338,40 @@ fn attrib_super_types(
                 ext
             };
             let st = attr::attrib_type(ctx, target, b_env);
-            let st = check::check_class_type_no_bounds(ctx, ctx.trees[ext].pos, st, !strip_args);
+            let mut st =
+                check::check_class_type_no_bounds(ctx, ctx.trees[ext].pos, st, !strip_args);
             if !strip_args
-                && ctx.types[st].tsym == ctx.types[ctx.symtab.record_type].tsym
-                && ctx.types[ctx.symtab.record_type].tsym.is_some()
+                && ctx.types[st].tag == TypeTag::Class
+                && let Some(ssym) = ctx.types[st].tsym
             {
-                ctx.log.error(
-                    pos,
-                    "compiler.err.invalid.supertype.record",
-                    Vec::new(),
-                    "classes cannot directly extend java.lang.Record".to_owned(),
-                );
+                ctx.complete(ssym);
+                let sflags = ctx.syms[ssym].flags;
+                if (sflags & flags::INTERFACE) != 0 && (cflags & flags::INTERFACE) == 0 {
+                    ctx.log.error(
+                        ctx.trees[ext].pos,
+                        "compiler.err.no.intf.expected.here",
+                        Vec::new(),
+                        "no interface expected here".to_owned(),
+                    );
+                    st = ctx.symtab.err_type;
+                } else if (sflags & flags::FINAL) != 0 && (cflags & flags::ENUM) == 0 {
+                    let sname = check::sym_display_name(ctx, ssym);
+                    ctx.log.error(
+                        ctx.trees[ext].pos,
+                        "compiler.err.cant.inherit.from.final",
+                        vec![sname.clone()],
+                        format!("cannot inherit from final {sname}"),
+                    );
+                } else if ctx.types[st].tsym == ctx.types[ctx.symtab.record_type].tsym
+                    && ctx.types[ctx.symtab.record_type].tsym.is_some()
+                {
+                    ctx.log.error(
+                        pos,
+                        "compiler.err.invalid.supertype.record",
+                        Vec::new(),
+                        "classes cannot directly extend java.lang.Record".to_owned(),
+                    );
+                }
             }
             st
         }
@@ -1223,7 +1433,22 @@ fn attrib_super_types(
                 {
                     ctx.complete(isym);
                 }
-                check::check_class_type_no_bounds(ctx, ctx.trees[iface].pos, it, !strip_args)
+                let mut it =
+                    check::check_class_type_no_bounds(ctx, ctx.trees[iface].pos, it, !strip_args);
+                if !strip_args
+                    && ctx.types[it].tag == TypeTag::Class
+                    && let Some(isym) = ctx.types[it].tsym
+                    && (ctx.syms[isym].flags & flags::INTERFACE) == 0
+                {
+                    ctx.log.error(
+                        ctx.trees[iface].pos,
+                        "compiler.err.intf.expected.here",
+                        Vec::new(),
+                        "interface expected here".to_owned(),
+                    );
+                    it = ctx.symtab.err_type;
+                }
+                it
             };
             if ctx.types[it].tag == TypeTag::Class {
                 ifaces.push(it);
@@ -1586,12 +1811,40 @@ fn fill_permits(ctx: &mut CompilerContext<'_>, sym: SymId, tree: TreeId, b_env: 
         _ => Vec::new(),
     };
     if !permitting.is_empty() {
+        // Use `b_env`'s scope (excluding `sym`'s own member scope, JLS §8.1.6), while
+        // setting `encl_class = tree` so qualified references to `sym`'s own `private`
+        // nested classes (e.g. `permits Parent.C`) pass access checks.
+        let permits_info = ctx.envs[b_env].info.clone();
+        let permits_env = ctx.envs.dup(b_env, tree, permits_info);
+        ctx.envs[permits_env].encl_class = tree;
         let mut permitted_syms = Vec::with_capacity(permitting.len());
         for perm_tree in permitting {
-            let pty = attr::attrib_type(ctx, perm_tree, b_env);
+            let attr_env = if matches!(ctx.trees[perm_tree].kind, TreeKind::Ident { .. }) {
+                b_env
+            } else {
+                permits_env
+            };
+            let pty = attr::attrib_type(ctx, perm_tree, attr_env);
             if let Some(psym) = ctx.types[pty].tsym
                 && ctx.syms[psym].kind == Kind::Typ
             {
+                let written_name = match ctx.trees[perm_tree].kind {
+                    TreeKind::Ident { name, .. } | TreeKind::Select { name, .. } => Some(name),
+                    _ => None,
+                };
+                if let Some(wname) = written_name
+                    && ctx.syms[psym].name != wname
+                {
+                    let w_str = ctx.names.as_str(wname).to_owned();
+                    ctx.log.error(
+                        ctx.trees[perm_tree].pos,
+                        "compiler.err.cant.resolve",
+                        vec![w_str.clone()],
+                        format!("cannot find symbol: class {w_str}"),
+                    );
+                    permitted_syms.push(ctx.symtab.err_symbol);
+                    continue;
+                }
                 permitted_syms.push(psym);
             } else if types::is_erroneous(ctx, pty) {
                 permitted_syms.push(ctx.symtab.err_symbol);
@@ -1851,6 +2104,7 @@ fn build_default_constructor(
 
     // Anonymous class constructor mirrors the chosen superclass constructor if available.
     let mut param_trees = Vec::new();
+    let mut thrown_trees = Vec::new();
     let mut super_arg_names = Vec::new();
     let mut encl_param_name: Option<NameId> = None;
 
@@ -1859,6 +2113,7 @@ fn build_default_constructor(
         && let TreeKind::NewClass {
             encl,
             constructor: Some(super_ctor),
+            constructor_type,
             ..
         } = ctx.trees[ctx.envs[next_env].tree].kind
     {
@@ -1898,6 +2153,18 @@ fn build_default_constructor(
             };
             param_trees.push(make_synthetic_param(ctx, pos, pflags, pname, arg_ty));
         }
+        let thrown_mty = constructor_type
+            .filter(|&t| matches!(ctx.types[t].tag, TypeTag::Method | TypeTag::ForAll))
+            .unwrap_or(mty);
+        for thrown_ty in types::thrown_types(ctx, thrown_mty) {
+            let erased_thrown = types::erasure(ctx, thrown_ty);
+            let is_unchecked =
+                types::is_subtype(ctx, erased_thrown, ctx.symtab.runtime_exception_type)
+                    || types::is_subtype(ctx, erased_thrown, ctx.symtab.error_type);
+            if !is_unchecked {
+                thrown_trees.push(make_synthetic_type_tree(ctx, pos, erased_thrown));
+            }
+        }
     }
 
     // Build body `{ super(...); }` (empty `{}` for `java.lang.Object`).
@@ -1934,7 +2201,7 @@ fn build_default_constructor(
             typarams: Vec::new(),
             recvparam: None,
             params: param_trees,
-            thrown: Vec::new(),
+            thrown: thrown_trees,
             body: Some(body),
             default_value: None,
             sym: None,
@@ -2353,6 +2620,31 @@ fn lookup_method(
 // Synthetic tree helpers
 // =========================================================================
 
+fn make_qual_ident(ctx: &mut CompilerContext<'_>, pos: Pos, sym: SymId, ty: TypeId) -> TreeId {
+    ctx.make.at(pos);
+    let name = ctx.syms[sym].name;
+    if let Some(owner) = ctx.syms[sym].owner
+        && owner != ctx.symtab.root_package
+        && owner != ctx.symtab.unnamed_package
+        && ctx.syms[owner].name != ctx.names.empty
+        && matches!(ctx.syms[owner].kind, Kind::Pck | Kind::Typ)
+    {
+        let owner_ty = ctx.syms[owner].ty;
+        let qual = make_qual_ident(ctx, pos, owner, owner_ty);
+        ctx.make.at(pos);
+        return ctx.make.make_typed(
+            &mut ctx.trees,
+            ty,
+            TreeKind::Select {
+                selected: qual,
+                name,
+                sym: Some(sym),
+            },
+        );
+    }
+    ctx.make.ident_sym(&mut ctx.trees, name, sym, ty)
+}
+
 fn make_synthetic_type_tree(ctx: &mut CompilerContext<'_>, pos: Pos, ty: TypeId) -> TreeId {
     ctx.make.at(pos);
     let tag = ctx.types[ty].tag;
@@ -2372,8 +2664,7 @@ fn make_synthetic_type_tree(ctx: &mut CompilerContext<'_>, pos: Pos, ty: TypeId)
         );
     }
     if let Some(tsym) = ctx.types[ty].tsym {
-        let name = ctx.syms[tsym].name;
-        return ctx.make.ident_sym(&mut ctx.trees, name, tsym, ty);
+        return make_qual_ident(ctx, pos, tsym, ty);
     }
     let err = ctx.names.error;
     ctx.make.make_typed(

@@ -1139,7 +1139,8 @@ impl TransPatterns {
                 }
             }
             TreeKind::ConstantCaseLabel { expr } if !Self::is_null_case_label(ctx, label) => {
-                if let Some(sym) = tree_info::symbol(&ctx.trees, expr)
+                let inner_expr = tree_info::skip_parens(&ctx.trees, expr);
+                if let Some(sym) = tree_info::symbol(&ctx.trees, inner_expr)
                     && ctx.syms[sym].is_enum()
                     && ctx.syms[sym].kind == Kind::Var
                 {
@@ -1906,6 +1907,96 @@ impl TransPatterns {
         result
     }
 
+    fn contains_continue_for(ctx: &CompilerContext<'_>, switch_tree: TreeId, tree: TreeId) -> bool {
+        match &ctx.trees[tree].kind {
+            TreeKind::Continue { target, .. } => *target == Some(switch_tree),
+            TreeKind::Case { stats, .. } | TreeKind::Block { stats, .. } => stats
+                .iter()
+                .any(|&s| Self::contains_continue_for(ctx, switch_tree, s)),
+            TreeKind::Switch { cases, .. } | TreeKind::SwitchExpression { cases, .. } => cases
+                .iter()
+                .any(|&c| Self::contains_continue_for(ctx, switch_tree, c)),
+            TreeKind::If {
+                thenpart, elsepart, ..
+            } => {
+                Self::contains_continue_for(ctx, switch_tree, *thenpart)
+                    || elsepart.is_some_and(|e| Self::contains_continue_for(ctx, switch_tree, e))
+            }
+            TreeKind::LetExpr { defs, expr } => {
+                defs.iter()
+                    .any(|&d| Self::contains_continue_for(ctx, switch_tree, d))
+                    || Self::contains_continue_for(ctx, switch_tree, *expr)
+            }
+            TreeKind::Try {
+                body,
+                catchers,
+                finalizer,
+                ..
+            } => {
+                Self::contains_continue_for(ctx, switch_tree, *body)
+                    || catchers
+                        .iter()
+                        .any(|&c| Self::contains_continue_for(ctx, switch_tree, c))
+                    || finalizer.is_some_and(|f| Self::contains_continue_for(ctx, switch_tree, f))
+            }
+            TreeKind::Catch { body, .. }
+            | TreeKind::LabeledStatement { body, .. }
+            | TreeKind::Synchronized { body, .. } => {
+                Self::contains_continue_for(ctx, switch_tree, *body)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_unconditional_pattern(
+        ctx: &mut CompilerContext<'_>,
+        sel_ty: TypeId,
+        pat: TreeId,
+    ) -> bool {
+        match ctx.trees[pat].kind.clone() {
+            TreeKind::AnyPattern => true,
+            TreeKind::BindingPattern { var } => {
+                let pty = ctx.trees[var]
+                    .ty
+                    .or(ctx.trees[pat].ty)
+                    .unwrap_or(ctx.symtab.object_type);
+                let es = types::erasure(ctx, sel_ty);
+                let ep = types::erasure(ctx, pty);
+                types::is_subtype(ctx, es, ep)
+            }
+            TreeKind::RecordPattern {
+                deconstructor,
+                nested,
+                ..
+            } => {
+                let rty = ctx.trees[pat]
+                    .ty
+                    .or(ctx.trees[deconstructor].ty)
+                    .unwrap_or(ctx.symtab.object_type);
+                let es = types::erasure(ctx, sel_ty);
+                let er = types::erasure(ctx, rty);
+                if !types::is_subtype(ctx, es, er) {
+                    return false;
+                }
+                let Some(rsym) = ctx.types[er].tsym else {
+                    return false;
+                };
+                let comp_syms: Vec<SymId> = match &ctx.syms[rsym].detail {
+                    SymKind::Class(c) => c.record_components.clone(),
+                    _ => Vec::new(),
+                };
+                if nested.len() != comp_syms.len() {
+                    return false;
+                }
+                nested.into_iter().enumerate().all(|(i, sub)| {
+                    let cty = types::member_type(ctx, sel_ty, comp_syms[i]);
+                    Self::is_unconditional_pattern(ctx, cty, sub)
+                })
+            }
+            _ => false,
+        }
+    }
+
     /// Inject `index = current_case_index + 1;` before any `continue` targeting `switch_tree`
     /// inside nested switch cases (`TransPatterns.fixupContinue`).
     fn fixup_continue(
@@ -2050,7 +2141,25 @@ impl TransPatterns {
         pattern_switch: bool,
         is_expr: bool,
     ) -> TreeId {
-        if !pattern_switch {
+        let orig_sel_ty = ctx.trees[selector].ty.unwrap_or(ctx.symtab.object_type);
+        let needs_type_switch = if pattern_switch {
+            true
+        } else {
+            let erased_sel = types::erasure(ctx, orig_sel_ty);
+            let is_classic_sel = matches!(
+                ctx.types[erased_sel].tag,
+                TypeTag::Byte | TypeTag::Short | TypeTag::Char | TypeTag::Int
+            ) || types::is_same_type(ctx, erased_sel, ctx.symtab.string_type)
+                || types::is_same_type(ctx, erased_sel, ctx.symtab.boxed_byte_type)
+                || types::is_same_type(ctx, erased_sel, ctx.symtab.boxed_short_type)
+                || types::is_same_type(ctx, erased_sel, ctx.symtab.boxed_char_type)
+                || types::is_same_type(ctx, erased_sel, ctx.symtab.boxed_int_type)
+                || ctx.types[erased_sel]
+                    .tsym
+                    .is_some_and(|s| ctx.syms[s].is_enum());
+            !is_classic_sel
+        };
+        if !needs_type_switch {
             let new_sel = self.translate(ctx, selector);
             let new_cases: Vec<TreeId> =
                 cases.into_iter().map(|c| self.translate(ctx, c)).collect();
@@ -2074,7 +2183,6 @@ impl TransPatterns {
         }
 
         let pos = ctx.trees[tree].pos;
-        let orig_sel_ty = ctx.trees[selector].ty.unwrap_or(ctx.symtab.object_type);
         let sel_ty = if ctx.types[orig_sel_ty].tag == TypeTag::Bot {
             ctx.symtab.object_type
         } else {
@@ -2299,6 +2407,7 @@ impl TransPatterns {
                 .collect();
 
             let mut new_stats: Vec<TreeId> = Vec::new();
+            let mut body_restarts = false;
             if !pattern_labels.is_empty() || guard.is_some() {
                 self.scopes.push(BindingScope::basic());
                 let prev_val = self.current_value;
@@ -2391,6 +2500,9 @@ impl TransPatterns {
                 if has_scope_decls {
                     self.make_pos = cpos;
                 }
+                body_restarts = translated_body
+                    .iter()
+                    .any(|&s| Self::contains_continue_for(ctx, tree, s));
                 new_stats.extend(translated_body);
             } else {
                 new_stats = stats.into_iter().map(|s| self.translate(ctx, s)).collect();
@@ -2402,6 +2514,20 @@ impl TransPatterns {
 
             // Convert labels to integer constant labels (or default), flattening multi-label cases
             // into separate single-label `Case`s so `Gen.handle_switch` handles every label!
+            let case_has_unconditional = has_total_pattern
+                && !has_default
+                && !body_restarts
+                && guard.is_none()
+                && Some(case_tree) == last_case_id
+                && labels.iter().any(|&l| {
+                    matches!(ctx.trees[l].kind, TreeKind::PatternCaseLabel { .. })
+                        && match ctx.trees[l].kind {
+                            TreeKind::PatternCaseLabel { pat } => {
+                                Self::is_unconditional_pattern(ctx, sel_ty, pat)
+                            }
+                            _ => false,
+                        }
+                });
             let mut int_labels: Vec<TreeId> = Vec::new();
             let mut default_added = false;
             for lbl in labels {
@@ -2412,9 +2538,7 @@ impl TransPatterns {
                     int_labels.push(lbl);
                     has_default = true;
                     default_added = true;
-                } else if has_total_pattern
-                    && !has_default
-                    && Some(case_tree) == last_case_id
+                } else if case_has_unconditional
                     && matches!(ctx.trees[lbl].kind, TreeKind::PatternCaseLabel { .. })
                 {
                     let def_lbl = ctx

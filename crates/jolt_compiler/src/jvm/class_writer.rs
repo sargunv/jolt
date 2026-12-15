@@ -76,8 +76,27 @@ pub(crate) fn write_class(ctx: &mut CompilerContext<'_>, cdef: TreeId) {
     for inner in inners {
         ctx.complete(inner);
     }
-    if let Ok(cf) = write_class_symbol(ctx, csym, generated) {
-        ctx.outputs.push(cf);
+    match write_class_symbol(ctx, csym, generated) {
+        Ok(cf) => ctx.outputs.push(cf),
+        Err(PoolError::StringOverflow(s)) => {
+            let preview: String = s.chars().take(16).collect();
+            ctx.log.error(
+                ctx.trees[cdef].pos,
+                "compiler.err.limit.string.overflow",
+                vec![preview.clone()],
+                format!(
+                    "UTF8 representation for string \"{preview}...\" is too long for the constant pool"
+                ),
+            );
+        }
+        Err(PoolError::PoolOverflow) => {
+            ctx.log.error(
+                ctx.trees[cdef].pos,
+                "compiler.err.limit.pool",
+                Vec::new(),
+                "too many constants".to_owned(),
+            );
+        }
     }
 }
 
@@ -312,7 +331,11 @@ impl ClassWriter {
             None
         };
         let eff_flags = ctx.syms[csym].flags | owner_attr_sym.map_or(0, |o| ctx.syms[o].flags);
-        acount += self.write_flag_attrs(ctx, eff_flags);
+        if ctx.syms[csym].name != ctx.names.package_info
+            && ctx.syms[csym].name != ctx.names.module_info
+        {
+            acount += self.write_flag_attrs(ctx, eff_flags);
+        }
 
         // 4. RuntimeVisibleAnnotations / RuntimeInvisibleAnnotations
         let decl_attrs = if !ctx.syms[csym].metadata.attributes.is_empty() {
@@ -653,7 +676,7 @@ impl ClassWriter {
 
     fn write_flag_attrs(&mut self, ctx: &CompilerContext<'_>, sym_flags: u64) -> u16 {
         let mut acount = 0u16;
-        if (sym_flags & flags::DEPRECATED) != 0 {
+        if (sym_flags & flags::DEPRECATED) != 0 && (sym_flags & flags::MODULE) == 0 {
             let alen = self.write_attr(ctx, ctx.names.deprecated);
             self.end_attr(alen);
             acount += 1;
@@ -1928,6 +1951,7 @@ mod tests {
                 packge: Some(ctx.symtab.unnamed_package),
                 named_import_scope: None,
                 star_import_scope: None,
+                module_import_scope: None,
                 modle: Some(ctx.symtab.unnamed_module),
                 toplevel_scope: Some(cscope),
             },
@@ -2309,6 +2333,7 @@ mod tests {
                 packge: Some(ctx.symtab.unnamed_package),
                 named_import_scope: None,
                 star_import_scope: None,
+                module_import_scope: None,
                 modle: Some(ctx.symtab.unnamed_module),
                 toplevel_scope: Some(cscope),
             },

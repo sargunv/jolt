@@ -468,8 +468,33 @@ pub(crate) fn resolve_binary(
                     };
                     return make_op(ctx, name, vec![p, p], bool_t, code);
                 }
-            } else {
-                // Reference equality
+            } else if (types::is_reference(ctx, lhs) || ctx.types[lhs].tag == TypeTag::Bot)
+                && (types::is_reference(ctx, rhs) || ctx.types[rhs].tag == TypeTag::Bot)
+            {
+                // Reference equality (JLS §15.21.3): at least one operand must be castable to the other.
+                let cap_lhs = if ctx.types[lhs].tag == TypeTag::Class {
+                    types::capture(ctx, lhs)
+                } else {
+                    lhs
+                };
+                let cap_rhs = if ctx.types[rhs].tag == TypeTag::Class {
+                    types::capture(ctx, rhs)
+                } else {
+                    rhs
+                };
+                let mut warn = false;
+                if !types::is_castable(ctx, cap_lhs, cap_rhs, &mut warn)
+                    && !types::is_castable(ctx, cap_rhs, cap_lhs, &mut warn)
+                {
+                    let lhs_str = check::type_display_name(ctx, lhs);
+                    let rhs_str = check::type_display_name(ctx, rhs);
+                    ctx.log.error(
+                        pos,
+                        "compiler.err.incomparable.types",
+                        vec![lhs_str.clone(), rhs_str.clone()],
+                        format!("incomparable types: {lhs_str} and {rhs_str}"),
+                    );
+                }
                 let obj = ctx.symtab.object_type;
                 let code = if op == BinaryOp::Eq {
                     bc::IF_ACMPEQ

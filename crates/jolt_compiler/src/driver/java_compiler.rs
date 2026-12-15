@@ -99,6 +99,8 @@ fn attribute_env(ctx: &mut CompilerContext<'_>, pipeline: &mut PipelineState, en
     }
     let prev = ctx.log.use_source(source_index_for(ctx, env));
     crate::comp::attr::attrib(ctx, env);
+    crate::comp::annotate::organize_type_annotations_bodies_env(ctx, env);
+    crate::comp::check::check_attributed_env(ctx, env);
     pipeline.set_state(env, CompileState::Attr);
     ctx.log.use_source(prev);
 }

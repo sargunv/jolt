@@ -38,13 +38,14 @@ use crate::util::Pos;
 pub(crate) fn translate_toplevel_class(
     ctx: &mut CompilerContext<'_>,
     tree: TreeId,
-    _env: EnvId,
+    env: EnvId,
 ) -> TreeId {
     // Match `JavaCompiler.desugar`: `make.at(Position.FIRSTPOS)` before translating each
     // top-level class so `Gen`'s root `TreeMaker.pos` starts at `0` (line 1) for every
     // top-level unit unless updated by `Attr.makeNullCheck` during desugaring.
     ctx.trees.root_make_pos = 0;
     let mut tt = TransTypes {
+        env,
         pt: None,
         return_type: None,
         current_class: None,
@@ -54,6 +55,7 @@ pub(crate) fn translate_toplevel_class(
 }
 
 struct TransTypes {
+    env: EnvId,
     pt: Option<TypeId>,
     return_type: Option<TypeId>,
     current_class: Option<SymId>,
@@ -177,6 +179,20 @@ impl TransTypes {
             return tree;
         }
         let pos = ctx.trees[tree].pos;
+        // Match `TransTypes.cast`: a synthetic cast to an inaccessible type is a compile-time error
+        // (`compiler.err.report.access`), e.g. casting `Box<Outer.Shown>.get()` to `private Outer.Hidden`.
+        let mut elem = target;
+        while let TypeKind::Array { elemtype } = ctx.types[elem].kind {
+            elem = elemtype;
+        }
+        if ctx.types[elem].tag == TypeTag::Class
+            && let Some(tsym) = ctx.types[elem].tsym
+            && (ctx.syms[tsym].flags & flags::COMPOUND) == 0
+            && ctx.syms[tsym].name != ctx.names.empty
+            && !crate::comp::resolve::is_accessible(ctx, self.env, ctx.symtab.no_type, tsym)
+        {
+            crate::comp::resolve::report_inaccessible_type(ctx, pos, tsym);
+        }
         let clazz = make_type_tree(ctx, pos, target);
         ctx.trees.alloc(TreeNode {
             pos,
@@ -762,9 +778,13 @@ impl TransTypes {
         ctx.syms[csym].flags |= flags::TYPE_TRANSLATED;
 
         let prev_class = self.current_class;
+        let prev_env = self.env;
         let prev_pt = self.pt;
         let prev_ret = self.return_type;
         self.current_class = Some(csym);
+        if let Some(&cenv) = ctx.type_envs.get(&csym) {
+            self.env = cenv;
+        }
         self.pt = None;
         self.return_type = None;
 
@@ -830,6 +850,7 @@ impl TransTypes {
         }
 
         self.current_class = prev_class;
+        self.env = prev_env;
         self.pt = prev_pt;
         self.return_type = prev_ret;
     }

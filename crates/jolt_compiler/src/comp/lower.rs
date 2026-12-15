@@ -665,16 +665,18 @@ impl Lower {
     }
 
     fn make_string_lit(ctx: &mut CompilerContext<'_>, pos: Pos, s: String) -> TreeId {
-        let ty = ctx
-            .types
-            .alloc_const(ctx.symtab.string_type, ConstValue::String(s.clone()));
+        Self::make_string_const_lit(ctx, pos, ConstValue::String(s))
+    }
+
+    fn make_string_const_lit(ctx: &mut CompilerContext<'_>, pos: Pos, cv: ConstValue) -> TreeId {
+        let ty = ctx.types.alloc_const(ctx.symtab.string_type, cv.clone());
         ctx.trees.alloc(TreeNode {
             pos,
             end_pos: pos,
             ty: Some(ty),
             kind: TreeKind::Literal {
                 typetag: TypeTag::Class,
-                value: Some(ConstValue::String(s)),
+                value: Some(cv),
             },
         })
     }
@@ -1195,7 +1197,10 @@ impl Lower {
         for _ in 0..16 {
             let Some(cur) = cur_opt else { break };
             if let Some(cap) = class_captures.get(&cur) {
-                for &(orig, _) in &cap.captured_fields {
+                // Match `Lower.FreeVarCollector.addFreeVars`: javac caches `freevars(c)` in
+                // prepend (reverse) order, so forwarding iterates in reverse before prepending
+                // to the caller's list (which reverses again upon constructor synthesis).
+                for &(orig, _) in cap.captured_fields.iter().rev() {
                     if !Self::is_inside_class(ctx, orig, class_sym)
                         && !declared.contains(&orig)
                         && seen.insert(orig)
@@ -1227,17 +1232,8 @@ impl Lower {
         let mut declared: HashSet<SymId> = HashSet::new();
         let mut free_vars: Vec<SymId> = Vec::new();
         let mut seen: HashSet<SymId> = HashSet::new();
-        Self::scan_free_vars(
-            ctx,
-            class_tree,
-            class_sym,
-            class_captures,
-            &mut declared,
-            &mut free_vars,
-            &mut seen,
-        );
-        // Also transitively include any captured locals required by `class_sym`'s superclass chain
-        // (e.g. an anonymous subclass of a local class that captures outer variables).
+        // Match `Lower.FreeVarCollector.visitClassDef`: collect transitive captures from
+        // `class_sym`'s superclass chain BEFORE scanning `class_tree`'s own body.
         let sup_opt = match &ctx.types[ctx.syms[class_sym].ty].kind {
             TypeKind::Class(ct) => ct.supertype_field,
             _ => None,
@@ -1256,6 +1252,15 @@ impl Lower {
                 &mut seen,
             );
         }
+        Self::scan_free_vars(
+            ctx,
+            class_tree,
+            class_sym,
+            class_captures,
+            &mut declared,
+            &mut free_vars,
+            &mut seen,
+        );
         free_vars
     }
 
@@ -1864,17 +1869,33 @@ impl Lower {
     /// already defines that name.
     fn outer_this_name(ctx: &mut CompilerContext<'_>, encl_cls: SymId, owner: SymId) -> NameId {
         let mut nesting_level = 0usize;
-        let mut t = types::enclosing_type(ctx, ctx.syms[encl_cls].ty);
+        let mut cur = encl_cls;
         for _ in 0..64 {
-            if ctx.types[t].tag != TypeTag::Class {
+            if (ctx.syms[cur].flags & (flags::STATIC | flags::NOOUTERTHIS)) != 0
+                || ctx.types[types::enclosing_type(ctx, ctx.syms[cur].ty)].tag != TypeTag::Class
+            {
                 break;
             }
-            let next = types::enclosing_type(ctx, t);
+            // Walk lexically enclosing classes via `owner` so early-construction classes whose
+            // `outer_field` skipped an uninitialized enclosing class still count full nesting
+            // depth (e.g. `Main$Outer$1$Inner$1` gets `this$2` for `Main$Outer$1`).
+            let mut p = ctx.syms[cur].owner;
+            let mut next_cls = None;
+            while let Some(o) = p {
+                if ctx.syms[o].kind == Kind::Typ {
+                    next_cls = Some(o);
+                    break;
+                }
+                if matches!(ctx.syms[o].kind, Kind::Mth | Kind::Var) && ctx.syms[o].is_static() {
+                    break;
+                }
+                p = ctx.syms[o].owner;
+            }
+            let Some(next) = next_cls else {
+                break;
+            };
             nesting_level += 1;
-            if next == t {
-                break;
-            }
-            t = next;
+            cur = next;
         }
         let mut name_str = format!("this${nesting_level}");
         let mut result = ctx.names.from_str(&name_str);
@@ -1925,16 +1946,32 @@ impl Lower {
             info.encl_class = Some(encl_cls);
         }
 
-        let is_local_or_anon = ctx.syms[class_sym]
-            .owner
-            .is_some_and(|o| matches!(ctx.syms[o].kind, Kind::Mth | Kind::Var));
+        let mut is_local_or_anon = false;
+        let mut owner_cur = ctx.syms[class_sym].owner;
+        for _ in 0..32 {
+            let Some(o) = owner_cur else { break };
+            if matches!(ctx.syms[o].kind, Kind::Mth | Kind::Var) {
+                is_local_or_anon = true;
+                break;
+            }
+            if ctx.syms[o].kind != Kind::Typ {
+                break;
+            }
+            owner_cur = ctx.syms[o].owner;
+        }
         if is_local_or_anon {
             let free_vars =
                 Self::collect_free_vars(ctx, class_tree, class_sym, &self.class_captures);
+            let mut used_val_names: HashSet<NameId> = HashSet::new();
             for orig in free_vars {
                 let vty = types::erasure(ctx, ctx.syms[orig].ty);
                 let orig_name = ctx.names.as_str(ctx.syms[orig].name).to_owned();
-                let fname = ctx.names.from_str(&format!("val${orig_name}"));
+                let mut fname = ctx.names.from_str(&format!("val${orig_name}"));
+                let mut suffix = 1u32;
+                while !used_val_names.insert(fname) {
+                    fname = ctx.names.from_str(&format!("val${orig_name}${suffix}"));
+                    suffix += 1;
+                }
                 let fsym = ctx.syms.alloc(SymData {
                     kind: Kind::Var,
                     flags: flags::FINAL | flags::SYNTHETIC | flags::LOCAL_CAPTURE_FIELD,
@@ -1949,11 +1986,7 @@ impl Lower {
                         ..Default::default()
                     }),
                 });
-                if let SymKind::Class(ref cdata) = ctx.syms[class_sym].detail
-                    && let Some(sc) = cdata.members_field
-                {
-                    ctx.scopes.enter(sc, fname, fsym);
-                }
+                Self::enter_synthetic_field(ctx, pos, class_sym, fsym);
                 info.captured_fields.push((orig, fsym));
                 info.captured_map.insert(orig, fsym);
             }
@@ -1961,6 +1994,115 @@ impl Lower {
 
         self.class_captures.insert(class_sym, info.clone());
         info
+    }
+
+    fn enter_synthetic_field(
+        ctx: &mut CompilerContext<'_>,
+        pos: Pos,
+        class_sym: SymId,
+        fsym: SymId,
+    ) {
+        let fname = ctx.syms[fsym].name;
+        let has_conflict = if let SymKind::Class(ref cdata) = ctx.syms[class_sym].detail
+            && let Some(sc) = cdata.members_field
+        {
+            ctx.scopes
+                .get_symbols_by_name(sc, fname)
+                .into_iter()
+                .any(|s| {
+                    ctx.syms[s].kind == Kind::Var && (ctx.syms[s].flags & flags::SYNTHETIC) == 0
+                })
+        } else {
+            false
+        };
+        if has_conflict {
+            let cname = crate::comp::check::sym_display_name(ctx, class_sym);
+            let sname = ctx.names.as_str(fname).to_owned();
+            ctx.log.error(
+                pos,
+                "compiler.err.cannot.generate.class",
+                vec![cname.clone(), sname.clone()],
+                format!(
+                    "error while generating class {cname}: the symbol {sname} conflicts with a compiler-synthesized symbol in {cname}"
+                ),
+            );
+        }
+        if let SymKind::Class(ref cdata) = ctx.syms[class_sym].detail
+            && let Some(sc) = cdata.members_field
+        {
+            ctx.scopes.enter(sc, fname, fsym);
+        }
+    }
+
+    fn check_user_field_synthetic_conflict(
+        &self,
+        ctx: &mut CompilerContext<'_>,
+        pos: Pos,
+        csym: SymId,
+        vsym: SymId,
+    ) {
+        let fname = ctx.syms[vsym].name;
+        let vty_erased = types::erasure(ctx, ctx.syms[vsym].ty);
+        let mut cur_opt = Some(csym);
+        for _ in 0..32 {
+            let Some(cur) = cur_opt else { break };
+            let is_same_class = cur == csym;
+            let scope_conflict = if is_same_class
+                && let SymKind::Class(ref cdata) = ctx.syms[cur].detail
+                && let Some(sc) = cdata.members_field
+            {
+                ctx.scopes
+                    .get_symbols_by_name(sc, fname)
+                    .into_iter()
+                    .any(|s| {
+                        s != vsym
+                            && ctx.syms[s].kind == Kind::Var
+                            && (ctx.syms[s].flags & flags::SYNTHETIC) != 0
+                    })
+            } else {
+                false
+            };
+            let cap_conflict = self.class_captures.get(&cur).is_some_and(|cap| {
+                let this_conflict = cap.this_field.is_some_and(|tf| {
+                    if ctx.syms[tf].name != fname {
+                        return false;
+                    }
+                    if is_same_class {
+                        return true;
+                    }
+                    if !self.used_this_fields.contains(&tf) {
+                        return false;
+                    }
+                    let tf_erased = types::erasure(ctx, ctx.syms[tf].ty);
+                    types::is_same_type(ctx, vty_erased, tf_erased)
+                });
+                let val_conflict = is_same_class
+                    && cap
+                        .captured_fields
+                        .iter()
+                        .any(|&(_, vf)| ctx.syms[vf].name == fname);
+                this_conflict || val_conflict
+            });
+            if scope_conflict || cap_conflict {
+                let cname = crate::comp::check::sym_display_name(ctx, csym);
+                let sname = ctx.names.as_str(fname).to_owned();
+                ctx.log.error(
+                    pos,
+                    "compiler.err.cannot.generate.class",
+                    vec![cname.clone(), sname.clone()],
+                    format!(
+                        "error while generating class {cname}: the symbol {sname} conflicts with a compiler-synthesized symbol in {cname}"
+                    ),
+                );
+                return;
+            }
+            let sup = types::supertype(ctx, ctx.syms[cur].ty);
+            cur_opt = if ctx.types[sup].tag == TypeTag::Class {
+                ctx.types[sup].tsym
+            } else {
+                None
+            };
+        }
     }
 
     /// Build expression walking `this` -> `this.this$0` -> `this.this$0.this$0`... to reach `target_class`.
@@ -3843,11 +3985,7 @@ impl Lower {
                 ..Default::default()
             }),
         });
-        if let SymKind::Class(ref cdata) = ctx.syms[container].detail
-            && let Some(sc) = cdata.members_field
-        {
-            ctx.scopes.enter(sc, fname, fsym);
-        }
+        Self::enter_synthetic_field(ctx, container_pos, container, fsym);
 
         // `!TopLevel.class.desiredAssertionStatus()` at `container_pos` (`make_at(containerDef.pos())`).
         let top_tree = Self::make_type_tree(ctx, container_pos, toplevel_ty);
@@ -3933,10 +4071,20 @@ impl Lower {
     // String `switch` lowering (`Lower.visitStringSwitch`)
     // ========================================================================
 
-    fn java_string_hash_code(s: &str) -> i32 {
+    fn java_string_const_hash_code(cv: &ConstValue) -> i32 {
         let mut h: i32 = 0;
-        for u in s.encode_utf16() {
-            h = h.wrapping_mul(31).wrapping_add(i32::from(u));
+        match cv {
+            ConstValue::String(s) => {
+                for u in s.encode_utf16() {
+                    h = h.wrapping_mul(31).wrapping_add(i32::from(u));
+                }
+            }
+            ConstValue::Utf16(units) => {
+                for &u in units {
+                    h = h.wrapping_mul(31).wrapping_add(i32::from(u));
+                }
+            }
+            _ => {}
         }
         h
     }
@@ -3983,7 +4131,7 @@ impl Lower {
         let idx_decl = Self::make_var_decl(ctx, pos, idx_sym, Some(neg_one));
 
         // Group all string case literals by their Java `hashCode()`.
-        let mut hash_buckets: Vec<(i32, Vec<(String, i32)>)> = Vec::new();
+        let mut hash_buckets: Vec<(i32, Vec<(ConstValue, i32)>)> = Vec::new();
         let mut bucket_pos: HashMap<i32, usize> = HashMap::new();
         let mut next_case_idx: i32 = 0;
         let mut second_cases: Vec<TreeId> = Vec::new();
@@ -4028,12 +4176,9 @@ impl Lower {
                                 TreeKind::Literal { value, .. } => value.clone(),
                                 _ => None,
                             })
-                            .and_then(|cv| match cv {
-                                ConstValue::String(s) => Some(s),
-                                _ => None,
-                            })
-                            .unwrap_or_default();
-                        let h = Self::java_string_hash_code(&s_val);
+                            .filter(|cv| matches!(cv, ConstValue::String(_) | ConstValue::Utf16(_)))
+                            .unwrap_or_else(|| ConstValue::String(String::new()));
+                        let h = Self::java_string_const_hash_code(&s_val);
                         let cidx = next_case_idx;
                         next_case_idx += 1;
                         let bi = *bucket_pos.entry(h).or_insert_with(|| {
@@ -4102,9 +4247,9 @@ impl Lower {
             let mut else_chain: Option<TreeId> = None;
             // Match `Lower.visitStringSwitch`: wrapping `elsepart = make.If(..., elsepart)` in
             // forward insertion order tests the last colliding string first.
-            for (lit_str, cidx) in entries {
+            for (lit_cv, cidx) in entries {
                 let s_id2 = Self::make_ident(ctx, pos, s_sym);
-                let lit_arg = Self::make_string_lit(ctx, pos, lit_str);
+                let lit_arg = Self::make_string_const_lit(ctx, pos, lit_cv);
                 let eq_call = Self::make_call(ctx, pos, s_id2, eq_sym, vec![lit_arg]);
                 let idx_lhs = Self::make_ident(ctx, pos, idx_sym);
                 let idx_rhs = Self::make_byte_lit(ctx, pos, cidx);
@@ -5398,7 +5543,9 @@ impl Lower {
         self.register_nest_member(ctx, csym, pos);
         let capture = self.prepare_class_capture(ctx, tree, csym);
         let prev_static_ctx = self.in_static_context;
+        let prev_method = self.current_method;
         self.in_static_context = false;
+        self.current_method = None;
 
         // Pre-synthesize enum / record members before translating method bodies.
         if ctx.syms[csym].is_enum() && ctx.syms[csym].name != ctx.names.empty {
@@ -5445,12 +5592,11 @@ impl Lower {
 
         let mut kept_defs: Vec<TreeId> = Vec::with_capacity(synth_fields.len() + defs.len());
         kept_defs.extend(synth_fields);
-        let mut nested_classes: Vec<TreeId> = Vec::new();
         let mut lambda_def_slots: Vec<(usize, TreeId)> = Vec::new();
 
         for def in defs {
             if matches!(ctx.trees[def].kind, TreeKind::ClassDecl { .. }) {
-                nested_classes.push(def);
+                let _ = self.lower_class_decl(ctx, def);
                 continue;
             }
             if let TreeKind::MethodDecl {
@@ -5464,7 +5610,12 @@ impl Lower {
                 continue;
             }
             let is_static_member = match ctx.trees[def].kind {
-                TreeKind::VarDecl { sym: Some(s), .. } => ctx.syms[s].is_static(),
+                TreeKind::VarDecl { sym: Some(s), .. } => {
+                    if (ctx.syms[s].flags & flags::SYNTHETIC) == 0 {
+                        self.check_user_field_synthetic_conflict(ctx, ctx.trees[def].pos, csym, s);
+                    }
+                    ctx.syms[s].is_static()
+                }
                 TreeKind::Block { flags: bflags, .. } => (bflags & flags::STATIC) != 0,
                 _ => false,
             };
@@ -5481,15 +5632,14 @@ impl Lower {
             kept_defs[slot] = lowered;
         }
 
-        // javac `translated` order: push this class first, then lower nested classes while
-        // `csym` is still on `class_stack` so nested classes accessing `Outer.this` mark `this$0` used.
+        // Match `Lower.visitClassDef`: append this class to `translated` after lowering its
+        // body defs (so anonymous/local/nested classes are generated before their enclosing class
+        // and inherit the pre-enclosing-`<clinit>` `TreeMaker.pos`).
         self.translated.push(tree);
-        for nested in nested_classes {
-            let _ = self.lower_class_decl(ctx, nested);
-        }
 
         let state = self.class_stack.pop().unwrap();
         self.in_static_context = prev_static_ctx;
+        self.current_method = prev_method;
 
         // OpenJDK runs `Lower` before `LambdaToMethod`, so `access$NNN` bridges, enum
         // `$values()`, and generated record methods entered in `members_field` precede
@@ -5529,11 +5679,7 @@ impl Lower {
             let stores_this = self.used_this_fields.contains(&tf)
                 || types::is_subtype(ctx, ctx.syms[csym].ty, ctx.symtab.serializable_type);
             if stores_this {
-                if let SymKind::Class(ref cdata) = ctx.syms[csym].detail
-                    && let Some(sc) = cdata.members_field
-                {
-                    ctx.scopes.enter(sc, ctx.syms[tf].name, tf);
-                }
+                Self::enter_synthetic_field(ctx, pos, csym, tf);
                 kept_defs.insert(
                     prepended_count + val_field_count,
                     Self::make_var_decl(ctx, pos, tf, None),
@@ -5823,7 +5969,8 @@ impl Lower {
             })
             .unwrap_or_default();
         let prev_static_ctx = self.in_static_context;
-        self.in_static_context = sym.is_some_and(|s| ctx.syms[s].is_static());
+        self.in_static_context =
+            sym.is_some_and(|s| ctx.syms[s].is_static()) && lambda_outer_this_param.is_none();
         let lowered_body = body.map(|b| self.translate(ctx, b, None));
         self.in_static_context = prev_static_ctx;
         if let Some(s) = self.class_stack.last_mut() {
@@ -5841,34 +5988,36 @@ impl Lower {
             } = ctx.trees[b].kind.clone()
         {
             let mut new_stats = bstats.clone();
-            let is_self_call = new_stats
-                .first()
-                .is_some_and(|&s| tree_info::is_self_call(&ctx.trees, s, &ctx.names));
-            let is_super_call = new_stats
-                .first()
-                .is_some_and(|&s| tree_info::is_super_call(&ctx.trees, s, &ctx.names));
+            let ctor_call_idx = new_stats.iter().position(|&s| {
+                tree_info::is_self_call(&ctx.trees, s, &ctx.names)
+                    || tree_info::is_super_call(&ctx.trees, s, &ctx.names)
+            });
+            let is_self_call = ctor_call_idx
+                .is_some_and(|i| tree_info::is_self_call(&ctx.trees, new_stats[i], &ctx.names));
+            let is_super_call = ctor_call_idx
+                .is_some_and(|i| tree_info::is_super_call(&ctx.trees, new_stats[i], &ctx.names));
 
             // Match `Attr.visitMethodDef`: an implicit `super();` synthesized by `Attr`
             // belongs at `tree.body.pos` (the `{` token), not the constructor header's pos.
-            if let Some(&first_stmt) = new_stats.first()
+            if let Some(ci) = ctor_call_idx
                 && is_super_call
-                && ctx.trees[first_stmt].pos == pos
+                && ctx.trees[new_stats[ci]].pos == pos
                 && ctx.trees[b].pos != pos
-                && let TreeKind::Exec { expr: call_id } = ctx.trees[first_stmt].kind
+                && let TreeKind::Exec { expr: call_id } = ctx.trees[new_stats[ci]].kind
                 && let TreeKind::Apply { meth, ref args, .. } = ctx.trees[call_id].kind
                 && args.is_empty()
             {
                 let bpos = ctx.trees[b].pos;
-                ctx.trees[first_stmt].pos = bpos;
+                ctx.trees[new_stats[ci]].pos = bpos;
                 ctx.trees[call_id].pos = bpos;
                 ctx.trees[meth].pos = bpos;
             }
 
             // Forward synthetic params to `this(...)` or `super(...)` call, or synthesize
             // `super($enum$name, $enum$ordinal)` for enum constructors lacking an explicit call.
-            if let Some(&first_stmt) = new_stats.first()
+            if let Some(ci) = ctor_call_idx
                 && (is_self_call || is_super_call)
-                && let TreeKind::Exec { expr: call_id } = ctx.trees[first_stmt].kind
+                && let TreeKind::Exec { expr: call_id } = ctx.trees[new_stats[ci]].kind
                 && matches!(ctx.trees[call_id].kind, TreeKind::Apply { .. })
             {
                 let mut prefix_fwd = Vec::new();
@@ -6290,7 +6439,45 @@ impl Lower {
                     else {
                         unreachable!();
                     };
+                    let is_lit_cond = matches!(
+                        ctx.trees[tree_info::skip_parens(&ctx.trees, cond)].kind,
+                        TreeKind::Literal { .. }
+                    );
                     let nc = self.translate(ctx, cond, Some(ctx.symtab.boolean_type));
+                    let const_bool = is_lit_cond
+                        .then(|| {
+                            ctx.trees[nc]
+                                .ty
+                                .and_then(|t| ctx.types[t].metadata.const_value.as_ref())
+                                .and_then(|cv| match cv {
+                                    ConstValue::Int(v) => Some(*v != 0),
+                                    _ => None,
+                                })
+                        })
+                        .flatten();
+                    if const_bool == Some(true) {
+                        tail_else = Some(self.translate(ctx, thenpart, None));
+                        break;
+                    }
+                    if const_bool == Some(false) {
+                        match elsepart {
+                            Some(e) if matches!(ctx.trees[e].kind, TreeKind::If { .. }) => {
+                                cur = e;
+                                continue;
+                            }
+                            Some(e) => {
+                                tail_else = Some(self.translate(ctx, e, None));
+                                break;
+                            }
+                            None => {
+                                tail_else = Some(
+                                    ctx.trees
+                                        .alloc(TreeNode::new(ctx.trees[cur].pos, TreeKind::Skip)),
+                                );
+                                break;
+                            }
+                        }
+                    }
                     let nt = self.translate(ctx, thenpart, None);
                     if let TreeKind::If {
                         cond: ref mut c,
@@ -6324,7 +6511,7 @@ impl Lower {
                     }
                     acc = Some(if_tree);
                 }
-                tree
+                acc.unwrap_or(tree)
             }
             TreeKind::Conditional {
                 cond,
@@ -6333,7 +6520,48 @@ impl Lower {
                 ..
             } => {
                 let cty = ctx.trees[tree].ty;
+                let is_lit_cond = matches!(
+                    ctx.trees[tree_info::skip_parens(&ctx.trees, cond)].kind,
+                    TreeKind::Literal { .. }
+                );
                 let nc = self.translate(ctx, cond, Some(ctx.symtab.boolean_type));
+                let const_bool = is_lit_cond
+                    .then(|| {
+                        ctx.trees[nc]
+                            .ty
+                            .and_then(|t| ctx.types[t].metadata.const_value.as_ref())
+                            .and_then(|cv| match cv {
+                                ConstValue::Int(v) => Some(*v != 0),
+                                _ => None,
+                            })
+                    })
+                    .flatten();
+                if let Some(b) = const_bool {
+                    let chosen = if b { truepart } else { falsepart };
+                    let res = self.translate(ctx, chosen, cty);
+                    if let Some(target_ty) = cty
+                        && let Some(res_ty) = ctx.trees[res].ty
+                        && types::is_primitive(ctx, target_ty)
+                        && types::is_primitive(ctx, res_ty)
+                        && ctx.types[res_ty].tag != ctx.types[target_ty].tag
+                    {
+                        let pos = ctx.trees[tree].pos;
+                        let coerced_ty = if ctx.types[res_ty].metadata.const_value.is_some() {
+                            crate::comp::const_fold::coerce(ctx, res_ty, target_ty)
+                        } else {
+                            target_ty
+                        };
+                        let clazz = Self::make_type_tree(ctx, pos, target_ty);
+                        let cast = ctx.trees.alloc(TreeNode {
+                            pos,
+                            end_pos: ctx.trees[tree].end_pos,
+                            ty: Some(coerced_ty),
+                            kind: TreeKind::TypeCast { clazz, expr: res },
+                        });
+                        return self.box_or_unbox(ctx, cast, target);
+                    }
+                    return self.box_or_unbox(ctx, res, target);
+                }
                 let nt = self.translate(ctx, truepart, cty);
                 let nf = self.translate(ctx, falsepart, cty);
                 if let TreeKind::Conditional {
@@ -6717,18 +6945,22 @@ impl Lower {
                         // If `s` was already lowered, skip synthetic `extra_params` (`this$0`,
                         // `$enum$name`, `$enum$ordinal`) when matching explicit user `args`,
                         // except for enum constant `NewClass` which already carries `($enum$name, $enum$ordinal)` in `args`.
-                        if let SymKind::Method(ref m) = ctx.syms[s].detail
-                            && !m.extra_params.is_empty()
-                        {
-                            let is_enum_owner =
-                                ctx.syms[s].owner.is_some_and(|o| ctx.syms[o].is_enum());
-                            let skip = if is_enum_owner {
-                                m.extra_params.len().saturating_sub(2)
-                            } else {
-                                m.extra_params.len()
-                            };
-                            if skip > 0 && ps.len() >= skip {
-                                ps.drain(0..skip);
+                        if let SymKind::Method(ref m) = ctx.syms[s].detail {
+                            if !m.extra_params.is_empty() {
+                                let is_enum_owner =
+                                    ctx.syms[s].owner.is_some_and(|o| ctx.syms[o].is_enum());
+                                let skip = if is_enum_owner {
+                                    m.extra_params.len().saturating_sub(2)
+                                } else {
+                                    m.extra_params.len()
+                                };
+                                if skip > 0 && ps.len() >= skip {
+                                    ps.drain(0..skip);
+                                }
+                            }
+                            if !m.captured_locals.is_empty() && ps.len() >= m.captured_locals.len()
+                            {
+                                ps.truncate(ps.len() - m.captured_locals.len());
                             }
                         }
                         if anon_super_encl && !ps.is_empty() {
@@ -7337,6 +7569,40 @@ impl Lower {
                         },
                     });
                     return self.box_or_unbox(ctx, read, target);
+                }
+                // Member class inside a local/anonymous class accessing a local variable
+                // captured by an enclosing class (`this.this$0...val$x`).
+                if !self.in_static_context && self.class_stack.len() > 1 {
+                    let mut found: Option<(SymId, SymId)> = None;
+                    let mut can_walk = self
+                        .class_stack
+                        .last()
+                        .is_some_and(|st| st.capture.this_field.is_some());
+                    for st in self.class_stack.iter().rev().skip(1) {
+                        if !can_walk {
+                            break;
+                        }
+                        if let Some(&vf) = st.capture.captured_map.get(&s) {
+                            found = Some((st.class_sym, vf));
+                            break;
+                        }
+                        can_walk = st.capture.this_field.is_some();
+                    }
+                    if let Some((owner_cls, vf)) = found {
+                        let fty = types::erasure(ctx, ctx.syms[vf].ty);
+                        let outer_expr = self.make_outer_this_exact(ctx, pos, owner_cls);
+                        let read = ctx.trees.alloc(TreeNode {
+                            pos,
+                            end_pos: pos,
+                            ty: Some(fty),
+                            kind: TreeKind::Select {
+                                selected: outer_expr,
+                                name: ctx.syms[vf].name,
+                                sym: Some(vf),
+                            },
+                        });
+                        return self.box_or_unbox(ctx, read, target);
+                    }
                 }
 
                 // Cross-package `protected` field read via bare `Ident` -> `access$NNN`.
