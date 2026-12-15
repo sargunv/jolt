@@ -38,15 +38,10 @@ const index = computed(() =>
     ? currentSection.value.links.findIndex(([, path]) => page.value.relativePath === path + ".md")
     : -1,
 );
-const isMaintainerPage = computed(() => page.value.relativePath.startsWith("maintainers/"));
-const isUserDocPage = computed(
-  () =>
-    !home.value &&
-    !page.value.isNotFound &&
-    !isMaintainerPage.value &&
-    page.value.relativePath !== "guides/style.md",
-);
 const home = computed(() => frontmatter.value.layout === "home");
+const isDocPage = computed(
+  () => !home.value && !page.value.isNotFound && page.value.relativePath !== "guides/style.md",
+);
 const open = ref(false);
 const expanded = ref(false);
 watch(page, () => {
@@ -100,13 +95,8 @@ onContentUpdated(() => {
         >
         <a
           :href="url('guides/installation')"
-          :aria-current="isUserDocPage ? 'page' : undefined"
+          :aria-current="isDocPage ? 'page' : undefined"
           >Docs</a
-        >
-        <a
-          :href="url('maintainers/development')"
-          :aria-current="isMaintainerPage ? 'page' : undefined"
-          >Maintainers</a
         >
       </nav>
       <VPNavBarSearch />
