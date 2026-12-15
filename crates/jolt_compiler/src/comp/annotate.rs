@@ -89,6 +89,8 @@ impl AnnotateState {
 
 thread_local! {
     static STATE: RefCell<AnnotateState> = const { RefCell::new(AnnotateState::new()) };
+    static SIG_ORGANIZED_CLASSES: RefCell<hashbrown::HashSet<SymId>> =
+        RefCell::new(hashbrown::HashSet::new());
 }
 
 /// Clear all per-thread annotation queues at the start of a new compilation.
@@ -102,6 +104,7 @@ pub(crate) fn reset() {
         st.normal_queue.clear();
         st.validate_queue.clear();
     });
+    SIG_ORGANIZED_CLASSES.with(|s| s.borrow_mut().clear());
     PREPROCESSED_TYPE_TREES.with(|s| s.borrow_mut().clear());
     check::reset_deferred_lint();
 }
@@ -259,6 +262,48 @@ pub(crate) fn flush(ctx: &mut CompilerContext<'_>) {
                 ctx.log.use_source(prev);
             }
         }
+    }
+
+    // Organize and validate signature type annotations on all completed entered classes
+    // during `Annotate.flush` (before `BY_TODO` code generation runs), matching javac
+    // `TypeAnnotations.organizeTypeAnnotationsSignatures`.
+    let mut sig_classes: Vec<(usize, Pos, TreeId, EnvId, SymId)> = Vec::new();
+    for (&csym, &cenv) in &ctx.type_envs {
+        if csym == ctx.symtab.predef_class
+            || ctx.syms[csym].completer != Completer::None
+            || SIG_ORGANIZED_CLASSES.with(|s| s.borrow().contains(&csym))
+        {
+            continue;
+        }
+        let cdef = ctx.envs[cenv].tree;
+        if !matches!(ctx.trees[cdef].kind, TreeKind::ClassDecl { .. }) {
+            continue;
+        }
+        let src_idx = env_source_index(ctx, cenv).unwrap_or(usize::MAX);
+        sig_classes.push((src_idx, ctx.trees[cdef].pos, cdef, cenv, csym));
+    }
+    sig_classes.sort_by_key(|&(src_idx, pos, _, _, _)| (src_idx, pos));
+    for (src_idx, _, cdef, cenv, csym) in sig_classes {
+        if !SIG_ORGANIZED_CLASSES.with(|s| s.borrow_mut().insert(csym)) {
+            continue;
+        }
+        let prev = ctx.log.use_source(if src_idx == usize::MAX {
+            None
+        } else {
+            Some(src_idx)
+        });
+        let mut org = TypeAnnotationOrganizer {
+            ctx,
+            class_sym: csym,
+            owner_sym: csym,
+            env: cenv,
+            sig_only: true,
+            current_lambda: None,
+            frames: Vec::new(),
+            local_var_ctx: LocalVarContext::Local,
+        };
+        org.scan_class_root(cdef);
+        ctx.log.use_source(prev);
     }
 
     // Flush deferred lint warnings (e.g. `strictfp`) now that all `@SuppressWarnings`
@@ -1476,9 +1521,8 @@ pub(crate) fn organize_type_annotations_class(
     cenv: EnvId,
     csym: SymId,
 ) {
-    // Pass 1: signatures (class typeparams, extends, implements, field types, method signatures,
-    // plus anonymous-class supertype validation matching javac TypeEnter/Annotate ordering).
-    {
+    // Pass 1: signatures (skipped if already organized during `Annotate.flush`).
+    if SIG_ORGANIZED_CLASSES.with(|s| s.borrow_mut().insert(csym)) {
         let mut org = TypeAnnotationOrganizer {
             ctx,
             class_sym: csym,
@@ -1787,22 +1831,26 @@ impl TypeAnnotationOrganizer<'_, '_> {
 
         self.frames.push(cdef);
         if self.sig_only {
-            for tp in typarams {
-                self.scan(tp);
-            }
+            // Match javac ordering: `TypeEnter.HierarchyPhase` attaches `extends`/`implements`
+            // type annotations to the class before `HeaderPhase` attaches `typarams` annotations.
             if let Some(ext) = extending {
                 self.scan(ext);
             }
             for itf in implementing {
                 self.scan(itf);
             }
+            for tp in typarams {
+                self.scan(tp);
+            }
             for &def in &defs {
                 if !matches!(self.ctx.trees[def].kind, TreeKind::ClassDecl { .. }) {
                     self.scan(def);
                 }
             }
+        } else {
             // Pre-validate anonymous class supertype annotations inside field initializers
-            // (matches javac TypeEnter/Annotate validation ordering before body expressions).
+            // at the start of body organization (during `BY_TODO` attribution of this class,
+            // before body expressions like `new @A int[1]`).
             for &def in &defs {
                 if let TreeKind::VarDecl {
                     init: Some(init_e), ..
@@ -1811,7 +1859,6 @@ impl TypeAnnotationOrganizer<'_, '_> {
                     self.prevalidate_anon_extends(init_e);
                 }
             }
-        } else {
             for def in defs {
                 if !matches!(self.ctx.trees[def].kind, TreeKind::ClassDecl { .. }) {
                     self.scan(def);
@@ -1954,6 +2001,21 @@ impl TypeAnnotationOrganizer<'_, '_> {
                 self.owner_sym = msym;
 
                 if self.sig_only {
+                    // Match javac ordering: `MemberEnter.signature` attaches non-modifier
+                    // `JCAnnotatedType` annotations on `restype`, `typarams`, and `thrown`
+                    // directly to `msym` before `TypeAnnotations.visitMethodDef` separates
+                    // modifier annotations (`mods`, `recvparam.mods`, `params.mods`) and
+                    // propagates parameter `vartype` annotations to `msym`.
+                    if let Some(rt) = restype {
+                        self.scan(rt);
+                    }
+                    for tp in typarams {
+                        self.scan(tp);
+                    }
+                    for th in thrown {
+                        self.scan(th);
+                    }
+
                     let is_ctor = self.ctx.syms[msym].name == self.ctx.names.init;
                     let has_mod_anns = matches!(
                         &self.ctx.trees[mods].kind,
@@ -2013,20 +2075,11 @@ impl TypeAnnotationOrganizer<'_, '_> {
                         }
                     }
 
-                    if let Some(rt) = restype {
-                        self.scan(rt);
-                    }
-                    for tp in typarams {
-                        self.scan(tp);
-                    }
                     if let Some(rp) = recvparam {
                         self.scan(rp);
                     }
                     for p in params {
                         self.scan(p);
-                    }
-                    for th in thrown {
-                        self.scan(th);
                     }
                 } else {
                     if let Some(dv) = default_value {
@@ -2054,6 +2107,12 @@ impl TypeAnnotationOrganizer<'_, '_> {
                                 .owner
                                 .is_some_and(|o| self.ctx.syms[o].kind == Kind::Typ)
                             && (self.ctx.syms[vsym].flags & flags::ENUM) == 0;
+                        // Match javac ordering: `MemberEnter.visitVarDef` attaches non-modifier
+                        // `vartype` annotations to `vsym` before `separateAnnotationsKinds`
+                        // appends modifier type annotations.
+                        if let Some(vt) = vartype {
+                            self.scan(vt);
+                        }
                         if is_field {
                             let has_mod_anns = matches!(
                                 &self.ctx.trees[mods].kind,
@@ -2067,9 +2126,6 @@ impl TypeAnnotationOrganizer<'_, '_> {
                                 };
                                 self.separate_annotations_kinds(vsym, vartype, pos, None);
                             }
-                        }
-                        if let Some(vt) = vartype {
-                            self.scan(vt);
                         }
                         // Copy field type annotations to matching RecordComponent if this is a record.
                         if is_field && (self.ctx.syms[vsym].flags & flags::RECORD) != 0 {

@@ -22,7 +22,7 @@
 //!   the switch), shared nested record-pattern switches, and `EnumDesc` /
 //!   `ConstantBootstraps.primitiveClass` dynamic constants.
 
-use hashbrown::{HashMap, HashSet};
+use hashbrown::HashMap;
 
 use crate::code::{
     BootstrapStaticArg, Completer, ConstValue, DynamicMeta, Kind, MethodSymData, SymData, SymId,
@@ -56,17 +56,13 @@ struct BindingScope {
     /// True for declaration fences (`Block`, `MethodDecl`, `ClassDecl`, `Lambda`, `Switch`)
     /// that stop `BasicBindingContext` upward delegation.
     is_fence: bool,
-    /// True for `Block` declaration fences that can accept hoisted `MATCH_BINDING_TO_OUTER` /
-    /// later-referenced vars via statement prepending (`tryPrepend`).
+    /// True for `Block` declaration fences that accept preserved (`MATCH_BINDING_TO_OUTER`)
+    /// vars via statement prepending (`tryPrepend`).
     can_hoist_stmt: bool,
-    /// Map from original binding symbol -> hoisted local `VarSymbol`.
-    vars: HashMap<SymId, SymId>,
-    /// Newly declared binding `VarDecl`s in this scope (or hoisted into this block).
-    decls: Vec<TreeId>,
+    /// Ordered map from original binding symbol -> hoisted local `VarSymbol` (`LinkedHashMap`).
+    vars: Vec<(SymId, SymId)>,
     /// For `Block` fence: hoisted decls to prepend before the current statement.
     hoisted_for_stmt: Vec<TreeId>,
-    /// For `Block` fence: `MATCH_BINDING` symbols referenced in statements after the current one.
-    used_later: HashSet<SymId>,
 }
 
 impl BindingScope {
@@ -74,10 +70,8 @@ impl BindingScope {
         Self {
             is_fence: false,
             can_hoist_stmt: false,
-            vars: HashMap::new(),
-            decls: Vec::new(),
+            vars: Vec::new(),
             hoisted_for_stmt: Vec::new(),
-            used_later: HashSet::new(),
         }
     }
 
@@ -85,10 +79,8 @@ impl BindingScope {
         Self {
             is_fence: true,
             can_hoist_stmt: false,
-            vars: HashMap::new(),
-            decls: Vec::new(),
+            vars: Vec::new(),
             hoisted_for_stmt: Vec::new(),
-            used_later: HashSet::new(),
         }
     }
 
@@ -96,10 +88,22 @@ impl BindingScope {
         Self {
             is_fence: true,
             can_hoist_stmt: true,
-            vars: HashMap::new(),
-            decls: Vec::new(),
+            vars: Vec::new(),
             hoisted_for_stmt: Vec::new(),
-            used_later: HashSet::new(),
+        }
+    }
+
+    fn get(&self, orig_sym: SymId) -> Option<SymId> {
+        self.vars
+            .iter()
+            .find_map(|&(k, v)| (k == orig_sym).then_some(v))
+    }
+
+    fn insert(&mut self, orig_sym: SymId, local_sym: SymId) {
+        if let Some(entry) = self.vars.iter_mut().find(|(k, _)| *k == orig_sym) {
+            entry.1 = local_sym;
+        } else {
+            self.vars.push((orig_sym, local_sym));
         }
     }
 }
@@ -252,13 +256,14 @@ impl TransPatterns {
     }
 
     fn make_bool_lit(ctx: &mut CompilerContext<'_>, pos: Pos, val: bool) -> TreeId {
-        let bty = ctx
-            .types
-            .alloc_const(ctx.symtab.boolean_type, ConstValue::Int(i32::from(val)));
+        // Use non-constant `boolean_type` so `Lower.visitLetExpr` copying `expr.ty` onto an
+        // enclosing `LetExpr([Exec(binding = ...)], true)` does not mark the side-effecting
+        // `LetExpr` as compile-time constant `true` (which `Lower.visitBinary` would fold away).
+        // `Gen.visit_literal` still creates an immediate `CondItem` from `value`.
         ctx.trees.alloc(TreeNode {
             pos,
             end_pos: pos,
-            ty: Some(bty),
+            ty: Some(ctx.symtab.boolean_type),
             kind: TreeKind::Literal {
                 typetag: TypeTag::Boolean,
                 value: Some(ConstValue::Int(i32::from(val))),
@@ -418,221 +423,8 @@ impl TransPatterns {
         }
     }
 
-    /// Collect all `MATCH_BINDING` `Ident` symbols referenced within `tree`.
-    fn collect_match_binding_refs(
-        ctx: &CompilerContext<'_>,
-        tree: TreeId,
-        out: &mut HashSet<SymId>,
-    ) {
-        match &ctx.trees[tree].kind {
-            TreeKind::Ident { sym: Some(s), .. } => {
-                if (ctx.syms[*s].flags & flags::MATCH_BINDING) != 0 {
-                    out.insert(*s);
-                }
-            }
-            TreeKind::Block { stats, .. } => {
-                for &s in stats {
-                    Self::collect_match_binding_refs(ctx, s, out);
-                }
-            }
-            TreeKind::If {
-                cond,
-                thenpart,
-                elsepart,
-            } => {
-                Self::collect_match_binding_refs(ctx, *cond, out);
-                Self::collect_match_binding_refs(ctx, *thenpart, out);
-                if let Some(el) = elsepart {
-                    Self::collect_match_binding_refs(ctx, *el, out);
-                }
-            }
-            TreeKind::WhileLoop { cond, body } | TreeKind::DoWhileLoop { body, cond } => {
-                Self::collect_match_binding_refs(ctx, *cond, out);
-                Self::collect_match_binding_refs(ctx, *body, out);
-            }
-            TreeKind::ForLoop {
-                init,
-                cond,
-                step,
-                body,
-            } => {
-                for &s in init {
-                    Self::collect_match_binding_refs(ctx, s, out);
-                }
-                if let Some(c) = cond {
-                    Self::collect_match_binding_refs(ctx, *c, out);
-                }
-                for &s in step {
-                    Self::collect_match_binding_refs(ctx, s, out);
-                }
-                Self::collect_match_binding_refs(ctx, *body, out);
-            }
-            TreeKind::EnhancedForLoop { var, expr, body } => {
-                Self::collect_match_binding_refs(ctx, *var, out);
-                Self::collect_match_binding_refs(ctx, *expr, out);
-                Self::collect_match_binding_refs(ctx, *body, out);
-            }
-            TreeKind::LabeledStatement { body, .. } => {
-                Self::collect_match_binding_refs(ctx, *body, out);
-            }
-            TreeKind::Synchronized { lock, body } => {
-                Self::collect_match_binding_refs(ctx, *lock, out);
-                Self::collect_match_binding_refs(ctx, *body, out);
-            }
-            TreeKind::Try {
-                resources,
-                body,
-                catchers,
-                finalizer,
-                ..
-            } => {
-                for &r in resources {
-                    Self::collect_match_binding_refs(ctx, r, out);
-                }
-                Self::collect_match_binding_refs(ctx, *body, out);
-                for &c in catchers {
-                    Self::collect_match_binding_refs(ctx, c, out);
-                }
-                if let Some(f) = finalizer {
-                    Self::collect_match_binding_refs(ctx, *f, out);
-                }
-            }
-            TreeKind::Catch { body, .. } => {
-                Self::collect_match_binding_refs(ctx, *body, out);
-            }
-            TreeKind::Switch {
-                selector, cases, ..
-            }
-            | TreeKind::SwitchExpression {
-                selector, cases, ..
-            } => {
-                Self::collect_match_binding_refs(ctx, *selector, out);
-                for &c in cases {
-                    Self::collect_match_binding_refs(ctx, c, out);
-                }
-            }
-            TreeKind::Case {
-                labels,
-                guard,
-                stats,
-                ..
-            } => {
-                for &l in labels {
-                    Self::collect_match_binding_refs(ctx, l, out);
-                }
-                if let Some(g) = guard {
-                    Self::collect_match_binding_refs(ctx, *g, out);
-                }
-                for &s in stats {
-                    Self::collect_match_binding_refs(ctx, s, out);
-                }
-            }
-            TreeKind::ConstantCaseLabel { expr } => {
-                Self::collect_match_binding_refs(ctx, *expr, out);
-            }
-            TreeKind::VarDecl { init, .. } => {
-                if let Some(e) = init {
-                    Self::collect_match_binding_refs(ctx, *e, out);
-                }
-            }
-            TreeKind::Exec { expr }
-            | TreeKind::Throw { expr }
-            | TreeKind::Yield { value: expr, .. }
-            | TreeKind::Parens { expr }
-            | TreeKind::Unary { arg: expr, .. }
-            | TreeKind::TypeCast { expr, .. }
-            | TreeKind::Select { selected: expr, .. }
-            | TreeKind::MemberReference { expr, .. }
-            | TreeKind::InstanceOf { expr, .. } => {
-                Self::collect_match_binding_refs(ctx, *expr, out);
-            }
-            TreeKind::Return { expr } => {
-                if let Some(e) = expr {
-                    Self::collect_match_binding_refs(ctx, *e, out);
-                }
-            }
-            TreeKind::Assert { cond, detail } => {
-                Self::collect_match_binding_refs(ctx, *cond, out);
-                if let Some(d) = detail {
-                    Self::collect_match_binding_refs(ctx, *d, out);
-                }
-            }
-            TreeKind::Binary { lhs, rhs, .. }
-            | TreeKind::Assign { lhs, rhs }
-            | TreeKind::AssignOp { lhs, rhs, .. }
-            | TreeKind::Indexed {
-                indexed: lhs,
-                index: rhs,
-            } => {
-                Self::collect_match_binding_refs(ctx, *lhs, out);
-                Self::collect_match_binding_refs(ctx, *rhs, out);
-            }
-            TreeKind::Conditional {
-                cond,
-                truepart,
-                falsepart,
-                ..
-            } => {
-                Self::collect_match_binding_refs(ctx, *cond, out);
-                Self::collect_match_binding_refs(ctx, *truepart, out);
-                Self::collect_match_binding_refs(ctx, *falsepart, out);
-            }
-            TreeKind::Apply { meth, args, .. } => {
-                Self::collect_match_binding_refs(ctx, *meth, out);
-                for &a in args {
-                    Self::collect_match_binding_refs(ctx, a, out);
-                }
-            }
-            TreeKind::NewClass {
-                encl, args, def, ..
-            } => {
-                if let Some(e) = encl {
-                    Self::collect_match_binding_refs(ctx, *e, out);
-                }
-                for &a in args {
-                    Self::collect_match_binding_refs(ctx, a, out);
-                }
-                if let Some(d) = def {
-                    Self::collect_match_binding_refs(ctx, *d, out);
-                }
-            }
-            TreeKind::NewArray { dims, elems, .. } => {
-                for &d in dims {
-                    Self::collect_match_binding_refs(ctx, d, out);
-                }
-                if let Some(es) = elems {
-                    for &e in es {
-                        Self::collect_match_binding_refs(ctx, e, out);
-                    }
-                }
-            }
-            TreeKind::Lambda { body, .. } => {
-                Self::collect_match_binding_refs(ctx, *body, out);
-            }
-            TreeKind::LetExpr { defs, expr } => {
-                for &d in defs {
-                    Self::collect_match_binding_refs(ctx, d, out);
-                }
-                Self::collect_match_binding_refs(ctx, *expr, out);
-            }
-            TreeKind::ClassDecl { defs, .. } => {
-                for &d in defs {
-                    Self::collect_match_binding_refs(ctx, d, out);
-                }
-            }
-            TreeKind::MethodDecl { body, .. } => {
-                if let Some(b) = body {
-                    Self::collect_match_binding_refs(ctx, *b, out);
-                }
-            }
-            _ => {}
-        }
-    }
-
     /// Declare a binding variable in the outermost active `BasicBindingContext` directly inside
-    /// the nearest enclosing declaration fence (matching `TransPatterns.BasicBindingContext.bindingDeclared`),
-    /// or hoist to an enclosing `Block` fence if preserved (`MATCH_BINDING_TO_OUTER` or referenced
-    /// in later statements of that block).
+    /// the nearest enclosing declaration fence (`TransPatterns.BasicBindingContext.bindingDeclared`).
     fn declare_binding(
         &mut self,
         ctx: &mut CompilerContext<'_>,
@@ -659,33 +451,6 @@ impl TransPatterns {
             bty,
             orig_flags & !(flags::MATCH_BINDING | flags::MATCH_BINDING_TO_OUTER | flags::FINAL),
         );
-        let decl = Self::make_var_decl(ctx, pos, local_sym, None);
-
-        // Check if preserved into an enclosing `Block` fence (either via `MATCH_BINDING_TO_OUTER`
-        // or referenced by statements after the current statement in an enclosing block).
-        let outermost_used_fence = self
-            .scopes
-            .iter()
-            .enumerate()
-            .find(|(_, sc)| sc.can_hoist_stmt && sc.used_later.contains(&orig_sym))
-            .map(|(idx, _)| idx);
-
-        if let Some(fence_idx) = outermost_used_fence {
-            let scope = &mut self.scopes[fence_idx];
-            scope.vars.insert(orig_sym, local_sym);
-            scope.hoisted_for_stmt.push(decl);
-            return Some(local_sym);
-        }
-
-        if (orig_flags & flags::MATCH_BINDING_TO_OUTER) != 0 {
-            for scope in self.scopes.iter_mut().rev() {
-                if scope.can_hoist_stmt {
-                    scope.vars.insert(orig_sym, local_sym);
-                    scope.hoisted_for_stmt.push(decl);
-                    return Some(local_sym);
-                }
-            }
-        }
 
         // Delegate up through nested `BasicBindingContext`s to the outermost `Basic` scope
         // directly inside the nearest enclosing declaration fence (`BasicBindingContext.bindingDeclared`).
@@ -697,15 +462,12 @@ impl TransPatterns {
             target_idx = Some(idx);
         }
         if let Some(idx) = target_idx {
-            let scope = &mut self.scopes[idx];
-            scope.vars.insert(orig_sym, local_sym);
-            scope.decls.push(decl);
+            self.scopes[idx].insert(orig_sym, local_sym);
         } else if let Some(scope) = self.scopes.last_mut() {
-            scope.vars.insert(orig_sym, local_sym);
+            scope.insert(orig_sym, local_sym);
             if scope.can_hoist_stmt {
+                let decl = Self::make_var_decl(ctx, pos, local_sym, None);
                 scope.hoisted_for_stmt.push(decl);
-            } else {
-                scope.decls.push(decl);
             }
         }
         Some(local_sym)
@@ -713,41 +475,72 @@ impl TransPatterns {
 
     fn lookup_binding(&self, orig_sym: SymId) -> Option<SymId> {
         for scope in self.scopes.iter().rev() {
-            if let Some(&v) = scope.vars.get(&orig_sym) {
+            if let Some(v) = scope.get(orig_sym) {
                 return Some(v);
             }
         }
         None
     }
 
+    /// Emit hoisted `VarDecl`s for the current `BasicBindingContext`, prepending preserved
+    /// bindings (`flags::MATCH_BINDING_TO_OUTER`) into the immediate parent `Block` fence
+    /// (`TransPatterns.BasicBindingContext.bindingVars`).
+    fn binding_vars(&mut self, ctx: &mut CompilerContext<'_>, diag_pos: Pos) -> Vec<TreeId> {
+        let len = self.scopes.len();
+        if len == 0 || self.scopes[len - 1].vars.is_empty() {
+            return Vec::new();
+        }
+        let vars = std::mem::take(&mut self.scopes[len - 1].vars);
+        let parent_can_hoist = len >= 2 && self.scopes[len - 2].can_hoist_stmt;
+        let mut stats = Vec::with_capacity(vars.len());
+        for (orig_sym, local_sym) in vars {
+            let decl = Self::make_var_decl(ctx, diag_pos, local_sym, None);
+            let is_preserved = (ctx.syms[orig_sym].flags & flags::MATCH_BINDING_TO_OUTER) != 0;
+            if is_preserved && parent_can_hoist {
+                self.scopes[len - 2].insert(orig_sym, local_sym);
+                self.scopes[len - 2].hoisted_for_stmt.push(decl);
+            } else {
+                stats.push(decl);
+            }
+        }
+        stats
+    }
+
+    /// Wrap `expr` in nested single-decl `LetExpr`s matching `TransPatterns.BasicBindingContext.decorateExpression`.
     fn decorate_expression(&mut self, ctx: &mut CompilerContext<'_>, expr: TreeId) -> TreeId {
         let Some(scope) = self.scopes.last_mut() else {
             return expr;
         };
-        if scope.decls.is_empty() {
+        if scope.vars.is_empty() {
             return expr;
         }
-        let defs = std::mem::take(&mut scope.decls);
+        let vars = std::mem::take(&mut scope.vars);
         let pos = ctx.trees[expr].pos;
         let ty = ctx.trees[expr].ty;
-        ctx.trees.alloc(TreeNode {
-            pos,
-            end_pos: pos,
-            ty,
-            kind: TreeKind::LetExpr { defs, expr },
-        })
+        let mut cur = expr;
+        for (_, local_sym) in vars {
+            let decl = Self::make_var_decl(ctx, pos, local_sym, None);
+            cur = ctx.trees.alloc(TreeNode {
+                pos,
+                end_pos: pos,
+                ty,
+                kind: TreeKind::LetExpr {
+                    defs: vec![decl],
+                    expr: cur,
+                },
+            });
+        }
+        cur
     }
 
+    /// Wrap `stat` in a `Block` with non-preserved hoisted `VarDecl`s (`TransPatterns.BasicBindingContext.decorateStatement`).
     fn decorate_statement(&mut self, ctx: &mut CompilerContext<'_>, stat: TreeId) -> TreeId {
-        let Some(scope) = self.scopes.last_mut() else {
-            return stat;
-        };
-        if scope.decls.is_empty() {
+        let pos = ctx.trees[stat].pos;
+        let mut stats = self.binding_vars(ctx, pos);
+        if stats.is_empty() {
             return stat;
         }
-        let mut stats = std::mem::take(&mut scope.decls);
         stats.push(stat);
-        let pos = ctx.trees[stat].pos;
         ctx.trees.alloc(TreeNode {
             pos,
             end_pos: pos,
@@ -907,6 +700,32 @@ impl TransPatterns {
         })
     }
 
+    /// Right-associative `&&` join matching `TransPatterns.mergeConditions`.
+    fn merge_conditions(
+        ctx: &mut CompilerContext<'_>,
+        pos: Pos,
+        left: TreeId,
+        right: TreeId,
+    ) -> TreeId {
+        if let TreeKind::Binary {
+            op: BinaryOp::And,
+            rhs,
+            ..
+        } = ctx.trees[left].kind
+        {
+            let new_rhs = Self::merge_conditions(ctx, pos, rhs, right);
+            if let TreeKind::Binary {
+                rhs: ref mut r, ..
+            } = ctx.trees[left].kind
+            {
+                *r = new_rhs;
+            }
+            left
+        } else {
+            Self::make_binary(ctx, pos, BinaryOp::And, left, right)
+        }
+    }
+
     fn unroll_record_pattern(
         &mut self,
         ctx: &mut CompilerContext<'_>,
@@ -961,7 +780,7 @@ impl TransPatterns {
                     if let Some(g) = sub.guard {
                         second_level = Some(match second_level {
                             None => g,
-                            Some(prev) => Self::make_binary(ctx, pos, BinaryOp::And, prev, g),
+                            Some(prev) => Self::merge_conditions(ctx, pos, prev, g),
                         });
                     }
                     (sub.primary_pattern, false)
@@ -1025,12 +844,12 @@ impl TransPatterns {
 
             first_level = Some(match first_level {
                 None => check,
-                Some(prev) => Self::make_binary(ctx, pos, BinaryOp::And, prev, check),
+                Some(prev) => Self::merge_conditions(ctx, pos, prev, check),
             });
         }
 
         let guard = match (first_level, second_level) {
-            (Some(f), Some(s)) => Some(Self::make_binary(ctx, pos, BinaryOp::And, f, s)),
+            (Some(f), Some(s)) => Some(Self::merge_conditions(ctx, pos, f, s)),
             (Some(f), None) => Some(f),
             (None, Some(s)) => Some(s),
             (None, None) => None,
@@ -1388,6 +1207,816 @@ impl TransPatterns {
     }
 
     // ========================================================================
+    // Nested record-pattern switch grouping (`TransPatterns.processCases`, `fixupContinue`,
+    // `patchCompletingNormallyCases`, `ReplaceVar`, `TreeDiffer`)
+    // ========================================================================
+
+    /// Replace all `Ident` references to `from` with `to` across `tree` (including synthetic guards).
+    fn replace_var(&self, ctx: &mut CompilerContext<'_>, tree: TreeId, from: SymId, to: SymId) {
+        if from == to {
+            return;
+        }
+        match ctx.trees[tree].kind.clone() {
+            TreeKind::Ident { sym: Some(s), .. } if s == from => {
+                let to_name = ctx.syms[to].name;
+                if let TreeKind::Ident {
+                    ref mut name,
+                    ref mut sym,
+                } = ctx.trees[tree].kind
+                {
+                    *name = to_name;
+                    *sym = Some(to);
+                }
+            }
+            TreeKind::PatternCaseLabel { pat } => {
+                self.replace_var(ctx, pat, from, to);
+                if let Some(&sg) = self.synthetic_guards.get(&tree) {
+                    self.replace_var(ctx, sg, from, to);
+                }
+            }
+            TreeKind::Case {
+                labels,
+                guard,
+                stats,
+                ..
+            } => {
+                for l in labels {
+                    self.replace_var(ctx, l, from, to);
+                }
+                if let Some(g) = guard {
+                    self.replace_var(ctx, g, from, to);
+                }
+                for s in stats {
+                    self.replace_var(ctx, s, from, to);
+                }
+            }
+            TreeKind::Block { stats, .. } => {
+                for s in stats {
+                    self.replace_var(ctx, s, from, to);
+                }
+            }
+            TreeKind::If {
+                cond,
+                thenpart,
+                elsepart,
+            } => {
+                self.replace_var(ctx, cond, from, to);
+                self.replace_var(ctx, thenpart, from, to);
+                if let Some(e) = elsepart {
+                    self.replace_var(ctx, e, from, to);
+                }
+            }
+            TreeKind::WhileLoop { cond, body } | TreeKind::DoWhileLoop { body, cond } => {
+                self.replace_var(ctx, cond, from, to);
+                self.replace_var(ctx, body, from, to);
+            }
+            TreeKind::ForLoop {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                for s in init {
+                    self.replace_var(ctx, s, from, to);
+                }
+                if let Some(c) = cond {
+                    self.replace_var(ctx, c, from, to);
+                }
+                for s in step {
+                    self.replace_var(ctx, s, from, to);
+                }
+                self.replace_var(ctx, body, from, to);
+            }
+            TreeKind::EnhancedForLoop { var, expr, body } => {
+                self.replace_var(ctx, var, from, to);
+                self.replace_var(ctx, expr, from, to);
+                self.replace_var(ctx, body, from, to);
+            }
+            TreeKind::LabeledStatement { body, .. } => self.replace_var(ctx, body, from, to),
+            TreeKind::Synchronized { lock, body } => {
+                self.replace_var(ctx, lock, from, to);
+                self.replace_var(ctx, body, from, to);
+            }
+            TreeKind::Try {
+                resources,
+                body,
+                catchers,
+                finalizer,
+                ..
+            } => {
+                for r in resources {
+                    self.replace_var(ctx, r, from, to);
+                }
+                self.replace_var(ctx, body, from, to);
+                for c in catchers {
+                    self.replace_var(ctx, c, from, to);
+                }
+                if let Some(f) = finalizer {
+                    self.replace_var(ctx, f, from, to);
+                }
+            }
+            TreeKind::Catch { body, .. } => self.replace_var(ctx, body, from, to),
+            TreeKind::Switch {
+                selector, cases, ..
+            }
+            | TreeKind::SwitchExpression {
+                selector, cases, ..
+            } => {
+                self.replace_var(ctx, selector, from, to);
+                for c in cases {
+                    self.replace_var(ctx, c, from, to);
+                }
+            }
+            TreeKind::ConstantCaseLabel { expr }
+            | TreeKind::Exec { expr }
+            | TreeKind::Throw { expr }
+            | TreeKind::Yield { value: expr, .. }
+            | TreeKind::Parens { expr }
+            | TreeKind::Unary { arg: expr, .. }
+            | TreeKind::TypeCast { expr, .. }
+            | TreeKind::Select { selected: expr, .. }
+            | TreeKind::MemberReference { expr, .. } => {
+                self.replace_var(ctx, expr, from, to);
+            }
+            TreeKind::InstanceOf { expr, pattern } => {
+                self.replace_var(ctx, expr, from, to);
+                self.replace_var(ctx, pattern, from, to);
+            }
+            TreeKind::Return { expr } | TreeKind::VarDecl { init: expr, .. } => {
+                if let Some(e) = expr {
+                    self.replace_var(ctx, e, from, to);
+                }
+            }
+            TreeKind::Assert { cond, detail } => {
+                self.replace_var(ctx, cond, from, to);
+                if let Some(d) = detail {
+                    self.replace_var(ctx, d, from, to);
+                }
+            }
+            TreeKind::Binary { lhs, rhs, .. }
+            | TreeKind::Assign { lhs, rhs }
+            | TreeKind::AssignOp { lhs, rhs, .. }
+            | TreeKind::Indexed {
+                indexed: lhs,
+                index: rhs,
+            } => {
+                self.replace_var(ctx, lhs, from, to);
+                self.replace_var(ctx, rhs, from, to);
+            }
+            TreeKind::Conditional {
+                cond,
+                truepart,
+                falsepart,
+                ..
+            } => {
+                self.replace_var(ctx, cond, from, to);
+                self.replace_var(ctx, truepart, from, to);
+                self.replace_var(ctx, falsepart, from, to);
+            }
+            TreeKind::Apply { meth, args, .. } => {
+                self.replace_var(ctx, meth, from, to);
+                for a in args {
+                    self.replace_var(ctx, a, from, to);
+                }
+            }
+            TreeKind::NewClass {
+                encl, args, def, ..
+            } => {
+                if let Some(e) = encl {
+                    self.replace_var(ctx, e, from, to);
+                }
+                for a in args {
+                    self.replace_var(ctx, a, from, to);
+                }
+                if let Some(d) = def {
+                    self.replace_var(ctx, d, from, to);
+                }
+            }
+            TreeKind::NewArray { dims, elems, .. } => {
+                for d in dims {
+                    self.replace_var(ctx, d, from, to);
+                }
+                if let Some(es) = elems {
+                    for e in es {
+                        self.replace_var(ctx, e, from, to);
+                    }
+                }
+            }
+            TreeKind::Lambda { body, .. } => self.replace_var(ctx, body, from, to),
+            TreeKind::LetExpr { defs, expr } => {
+                for d in defs {
+                    self.replace_var(ctx, d, from, to);
+                }
+                self.replace_var(ctx, expr, from, to);
+            }
+            _ => {}
+        }
+    }
+
+    /// Structural tree equivalence modulo alpha-renaming of bound variables (`TreeDiffer`).
+    fn trees_equiv(
+        ctx: &mut CompilerContext<'_>,
+        a: TreeId,
+        b: TreeId,
+        var_map: &mut HashMap<SymId, SymId>,
+    ) -> bool {
+        let ta = ctx.trees[a].ty;
+        let tb = ctx.trees[b].ty;
+        if let (Some(xa), Some(xb)) = (ta, tb)
+            && !types::is_same_type(ctx, xa, xb)
+        {
+            return false;
+        }
+        match (ctx.trees[a].kind.clone(), ctx.trees[b].kind.clone()) {
+            (TreeKind::Ident { sym: sa, .. }, TreeKind::Ident { sym: sb, .. }) => match (sa, sb) {
+                (Some(xa), Some(xb)) => var_map.get(&xa).copied().unwrap_or(xa) == xb,
+                (None, None) => true,
+                _ => false,
+            },
+            (
+                TreeKind::Select {
+                    selected: sa,
+                    sym: syma,
+                    ..
+                },
+                TreeKind::Select {
+                    selected: sb,
+                    sym: symb,
+                    ..
+                },
+            ) => syma == symb && Self::trees_equiv(ctx, sa, sb, var_map),
+            (
+                TreeKind::Apply {
+                    meth: ma, args: aa, ..
+                },
+                TreeKind::Apply {
+                    meth: mb, args: ab, ..
+                },
+            ) => {
+                aa.len() == ab.len()
+                    && Self::trees_equiv(ctx, ma, mb, var_map)
+                    && aa
+                        .iter()
+                        .zip(ab.iter())
+                        .all(|(&x, &y)| Self::trees_equiv(ctx, x, y, var_map))
+            }
+            (
+                TreeKind::TypeCast { expr: ea, .. },
+                TreeKind::TypeCast { expr: eb, .. },
+            ) => Self::trees_equiv(ctx, ea, eb, var_map),
+            (TreeKind::Parens { expr: ea }, TreeKind::Parens { expr: eb }) => {
+                Self::trees_equiv(ctx, ea, eb, var_map)
+            }
+            (
+                TreeKind::LetExpr { defs: da, expr: ea },
+                TreeKind::LetExpr { defs: db, expr: eb },
+            ) => {
+                da.len() == db.len()
+                    && da
+                        .iter()
+                        .zip(db.iter())
+                        .all(|(&x, &y)| Self::trees_equiv(ctx, x, y, var_map))
+                    && Self::trees_equiv(ctx, ea, eb, var_map)
+            }
+            (
+                TreeKind::VarDecl {
+                    init: ia, sym: sa, ..
+                },
+                TreeKind::VarDecl {
+                    init: ib, sym: sb, ..
+                },
+            ) => {
+                let init_ok = match (ia, ib) {
+                    (Some(x), Some(y)) => Self::trees_equiv(ctx, x, y, var_map),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !init_ok {
+                    return false;
+                }
+                if let (Some(xa), Some(xb)) = (sa, sb) {
+                    var_map.insert(xa, xb);
+                }
+                true
+            }
+            (TreeKind::Block { stats: sa, .. }, TreeKind::Block { stats: sb, .. }) => {
+                sa.len() == sb.len()
+                    && sa
+                        .iter()
+                        .zip(sb.iter())
+                        .all(|(&x, &y)| Self::trees_equiv(ctx, x, y, var_map))
+            }
+            (
+                TreeKind::Try {
+                    resources: ra,
+                    body: ba,
+                    catchers: ca,
+                    finalizer: fa,
+                    ..
+                },
+                TreeKind::Try {
+                    resources: rb,
+                    body: bb,
+                    catchers: cb,
+                    finalizer: fb,
+                    ..
+                },
+            ) => {
+                ra.len() == rb.len()
+                    && ca.len() == cb.len()
+                    && ra
+                        .iter()
+                        .zip(rb.iter())
+                        .all(|(&x, &y)| Self::trees_equiv(ctx, x, y, var_map))
+                    && Self::trees_equiv(ctx, ba, bb, var_map)
+                    && ca
+                        .iter()
+                        .zip(cb.iter())
+                        .all(|(&x, &y)| Self::trees_equiv(ctx, x, y, var_map))
+                    && match (fa, fb) {
+                        (Some(x), Some(y)) => Self::trees_equiv(ctx, x, y, var_map),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            }
+            (
+                TreeKind::Catch {
+                    param: pa,
+                    body: ba,
+                },
+                TreeKind::Catch {
+                    param: pb,
+                    body: bb,
+                },
+            ) => {
+                Self::trees_equiv(ctx, pa, pb, var_map) && Self::trees_equiv(ctx, ba, bb, var_map)
+            }
+            (TreeKind::Exec { expr: ea }, TreeKind::Exec { expr: eb })
+            | (TreeKind::Throw { expr: ea }, TreeKind::Throw { expr: eb }) => {
+                Self::trees_equiv(ctx, ea, eb, var_map)
+            }
+            (
+                TreeKind::Assign { lhs: la, rhs: ra },
+                TreeKind::Assign { lhs: lb, rhs: rb },
+            ) => Self::trees_equiv(ctx, la, lb, var_map) && Self::trees_equiv(ctx, ra, rb, var_map),
+            (
+                TreeKind::NewClass {
+                    constructor: ca,
+                    args: aa,
+                    ..
+                },
+                TreeKind::NewClass {
+                    constructor: cb,
+                    args: ab,
+                    ..
+                },
+            ) => {
+                ca == cb
+                    && aa.len() == ab.len()
+                    && aa
+                        .iter()
+                        .zip(ab.iter())
+                        .all(|(&x, &y)| Self::trees_equiv(ctx, x, y, var_map))
+            }
+            (
+                TreeKind::Literal {
+                    typetag: ta,
+                    value: va,
+                },
+                TreeKind::Literal {
+                    typetag: tb,
+                    value: vb,
+                },
+            ) => ta == tb && va == vb,
+            _ => false,
+        }
+    }
+
+    /// Duplicate fall-through case bodies when the next case has a guard (`TransPatterns.patchCompletingNormallyCases`).
+    fn patch_completing_normally_cases(&self, ctx: &mut CompilerContext<'_>, cases: &[TreeId]) {
+        for i in 0..cases.len().saturating_sub(1) {
+            let cur = cases[i];
+            let next = cases[i + 1];
+            let cur_falls_through = matches!(
+                ctx.trees[cur].kind,
+                TreeKind::Case {
+                    case_kind: CaseKind::Statement,
+                    completes_normally: true,
+                    ..
+                }
+            );
+            if !cur_falls_through {
+                continue;
+            }
+            let next_has_guard = match &ctx.trees[next].kind {
+                TreeKind::Case { labels, guard, .. } => {
+                    guard.is_some()
+                        || labels
+                            .iter()
+                            .any(|l| self.synthetic_guards.contains_key(l))
+                }
+                _ => false,
+            };
+            if !next_has_guard {
+                continue;
+            }
+            let mut new_stats = Vec::new();
+            for &c in &cases[i..] {
+                if let TreeKind::Case {
+                    ref stats,
+                    completes_normally,
+                    ..
+                } = ctx.trees[c].kind
+                {
+                    new_stats.extend(stats.iter().copied());
+                    if !completes_normally {
+                        break;
+                    }
+                }
+            }
+            if let TreeKind::Case {
+                ref mut stats,
+                ref mut completes_normally,
+                ..
+            } = ctx.trees[cur].kind
+            {
+                *stats = new_stats;
+                *completes_normally = false;
+            }
+        }
+    }
+
+    fn is_unnamed_var(ctx: &CompilerContext<'_>, sym: SymId) -> bool {
+        let name = ctx.syms[sym].name;
+        name == ctx.names.underscore || name == ctx.names.empty
+    }
+
+    /// Group consecutive record-pattern cases with the same primary binding type and equivalent
+    /// first-component accessor check into a shared nested pattern switch (`TransPatterns.processCases`).
+    fn process_cases(
+        &mut self,
+        ctx: &mut CompilerContext<'_>,
+        current_switch: TreeId,
+        input_cases: Vec<TreeId>,
+    ) -> Vec<TreeId> {
+        let mut accummulator: Vec<TreeId> = Vec::new();
+        let mut result: Vec<TreeId> = Vec::new();
+
+        let resolve_acc = |this: &mut Self,
+                           ctx: &mut CompilerContext<'_>,
+                           acc: &mut Vec<TreeId>,
+                           out: &mut Vec<TreeId>,
+                           common_binding: Option<SymId>,
+                           common_nested_expr: Option<TreeId>| {
+            if acc.len() > 1 {
+                let common_binding = common_binding.expect("common_binding set when acc.len() > 1");
+                let common_nested_expr =
+                    common_nested_expr.expect("common_nested_expr set when acc.len() > 1");
+                let acc_len = acc.len();
+                let mut nested_cases: Vec<TreeId> = Vec::with_capacity(acc_len + 1);
+                let mut has_unconditional = false;
+                let mut has_guard = false;
+                let mut leading_label = None;
+
+                for (idx, &acc_case) in acc.iter().enumerate() {
+                    let cpos = ctx.trees[acc_case].pos;
+                    let (acc_labels, acc_guard, acc_stats) = match ctx.trees[acc_case].kind.clone() {
+                        TreeKind::Case {
+                            labels,
+                            guard,
+                            stats,
+                            ..
+                        } => (labels, guard, stats),
+                        _ => continue,
+                    };
+                    let first_lbl = acc_labels[0];
+                    if idx == 0 {
+                        leading_label = Some(first_lbl);
+                    }
+                    let acc_binding = match ctx.trees[first_lbl].kind {
+                        TreeKind::PatternCaseLabel { pat } => match ctx.trees[pat].kind {
+                            TreeKind::BindingPattern { var } => match ctx.trees[var].kind {
+                                TreeKind::VarDecl { sym: Some(s), .. } => s,
+                                _ => continue,
+                            },
+                            _ => continue,
+                        },
+                        _ => continue,
+                    };
+                    this.replace_var(ctx, acc_case, acc_binding, common_binding);
+
+                    let synth_guard = this.synthetic_guards.remove(&first_lbl);
+                    let (instanceof_check, new_guard) = match synth_guard {
+                        Some(sg) => match ctx.trees[sg].kind {
+                            TreeKind::Binary {
+                                op: BinaryOp::And,
+                                lhs,
+                                rhs,
+                                ..
+                            } => (lhs, Some(rhs)),
+                            _ => (sg, None),
+                        },
+                        None => continue,
+                    };
+                    let binding_pat = match ctx.trees[instanceof_check].kind {
+                        TreeKind::InstanceOf { pattern, .. } => pattern,
+                        _ => continue,
+                    };
+                    let allow_null = this
+                        .allow_null_tests
+                        .get(&instanceof_check)
+                        .copied()
+                        .unwrap_or(false);
+                    let bty = Self::primary_pattern_type(ctx, binding_pat);
+                    let nested_expr_ty = ctx.trees[common_nested_expr]
+                        .ty
+                        .unwrap_or(ctx.symtab.object_type);
+                    let is_last = idx + 1 == acc_len;
+                    has_unconditional = if !types::is_primitive(ctx, bty) {
+                        allow_null
+                    } else {
+                        types::is_same_type(ctx, nested_expr_ty, bty)
+                    } && is_last;
+
+                    let new_pat_lbl = ctx.trees.alloc(TreeNode::new(
+                        cpos,
+                        TreeKind::PatternCaseLabel { pat: binding_pat },
+                    ));
+                    if let Some(ng) = new_guard {
+                        this.synthetic_guards.insert(new_pat_lbl, ng);
+                    }
+                    let new_labels = if has_unconditional {
+                        let null_lit = Self::make_null_lit(ctx, cpos);
+                        let null_lbl = ctx.trees.alloc(TreeNode::new(
+                            cpos,
+                            TreeKind::ConstantCaseLabel { expr: null_lit },
+                        ));
+                        vec![null_lbl, new_pat_lbl]
+                    } else {
+                        vec![new_pat_lbl]
+                    };
+                    let nested_case = ctx.trees.alloc(TreeNode::new(
+                        cpos,
+                        TreeKind::Case {
+                            case_kind: CaseKind::Statement,
+                            labels: new_labels,
+                            guard: acc_guard,
+                            stats: acc_stats,
+                            completes_normally: false,
+                        },
+                    ));
+                    nested_cases.push(nested_case);
+                    has_guard = new_guard.is_some() || acc_guard.is_some();
+                }
+
+                let sw_pos = ctx.trees[common_nested_expr].pos;
+                if has_guard || !has_unconditional {
+                    let cont = ctx.trees.alloc(TreeNode::new(
+                        sw_pos,
+                        TreeKind::Continue {
+                            label: None,
+                            target: Some(current_switch),
+                        },
+                    ));
+                    let def_lbl = ctx
+                        .trees
+                        .alloc(TreeNode::new(sw_pos, TreeKind::DefaultCaseLabel));
+                    let labels = if has_unconditional {
+                        vec![def_lbl]
+                    } else {
+                        let null_lit = Self::make_null_lit(ctx, sw_pos);
+                        let null_lbl = ctx.trees.alloc(TreeNode::new(
+                            sw_pos,
+                            TreeKind::ConstantCaseLabel { expr: null_lit },
+                        ));
+                        vec![null_lbl, def_lbl]
+                    };
+                    let cont_case = ctx.trees.alloc(TreeNode::new(
+                        sw_pos,
+                        TreeKind::Case {
+                            case_kind: CaseKind::Statement,
+                            labels,
+                            guard: None,
+                            stats: vec![cont],
+                            completes_normally: false,
+                        },
+                    ));
+                    nested_cases.push(cont_case);
+                }
+
+                let new_switch = ctx.trees.alloc(TreeNode::new(
+                    sw_pos,
+                    TreeKind::Switch {
+                        selector: common_nested_expr,
+                        cases: nested_cases,
+                        has_total_pattern: has_unconditional,
+                        pattern_switch: true,
+                    },
+                ));
+                let lead_lbl = leading_label.expect("leading_label set");
+                this.synthetic_guards.remove(&lead_lbl);
+                let merged_case = ctx.trees.alloc(TreeNode::new(
+                    ctx.trees[acc[0]].pos,
+                    TreeKind::Case {
+                        case_kind: CaseKind::Statement,
+                        labels: vec![lead_lbl],
+                        guard: None,
+                        stats: vec![new_switch],
+                        completes_normally: false,
+                    },
+                ));
+                out.push(merged_case);
+            } else {
+                out.extend(acc.iter().copied());
+            }
+            acc.clear();
+        };
+
+        let mut common_binding: Option<SymId> = None;
+        let mut common_nested_expr: Option<TreeId> = None;
+        let mut previous_nullable = false;
+        let mut previous_completes_normally = false;
+
+        for case_tree in input_cases {
+            let (labels, cur_completes) = match ctx.trees[case_tree].kind.clone() {
+                TreeKind::Case {
+                    labels,
+                    completes_normally,
+                    ..
+                } => (labels, completes_normally),
+                _ => {
+                    resolve_acc(
+                        self,
+                        ctx,
+                        &mut accummulator,
+                        &mut result,
+                        common_binding,
+                        common_nested_expr,
+                    );
+                    common_binding = None;
+                    common_nested_expr = None;
+                    result.push(case_tree);
+                    continue;
+                }
+            };
+
+            let mut current_binding: Option<SymId> = None;
+            let mut current_nullable = false;
+            let mut current_nested_expr: Option<TreeId> = None;
+
+            if labels.len() == 1
+                && let TreeKind::PatternCaseLabel { pat } = ctx.trees[labels[0]].kind
+                && let TreeKind::BindingPattern { var } = ctx.trees[pat].kind
+                && let TreeKind::VarDecl { sym: Some(bsym), .. } = ctx.trees[var].kind
+                && let Some(&sg) = self.synthetic_guards.get(&labels[0])
+            {
+                let maybe_inst = match ctx.trees[sg].kind {
+                    TreeKind::Binary {
+                        op: BinaryOp::And,
+                        lhs,
+                        ..
+                    } => Some(lhs),
+                    TreeKind::InstanceOf { .. } => Some(sg),
+                    _ => None,
+                };
+                if let Some(inst) = maybe_inst
+                    && let TreeKind::InstanceOf { expr, pattern } = ctx.trees[inst].kind
+                    && matches!(ctx.trees[pattern].kind, TreeKind::BindingPattern { .. })
+                {
+                    current_binding = Some(bsym);
+                    current_nullable = self.allow_null_tests.get(&inst).copied().unwrap_or(false);
+                    current_nested_expr = Some(expr);
+                }
+            }
+
+            if common_binding.is_none() {
+                if current_binding.is_some() {
+                    common_binding = current_binding;
+                    common_nested_expr = current_nested_expr;
+                    accummulator.push(case_tree);
+                } else {
+                    result.push(case_tree);
+                }
+            } else if let (Some(cb), Some(cur_b), Some(cne), Some(cur_ne)) = (
+                common_binding,
+                current_binding,
+                common_nested_expr,
+                current_nested_expr,
+            ) && ctx.types[ctx.syms[cb].ty].tsym == ctx.types[ctx.syms[cur_b].ty].tsym
+                && Self::is_unnamed_var(ctx, cb) == Self::is_unnamed_var(ctx, cur_b)
+                && !previous_nullable
+                && !current_nullable
+                && !previous_completes_normally
+                && !cur_completes
+                && {
+                    let mut vmap = HashMap::new();
+                    vmap.insert(cb, cur_b);
+                    Self::trees_equiv(ctx, cne, cur_ne, &mut vmap)
+                }
+            {
+                accummulator.push(case_tree);
+            } else {
+                resolve_acc(
+                    self,
+                    ctx,
+                    &mut accummulator,
+                    &mut result,
+                    common_binding,
+                    common_nested_expr,
+                );
+                if current_binding.is_some() {
+                    accummulator.push(case_tree);
+                } else {
+                    result.push(case_tree);
+                }
+                common_binding = current_binding;
+                common_nested_expr = current_nested_expr;
+            }
+            previous_nullable = current_nullable;
+            previous_completes_normally = cur_completes;
+        }
+        resolve_acc(
+            self,
+            ctx,
+            &mut accummulator,
+            &mut result,
+            common_binding,
+            common_nested_expr,
+        );
+        result
+    }
+
+    /// Inject `index = current_case_index + 1;` before any `continue` targeting `switch_tree`
+    /// inside nested switch cases (`TransPatterns.fixupContinue`).
+    fn fixup_continue(
+        ctx: &mut CompilerContext<'_>,
+        switch_tree: TreeId,
+        tree: TreeId,
+        index_var: SymId,
+        current_case_index: i32,
+    ) {
+        match ctx.trees[tree].kind.clone() {
+            TreeKind::Case { stats, .. } => {
+                if stats.len() == 1
+                    && let TreeKind::Continue { target, .. } = ctx.trees[stats[0]].kind
+                    && target == Some(switch_tree)
+                {
+                    let cpos = ctx.trees[stats[0]].pos;
+                    let lhs = Self::make_ident(ctx, cpos, index_var);
+                    let rhs = Self::make_int_lit(ctx, cpos, current_case_index + 1);
+                    let assign = ctx.trees.alloc(TreeNode {
+                        pos: cpos,
+                        end_pos: cpos,
+                        ty: Some(ctx.symtab.int_type),
+                        kind: TreeKind::Assign { lhs, rhs },
+                    });
+                    let exec = ctx
+                        .trees
+                        .alloc(TreeNode::new(cpos, TreeKind::Exec { expr: assign }));
+                    if let TreeKind::Case {
+                        stats: ref mut ss, ..
+                    } = ctx.trees[tree].kind
+                    {
+                        ss.insert(0, exec);
+                    }
+                    return;
+                }
+                for s in stats {
+                    Self::fixup_continue(ctx, switch_tree, s, index_var, current_case_index);
+                }
+            }
+            TreeKind::Block { stats, .. } => {
+                for s in stats {
+                    Self::fixup_continue(ctx, switch_tree, s, index_var, current_case_index);
+                }
+            }
+            TreeKind::Switch { cases, .. } | TreeKind::SwitchExpression { cases, .. } => {
+                for c in cases {
+                    Self::fixup_continue(ctx, switch_tree, c, index_var, current_case_index);
+                }
+            }
+            TreeKind::If {
+                thenpart, elsepart, ..
+            } => {
+                Self::fixup_continue(ctx, switch_tree, thenpart, index_var, current_case_index);
+                if let Some(el) = elsepart {
+                    Self::fixup_continue(ctx, switch_tree, el, index_var, current_case_index);
+                }
+            }
+            TreeKind::LetExpr { defs, expr } => {
+                for d in defs {
+                    Self::fixup_continue(ctx, switch_tree, d, index_var, current_case_index);
+                }
+                Self::fixup_continue(ctx, switch_tree, expr, index_var, current_case_index);
+            }
+            TreeKind::LabeledStatement { body, .. } => {
+                Self::fixup_continue(ctx, switch_tree, body, index_var, current_case_index);
+            }
+            _ => {}
+        }
+    }
+
+    // ========================================================================
     // Pattern Switch translation (`TransPatterns.handleSwitch`)
     // ========================================================================
 
@@ -1496,6 +2125,9 @@ impl TransPatterns {
             }
             unrolled_cases.push(case_tree);
         }
+
+        self.patch_completing_normally_cases(ctx, &unrolled_cases);
+        let unrolled_cases = self.process_cases(ctx, tree, unrolled_cases);
 
         // Step 2: Create selector temp + restart index locals.
         let mut prelude_stats: Vec<TreeId> = Vec::new();
@@ -1614,7 +2246,6 @@ impl TransPatterns {
 
         // Step 4: Translate each case arm: emit binding assignments + guard/nested-pattern restart checks,
         // and replace labels with integer indices (splitting multi-label cases so `Gen` gets 1 label per Case!).
-        self.scopes.push(BindingScope::fence());
         let mut case_index: i32 = 0;
         let mut has_default = false;
         let mut final_cases: Vec<TreeId> = Vec::new();
@@ -1680,11 +2311,8 @@ impl TransPatterns {
                 let translated_body: Vec<TreeId> =
                     stats.into_iter().map(|s| self.translate(ctx, s)).collect();
 
-                let scope_decls = self
-                    .scopes
-                    .pop()
-                    .map(|s| s.decls)
-                    .unwrap_or_default();
+                let scope_decls = self.binding_vars(ctx, cpos);
+                self.scopes.pop();
                 self.current_value = prev_val;
 
                 new_stats.extend(scope_decls);
@@ -1734,6 +2362,10 @@ impl TransPatterns {
                 new_stats.extend(translated_body);
             } else {
                 new_stats = stats.into_iter().map(|s| self.translate(ctx, s)).collect();
+            }
+
+            for &s in &new_stats {
+                Self::fixup_continue(ctx, tree, s, idx_var, case_index);
             }
 
             // Convert labels to integer constant labels (or default), flattening multi-label cases
@@ -1861,7 +2493,6 @@ impl TransPatterns {
             // is prepended before the user cases.
             final_cases.insert(0, def_case);
         }
-        self.scopes.pop();
 
         match &mut ctx.trees[tree].kind {
             TreeKind::Switch {
@@ -1959,15 +2590,8 @@ impl TransPatterns {
             TreeKind::Block { stats, .. } => {
                 self.scopes.push(BindingScope::block_fence());
                 let mut out_stats = Vec::with_capacity(stats.len());
-                for i in 0..stats.len() {
-                    let mut used_later = HashSet::new();
-                    for &later in &stats[i + 1..] {
-                        Self::collect_match_binding_refs(ctx, later, &mut used_later);
-                    }
-                    if let Some(scope) = self.scopes.last_mut() {
-                        scope.used_later = used_later;
-                    }
-                    let translated = self.translate(ctx, stats[i]);
+                for stmt in stats {
+                    let translated = self.translate(ctx, stmt);
                     if let Some(scope) = self.scopes.last_mut()
                         && !scope.hoisted_for_stmt.is_empty()
                     {
@@ -2047,8 +2671,15 @@ impl TransPatterns {
                 let mut res_expr = self.translate(ctx, primary_pat);
 
                 if !allow_null || !types::is_subtype(ctx, ctx.syms[temp_sym].ty, principal_ty) {
-                    let t_ident = Self::make_ident(ctx, pos, temp_sym);
-                    let tt = Self::make_type_test(ctx, pos, t_ident, principal_ty);
+                    let temp_ty = ctx.syms[temp_sym].ty;
+                    let tt = if types::is_primitive(ctx, temp_ty)
+                        && types::is_same_type(ctx, temp_ty, principal_ty)
+                    {
+                        Self::make_bool_lit(ctx, pos, true)
+                    } else {
+                        let t_ident = Self::make_ident(ctx, pos, temp_sym);
+                        Self::make_type_test(ctx, pos, t_ident, principal_ty)
+                    };
                     res_expr = Self::make_binary(ctx, pos, BinaryOp::And, tt, res_expr);
                 }
 

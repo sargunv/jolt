@@ -360,6 +360,34 @@ impl PoolWriter {
         }
     }
 
+    /// Put a synthetic erased array type `[...<elem>` as `CONSTANT_Class`.
+    pub(crate) fn put_class_array_type(
+        &mut self,
+        ctx: &CompilerContext<'_>,
+        dims: u8,
+        elem: TypeId,
+    ) -> u16 {
+        let mut inner_refs = Vec::new();
+        let mut desc = String::with_capacity(usize::from(dims) + 32);
+        for _ in 0..dims {
+            desc.push('[');
+        }
+        assemble_erased_sig(ctx, erasure(ctx, elem), &mut desc, &mut inner_refs);
+        for c in inner_refs {
+            self.enter_inner(ctx, c);
+        }
+        let key = PoolKey::Class(desc.clone());
+        self.write_if_needed(
+            ctx,
+            key,
+            PendingPoolItem::Class {
+                internal_name: desc,
+                csym: None,
+            },
+            false,
+        )
+    }
+
     /// Put an internal class name directly as `CONSTANT_Class`.
     pub(crate) fn put_class_name(&mut self, ctx: &CompilerContext<'_>, internal_name: &str) -> u16 {
         let s = internal_name.to_owned();

@@ -1674,21 +1674,9 @@ impl TransTypes {
                 {
                     new_expr = inner;
                 }
-                // Intersection type cast: cast to every secondary bound too!
+                // Intersection type cast: cast to every explicit secondary bound too (`TransTypes.visitTypeCast`).
                 if types::is_intersection(ctx, orig_target) {
-                    let bounds = match &ctx.types[orig_target].kind {
-                        TypeKind::Class(c) => {
-                            let mut bs = Vec::new();
-                            if let Some(st) = c.supertype_field {
-                                bs.push(st);
-                            }
-                            if let Some(ref intfs) = c.interfaces_field {
-                                bs.extend(intfs.iter().copied());
-                            }
-                            bs
-                        }
-                        _ => Vec::new(),
-                    };
+                    let bounds = types::intersection_explicit_components(ctx, orig_target);
                     for b in bounds {
                         let eb = types::erasure(ctx, b);
                         if !types::is_same_type(ctx, eb, erased_target)

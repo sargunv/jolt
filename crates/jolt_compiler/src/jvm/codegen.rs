@@ -185,8 +185,9 @@ pub(crate) fn gen_class(ctx: &mut CompilerContext<'_>, env: EnvId, cdef: TreeId)
         TreeKind::ClassDecl { defs, .. } => defs.clone(),
         _ => Vec::new(),
     };
-    let toplevel_pos = ctx.trees[toplevel].pos;
-    let method_defs = g.normalize_defs(ctx, &defs, csym, toplevel_pos);
+    let _ = toplevel;
+    // Match `TreeMaker.forToplevel`, which initializes `make.pos = Position.FIRSTPOS` (0).
+    let method_defs = g.normalize_defs(ctx, &defs, csym, 0);
     g.generate_references_to_pruned_consts(ctx, &method_defs, csym);
 
     let root_frame = GenEnvFrame::new(cdef, None, 0);
@@ -377,7 +378,7 @@ impl Gen {
             return;
         }
         let too_long = match cv {
-            Some(ConstValue::String(s)) => s.len() >= MAX_STRING_LENGTH,
+            Some(ConstValue::String(s)) => s.encode_utf16().count() >= MAX_STRING_LENGTH,
             Some(ConstValue::Utf16(u)) => u.len() >= MAX_STRING_LENGTH,
             _ => false,
         };
@@ -521,8 +522,12 @@ impl Gen {
                             _ => None,
                         };
                         if !is_static {
-                            last_make_pos = pos;
-                            let stmt = make_field_assignment(ctx, pos, vsym, init_expr);
+                            // Match `Gen.normalizeDefs`: instance field initializers use
+                            // `make.at(vdef.pos())` -> `getStartPosition()` (modifiers/type start),
+                            // whereas static field initializers use `make.at(vdef.pos)`.
+                            let start_pos = tree_start_pos(ctx, def);
+                            last_make_pos = start_pos;
+                            let stmt = make_field_assignment(ctx, start_pos, vsym, init_expr);
                             init_code.push(stmt);
                         } else if cv.is_none() {
                             last_make_pos = pos;
@@ -881,6 +886,17 @@ impl Gen {
                 res
             }
             TreeKind::LetExpr { defs, expr } => {
+                // Match `Lower.visitStringSwitch`, whose synthetic inner `SwitchExpression`
+                // has `endpos = NOPOS` (so `end_pos_of` resolves to `pos`, not the closing `}`).
+                if matches!(
+                    ctx.trees[expr].kind,
+                    TreeKind::SwitchExpression {
+                        pattern_switch: false,
+                        ..
+                    }
+                ) {
+                    ctx.trees[expr].end_pos = NOPOS;
+                }
                 self.code_mut().resolve_pending(ctx);
                 let limit = self.code_ref().nextreg;
                 let stack_sz = self.code_ref().state.stacksize;
@@ -1592,14 +1608,15 @@ impl Gen {
             return;
         }
 
-        let effective_finalizer = if has_finally { finalizer } else { None };
+        // Match `Lower.visitTry`: once catchers are present, keep `finalizer` as-is
+        // even if it is an empty block (`finally {}`).
         let old_env_idx = self.current_env;
         let try_env = self.push_env(tree, old_env_idx);
-        let body_only = effective_finalizer.is_some_and(|f| {
+        let body_only = finalizer.is_some_and(|f| {
             matches!(ctx.trees[f].kind, TreeKind::Block { flags: fflags, .. } if (fflags & flags::BODY_ONLY_FINALIZE) != 0)
         });
         self.frames[try_env].finalize = Some(GenFinalizer::Try {
-            finalizer: effective_finalizer,
+            finalizer,
             old_env_idx,
             body_only,
         });
@@ -1987,6 +2004,17 @@ impl Gen {
                 self.gen_expr(ctx, expr, ety)
             }
             TreeKind::LetExpr { defs, expr } => {
+                // Match `Lower.visitStringSwitch`, whose synthetic inner `SwitchExpression`
+                // has `endpos = NOPOS` (so `end_pos_of` resolves to `pos`, not the closing `}`).
+                if matches!(
+                    ctx.trees[expr].kind,
+                    TreeKind::SwitchExpression {
+                        pattern_switch: false,
+                        ..
+                    }
+                ) {
+                    ctx.trees[expr].end_pos = NOPOS;
+                }
                 self.code_mut().resolve_pending(ctx);
                 let limit = self.code_ref().nextreg;
                 let stack_sz = self.code_ref().state.stacksize;
@@ -2434,6 +2462,12 @@ impl Gen {
             let _ = self
                 .gen_expr(ctx, falsepart, pt)
                 .load(ctx, self.code.as_mut().unwrap(), &mut self.pool);
+        }
+        if let Some(tp_ty) = ctx.trees[truepart].ty {
+            complete_type_hierarchy(ctx, tp_ty);
+        }
+        if let Some(fp_ty) = ctx.trees[falsepart].ty {
+            complete_type_hierarchy(ctx, fp_ty);
         }
         self.code_mut().resolve_here(then_exit);
         Item::make_stack(ctx, pt)
@@ -3422,7 +3456,74 @@ fn collect_pruned_const_idents(
     }
 }
 
-fn vtype_to_type(ctx: &CompilerContext<'_>, vt: VerificationType) -> TypeId {
+fn tree_start_pos(ctx: &CompilerContext<'_>, tree: TreeId) -> Pos {
+    match &ctx.trees[tree].kind {
+        TreeKind::VarDecl { mods, vartype, .. } => {
+            if ctx.trees[*mods].pos != NOPOS {
+                ctx.trees[*mods].pos
+            } else if let Some(vt) = *vartype
+                && ctx.trees[vt].pos != NOPOS
+            {
+                tree_start_pos(ctx, vt)
+            } else {
+                ctx.trees[tree].pos
+            }
+        }
+        TreeKind::TypeApply { clazz, .. } => tree_start_pos(ctx, *clazz),
+        TreeKind::TypeArray { elemtype } => tree_start_pos(ctx, *elemtype),
+        TreeKind::Select { selected, .. } => tree_start_pos(ctx, *selected),
+        TreeKind::AnnotatedType {
+            annotations,
+            underlying_type,
+        } => {
+            if let Some(&first_ann) = annotations.first() {
+                if matches!(
+                    ctx.trees[*underlying_type].kind,
+                    TreeKind::TypeArray { .. } | TreeKind::Select { .. }
+                ) {
+                    tree_start_pos(ctx, *underlying_type)
+                } else {
+                    tree_start_pos(ctx, first_ann)
+                }
+            } else {
+                tree_start_pos(ctx, *underlying_type)
+            }
+        }
+        _ => ctx.trees[tree].pos,
+    }
+}
+
+fn complete_type_hierarchy(ctx: &mut CompilerContext<'_>, ty: TypeId) {
+    let mut visited = std::collections::HashSet::new();
+    let mut worklist = vec![ty];
+    while let Some(cur) = worklist.pop() {
+        let e = erasure(ctx, cur);
+        match ctx.types[e].kind.clone() {
+            TypeKind::Array { elemtype } => {
+                worklist.push(elemtype);
+            }
+            TypeKind::Class(_) => {
+                if let Some(sym) = ctx.types[e].tsym
+                    && visited.insert(sym)
+                {
+                    ctx.complete(sym);
+                    let cty = ctx.syms[sym].ty;
+                    if let TypeKind::Class(ref ct) = ctx.types[cty].kind {
+                        if let Some(sup) = ct.supertype_field {
+                            worklist.push(sup);
+                        }
+                        if let Some(ref ifaces) = ct.interfaces_field {
+                            worklist.extend(ifaces.iter().copied());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn vtype_to_type(ctx: &mut CompilerContext<'_>, vt: VerificationType) -> TypeId {
     match vt {
         VerificationType::Int => ctx.symtab.int_type,
         VerificationType::Float => ctx.symtab.float_type,
@@ -3432,6 +3533,13 @@ fn vtype_to_type(ctx: &CompilerContext<'_>, vt: VerificationType) -> TypeId {
         VerificationType::Object(t)
         | VerificationType::UninitializedThis(t)
         | VerificationType::Uninitialized(t, _) => t,
+        VerificationType::Array(dims, base) => {
+            let mut cur = base;
+            for _ in 0..dims {
+                cur = ctx.types.alloc_array(cur, ctx.symtab.array_class);
+            }
+            cur
+        }
         VerificationType::Top => ctx.symtab.object_type,
     }
 }

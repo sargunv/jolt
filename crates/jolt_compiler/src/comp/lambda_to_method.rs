@@ -142,11 +142,58 @@ fn java_string_hash_code(s: &str) -> i32 {
     h
 }
 
+/// Reorder `(String, V)` entries to match OpenJDK `java.util.HashMap<String, V>` iteration order
+/// (initial capacity 16, load factor 0.75, `(h ^ (h >>> 16)) & (cap - 1)` bucket hashing).
+fn java_hashmap_order<V>(entries: Vec<(String, V)>) -> Vec<(String, V)> {
+    let mut cap: usize = 16;
+    let mut threshold: usize = 12;
+    let mut size: usize = 0;
+    let mut table: Vec<Vec<(u32, String, V)>> = (0..cap).map(|_| Vec::new()).collect();
+
+    for (key, val) in entries {
+        let raw = java_string_hash_code(&key) as u32;
+        let spread = raw ^ (raw >> 16);
+        let idx = (spread as usize) & (cap - 1);
+        table[idx].push((spread, key, val));
+        size += 1;
+        if size > threshold {
+            let old_cap = cap;
+            cap <<= 1;
+            threshold = (cap * 3) / 4;
+            let mut new_table: Vec<Vec<(u32, String, V)>> = (0..cap).map(|_| Vec::new()).collect();
+            for (j, bucket) in table.into_iter().enumerate() {
+                for item in bucket {
+                    if (item.0 as usize & old_cap) == 0 {
+                        new_table[j].push(item);
+                    } else {
+                        new_table[j + old_cap].push(item);
+                    }
+                }
+            }
+            table = new_table;
+        }
+    }
+
+    let mut out = Vec::with_capacity(size);
+    for bucket in table {
+        for (_, k, v) in bucket {
+            out.push((k, v));
+        }
+    }
+    out
+}
+
 /// Active lambda translation scope for rewriting captured vars and lambda locals.
 struct LambdaScope {
     translated_sym: SymId,
     /// Map from original local/param `SymId` -> synthetic method parameter or remapped local `SymId`.
     var_map: HashMap<SymId, SymId>,
+}
+
+struct CaptureFlags<'a> {
+    own_this: bool,
+    encl_this: bool,
+    local_class_defs: &'a HashMap<SymId, TreeId>,
 }
 
 struct LambdaToMethod {
@@ -157,6 +204,9 @@ struct LambdaToMethod {
     /// Variable whose initializer is currently being translated (`LambdaToMethod.pendingVar`).
     pending_var: Option<SymId>,
     lambda_scopes: Vec<LambdaScope>,
+    /// Local class `ClassDecl` trees indexed by class `SymId`, so lambdas instantiating a local
+    /// class can transitively capture that local class's free variables.
+    local_class_defs: HashMap<SymId, TreeId>,
 }
 
 impl LambdaToMethod {
@@ -167,6 +217,7 @@ impl LambdaToMethod {
             encl_method_sym: None,
             pending_var: None,
             lambda_scopes: Vec::new(),
+            local_class_defs: HashMap::new(),
         }
     }
 
@@ -254,19 +305,29 @@ impl LambdaToMethod {
         })
     }
 
-    fn make_null_check(ctx: &mut CompilerContext<'_>, expr: TreeId) -> TreeId {
-        // `Attr.makeNullCheck`: skip null check for `new C(...)`, `this`, `X.this`, `super`.
+    fn make_null_check(
+        ctx: &mut CompilerContext<'_>,
+        expr: TreeId,
+        current_class: SymId,
+    ) -> TreeId {
+        // `Attr.makeNullCheck` (running after `Lower` in javac): skip null check for
+        // `new C(...)`, bare `this`/`super`, and `CurrentClass.this`/`CurrentClass.super`.
+        // Parenthesized `(this)` and enclosing `Outer.this` DO get a null check.
         let mut inner = expr;
-        loop {
-            match ctx.trees[inner].kind {
-                TreeKind::Parens { expr: e } | TreeKind::TypeCast { expr: e, .. } => inner = e,
-                _ => break,
-            }
+        while let TreeKind::TypeCast { expr: e, .. } = ctx.trees[inner].kind {
+            inner = e;
         }
         match ctx.trees[inner].kind {
             TreeKind::NewClass { .. } => return expr,
-            TreeKind::Ident { name, .. } | TreeKind::Select { name, .. }
+            TreeKind::Ident { name, .. }
                 if name == ctx.names._this || name == ctx.names._super =>
+            {
+                return expr;
+            }
+            TreeKind::Select { selected, name, .. }
+                if (name == ctx.names._this || name == ctx.names._super)
+                    && crate::tree::tree_info::symbol(&ctx.trees, selected)
+                        == Some(current_class) =>
             {
                 return expr;
             }
@@ -405,20 +466,51 @@ impl LambdaToMethod {
     // Free variable / `this` capture analysis for lambdas
     // ========================================================================
 
+    /// Check whether `ancestor` is a strictly enclosing class of `cls`.
+    fn is_enclosing_class(ctx: &CompilerContext<'_>, cls: SymId, ancestor: SymId) -> bool {
+        let mut cur = ctx.syms[cls].owner;
+        for _ in 0..64 {
+            let Some(s) = cur else { break };
+            if s == ancestor {
+                return true;
+            }
+            cur = ctx.syms[s].owner;
+        }
+        false
+    }
+
+    /// Return the immediately enclosing class of `sym` (walking `owner` to the first `Kind::Typ`).
+    fn enclosing_class_of(ctx: &CompilerContext<'_>, sym: SymId) -> Option<SymId> {
+        let mut cur = ctx.syms[sym].owner;
+        for _ in 0..64 {
+            let Some(s) = cur else { break };
+            if ctx.syms[s].kind == Kind::Typ {
+                return Some(s);
+            }
+            cur = ctx.syms[s].owner;
+        }
+        None
+    }
+
     fn analyze_lambda_captures(
+        &self,
         ctx: &CompilerContext<'_>,
         lambda_params: &[TreeId],
         body: TreeId,
         current_class: SymId,
         encl_is_static: bool,
-    ) -> (bool, Vec<SymId>) {
+    ) -> (bool, bool, Vec<SymId>) {
         let mut declared: HashSet<SymId> = HashSet::new();
         for &p in lambda_params {
             if let TreeKind::VarDecl { sym: Some(s), .. } = ctx.trees[p].kind {
                 declared.insert(s);
             }
         }
-        let mut captures_this = false;
+        let mut flags = CaptureFlags {
+            own_this: false,
+            encl_this: false,
+            local_class_defs: &self.local_class_defs,
+        };
         let mut captured_locals: Vec<SymId> = Vec::new();
         let mut seen_captured: HashSet<SymId> = HashSet::new();
         let mut seen_classes: HashSet<SymId> = HashSet::new();
@@ -430,11 +522,11 @@ impl LambdaToMethod {
             encl_is_static,
             &mut declared,
             &mut seen_classes,
-            &mut captures_this,
+            &mut flags,
             &mut captured_locals,
             &mut seen_captured,
         );
-        (captures_this, captured_locals)
+        (flags.own_this, flags.encl_this, captured_locals)
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -445,7 +537,7 @@ impl LambdaToMethod {
         encl_is_static: bool,
         declared: &mut HashSet<SymId>,
         seen_classes: &mut HashSet<SymId>,
-        captures_this: &mut bool,
+        captures_this: &mut CaptureFlags<'_>,
         captured_locals: &mut Vec<SymId>,
         seen_captured: &mut HashSet<SymId>,
     ) {
@@ -471,7 +563,7 @@ impl LambdaToMethod {
             TreeKind::Ident { name, sym } => {
                 if name == ctx.names._this || name == ctx.names._super {
                     if seen_classes.is_empty() {
-                        *captures_this = true;
+                        captures_this.own_this = true;
                     }
                     return;
                 }
@@ -498,15 +590,25 @@ impl LambdaToMethod {
                 {
                     // Implicit instance field/method access on `this` or enclosing class
                     // (not owned by a local/anonymous class declared inside this lambda).
-                    *captures_this = true;
+                    if let Some(owner) = ctx.syms[s].owner
+                        && Self::is_enclosing_class(ctx, current_class, owner)
+                    {
+                        captures_this.encl_this = true;
+                    } else {
+                        captures_this.own_this = true;
+                    }
                 }
             }
             TreeKind::Select { selected, name, .. } => {
                 if name == ctx.names._this || name == ctx.names._super {
-                    let qual_is_seen = crate::tree::tree_info::symbol(&ctx.trees, selected)
-                        .is_some_and(|s| seen_classes.contains(&s));
+                    let qual_sym = crate::tree::tree_info::symbol(&ctx.trees, selected);
+                    let qual_is_seen = qual_sym.is_some_and(|s| seen_classes.contains(&s));
                     if !qual_is_seen {
-                        *captures_this = true;
+                        if qual_sym == Some(current_class) {
+                            captures_this.own_this = true;
+                        } else {
+                            captures_this.encl_this = true;
+                        }
                     }
                 } else {
                     Self::scan_captures(
@@ -534,7 +636,7 @@ impl LambdaToMethod {
                         && !ctx.syms[csym].is_enum()
                         && !ctx.syms[csym].is_record()
                     {
-                        *captures_this = true;
+                        captures_this.own_this = true;
                     }
                     seen_classes.insert(csym);
                 }
@@ -718,7 +820,7 @@ impl LambdaToMethod {
             }
             TreeKind::MemberReference { expr, kind, .. } => {
                 if matches!(kind, Some(ReferenceKind::Super | ReferenceKind::ImplicitInner)) {
-                    *captures_this = true;
+                    captures_this.own_this = true;
                 }
                 Self::scan_captures(
                     ctx,
@@ -936,9 +1038,14 @@ impl LambdaToMethod {
                 } else if let Some(ctor) = constructor
                     && let Some(owner) = ctx.syms[ctor].owner
                     && (ctx.syms[owner].flags & flags::STATIC) == 0
-                    && ctx.syms[owner].owner == Some(current_class)
+                    && let Some(owner_encl) = ctx.syms[owner].owner
+                    && ctx.syms[owner_encl].kind == Kind::Typ
                 {
-                    *captures_this = true;
+                    if owner_encl == current_class {
+                        captures_this.own_this = true;
+                    } else if Self::is_enclosing_class(ctx, current_class, owner_encl) {
+                        captures_this.encl_this = true;
+                    }
                 }
                 for a in args {
                     Self::scan_captures(
@@ -965,6 +1072,30 @@ impl LambdaToMethod {
                         captured_locals,
                         seen_captured,
                     );
+                }
+                // Transitively capture free variables of a local class instantiated inside this
+                // lambda (matching `Lower` running before `LambdaToMethod` in javac).
+                if let Some(ctor) = constructor
+                    && let Some(owner) = ctx.syms[ctor].owner
+                    && !seen_classes.contains(&owner)
+                    && let Some(&local_cdef) = captures_this.local_class_defs.get(&owner)
+                    && let TreeKind::ClassDecl { ref defs, .. } = ctx.trees[local_cdef].kind
+                {
+                    let local_defs = defs.clone();
+                    seen_classes.insert(owner);
+                    for ld in local_defs {
+                        Self::scan_captures(
+                            ctx,
+                            ld,
+                            current_class,
+                            encl_is_static,
+                            declared,
+                            seen_classes,
+                            captures_this,
+                            captured_locals,
+                            seen_captured,
+                        );
+                    }
                 }
             }
             TreeKind::NewArray { dims, elems, .. } => {
@@ -1389,10 +1520,38 @@ impl LambdaToMethod {
 
         // Record for `$deserializeLambda$` if serializable.
         if is_serializable {
-            let impl_owner = ctx.syms[impl_sym]
+            // For inherited `Object` methods referenced through an interface (e.g. `Marked::hashCode`),
+            // `LambdaMetafactory` reveals the direct handle as `REF_invokeVirtual java/lang/Object.<m>`
+            // at serialization time, while the BSM handle remains `REF_invokeInterface Marked.<m>`.
+            let orig_impl_owner = ctx.syms[impl_sym]
                 .owner
                 .unwrap_or_else(|| self.current_class_sym(ctx));
-            let impl_class_internal = types::binary_name(ctx, impl_owner);
+            let is_iface_object_method = impl_ref_kind == REF_INVOKEINTERFACE
+                && ctx.syms[orig_impl_owner].is_interface()
+                && !ctx.syms[impl_sym].is_static()
+                && matches!(
+                    ctx.names.as_str(ctx.syms[impl_sym].name),
+                    "hashCode" | "toString" | "equals" | "getClass"
+                )
+                && match &ctx.syms[orig_impl_owner].detail {
+                    SymKind::Class(c) => c.members_field.is_none_or(|sc| {
+                        ctx.scopes
+                            .get_symbols_by_name(sc, ctx.syms[impl_sym].name)
+                            .is_empty()
+                    }),
+                    _ => false,
+                };
+            let (deser_kind, deser_owner) = if is_iface_object_method {
+                (
+                    REF_INVOKEVIRTUAL,
+                    ctx.types[ctx.symtab.object_type]
+                        .tsym
+                        .unwrap_or(orig_impl_owner),
+                )
+            } else {
+                (impl_ref_kind, orig_impl_owner)
+            };
+            let impl_class_internal = types::binary_name(ctx, deser_owner);
             let impl_method_name = ctx.names.as_str(ctx.syms[impl_sym].name).to_owned();
             let impl_erased = types::erasure(ctx, ctx.syms[impl_sym].ty);
             let impl_method_sig = types::jvm_descriptor(ctx, impl_erased);
@@ -1406,7 +1565,7 @@ impl LambdaToMethod {
             if let Some(kinfo) = self.klass_stack.last_mut() {
                 kinfo.deserialize_cases.push(DeserializeCase {
                     impl_method_name,
-                    impl_method_kind: impl_ref_kind,
+                    impl_method_kind: deser_kind,
                     impl_class_internal,
                     impl_method_sig,
                     fi_class_internal,
@@ -1727,6 +1886,8 @@ impl LambdaToMethod {
             }
         }
 
+        // Match OpenJDK `LambdaToMethod.KlassInfo.deserializeCases` (`java.util.HashMap<String, _>`).
+        let grouped = java_hashmap_order(grouped);
         let mut switch_cases: Vec<TreeId> = Vec::with_capacity(grouped.len());
         for (impl_name, mut stmts) in grouped {
             let brk = ctx.trees.alloc(TreeNode::new(
@@ -1868,8 +2029,18 @@ impl LambdaToMethod {
         match ctx.trees[tree].kind.clone() {
             TreeKind::ClassDecl { defs, sym, .. } => {
                 let Some(csym) = sym else { return tree };
+                // Record local classes so lambdas instantiating them can transitively capture
+                // their free variables.
+                if ctx.syms[csym]
+                    .owner
+                    .is_some_and(|o| ctx.syms[o].kind != Kind::Pck && ctx.syms[o].kind != Kind::Typ)
+                {
+                    self.local_class_defs.insert(csym, tree);
+                }
                 let prev_encl_name = std::mem::take(&mut self.encl_method_name);
                 let prev_encl_sym = self.encl_method_sym.take();
+                // Match `LambdaToMethod.visitClassDef`: clear `pendingVar` across class boundaries.
+                let prev_pending_var = self.pending_var.take();
                 self.klass_stack.push(KlassInfo::new(csym));
 
                 let mut new_defs = Vec::with_capacity(defs.len());
@@ -1942,6 +2113,7 @@ impl LambdaToMethod {
 
                 self.encl_method_name = prev_encl_name;
                 self.encl_method_sym = prev_encl_sym;
+                self.pending_var = prev_pending_var;
                 tree
             }
             TreeKind::MethodDecl {
@@ -1982,14 +2154,40 @@ impl LambdaToMethod {
                 let target_ty = ctx.trees[tree].ty.unwrap_or(ctx.symtab.object_type);
                 let primary_target = targets.first().copied().unwrap_or(target_ty);
 
-                // Analyze captures (`this` and effectively-final outer locals).
+                // Analyze captures (`this`, enclosing `Outer.this`, and effectively-final outer locals).
                 let encl_is_static = self
                     .encl_method_sym
                     .filter(|&s| s != ctx.symtab.no_symbol)
                     .map(|s| ctx.syms[s].is_static())
                     .unwrap_or_else(|| self.encl_method_name == "static" || self.encl_method_name.is_empty());
-                let (captures_this, captured_locals) =
-                    Self::analyze_lambda_captures(ctx, &params, body, class_sym, encl_is_static);
+                let (own_this, encl_this, captured_locals) =
+                    self.analyze_lambda_captures(ctx, &params, body, class_sym, encl_is_static);
+                // Inside a constructor of a non-static inner class, a lambda that only references
+                // an enclosing instance (e.g. `Outer.super::id`, `Product::new`) captures the
+                // constructor's synthetic `this$0` parameter on a `static` lambda method instead
+                // of capturing uninitialized `this` (matching `Lower` before `LambdaToMethod`).
+                let encl_cls_opt = if (ctx.syms[class_sym].flags & flags::STATIC) == 0
+                    && !ctx.syms[class_sym].is_interface()
+                    && !ctx.syms[class_sym].is_enum()
+                    && !ctx.syms[class_sym].is_record()
+                {
+                    ctx.syms[class_sym]
+                        .owner
+                        .filter(|&o| ctx.syms[o].kind == Kind::Typ)
+                } else {
+                    None
+                };
+                let encl_is_ctor = self.encl_method_name == "new"
+                    && self
+                        .encl_method_sym
+                        .is_some_and(|s| s != ctx.symtab.no_symbol && ctx.syms[s].name == ctx.names.init)
+                    && self.lambda_scopes.is_empty();
+                let (captures_this, captures_outer_this) =
+                    if encl_this && !own_this && encl_is_ctor && let Some(ec) = encl_cls_opt {
+                        (false, Some(ec))
+                    } else {
+                        (own_this || encl_this, None)
+                    };
 
                 // Determine lambda method signature: (captured_locals..., lambda_params...) -> desc_ret.
                 let desc = types::find_descriptor_type(ctx, primary_target);
@@ -2054,6 +2252,11 @@ impl LambdaToMethod {
                         );
                         buf.push_str(&fsig);
                         buf.push(' ');
+                        // In javac, `Lower` runs before `LambdaToMethod`, so outer locals captured
+                        // by an enclosing local/anonymous class appear as `val$<name>` (`LOCAL_CAPTURE_FIELD`).
+                        if Self::enclosing_class_of(ctx, fv) != Some(class_sym) {
+                            buf.push_str("val$");
+                        }
                         buf.push_str(ctx.names.as_str(ctx.syms[fv].name));
                         buf.push(',');
                     }
@@ -2076,8 +2279,14 @@ impl LambdaToMethod {
                     | flags::LAMBDA_METHOD
                     | if !captures_this { flags::STATIC } else { 0 };
 
-                let mut all_param_types: Vec<TypeId> =
-                    Vec::with_capacity(captured_locals.len() + params.len());
+                let mut all_param_types: Vec<TypeId> = Vec::with_capacity(
+                    usize::from(captures_outer_this.is_some())
+                        + captured_locals.len()
+                        + params.len(),
+                );
+                if let Some(ec) = captures_outer_this {
+                    all_param_types.push(types::erasure(ctx, ctx.syms[ec].ty));
+                }
                 for &cv in &captured_locals {
                     all_param_types.push(types::erasure(ctx, ctx.syms[cv].ty));
                 }
@@ -2114,6 +2323,49 @@ impl LambdaToMethod {
                 let mut var_map: HashMap<SymId, SymId> = HashMap::new();
                 let mut synth_param_syms: Vec<SymId> = Vec::new();
                 let mut synth_param_trees: Vec<TreeId> = Vec::new();
+
+                if let Some(ec) = captures_outer_this {
+                    let ety = types::erasure(ctx, ctx.syms[ec].ty);
+                    let ename = ctx.names.from_str("this$0");
+                    let psym = ctx.syms.alloc(SymData {
+                        kind: Kind::Var,
+                        flags: flags::FINAL | flags::SYNTHETIC | flags::PARAMETER,
+                        name: ename,
+                        owner: Some(lambda_sym),
+                        ty: ety,
+                        erasure_field: Some(ety),
+                        completer: Completer::None,
+                        metadata: Default::default(),
+                        detail: SymKind::Var(VarSymData {
+                            pos,
+                            is_param: true,
+                            ..Default::default()
+                        }),
+                    });
+                    synth_param_syms.push(psym);
+                    let pmods = ctx.trees.alloc(TreeNode::new(
+                        pos,
+                        TreeKind::Modifiers {
+                            flags: flags::FINAL | flags::SYNTHETIC | flags::PARAMETER,
+                            annotations: Vec::new(),
+                        },
+                    ));
+                    let ptype = Self::make_type_tree(ctx, pos, ety);
+                    let pdecl = ctx.trees.alloc(TreeNode {
+                        pos,
+                        end_pos: pos,
+                        ty: Some(ety),
+                        kind: TreeKind::VarDecl {
+                            mods: pmods,
+                            name: ename,
+                            nameexpr: None,
+                            vartype: Some(ptype),
+                            init: None,
+                            sym: Some(psym),
+                        },
+                    });
+                    synth_param_trees.push(pdecl);
+                }
 
                 for &cv in &captured_locals {
                     let cty = types::erasure(ctx, ctx.syms[cv].ty);
@@ -2220,6 +2472,20 @@ impl LambdaToMethod {
                 let mut indy_args: Vec<TreeId> = Vec::new();
                 if captures_this {
                     indy_args.push(Self::make_this(ctx, pos, class_sym));
+                } else if let Some(ec) = captures_outer_this {
+                    let ety = types::erasure(ctx, ctx.syms[ec].ty);
+                    let ec_type = Self::make_type_tree(ctx, pos, ety);
+                    let outer_this_expr = ctx.trees.alloc(TreeNode {
+                        pos,
+                        end_pos: pos,
+                        ty: Some(ety),
+                        kind: TreeKind::Select {
+                            selected: ec_type,
+                            name: ctx.names._this,
+                            sym: Some(ec),
+                        },
+                    });
+                    indy_args.push(outer_this_expr);
                 }
                 for &cv in &captured_locals {
                     let ident = Self::make_ident(ctx, pos, cv);
@@ -2228,15 +2494,13 @@ impl LambdaToMethod {
                 }
 
                 // Translate lambda body inside the new `LambdaScope`.
+                // Match `LambdaToMethod.visitLambda`: preserve `pendingVar` across nested lambdas
+                // (it is only cleared across class boundaries in `visitClassDef`).
                 self.lambda_scopes.push(LambdaScope {
                     translated_sym: lambda_sym,
                     var_map,
                 });
-                // Nested lambdas keep the enclosing source method/initializer owner name (`lambda$<encl>$<n>`),
-                // matching `LambdaToMethod.java`.
-                let prev_pending = self.pending_var.take();
                 let translated_body = self.translate(ctx, body);
-                self.pending_var = prev_pending;
                 self.lambda_scopes.pop();
 
                 let body_block = if matches!(ctx.trees[translated_body].kind, TreeKind::Block { .. })
@@ -2409,11 +2673,24 @@ impl LambdaToMethod {
                     } else {
                         ctx.names.from_str("lambda$0")
                     };
+                    // Match `TransTypes.MemberReferenceToLambda` + `LambdaToMethod`:
+                    // `T[]::new` bridge uses the instantiated functional descriptor's erased
+                    // parameter type (e.g. `Integer` for `Function<Integer, String[]>`) and
+                    // erased return type (e.g. `Object` for `IntFunction<Object>`, `void` for
+                    // `IntConsumer`).
+                    let desc = types::find_descriptor_type(ctx, primary_target);
+                    let param_ty = desc
+                        .and_then(|d| types::param_types(ctx, d).first().copied())
+                        .map(|t| types::erasure(ctx, t))
+                        .unwrap_or(ctx.symtab.int_type);
+                    let ret_ty = desc
+                        .map(|d| types::erasure(ctx, types::return_type(ctx, d)))
+                        .unwrap_or(arr_ty);
                     let mflags =
                         flags::PRIVATE | flags::STATIC | flags::SYNTHETIC | flags::LAMBDA_METHOD;
                     let mtype = ctx.types.alloc_method(
-                        vec![ctx.symtab.int_type],
-                        arr_ty,
+                        vec![param_ty],
+                        ret_ty,
                         Vec::new(),
                         ctx.symtab.method_class,
                     );
@@ -2434,8 +2711,8 @@ impl LambdaToMethod {
                         flags: flags::PARAMETER | flags::SYNTHETIC,
                         name: pname,
                         owner: Some(msym),
-                        ty: ctx.symtab.int_type,
-                        erasure_field: Some(ctx.symtab.int_type),
+                        ty: param_ty,
+                        erasure_field: Some(param_ty),
                         completer: Completer::None,
                         metadata: Default::default(),
                         detail: SymKind::Var(VarSymData {
@@ -2461,19 +2738,26 @@ impl LambdaToMethod {
                             elems: None,
                         },
                     });
-                    let ret = ctx.trees.alloc(TreeNode::new(
-                        pos,
-                        TreeKind::Return {
-                            expr: Some(new_arr),
-                        },
-                    ));
+                    let body_stmt = if ctx.types[ret_ty].tag == TypeTag::Void {
+                        ctx.trees.alloc(TreeNode::new(
+                            pos,
+                            TreeKind::Exec { expr: new_arr },
+                        ))
+                    } else {
+                        ctx.trees.alloc(TreeNode::new(
+                            pos,
+                            TreeKind::Return {
+                                expr: Some(new_arr),
+                            },
+                        ))
+                    };
                     let body = ctx.trees.alloc(TreeNode {
                         pos,
                         end_pos: pos,
                         ty: None,
                         kind: TreeKind::Block {
                             flags: 0,
-                            stats: vec![ret],
+                            stats: vec![body_stmt],
                             endpos: pos,
                         },
                     });
@@ -2484,11 +2768,11 @@ impl LambdaToMethod {
                             annotations: Vec::new(),
                         },
                     ));
-                    let ptype = Self::make_type_tree(ctx, pos, ctx.symtab.int_type);
+                    let ptype = Self::make_type_tree(ctx, pos, param_ty);
                     let pdecl = ctx.trees.alloc(TreeNode {
                         pos,
                         end_pos: pos,
-                        ty: Some(ctx.symtab.int_type),
+                        ty: Some(param_ty),
                         kind: TreeKind::VarDecl {
                             mods: pmods,
                             name: pname,
@@ -2505,7 +2789,7 @@ impl LambdaToMethod {
                             annotations: Vec::new(),
                         },
                     ));
-                    let restype = Self::make_type_tree(ctx, pos, arr_ty);
+                    let restype = Self::make_type_tree(ctx, pos, ret_ty);
                     let mdecl = ctx.trees.alloc(TreeNode {
                         pos,
                         end_pos: pos,
@@ -2537,9 +2821,30 @@ impl LambdaToMethod {
                     );
                 }
 
-                let Some(ref_sym) = sym else {
+                let Some(mut ref_sym) = sym else {
                     return tree;
                 };
+                // When a method reference targets an `Object` method (e.g. `toString`, `hashCode`,
+                // `getClass`) through an interface qualifier that does not redeclare it, javac
+                // emits `REF_invokeInterface <Interface>.<method>` (matching `Resolve` + `LambdaToMethod`).
+                let mut force_invoke_interface = false;
+                let object_sym = ctx.types[ctx.symtab.object_type].tsym;
+                if mode == RefMode::Invoke
+                    && !ctx.syms[ref_sym].is_static()
+                    && object_sym.is_some()
+                    && ctx.syms[ref_sym].owner == object_sym
+                    && let Some(qual_ty) = ctx.trees[expr].ty
+                {
+                    let erased_qual = types::erasure(ctx, qual_ty);
+                    if let Some(qual_cls) = ctx.types[erased_qual].tsym
+                        && ctx.syms[qual_cls].is_interface()
+                    {
+                        let mut cloned = ctx.syms[ref_sym].clone();
+                        cloned.owner = Some(qual_cls);
+                        ref_sym = ctx.syms.alloc(cloned);
+                        force_invoke_interface = true;
+                    }
+                }
                 let indy_args = match kind {
                     Some(ReferenceKind::ImplicitInner | ReferenceKind::Super) => {
                         vec![Self::make_this(ctx, pos, class_sym)]
@@ -2551,12 +2856,14 @@ impl LambdaToMethod {
                             .map(|o| types::erasure(ctx, ctx.syms[o].ty))
                             .unwrap_or(ctx.symtab.object_type);
                         let cast_expr = Self::make_cast(ctx, pos, t_expr, owner_erased);
-                        vec![Self::make_null_check(ctx, cast_expr)]
+                        vec![Self::make_null_check(ctx, cast_expr, class_sym)]
                     }
                     _ => Vec::new(),
                 };
                 let ref_kind = if mode == RefMode::New {
                     REF_NEWINVOKESPECIAL
+                } else if force_invoke_interface {
+                    REF_INVOKEINTERFACE
                 } else {
                     Self::ref_kind_for_method(ctx, ref_sym, class_sym)
                 };

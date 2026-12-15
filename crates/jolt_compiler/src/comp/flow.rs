@@ -21,7 +21,7 @@
 
 use hashbrown::{HashMap, HashSet};
 
-use crate::code::{ConstValue, Kind, SymId, TypeId, TypeKind, TypeTag, flags, types};
+use crate::code::{ConstValue, Kind, SymId, TypeId, TypeTag, flags, types};
 use crate::comp::env::EnvId;
 use crate::context::CompilerContext;
 use crate::tree::{BinaryOp, CaseKind, TreeId, TreeKind, UnaryOp, tree_info};
@@ -104,32 +104,30 @@ fn is_field_of(ctx: &CompilerContext<'_>, sym: SymId, class_sym: SymId) -> bool 
     ctx.syms[sym].kind == Kind::Var && ctx.syms[sym].owner == Some(class_sym)
 }
 
-/// Extract target variable symbol if `tree` is a simple variable reference (`x` or `this.x`).
-fn simple_var_target(
-    ctx: &CompilerContext<'_>,
-    tree: TreeId,
-    class_sym: Option<SymId>,
-) -> Option<SymId> {
+/// Returns true if `tree` (after stripping parentheses) is `this` or `T.this` (`TreeInfo.isThisQualifier`).
+fn is_this_qualifier(ctx: &CompilerContext<'_>, tree: TreeId) -> bool {
     let t = tree_info::skip_parens(&ctx.trees, tree);
     match ctx.trees[t].kind {
-        TreeKind::Ident { sym: Some(s), .. } if ctx.syms[s].kind == Kind::Var => Some(s),
-        TreeKind::Select {
-            selected,
-            sym: Some(s),
-            ..
-        } if ctx.syms[s].kind == Kind::Var => {
-            if let Some(csym) = class_sym
-                && is_field_of(ctx, s, csym)
-            {
-                let sel = tree_info::skip_parens(&ctx.trees, selected);
-                if let TreeKind::Ident { name, .. } = ctx.trees[sel].kind
-                    && name == ctx.names._this
-                {
-                    return Some(s);
-                }
-            }
-            None
-        }
+        TreeKind::Ident { name, .. } => name == ctx.names._this,
+        TreeKind::Select { name, .. } => name == ctx.names._this,
+        _ => false,
+    }
+}
+
+/// Returns true if `tree` (after stripping parentheses) is `x` or `this.x` (`TreeInfo.isIdentOrThisDotIdent`).
+fn is_ident_or_this_dot_ident(ctx: &CompilerContext<'_>, tree: TreeId) -> bool {
+    let t = tree_info::skip_parens(&ctx.trees, tree);
+    match ctx.trees[t].kind {
+        TreeKind::Ident { .. } => true,
+        TreeKind::Select { selected, .. } => is_this_qualifier(ctx, selected),
+        _ => false,
+    }
+}
+
+/// Returns the identifier name of an `Ident` or `Select` tree (`TreeInfo.name`).
+fn tree_name(ctx: &CompilerContext<'_>, tree: TreeId) -> Option<crate::util::NameId> {
+    match ctx.trees[tree].kind {
+        TreeKind::Ident { name, .. } | TreeKind::Select { name, .. } => Some(name),
         _ => None,
     }
 }
@@ -190,6 +188,21 @@ impl Bits {
         }
     }
 
+    fn exclude_from(&mut self, start: usize) {
+        let w = start / 64;
+        if w < self.words.len() {
+            let rem = start % 64;
+            if rem == 0 {
+                self.words[w] = 0;
+            } else {
+                self.words[w] &= (1u64 << rem) - 1;
+            }
+            for word in &mut self.words[w + 1..] {
+                *word = 0;
+            }
+        }
+    }
+
     fn is_member(&self, bit: usize) -> bool {
         let w = bit / 64;
         w < self.words.len() && (self.words[w] & (1u64 << (bit % 64))) != 0
@@ -235,9 +248,55 @@ struct AliveExit {
     target: Option<TreeId>,
 }
 
+/// Compute pattern bindings introduced when `expr` evaluates to `(true, false)`
+/// (`MatchBindingsComputer`).
+fn compute_match_bindings(ctx: &CompilerContext<'_>, expr: TreeId) -> (Vec<SymId>, Vec<SymId>) {
+    match ctx.trees[expr].kind.clone() {
+        TreeKind::Parens { expr: inner } => compute_match_bindings(ctx, inner),
+        TreeKind::InstanceOf { pattern, .. } if is_pattern_tree(ctx, pattern) => {
+            let mut bindings = Vec::new();
+            collect_pattern_bindings(ctx, pattern, &mut bindings);
+            (bindings, Vec::new())
+        }
+        TreeKind::Unary {
+            op: UnaryOp::Not,
+            arg,
+            ..
+        } => {
+            let (t, f) = compute_match_bindings(ctx, arg);
+            (f, t)
+        }
+        TreeKind::Binary {
+            op: BinaryOp::And,
+            lhs,
+            rhs,
+            ..
+        } => {
+            let (mut lt, _) = compute_match_bindings(ctx, lhs);
+            let (rt, _) = compute_match_bindings(ctx, rhs);
+            lt.extend(rt);
+            (lt, Vec::new())
+        }
+        TreeKind::Binary {
+            op: BinaryOp::Or,
+            lhs,
+            rhs,
+            ..
+        } => {
+            let (_, mut lf) = compute_match_bindings(ctx, lhs);
+            let (_, rf) = compute_match_bindings(ctx, rhs);
+            lf.extend(rf);
+            (Vec::new(), lf)
+        }
+        _ => (Vec::new(), Vec::new()),
+    }
+}
+
 struct AliveAnalyzer {
     alive: Liveness,
     pending_exits: Vec<AliveExit>,
+    /// Stack of enclosing `(labeled_stmt, labeled_body)` for `MATCH_BINDING_TO_OUTER` preservation.
+    enclosing_labels: Vec<(TreeId, TreeId)>,
 }
 
 impl AliveAnalyzer {
@@ -245,6 +304,37 @@ impl AliveAnalyzer {
         Self {
             alive: Liveness::Alive,
             pending_exits: Vec::new(),
+            enclosing_labels: Vec::new(),
+        }
+    }
+
+    /// Mark `bindings` with `flags::MATCH_BINDING_TO_OUTER` unless a reachable `break` targets
+    /// an immediately enclosing labeled statement (`Attr.addBindings2Scope`).
+    fn preserve_bindings(
+        &self,
+        ctx: &mut CompilerContext<'_>,
+        mut introducing_stmt: TreeId,
+        bindings: &[SymId],
+    ) {
+        if bindings.is_empty() {
+            return;
+        }
+        for &(labeled, lbody) in self.enclosing_labels.iter().rev() {
+            if lbody == introducing_stmt {
+                if self
+                    .pending_exits
+                    .iter()
+                    .any(|e| e.kind == JumpKind::Break && e.target == Some(labeled))
+                {
+                    return;
+                }
+                introducing_stmt = labeled;
+            } else {
+                break;
+            }
+        }
+        for &sym in bindings {
+            ctx.syms[sym].flags |= flags::MATCH_BINDING_TO_OUTER;
         }
     }
 
@@ -384,6 +474,15 @@ impl AliveAnalyzer {
                 self.scan_stat(ctx, body);
                 self.resolve_jumps(tree, JumpKind::Continue);
                 self.scan_expr(ctx, cond);
+                let (_, when_false) = compute_match_bindings(ctx, cond);
+                if !when_false.is_empty()
+                    && !self
+                        .pending_exits
+                        .iter()
+                        .any(|e| e.kind == JumpKind::Break && e.target == Some(tree))
+                {
+                    self.preserve_bindings(ctx, tree, &when_false);
+                }
                 self.alive = if self.alive == Liveness::Alive && !is_const_bool(ctx, cond, true) {
                     Liveness::Alive
                 } else {
@@ -400,6 +499,15 @@ impl AliveAnalyzer {
                 };
                 self.scan_stat(ctx, body);
                 self.resolve_jumps(tree, JumpKind::Continue);
+                let (_, when_false) = compute_match_bindings(ctx, cond);
+                if !when_false.is_empty()
+                    && !self
+                        .pending_exits
+                        .iter()
+                        .any(|e| e.kind == JumpKind::Break && e.target == Some(tree))
+                {
+                    self.preserve_bindings(ctx, tree, &when_false);
+                }
                 self.alive = if is_const_bool(ctx, cond, true) {
                     Liveness::Dead
                 } else {
@@ -430,6 +538,17 @@ impl AliveAnalyzer {
                 for &s in &step {
                     self.scan_stat_no_reach(ctx, s);
                 }
+                if let Some(c) = cond {
+                    let (_, when_false) = compute_match_bindings(ctx, c);
+                    if !when_false.is_empty()
+                        && !self
+                            .pending_exits
+                            .iter()
+                            .any(|e| e.kind == JumpKind::Break && e.target == Some(tree))
+                    {
+                        self.preserve_bindings(ctx, tree, &when_false);
+                    }
+                }
                 self.alive = if let Some(c) = cond {
                     if is_const_bool(ctx, c, true) {
                         Liveness::Dead
@@ -449,7 +568,9 @@ impl AliveAnalyzer {
                 self.resolve_jumps(tree, JumpKind::Break);
             }
             TreeKind::LabeledStatement { body, .. } => {
+                self.enclosing_labels.push((tree, body));
                 self.scan_stat(ctx, body);
+                self.enclosing_labels.pop();
                 self.resolve_jumps(tree, JumpKind::Break);
             }
             TreeKind::Switch {
@@ -582,19 +703,26 @@ impl AliveAnalyzer {
                 elsepart,
             } => {
                 self.scan_expr(ctx, cond);
+                let (when_true, when_false) = compute_match_bindings(ctx, cond);
                 self.scan_stat(ctx, thenpart);
-                let then_alive = self.alive;
-                if let Some(el) = elsepart {
+                let then_alive = self.alive == Liveness::Alive;
+                let else_alive = if let Some(el) = elsepart {
                     self.alive = Liveness::Alive;
                     self.scan_stat(ctx, el);
-                    self.alive = if then_alive == Liveness::Alive || self.alive == Liveness::Alive {
-                        Liveness::Alive
-                    } else {
-                        Liveness::Dead
-                    };
+                    self.alive == Liveness::Alive
                 } else {
-                    self.alive = Liveness::Alive;
+                    true
+                };
+                if then_alive && !else_alive {
+                    self.preserve_bindings(ctx, tree, &when_true);
+                } else if else_alive && !then_alive {
+                    self.preserve_bindings(ctx, tree, &when_false);
                 }
+                self.alive = if then_alive || else_alive {
+                    Liveness::Alive
+                } else {
+                    Liveness::Dead
+                };
             }
             TreeKind::Exec { expr } => self.scan_expr(ctx, expr),
             TreeKind::Break { target, .. } => self.record_exit(JumpKind::Break, target),
@@ -820,6 +948,7 @@ enum FlowKind {
 struct AssignExit {
     kind: JumpKind,
     target: Option<TreeId>,
+    pos: Pos,
     inits: Bits,
     uninits: Bits,
     /// For `Yield` targeting a boolean `SwitchExpression` (`Flow.AssignAnalyzer.visitYield`):
@@ -830,7 +959,7 @@ struct AssignExit {
 struct AssignAnalyzer {
     /// `false` = standard `AssignAnalyzer` (DA/DU errors), `true` = `CaptureAnalyzer` mode.
     capture_mode: bool,
-    vardecls: Vec<SymId>,
+    vardecls: Vec<(SymId, Pos)>,
     var_to_adr: HashMap<SymId, usize>,
     nextadr: usize,
     firstadr: usize,
@@ -845,6 +974,8 @@ struct AssignAnalyzer {
     flow_kind: FlowKind,
     pending_exits: Vec<AssignExit>,
     current_class: Option<SymId>,
+    current_class_tree: Option<TreeId>,
+    is_constructor: bool,
     /// Enclosing capture boundary stack (class, lambda, or switch guard) for `CaptureAnalyzer`.
     capture_boundaries: Vec<CaptureBoundary>,
     /// Variables declared inside the current switch `case ... when <guard>` expression (`CaptureAnalyzer.declaredInsideGuard`).
@@ -887,6 +1018,8 @@ impl AssignAnalyzer {
             flow_kind: FlowKind::Normal,
             pending_exits: Vec::new(),
             current_class: None,
+            current_class_tree: None,
+            is_constructor: false,
             capture_boundaries: Vec::new(),
             declared_inside_guard: None,
             reported_capture: HashSet::new(),
@@ -897,21 +1030,22 @@ impl AssignAnalyzer {
         self.scan_def(ctx, tree);
     }
 
-    fn new_var(&mut self, ctx: &mut CompilerContext<'_>, sym: SymId) -> usize {
+    fn new_var(&mut self, ctx: &mut CompilerContext<'_>, sym: SymId, pos: Pos) -> usize {
         if let Some(&existing) = self.var_to_adr.get(&sym) {
             return existing;
         }
         let adr = self.nextadr;
         self.nextadr += 1;
         if self.vardecls.len() <= adr {
-            self.vardecls.push(sym);
+            self.vardecls.push((sym, pos));
         } else {
-            self.vardecls[adr] = sym;
+            self.vardecls[adr] = (sym, pos);
         }
         self.var_to_adr.insert(sym, adr);
         self.inits.excl(adr);
         self.uninits.incl(adr);
-        if !self.capture_mode && is_local_var(ctx, sym) && (ctx.syms[sym].flags & flags::FINAL) == 0 {
+        if !self.capture_mode && is_local_var(ctx, sym) && (ctx.syms[sym].flags & flags::FINAL) == 0
+        {
             ctx.syms[sym].flags |= flags::EFFECTIVELY_FINAL;
         }
         if let Some(ref mut declared) = self.declared_inside_guard {
@@ -921,82 +1055,215 @@ impl AssignAnalyzer {
     }
 
     fn let_init_adr(&mut self, ctx: &mut CompilerContext<'_>, pos: Pos, adr: usize) {
-        let sym = self.vardecls[adr];
-        let is_final = (ctx.syms[sym].flags & flags::FINAL) != 0;
+        let (sym, _) = self.vardecls[adr];
+        let sflags = ctx.syms[sym].flags;
         let is_uninit = self.uninits.is_member(adr);
 
-        if !self.capture_mode && !is_uninit && is_local_var(ctx, sym) {
-            ctx.syms[sym].flags &= !flags::EFFECTIVELY_FINAL;
-        }
-        if !self.capture_mode && is_final && !is_uninit {
-            let name = format_sym_name(ctx, sym);
-            let (key, msg) = match self.flow_kind {
-                FlowKind::Normal => (
-                    "compiler.err.var.might.already.be.assigned",
-                    format!("variable {name} might already have been assigned"),
-                ),
-                FlowKind::SpeculativeLoop => (
-                    "compiler.err.var.might.be.assigned.in.loop",
-                    format!("variable {name} might be assigned in loop"),
-                ),
-            };
-            ctx.log.error(pos, key, vec![name], msg);
+        if !self.capture_mode {
+            if (sflags & flags::EFFECTIVELY_FINAL) != 0 {
+                if !is_uninit {
+                    ctx.syms[sym].flags &= !flags::EFFECTIVELY_FINAL;
+                } else {
+                    if !self.inits.is_member(adr) {
+                        self.uninits.excl(adr);
+                        self.uninits_try.excl(adr);
+                    } else {
+                        self.uninits.excl(adr);
+                    }
+                }
+            } else if (sflags & flags::FINAL) != 0 {
+                let name = format_sym_name(ctx, sym);
+                if (sflags & flags::PARAMETER) != 0 {
+                    if (sflags & flags::UNION) != 0 {
+                        ctx.log.error(
+                            pos,
+                            "compiler.err.multicatch.parameter.may.not.be.assigned",
+                            vec![name.clone()],
+                            format!("multi-catch parameter {name} may not be assigned"),
+                        );
+                    } else {
+                        ctx.log.error(
+                            pos,
+                            "compiler.err.final.parameter.may.not.be.assigned",
+                            vec![name.clone()],
+                            format!("final parameter {name} may not be assigned"),
+                        );
+                    }
+                } else if !is_uninit {
+                    let (key, msg) = match self.flow_kind {
+                        FlowKind::Normal => (
+                            "compiler.err.var.might.already.be.assigned",
+                            format!("variable {name} might already have been assigned"),
+                        ),
+                        FlowKind::SpeculativeLoop => (
+                            "compiler.err.var.might.be.assigned.in.loop",
+                            format!("variable {name} might be assigned in loop"),
+                        ),
+                    };
+                    ctx.log.error(pos, key, vec![name], msg);
+                } else if !self.inits.is_member(adr) {
+                    self.uninits.excl(adr);
+                    self.uninits_try.excl(adr);
+                } else {
+                    self.uninits.excl(adr);
+                }
+            }
         }
 
         self.inits.incl(adr);
-        self.uninits.excl(adr);
-        self.uninits_try.excl(adr);
+        if (sflags & (flags::EFFECTIVELY_FINAL | flags::FINAL)) == 0 {
+            self.uninits.excl(adr);
+            self.uninits_try.excl(adr);
+        }
     }
 
     fn let_init(&mut self, ctx: &mut CompilerContext<'_>, pos: Pos, sym: SymId) {
-        if let Some(&adr) = self.var_to_adr.get(&sym) {
+        if let Some(&adr) = self.var_to_adr.get(&sym)
+            && adr >= self.firstadr
+        {
             self.let_init_adr(ctx, pos, adr);
-        } else if self.capture_mode && is_local_var(ctx, sym) {
+        } else if !self.capture_mode && (ctx.syms[sym].flags & flags::FINAL) != 0 {
+            let name = format_sym_name(ctx, sym);
+            if (ctx.syms[sym].flags & flags::PARAMETER) != 0 {
+                if (ctx.syms[sym].flags & flags::UNION) != 0 {
+                    ctx.log.error(
+                        pos,
+                        "compiler.err.multicatch.parameter.may.not.be.assigned",
+                        vec![name.clone()],
+                        format!("multi-catch parameter {name} may not be assigned"),
+                    );
+                } else {
+                    ctx.log.error(
+                        pos,
+                        "compiler.err.final.parameter.may.not.be.assigned",
+                        vec![name.clone()],
+                        format!("final parameter {name} may not be assigned"),
+                    );
+                }
+            } else {
+                ctx.log.error(
+                    pos,
+                    "compiler.err.var.might.already.be.assigned",
+                    vec![name.clone()],
+                    format!("variable {name} might already have been assigned"),
+                );
+            }
+        } else if !self.capture_mode && is_local_var(ctx, sym) {
             ctx.syms[sym].flags &= !flags::EFFECTIVELY_FINAL;
+        }
+    }
+
+    /// `Flow.AssignAnalyzer.letInit(JCTree tree)`.
+    fn let_init_tree(&mut self, ctx: &mut CompilerContext<'_>, tree: TreeId) {
+        let inner = tree_info::skip_parens(&ctx.trees, tree);
+        if matches!(
+            ctx.trees[inner].kind,
+            TreeKind::Ident { .. } | TreeKind::Select { .. }
+        ) && let Some(sym) = tree_info::symbol(&ctx.trees, inner)
+            && ctx.syms[sym].kind == Kind::Var
+        {
+            self.let_init(ctx, ctx.trees[inner].pos, sym);
         }
     }
 
     fn check_init(&mut self, ctx: &mut CompilerContext<'_>, pos: Pos, sym: SymId) {
+        let name = format_sym_name(ctx, sym);
+        self.check_init_with_key(
+            ctx,
+            pos,
+            sym,
+            "compiler.err.var.might.not.have.been.initialized",
+            format!("variable {name} might not have been initialized"),
+        );
+    }
+
+    fn check_init_with_key(
+        &mut self,
+        ctx: &mut CompilerContext<'_>,
+        pos: Pos,
+        sym: SymId,
+        key: &'static str,
+        msg: String,
+    ) {
         let Some(&adr) = self.var_to_adr.get(&sym) else {
             return;
         };
-        if !self.capture_mode && !self.inits.is_member(adr) {
+        let is_field = ctx.syms[sym]
+            .owner
+            .is_some_and(|o| ctx.syms[o].kind == Kind::Typ);
+        if !self.capture_mode
+            && (adr >= self.firstadr || !is_field)
+            && !self.inits.is_member(adr)
+        {
             let name = format_sym_name(ctx, sym);
-            ctx.log.error(
-                pos,
-                "compiler.err.var.might.not.have.been.initialized",
-                vec![name.clone()],
-                format!("variable {name} might not have been initialized"),
-            );
+            ctx.log.error(pos, key, vec![name], msg);
             self.inits.incl(adr);
         }
     }
 
-    fn check_guard_assign(&mut self, ctx: &mut CompilerContext<'_>, lhs_tree: TreeId) -> bool {
+    /// `Flow.CaptureAnalyzer.letInit(JCTree tree)`.
+    fn capture_let_init(&mut self, ctx: &mut CompilerContext<'_>, lhs_tree: TreeId) {
         if !self.capture_mode {
-            return false;
+            return;
         }
-        let Some(ref declared) = self.declared_inside_guard else {
-            return false;
-        };
         let inner = tree_info::skip_parens(&ctx.trees, lhs_tree);
         if matches!(
             ctx.trees[inner].kind,
             TreeKind::Ident { .. } | TreeKind::Select { .. }
         ) && let Some(sym) = tree_info::symbol(&ctx.trees, inner)
         {
-            if !declared.contains(&sym) {
-                let name = format_sym_name(ctx, sym);
-                ctx.log.error(
-                    ctx.trees[inner].pos,
-                    "compiler.err.cannot.assign.not.declared.guard",
-                    vec![name.clone()],
-                    format!("variable {name} cannot be assigned inside a guard"),
-                );
+            let Some(&boundary) = self.capture_boundaries.last() else {
+                return;
+            };
+            match boundary.kind {
+                CaptureKind::Lambda | CaptureKind::InnerClass => {
+                    if is_local_var(ctx, sym)
+                        && let Some(&adr) = self.var_to_adr.get(&sym)
+                        && adr < boundary.outer_limit
+                    {
+                        self.report_capture_error(ctx, ctx.trees[inner].pos, sym, boundary.kind);
+                    }
+                }
+                CaptureKind::Guard => {
+                    if let Some(ref declared) = self.declared_inside_guard
+                        && !declared.contains(&sym)
+                    {
+                        let name = format_sym_name(ctx, sym);
+                        ctx.log.error(
+                            ctx.trees[inner].pos,
+                            "compiler.err.cannot.assign.not.declared.guard",
+                            vec![name.clone()],
+                            format!("variable {name} cannot be assigned inside a guard"),
+                        );
+                    }
+                }
             }
-            return true;
         }
-        false
+    }
+
+    fn report_capture_error(
+        &mut self,
+        ctx: &mut CompilerContext<'_>,
+        pos: Pos,
+        sym: SymId,
+        kind: CaptureKind,
+    ) {
+        if self.reported_capture.insert((pos, sym)) {
+            let name = format_sym_name(ctx, sym);
+            let (frag, kind_str) = match kind {
+                CaptureKind::Lambda => ("(compiler.misc.lambda)", "lambda expression"),
+                CaptureKind::InnerClass => ("(compiler.misc.inner.cls)", "inner class"),
+                CaptureKind::Guard => ("(compiler.misc.guard)", "guard"),
+            };
+            ctx.log.error(
+                pos,
+                "compiler.err.cant.ref.non.effectively.final.var",
+                vec![name.clone(), frag.to_owned()],
+                format!(
+                    "local variables referenced from a {kind_str} must be final or effectively final: {name}"
+                ),
+            );
+        }
     }
 
     fn check_capture(&mut self, ctx: &mut CompilerContext<'_>, pos: Pos, sym: SymId) {
@@ -1010,23 +1277,8 @@ impl AssignAnalyzer {
             && adr < boundary.outer_limit
         {
             let f = ctx.syms[sym].flags;
-            if (f & (flags::FINAL | flags::EFFECTIVELY_FINAL)) == 0
-                && self.reported_capture.insert((pos, sym))
-            {
-                let name = format_sym_name(ctx, sym);
-                let (frag, kind_str) = match boundary.kind {
-                    CaptureKind::Lambda => ("(compiler.misc.lambda)", "lambda expression"),
-                    CaptureKind::InnerClass => ("(compiler.misc.inner.class)", "inner class"),
-                    CaptureKind::Guard => ("(compiler.misc.guard)", "guard"),
-                };
-                ctx.log.error(
-                    pos,
-                    "compiler.err.cant.ref.non.effectively.final.var",
-                    vec![name.clone(), frag.to_owned()],
-                    format!(
-                        "local variables referenced from a {kind_str} must be final or effectively final: {name}"
-                    ),
-                );
+            if (f & (flags::FINAL | flags::EFFECTIVELY_FINAL)) == 0 {
+                self.report_capture_error(ctx, pos, sym, boundary.kind);
             }
         }
     }
@@ -1078,11 +1330,12 @@ impl AssignAnalyzer {
         }
     }
 
-    fn record_exit(&mut self, kind: JumpKind, target: Option<TreeId>) {
+    fn record_exit(&mut self, kind: JumpKind, target: Option<TreeId>, pos: Pos) {
         self.merge();
         self.pending_exits.push(AssignExit {
             kind,
             target,
+            pos,
             inits: self.inits.clone(),
             uninits: self.uninits.clone(),
             bool_split: None,
@@ -1092,7 +1345,7 @@ impl AssignAnalyzer {
         self.uninits.incl_range(self.firstadr, self.nextadr);
     }
 
-    fn record_bool_yield_exit(&mut self, target: Option<TreeId>) {
+    fn record_bool_yield_exit(&mut self, target: Option<TreeId>, pos: Pos) {
         let split = (
             self.inits_when_true.clone(),
             self.inits_when_false.clone(),
@@ -1103,6 +1356,7 @@ impl AssignAnalyzer {
         self.pending_exits.push(AssignExit {
             kind: JumpKind::Yield,
             target,
+            pos,
             inits: self.inits.clone(),
             uninits: self.uninits.clone(),
             bool_split: Some(split),
@@ -1162,12 +1416,39 @@ impl AssignAnalyzer {
         resolved
     }
 
+    fn scan_instance_initializers(&mut self, ctx: &mut CompilerContext<'_>, class_tree: TreeId) {
+        let defs = match ctx.trees[class_tree].kind {
+            TreeKind::ClassDecl { ref defs, .. } => defs.clone(),
+            _ => return,
+        };
+        for def in defs {
+            match ctx.trees[def].kind.clone() {
+                TreeKind::VarDecl {
+                    init: Some(init_expr),
+                    sym: Some(vsym),
+                    ..
+                } if !ctx.syms[vsym].is_static() => {
+                    self.scan_expr(ctx, init_expr);
+                    self.merge();
+                }
+                TreeKind::Block { flags: bf, .. } if (bf & flags::STATIC) == 0 => {
+                    self.scan_stat(ctx, def);
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn scan_def(&mut self, ctx: &mut CompilerContext<'_>, tree: TreeId) {
         match ctx.trees[tree].kind.clone() {
-            TreeKind::ClassDecl { defs, sym, .. } => {
+            TreeKind::ClassDecl {
+                name, defs, sym, ..
+            } => {
                 let Some(csym) = sym else { return };
                 let prev_class = self.current_class;
+                let prev_class_tree = self.current_class_tree;
                 let prev_firstadr = self.firstadr;
+                let prev_nextadr = self.nextadr;
                 let prev_inits = self.inits.clone();
                 let prev_uninits = self.uninits.clone();
                 let prev_uninits_try = self.uninits_try.clone();
@@ -1184,170 +1465,216 @@ impl AssignAnalyzer {
                 }
 
                 self.current_class = Some(csym);
-                self.firstadr = self.nextadr;
-
-                // 1. Register all blank final fields of this class.
-                let mut blank_final_fields: Vec<(SymId, usize, Pos, bool)> = Vec::new();
-                for &def in &defs {
-                    if let TreeKind::VarDecl {
-                        init,
-                        sym: Some(vsym),
-                        ..
-                    } = ctx.trees[def].kind
-                        && (ctx.syms[vsym].flags & flags::FINAL) != 0
-                        && init.is_none()
-                    {
-                        let adr = self.new_var(ctx, vsym);
-                        let is_static = ctx.syms[vsym].is_static();
-                        blank_final_fields.push((vsym, adr, ctx.trees[def].pos, is_static));
-                    }
+                self.current_class_tree = Some(tree);
+                if name != ctx.names.empty {
+                    self.firstadr = self.nextadr;
                 }
 
-                // 2. Analyze static field initializers & static blocks in textual order.
-                for &def in &defs {
-                    match ctx.trees[def].kind.clone() {
-                        TreeKind::VarDecl {
-                            init: Some(init_expr),
+                if self.capture_mode {
+                    // `Flow.CaptureAnalyzer.visitClassDef`: scan members once in textual order.
+                    for &def in &defs {
+                        match ctx.trees[def].kind.clone() {
+                            TreeKind::VarDecl {
+                                init: Some(init_expr),
+                                ..
+                            } => {
+                                self.scan_expr(ctx, init_expr);
+                                self.merge();
+                            }
+                            TreeKind::Block { .. } => {
+                                self.scan_stat(ctx, def);
+                            }
+                            TreeKind::MethodDecl {
+                                params,
+                                body: Some(body_tree),
+                                sym: msym,
+                                ..
+                            } => {
+                                if msym.is_some_and(|s| (ctx.syms[s].flags & flags::SYNTHETIC) != 0)
+                                {
+                                    continue;
+                                }
+                                let saved_nextadr = self.nextadr;
+                                for &p in &params {
+                                    if let TreeKind::VarDecl { sym: Some(psym), .. } =
+                                        ctx.trees[p].kind
+                                    {
+                                        self.new_var(ctx, psym, ctx.trees[p].pos);
+                                    }
+                                }
+                                self.scan_stat(ctx, body_tree);
+                                self.nextadr = saved_nextadr;
+                            }
+                            TreeKind::ClassDecl { .. } => {
+                                self.scan_def(ctx, def);
+                            }
+                            _ => {}
+                        }
+                    }
+                } else {
+                    // 1. Define all static blank final fields (`Flow.AssignAnalyzer.visitClassDef`).
+                    for &def in &defs {
+                        if let TreeKind::VarDecl {
+                            init,
                             sym: Some(vsym),
                             ..
-                        } if ctx.syms[vsym].is_static() => {
-                            self.scan_expr(ctx, init_expr);
-                            self.merge();
-                        }
-                        TreeKind::Block { flags: bf, .. } if (bf & flags::STATIC) != 0 => {
-                            self.scan_stat(ctx, def);
-                        }
-                        _ => {}
-                    }
-                }
-
-                // Check all static blank final fields are definitely assigned.
-                if !self.capture_mode {
-                    for &(vsym, adr, pos, is_static) in &blank_final_fields {
-                        if is_static && !self.inits.is_member(adr) {
-                            let name = format_sym_name(ctx, vsym);
-                            ctx.log.error(
-                                pos,
-                                "compiler.err.var.might.not.have.been.initialized",
-                                vec![name.clone()],
-                                format!("variable {name} might not have been initialized"),
-                            );
+                        } = ctx.trees[def].kind
+                            && ctx.syms[vsym].is_static()
+                            && (ctx.syms[vsym].flags & flags::FINAL) != 0
+                            && init.is_none()
+                        {
+                            self.new_var(ctx, vsym, ctx.trees[def].pos);
                         }
                     }
-                }
 
-                // 3. Analyze instance field initializers & instance init blocks in textual order.
-                for &def in &defs {
-                    match ctx.trees[def].kind.clone() {
-                        TreeKind::VarDecl {
-                            init: Some(init_expr),
+                    // 2. Process all static initializers in textual order.
+                    for &def in &defs {
+                        match ctx.trees[def].kind.clone() {
+                            TreeKind::VarDecl {
+                                init: Some(init_expr),
+                                sym: Some(vsym),
+                                ..
+                            } if ctx.syms[vsym].is_static() => {
+                                self.scan_expr(ctx, init_expr);
+                                self.merge();
+                                self.pending_exits.clear();
+                            }
+                            TreeKind::Block { flags: bf, .. } if (bf & flags::STATIC) != 0 => {
+                                self.scan_stat(ctx, def);
+                                self.pending_exits.clear();
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    // 3. Verify all static blank final fields got initialized.
+                    for i in self.firstadr..self.nextadr {
+                        let (vsym, vpos) = self.vardecls[i];
+                        if is_field_of(ctx, vsym, csym) && ctx.syms[vsym].is_static() {
+                            self.check_init(ctx, vpos, vsym);
+                        }
+                    }
+
+                    // 4. Define all instance blank final fields.
+                    for &def in &defs {
+                        if let TreeKind::VarDecl {
+                            init,
                             sym: Some(vsym),
                             ..
-                        } if !ctx.syms[vsym].is_static() => {
-                            self.scan_expr(ctx, init_expr);
-                            self.merge();
+                        } = ctx.trees[def].kind
+                            && !ctx.syms[vsym].is_static()
+                            && (ctx.syms[vsym].flags & flags::FINAL) != 0
+                            && init.is_none()
+                        {
+                            self.new_var(ctx, vsym, ctx.trees[def].pos);
                         }
-                        TreeKind::Block { flags: bf, .. } if (bf & flags::STATIC) == 0 => {
-                            self.scan_stat(ctx, def);
-                        }
-                        _ => {}
                     }
-                }
 
-                let init_inits = self.inits.clone();
-                let init_uninits = self.uninits.clone();
-
-                // 4. Analyze constructors and methods and nested classes.
-                let is_record = ctx.syms[csym].is_record();
-                for &def in &defs {
-                    match ctx.trees[def].kind.clone() {
-                        TreeKind::MethodDecl {
-                            name,
+                    // 5. Process all constructors and methods.
+                    let is_record = ctx.syms[csym].is_record();
+                    for &def in &defs {
+                        let TreeKind::MethodDecl {
+                            name: mname,
                             params,
-                            body,
+                            body: Some(body_tree),
                             sym: msym,
                             ..
-                        } => {
-                            let Some(body_tree) = body else { continue };
-                            let is_ctor = name == ctx.names.init;
-                            let saved_nextadr = self.nextadr;
-                            self.pending_exits.clear();
+                        } = ctx.trees[def].kind.clone()
+                        else {
+                            continue;
+                        };
+                        if msym.is_some_and(|s| (ctx.syms[s].flags & flags::SYNTHETIC) != 0) {
+                            continue;
+                        }
+                        let is_ctor = mname == ctx.names.init;
+                        let saved_inits = self.inits.clone();
+                        let saved_uninits = self.uninits.clone();
+                        let saved_uninits_try = self.uninits_try.clone();
+                        let saved_nextadr = self.nextadr;
+                        let saved_firstadr = self.firstadr;
+                        let saved_is_ctor = self.is_constructor;
+                        self.pending_exits.clear();
+                        self.is_constructor = is_ctor;
 
-                            let is_self = is_ctor
-                                && matches!(&ctx.trees[body_tree].kind, TreeKind::Block { stats, .. } if stats.first().is_some_and(|&s| tree_info::is_self_call(&ctx.trees, s, &ctx.names)));
+                        if !is_ctor {
+                            self.firstadr = self.nextadr;
+                        }
 
-                            if is_ctor && !is_self {
-                                self.inits = init_inits.clone();
-                                self.uninits = init_uninits.clone();
+                        for &p in &params {
+                            if let TreeKind::VarDecl { sym: Some(psym), .. } = ctx.trees[p].kind {
+                                let padr = self.new_var(ctx, psym, ctx.trees[p].pos);
+                                self.inits.incl(padr);
+                                self.uninits.excl(padr);
+                            }
+                        }
+                        self.uninits_try = self.uninits.clone();
+
+                        self.scan_stat(ctx, body_tree);
+
+                        if is_ctor {
+                            let mflags = msym.map_or(0, |s| ctx.syms[s].flags);
+                            let is_synthesized = (mflags & flags::GENERATEDCONSTR) != 0;
+                            let is_compact_or_gen_record = is_record
+                                && ((mflags & flags::COMPACT_RECORD_CONSTRUCTOR) != 0
+                                    || (mflags & (flags::GENERATEDCONSTR | flags::RECORD))
+                                        == (flags::GENERATEDCONSTR | flags::RECORD));
+                            let ctor_end_pos = if ctx.trees[body_tree].end_pos > 0 {
+                                ctx.trees[body_tree].end_pos - 1
                             } else {
-                                // Methods and `this(...)` constructors see all fields as initialized
-                                // (and `this(...)` cannot re-assign blank final fields).
-                                self.inits = init_inits.clone();
-                                self.uninits = init_uninits.clone();
-                                for &(_, adr, _, _) in &blank_final_fields {
-                                    self.inits.incl(adr);
-                                    self.uninits.excl(adr);
-                                }
-                            }
-                            self.uninits_try = self.uninits.clone();
-
-                            for &p in &params {
-                                if let TreeKind::VarDecl { sym: Some(psym), .. } =
-                                    ctx.trees[p].kind
-                                {
-                                    let padr = self.new_var(ctx, psym);
-                                    self.inits.incl(padr);
-                                    self.uninits.excl(padr);
-                                }
-                            }
-
-                            self.scan_stat(ctx, body_tree);
-
-                            if is_ctor && !is_self && !self.capture_mode {
-                                // Merge all `return` exits into post-constructor state.
-                                self.resolve_jumps(body_tree, JumpKind::Return);
-                                // Also merge any un-targeted Return exits.
-                                let ret_exits: Vec<_> = self
-                                    .pending_exits
-                                    .drain(..)
-                                    .filter(|e| e.kind == JumpKind::Return)
-                                    .collect();
-                                for e in ret_exits {
-                                    self.inits.and_set(&e.inits);
-                                    self.uninits.and_set(&e.uninits);
-                                }
-                                let is_compact_record = is_record
-                                    && msym.is_some_and(|s| {
-                                        (ctx.syms[s].flags & flags::COMPACT_RECORD_CONSTRUCTOR) != 0
-                                    });
-                                if !is_compact_record {
-                                    let ctor_pos = if ctx.trees[body_tree].end_pos > 0 {
-                                        ctx.trees[body_tree].end_pos - 1
-                                    } else {
-                                        ctx.trees[def].pos
-                                    };
-                                    for &(vsym, adr, _, is_static) in &blank_final_fields {
-                                        if !is_static && !self.inits.is_member(adr) {
-                                            let name = format_sym_name(ctx, vsym);
-                                            ctx.log.error(
-                                                ctor_pos,
-                                                "compiler.err.var.might.not.have.been.initialized",
-                                                vec![name.clone()],
-                                                format!(
-                                                    "variable {name} might not have been initialized"
-                                                ),
-                                            );
-                                        }
+                                ctx.trees[def].pos
+                            };
+                            for i in self.firstadr..self.nextadr {
+                                let (vsym, vpos) = self.vardecls[i];
+                                if is_field_of(ctx, vsym, csym) && !ctx.syms[vsym].is_static() {
+                                    if is_synthesized && !is_compact_or_gen_record {
+                                        let fname = format_sym_name(ctx, vsym);
+                                        self.check_init_with_key(
+                                            ctx,
+                                            vpos,
+                                            vsym,
+                                            "compiler.err.var.not.initialized.in.default.constructor",
+                                            format!(
+                                                "variable {fname} not initialized in the default constructor"
+                                            ),
+                                        );
+                                    } else if !is_compact_or_gen_record {
+                                        self.check_init(ctx, ctor_end_pos, vsym);
                                     }
                                 }
                             }
-
-                            self.nextadr = saved_nextadr;
+                            let ret_exits: Vec<_> = self
+                                .pending_exits
+                                .drain(..)
+                                .filter(|e| e.kind == JumpKind::Return)
+                                .collect();
+                            for exit in ret_exits {
+                                self.inits = exit.inits;
+                                for i in self.firstadr..self.nextadr {
+                                    let (vsym, _) = self.vardecls[i];
+                                    if is_field_of(ctx, vsym, csym)
+                                        && !ctx.syms[vsym].is_static()
+                                    {
+                                        self.check_init(ctx, exit.pos, vsym);
+                                    }
+                                }
+                            }
+                        } else {
+                            self.pending_exits.clear();
                         }
-                        TreeKind::ClassDecl { .. } => {
+
+                        self.inits = saved_inits;
+                        self.uninits = saved_uninits;
+                        self.uninits_try = saved_uninits_try;
+                        self.nextadr = saved_nextadr;
+                        self.firstadr = saved_firstadr;
+                        self.is_constructor = saved_is_ctor;
+                    }
+
+                    // 6. Process all nested classes.
+                    for &def in &defs {
+                        if matches!(ctx.trees[def].kind, TreeKind::ClassDecl { .. }) {
                             self.scan_def(ctx, def);
                         }
-                        _ => {}
                     }
                 }
 
@@ -1356,7 +1683,9 @@ impl AssignAnalyzer {
                 }
 
                 self.current_class = prev_class;
+                self.current_class_tree = prev_class_tree;
                 self.firstadr = prev_firstadr;
+                self.nextadr = prev_nextadr;
                 self.inits = prev_inits;
                 self.uninits = prev_uninits;
                 self.uninits_try = prev_uninits_try;
@@ -1379,7 +1708,7 @@ impl AssignAnalyzer {
             TreeKind::ClassDecl { .. } => self.scan_def(ctx, tree),
             TreeKind::VarDecl { init, sym, .. } => {
                 if let Some(vsym) = sym {
-                    let adr = self.new_var(ctx, vsym);
+                    let adr = self.new_var(ctx, vsym, ctx.trees[tree].pos);
                     if let Some(init_expr) = init {
                         self.scan_expr(ctx, init_expr);
                         self.merge();
@@ -1568,7 +1897,7 @@ impl AssignAnalyzer {
                 self.scan_expr(ctx, expr);
                 self.merge();
                 if let TreeKind::VarDecl { sym: Some(vsym), .. } = ctx.trees[var].kind {
-                    let adr = self.new_var(ctx, vsym);
+                    let adr = self.new_var(ctx, vsym, ctx.trees[var].pos);
                     self.inits.incl(adr);
                     self.uninits.excl(adr);
                 }
@@ -1680,7 +2009,7 @@ impl AssignAnalyzer {
                         self.uninits = uninits_catch_entry.clone();
                         self.uninits_try = uninits_catch_entry.clone();
                         if let TreeKind::VarDecl { sym: Some(psym), .. } = ctx.trees[param].kind {
-                            let padr = self.new_var(ctx, psym);
+                            let padr = self.new_var(ctx, psym, ctx.trees[param].pos);
                             self.inits.incl(padr);
                             self.uninits.excl(padr);
                         }
@@ -1746,29 +2075,34 @@ impl AssignAnalyzer {
                 self.scan_expr(ctx, expr);
                 self.merge();
             }
-            TreeKind::Break { target, .. } => self.record_exit(JumpKind::Break, target),
-            TreeKind::Continue { target, .. } => self.record_exit(JumpKind::Continue, target),
+            TreeKind::Break { target, .. } => {
+                self.record_exit(JumpKind::Break, target, ctx.trees[tree].pos)
+            }
+            TreeKind::Continue { target, .. } => {
+                self.record_exit(JumpKind::Continue, target, ctx.trees[tree].pos)
+            }
             TreeKind::Yield { value, target } => {
                 let is_bool_switch = target
                     .and_then(|t| ctx.trees[t].ty)
                     .is_some_and(|ty| ctx.types[ty].tag == TypeTag::Boolean);
+                let pos = ctx.trees[tree].pos;
                 if is_bool_switch {
                     self.scan_cond(ctx, value);
-                    self.record_bool_yield_exit(target);
+                    self.record_bool_yield_exit(target, pos);
                 } else {
                     self.scan_expr(ctx, value);
-                    self.record_exit(JumpKind::Yield, target);
+                    self.record_exit(JumpKind::Yield, target, pos);
                 }
             }
             TreeKind::Return { expr } => {
                 if let Some(e) = expr {
                     self.scan_expr(ctx, e);
                 }
-                self.record_exit(JumpKind::Return, None);
+                self.record_exit(JumpKind::Return, None, ctx.trees[tree].pos);
             }
             TreeKind::Throw { expr } => {
                 self.scan_expr(ctx, expr);
-                self.record_exit(JumpKind::Throw, None);
+                self.record_exit(JumpKind::Throw, None, ctx.trees[tree].pos);
             }
             TreeKind::Assert { cond, detail } => {
                 let prev_inits = self.inits.clone();
@@ -1856,7 +2190,7 @@ impl AssignAnalyzer {
                 }
             }
             for bsym in bindings {
-                let adr = self.new_var(ctx, bsym);
+                let adr = self.new_var(ctx, bsym, ctx.trees[case_tree].pos);
                 self.inits.incl(adr);
                 self.uninits.excl(adr);
             }
@@ -1917,13 +2251,18 @@ impl AssignAnalyzer {
                 self.check_init(ctx, pos, s);
                 self.check_capture(ctx, pos, s);
             }
-            TreeKind::Select { selected, .. } => {
+            TreeKind::Select { selected, sym, .. } => {
                 self.scan_expr(ctx, selected);
                 self.merge();
+                if is_this_qualifier(ctx, selected)
+                    && let Some(s) = sym
+                    && ctx.syms[s].kind == Kind::Var
+                {
+                    self.check_init(ctx, ctx.trees[tree].pos, s);
+                }
             }
             TreeKind::Assign { lhs, rhs } => {
-                let pos = ctx.trees[tree].pos;
-                if self.declared_inside_guard.is_some() {
+                if self.capture_mode {
                     let lhs_inner = tree_info::skip_parens(&ctx.trees, lhs);
                     if !matches!(ctx.trees[lhs_inner].kind, TreeKind::Ident { .. }) {
                         self.scan_expr(ctx, lhs_inner);
@@ -1931,70 +2270,48 @@ impl AssignAnalyzer {
                     }
                     self.scan_expr(ctx, rhs);
                     self.merge();
-                    self.check_guard_assign(ctx, lhs_inner);
-                } else if let Some(target_sym) = simple_var_target(ctx, lhs, self.current_class) {
-                    self.scan_expr(ctx, rhs);
-                    self.merge();
-                    self.let_init(ctx, pos, target_sym);
-                    self.check_capture(ctx, pos, target_sym);
+                    self.capture_let_init(ctx, lhs_inner);
                 } else {
-                    self.scan_expr(ctx, lhs);
-                    self.merge();
+                    if !is_ident_or_this_dot_ident(ctx, lhs) {
+                        self.scan_expr(ctx, lhs);
+                        self.merge();
+                    }
                     self.scan_expr(ctx, rhs);
                     self.merge();
+                    self.let_init_tree(ctx, lhs);
                 }
             }
             TreeKind::AssignOp { lhs, rhs, .. } => {
-                let pos = ctx.trees[tree].pos;
-                if self.declared_inside_guard.is_some() {
-                    self.scan_expr(ctx, lhs);
-                    self.merge();
-                    self.scan_expr(ctx, rhs);
-                    self.merge();
-                    self.check_guard_assign(ctx, lhs);
-                } else if let Some(target_sym) = simple_var_target(ctx, lhs, self.current_class) {
-                    self.check_init(ctx, pos, target_sym);
-                    self.scan_expr(ctx, rhs);
-                    self.merge();
-                    self.let_init(ctx, pos, target_sym);
-                    self.check_capture(ctx, pos, target_sym);
+                self.scan_expr(ctx, lhs);
+                self.merge();
+                self.scan_expr(ctx, rhs);
+                self.merge();
+                if self.capture_mode {
+                    self.capture_let_init(ctx, lhs);
                 } else {
-                    self.scan_expr(ctx, lhs);
-                    self.merge();
-                    self.scan_expr(ctx, rhs);
-                    self.merge();
+                    self.let_init_tree(ctx, lhs);
                 }
             }
-            TreeKind::Unary { op, arg, .. } => {
-                let pos = ctx.trees[tree].pos;
-                match op {
-                    UnaryOp::Not => {
-                        self.scan_cond(ctx, arg);
-                        std::mem::swap(&mut self.inits_when_true, &mut self.inits_when_false);
-                        std::mem::swap(&mut self.uninits_when_true, &mut self.uninits_when_false);
-                    }
-                    UnaryOp::PreInc | UnaryOp::PostInc | UnaryOp::PreDec | UnaryOp::PostDec => {
-                        if self.declared_inside_guard.is_some() {
-                            self.scan_expr(ctx, arg);
-                            self.merge();
-                            self.check_guard_assign(ctx, arg);
-                        } else if let Some(target_sym) =
-                            simple_var_target(ctx, arg, self.current_class)
-                        {
-                            self.check_init(ctx, pos, target_sym);
-                            self.let_init(ctx, pos, target_sym);
-                            self.check_capture(ctx, pos, target_sym);
-                        } else {
-                            self.scan_expr(ctx, arg);
-                            self.merge();
-                        }
-                    }
-                    _ => {
-                        self.scan_expr(ctx, arg);
-                        self.merge();
+            TreeKind::Unary { op, arg, .. } => match op {
+                UnaryOp::Not => {
+                    self.scan_cond(ctx, arg);
+                    std::mem::swap(&mut self.inits_when_true, &mut self.inits_when_false);
+                    std::mem::swap(&mut self.uninits_when_true, &mut self.uninits_when_false);
+                }
+                UnaryOp::PreInc | UnaryOp::PostInc | UnaryOp::PreDec | UnaryOp::PostDec => {
+                    self.scan_expr(ctx, arg);
+                    self.merge();
+                    if self.capture_mode {
+                        self.capture_let_init(ctx, arg);
+                    } else {
+                        self.let_init_tree(ctx, arg);
                     }
                 }
-            }
+                _ => {
+                    self.scan_expr(ctx, arg);
+                    self.merge();
+                }
+            },
             TreeKind::Binary { op, lhs, rhs, .. } => match op {
                 BinaryOp::And => {
                     self.scan_cond(ctx, lhs);
@@ -2076,7 +2393,7 @@ impl AssignAnalyzer {
                     if !bindings.is_empty() {
                         self.split(false);
                         for bsym in bindings {
-                            let adr = self.new_var(ctx, bsym);
+                            let adr = self.new_var(ctx, bsym, ctx.trees[pattern].pos);
                             self.inits_when_true.incl(adr);
                             self.uninits_when_true.excl(adr);
                         }
@@ -2091,6 +2408,9 @@ impl AssignAnalyzer {
                 let saved_exits = std::mem::take(&mut self.pending_exits);
                 let saved_nextadr = self.nextadr;
 
+                // JLS §16.1.10: no variable is definitely unassigned on entry to a lambda body.
+                self.uninits.exclude_from(self.firstadr);
+
                 self.capture_boundaries.push(CaptureBoundary {
                     outer_limit: self.nextadr,
                     kind: CaptureKind::Lambda,
@@ -2098,7 +2418,7 @@ impl AssignAnalyzer {
 
                 for p in params {
                     if let TreeKind::VarDecl { sym: Some(psym), .. } = ctx.trees[p].kind {
-                        let adr = self.new_var(ctx, psym);
+                        let adr = self.new_var(ctx, psym, ctx.trees[p].pos);
                         self.inits.incl(adr);
                         self.uninits.excl(adr);
                     }
@@ -2131,6 +2451,29 @@ impl AssignAnalyzer {
                 for a in args {
                     self.scan_expr(ctx, a);
                     self.merge();
+                }
+                if !self.capture_mode && self.is_constructor {
+                    let mname = tree_name(ctx, meth);
+                    if mname == Some(ctx.names._super) {
+                        if let Some(ctree) = self.current_class_tree {
+                            self.scan_instance_initializers(ctx, ctree);
+                        }
+                    } else if mname == Some(ctx.names._this) {
+                        let apply_pos = ctx.trees[tree].pos;
+                        if let Some(csym) = self.current_class {
+                            let fields: Vec<SymId> = (self.firstadr..self.nextadr)
+                                .map(|i| self.vardecls[i].0)
+                                .filter(|&s| {
+                                    is_field_of(ctx, s, csym)
+                                        && !ctx.syms[s].is_static()
+                                        && (ctx.syms[s].flags & flags::FINAL) != 0
+                                })
+                                .collect();
+                            for vsym in fields {
+                                self.let_init(ctx, apply_pos, vsym);
+                            }
+                        }
+                    }
                 }
             }
             TreeKind::NewClass {
@@ -2208,9 +2551,12 @@ impl CaptureAnalyzer {
 struct ThrownExit {
     pos: Pos,
     thrown: TypeId,
+    /// When `Some(vsym)`, this exit came from the implicit `close()` of a TWR variable declaration.
+    implicit_close_var: Option<SymId>,
 }
 
 struct FlowAnalyzer {
+    class_def: Option<TreeId>,
     thrown: Vec<TypeId>,
     caught: Vec<TypeId>,
     pending_exits: Vec<ThrownExit>,
@@ -2221,6 +2567,7 @@ struct FlowAnalyzer {
 impl FlowAnalyzer {
     fn new() -> Self {
         Self {
+            class_def: None,
             thrown: Vec::new(),
             caught: Vec::new(),
             pending_exits: Vec::new(),
@@ -2243,141 +2590,272 @@ impl FlowAnalyzer {
             || types::is_subtype(ctx, ty, ctx.symtab.error_type)
     }
 
-    fn is_handled(ctx: &mut CompilerContext<'_>, exc: TypeId, handlers: &[TypeId]) -> bool {
-        if Self::is_unchecked(ctx, exc) {
-            return true;
+    fn is_exception_or_throwable(ctx: &CompilerContext<'_>, ty: TypeId) -> bool {
+        let tsym = ctx.types[ty].tsym;
+        tsym.is_some()
+            && (tsym == ctx.types[ctx.symtab.throwable_type].tsym
+                || tsym == ctx.types[ctx.symtab.exception_type].tsym)
+    }
+
+    /// `Check.subset(Type t, List<Type> ts)`
+    fn chk_subset(ctx: &mut CompilerContext<'_>, t: TypeId, ts: &[TypeId]) -> bool {
+        ts.iter().any(|&u| types::is_subtype(ctx, t, u))
+    }
+
+    /// `Check.intersects(Type t, List<Type> ts)`
+    fn chk_intersects(ctx: &mut CompilerContext<'_>, t: TypeId, ts: &[TypeId]) -> bool {
+        ts.iter()
+            .any(|&u| types::is_subtype(ctx, t, u) || types::is_subtype(ctx, u, t))
+    }
+
+    /// `Check.excl(Type t, List<Type> ts)`
+    fn chk_excl(ctx: &mut CompilerContext<'_>, t: TypeId, ts: &[TypeId]) -> Vec<TypeId> {
+        ts.iter()
+            .copied()
+            .filter(|&u| !types::is_subtype(ctx, u, t))
+            .collect()
+    }
+
+    /// `Check.incl(Type t, List<Type> ts)` — prepends `t` after excluding subtypes of `t`.
+    fn chk_incl(ctx: &mut CompilerContext<'_>, t: TypeId, ts: Vec<TypeId>) -> Vec<TypeId> {
+        if Self::chk_subset(ctx, t, &ts) {
+            ts
+        } else {
+            let mut out = Vec::with_capacity(ts.len() + 1);
+            out.push(t);
+            for u in ts {
+                if !types::is_subtype(ctx, u, t) {
+                    out.push(u);
+                }
+            }
+            out
         }
-        for &h in handlers {
-            if types::is_subtype(ctx, exc, h) {
-                return true;
+    }
+
+    /// `Check.union(List<Type> ts1, List<Type> ts2)`
+    fn chk_union(ctx: &mut CompilerContext<'_>, mut ts1: Vec<TypeId>, ts2: &[TypeId]) -> Vec<TypeId> {
+        for &t in ts2 {
+            ts1 = Self::chk_incl(ctx, t, ts1);
+        }
+        ts1
+    }
+
+    /// `Check.diff(List<Type> ts1, List<Type> ts2)`
+    fn chk_diff(ctx: &mut CompilerContext<'_>, mut ts1: Vec<TypeId>, ts2: &[TypeId]) -> Vec<TypeId> {
+        for &t in ts2 {
+            ts1 = Self::chk_excl(ctx, t, &ts1);
+        }
+        ts1
+    }
+
+    /// `Check.intersect(List<Type> ts1, List<Type> ts2)`
+    fn chk_intersect(ctx: &mut CompilerContext<'_>, ts1: &[TypeId], ts2: &[TypeId]) -> Vec<TypeId> {
+        let mut ts = Vec::new();
+        for &t in ts1 {
+            if Self::chk_subset(ctx, t, ts2) {
+                ts = Self::chk_incl(ctx, t, ts);
             }
         }
-        false
-    }
-
-    fn add_thrown(ctx: &mut CompilerContext<'_>, list: &mut Vec<TypeId>, exc: TypeId) {
-        if !list.iter().any(|&t| types::is_same_type(ctx, t, exc)) {
-            list.push(exc);
+        for &t in ts2 {
+            if Self::chk_subset(ctx, t, ts1) {
+                ts = Self::chk_incl(ctx, t, ts);
+            }
         }
+        ts
     }
 
-    fn mark_thrown(&mut self, ctx: &mut CompilerContext<'_>, pos: Pos, exc: TypeId) {
+    fn is_handled(ctx: &mut CompilerContext<'_>, exc: TypeId, handlers: &[TypeId]) -> bool {
+        Self::is_unchecked(ctx, exc) || Self::chk_subset(ctx, exc, handlers)
+    }
+
+    fn mark_thrown_inner(
+        &mut self,
+        ctx: &mut CompilerContext<'_>,
+        pos: Pos,
+        exc: TypeId,
+        implicit_close_var: Option<SymId>,
+    ) {
         if Self::is_unchecked(ctx, exc) {
             return;
         }
-        Self::add_thrown(ctx, &mut self.thrown, exc);
         if !Self::is_handled(ctx, exc, &self.caught) {
-            self.pending_exits.push(ThrownExit { pos, thrown: exc });
+            self.pending_exits.push(ThrownExit {
+                pos,
+                thrown: exc,
+                implicit_close_var,
+            });
         }
+        let thrown = std::mem::take(&mut self.thrown);
+        self.thrown = Self::chk_incl(ctx, exc, thrown);
+    }
+
+    fn mark_thrown(&mut self, ctx: &mut CompilerContext<'_>, pos: Pos, exc: TypeId) {
+        self.mark_thrown_inner(ctx, pos, exc, None);
     }
 
     fn report_unreported(&mut self, ctx: &mut CompilerContext<'_>) {
+        let class_def_pos = self.class_def.map(|cd| ctx.trees[cd].pos);
         for exit in self.pending_exits.drain(..) {
-            if !Self::is_handled(ctx, exit.thrown, &self.caught) {
-                let tname = format_type_name(ctx, exit.thrown);
+            let tname = format_type_name(ctx, exit.thrown);
+            if class_def_pos == Some(exit.pos) {
+                ctx.log.error(
+                    exit.pos,
+                    "compiler.err.unreported.exception.default.constructor",
+                    vec![tname.clone()],
+                    format!("unreported exception {tname} in default constructor"),
+                );
+            } else if let Some(vsym) = exit.implicit_close_var {
+                let vname = format_sym_name(ctx, vsym);
+                ctx.log.error(
+                    exit.pos,
+                    "compiler.err.unreported.exception.implicit.close",
+                    vec![tname.clone(), vname.clone()],
+                    format!(
+                        "unreported exception {tname}; must be caught or declared to be thrown\n  exception thrown from implicit call to close() on resource variable '{vname}'"
+                    ),
+                );
+            } else {
                 ctx.log.error(
                     exit.pos,
                     "compiler.err.unreported.exception.need.to.catch.or.throw",
                     vec![tname.clone()],
-                    format!("unreported exception {tname}; must be caught or declared to be thrown"),
+                    format!(
+                        "unreported exception {tname}; must be caught or declared to be thrown"
+                    ),
                 );
             }
         }
     }
 
-    fn catch_alternatives(ctx: &CompilerContext<'_>, ty: TypeId) -> Vec<TypeId> {
-        if let TypeKind::Class(ref c) = ctx.types[ty].kind
-            && c.is_union
-            && !c.alternatives.is_empty()
-        {
-            return c.alternatives.clone();
+    fn catch_sub_clauses(ctx: &CompilerContext<'_>, catch_tree: TreeId) -> (Option<SymId>, Vec<TreeId>) {
+        let TreeKind::Catch { param, .. } = ctx.trees[catch_tree].kind else {
+            return (None, Vec::new());
+        };
+        let TreeKind::VarDecl {
+            sym,
+            vartype: Some(vt),
+            ..
+        } = ctx.trees[param].kind
+        else {
+            return (None, Vec::new());
+        };
+        let sub_clauses = match ctx.trees[vt].kind {
+            TreeKind::TypeUnion { ref alternatives } if !alternatives.is_empty() => {
+                alternatives.clone()
+            }
+            _ => vec![vt],
+        };
+        (sym, sub_clauses)
+    }
+
+    fn scan_initializers(
+        &mut self,
+        ctx: &mut CompilerContext<'_>,
+        class_tree: TreeId,
+        is_static: bool,
+    ) {
+        let defs = match ctx.trees[class_tree].kind {
+            TreeKind::ClassDecl { ref defs, .. } => defs.clone(),
+            _ => return,
+        };
+        for def in defs {
+            match ctx.trees[def].kind.clone() {
+                TreeKind::VarDecl {
+                    init: Some(init_expr),
+                    sym: Some(vsym),
+                    ..
+                } if ctx.syms[vsym].is_static() == is_static => {
+                    self.scan_expr(ctx, init_expr);
+                    self.report_unreported(ctx);
+                }
+                TreeKind::Block { flags: bf, .. } if ((bf & flags::STATIC) != 0) == is_static => {
+                    self.scan_stat(ctx, def);
+                    self.report_unreported(ctx);
+                }
+                _ => {}
+            }
         }
-        vec![ty]
     }
 
     fn scan_def(&mut self, ctx: &mut CompilerContext<'_>, tree: TreeId) {
         match ctx.trees[tree].kind.clone() {
-            TreeKind::ClassDecl { defs, .. } => {
+            TreeKind::ClassDecl {
+                name, defs, sym, ..
+            } => {
+                if sym.is_none() {
+                    return;
+                }
+                let prev_class_def = self.class_def;
                 let prev_thrown = std::mem::take(&mut self.thrown);
-                let prev_caught = std::mem::take(&mut self.caught);
+                let prev_caught = self.caught.clone();
                 let prev_exits = std::mem::take(&mut self.pending_exits);
 
-                // Collect exceptions allowed by all constructors (for instance initializers).
-                let mut ctor_caught: Option<Vec<TypeId>> = None;
+                let is_anonymous = name == ctx.names.empty;
+                if !is_anonymous {
+                    self.caught.clear();
+                }
+                self.class_def = Some(tree);
+                self.thrown.clear();
+
+                // 1. Process all nested classes (`Flow.FlowAnalyzer.visitClassDef`).
                 for &def in &defs {
-                    if let TreeKind::MethodDecl {
-                        name,
-                        sym: Some(msym),
-                        ..
-                    } = ctx.trees[def].kind
-                        && name == ctx.names.init
-                    {
-                        let ct = types::thrown_types(ctx, ctx.syms[msym].ty);
-                        ctor_caught = Some(match ctor_caught {
-                            None => ct,
-                            Some(prev) => prev
-                                .into_iter()
-                                .filter(|&t| Self::is_handled(ctx, t, &ct))
-                                .collect(),
-                        });
+                    if matches!(ctx.trees[def].kind, TreeKind::ClassDecl { .. }) {
+                        self.scan_def(ctx, def);
                     }
                 }
-                let inst_caught = ctor_caught.unwrap_or_default();
 
-                for &def in &defs {
-                    self.thrown.clear();
-                    self.pending_exits.clear();
-                    match ctx.trees[def].kind.clone() {
-                        TreeKind::VarDecl {
-                            init: Some(init_expr),
-                            sym,
-                            ..
-                        } => {
-                            let is_static = sym.is_some_and(|s| ctx.syms[s].is_static());
-                            self.caught = if is_static {
-                                Vec::new()
-                            } else {
-                                inst_caught.clone()
-                            };
-                            self.scan_expr(ctx, init_expr);
-                            self.report_unreported(ctx);
-                        }
-                        TreeKind::Block { flags: bf, .. } => {
-                            self.caught = if (bf & flags::STATIC) != 0 {
-                                Vec::new()
-                            } else {
-                                inst_caught.clone()
-                            };
-                            self.scan_stat(ctx, def);
-                            self.report_unreported(ctx);
-                        }
-                        TreeKind::MethodDecl { .. } | TreeKind::ClassDecl { .. } => {
+                // 2. Process all static initializers.
+                self.scan_initializers(ctx, tree, true);
+
+                // 3. Anonymous class constructor: propagate thrown types outward.
+                let mut updated_prev_thrown = prev_thrown;
+                if is_anonymous {
+                    for &def in &defs {
+                        if tree_info::is_constructor(&ctx.trees, def, &ctx.names) {
                             self.scan_def(ctx, def);
+                            self.pending_exits.clear();
                         }
-                        _ => {}
+                    }
+                    updated_prev_thrown = Self::chk_union(ctx, updated_prev_thrown, &self.thrown);
+                }
+
+                // 4. Process all methods (including non-anonymous constructors).
+                for &def in &defs {
+                    if is_anonymous && tree_info::is_constructor(&ctx.trees, def, &ctx.names) {
+                        continue;
+                    }
+                    if matches!(ctx.trees[def].kind, TreeKind::MethodDecl { .. }) {
+                        self.scan_def(ctx, def);
+                        self.report_unreported(ctx);
                     }
                 }
 
-                self.thrown = prev_thrown;
+                self.thrown = updated_prev_thrown;
                 self.caught = prev_caught;
                 self.pending_exits = prev_exits;
+                self.class_def = prev_class_def;
             }
-            TreeKind::MethodDecl { body, sym, .. } => {
+            TreeKind::MethodDecl {
+                name, body, sym, ..
+            } => {
                 let Some(body_tree) = body else { return };
-                let prev_thrown = std::mem::take(&mut self.thrown);
-                let prev_caught = std::mem::take(&mut self.caught);
-                let prev_exits = std::mem::take(&mut self.pending_exits);
+                let prev_caught = self.caught.clone();
+                let mthrown = sym
+                    .map(|msym| types::thrown_types(ctx, ctx.syms[msym].ty))
+                    .unwrap_or_default();
 
-                if let Some(msym) = sym {
-                    self.caught = types::thrown_types(ctx, ctx.syms[msym].ty);
+                let is_super_ctor = name == ctx.names.init
+                    && matches!(&ctx.trees[body_tree].kind, TreeKind::Block { stats, .. } if stats.iter().any(|&s| tree_info::is_super_call(&ctx.trees, s, &ctx.names)));
+                if is_super_ctor {
+                    let cur = std::mem::take(&mut self.caught);
+                    self.caught = Self::chk_union(ctx, cur, &mthrown);
+                } else {
+                    self.caught = mthrown;
                 }
 
                 self.scan_stat(ctx, body_tree);
-                self.report_unreported(ctx);
 
-                self.thrown = prev_thrown;
                 self.caught = prev_caught;
-                self.pending_exits = prev_exits;
             }
             _ => self.scan_stat(ctx, tree),
         }
@@ -2456,153 +2934,94 @@ impl FlowAnalyzer {
                 finalizer,
                 finally_can_complete_normally,
             } => {
-                let prev_thrown = std::mem::take(&mut self.thrown);
                 let prev_caught = self.caught.clone();
-                let prev_exits = std::mem::take(&mut self.pending_exits);
+                let prev_thrown = std::mem::take(&mut self.thrown);
 
                 // Add all catch clause exception types to `self.caught`.
-                let mut catch_types_per_clause: Vec<(TreeId, Option<SymId>, Vec<TypeId>)> =
+                let mut catch_clauses: Vec<(TreeId, Option<SymId>, Vec<TreeId>)> =
                     Vec::with_capacity(catchers.len());
                 for &c in &catchers {
-                    if let TreeKind::Catch { param, .. } = ctx.trees[c].kind {
-                        let psym = match ctx.trees[param].kind {
-                            TreeKind::VarDecl { sym, .. } => sym,
-                            _ => None,
-                        };
-                        let pty = psym
-                            .map(|s| ctx.syms[s].ty)
-                            .or(ctx.trees[param].ty)
-                            .unwrap_or(ctx.symtab.err_type);
-                        let alts = Self::catch_alternatives(ctx, pty);
-                        for &alt in &alts {
-                            self.caught.push(alt);
+                    let (psym, sub_clauses) = Self::catch_sub_clauses(ctx, c);
+                    for &ct in &sub_clauses {
+                        if let Some(exc) = ctx.trees[ct].ty {
+                            let cur = std::mem::take(&mut self.caught);
+                            self.caught = Self::chk_incl(ctx, exc, cur);
                         }
-                        catch_types_per_clause.push((c, psym, alts));
                     }
+                    catch_clauses.push((c, psym, sub_clauses));
                 }
 
-                // Scan resources & implicit close() exceptions.
+                let prev_exits = std::mem::take(&mut self.pending_exits);
+
+                // Pass 1: scan all resource initializers/expressions (`Flow.FlowAnalyzer.visitTry`).
                 for &r in &resources {
-                    let r_ty = match ctx.trees[r].kind {
-                        TreeKind::VarDecl { init, sym, .. } => {
+                    match ctx.trees[r].kind {
+                        TreeKind::VarDecl { init, .. } => {
                             if let Some(e) = init {
                                 self.scan_expr(ctx, e);
                             }
-                            sym.map(|s| ctx.syms[s].ty).or(ctx.trees[r].ty)
                         }
                         _ => {
                             self.scan_expr(ctx, r);
-                            ctx.trees[r].ty
                         }
+                    }
+                }
+
+                // Pass 2: mark implicit close() exceptions for all resources.
+                for &r in &resources {
+                    let (r_ty, close_var) = match ctx.trees[r].kind {
+                        TreeKind::VarDecl { sym, .. } => {
+                            (sym.map(|s| ctx.syms[s].ty).or(ctx.trees[r].ty), sym)
+                        }
+                        _ => (ctx.trees[r].ty, None),
                     };
                     if let Some(ty) = r_ty {
                         let close_throws = self.close_thrown_types(ctx, ty);
                         let rpos = ctx.trees[r].pos;
                         for exc in close_throws {
-                            self.mark_thrown(ctx, rpos, exc);
+                            self.mark_thrown_inner(ctx, rpos, exc, close_var);
                         }
                     }
                 }
 
                 self.scan_stat(ctx, body);
 
-                let thrown_in_try = std::mem::take(&mut self.thrown);
-                let try_exits = std::mem::take(&mut self.pending_exits);
-
-                // Restore outer `caught` for catch blocks.
-                self.caught = prev_caught.clone();
+                let try_thrown = std::mem::take(&mut self.thrown);
+                let unchecked = [ctx.symtab.runtime_exception_type, ctx.symtab.error_type];
+                let thrown_in_try = Self::chk_union(ctx, try_thrown, &unchecked);
+                self.thrown = prev_thrown.clone();
+                self.caught = prev_caught;
 
                 // Validate each catch clause and analyze catch bodies.
-                let mut seen_caught: Vec<TypeId> = Vec::new();
-                let mut catch_thrown: Vec<TypeId> = Vec::new();
-                let mut catch_exits: Vec<ThrownExit> = Vec::new();
-
-                for (c, psym, alts) in catch_types_per_clause {
+                let mut caught_in_try: Vec<TypeId> = Vec::new();
+                for (c, psym, sub_clauses) in catch_clauses {
                     let cpos = ctx.trees[c].pos;
-                    let mut precise_types = Vec::new();
-                    for &alt in &alts {
-                        if seen_caught.iter().any(|&prev| types::is_subtype(ctx, alt, prev)) {
-                            let tname = format_type_name(ctx, alt);
-                            ctx.log.error(
-                                cpos,
-                                "compiler.err.except.already.caught",
-                                vec![tname.clone()],
-                                format!("exception {tname} has already been caught"),
-                            );
-                        } else if !Self::is_unchecked(ctx, alt)
-                            && !types::is_same_type(ctx, alt, ctx.symtab.throwable_type)
-                            && !types::is_same_type(ctx, alt, ctx.symtab.exception_type)
-                        {
-                            let catchable: Vec<TypeId> = thrown_in_try
-                                .iter()
-                                .copied()
-                                .filter(|&t| {
-                                    types::is_subtype(ctx, t, alt)
-                                        || types::is_subtype(ctx, alt, t)
-                                })
-                                .collect();
-                            if catchable.is_empty() {
-                                let tname = format_type_name(ctx, alt);
-                                ctx.log.error(
-                                    cpos,
-                                    "compiler.err.except.never.thrown.in.try",
-                                    vec![tname.clone()],
-                                    format!(
-                                        "exception {tname} is never thrown in body of corresponding try statement"
-                                    ),
-                                );
-                            } else {
-                                // `Flow.FlowAnalyzer.checkCaughtType`: warn when every catchable
-                                // thrown exception type was already caught by earlier catch clauses.
-                                let all_caught = catchable.iter().all(|&t| {
-                                    seen_caught.iter().any(|&prev| types::is_subtype(ctx, t, prev))
-                                });
-                                if all_caught {
-                                    let names_str = catchable
-                                        .iter()
-                                        .map(|&t| format_type_name(ctx, t))
-                                        .collect::<Vec<_>>()
-                                        .join(",");
-                                    let key = if catchable.len() == 1 {
-                                        "compiler.warn.unreachable.catch"
-                                    } else {
-                                        "compiler.warn.unreachable.catch.1"
-                                    };
-                                    ctx.log.warning(
-                                        cpos,
-                                        key,
-                                        vec![names_str.clone()],
-                                        format!(
-                                            "unreachable catch clause; thrown type {names_str} has already been caught"
-                                        ),
-                                    );
-                                }
-                            }
+                    let mut ctypes: Vec<TypeId> = Vec::new();
+                    let rethrown_types = Self::chk_diff(ctx, thrown_in_try.clone(), &caught_in_try);
+                    let is_multi = sub_clauses.len() > 1;
+                    for &ct in &sub_clauses {
+                        let Some(exc) = ctx.trees[ct].ty else {
+                            continue;
+                        };
+                        if matches!(ctx.types[exc].tag, TypeTag::None | TypeTag::Error) {
+                            continue;
                         }
-
-                        // Compute precise rethrow types (JLS §11.2.2).
-                        for &t in &thrown_in_try {
-                            if types::is_subtype(ctx, t, alt)
-                                && !seen_caught.iter().any(|&prev| types::is_subtype(ctx, t, prev))
-                            {
-                                Self::add_thrown(ctx, &mut precise_types, t);
-                            }
+                        ctypes.push(exc);
+                        if types::is_same_type(ctx, exc, ctx.symtab.object_type) {
+                            continue;
                         }
-                        seen_caught.push(alt);
+                        let pos = if is_multi { ctx.trees[ct].pos } else { cpos };
+                        self.check_caught_type(ctx, pos, exc, &thrown_in_try, &caught_in_try);
+                        caught_in_try = Self::chk_incl(ctx, exc, caught_in_try);
                     }
 
                     if let Some(sym) = psym {
-                        self.precise_rethrow.insert(sym, precise_types);
+                        let precise = Self::chk_intersect(ctx, &ctypes, &rethrown_types);
+                        self.precise_rethrow.insert(sym, precise);
                     }
 
                     if let TreeKind::Catch { body: cbody, .. } = ctx.trees[c].kind {
-                        self.thrown.clear();
-                        self.pending_exits.clear();
                         self.scan_stat(ctx, cbody);
-                        for t in self.thrown.drain(..) {
-                            Self::add_thrown(ctx, &mut catch_thrown, t);
-                        }
-                        catch_exits.extend(self.pending_exits.drain(..));
                     }
 
                     if let Some(sym) = psym {
@@ -2610,46 +3029,27 @@ impl FlowAnalyzer {
                     }
                 }
 
-                // Combine uncaught exceptions from try + catch.
-                let mut combined_thrown = Vec::new();
-                for t in thrown_in_try {
-                    if !seen_caught.iter().any(|&c| types::is_subtype(ctx, t, c)) {
-                        Self::add_thrown(ctx, &mut combined_thrown, t);
-                    }
-                }
-                for t in catch_thrown {
-                    Self::add_thrown(ctx, &mut combined_thrown, t);
-                }
-
-                // Handle `finally`.
+                // Handle `finally` (`Flow.FlowAnalyzer.visitTry`).
                 if let Some(fin) = finalizer {
-                    self.thrown.clear();
-                    self.pending_exits.clear();
+                    let saved_thrown = std::mem::take(&mut self.thrown);
+                    let exits = std::mem::replace(&mut self.pending_exits, prev_exits);
                     self.scan_stat(ctx, fin);
-                    let fin_thrown = std::mem::take(&mut self.thrown);
-                    let fin_exits = std::mem::take(&mut self.pending_exits);
-
-                    self.thrown = prev_thrown;
-                    self.pending_exits = prev_exits;
-                    if finally_can_complete_normally {
-                        for t in combined_thrown {
-                            Self::add_thrown(ctx, &mut self.thrown, t);
-                        }
-                        self.pending_exits.extend(try_exits);
-                        self.pending_exits.extend(catch_exits);
+                    if !finally_can_complete_normally {
+                        let cur = std::mem::take(&mut self.thrown);
+                        self.thrown = Self::chk_union(ctx, cur, &prev_thrown);
+                    } else {
+                        let uncaught = Self::chk_diff(ctx, thrown_in_try, &caught_in_try);
+                        let cur = std::mem::take(&mut self.thrown);
+                        let cur = Self::chk_union(ctx, cur, &uncaught);
+                        self.thrown = Self::chk_union(ctx, cur, &saved_thrown);
+                        self.pending_exits.extend(exits);
                     }
-                    for t in fin_thrown {
-                        Self::add_thrown(ctx, &mut self.thrown, t);
-                    }
-                    self.pending_exits.extend(fin_exits);
                 } else {
-                    self.thrown = prev_thrown;
-                    self.pending_exits = prev_exits;
-                    for t in combined_thrown {
-                        Self::add_thrown(ctx, &mut self.thrown, t);
-                    }
-                    self.pending_exits.extend(try_exits);
-                    self.pending_exits.extend(catch_exits);
+                    let uncaught = Self::chk_diff(ctx, thrown_in_try, &caught_in_try);
+                    let cur = std::mem::take(&mut self.thrown);
+                    self.thrown = Self::chk_union(ctx, cur, &uncaught);
+                    let exits = std::mem::replace(&mut self.pending_exits, prev_exits);
+                    self.pending_exits.extend(exits);
                 }
             }
             TreeKind::If {
@@ -2696,6 +3096,62 @@ impl FlowAnalyzer {
         }
     }
 
+    fn check_caught_type(
+        &self,
+        ctx: &mut CompilerContext<'_>,
+        pos: Pos,
+        exc: TypeId,
+        thrown_in_try: &[TypeId],
+        caught_in_try: &[TypeId],
+    ) {
+        if Self::chk_subset(ctx, exc, caught_in_try) {
+            let tname = format_type_name(ctx, exc);
+            ctx.log.error(
+                pos,
+                "compiler.err.except.already.caught",
+                vec![tname.clone()],
+                format!("exception {tname} has already been caught"),
+            );
+        } else if !Self::is_unchecked(ctx, exc)
+            && !Self::is_exception_or_throwable(ctx, exc)
+            && !Self::chk_intersects(ctx, exc, thrown_in_try)
+        {
+            let tname = format_type_name(ctx, exc);
+            ctx.log.error(
+                pos,
+                "compiler.err.except.never.thrown.in.try",
+                vec![tname.clone()],
+                format!(
+                    "exception {tname} is never thrown in body of corresponding try statement"
+                ),
+            );
+        } else {
+            let catchable = Self::chk_intersect(ctx, &[exc], thrown_in_try);
+            if Self::chk_diff(ctx, catchable.clone(), caught_in_try).is_empty()
+                && !Self::is_exception_or_throwable(ctx, exc)
+            {
+                let names_str = catchable
+                    .iter()
+                    .map(|&t| format_type_name(ctx, t))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let key = if catchable.len() == 1 {
+                    "compiler.warn.unreachable.catch"
+                } else {
+                    "compiler.warn.unreachable.catch.1"
+                };
+                ctx.log.warning(
+                    pos,
+                    key,
+                    vec![names_str.clone()],
+                    format!(
+                        "unreachable catch clause; thrown type {names_str} has already been caught"
+                    ),
+                );
+            }
+        }
+    }
+
     fn close_thrown_types(&self, ctx: &mut CompilerContext<'_>, resource_ty: TypeId) -> Vec<TypeId> {
         let Some(csym) = ctx.types[resource_ty].tsym else {
             return Vec::new();
@@ -2728,6 +3184,12 @@ impl FlowAnalyzer {
                         self.mark_thrown(ctx, pos, exc);
                     }
                 }
+                // After super(), scan instance initializers (`Flow.FlowAnalyzer.visitApply`).
+                if tree_name(ctx, meth) == Some(ctx.names._super)
+                    && let Some(ctree) = self.class_def
+                {
+                    self.scan_initializers(ctx, ctree, false);
+                }
             }
             TreeKind::NewClass {
                 encl,
@@ -2751,7 +3213,15 @@ impl FlowAnalyzer {
                     }
                 }
                 if let Some(d) = def {
+                    let prev_caught = self.caught.clone();
+                    if let Some(csym) = constructor {
+                        for exc in types::thrown_types(ctx, ctx.syms[csym].ty) {
+                            let cur = std::mem::take(&mut self.caught);
+                            self.caught = Self::chk_incl(ctx, exc, cur);
+                        }
+                    }
                     self.scan_def(ctx, d);
+                    self.caught = prev_caught;
                 }
             }
             TreeKind::Lambda { body, targets, .. } => {

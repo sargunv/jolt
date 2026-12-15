@@ -23,13 +23,13 @@
 )]
 
 use crate::code::{
-    BoundKind, ClassTypeData, Completer, ConstValue, Kind, KindSelector, MethodSymData, SymData,
-    SymId, SymKind, SymbolMetadata, TypeData, TypeId, TypeKind, TypeMetadata, TypeTag, VarSymData,
-    flags, types,
+    BoundKind, ClassTypeData, Completer, ConstValue, Kind, KindSelector, Lint, MethodSymData,
+    SymData, SymId, SymKind, SymbolMetadata, TypeData, TypeId, TypeKind, TypeMetadata, TypeTag,
+    VarSymData, flags, types,
 };
 use crate::comp::deferred_attr::{self, ArgumentAttr};
 use crate::comp::env::EnvId;
-use crate::comp::{check, const_fold, enter, infer, member_enter, operators, resolve};
+use crate::comp::{annotate, check, const_fold, enter, infer, member_enter, operators, resolve};
 use crate::context::CompilerContext;
 use crate::tree::{
     BinaryOp, CaseKind, LambdaParamKind, PolyKind, RefMode, TreeId, TreeKind, UnaryOp, tree_info,
@@ -582,6 +582,12 @@ pub(crate) fn attrib_class(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId)
     ctx.attributed_classes.insert(csym);
     ctx.syms[csym].flags &= !flags::UNATTRIBUTED;
 
+    let src_idx = match ctx.trees[ctx.envs[cenv].toplevel].kind {
+        TreeKind::CompilationUnit { source_index, .. } => Some(source_index),
+        _ => None,
+    };
+    let prev_source = ctx.log.use_source(src_idx);
+
     // 1. Attribute superclass & superinterfaces first (matching javac `Attr.attribClass`)
     let ctype = ctx.syms[csym].ty;
     let st = types::supertype(ctx, ctype);
@@ -606,6 +612,8 @@ pub(crate) fn attrib_class(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId)
     let cdef = ctx.envs[cenv].tree;
     let mut state = AttrState::default();
     attrib_class_body(ctx, cenv, cdef, &mut state);
+
+    ctx.log.use_source(prev_source);
 }
 
 // ============================================================================
@@ -829,7 +837,13 @@ pub(crate) fn evaluate_const_value(
             let field_ty = ctx.syms[sym].ty;
             let mut state = AttrState::default();
             let init_ty = attrib_expr_inner(ctx, init_tree, lazy.init_env, field_ty, &mut state);
-            let checked_ty = check_assignable(ctx, ctx.trees[init_tree].pos, init_ty, field_ty);
+            let checked_ty = check_assignable(
+                ctx,
+                ctx.trees[init_tree].pos,
+                init_ty,
+                field_ty,
+                lazy.init_env,
+            );
             if is_constant_type(ctx, field_ty) {
                 let coerced = const_fold::coerce(ctx, checked_ty, field_ty);
                 if let Some(cv) = ctx.types[coerced].metadata.const_value.clone()
@@ -893,7 +907,7 @@ fn attrib_field_decl(
         let ienv = ctx.envs.dup(cenv, def, info);
 
         let init_ty = attrib_expr_inner(ctx, init_tree, ienv, field_ty, state);
-        let checked_ty = check_assignable(ctx, ctx.trees[init_tree].pos, init_ty, field_ty);
+        let checked_ty = check_assignable(ctx, ctx.trees[init_tree].pos, init_ty, field_ty, ienv);
 
         // Evaluate compile-time constant on `final` constant variables (JLS §4.12.4)
         if let Some(vsym) = sym
@@ -1221,13 +1235,12 @@ fn attrib_type_inner(
                 && inside_type_apply
                 && !types::type_args(ctx, ctx.syms[sym].ty).is_empty()
             {
-                ctx.log.error(
-                    pos,
-                    "compiler.err.improperly.formed.type.inner.raw.param",
-                    Vec::new(),
-                    "improperly formed type, type arguments given on a raw type".to_owned(),
-                );
-                ctx.symtab.err_type
+                // Preserve raw enclosing type so `TypeApply` reports `improperly.formed.type.inner.raw.param`
+                // at `<` (the `TypeApply` position) matching javac.
+                let raw_outer = types::erasure(ctx, sel_ty);
+                let decl = ctx.syms[sym].ty;
+                let targs = types::type_args(ctx, decl);
+                ctx.types.alloc_class(raw_outer, targs, sym)
             } else {
                 let base_ty = if ctx.types[sel_ty].tag == TypeTag::Class
                     && !ctx.syms[sym].is_static()
@@ -1263,6 +1276,19 @@ fn attrib_type_inner(
                 ctx.complete(tsym);
                 let decl = ctx.syms[tsym].ty;
                 let formals = types::type_args(ctx, decl);
+                let outer = types::enclosing_type(ctx, base);
+                if ctx.types[outer].tag == TypeTag::Class
+                    && !ctx.syms[tsym].is_static()
+                    && types::is_raw(ctx, outer)
+                {
+                    ctx.log.error(
+                        pos,
+                        "compiler.err.improperly.formed.type.inner.raw.param",
+                        Vec::new(),
+                        "improperly formed type, type arguments given on a raw type".to_owned(),
+                    );
+                    return ctx.symtab.err_type;
+                }
                 if formals.len() != actual_args.len() {
                     ctx.log.error(
                         pos,
@@ -1520,7 +1546,7 @@ fn attrib_stat_inner(
         } => {
             let bool_t = ctx.symtab.boolean_type;
             let cond_ty = attrib_expr_inner(ctx, cond, env, bool_t, state);
-            check_assignable(ctx, ctx.trees[cond].pos, cond_ty, bool_t);
+            check_assignable(ctx, ctx.trees[cond].pos, cond_ty, bool_t, env);
             let cond_bindings = std::mem::take(&mut state.last_bindings);
 
             let then_env = enter_bindings_env(ctx, env, thenpart, &cond_bindings.bindings_when_true);
@@ -1548,7 +1574,7 @@ fn attrib_stat_inner(
         TreeKind::WhileLoop { cond, body } => {
             let bool_t = ctx.symtab.boolean_type;
             let cond_ty = attrib_expr_inner(ctx, cond, env, bool_t, state);
-            check_assignable(ctx, ctx.trees[cond].pos, cond_ty, bool_t);
+            check_assignable(ctx, ctx.trees[cond].pos, cond_ty, bool_t, env);
             let cond_bindings = std::mem::take(&mut state.last_bindings);
 
             state.push_loop(tree, None);
@@ -1569,7 +1595,7 @@ fn attrib_stat_inner(
 
             let bool_t = ctx.symtab.boolean_type;
             let cond_ty = attrib_expr_inner(ctx, cond, env, bool_t, state);
-            check_assignable(ctx, ctx.trees[cond].pos, cond_ty, bool_t);
+            check_assignable(ctx, ctx.trees[cond].pos, cond_ty, bool_t, env);
             let cond_bindings = std::mem::take(&mut state.last_bindings);
             if !contains_unlabeled_break(ctx, body) {
                 enter_bindings_into_current_scope(ctx, env, &cond_bindings.bindings_when_false);
@@ -1591,7 +1617,7 @@ fn attrib_stat_inner(
             let cond_bindings = if let Some(c) = cond {
                 let bool_t = ctx.symtab.boolean_type;
                 let cty = attrib_expr_inner(ctx, c, fenv, bool_t, state);
-                check_assignable(ctx, ctx.trees[c].pos, cty, bool_t);
+                check_assignable(ctx, ctx.trees[c].pos, cty, bool_t, fenv);
                 std::mem::take(&mut state.last_bindings)
             } else {
                 MatchBindings::empty()
@@ -1627,7 +1653,8 @@ fn attrib_stat_inner(
             {
                 let vty = if let Some(vt) = vartype {
                     let explicit_ty = attrib_type(ctx, vt, fenv);
-                    check_assignable(ctx, ctx.trees[expr].pos, elem_ty, explicit_ty);
+                    check_body_type_tree(ctx, vt, fenv);
+                    check_assignable(ctx, ctx.trees[expr].pos, elem_ty, explicit_ty, fenv);
                     explicit_ty
                 } else {
                     // `var` in enhanced-for: upward projection of element type
@@ -1724,11 +1751,11 @@ fn attrib_stat_inner(
                 if matches!(ctx.trees[res].kind, TreeKind::VarDecl { .. }) {
                     attrib_stat_inner(ctx, res, tenv, state);
                     if let Some(rty) = ctx.trees[res].ty {
-                        check_assignable(ctx, ctx.trees[res].pos, rty, auto_closeable);
+                        check_assignable(ctx, ctx.trees[res].pos, rty, auto_closeable, tenv);
                     }
                 } else {
                     let rty = attrib_expr_inner(ctx, res, tenv, auto_closeable, state);
-                    check_assignable(ctx, ctx.trees[res].pos, rty, auto_closeable);
+                    check_assignable(ctx, ctx.trees[res].pos, rty, auto_closeable, tenv);
                 }
             }
 
@@ -1746,11 +1773,17 @@ fn attrib_stat_inner(
                         if types::is_union(ctx, pty) {
                             if let TypeKind::Class(c) = ctx.types[pty].kind.clone() {
                                 for alt in c.alternatives {
-                                    check_assignable(ctx, ctx.trees[param].pos, alt, throwable);
+                                    check_assignable(
+                                        ctx,
+                                        ctx.trees[param].pos,
+                                        alt,
+                                        throwable,
+                                        cenv,
+                                    );
                                 }
                             }
                         } else {
-                            check_assignable(ctx, ctx.trees[param].pos, pty, throwable);
+                            check_assignable(ctx, ctx.trees[param].pos, pty, throwable, cenv);
                         }
                     }
                     attrib_stat_inner(ctx, cbody, cenv, state);
@@ -1790,7 +1823,37 @@ fn attrib_stat_inner(
                 } else if ctx.types[expected].tag != TypeTag::None
                     && ctx.types[expected].tag != TypeTag::TypeVar
                 {
-                    check_assignable(ctx, ctx.trees[val_tree].pos, val_ty, expected);
+                    let checked = if !state.lambda_returns.is_empty() {
+                        check_lambda_return_assignable(
+                            ctx,
+                            ctx.trees[val_tree].pos,
+                            val_ty,
+                            expected,
+                            env,
+                        )
+                    } else {
+                        check_assignable(ctx, ctx.trees[val_tree].pos, val_ty, expected, env)
+                    };
+                    if !state.lambda_returns.is_empty() {
+                        if ctx.types[checked].tag == TypeTag::Error
+                            && ctx.types[val_ty].tag != TypeTag::Error
+                        {
+                            if let Some(frame) = state.lambda_returns.last_mut()
+                                && let Some(last) = frame.returned_types.last_mut()
+                            {
+                                *last = ctx.symtab.err_type;
+                            }
+                        } else if let Some(narrowed) =
+                            narrow_const_for_target(ctx, checked, expected)
+                        {
+                            ctx.trees[val_tree].ty = Some(narrowed);
+                            if let Some(frame) = state.lambda_returns.last_mut()
+                                && let Some(last) = frame.returned_types.last_mut()
+                            {
+                                *last = narrowed;
+                            }
+                        }
+                    }
                 }
             } else if ctx.types[expected].tag != TypeTag::Void
                 && ctx.types[expected].tag != TypeTag::None
@@ -1814,7 +1877,18 @@ fn attrib_stat_inner(
             if let Some(frame) = state.switch_exprs.last_mut() {
                 frame.yielded_types.push(val_ty);
                 if let Some(expected) = frame.pt {
-                    check_assignable(ctx, ctx.trees[value].pos, val_ty, expected);
+                    if !state.lambda_returns.is_empty() {
+                        check_lambda_nested_return_assignable(
+                            ctx,
+                            ctx.trees[value].pos,
+                            val_ty,
+                            expected,
+                            "compiler.misc.incompatible.type.in.switch.expression",
+                            env,
+                        );
+                    } else {
+                        check_assignable(ctx, ctx.trees[value].pos, val_ty, expected, env);
+                    }
                 }
             } else {
                 ctx.log.error(
@@ -1862,13 +1936,13 @@ fn attrib_stat_inner(
         TreeKind::Throw { expr } => {
             let throwable = ctx.symtab.throwable_type;
             let ty = attrib_expr_inner(ctx, expr, env, throwable, state);
-            check_assignable(ctx, ctx.trees[expr].pos, ty, throwable);
+            check_assignable(ctx, ctx.trees[expr].pos, ty, throwable, env);
         }
 
         TreeKind::Assert { cond, detail } => {
             let bool_t = ctx.symtab.boolean_type;
             let cty = attrib_expr_inner(ctx, cond, env, bool_t, state);
-            check_assignable(ctx, ctx.trees[cond].pos, cty, bool_t);
+            check_assignable(ctx, ctx.trees[cond].pos, cty, bool_t, env);
             if let Some(d) = detail {
                 let dty = attrib_expr_inner(ctx, d, env, ctx.symtab.no_type, state);
                 if ctx.types[dty].tag == TypeTag::Void {
@@ -1916,12 +1990,14 @@ fn attrib_local_var_decl(
     if let Some(vt) = vartype {
         let explicit_ty = attrib_type(ctx, vt, env);
         let vsym = enter_local_var_sym(ctx, tree, env, mods, name, explicit_ty, existing_sym, None);
+        let mut init_info = ctx.envs[env].info.clone();
+        init_info.encl_var = Some(vsym);
+        let init_env = ctx.envs.dup(env, tree, init_info);
+        check_body_type_tree(ctx, vt, init_env);
         if let Some(init_tree) = init {
-            let mut init_info = ctx.envs[env].info.clone();
-            init_info.encl_var = Some(vsym);
-            let init_env = ctx.envs.dup(env, tree, init_info);
             let init_ty = attrib_expr_inner(ctx, init_tree, init_env, explicit_ty, state);
-            let checked = check_assignable(ctx, ctx.trees[init_tree].pos, init_ty, explicit_ty);
+            let checked =
+                check_assignable(ctx, ctx.trees[init_tree].pos, init_ty, explicit_ty, init_env);
             if (vflags & flags::FINAL) != 0 && is_constant_type(ctx, explicit_ty) {
                 let coerced = const_fold::coerce(ctx, checked, explicit_ty);
                 if let Some(cv) = ctx.types[coerced].metadata.const_value.clone()
@@ -2061,6 +2137,16 @@ fn enter_local_var_sym(
         *sym = Some(vsym);
     }
     ctx.trees[tree].ty = Some(vty);
+
+    if !ctx.envs[env].info.is_speculative
+        && let TreeKind::Modifiers {
+            ref annotations, ..
+        } = ctx.trees[mods].kind
+        && !annotations.is_empty()
+    {
+        let anns = annotations.clone();
+        annotate::enter_annotations(ctx, &anns, env, vsym);
+    }
 
     if name != ctx.names.empty && name != ctx.names.underscore {
         let scope = ctx.envs[env].info.scope;
@@ -2225,7 +2311,7 @@ fn attrib_switch_cases(
         let body_bindings = if let Some(g) = guard {
             let bool_t = ctx.symtab.boolean_type;
             let gty = attrib_expr_inner(ctx, g, guard_env, bool_t, state);
-            check_assignable(ctx, ctx.trees[g].pos, gty, bool_t);
+            check_assignable(ctx, ctx.trees[g].pos, gty, bool_t, guard_env);
             let gb = std::mem::take(&mut state.last_bindings);
             MatchBindingsComputer::case_guard(ctx, ctx.trees[case_id].pos, &pat_bindings, &gb)
         } else {
@@ -2484,7 +2570,7 @@ fn attrib_expr_inner(
             let arr_ty = attrib_expr_inner(ctx, indexed, env, ctx.symtab.no_type, state);
             let int_t = ctx.symtab.int_type;
             let idx_ty = attrib_expr_inner(ctx, index, env, int_t, state);
-            check_assignable(ctx, ctx.trees[index].pos, idx_ty, int_t);
+            check_assignable(ctx, ctx.trees[index].pos, idx_ty, int_t, env);
             if ctx.types[arr_ty].tag == TypeTag::Error {
                 ctx.symtab.err_type
             } else if let Some(elem) = types::elemtype(ctx, arr_ty) {
@@ -2509,23 +2595,36 @@ fn attrib_expr_inner(
             let lhs_inner = tree_info::skip_parens(&ctx.trees, lhs);
             let prev_lhs = state.assign_lhs_tree.replace(lhs_inner);
             // JEP 492: simple assignment `x = e` or `this.x = e` to an uninitialized
-            // direct instance field of the current class is allowed in a constructor prologue.
-            let is_early_field_write = ctx.envs[env].info.is_ctor_prologue
-                && match ctx.trees[lhs_inner].kind {
+            // direct instance field of the current class is allowed in a constructor prologue
+            // (directly in the constructor body, NOT inside a lambda). Also inspect `super.x`
+            // and `Outer.this.x` so the diagnostic reports the field name `x` at `.x`.
+            let (is_early_field_write, is_qualified_non_this) = if ctx.envs[env].info.is_ctor_prologue
+                && state.lambda_returns.is_empty()
+            {
+                match ctx.trees[lhs_inner].kind {
                     TreeKind::Ident { name, .. }
                         if name != ctx.names._this && name != ctx.names._super =>
                     {
-                        true
+                        (true, false)
                     }
                     TreeKind::Select { selected, .. } => {
                         let sel_inner = tree_info::skip_parens(&ctx.trees, selected);
-                        matches!(
-                            ctx.trees[sel_inner].kind,
-                            TreeKind::Ident { name, .. } if name == ctx.names._this
-                        )
+                        match ctx.trees[sel_inner].kind {
+                            TreeKind::Ident { name, .. } if name == ctx.names._this => (true, false),
+                            TreeKind::Ident { name, .. } if name == ctx.names._super => (true, true),
+                            TreeKind::Select { name, .. }
+                                if name == ctx.names._this || name == ctx.names._super =>
+                            {
+                                (true, true)
+                            }
+                            _ => (false, false),
+                        }
                     }
-                    _ => false,
-                };
+                    _ => (false, false),
+                }
+            } else {
+                (false, false)
+            };
             let lhs_env = if is_early_field_write {
                 let mut info = ctx.envs[env].info.clone();
                 info.is_ctor_prologue = false;
@@ -2545,7 +2644,7 @@ fn attrib_expr_inner(
             {
                 let cur_cls = resolve::encl_class_sym(ctx, env);
                 let vname = ctx.names.as_str(ctx.syms[vsym].name).to_owned();
-                if ctx.syms[vsym].owner != cur_cls {
+                if is_qualified_non_this || ctx.syms[vsym].owner != cur_cls {
                     ctx.log.error(
                         ctx.trees[lhs].pos,
                         "compiler.err.cant.ref.before.ctor.called",
@@ -2555,18 +2654,27 @@ fn attrib_expr_inner(
                         ),
                     );
                 } else if (ctx.syms[vsym].flags & flags::HASINIT) != 0 {
-                    ctx.log.error(
-                        ctx.trees[lhs].pos,
-                        "compiler.err.cant.assign.initialized.before.ctor.called",
-                        vec![vname.clone()],
-                        format!(
-                            "cannot assign initialized field {vname} before supertype constructor has been called"
-                        ),
-                    );
+                    if (ctx.syms[vsym].flags & flags::FINAL) != 0 {
+                        ctx.log.error(
+                            ctx.trees[lhs].pos,
+                            "compiler.err.cant.assign.val.to.var",
+                            vec!["final".to_owned(), vname.clone()],
+                            format!("cannot assign a value to final variable {vname}"),
+                        );
+                    } else {
+                        ctx.log.error(
+                            ctx.trees[lhs].pos,
+                            "compiler.err.cant.assign.initialized.before.ctor.called",
+                            vec![vname.clone()],
+                            format!(
+                                "cannot assign initialized field {vname} before supertype constructor has been called"
+                            ),
+                        );
+                    }
                 }
             }
             let rhs_ty = attrib_expr_inner(ctx, rhs, env, lhs_ty, state);
-            check_assignable(ctx, ctx.trees[rhs].pos, rhs_ty, lhs_ty);
+            check_assignable(ctx, ctx.trees[rhs].pos, rhs_ty, lhs_ty, env);
             strip_const(ctx, lhs_ty)
         }
 
@@ -2669,6 +2777,7 @@ fn attrib_expr_inner(
 
         TreeKind::TypeCast { clazz, expr } => {
             let target_ty = attrib_type(ctx, clazz, env);
+            check_body_type_tree(ctx, clazz, env);
             let expr_pt = if deferred_attr::is_poly_expression(ctx, expr) {
                 target_ty
             } else {
@@ -2678,14 +2787,31 @@ fn attrib_expr_inner(
             if ctx.types[target_ty].tag != TypeTag::Error
                 && ctx.types[expr_ty].tag != TypeTag::Error
             {
+                let cap_expr = if ctx.types[expr_ty].tag == TypeTag::Class {
+                    types::capture(ctx, expr_ty)
+                } else {
+                    expr_ty
+                };
                 let mut warn = false;
-                if !types::is_castable(ctx, expr_ty, target_ty, &mut warn) {
-                    let frag = resolve::format_inconvertible_fragment(ctx, expr_ty, target_ty);
+                if !types::is_castable(ctx, cap_expr, target_ty, &mut warn) {
+                    let frag = resolve::format_inconvertible_fragment(ctx, cap_expr, target_ty);
                     ctx.log.error(
-                        pos,
+                        ctx.trees[expr].pos,
                         "compiler.err.prob.found.req",
                         vec![frag],
                         "inconvertible types in cast".to_owned(),
+                    );
+                } else if warn && !ctx.envs[env].info.is_speculative {
+                    let (_, lint) = current_site_and_lint(ctx, env);
+                    let found_str = check::type_display_name(ctx, expr_ty);
+                    let req_str = check::type_display_name(ctx, target_ty);
+                    check::warn_unchecked(
+                        ctx,
+                        pos,
+                        lint,
+                        "compiler.warn.unchecked.cast.to.type",
+                        vec![found_str.clone(), req_str.clone()],
+                        format!("unchecked cast: {found_str} cannot be cast to {req_str}"),
                     );
                 }
             }
@@ -2700,6 +2826,7 @@ fn attrib_expr_inner(
         TreeKind::InstanceOf { expr, pattern } => {
             let expr_ty = attrib_expr_inner(ctx, expr, env, ctx.symtab.no_type, state);
             let (pat_ty, bindings) = attrib_pattern(ctx, pattern, expr_ty, env);
+            check_body_type_tree(ctx, pattern, env);
             if ctx.types[expr_ty].tag != TypeTag::Error && ctx.types[pat_ty].tag != TypeTag::Error {
                 let mut warn = false;
                 if !types::is_castable(ctx, expr_ty, pat_ty, &mut warn) {
@@ -2799,6 +2926,7 @@ fn attrib_ident(
     if let TreeKind::Ident { sym: ref mut s, .. } = ctx.trees[tree].kind {
         *s = Some(sym);
     }
+    check_id_warnings(ctx, pos, env, sym);
     if ctx.syms[sym].kind == Kind::Var {
         // Self-reference to implicitly typed `var` local (`Attr.checkIdInternal`).
         if ctx.envs[env].info.encl_var == Some(sym)
@@ -2890,6 +3018,7 @@ fn attrib_select(
     // 1. Class literal `T.class` / `int.class` / `void.class` / `String[].class`
     if name == ctx.names._class {
         let target_ty = attrib_type(ctx, selected, env);
+        check_body_type_tree(ctx, selected, env);
         let boxed = if ctx.types[target_ty].tag == TypeTag::Void {
             ctx.symtab.boxed_void_type
         } else if types::is_primitive(ctx, target_ty) {
@@ -2911,6 +3040,7 @@ fn attrib_select(
     // 2. Qualified `Outer.this`
     if name == ctx.names._this {
         let outer_ty = attrib_type(ctx, selected, env);
+        check_body_type_tree(ctx, selected, env);
         let Some(csym) = ctx.types[outer_ty].tsym else {
             return ctx.symtab.err_type;
         };
@@ -2928,6 +3058,7 @@ fn attrib_select(
     // 3. Qualified `Outer.super` or `Interface.super`
     if name == ctx.names._super {
         let outer_ty = attrib_type(ctx, selected, env);
+        check_body_type_tree(ctx, selected, env);
         let Some(csym) = ctx.types[outer_ty].tsym else {
             return ctx.symtab.err_type;
         };
@@ -2996,6 +3127,7 @@ fn attrib_select(
         if let TreeKind::Select { sym: ref mut s, .. } = ctx.trees[tree].kind {
             *s = Some(sym);
         }
+        check_id_warnings(ctx, pos, env, sym);
         return sym_expr_type(ctx, sym, None, true);
     }
 
@@ -3044,6 +3176,7 @@ fn attrib_select(
     if let TreeKind::Select { sym: ref mut s, .. } = ctx.trees[tree].kind {
         *s = Some(sym);
     }
+    check_id_warnings(ctx, pos, env, sym);
     let static_ref = is_static_reference(ctx, tree);
     sym_expr_type(ctx, sym, Some(site), static_ref)
 }
@@ -3136,11 +3269,23 @@ fn attrib_apply(
     let mut typearg_types = Vec::with_capacity(typeargs.len());
     for ta in &typeargs {
         typearg_types.push(attrib_type(ctx, *ta, env));
+        check_body_type_tree(ctx, *ta, env);
     }
 
     // 2. Attribute arguments via `ArgumentAttr` (standalone cached once, poly wrapped in Deferred)
+    // and apply JLS §15.12.2.1 capture conversion to non-deferred arguments.
     let mut arg_attr = ArgumentAttr::new();
-    let arg_types = arg_attr.attrib_args(ctx, &args, env);
+    let arg_types: Vec<TypeId> = arg_attr
+        .attrib_args(ctx, &args, env)
+        .into_iter()
+        .map(|at| {
+            if ctx.types[at].tag == TypeTag::Class {
+                types::capture(ctx, at)
+            } else {
+                at
+            }
+        })
+        .collect();
 
     let target_pt = if pt != ctx.symtab.no_type
         && pt != ctx.symtab.unknown_type
@@ -3176,9 +3321,14 @@ fn attrib_apply(
                 ctor_arg_types.insert(0, ctx.symtab.int_type);
                 ctor_arg_types.insert(0, ctx.symtab.string_type);
             }
+            let ctor_pos = if let Some(&first_ta) = typeargs.first() {
+                ctx.trees[first_ta].pos.saturating_sub(1)
+            } else {
+                pos
+            };
             let res = resolve::resolve_constructor_full(
                 ctx,
-                pos,
+                ctor_pos,
                 env,
                 site,
                 &ctor_arg_types,
@@ -3196,6 +3346,8 @@ fn attrib_apply(
             {
                 *varargs_element = res.varargs_element;
             }
+            check_id_warnings(ctx, pos, env, res.sym);
+            check_call_warnings(ctx, pos, env, site, &res, &args, &ctor_arg_types);
             ctx.symtab.void_type
         }
 
@@ -3226,6 +3378,8 @@ fn attrib_apply(
             {
                 *varargs_element = res.varargs_element;
             }
+            check_id_warnings(ctx, pos, env, res.sym);
+            check_call_warnings(ctx, pos, env, site, &res, &args, &arg_types);
             ctx.symtab.void_type
         }
 
@@ -3268,7 +3422,7 @@ fn attrib_apply(
                 && ctx.syms[res.sym].kind == Kind::Mth
                 && !ctx.syms[res.sym].is_static()
             {
-                let msig = resolve::format_method_sig(ctx, res.sym);
+                let msig = resolve::format_method_sig_with_tvars(ctx, res.sym, true);
                 ctx.log.error(
                     meth_pos,
                     "compiler.err.non-static.cant.be.ref",
@@ -3281,6 +3435,8 @@ fn attrib_apply(
                 *sym = Some(res.sym);
             }
             ctx.trees[meth].ty = Some(res.mtype);
+            check_id_warnings(ctx, meth_pos, env, res.sym);
+            check_call_warnings(ctx, meth_pos, env, site, &res, &args, &arg_types);
 
             let is_poly = target_pt.is_some()
                 && typeargs.is_empty()
@@ -3319,6 +3475,8 @@ fn attrib_apply(
                 *sym = Some(res.sym);
             }
             ctx.trees[meth].ty = Some(res.mtype);
+            check_id_warnings(ctx, meth_pos, env, res.sym);
+            check_call_warnings(ctx, meth_pos, env, res.site, &res, &args, &arg_types);
 
             let is_poly = target_pt.is_some()
                 && typeargs.is_empty()
@@ -3412,6 +3570,7 @@ fn attrib_new_class(
     let mut typearg_types = Vec::with_capacity(typeargs.len());
     for ta in &typeargs {
         typearg_types.push(attrib_type(ctx, *ta, env));
+        check_body_type_tree(ctx, *ta, env);
     }
 
     let is_diamond = deferred_attr::is_diamond(ctx, clazz);
@@ -3422,6 +3581,7 @@ fn attrib_new_class(
     } else {
         attrib_type_inner(ctx, clazz, env, is_diamond)
     };
+    check_body_type_tree(ctx, clazz, env);
 
     if ctx.types[clazz_ty].tag == TypeTag::Error {
         return ctx.symtab.err_type;
@@ -3437,9 +3597,19 @@ fn attrib_new_class(
         }
     }
 
-    // 4. Attribute arguments via `ArgumentAttr`
+    // 4. Attribute arguments via `ArgumentAttr` with JLS §15.12.2.1 capture conversion
     let mut arg_attr = ArgumentAttr::new();
-    let arg_types = arg_attr.attrib_args(ctx, &args, env);
+    let arg_types: Vec<TypeId> = arg_attr
+        .attrib_args(ctx, &args, env)
+        .into_iter()
+        .map(|at| {
+            if ctx.types[at].tag == TypeTag::Class {
+                types::capture(ctx, at)
+            } else {
+                at
+            }
+        })
+        .collect();
 
     let target_pt = if pt != ctx.symtab.no_type
         && pt != ctx.symtab.unknown_type
@@ -3452,7 +3622,32 @@ fn attrib_new_class(
     };
 
     // 5. Resolve constructor (with diamond inference if `<>`)
-    let res = if is_diamond {
+    let is_anon_intf = def.is_some()
+        && ctx.types[clazz_ty]
+            .tsym
+            .is_some_and(|s| ctx.syms[s].is_interface());
+    let res = if is_anon_intf {
+        // Anonymous class implementing an interface calls `Object()` constructor; if diamond `<>`
+        // (e.g. `new Supplier<>() { ... }`), infer interface type arguments from target `pt`.
+        if is_diamond
+            && let Some(tpt) = target_pt
+            && let Some(intf_sym) = ctx.types[clazz_ty].tsym
+            && let Some(sup) = types::as_super(ctx, tpt, intf_sym)
+            && !types::is_raw(ctx, sup)
+        {
+            clazz_ty = sup;
+            ctx.trees[clazz].ty = Some(clazz_ty);
+        }
+        resolve::resolve_constructor_full(
+            ctx,
+            pos,
+            env,
+            ctx.symtab.object_type,
+            &arg_types,
+            &typearg_types,
+            None,
+        )
+    } else if is_diamond {
         let (inferred_ty, res) = resolve::find_diamond(
             ctx,
             pos,
@@ -3465,21 +3660,6 @@ fn attrib_new_class(
         clazz_ty = inferred_ty;
         ctx.trees[clazz].ty = Some(clazz_ty);
         res
-    } else if def.is_some()
-        && ctx.types[clazz_ty]
-            .tsym
-            .is_some_and(|s| ctx.syms[s].is_interface())
-    {
-        // Anonymous class implementing an interface calls `Object()` constructor
-        resolve::resolve_constructor_full(
-            ctx,
-            pos,
-            env,
-            ctx.symtab.object_type,
-            &arg_types,
-            &typearg_types,
-            None,
-        )
     } else {
         resolve::resolve_constructor_full(
             ctx,
@@ -3491,6 +3671,28 @@ fn attrib_new_class(
             None,
         )
     };
+
+    // Record resolved constructor BEFORE entering anonymous class body so
+    // `type_enter::build_default_constructor` can inspect `NewClass.constructor` / `constructor_type`.
+    check_id_warnings(ctx, pos, env, res.sym);
+    check_call_warnings(ctx, pos, env, clazz_ty, &res, &args, &arg_types);
+    if let TreeKind::NewClass {
+        ref mut constructor,
+        ref mut constructor_type,
+        ref mut varargs_element,
+        ref mut poly_kind,
+        ..
+    } = ctx.trees[tree].kind
+    {
+        *constructor = Some(res.sym);
+        *constructor_type = Some(res.mtype);
+        *varargs_element = res.varargs_element;
+        *poly_kind = if is_diamond && target_pt.is_some() {
+            PolyKind::Poly
+        } else {
+            PolyKind::Standalone
+        };
+    }
 
     // 6. Anonymous class body (`new Foo(...) { ... }`): Enter -> complete -> attribClass
     let final_ty = if let Some(anon_def) = def {
@@ -3512,7 +3714,9 @@ fn attrib_new_class(
                 *extending = Some(clazz);
             }
         }
-        if let Some(anon_ty) = enter::class_enter(ctx, anon_def, Some(env))
+        let nc_info = ctx.envs[env].info.clone();
+        let nc_env = ctx.envs.dup(env, tree, nc_info);
+        if let Some(anon_ty) = enter::class_enter(ctx, anon_def, Some(nc_env))
             && let Some(anon_sym) = ctx.types[anon_ty].tsym
         {
             ctx.complete(anon_sym);
@@ -3524,24 +3728,6 @@ fn attrib_new_class(
     } else {
         clazz_ty
     };
-
-    if let TreeKind::NewClass {
-        ref mut constructor,
-        ref mut constructor_type,
-        ref mut varargs_element,
-        ref mut poly_kind,
-        ..
-    } = ctx.trees[tree].kind
-    {
-        *constructor = Some(res.sym);
-        *constructor_type = Some(res.mtype);
-        *varargs_element = res.varargs_element;
-        *poly_kind = if is_diamond && target_pt.is_some() {
-            PolyKind::Poly
-        } else {
-            PolyKind::Standalone
-        };
-    }
 
     final_ty
 }
@@ -3620,11 +3806,12 @@ fn attrib_new_array(
     let int_t = ctx.symtab.int_type;
     for d in &dims {
         let dty = attrib_expr_inner(ctx, *d, env, int_t, state);
-        check_assignable(ctx, ctx.trees[*d].pos, dty, int_t);
+        check_assignable(ctx, ctx.trees[*d].pos, dty, int_t, env);
     }
 
     let (arr_ty, elem_pt) = if let Some(et_tree) = elemtype {
         let base = attrib_type(ctx, et_tree, env);
+        check_body_type_tree(ctx, et_tree, env);
         let ndims = if !dims.is_empty() { dims.len() } else { 1 };
         let mut t = base;
         for _ in 0..ndims {
@@ -3650,7 +3837,7 @@ fn attrib_new_array(
     if let Some(elem_trees) = elems {
         for el in elem_trees {
             let ety = attrib_expr_inner(ctx, el, env, elem_pt, state);
-            check_assignable(ctx, ctx.trees[el].pos, ety, elem_pt);
+            check_assignable(ctx, ctx.trees[el].pos, ety, elem_pt, env);
         }
     }
 
@@ -3674,7 +3861,7 @@ fn attrib_conditional(
 ) -> TypeId {
     let bool_t = ctx.symtab.boolean_type;
     let cond_ty = attrib_expr_inner(ctx, cond, env, bool_t, state);
-    check_assignable(ctx, ctx.trees[cond].pos, cond_ty, bool_t);
+    check_assignable(ctx, ctx.trees[cond].pos, cond_ty, bool_t, env);
     let cond_bindings = std::mem::take(&mut state.last_bindings);
 
     let true_env = enter_bindings_env(ctx, env, truepart, &cond_bindings.bindings_when_true);
@@ -3693,8 +3880,27 @@ fn attrib_conditional(
         let f_ty = attrib_expr_inner(ctx, falsepart, false_env, pt, state);
         let f_bindings = std::mem::take(&mut state.last_bindings);
 
-        check_assignable(ctx, ctx.trees[truepart].pos, t_ty, pt);
-        check_assignable(ctx, ctx.trees[falsepart].pos, f_ty, pt);
+        if !state.lambda_returns.is_empty() {
+            check_lambda_nested_return_assignable(
+                ctx,
+                ctx.trees[truepart].pos,
+                t_ty,
+                pt,
+                "compiler.misc.incompatible.type.in.conditional",
+                env,
+            );
+            check_lambda_nested_return_assignable(
+                ctx,
+                ctx.trees[falsepart].pos,
+                f_ty,
+                pt,
+                "compiler.misc.incompatible.type.in.conditional",
+                env,
+            );
+        } else {
+            check_assignable(ctx, ctx.trees[truepart].pos, t_ty, pt, env);
+            check_assignable(ctx, ctx.trees[falsepart].pos, f_ty, pt, env);
+        }
 
         state.last_bindings = MatchBindingsComputer::conditional(
             ctx,
@@ -3941,6 +4147,7 @@ fn attrib_lambda(
             } = ctx.trees[p].kind
             {
                 pts.push(attrib_type(ctx, vt, env));
+                check_body_type_tree(ctx, vt, env);
             } else {
                 pts.push(ctx.symtab.err_type);
             }
@@ -3962,6 +4169,26 @@ fn attrib_lambda(
             return ctx.symtab.err_type;
         }
     };
+
+    // Check that the grounded functional interface type arguments strictly conform to declared
+    // bounds (JLS §9.9 / `Types.FunctionDescriptor.getType` -> `Check.checkValidGenericType`).
+    if !ctx.envs[env].info.is_speculative && !check_valid_functional_interface_type(ctx, grounded_fi)
+    {
+        let fi_str = check::type_display_name(ctx, grounded_fi);
+        ctx.log.error(
+            pos,
+            "compiler.err.prob.found.req",
+            vec![format!(
+                "(compiler.misc.no.suitable.functional.intf.inst: {fi_str})"
+            )],
+            format!("incompatible types: cannot infer functional interface descriptor for {fi_str}"),
+        );
+        return ctx.symtab.err_type;
+    }
+
+    if !ctx.envs[env].info.is_speculative {
+        check_functional_interface_override_throws_unchecked(ctx, pos, env, grounded_fi);
+    }
 
     let Some(desc_ty) = types::find_descriptor_type(ctx, grounded_fi) else {
         ctx.log.error(
@@ -3988,15 +4215,12 @@ fn attrib_lambda(
     let desc_ret = types::return_type(ctx, desc_ty);
 
     if desc_params.len() != params.len() {
+        let frag = "(compiler.misc.incompatible.arg.types.in.lambda)".to_owned();
         ctx.log.error(
             pos,
-            "compiler.err.incompatible.arg.types.in.lambda",
-            vec![desc_params.len().to_string(), params.len().to_string()],
-            format!(
-                "incompatible parameter count in lambda: expected {}, found {}",
-                desc_params.len(),
-                params.len()
-            ),
+            "compiler.err.prob.found.req",
+            vec![frag.clone()],
+            frag,
         );
         return ctx.symtab.err_type;
     }
@@ -4021,11 +4245,12 @@ fn attrib_lambda(
                 && ctx.types[desc_params[i]].tag != TypeTag::Error
                 && !types::is_same_type(ctx, et, desc_params[i])
             {
+                let frag = "(compiler.misc.incompatible.arg.types.in.lambda)".to_owned();
                 ctx.log.error(
                     ctx.trees[param_tree].pos,
-                    "compiler.err.incompatible.arg.types.in.lambda",
-                    Vec::new(),
-                    "incompatible parameter types in lambda expression".to_owned(),
+                    "compiler.err.prob.found.req",
+                    vec![frag.clone()],
+                    frag,
                 );
             }
             et
@@ -4098,12 +4323,32 @@ fn attrib_lambda(
         } else if ctx.types[desc_ret].tag != TypeTag::TypeVar
             && ctx.types[desc_ret].tag != TypeTag::UndetVar
         {
-            check_assignable(ctx, ctx.trees[body].pos, body_ty, desc_ret);
+            let checked =
+                check_lambda_return_assignable(ctx, ctx.trees[body].pos, body_ty, desc_ret, lenv);
+            if ctx.types[checked].tag == TypeTag::Error && ctx.types[body_ty].tag != TypeTag::Error
+            {
+                if let Some(frame) = state.lambda_returns.last_mut()
+                    && let Some(last) = frame.returned_types.last_mut()
+                {
+                    *last = ctx.symtab.err_type;
+                }
+            } else if let Some(narrowed) = narrow_const_for_target(ctx, checked, desc_ret) {
+                ctx.trees[body].ty = Some(narrowed);
+                if let Some(frame) = state.lambda_returns.last_mut()
+                    && let Some(last) = frame.returned_types.last_mut()
+                {
+                    *last = narrowed;
+                }
+            }
         }
         true
     };
 
     let ret_frame = state.lambda_returns.pop().unwrap();
+    let lambda_ret_had_error = ret_frame
+        .returned_types
+        .iter()
+        .any(|&t| ctx.types[t].tag == TypeTag::Error);
 
     // If `grounded_fi` has an unsolved return type variable (during deferred inference), construct
     // a refined functional interface type carrying the inferred return type so `DeferredAttrContext`
@@ -4126,7 +4371,11 @@ fn attrib_lambda(
         check_functional_interface_well_formed(ctx, pos, env, final_fi, desc_ty);
     }
 
-    final_fi
+    if lambda_ret_had_error {
+        ctx.symtab.err_type
+    } else {
+        final_fi
+    }
 }
 
 /// Verify that a functional interface target's merged descriptor satisfies all inherited abstract
@@ -4312,13 +4561,16 @@ fn attrib_member_reference(
     if let Some(tas) = typeargs {
         for ta in tas {
             typearg_types.push(attrib_type(ctx, ta, env));
+            check_body_type_tree(ctx, ta, env);
         }
     }
 
     // Attribute receiver: for `RefMode::New`, receiver is always a type (or array type).
     // For `RefMode::Invoke`, receiver may be a type, `super`/`T.super`, or an arbitrary expression.
     let (recv_ty, recv_is_type, recv_is_super) = if mode == RefMode::New {
-        (attrib_type(ctx, expr, env), true, false)
+        let rty = attrib_type(ctx, expr, env);
+        check_body_type_tree(ctx, expr, env);
+        (rty, true, false)
     } else {
         let is_sup = matches!(
             ctx.trees[tree_info::skip_parens(&ctx.trees, expr)].kind,
@@ -4371,6 +4623,8 @@ fn attrib_member_reference(
     // (JLS §15.13.2, `Attr.checkReferenceCompatible`).
     let resolved_ok = ctx.syms[res.sym].kind == Kind::Mth;
     if resolved_ok && !ctx.envs[env].info.is_speculative {
+        check_id_warnings(ctx, pos, env, res.sym);
+        check_functional_interface_override_throws_unchecked(ctx, pos, env, grounded_fi);
         let desc_ret = types::return_type(ctx, desc_ty);
         if ctx.types[desc_ret].tag != TypeTag::Void && ctx.types[desc_ret].tag != TypeTag::Error {
             let raw_ret = types::return_type(ctx, res.mtype);
@@ -4379,14 +4633,32 @@ fn attrib_member_reference(
             } else {
                 raw_ret
             };
+            let mut warn = false;
             let ret_ok = if ctx.types[mref_ret].tag == TypeTag::Error {
                 true
             } else if ctx.types[mref_ret].tag == TypeTag::Void {
                 false
             } else {
-                let mut warn = false;
                 types::is_assignable(ctx, mref_ret, desc_ret, &mut warn)
             };
+            // Diamond constructor references (`ArrayList::new`, `LinkedHashMap::new`) infer
+            // parameterized type arguments rather than performing an unchecked raw conversion.
+            let is_diamond_ctor_ref = mode == RefMode::New && types::is_raw(ctx, recv_ty);
+            if ret_ok && warn && !is_diamond_ctor_ref {
+                let (_, lint) = current_site_and_lint(ctx, env);
+                let found_s = check::type_display_name(ctx, mref_ret);
+                let req_s = check::type_display_name(ctx, desc_ret);
+                check::warn_unchecked(
+                    ctx,
+                    pos,
+                    lint,
+                    "compiler.warn.prob.found.req",
+                    vec![format!(
+                        "(compiler.misc.unchecked.assign: {found_s}, {req_s})"
+                    )],
+                    format!("unchecked conversion: found {found_s}, required {req_s}"),
+                );
+            }
             if !ret_ok {
                 let found_s = resolve::format_type_name(ctx, mref_ret);
                 let req_s = resolve::format_type_name(ctx, desc_ret);
@@ -4434,12 +4706,511 @@ fn attrib_member_reference(
 // Helper Utilities
 // ============================================================================
 
+/// If `found` is an integral constant that narrows to `req` (`byte`, `char`, `short`, or their
+/// boxed wrappers) under JLS §5.2 assignment conversion, return the narrowed primitive type with
+/// its `ConstValue` preserved so downstream convertibility checks recognize compatibility.
+fn narrow_const_for_target(
+    ctx: &mut CompilerContext<'_>,
+    found: TypeId,
+    req: TypeId,
+) -> Option<TypeId> {
+    if !ctx.types[found].tag.is_sub_range_of(TypeTag::Int) {
+        return None;
+    }
+    let Some(ConstValue::Int(v)) = ctx.types[found].metadata.const_value else {
+        return None;
+    };
+    let target_tag = match ctx.types[req].tag {
+        TypeTag::Byte | TypeTag::Char | TypeTag::Short => ctx.types[req].tag,
+        TypeTag::Class => {
+            let unboxed = types::unboxed_type(ctx, req);
+            match ctx.types[unboxed].tag {
+                TypeTag::Byte | TypeTag::Char | TypeTag::Short => ctx.types[unboxed].tag,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    if ctx.types[found].tag == target_tag || !target_tag.check_range(v) {
+        return None;
+    }
+    let base = ctx.symtab.primitive_type(target_tag)?;
+    Some(ctx.types.alloc_const(base, ConstValue::Int(v)))
+}
+
+/// Check that a grounded functional interface type's type arguments strictly conform to declared
+/// bounds (`Check.checkValidGenericType` / `Types.FunctionDescriptor.getType`).
+fn check_valid_functional_interface_type(ctx: &mut CompilerContext<'_>, fi: TypeId) -> bool {
+    if types::is_compound(ctx, fi) {
+        let components = types::direct_supertypes(ctx, fi);
+        return components
+            .into_iter()
+            .all(|c| check_valid_functional_interface_type(ctx, c));
+    }
+    if ctx.types[fi].tag != TypeTag::Class {
+        return true;
+    }
+    let Some(tsym) = ctx.types[fi].tsym else {
+        return true;
+    };
+    ctx.complete(tsym);
+    let decl_ty = ctx.syms[tsym].ty;
+    let formals = types::type_args(ctx, decl_ty);
+    let actuals = types::type_args(ctx, fi);
+    if formals.is_empty() || actuals.is_empty() || formals.len() != actuals.len() {
+        return true;
+    }
+    let all_formals = types::all_params(ctx, decl_ty);
+    let all_actuals = types::all_params(ctx, fi);
+    if all_formals.len() != all_actuals.len() {
+        return true;
+    }
+    for (&actual, &formal) in actuals.iter().zip(formals.iter()) {
+        if types::is_erroneous(ctx, actual) || contains_undet_var(ctx, actual) {
+            continue;
+        }
+        let raw_bound = types::upper_bound(ctx, formal);
+        let bound = types::subst(ctx, raw_bound, &all_formals, &all_actuals);
+        if types::is_erroneous(ctx, bound) || contains_undet_var(ctx, bound) {
+            continue;
+        }
+        if ctx.types[actual].tag == TypeTag::Wildcard {
+            continue;
+        }
+        if !types::is_subtype(ctx, actual, bound) {
+            return false;
+        }
+    }
+    true
+}
+
+fn contains_undet_var(ctx: &CompilerContext<'_>, ty: TypeId) -> bool {
+    match &ctx.types[ty].kind {
+        TypeKind::UndetVar(_) => true,
+        TypeKind::Class(c) => c.typarams_field.iter().any(|&a| contains_undet_var(ctx, a)),
+        TypeKind::Array { elemtype } => contains_undet_var(ctx, *elemtype),
+        TypeKind::Wildcard { ty: inner, .. } => contains_undet_var(ctx, *inner),
+        _ => false,
+    }
+}
+
+/// Compute the innermost enclosing declaration symbol and its effective `Lint` mask.
+fn current_site_and_lint(ctx: &CompilerContext<'_>, env: EnvId) -> (SymId, Lint) {
+    let site_sym = ctx.envs[env]
+        .info
+        .encl_var
+        .or_else(|| {
+            ctx.envs[env]
+                .encl_method
+                .and_then(|m| tree_info::symbol_for(&ctx.trees, m))
+        })
+        .or_else(|| resolve::encl_class_sym(ctx, env))
+        .unwrap_or(ctx.symtab.no_symbol);
+    let lint = if site_sym != ctx.symtab.no_symbol {
+        check::effective_lint(ctx, site_sym)
+    } else {
+        Lint::default()
+    };
+    (site_sym, lint)
+}
+
+/// Emit deprecation, deprecation-for-removal, and `sun.proprietary` warnings for a resolved
+/// symbol referenced inside a body or field initializer (`Attr.checkId` / `Check.checkDeprecated`
+/// + `Check.checkSunAPI`).
+fn check_id_warnings(ctx: &mut CompilerContext<'_>, pos: Pos, env: EnvId, sym: SymId) {
+    if ctx.envs[env].info.is_speculative || sym == ctx.symtab.no_symbol || sym == ctx.symtab.err_symbol
+    {
+        return;
+    }
+    let sflags = ctx.syms[sym].flags;
+    if (sflags & (flags::DEPRECATED | flags::DEPRECATED_REMOVAL | flags::PROPRIETARY)) == 0 {
+        return;
+    }
+    if matches!(ctx.syms[sym].kind, Kind::Err | Kind::Nil | Kind::Pck) {
+        return;
+    }
+    let (site_sym, lint) = current_site_and_lint(ctx, env);
+    check::check_deprecated(ctx, pos, site_sym, sym, lint);
+    check::check_sun_api(ctx, pos, sym);
+}
+
+/// Walk a type tree attributed inside a method body or initializer, checking every referenced type
+/// symbol for deprecation and proprietary Sun API warnings.
+fn check_body_type_tree(ctx: &mut CompilerContext<'_>, tree: TreeId, env: EnvId) {
+    if ctx.envs[env].info.is_speculative {
+        return;
+    }
+    let pos = ctx.trees[tree].pos;
+    match ctx.trees[tree].kind.clone() {
+        TreeKind::Ident { sym: Some(s), .. } => {
+            if ctx.syms[s].kind == Kind::Typ {
+                check_id_warnings(ctx, pos, env, s);
+            }
+        }
+        TreeKind::Ident { sym: None, .. } => {
+            if let Some(ty) = ctx.trees[tree].ty
+                && let Some(tsym) = ctx.types[ty].tsym
+                && ctx.syms[tsym].kind == Kind::Typ
+            {
+                check_id_warnings(ctx, pos, env, tsym);
+            }
+        }
+        TreeKind::Select {
+            selected,
+            sym: Some(s),
+            ..
+        } => {
+            check_body_type_tree(ctx, selected, env);
+            if ctx.syms[s].kind == Kind::Typ {
+                check_id_warnings(ctx, pos, env, s);
+            }
+        }
+        TreeKind::Select { selected, .. } => {
+            check_body_type_tree(ctx, selected, env);
+            if let Some(ty) = ctx.trees[tree].ty
+                && let Some(tsym) = ctx.types[ty].tsym
+                && ctx.syms[tsym].kind == Kind::Typ
+            {
+                check_id_warnings(ctx, pos, env, tsym);
+            }
+        }
+        TreeKind::TypeApply { clazz, arguments } => {
+            check_body_type_tree(ctx, clazz, env);
+            for a in arguments {
+                check_body_type_tree(ctx, a, env);
+            }
+        }
+        TreeKind::TypeArray { elemtype } => check_body_type_tree(ctx, elemtype, env),
+        TreeKind::Wildcard { inner: Some(i), .. } => check_body_type_tree(ctx, i, env),
+        TreeKind::TypeUnion { alternatives } => {
+            for a in alternatives {
+                check_body_type_tree(ctx, a, env);
+            }
+        }
+        TreeKind::TypeIntersection { bounds } => {
+            for b in bounds {
+                check_body_type_tree(ctx, b, env);
+            }
+        }
+        TreeKind::AnnotatedType {
+            underlying_type, ..
+        } => check_body_type_tree(ctx, underlying_type, env),
+        TreeKind::BindingPattern { var } => {
+            if let TreeKind::VarDecl {
+                vartype: Some(vt), ..
+            } = ctx.trees[var].kind
+            {
+                check_body_type_tree(ctx, vt, env);
+            }
+        }
+        TreeKind::RecordPattern {
+            deconstructor,
+            nested,
+            ..
+        } => {
+            check_body_type_tree(ctx, deconstructor, env);
+            for n in nested {
+                check_body_type_tree(ctx, n, env);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Emit call-site warnings (`inexact.non-varargs.call`, unchecked invocation, unchecked call to
+/// member of raw type) after resolving a method or constructor invocation (`Check.checkMethod`).
+fn check_call_warnings(
+    ctx: &mut CompilerContext<'_>,
+    pos: Pos,
+    env: EnvId,
+    site: TypeId,
+    res: &resolve::MethodResolutionResult,
+    args: &[TreeId],
+    arg_types: &[TypeId],
+) {
+    if ctx.envs[env].info.is_speculative || ctx.syms[res.sym].kind != Kind::Mth {
+        return;
+    }
+    let msym = res.sym;
+    let mflags = ctx.syms[msym].flags;
+    let formals = types::param_types(ctx, res.mtype);
+
+    // 1. Inexact non-varargs call of varargs method (`Check.checkMethod`, lines 1032-1040).
+    if (mflags & flags::VARARGS) != 0
+        && !res.phase.is_varargs_required()
+        && res.varargs_element.is_none()
+        && !args.is_empty()
+        && args.len() == formals.len()
+        && let (Some(&last_arg_tree), Some(&last_formal), Some(&last_arg_ty)) =
+            (args.last(), formals.last(), arg_types.last())
+    {
+        let last_ty = ctx.trees[last_arg_tree].ty.unwrap_or(last_arg_ty);
+        if ctx.types[last_ty].tag != TypeTag::Error && ctx.types[last_ty].tag != TypeTag::Deferred {
+            check::check_inexact_non_varargs_call(
+                ctx,
+                ctx.trees[last_arg_tree].pos,
+                last_formal,
+                last_ty,
+            );
+        }
+    }
+
+    // 2. Unchecked invocation (`inf_ctx.unchecked`) or unchecked call to member of raw type.
+    let (_, lint) = current_site_and_lint(ctx, env);
+    let raw_member_unchecked = !ctx.syms[msym].is_static()
+        && !ctx.syms[msym].is_constructor(ctx.names.init)
+        && types::is_raw(ctx, site)
+        && {
+            let orig_params = types::param_types(ctx, ctx.syms[msym].ty);
+            let erased_params: Vec<TypeId> = orig_params
+                .iter()
+                .map(|&p| types::erasure(ctx, p))
+                .collect();
+            !types::is_same_types(ctx, &orig_params, &erased_params)
+        };
+    if raw_member_unchecked {
+        let mname = check::method_display_name(ctx, msym);
+        let site_name = check::type_display_name(ctx, site);
+        check::warn_unchecked(
+            ctx,
+            pos,
+            lint,
+            "compiler.warn.unchecked.call.mbr.of.raw.type",
+            vec![mname.clone(), site_name.clone()],
+            format!("unchecked call to {mname} as a member of the raw type {site_name}"),
+        );
+    } else if res.inf_ctx.unchecked
+        && (type_contains_raw(ctx, res.mtype)
+            || arg_types.iter().any(|&a| type_contains_raw(ctx, a))
+            || type_contains_raw(ctx, site))
+    {
+        let mname = check::method_display_name(ctx, msym);
+        check::warn_unchecked(
+            ctx,
+            pos,
+            lint,
+            "compiler.warn.unchecked.meth.invocation.applied",
+            vec![mname.clone()],
+            format!("unchecked method invocation: {mname}"),
+        );
+    }
+}
+
+fn type_contains_raw(ctx: &mut CompilerContext<'_>, ty: TypeId) -> bool {
+    match ctx.types[ty].kind.clone() {
+        TypeKind::Class(c) => {
+            types::is_raw(ctx, ty)
+                || c.typarams_field
+                    .iter()
+                    .any(|&a| type_contains_raw(ctx, a))
+                || (ctx.types[c.outer_field].tag == TypeTag::Class
+                    && type_contains_raw(ctx, c.outer_field))
+        }
+        TypeKind::Array { elemtype } => type_contains_raw(ctx, elemtype),
+        TypeKind::Wildcard { ty: inner, .. } => type_contains_raw(ctx, inner),
+        TypeKind::Method(mt) => {
+            mt.argtypes.iter().any(|&a| type_contains_raw(ctx, a))
+                || type_contains_raw(ctx, mt.restype)
+        }
+        TypeKind::ForAll { qtype, .. } => type_contains_raw(ctx, qtype),
+        _ => false,
+    }
+}
+
+/// Check whether a functional interface merges multiple abstract methods with unchecked `throws`
+/// override compatibility (e.g. `Wide.get() throws Throwable` + `Narrow<E>.get() throws E`,
+/// matching `Attr.setFunctionalInfo` -> `Check.checkImplementations` -> `checkOverrideThrows`).
+fn check_functional_interface_override_throws_unchecked(
+    ctx: &mut CompilerContext<'_>,
+    pos: Pos,
+    env: EnvId,
+    fi: TypeId,
+) {
+    if ctx.envs[env].info.is_speculative || types::is_erroneous(ctx, fi) {
+        return;
+    }
+    let Some(fi_tsym) = ctx.types[fi].tsym else {
+        return;
+    };
+    let Some(desc_sym) = types::find_descriptor_symbol(ctx, fi_tsym) else {
+        return;
+    };
+    let dname = ctx.syms[desc_sym].name;
+    let dparams_len = types::param_types(ctx, ctx.syms[desc_sym].ty).len();
+
+    let mut abstract_methods: Vec<Vec<TypeId>> = Vec::new();
+    for sup in types::closure(ctx, fi) {
+        let Some(ssym) = ctx.types[sup].tsym else {
+            continue;
+        };
+        ctx.complete(ssym);
+        let scope = match &ctx.syms[ssym].detail {
+            SymKind::Class(c) => c.members_field,
+            _ => None,
+        };
+        let Some(mscope) = scope else { continue };
+        for s in ctx.scopes.get_symbols_by_name(mscope, dname) {
+            if ctx.syms[s].kind == Kind::Mth
+                && (ctx.syms[s].flags & flags::ABSTRACT) != 0
+                && !matches!(ctx.types[ctx.syms[s].ty].kind, TypeKind::ForAll { .. })
+                && types::param_types(ctx, ctx.syms[s].ty).len() == dparams_len
+            {
+                let mt = types::member_type(ctx, fi, s);
+                abstract_methods.push(types::thrown_types(ctx, mt));
+            }
+        }
+    }
+    if abstract_methods.len() < 2 {
+        return;
+    }
+    for (i, th1) in abstract_methods.iter().enumerate() {
+        for (j, th2) in abstract_methods.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            for &t1 in th1 {
+                if types::is_subtype(ctx, t1, ctx.symtab.runtime_exception_type)
+                    || types::is_subtype(ctx, t1, ctx.symtab.error_type)
+                {
+                    continue;
+                }
+                let strictly_covered = th2.iter().any(|&t2| types::is_subtype(ctx, t1, t2));
+                if !strictly_covered {
+                    let erased_tvar_covered = th2.iter().any(|&t2| {
+                        if ctx.types[t2].tag != TypeTag::TypeVar {
+                            return false;
+                        }
+                        let er = types::erasure(ctx, t2);
+                        types::is_subtype(ctx, t1, er)
+                    });
+                    if erased_tvar_covered {
+                        let (_, lint) = current_site_and_lint(ctx, env);
+                        let t1_s = check::type_display_name(ctx, t1);
+                        check::warn_unchecked(
+                            ctx,
+                            pos,
+                            lint,
+                            "compiler.warn.override.unchecked.thrown",
+                            vec![t1_s.clone()],
+                            format!("unchecked thrown exception {t1_s} in functional interface"),
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Check assignability of a conditional or switch-expression branch inside a lambda return,
+/// wrapping mismatches in `(compiler.misc.incompatible.ret.type.in.lambda: (<outer_key>: ...))`.
+fn check_lambda_nested_return_assignable(
+    ctx: &mut CompilerContext<'_>,
+    pos: Pos,
+    found: TypeId,
+    req: TypeId,
+    outer_key: &str,
+    env: EnvId,
+) -> TypeId {
+    if found == req
+        || req == ctx.symtab.no_type
+        || req == ctx.symtab.unknown_type
+        || ctx.types[found].tag == TypeTag::Error
+        || ctx.types[req].tag == TypeTag::Error
+        || ctx.types[req].tag == TypeTag::None
+    {
+        return found;
+    }
+    let mut warn = false;
+    if !types::is_assignable(ctx, found, req, &mut warn) {
+        let inner = resolve::format_inconvertible_fragment(ctx, found, req);
+        let frag = format!("(compiler.misc.incompatible.ret.type.in.lambda: ({outer_key}: {inner}))");
+        ctx.log.error(
+            pos,
+            "compiler.err.prob.found.req",
+            vec![frag.clone()],
+            frag,
+        );
+        return ctx.symtab.err_type;
+    }
+    if warn && !ctx.envs[env].info.is_speculative {
+        let (_, lint) = current_site_and_lint(ctx, env);
+        let found_str = check::type_display_name(ctx, found);
+        let req_str = check::type_display_name(ctx, req);
+        check::warn_unchecked(
+            ctx,
+            pos,
+            lint,
+            "compiler.warn.prob.found.req",
+            vec![format!(
+                "(compiler.misc.unchecked.assign: {found_str}, {req_str})"
+            )],
+            format!("unchecked conversion: found {found_str}, required {req_str}"),
+        );
+    }
+    found
+}
+
+/// Check assignability of a lambda expression/return value to its functional descriptor return
+/// type, formatting mismatches with `(compiler.misc.incompatible.ret.type.in.lambda: ...)` so
+/// both direct and deferred call-site diagnostics match javac 1:1.
+fn check_lambda_return_assignable(
+    ctx: &mut CompilerContext<'_>,
+    pos: Pos,
+    found: TypeId,
+    req: TypeId,
+    env: EnvId,
+) -> TypeId {
+    if found == req
+        || req == ctx.symtab.no_type
+        || req == ctx.symtab.unknown_type
+        || ctx.types[found].tag == TypeTag::Error
+        || ctx.types[req].tag == TypeTag::Error
+        || ctx.types[req].tag == TypeTag::None
+    {
+        return found;
+    }
+    let mut warn = false;
+    if !types::is_assignable(ctx, found, req, &mut warn) {
+        let inner = if ctx.types[found].tag == TypeTag::Void && ctx.types[req].tag != TypeTag::Void {
+            "(compiler.misc.unexpected.ret.val)".to_owned()
+        } else {
+            resolve::format_inconvertible_fragment(ctx, found, req)
+        };
+        let frag = format!("(compiler.misc.incompatible.ret.type.in.lambda: {inner})");
+        ctx.log.error(
+            pos,
+            "compiler.err.prob.found.req",
+            vec![frag.clone()],
+            frag,
+        );
+        return ctx.symtab.err_type;
+    }
+    if warn && !ctx.envs[env].info.is_speculative {
+        let (_, lint) = current_site_and_lint(ctx, env);
+        let found_str = check::type_display_name(ctx, found);
+        let req_str = check::type_display_name(ctx, req);
+        check::warn_unchecked(
+            ctx,
+            pos,
+            lint,
+            "compiler.warn.prob.found.req",
+            vec![format!(
+                "(compiler.misc.unchecked.assign: {found_str}, {req_str})"
+            )],
+            format!("unchecked conversion: found {found_str}, required {req_str}"),
+        );
+    }
+    found
+}
+
 /// Check assignability of `found` to `req` (`Attr.check`), emitting a diagnostic on mismatch.
 fn check_assignable(
     ctx: &mut CompilerContext<'_>,
     pos: Pos,
     found: TypeId,
     req: TypeId,
+    env: EnvId,
 ) -> TypeId {
     if found == req
         || req == ctx.symtab.no_type
@@ -4460,7 +5231,12 @@ fn check_assignable(
                 "'void' type not allowed here".to_owned(),
             );
         } else {
-            let frag = resolve::format_inconvertible_fragment(ctx, found, req);
+            let cap_found = if ctx.types[found].tag == TypeTag::Class {
+                types::capture(ctx, found)
+            } else {
+                found
+            };
+            let frag = resolve::format_inconvertible_fragment(ctx, cap_found, req);
             ctx.log.error(
                 pos,
                 "compiler.err.prob.found.req",
@@ -4469,6 +5245,21 @@ fn check_assignable(
             );
         }
         return ctx.symtab.err_type;
+    }
+    if warn && !ctx.envs[env].info.is_speculative {
+        let (_, lint) = current_site_and_lint(ctx, env);
+        let found_str = check::type_display_name(ctx, found);
+        let req_str = check::type_display_name(ctx, req);
+        check::warn_unchecked(
+            ctx,
+            pos,
+            lint,
+            "compiler.warn.prob.found.req",
+            vec![format!(
+                "(compiler.misc.unchecked.assign: {found_str}, {req_str})"
+            )],
+            format!("unchecked conversion: found {found_str}, required {req_str}"),
+        );
     }
     found
 }

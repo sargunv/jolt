@@ -1200,11 +1200,11 @@ fn check_non_cyclic_decl_rec(
             vec![name.clone()],
             format!("cyclic inheritance involving {name}"),
         );
-        let to_break: Vec<SymId> = seen.iter().copied().collect();
-        for s in to_break {
-            if !types::is_erroneous(ctx, ctx.syms[s].ty) {
-                handle_cyclic(ctx, s);
-            }
+        // Match `Check.checkNonCyclicInternal`: break the cycle on the cyclic class `csym`
+        // only, leaving other classes in the cycle with their `ClassType` intact so their
+        // constructors do not spuriously fail `<init>` lookup on `no_type`.
+        if !types::is_erroneous(ctx, ctx.syms[csym].ty) {
+            handle_cyclic(ctx, csym);
         }
         return;
     }
@@ -2103,11 +2103,17 @@ fn check_class_decl_members(
     let is_annot = (cflags & flags::ANNOTATION) != 0;
     let class_lint = effective_lint(ctx, csym);
 
-    // Check deprecated / proprietary supertypes.
+    // Flush deferred `strictfp` on the class itself BEFORE visiting members
+    // (matching javac `Attr.attribClass` line 5532).
+    flush_deferred_strictfp_for_sym(ctx, csym);
+
+    // Check deprecated / proprietary supertypes and validate type argument bounds.
     if let Some(ext) = extending {
+        validate_type_tree_bounds(ctx, ext);
         check_deprecated_type_tree(ctx, ext, csym, class_lint);
     }
     for itf in implementing {
+        validate_type_tree_bounds(ctx, itf);
         check_deprecated_type_tree(ctx, itf, csym, class_lint);
     }
 
@@ -2183,8 +2189,9 @@ fn check_class_decl_members(
                     check_deprecated_annotation(ctx, mpos, msym, mlint);
                 }
 
-                // Deprecated / proprietary type references in signature.
+                // Deprecated / proprietary type references and type argument bounds in signature.
                 if let Some(rt) = restype {
+                    validate_type_tree_bounds(ctx, rt);
                     check_deprecated_type_tree(ctx, rt, msym, mlint);
                 }
                 for p in params {
@@ -2192,10 +2199,12 @@ fn check_class_decl_members(
                         vartype: Some(vt), ..
                     } = ctx.trees[p].kind
                     {
+                        validate_type_tree_bounds(ctx, vt);
                         check_deprecated_type_tree(ctx, vt, msym, mlint);
                     }
                 }
                 for th in thrown {
+                    validate_type_tree_bounds(ctx, th);
                     check_deprecated_type_tree(ctx, th, msym, mlint);
                 }
             }
@@ -2214,6 +2223,7 @@ fn check_class_decl_members(
                 if let Some(vt) = vartype
                     && (vflags & flags::ENUM) == 0
                 {
+                    validate_type_tree_bounds(ctx, vt);
                     check_deprecated_type_tree(ctx, vt, vsym, vlint);
                 }
                 if let Some(init_expr) = init {
@@ -2224,11 +2234,111 @@ fn check_class_decl_members(
         }
     }
 
-    // Flush deferred `strictfp` and check Javadoc `@deprecated` on the class itself
-    // AFTER all members and nested classes (matching javac `Attr.visitClassDef` order).
-    flush_deferred_strictfp_for_sym(ctx, csym);
+    // Check Javadoc `@deprecated` on the class itself AFTER members
+    // (matching javac `Attr.visitClassDef` order).
     if (cflags & (flags::SYNTHETIC | flags::IMPLICIT_CLASS)) == 0 {
         check_deprecated_annotation(ctx, cdef_pos, csym, class_lint);
+    }
+}
+
+/// Validate type arguments in a type expression against declared type parameter bounds
+/// (`Check.Validator.visitTypeApply` / `Check.firstIncompatibleTypeArg`).
+fn validate_type_tree_bounds(ctx: &mut CompilerContext<'_>, tree: TreeId) {
+    match ctx.trees[tree].kind.clone() {
+        TreeKind::TypeApply { clazz, arguments } => {
+            if let Some(ty) = ctx.trees[tree].ty
+                && ctx.types[ty].tag == TypeTag::Class
+                && let Some(tsym) = ctx.types[ty].tsym
+            {
+                let decl_ty = ctx.syms[tsym].ty;
+                let formals = types::all_params(ctx, decl_ty);
+                let actuals = types::all_params(ctx, ty);
+                let forms = types::type_args(ctx, decl_ty);
+                let args_ty = types::type_args(ctx, ty);
+
+                if !forms.is_empty() && forms.len() == args_ty.len() && formals.len() == actuals.len() {
+                    for (idx, (&actual, &formal)) in args_ty.iter().zip(forms.iter()).enumerate() {
+                        if is_type_arg_erroneous(ctx, actual) {
+                            continue;
+                        }
+                        let raw_bound = types::upper_bound(ctx, formal);
+                        let subst_bound = types::subst(ctx, raw_bound, &formals, &actuals);
+                        if types::is_erroneous(ctx, subst_bound) {
+                            continue;
+                        }
+                        if !check_extends_bound(ctx, actual, subst_bound) {
+                            let arg_pos = arguments
+                                .get(idx)
+                                .map_or(ctx.trees[tree].pos, |&a| ctx.trees[a].pos);
+                            let arg_str = type_display_name(ctx, actual);
+                            let form_str = type_display_name(ctx, formal);
+                            ctx.log.error(
+                                arg_pos,
+                                "compiler.err.not.within.bounds",
+                                vec![arg_str.clone(), form_str.clone()],
+                                format!(
+                                    "type argument {arg_str} is not within bounds of type-variable {form_str}"
+                                ),
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+            for a in arguments {
+                validate_type_tree_bounds(ctx, a);
+            }
+            if let TreeKind::Select { selected, .. } = ctx.trees[clazz].kind {
+                validate_type_tree_bounds(ctx, selected);
+            }
+        }
+        TreeKind::TypeArray { elemtype } => validate_type_tree_bounds(ctx, elemtype),
+        TreeKind::Wildcard { inner: Some(inner), .. } => validate_type_tree_bounds(ctx, inner),
+        TreeKind::AnnotatedType { underlying_type, .. } => {
+            validate_type_tree_bounds(ctx, underlying_type);
+        }
+        TreeKind::Select { selected, .. } => validate_type_tree_bounds(ctx, selected),
+        _ => {}
+    }
+}
+
+fn is_type_arg_erroneous(ctx: &CompilerContext<'_>, ty: TypeId) -> bool {
+    if types::is_erroneous(ctx, ty) {
+        return true;
+    }
+    if let TypeKind::Wildcard { ty: inner, kind, .. } = ctx.types[ty].kind {
+        return kind != crate::code::BoundKind::Unbound && types::is_erroneous(ctx, inner);
+    }
+    false
+}
+
+/// Check whether type argument `a` satisfies upper bound `bound` (`Check.checkExtends`).
+fn check_extends_bound(ctx: &mut CompilerContext<'_>, a: TypeId, bound: TypeId) -> bool {
+    match ctx.types[a].kind {
+        TypeKind::Wildcard { kind: crate::code::BoundKind::Unbound, .. } => true,
+        TypeKind::Wildcard {
+            kind: crate::code::BoundKind::Extends,
+            ty: inner,
+            ..
+        } => {
+            let mut warn = false;
+            types::is_castable(ctx, bound, inner, &mut warn)
+        }
+        TypeKind::Wildcard {
+            kind: crate::code::BoundKind::Super,
+            ty: inner,
+            ..
+        } => {
+            if ctx.types[bound].tag == TypeTag::Class {
+                types::is_subtype(ctx, inner, bound)
+            } else {
+                true
+            }
+        }
+        _ => {
+            let upper = types::cvar_upper_bound(ctx, a);
+            types::is_subtype(ctx, upper, bound)
+        }
     }
 }
 

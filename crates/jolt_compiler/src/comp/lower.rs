@@ -35,6 +35,7 @@ use crate::code::{
     BootstrapStaticArg, ClassSymData, Completer, ConstValue, DynamicMeta, Kind, MethodSymData,
     SymData, SymId, SymKind, TypeId, TypeKind, TypeTag, VarSymData, flags, types,
 };
+use crate::comp::check;
 use crate::comp::env::EnvId;
 use crate::comp::operators;
 use crate::context::CompilerContext;
@@ -70,14 +71,18 @@ struct ClassCaptureInfo {
 /// Per-class state maintained while lowering a class body.
 struct ClassLowerState {
     class_sym: SymId,
+    class_pos: Pos,
     capture: ClassCaptureInfo,
     assertions_disabled: Option<SymId>,
-    access_counter: u32,
-    access_methods: HashMap<(SymId, bool), SymId>,
+    has_access_methods: bool,
+    prepended_defs: Vec<TreeId>,
     added_defs: Vec<TreeId>,
     /// Active constructor's synthetic `this$0` parameter (used directly inside constructors
     /// without marking the class's `this$0` field as used, matching `Lower.outerThisStack`).
     ctor_this_param: Option<SymId>,
+    /// Active constructor's synthetic `val$x` parameters (`orig_local_sym -> val$x_param_sym`),
+    /// matching `Lower.proxies` inside constructors.
+    ctor_val_params: HashMap<SymId, SymId>,
     /// Constructors calling `super(...)` that need `this$0` initialization or null-check
     /// once we know whether the `this$0` field is actually stored:
     /// `(body_block, insert_idx, pos, this_param_sym)`.
@@ -103,6 +108,9 @@ struct Lower {
     current_method: Option<SymId>,
     /// Synthetic `$SwitchMap$` helper class (lazy-created once per outermost class if needed).
     switch_map_class: Option<SwitchMapClass>,
+    /// Synthetic `$assertionsDisabled` holder class for interfaces (`Lower.assertionsDisabledClassCache`):
+    /// `(class_sym, class_tree, assertions_disabled_field_sym)`.
+    assertions_disabled_class: Option<(SymId, TreeId, Option<SymId>)>,
     /// Counter for synthetic local variables.
     temp_counter: u32,
     /// Map from `EnhancedForLoop` `TreeId` -> lowered `ForLoop` `TreeId` for rewriting `break`/`continue` targets.
@@ -114,6 +122,13 @@ struct Lower {
     current_return_type: Option<TypeId>,
     /// Stack of expected switch expression result types (for boxing/unboxing `yield` expressions).
     switch_expr_types: Vec<TypeId>,
+    /// Whether the currently lowered member/initializer is in a static context (so anonymous
+    /// classes inside `static Object x = new Object() {}` do not capture `this$0`).
+    in_static_context: bool,
+    /// Per-toplevel-class access method sequence number (`Lower.accessed.length()`).
+    access_counter: u32,
+    /// Cached access methods when `sym.owner == acc_owner`: `(sym, acc_owner, acode) -> accessor`.
+    access_cache: HashMap<(SymId, SymId, i32), SymId>,
 }
 
 struct SwitchMapEntry {
@@ -142,11 +157,15 @@ impl Lower {
             class_stack: Vec::new(),
             current_method: None,
             switch_map_class: None,
+            assertions_disabled_class: None,
             temp_counter: 0,
             target_remap: HashMap::new(),
             class_captures: HashMap::new(),
             current_return_type: None,
             switch_expr_types: Vec::new(),
+            in_static_context: false,
+            access_counter: 0,
+            access_cache: HashMap::new(),
         }
     }
 
@@ -468,6 +487,11 @@ impl Lower {
             }
             self.register_nest_member(ctx, smc.class_sym, ctx.trees[smc.class_tree].pos);
             self.translated.push(smc.class_tree);
+        }
+
+        if let Some((ad_cls_sym, ad_cls_tree, _)) = self.assertions_disabled_class.take() {
+            self.register_nest_member(ctx, ad_cls_sym, ctx.trees[ad_cls_tree].pos);
+            self.translated.push(ad_cls_tree);
         }
 
         std::mem::take(&mut self.translated)
@@ -902,18 +926,58 @@ impl Lower {
         Some(ctx.names.from_str(s))
     }
 
+    /// Compute the start source position of a tree, matching OpenJDK `TreeInfo.getStartPos`.
+    fn start_pos(ctx: &CompilerContext<'_>, mut tree: TreeId) -> Pos {
+        for _ in 0..64 {
+            match ctx.trees[tree].kind {
+                TreeKind::Apply { meth, .. } => tree = meth,
+                TreeKind::Assign { lhs, .. }
+                | TreeKind::AssignOp { lhs, .. }
+                | TreeKind::Binary { lhs, .. } => tree = lhs,
+                TreeKind::Unary {
+                    op: UnaryOp::PostInc | UnaryOp::PostDec,
+                    arg,
+                    ..
+                } => tree = arg,
+                TreeKind::ClassDecl { mods, .. } => {
+                    let mpos = ctx.trees[mods].pos;
+                    if mpos != crate::util::NOPOS {
+                        return mpos;
+                    }
+                    return ctx.trees[tree].pos;
+                }
+                TreeKind::Conditional { cond, .. } => tree = cond,
+                TreeKind::Exec { expr } => tree = expr,
+                TreeKind::Indexed { indexed, .. } => tree = indexed,
+                TreeKind::Select { selected, .. } => tree = selected,
+                TreeKind::InstanceOf { expr, .. } => tree = expr,
+                TreeKind::NewClass { encl: Some(e), .. } => tree = e,
+                _ => return ctx.trees[tree].pos,
+            }
+        }
+        ctx.trees[tree].pos
+    }
+
     fn box_expr(&self, ctx: &mut CompilerContext<'_>, expr: TreeId, target_ref_ty: TypeId) -> TreeId {
         let Some(expr_ty) = ctx.trees[expr].ty else {
             return expr;
         };
-        let tag = ctx.types[expr_ty].tag;
-        if !tag.is_primitive() {
+        let expr_tag = ctx.types[expr_ty].tag;
+        if !expr_tag.is_primitive() {
             return expr;
         }
+        // Match `Lower.boxPrimitive`: if `target_ref_ty` is a specific wrapper class (e.g. `Byte`
+        // for narrowing constant conversion `Byte b = 127`), box via that wrapper's `valueOf`.
+        let target_unboxed = types::unboxed_type(ctx, target_ref_ty);
+        let tag = if types::is_primitive(ctx, target_unboxed) {
+            ctx.types[target_unboxed].tag
+        } else {
+            expr_tag
+        };
         let Some(boxed_ty) = ctx.symtab.boxed_type(tag) else {
             return expr;
         };
-        let pos = ctx.trees[expr].pos;
+        let pos = Self::start_pos(ctx, expr);
         let prim_ty = ctx.symtab.primitive_type(tag).unwrap_or(expr_ty);
         let value_of = Self::lookup_method(
             ctx,
@@ -924,9 +988,7 @@ impl Lower {
             true,
         );
         let boxed_cls_tree = Self::make_type_tree(ctx, pos, boxed_ty);
-        let boxed_call = Self::make_call(ctx, pos, boxed_cls_tree, value_of, vec![expr]);
-        let _ = target_ref_ty;
-        boxed_call
+        Self::make_call(ctx, pos, boxed_cls_tree, value_of, vec![expr])
     }
 
     fn unbox_expr(&self, ctx: &mut CompilerContext<'_>, expr: TreeId, target_prim_ty: TypeId) -> TreeId {
@@ -948,7 +1010,7 @@ impl Lower {
         let Some(mname) = Self::unbox_method_name(ctx, prim_tag) else {
             return expr;
         };
-        let pos = ctx.trees[expr].pos;
+        let pos = Self::start_pos(ctx, expr);
         let recv = if types::is_same_type(ctx, expr_ty, boxed_ty) {
             expr
         } else {
@@ -995,8 +1057,22 @@ impl Lower {
     // Inner / Local / Anonymous Class Capture Analysis & `this$0` / `val$x`
     // ========================================================================
 
-    fn needs_outer_this(ctx: &CompilerContext<'_>, csym: SymId) -> Option<SymId> {
-        if (ctx.syms[csym].flags & (flags::STATIC | flags::INTERFACE | flags::ENUM | flags::RECORD | flags::NOOUTERTHIS)) != 0 {
+    fn needs_outer_this(
+        ctx: &CompilerContext<'_>,
+        csym: SymId,
+        in_static_context: bool,
+    ) -> Option<SymId> {
+        if (ctx.syms[csym].flags
+            & (flags::STATIC
+                | flags::INTERFACE
+                | flags::ENUM
+                | flags::RECORD
+                | flags::NOOUTERTHIS))
+            != 0
+        {
+            return None;
+        }
+        if in_static_context && ctx.syms[csym].name == ctx.names.empty {
             return None;
         }
         let owner = ctx.syms[csym].owner?;
@@ -1292,7 +1368,7 @@ impl Lower {
         let pos = ctx.trees[class_tree].pos;
         let mut info = ClassCaptureInfo::default();
 
-        if let Some(encl_cls) = Self::needs_outer_this(ctx, class_sym) {
+        if let Some(encl_cls) = Self::needs_outer_this(ctx, class_sym, self.in_static_context) {
             let encl_ty = types::erasure(ctx, ctx.syms[encl_cls].ty);
             let fname = ctx.names.from_str("this$0");
             let fsym = ctx.syms.alloc(SymData {
@@ -1407,53 +1483,355 @@ impl Lower {
     }
 
     // ========================================================================
-    // `access$NNN` bridge synthesis (for `Outer.super.m()` / cross-pkg protected)
+    // `access$NNN` bridge synthesis (`Lower.accessSymbol` / `Lower.accessDef`)
     // ========================================================================
 
-    fn get_or_make_access_method(
-        &mut self,
+    fn package_of(ctx: &CompilerContext<'_>, sym: SymId) -> Option<SymId> {
+        let mut cur = Some(sym);
+        while let Some(s) = cur {
+            if ctx.syms[s].kind == Kind::Pck {
+                return Some(s);
+            }
+            cur = ctx.syms[s].owner;
+        }
+        None
+    }
+
+    fn access_code_for_assign_op(ctx: &CompilerContext<'_>, op_sym: SymId) -> Option<i32> {
+        use crate::jvm::bytecodes as bc;
+        match ctx.syms[op_sym].detail {
+            SymKind::Operator { opcode } => {
+                if opcode >= i32::from(bc::IADD) && opcode <= i32::from(bc::LXOR) {
+                    Some((opcode - i32::from(bc::IADD)) * 2 + 12)
+                } else if opcode == bc::STRING_ADD {
+                    Some(84)
+                } else if opcode >= bc::ISHLL && opcode <= bc::LUSHRL {
+                    Some(
+                        (opcode - bc::ISHLL + i32::from(bc::LXOR) + 2 - i32::from(bc::IADD)) * 2
+                            + 12,
+                    )
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn binary_access_rhs_and_op(
         ctx: &mut CompilerContext<'_>,
         pos: Pos,
-        owner_cls: SymId,
-        target_sym: SymId,
-        is_super_call: bool,
+        acode_even: i32,
+    ) -> Option<(AssignOp, TypeId, SymId)> {
+        use crate::jvm::bytecodes as bc;
+        let int_t = ctx.symtab.int_type;
+        let long_t = ctx.symtab.long_type;
+        let float_t = ctx.symtab.float_type;
+        let double_t = ctx.symtab.double_type;
+        let str_t = ctx.symtab.string_type;
+        let obj_t = ctx.symtab.object_type;
+
+        if acode_even == 84 {
+            let op_sym = operators::resolve_binary(ctx, pos, BinaryOp::Plus, str_t, obj_t);
+            return Some((AssignOp::PlusAsg, obj_t, op_sym));
+        }
+        if (86..=96).contains(&acode_even) {
+            let (asg, bop, lhs_t) = match acode_even {
+                86 => (AssignOp::SlAsg, BinaryOp::Sl, int_t),
+                88 => (AssignOp::SlAsg, BinaryOp::Sl, long_t),
+                90 => (AssignOp::SrAsg, BinaryOp::Sr, int_t),
+                92 => (AssignOp::SrAsg, BinaryOp::Sr, long_t),
+                94 => (AssignOp::UsrAsg, BinaryOp::Usr, int_t),
+                96 => (AssignOp::UsrAsg, BinaryOp::Usr, long_t),
+                _ => return None,
+            };
+            let op_sym = operators::resolve_binary(ctx, pos, bop, lhs_t, long_t);
+            return Some((asg, long_t, op_sym));
+        }
+        if acode_even < 12 || acode_even > 82 || acode_even % 2 != 0 {
+            return None;
+        }
+        let opcode = ((acode_even - 12) / 2 + i32::from(bc::IADD)) as u8;
+        let (asg, bop, lhs_t, rhs_t) = match opcode {
+            bc::IADD => (AssignOp::PlusAsg, BinaryOp::Plus, int_t, int_t),
+            bc::LADD => (AssignOp::PlusAsg, BinaryOp::Plus, long_t, long_t),
+            bc::FADD => (AssignOp::PlusAsg, BinaryOp::Plus, float_t, float_t),
+            bc::DADD => (AssignOp::PlusAsg, BinaryOp::Plus, double_t, double_t),
+            bc::ISUB => (AssignOp::MinusAsg, BinaryOp::Minus, int_t, int_t),
+            bc::LSUB => (AssignOp::MinusAsg, BinaryOp::Minus, long_t, long_t),
+            bc::FSUB => (AssignOp::MinusAsg, BinaryOp::Minus, float_t, float_t),
+            bc::DSUB => (AssignOp::MinusAsg, BinaryOp::Minus, double_t, double_t),
+            bc::IMUL => (AssignOp::MulAsg, BinaryOp::Mul, int_t, int_t),
+            bc::LMUL => (AssignOp::MulAsg, BinaryOp::Mul, long_t, long_t),
+            bc::FMUL => (AssignOp::MulAsg, BinaryOp::Mul, float_t, float_t),
+            bc::DMUL => (AssignOp::MulAsg, BinaryOp::Mul, double_t, double_t),
+            bc::IDIV => (AssignOp::DivAsg, BinaryOp::Div, int_t, int_t),
+            bc::LDIV => (AssignOp::DivAsg, BinaryOp::Div, long_t, long_t),
+            bc::FDIV => (AssignOp::DivAsg, BinaryOp::Div, float_t, float_t),
+            bc::DDIV => (AssignOp::DivAsg, BinaryOp::Div, double_t, double_t),
+            bc::IMOD => (AssignOp::ModAsg, BinaryOp::Mod, int_t, int_t),
+            bc::LMOD => (AssignOp::ModAsg, BinaryOp::Mod, long_t, long_t),
+            bc::FMOD => (AssignOp::ModAsg, BinaryOp::Mod, float_t, float_t),
+            bc::DMOD => (AssignOp::ModAsg, BinaryOp::Mod, double_t, double_t),
+            bc::ISHL => (AssignOp::SlAsg, BinaryOp::Sl, int_t, int_t),
+            bc::LSHL => (AssignOp::SlAsg, BinaryOp::Sl, long_t, int_t),
+            bc::ISHR => (AssignOp::SrAsg, BinaryOp::Sr, int_t, int_t),
+            bc::LSHR => (AssignOp::SrAsg, BinaryOp::Sr, long_t, int_t),
+            bc::IUSHR => (AssignOp::UsrAsg, BinaryOp::Usr, int_t, int_t),
+            bc::LUSHR => (AssignOp::UsrAsg, BinaryOp::Usr, long_t, int_t),
+            bc::IAND => (AssignOp::BitAndAsg, BinaryOp::BitAnd, int_t, int_t),
+            bc::LAND => (AssignOp::BitAndAsg, BinaryOp::BitAnd, long_t, long_t),
+            bc::IOR => (AssignOp::BitOrAsg, BinaryOp::BitOr, int_t, int_t),
+            bc::LOR => (AssignOp::BitOrAsg, BinaryOp::BitOr, long_t, long_t),
+            bc::IXOR => (AssignOp::BitXorAsg, BinaryOp::BitXor, int_t, int_t),
+            bc::LXOR => (AssignOp::BitXorAsg, BinaryOp::BitXor, long_t, long_t),
+            _ => return None,
+        };
+        let op_sym = operators::resolve_binary(ctx, pos, bop, lhs_t, rhs_t);
+        Some((asg, rhs_t, op_sym))
+    }
+
+    fn needs_protected_access(
+        &self,
+        ctx: &mut CompilerContext<'_>,
+        sym: SymId,
+        expr: TreeId,
+    ) -> bool {
+        if (ctx.syms[sym].flags & flags::PROTECTED) == 0 {
+            return false;
+        }
+        let Some(sym_owner) = ctx.syms[sym].owner else {
+            return false;
+        };
+        let cur_cls = self.current_class_sym(ctx);
+        if ctx.syms[sym_owner].owner == ctx.syms[cur_cls].owner {
+            return false;
+        }
+        if Self::package_of(ctx, sym) == Self::package_of(ctx, cur_cls) {
+            return false;
+        }
+        if !types::is_subclass(ctx, cur_cls, sym_owner) {
+            return true;
+        }
+        if ctx.syms[sym].is_static() {
+            return false;
+        }
+        let TreeKind::Select { selected, .. } = ctx.trees[expr].kind else {
+            return false;
+        };
+        let sel_name = match ctx.trees[selected].kind {
+            TreeKind::Ident { name, .. } | TreeKind::Select { name, .. } => Some(name),
+            _ => None,
+        };
+        if sel_name == Some(ctx.names._super) {
+            return false;
+        }
+        let Some(sel_ty) = ctx.trees[selected].ty else {
+            return false;
+        };
+        let Some(sel_cls) = ctx.types[sel_ty].tsym else {
+            return false;
+        };
+        !types::is_subclass(ctx, sel_cls, cur_cls)
+    }
+
+    fn access_class_for_protected(
+        &self,
+        ctx: &mut CompilerContext<'_>,
+        sym: SymId,
+        expr: TreeId,
     ) -> Option<SymId> {
-        let state = self
-            .class_stack
-            .iter_mut()
-            .rev()
-            .find(|s| s.class_sym == owner_cls)?;
-        if let Some(&existing) = state.access_methods.get(&(target_sym, is_super_call)) {
+        let sym_owner = ctx.syms[sym].owner?;
+        let mut c = self.current_class_sym(ctx);
+        if !ctx.syms[sym].is_static()
+            && let TreeKind::Select { selected, .. } = ctx.trees[expr].kind
+            && let Some(sel_ty) = ctx.trees[selected].ty
+            && let Some(qual_cls) = ctx.types[sel_ty].tsym
+        {
+            while !types::is_subclass(ctx, qual_cls, c) {
+                c = Self::enclosing_class_of(ctx, c)?;
+            }
+            return Some(c);
+        }
+        while !types::is_subclass(ctx, c, sym_owner) {
+            c = Self::enclosing_class_of(ctx, c)?;
+        }
+        Some(c)
+    }
+
+    fn enclosing_class_of(ctx: &CompilerContext<'_>, sym: SymId) -> Option<SymId> {
+        let mut cur = ctx.syms[sym].owner;
+        while let Some(s) = cur {
+            if matches!(ctx.syms[s].detail, SymKind::Class(_)) {
+                return Some(s);
+            }
+            cur = ctx.syms[s].owner;
+        }
+        None
+    }
+
+    /// Detect if `expr` (an `Ident` or `Select`, possibly parenthesized) requires an `access$NNN`
+    /// bridge method (`Outer.super.<member>` or cross-package `protected` member).
+    /// Returns `(acc_owner, target_sym, ref_super, base_opt)`.
+    fn check_member_access(
+        &mut self,
+        ctx: &mut CompilerContext<'_>,
+        expr: TreeId,
+        acode_even: i32,
+    ) -> Option<(SymId, SymId, bool, Option<TreeId>)> {
+        let inner = tree_info::skip_parens(&ctx.trees, expr);
+        let pos = ctx.trees[inner].pos;
+        match ctx.trees[inner].kind {
+            TreeKind::Select {
+                selected,
+                sym: Some(target_sym),
+                ..
+            } => {
+                if !matches!(ctx.syms[target_sym].kind, Kind::Var | Kind::Mth) {
+                    return None;
+                }
+                let target_owner = ctx.syms[target_sym].owner?;
+                if !matches!(ctx.syms[target_owner].detail, SymKind::Class(_)) {
+                    return None;
+                }
+                if acode_even == 0
+                    && ctx.syms[target_sym].kind == Kind::Var
+                    && let SymKind::Var(ref vd) = ctx.syms[target_sym].detail
+                    && vd.const_value.is_some()
+                {
+                    return None;
+                }
+                // Qualified `Outer.super.<member>`
+                if let TreeKind::Select {
+                    selected: qual_cls,
+                    name: sup_name,
+                    ..
+                } = ctx.trees[selected].kind
+                    && sup_name == ctx.names._super
+                    && let Some(outer_cls) = tree_info::symbol(&ctx.trees, qual_cls)
+                    && self.class_stack.iter().any(|s| s.class_sym == outer_cls)
+                {
+                    let base = self.make_outer_this(ctx, pos, outer_cls);
+                    return Some((outer_cls, target_sym, true, Some(base)));
+                }
+                // Cross-package `protected` member via `Select`
+                if self.needs_protected_access(ctx, target_sym, inner) {
+                    let acc_owner = self.access_class_for_protected(ctx, target_sym, inner)?;
+                    if self.class_stack.iter().any(|s| s.class_sym == acc_owner) {
+                        let base = self.translate(ctx, selected, None);
+                        return Some((acc_owner, target_sym, false, Some(base)));
+                    }
+                }
+                None
+            }
+            TreeKind::Ident {
+                sym: Some(target_sym),
+                ..
+            } => {
+                if !matches!(ctx.syms[target_sym].kind, Kind::Var | Kind::Mth) {
+                    return None;
+                }
+                let target_owner = ctx.syms[target_sym].owner?;
+                if !matches!(ctx.syms[target_owner].detail, SymKind::Class(_)) {
+                    return None;
+                }
+                if acode_even == 0
+                    && ctx.syms[target_sym].kind == Kind::Var
+                    && let SymKind::Var(ref vd) = ctx.syms[target_sym].detail
+                    && vd.const_value.is_some()
+                {
+                    return None;
+                }
+                if self.needs_protected_access(ctx, target_sym, inner) {
+                    let acc_owner = self.access_class_for_protected(ctx, target_sym, inner)?;
+                    if self.class_stack.iter().any(|s| s.class_sym == acc_owner) {
+                        return Some((acc_owner, target_sym, false, None));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn make_access_method(
+        &mut self,
+        ctx: &mut CompilerContext<'_>,
+        acc_owner: SymId,
+        target_sym: SymId,
+        acode_even: i32,
+        ref_super: bool,
+    ) -> Option<SymId> {
+        let acode = acode_even + if ref_super { 1 } else { 0 };
+        let same_owner = ctx.syms[target_sym].owner == Some(acc_owner);
+        if same_owner
+            && let Some(&existing) = self.access_cache.get(&(target_sym, acc_owner, acode))
+        {
             return Some(existing);
         }
-        let idx = state.access_counter;
-        state.access_counter += 1;
-        let aname = ctx.names.from_str(&format!("access${idx:03}"));
+
+        let mpos = self
+            .class_stack
+            .iter()
+            .rev()
+            .find(|s| s.class_sym == acc_owner)?
+            .class_pos;
+
+        let anum = self.access_counter;
+        self.access_counter += 1;
+        let aname = ctx.names.from_str(&format!("access${anum}{acode:02}"));
 
         let target_erased = types::erasure(ctx, ctx.syms[target_sym].ty);
         let is_static = ctx.syms[target_sym].is_static();
-        let owner_ty = types::erasure(ctx, ctx.syms[owner_cls].ty);
+        let owner_ty = types::erasure(ctx, ctx.syms[acc_owner].ty);
 
-        let mut arg_types = Vec::new();
-        if !is_static {
-            arg_types.push(owner_ty);
+        let mut arg_types: Vec<TypeId> = Vec::new();
+        let mut thrown: Vec<TypeId> = Vec::new();
+        let mut assign_op_info: Option<(AssignOp, SymId)> = None;
+        let ret_ty: TypeId;
+
+        match ctx.syms[target_sym].kind {
+            Kind::Var => {
+                if acode_even >= 12 {
+                    let (asg_op, rhs_ty, op_sym) =
+                        Self::binary_access_rhs_and_op(ctx, mpos, acode_even)?;
+                    arg_types.push(rhs_ty);
+                    assign_op_info = Some((asg_op, op_sym));
+                } else if acode_even == 2 {
+                    arg_types.push(target_erased);
+                }
+                ret_ty = target_erased;
+            }
+            Kind::Mth => {
+                arg_types.extend_from_slice(&types::param_types(ctx, target_erased));
+                ret_ty = types::return_type(ctx, target_erased);
+                thrown = types::thrown_types(ctx, ctx.syms[target_sym].ty);
+            }
+            _ => return None,
         }
-        let orig_params = types::param_types(ctx, target_erased);
-        arg_types.extend_from_slice(&orig_params);
-        let ret_ty = types::return_type(ctx, target_erased);
+
+        if !is_static {
+            arg_types.insert(0, owner_ty);
+        }
 
         let mtype = ctx.types.alloc_method(
             arg_types.clone(),
             ret_ty,
-            Vec::new(),
+            thrown.clone(),
             ctx.symtab.method_class,
         );
-        let mflags = flags::STATIC | flags::SYNTHETIC;
+        let mflags = flags::STATIC
+            | flags::SYNTHETIC
+            | if ctx.syms[acc_owner].is_interface() {
+                flags::PUBLIC
+            } else {
+                0
+            };
         let msym = ctx.syms.alloc(SymData {
             kind: Kind::Mth,
             flags: mflags,
             name: aname,
-            owner: Some(owner_cls),
+            owner: Some(acc_owner),
             ty: mtype,
             erasure_field: Some(mtype),
             completer: Completer::None,
@@ -1461,13 +1839,13 @@ impl Lower {
             detail: SymKind::Method(MethodSymData::default()),
         });
 
-        let mut param_syms = Vec::new();
-        let mut param_trees = Vec::new();
+        let mut param_syms = Vec::with_capacity(arg_types.len());
+        let mut param_trees = Vec::with_capacity(arg_types.len());
         for (i, &aty) in arg_types.iter().enumerate() {
-            let pname = ctx.names.from_str(&format!("x${i}"));
+            let pname = ctx.names.from_str(&format!("x{i}"));
             let psym = ctx.syms.alloc(SymData {
                 kind: Kind::Var,
-                flags: flags::PARAMETER | flags::SYNTHETIC,
+                flags: flags::PARAMETER,
                 name: pname,
                 owner: Some(msym),
                 ty: aty,
@@ -1475,63 +1853,156 @@ impl Lower {
                 completer: Completer::None,
                 metadata: Default::default(),
                 detail: SymKind::Var(VarSymData {
-                    pos,
+                    pos: mpos,
                     is_param: true,
                     ..Default::default()
                 }),
             });
             param_syms.push(psym);
-            param_trees.push(Self::make_var_decl(ctx, pos, psym, None));
+            param_trees.push(Self::make_var_decl(ctx, mpos, psym, None));
         }
         if let SymKind::Method(ref mut m) = ctx.syms[msym].detail {
             m.params = param_syms.clone();
         }
 
-        let (receiver, call_args): (TreeId, Vec<TreeId>) = if is_static {
-            (
-                Self::make_type_tree(ctx, pos, owner_ty),
-                param_syms
-                    .iter()
-                    .map(|&p| Self::make_ident(ctx, pos, p))
-                    .collect(),
-            )
+        let (ref_tree, extra_arg_idents): (TreeId, Vec<TreeId>) = if is_static {
+            let site_ty = if acode % 2 != 0 {
+                let raw_super = types::supertype(ctx, ctx.syms[acc_owner].ty);
+                types::erasure(ctx, raw_super)
+            } else {
+                owner_ty
+            };
+            let site_tree = Self::make_type_tree(ctx, mpos, site_ty);
+            let ref_sel = ctx.trees.alloc(TreeNode {
+                pos: mpos,
+                end_pos: mpos,
+                ty: Some(target_erased),
+                kind: TreeKind::Select {
+                    selected: site_tree,
+                    name: ctx.syms[target_sym].name,
+                    sym: Some(target_sym),
+                },
+            });
+            let rest = param_syms
+                .iter()
+                .map(|&p| Self::make_ident(ctx, mpos, p))
+                .collect();
+            (ref_sel, rest)
         } else {
-            let recv = Self::make_ident(ctx, pos, param_syms[0]);
+            let site = Self::make_ident(ctx, mpos, param_syms[0]);
+            if acode % 2 != 0 {
+                let raw_super = types::supertype(ctx, ctx.syms[acc_owner].ty);
+                let super_ty = types::erasure(ctx, raw_super);
+                ctx.trees[site].ty = Some(super_ty);
+            }
+            let ref_sel = ctx.trees.alloc(TreeNode {
+                pos: mpos,
+                end_pos: mpos,
+                ty: Some(target_erased),
+                kind: TreeKind::Select {
+                    selected: site,
+                    name: ctx.syms[target_sym].name,
+                    sym: Some(target_sym),
+                },
+            });
             let rest = param_syms[1..]
                 .iter()
-                .map(|&p| Self::make_ident(ctx, pos, p))
+                .map(|&p| Self::make_ident(ctx, mpos, p))
                 .collect();
-            (recv, rest)
+            (ref_sel, rest)
         };
 
-        let call = Self::make_call(ctx, pos, receiver, target_sym, call_args);
-        let stat = if ctx.types[ret_ty].tag == TypeTag::Void {
-            ctx.trees.alloc(TreeNode::new(pos, TreeKind::Exec { expr: call }))
+        let stat = if ctx.syms[target_sym].kind == Kind::Var {
+            let expr = match acode_even {
+                0 => ref_tree,
+                2 => ctx.trees.alloc(TreeNode {
+                    pos: mpos,
+                    end_pos: mpos,
+                    ty: Some(ret_ty),
+                    kind: TreeKind::Assign {
+                        lhs: ref_tree,
+                        rhs: extra_arg_idents[0],
+                    },
+                }),
+                4 | 6 | 8 | 10 => {
+                    let uop = match acode_even {
+                        4 => UnaryOp::PreInc,
+                        6 => UnaryOp::PreDec,
+                        8 => UnaryOp::PostInc,
+                        _ => UnaryOp::PostDec,
+                    };
+                    let u = Self::make_unary(ctx, mpos, uop, ref_tree);
+                    ctx.trees[u].ty = Some(ret_ty);
+                    u
+                }
+                _ => {
+                    let (asg_op, op_sym) = assign_op_info?;
+                    ctx.trees.alloc(TreeNode {
+                        pos: mpos,
+                        end_pos: mpos,
+                        ty: Some(ret_ty),
+                        kind: TreeKind::AssignOp {
+                            op: asg_op,
+                            lhs: ref_tree,
+                            rhs: extra_arg_idents[0],
+                            operator: Some(op_sym),
+                        },
+                    })
+                }
+            };
+            ctx.trees.alloc(TreeNode::new(
+                mpos,
+                TreeKind::Return { expr: Some(expr) },
+            ))
         } else {
-            ctx.trees
-                .alloc(TreeNode::new(pos, TreeKind::Return { expr: Some(call) }))
+            let call = ctx.trees.alloc(TreeNode {
+                pos: mpos,
+                end_pos: mpos,
+                ty: Some(ret_ty),
+                kind: TreeKind::Apply {
+                    typeargs: Vec::new(),
+                    meth: ref_tree,
+                    args: extra_arg_idents,
+                    varargs_element: None,
+                    poly_kind: PolyKind::Standalone,
+                },
+            });
+            if ctx.types[ret_ty].tag == TypeTag::Void {
+                ctx.trees
+                    .alloc(TreeNode::new(mpos, TreeKind::Exec { expr: call }))
+            } else {
+                ctx.trees.alloc(TreeNode::new(
+                    mpos,
+                    TreeKind::Return { expr: Some(call) },
+                ))
+            }
         };
+
         let body = ctx.trees.alloc(TreeNode {
-            pos,
-            end_pos: pos,
+            pos: mpos,
+            end_pos: mpos,
             ty: None,
             kind: TreeKind::Block {
                 flags: 0,
                 stats: vec![stat],
-                endpos: pos,
+                endpos: mpos,
             },
         });
         let mmods = ctx.trees.alloc(TreeNode::new(
-            pos,
+            mpos,
             TreeKind::Modifiers {
                 flags: mflags,
                 annotations: Vec::new(),
             },
         ));
-        let restype = Self::make_type_tree(ctx, pos, ret_ty);
+        let restype = Self::make_type_tree(ctx, mpos, ret_ty);
+        let thrown_trees: Vec<TreeId> = thrown
+            .iter()
+            .map(|&t| Self::make_type_tree(ctx, mpos, t))
+            .collect();
         let mdecl = ctx.trees.alloc(TreeNode {
-            pos,
-            end_pos: pos,
+            pos: mpos,
+            end_pos: mpos,
             ty: Some(mtype),
             kind: TreeKind::MethodDecl {
                 mods: mmods,
@@ -1540,13 +2011,13 @@ impl Lower {
                 typarams: Vec::new(),
                 recvparam: None,
                 params: param_trees,
-                thrown: Vec::new(),
+                thrown: thrown_trees,
                 body: Some(body),
                 default_value: None,
                 sym: Some(msym),
             },
         });
-        if let SymKind::Class(ref cdata) = ctx.syms[owner_cls].detail
+        if let SymKind::Class(ref cdata) = ctx.syms[acc_owner].detail
             && let Some(sc) = cdata.members_field
         {
             ctx.scopes.enter(sc, aname, msym);
@@ -1555,10 +2026,41 @@ impl Lower {
             .class_stack
             .iter_mut()
             .rev()
-            .find(|s| s.class_sym == owner_cls)?;
-        state.access_methods.insert((target_sym, is_super_call), msym);
-        state.added_defs.push(mdecl);
+            .find(|s| s.class_sym == acc_owner)?;
+        state.has_access_methods = true;
+        // Prepend each `accessDef` to `cdef.defs` (matching `Lower.makeAccessible` `prepend`),
+        // so `Gen` visits accessors in reverse allocation order while `ClassWriter` emits methods
+        // in `members_field` (ascending allocation) order.
+        state.prepended_defs.insert(0, mdecl);
+        if same_owner {
+            self.access_cache.insert((target_sym, acc_owner, acode), msym);
+        }
         Some(msym)
+    }
+
+    fn build_access_call(
+        &mut self,
+        ctx: &mut CompilerContext<'_>,
+        pos: Pos,
+        acc_owner: SymId,
+        target_sym: SymId,
+        mut base: Option<TreeId>,
+        accessor: SymId,
+        extra_args: Vec<TreeId>,
+    ) -> TreeId {
+        let mut call_args = Vec::with_capacity(extra_args.len() + 1);
+        if !ctx.syms[target_sym].is_static() {
+            let b = base
+                .take()
+                .unwrap_or_else(|| self.make_outer_this(ctx, pos, acc_owner));
+            call_args.push(b);
+        }
+        call_args.extend(extra_args);
+        let receiver = base.unwrap_or_else(|| {
+            let owner_ty = types::erasure(ctx, ctx.syms[acc_owner].ty);
+            Self::make_type_tree(ctx, pos, owner_ty)
+        });
+        Self::make_call(ctx, pos, receiver, accessor, call_args)
     }
 
     // ========================================================================
@@ -2129,19 +2631,22 @@ impl Lower {
 
             let is_generated = (ctx.syms[msym].flags & flags::GENERATED_MEMBER) != 0;
 
-            // Compact record constructor: append `this.c = c;` for every component.
+            // Compact record constructor: append `this.c = c;` for every component at the
+            // constructor's position, and ensure the synthetic `super()` call uses the body's `{` pos.
             if name == ctx.names.init
                 && (ctx.syms[msym].flags & flags::COMPACT_RECORD_CONSTRUCTOR) != 0
                 && let Some(b) = body
             {
+                let mpos = ctx.trees[def].pos;
+                let bpos = ctx.trees[b].pos;
                 let mut assigns = Vec::new();
                 for ((_, fsym), &ptree) in comp_fields.iter().zip(params.iter()) {
                     if let TreeKind::VarDecl { sym: Some(psym), .. } = ctx.trees[ptree].kind {
                         let fty = types::erasure(ctx, ctx.syms[*fsym].ty);
-                        let this_expr = Self::make_this(ctx, pos, csym);
+                        let this_expr = Self::make_this(ctx, mpos, csym);
                         let lhs = ctx.trees.alloc(TreeNode {
-                            pos,
-                            end_pos: pos,
+                            pos: mpos,
+                            end_pos: mpos,
                             ty: Some(fty),
                             kind: TreeKind::Select {
                                 selected: this_expr,
@@ -2149,14 +2654,31 @@ impl Lower {
                                 sym: Some(*fsym),
                             },
                         });
-                        let rhs = Self::make_ident(ctx, pos, psym);
+                        let rhs = Self::make_ident(ctx, mpos, psym);
                         let asg = ctx.trees.alloc(TreeNode {
-                            pos,
-                            end_pos: pos,
+                            pos: mpos,
+                            end_pos: mpos,
                             ty: Some(fty),
                             kind: TreeKind::Assign { lhs, rhs },
                         });
-                        assigns.push(ctx.trees.alloc(TreeNode::new(pos, TreeKind::Exec { expr: asg })));
+                        assigns.push(
+                            ctx.trees
+                                .alloc(TreeNode::new(mpos, TreeKind::Exec { expr: asg })),
+                        );
+                    }
+                }
+                let first_stmt = match ctx.trees[b].kind {
+                    TreeKind::Block { ref stats, .. } => stats.first().copied(),
+                    _ => None,
+                };
+                if let Some(first_stmt) = first_stmt
+                    && let TreeKind::Exec { expr: call } = ctx.trees[first_stmt].kind
+                    && tree_info::is_super_call(&ctx.trees, first_stmt, &ctx.names)
+                {
+                    ctx.trees[first_stmt].pos = bpos;
+                    ctx.trees[call].pos = bpos;
+                    if let TreeKind::Apply { meth, .. } = ctx.trees[call].kind {
+                        ctx.trees[meth].pos = bpos;
                     }
                 }
                 if let TreeKind::Block {
@@ -2453,6 +2975,94 @@ impl Lower {
     }
 
     // ========================================================================
+    // Synthetic empty class creation (`Lower.makeEmptyClass`)
+    // ========================================================================
+
+    fn make_empty_class(
+        &mut self,
+        ctx: &mut CompilerContext<'_>,
+        cflags: u64,
+        owner: SymId,
+        pos: Pos,
+    ) -> (SymId, TreeId) {
+        let host = self.outermost_class.unwrap_or(owner);
+        let sym = ctx.syms.alloc(SymData {
+            kind: Kind::Typ,
+            flags: cflags,
+            name: ctx.names.empty,
+            owner: Some(owner),
+            ty: ctx.symtab.no_type,
+            erasure_field: None,
+            completer: Completer::None,
+            metadata: Default::default(),
+            detail: SymKind::Class(ClassSymData {
+                members_field: None,
+                fullname: ctx.names.empty,
+                flatname: ctx.names.empty,
+                sourcefile: match &ctx.syms[owner].detail {
+                    SymKind::Class(c) => c.sourcefile.clone(),
+                    _ => None,
+                },
+                is_binary: false,
+                trans_local: None,
+                record_components: Vec::new(),
+                permitted: Vec::new(),
+                nest_host: Some(host),
+                nest_members: Vec::new(),
+                enclosing_method: None,
+                annotation_type_metadata: None,
+            }),
+        });
+        let flat = check::local_class_name(ctx, sym);
+        if let SymKind::Class(ref mut c) = ctx.syms[sym].detail {
+            c.flatname = flat;
+            c.fullname = flat;
+        }
+        ctx.compiled.insert(flat, sym);
+
+        let ty = ctx.types.alloc_class(ctx.symtab.no_type, Vec::new(), sym);
+        if let TypeKind::Class(ref mut ct) = ctx.types[ty].kind {
+            ct.supertype_field = Some(ctx.symtab.object_type);
+        }
+        ctx.syms[sym].ty = ty;
+        ctx.syms[sym].erasure_field = Some(ty);
+        let sc = ctx.scopes.create_writeable(sym, None);
+        if let SymKind::Class(ref mut c) = ctx.syms[sym].detail {
+            c.members_field = Some(sc);
+        }
+        // Match `Lower.makeEmptyClass`: enter synthetic class into `owner.members()`.
+        if let SymKind::Class(ref oc) = ctx.syms[owner].detail
+            && let Some(osc) = oc.members_field
+        {
+            ctx.scopes.enter(osc, ctx.names.empty, sym);
+        }
+
+        let mods = ctx.trees.alloc(TreeNode::new(
+            pos,
+            TreeKind::Modifiers {
+                flags: cflags,
+                annotations: Vec::new(),
+            },
+        ));
+        let cdecl = ctx.trees.alloc(TreeNode {
+            pos,
+            end_pos: pos,
+            ty: Some(ty),
+            kind: TreeKind::ClassDecl {
+                mods,
+                name: ctx.names.empty,
+                typarams: Vec::new(),
+                extending: None,
+                implementing: Vec::new(),
+                permitting: Vec::new(),
+                defs: Vec::new(),
+                sym: Some(sym),
+            },
+        });
+        (sym, cdecl)
+    }
+
+    // ========================================================================
     // `$assertionsDisabled` synthesis (`Lower.assertFlagTest`)
     // ========================================================================
 
@@ -2461,12 +3071,40 @@ impl Lower {
         ctx: &mut CompilerContext<'_>,
         pos: Pos,
     ) -> SymId {
-        if let Some(existing) = self.class_stack.last().and_then(|s| s.assertions_disabled) {
+        let csym = self.current_class_sym(ctx);
+        let is_iface = ctx.syms[csym].is_interface();
+        if !is_iface
+            && let Some(existing) = self.class_stack.last().and_then(|s| s.assertions_disabled)
+        {
             return existing;
         }
-        let csym = self.current_class_sym(ctx);
+        if is_iface
+            && let Some((_, _, Some(existing))) = self.assertions_disabled_class
+        {
+            return existing;
+        }
+
         let toplevel_cls = self.outermost_class.unwrap_or(csym);
         let toplevel_ty = types::erasure(ctx, ctx.syms[toplevel_cls].ty);
+        let current_class_pos = self.class_stack.last().map_or(pos, |s| s.class_pos);
+
+        let (container, container_pos, ad_cls_tree) = if !is_iface {
+            (csym, current_class_pos, None)
+        } else {
+            let (ad_sym, ad_tree) = if let Some((s, t, _)) = self.assertions_disabled_class {
+                (s, t)
+            } else {
+                let (s, t) = self.make_empty_class(
+                    ctx,
+                    flags::STATIC | flags::SYNTHETIC,
+                    toplevel_cls,
+                    pos,
+                );
+                self.assertions_disabled_class = Some((s, t, None));
+                (s, t)
+            };
+            (ad_sym, ctx.trees[ad_tree].pos, Some(ad_tree))
+        };
 
         let fname = ctx.names.from_str("$assertionsDisabled");
         let fflags = flags::STATIC | flags::FINAL | flags::SYNTHETIC;
@@ -2474,27 +3112,27 @@ impl Lower {
             kind: Kind::Var,
             flags: fflags,
             name: fname,
-            owner: Some(csym),
+            owner: Some(container),
             ty: ctx.symtab.boolean_type,
             erasure_field: Some(ctx.symtab.boolean_type),
             completer: Completer::None,
             metadata: Default::default(),
             detail: SymKind::Var(VarSymData {
-                pos,
+                pos: container_pos,
                 ..Default::default()
             }),
         });
-        if let SymKind::Class(ref cdata) = ctx.syms[csym].detail
+        if let SymKind::Class(ref cdata) = ctx.syms[container].detail
             && let Some(sc) = cdata.members_field
         {
             ctx.scopes.enter(sc, fname, fsym);
         }
 
-        // `!TopLevel.class.desiredAssertionStatus()`
-        let top_tree = Self::make_type_tree(ctx, pos, toplevel_ty);
+        // `!TopLevel.class.desiredAssertionStatus()` at `container_pos` (`make_at(containerDef.pos())`).
+        let top_tree = Self::make_type_tree(ctx, container_pos, toplevel_ty);
         let cls_lit = ctx.trees.alloc(TreeNode {
-            pos,
-            end_pos: pos,
+            pos: container_pos,
+            end_pos: container_pos,
             ty: Some(ctx.symtab.class_type),
             kind: TreeKind::Select {
                 selected: top_tree,
@@ -2510,13 +3148,62 @@ impl Lower {
             ctx.symtab.boolean_type,
             false,
         );
-        let das_call = Self::make_call(ctx, pos, cls_lit, das_sym, Vec::new());
-        let not_das = Self::make_unary(ctx, pos, UnaryOp::Not, das_call);
-        let fdecl = Self::make_var_decl(ctx, pos, fsym, Some(not_das));
+        let das_call = Self::make_call(ctx, container_pos, cls_lit, das_sym, Vec::new());
+        let not_das = Self::make_unary(ctx, container_pos, UnaryOp::Not, das_call);
+        let fdecl = Self::make_var_decl(ctx, container_pos, fsym, Some(not_das));
 
-        if let Some(state) = self.class_stack.last_mut() {
+        if let Some(ad_tree) = ad_cls_tree {
+            if let TreeKind::ClassDecl {
+                defs: ref mut ds, ..
+            } = ctx.trees[ad_tree].kind
+            {
+                ds.insert(0, fdecl);
+            }
+            if let Some((_, _, ref mut slot)) = self.assertions_disabled_class {
+                *slot = Some(fsym);
+            }
+            // Match `Lower.assertFlagTest` for interfaces: prepend
+            // `static { if (Container.$assertionsDisabled) ; }` at `currentClassDef.pos()`.
+            let container_ty = ctx.syms[container].ty;
+            let container_type_tree = Self::make_type_tree(ctx, current_class_pos, container_ty);
+            let qual_field = ctx.trees.alloc(TreeNode {
+                pos: current_class_pos,
+                end_pos: current_class_pos,
+                ty: Some(ctx.symtab.boolean_type),
+                kind: TreeKind::Select {
+                    selected: container_type_tree,
+                    name: fname,
+                    sym: Some(fsym),
+                },
+            });
+            let skip = ctx
+                .trees
+                .alloc(TreeNode::new(current_class_pos, TreeKind::Skip));
+            let dummy_if = ctx.trees.alloc(TreeNode::new(
+                current_class_pos,
+                TreeKind::If {
+                    cond: qual_field,
+                    thenpart: skip,
+                    elsepart: None,
+                },
+            ));
+            let clinit_blk = ctx.trees.alloc(TreeNode {
+                pos: current_class_pos,
+                end_pos: current_class_pos,
+                ty: None,
+                kind: TreeKind::Block {
+                    flags: flags::STATIC,
+                    stats: vec![dummy_if],
+                    endpos: current_class_pos,
+                },
+            });
+            if let Some(state) = self.class_stack.last_mut() {
+                state.assertions_disabled = Some(fsym);
+                state.prepended_defs.insert(0, clinit_blk);
+            }
+        } else if let Some(state) = self.class_stack.last_mut() {
             state.assertions_disabled = Some(fsym);
-            state.added_defs.push(fdecl);
+            state.prepended_defs.insert(0, fdecl);
         }
         fsym
     }
@@ -2546,6 +3233,24 @@ impl Lower {
         let int_ty = ctx.symtab.int_type;
         let byte_ty = ctx.symtab.byte_type;
         let bool_ty = ctx.symtab.boolean_type;
+
+        // `Lower.visitStringSwitch`: empty switch statement is lowered to a null check on selector.
+        if cases.is_empty() {
+            let nullchk_op = operators::resolve_unary(ctx, pos, UnaryOp::NullChk, str_ty);
+            let nullchk = ctx.trees.alloc(TreeNode {
+                pos,
+                end_pos: pos,
+                ty: Some(str_ty),
+                kind: TreeKind::Unary {
+                    op: UnaryOp::NullChk,
+                    arg: selector,
+                    operator: Some(nullchk_op),
+                },
+            });
+            return ctx
+                .trees
+                .alloc(TreeNode::new(pos, TreeKind::Exec { expr: nullchk }));
+        }
 
         let s_name = self.fresh_name(ctx, "s");
         let s_sym = self.make_local_var(ctx, pos, s_name, str_ty, 0);
@@ -2673,7 +3378,9 @@ impl Lower {
         let mut first_cases: Vec<TreeId> = Vec::with_capacity(hash_buckets.len());
         for (h, entries) in hash_buckets {
             let mut else_chain: Option<TreeId> = None;
-            for (lit_str, cidx) in entries.into_iter().rev() {
+            // Match `Lower.visitStringSwitch`: wrapping `elsepart = make.If(..., elsepart)` in
+            // forward insertion order tests the last colliding string first.
+            for (lit_str, cidx) in entries {
                 let s_id2 = Self::make_ident(ctx, pos, s_sym);
                 let lit_arg = Self::make_string_lit(ctx, pos, lit_str);
                 let eq_call = Self::make_call(ctx, pos, s_id2, eq_sym, vec![lit_arg]);
@@ -2801,68 +3508,8 @@ impl Lower {
             .outermost_class
             .unwrap_or_else(|| self.current_class_sym(ctx));
         if self.switch_map_class.is_none() {
-            let host_flat = ctx.names.as_str(types::flat_name(ctx, host)).to_owned();
-            let sm_flat = ctx.names.from_str(&format!("{host_flat}$1"));
-            let sm_sym = ctx.syms.alloc(SymData {
-                kind: Kind::Typ,
-                // Matches `Lower.makeEmptyClass(STATIC | SYNTHETIC, owner)`.
-                flags: flags::STATIC | flags::SYNTHETIC,
-                name: ctx.names.empty,
-                owner: Some(host),
-                ty: ctx.symtab.no_type,
-                erasure_field: None,
-                completer: Completer::None,
-                metadata: Default::default(),
-                detail: SymKind::Class(ClassSymData {
-                    members_field: None,
-                    fullname: sm_flat,
-                    flatname: sm_flat,
-                    sourcefile: match &ctx.syms[host].detail {
-                        SymKind::Class(c) => c.sourcefile.clone(),
-                        _ => None,
-                    },
-                    is_binary: false,
-                    trans_local: None,
-                    record_components: Vec::new(),
-                    permitted: Vec::new(),
-                    nest_host: Some(host),
-                    nest_members: Vec::new(),
-                    enclosing_method: None,
-                    annotation_type_metadata: None,
-                }),
-            });
-            let sm_ty = ctx.types.alloc_class(ctx.symtab.no_type, Vec::new(), sm_sym);
-            if let TypeKind::Class(ref mut ct) = ctx.types[sm_ty].kind {
-                ct.supertype_field = Some(ctx.symtab.object_type);
-            }
-            ctx.syms[sm_sym].ty = sm_ty;
-            ctx.syms[sm_sym].erasure_field = Some(sm_ty);
-            let sc = ctx.scopes.create_writeable(sm_sym, None);
-            if let SymKind::Class(ref mut c) = ctx.syms[sm_sym].detail {
-                c.members_field = Some(sc);
-            }
-            let mods = ctx.trees.alloc(TreeNode::new(
-                pos,
-                TreeKind::Modifiers {
-                    flags: flags::STATIC | flags::SYNTHETIC,
-                    annotations: Vec::new(),
-                },
-            ));
-            let cdecl = ctx.trees.alloc(TreeNode {
-                pos,
-                end_pos: pos,
-                ty: Some(sm_ty),
-                kind: TreeKind::ClassDecl {
-                    mods,
-                    name: ctx.names.empty,
-                    typarams: Vec::new(),
-                    extending: None,
-                    implementing: Vec::new(),
-                    permitting: Vec::new(),
-                    defs: Vec::new(),
-                    sym: Some(sm_sym),
-                },
-            });
+            let (sm_sym, cdecl) =
+                self.make_empty_class(ctx, flags::STATIC | flags::SYNTHETIC, host, pos);
             self.switch_map_class = Some(SwitchMapClass {
                 class_sym: sm_sym,
                 class_tree: cdecl,
@@ -3087,7 +3734,7 @@ impl Lower {
         expr: TreeId,
         body: TreeId,
     ) -> TreeId {
-        let pos = ctx.trees[tree].pos;
+        let pos = Self::start_pos(ctx, expr);
         let orig_expr_ty = ctx.trees[expr].ty.unwrap_or(ctx.symtab.object_type);
         let lowered_expr = self.translate(ctx, expr, None);
         let var_ty = match ctx.trees[var].kind {
@@ -3159,6 +3806,7 @@ impl Lower {
                 },
             });
             let elem_val = self.box_or_unbox(ctx, elem_read, Some(var_ty));
+            ctx.trees[var].pos = pos;
             if let TreeKind::VarDecl {
                 init: ref mut ini, ..
             } = ctx.trees[var].kind
@@ -3199,7 +3847,19 @@ impl Lower {
             // Iterable enhanced-for:
             // `for (Iterator i$ = expr.iterator(); i$.hasNext(); ) { T v = (T) i$.next(); body }`
             let iter_ty = ctx.symtab.iterator_type;
-            let iterable_ty = ctx.symtab.iterable_type;
+            let iterable_ty = types::erasure(ctx, ctx.symtab.iterable_type);
+            // Match `Lower.visitIterableForeachLoop`: coerce `expr` to `Iterable` when its
+            // erased type (e.g., intersection `T extends Number & List<Integer>` -> `Number`)
+            // is not a subtype of `java.lang.Iterable`.
+            let erased_expr_ty = ctx.trees[lowered_expr]
+                .ty
+                .map(|t| types::erasure(ctx, t))
+                .unwrap_or(iterable_ty);
+            let iter_recv = if !types::is_subtype(ctx, erased_expr_ty, iterable_ty) {
+                Self::make_cast(ctx, pos, lowered_expr, iterable_ty)
+            } else {
+                lowered_expr
+            };
             let iterator_sym =
                 Self::lookup_method(ctx, iterable_ty, ctx.names.iterator, &[], iter_ty, false);
             let has_next_sym = Self::lookup_method(
@@ -3219,7 +3879,7 @@ impl Lower {
                 false,
             );
 
-            let it_call = Self::make_call(ctx, pos, lowered_expr, iterator_sym, Vec::new());
+            let it_call = Self::make_call(ctx, pos, iter_recv, iterator_sym, Vec::new());
             let it_name = self.fresh_name(ctx, "i");
             let it_sym = self.make_local_var(ctx, pos, it_name, iter_ty, 0);
             let it_decl = Self::make_var_decl(ctx, pos, it_sym, Some(it_call));
@@ -3232,6 +3892,7 @@ impl Lower {
             let elem_target = types::boxed_type_or_type(ctx, var_ty);
             let cast_next = Self::make_cast(ctx, pos, next_call, elem_target);
             let elem_val = self.box_or_unbox(ctx, cast_next, Some(var_ty));
+            ctx.trees[var].pos = pos;
             if let TreeKind::VarDecl {
                 init: ref mut ini, ..
             } = ctx.trees[var].kind
@@ -3513,18 +4174,132 @@ impl Lower {
     // Boxed compound assignments (`a[i++] += n`) & `++`/`--` with temp saving
     // ========================================================================
 
-    /// Capture unstable subexpressions of an lvalue (receiver of `Select` or array+index of `Indexed`)
-    /// into synthetic locals so the lvalue can be read and written without repeating side effects.
+    /// Check whether an rvalue expression can be reused directly without spilling to a synthetic
+    /// temporary (`Lower.abstractRval`: literals, `this`/`super`, and `final` local variables).
+    fn is_stable_rval(ctx: &CompilerContext<'_>, expr: TreeId) -> bool {
+        let e = tree_info::skip_parens(&ctx.trees, expr);
+        match ctx.trees[e].kind {
+            TreeKind::Literal { .. } => true,
+            TreeKind::Ident { name, sym } => {
+                if name == ctx.names._this || name == ctx.names._super {
+                    return true;
+                }
+                if let Some(s) = sym {
+                    let is_final = (ctx.syms[s].flags & flags::FINAL) != 0;
+                    let is_local = ctx.syms[s]
+                        .owner
+                        .is_some_and(|o| ctx.syms[o].kind == Kind::Mth);
+                    if is_final && is_local {
+                        return true;
+                    }
+                }
+                false
+            }
+            TreeKind::Select { name, .. } => name == ctx.names._this || name == ctx.names._super,
+            _ => false,
+        }
+    }
+
+    /// Abstract an rvalue into a synthetic temp unless `is_stable_rval` holds (`Lower.abstractRval`).
+    /// Returns a factory closure or pair/triple of fresh tree copies; here we return 3 copies so
+    /// post-inc/dec can read old, read for op, and write with distinct `TreeId`s.
+    fn abstract_rval_3(
+        &mut self,
+        ctx: &mut CompilerContext<'_>,
+        rval: TreeId,
+        target_ty: Option<TypeId>,
+        temps: &mut Vec<TreeId>,
+    ) -> (TreeId, TreeId, TreeId) {
+        let inner = tree_info::skip_parens(&ctx.trees, rval);
+        let pos = ctx.trees[inner].pos;
+        if Self::is_stable_rval(ctx, inner) {
+            let t1 = self.translate(ctx, inner, target_ty);
+            let t2 = self.clone_tree(ctx, t1);
+            let t3 = self.clone_tree(ctx, t1);
+            return (t1, t2, t3);
+        }
+        let lowered = self.translate(ctx, inner, target_ty);
+        let ty = target_ty
+            .or(ctx.trees[lowered].ty)
+            .unwrap_or(ctx.symtab.object_type);
+        let tname = self.fresh_name(ctx, "tmp");
+        let tsym = self.make_local_var(ctx, pos, tname, ty, flags::FINAL);
+        temps.push(Self::make_var_decl(ctx, pos, tsym, Some(lowered)));
+        (
+            Self::make_ident(ctx, pos, tsym),
+            Self::make_ident(ctx, pos, tsym),
+            Self::make_ident(ctx, pos, tsym),
+        )
+    }
+
+    /// Deep-clone a simple AST expression tree (for duplicating stabilized lvalues/rvalues).
+    fn clone_tree(&self, ctx: &mut CompilerContext<'_>, tree: TreeId) -> TreeId {
+        let node = ctx.trees[tree].clone();
+        let kind = match node.kind {
+            TreeKind::Select {
+                selected,
+                name,
+                sym,
+            } => {
+                let s = self.clone_tree(ctx, selected);
+                TreeKind::Select {
+                    selected: s,
+                    name,
+                    sym,
+                }
+            }
+            TreeKind::Indexed { indexed, index } => {
+                let a = self.clone_tree(ctx, indexed);
+                let i = self.clone_tree(ctx, index);
+                TreeKind::Indexed {
+                    indexed: a,
+                    index: i,
+                }
+            }
+            TreeKind::TypeCast { clazz, expr } => {
+                let c = self.clone_tree(ctx, clazz);
+                let e = self.clone_tree(ctx, expr);
+                TreeKind::TypeCast { clazz: c, expr: e }
+            }
+            TreeKind::Parens { expr } => {
+                let e = self.clone_tree(ctx, expr);
+                TreeKind::Parens { expr: e }
+            }
+            other => other,
+        };
+        ctx.trees.alloc(TreeNode {
+            pos: node.pos,
+            end_pos: node.end_pos,
+            ty: node.ty,
+            kind,
+        })
+    }
+
+    /// Abstract an untranslated lvalue (`Lower.abstractLval`) into `(read1, read2, write)` copies,
+    /// recording any required synthetic receiver/index temporaries in `temps`.
+    /// Note: `read1`/`read2` preserve any enclosing `TypeCast` (e.g. `(Integer) box.value`),
+    /// while `write` targets the underlying unwrapped lvalue.
     fn stabilize_lvalue(
         &mut self,
         ctx: &mut CompilerContext<'_>,
         lhs: TreeId,
         temps: &mut Vec<TreeId>,
-    ) -> (TreeId, TreeId) {
-        let pos = ctx.trees[lhs].pos;
-        match ctx.trees[lhs].kind.clone() {
-            TreeKind::Ident { sym: Some(s), .. } => {
-                (Self::make_ident(ctx, pos, s), Self::make_ident(ctx, pos, s))
+    ) -> (TreeId, TreeId, TreeId) {
+        let inner = tree_info::skip_parens(&ctx.trees, lhs);
+        let pos = ctx.trees[inner].pos;
+        match ctx.trees[inner].kind.clone() {
+            TreeKind::TypeCast { expr, .. } => {
+                let cast_ty = ctx.trees[inner].ty.unwrap_or(ctx.symtab.object_type);
+                let (r1, r2, w) = self.stabilize_lvalue(ctx, expr, temps);
+                let cr1 = Self::make_cast(ctx, pos, r1, cast_ty);
+                let cr2 = Self::make_cast(ctx, pos, r2, cast_ty);
+                (cr1, cr2, w)
+            }
+            TreeKind::Ident { .. } => {
+                let t1 = self.translate(ctx, inner, None);
+                let t2 = self.clone_tree(ctx, t1);
+                let t3 = self.clone_tree(ctx, t1);
+                (t1, t2, t3)
             }
             TreeKind::Select {
                 selected,
@@ -3533,75 +4308,56 @@ impl Lower {
             } => {
                 let sel_is_type = tree_info::symbol(&ctx.trees, selected)
                     .is_some_and(|s| ctx.syms[s].kind == Kind::Typ);
-                let (sel_read, sel_write) = if sel_is_type {
-                    (selected, selected)
+                let (sel_r1, sel_r2, sel_w) = if sel_is_type {
+                    let s1 = self.translate(ctx, selected, None);
+                    let s2 = self.clone_tree(ctx, s1);
+                    let s3 = self.clone_tree(ctx, s1);
+                    (s1, s2, s3)
                 } else {
-                    let sty = ctx.trees[selected].ty.unwrap_or(ctx.symtab.object_type);
-                    let tname = self.fresh_name(ctx, "recv");
-                    let tsym = self.make_local_var(ctx, pos, tname, sty, 0);
-                    temps.push(Self::make_var_decl(ctx, pos, tsym, Some(selected)));
-                    (Self::make_ident(ctx, pos, tsym), Self::make_ident(ctx, pos, tsym))
+                    self.abstract_rval_3(ctx, selected, None, temps)
                 };
-                let l_ty = ctx.trees[lhs].ty;
-                let r = ctx.trees.alloc(TreeNode {
-                    pos,
-                    end_pos: pos,
-                    ty: l_ty,
-                    kind: TreeKind::Select {
-                        selected: sel_read,
-                        name,
-                        sym,
-                    },
-                });
-                let w = ctx.trees.alloc(TreeNode {
-                    pos,
-                    end_pos: pos,
-                    ty: l_ty,
-                    kind: TreeKind::Select {
-                        selected: sel_write,
-                        name,
-                        sym,
-                    },
-                });
-                (r, w)
+                let l_ty = ctx.trees[inner].ty;
+                let make_sel = |ctx: &mut CompilerContext<'_>, sel: TreeId| {
+                    ctx.trees.alloc(TreeNode {
+                        pos,
+                        end_pos: pos,
+                        ty: l_ty,
+                        kind: TreeKind::Select {
+                            selected: sel,
+                            name,
+                            sym,
+                        },
+                    })
+                };
+                let r1 = make_sel(ctx, sel_r1);
+                let r2 = make_sel(ctx, sel_r2);
+                let w = make_sel(ctx, sel_w);
+                (r1, r2, w)
             }
             TreeKind::Indexed { indexed, index } => {
-                let arr_ty = ctx.trees[indexed].ty.unwrap_or(ctx.symtab.object_type);
-                let aname = self.fresh_name(ctx, "arr");
-                let asym = self.make_local_var(ctx, pos, aname, arr_ty, 0);
-                temps.push(Self::make_var_decl(ctx, pos, asym, Some(indexed)));
-
-                let idx_ty = ctx.trees[index].ty.unwrap_or(ctx.symtab.int_type);
-                let iname = self.fresh_name(ctx, "idx");
-                let isym = self.make_local_var(ctx, pos, iname, idx_ty, 0);
-                temps.push(Self::make_var_decl(ctx, pos, isym, Some(index)));
-
-                let l_ty = ctx.trees[lhs].ty;
-                let a_id_1 = Self::make_ident(ctx, pos, asym);
-                let i_id_1 = Self::make_ident(ctx, pos, isym);
-                let r = ctx.trees.alloc(TreeNode {
-                    pos,
-                    end_pos: pos,
-                    ty: l_ty,
-                    kind: TreeKind::Indexed {
-                        indexed: a_id_1,
-                        index: i_id_1,
-                    },
-                });
-                let a_id_2 = Self::make_ident(ctx, pos, asym);
-                let i_id_2 = Self::make_ident(ctx, pos, isym);
-                let w = ctx.trees.alloc(TreeNode {
-                    pos,
-                    end_pos: pos,
-                    ty: l_ty,
-                    kind: TreeKind::Indexed {
-                        indexed: a_id_2,
-                        index: i_id_2,
-                    },
-                });
-                (r, w)
+                let (a1, a2, a3) = self.abstract_rval_3(ctx, indexed, None, temps);
+                let int_ty = ctx.symtab.int_type;
+                let (i1, i2, i3) = self.abstract_rval_3(ctx, index, Some(int_ty), temps);
+                let l_ty = ctx.trees[inner].ty;
+                let make_idx = |ctx: &mut CompilerContext<'_>, a: TreeId, i: TreeId| {
+                    ctx.trees.alloc(TreeNode {
+                        pos,
+                        end_pos: pos,
+                        ty: l_ty,
+                        kind: TreeKind::Indexed {
+                            indexed: a,
+                            index: i,
+                        },
+                    })
+                };
+                (make_idx(ctx, a1, i1), make_idx(ctx, a2, i2), make_idx(ctx, a3, i3))
             }
-            _ => (lhs, lhs),
+            _ => {
+                let t1 = self.translate(ctx, inner, None);
+                let t2 = self.clone_tree(ctx, t1);
+                let t3 = self.clone_tree(ctx, t1);
+                (t1, t2, t3)
+            }
         }
     }
 
@@ -3615,7 +4371,7 @@ impl Lower {
         lhs_ty: TypeId,
     ) -> TreeId {
         let mut temps = Vec::new();
-        let (lhs_read, lhs_write) = self.stabilize_lvalue(ctx, lhs, &mut temps);
+        let (lhs_read, _, lhs_write) = self.stabilize_lvalue(ctx, lhs, &mut temps);
         let unboxed_ty = types::unboxed_type(ctx, lhs_ty);
         let unboxed_lhs = self.unbox_expr(ctx, lhs_read, unboxed_ty);
         let rhs_ty = ctx.trees[rhs].ty.unwrap_or(unboxed_ty);
@@ -3672,7 +4428,7 @@ impl Lower {
         arg_ty: TypeId,
     ) -> TreeId {
         let mut temps = Vec::new();
-        let (lhs_read, lhs_write) = self.stabilize_lvalue(ctx, arg, &mut temps);
+        let (lhs_old, lhs_read, lhs_write) = self.stabilize_lvalue(ctx, arg, &mut temps);
         let is_post = matches!(op, UnaryOp::PostInc | UnaryOp::PostDec);
         let bin_op = if matches!(op, UnaryOp::PreInc | UnaryOp::PostInc) {
             BinaryOp::Plus
@@ -3682,13 +4438,14 @@ impl Lower {
         let unboxed_ty = types::unboxed_type(ctx, arg_ty);
 
         if is_post {
+            // `Lower.lowerBoxedPostop`: save `tmp2 = lval`, then perform `lval = box(unbox(lval) +/- 1)`
+            // reading `lval` again, and yield `tmp2`.
             let old_name = self.fresh_name(ctx, "old");
-            let old_sym = self.make_local_var(ctx, pos, old_name, arg_ty, 0);
-            temps.push(Self::make_var_decl(ctx, pos, old_sym, Some(lhs_read)));
-            let old_id_1 = Self::make_ident(ctx, pos, old_sym);
-            let unboxed_old = self.unbox_expr(ctx, old_id_1, unboxed_ty);
+            let old_sym = self.make_local_var(ctx, pos, old_name, arg_ty, flags::FINAL);
+            temps.push(Self::make_var_decl(ctx, pos, old_sym, Some(lhs_old)));
+            let unboxed = self.unbox_expr(ctx, lhs_read, unboxed_ty);
             let one = Self::make_int_lit(ctx, pos, 1);
-            let next_val = Self::make_binary(ctx, pos, bin_op, unboxed_old, one);
+            let next_val = Self::make_binary(ctx, pos, bin_op, unboxed, one);
             let narrowed = Self::make_cast(ctx, pos, next_val, unboxed_ty);
             let boxed = self.box_expr(ctx, narrowed, arg_ty);
             let assign = ctx.trees.alloc(TreeNode {
@@ -3806,13 +4563,30 @@ impl Lower {
             return tree;
         };
         let pos = ctx.trees[tree].pos;
+        let class_start_pos = Self::start_pos(ctx, tree);
+
+        // Anonymous enum constant subclasses (`Choice$1`, `Extras$1`) are `final` (not `static`)
+        // in JVMS `InnerClasses`.
+        if ctx.syms[csym].name == ctx.names.empty
+            && (ctx.syms[csym].flags & flags::SYNTHETIC) == 0
+        {
+            let super_ty = types::supertype(ctx, ctx.syms[csym].ty);
+            if ctx.types[super_ty]
+                .tsym
+                .is_some_and(|s| ctx.syms[s].is_enum())
+            {
+                ctx.syms[csym].flags &= !flags::STATIC;
+            }
+        }
 
         self.register_nest_member(ctx, csym, pos);
         let capture = self.prepare_class_capture(ctx, tree, csym);
+        let prev_static_ctx = self.in_static_context;
+        self.in_static_context = false;
 
         // Pre-synthesize enum / record members before translating method bodies.
         if ctx.syms[csym].is_enum() && ctx.syms[csym].name != ctx.names.empty {
-            self.synthesize_enum_members(ctx, pos, csym, &mut defs);
+            self.synthesize_enum_members(ctx, class_start_pos, csym, &mut defs);
         }
         if ctx.syms[csym].is_record() {
             self.synthesize_record_members(ctx, pos, csym, &mut defs);
@@ -3828,26 +4602,66 @@ impl Lower {
 
         self.class_stack.push(ClassLowerState {
             class_sym: csym,
+            class_pos: class_start_pos,
             capture: capture.clone(),
             assertions_disabled: None,
-            access_counter: 0,
-            access_methods: HashMap::new(),
+            has_access_methods: false,
+            prepended_defs: Vec::new(),
             added_defs: Vec::new(),
             ctor_this_param: None,
+            ctor_val_params: HashMap::new(),
             ctors_needing_outer_this: Vec::new(),
         });
+
+        // Pre-analyze captures of direct nested classes before translating this class's members
+        // (including lambda bridge methods appended by `LambdaToMethod` that instantiate `new Inner(...)`),
+        // so `TreeKind::NewClass` always sees `class_captures` for inner classes.
+        for &def in &defs {
+            if let TreeKind::ClassDecl {
+                sym: Some(nsym), ..
+            } = ctx.trees[def].kind
+                && !self.class_captures.contains_key(&nsym)
+            {
+                let _ = self.prepare_class_capture(ctx, def, nsym);
+            }
+        }
 
         let mut kept_defs: Vec<TreeId> = Vec::with_capacity(synth_fields.len() + defs.len());
         kept_defs.extend(synth_fields);
         let mut nested_classes: Vec<TreeId> = Vec::new();
+        let mut lambda_def_slots: Vec<(usize, TreeId)> = Vec::new();
 
         for def in defs {
             if matches!(ctx.trees[def].kind, TreeKind::ClassDecl { .. }) {
                 nested_classes.push(def);
                 continue;
             }
+            if let TreeKind::MethodDecl {
+                sym: Some(msym), ..
+            } = ctx.trees[def].kind
+                && (ctx.syms[msym].flags & flags::LAMBDA_METHOD) != 0
+            {
+                let slot = kept_defs.len();
+                kept_defs.push(def);
+                lambda_def_slots.push((slot, def));
+                continue;
+            }
+            let is_static_member = match ctx.trees[def].kind {
+                TreeKind::VarDecl { sym: Some(s), .. } => ctx.syms[s].is_static(),
+                TreeKind::Block { flags: bflags, .. } => (bflags & flags::STATIC) != 0,
+                _ => false,
+            };
+            self.in_static_context = is_static_member;
             let lowered = self.translate(ctx, def, None);
+            self.in_static_context = false;
             kept_defs.push(lowered);
+        }
+        // `LambdaToMethod` prepends synthetic `lambda$*` methods in reverse source order; lower
+        // them in source order so `access$NNN` numbering matches OpenJDK (`Lower` before `LambdaToMethod`)
+        // while keeping `kept_defs` order intact for `Gen` constant-pool order.
+        for (slot, def) in lambda_def_slots.into_iter().rev() {
+            let lowered = self.translate(ctx, def, None);
+            kept_defs[slot] = lowered;
         }
 
         // javac `translated` order: push this class first, then lower nested classes while
@@ -3858,6 +4672,37 @@ impl Lower {
         }
 
         let state = self.class_stack.pop().unwrap();
+        self.in_static_context = prev_static_ctx;
+
+        // OpenJDK runs `Lower` before `LambdaToMethod`, so `access$NNN` bridges entered in
+        // `members_field` precede `lambda$*` / `$deserializeLambda$` methods in `ClassWriter`.
+        if state.has_access_methods
+            && let SymKind::Class(ref cdata) = ctx.syms[csym].detail
+            && let Some(sc) = cdata.members_field
+        {
+            let deser_name = ctx.names.from_str("$deserializeLambda$");
+            let syms = ctx.scopes.local_symbols(sc);
+            let lambda_syms: Vec<(NameId, SymId)> = syms
+                .into_iter()
+                .filter(|&s| {
+                    ctx.syms[s].kind == Kind::Mth
+                        && ((ctx.syms[s].flags & flags::LAMBDA_METHOD) != 0
+                            || ctx.syms[s].name == deser_name)
+                })
+                .map(|s| (ctx.syms[s].name, s))
+                .collect();
+            for (lname, lsym) in lambda_syms {
+                ctx.scopes.remove(sc, lname, lsym);
+                ctx.scopes.enter(sc, lname, lsym);
+            }
+        }
+        let prepended_count = state.prepended_defs.len();
+        if prepended_count > 0 {
+            let mut new_kept = Vec::with_capacity(prepended_count + kept_defs.len() + state.added_defs.len());
+            new_kept.extend(state.prepended_defs);
+            new_kept.extend(kept_defs);
+            kept_defs = new_kept;
+        }
         kept_defs.extend(state.added_defs);
 
         // Finalize `this$0` field and constructor null-check / assignment (`Lower.shouldEmitOuterThis`).
@@ -3870,7 +4715,10 @@ impl Lower {
                 {
                     ctx.scopes.enter(sc, ctx.syms[tf].name, tf);
                 }
-                kept_defs.insert(val_field_count, Self::make_var_decl(ctx, pos, tf, None));
+                kept_defs.insert(
+                    prepended_count + val_field_count,
+                    Self::make_var_decl(ctx, pos, tf, None),
+                );
             }
             for (body_block, insert_idx, cpos, psym) in state.ctors_needing_outer_this {
                 let id = Self::make_ident(ctx, cpos, psym);
@@ -3970,6 +4818,15 @@ impl Lower {
         let mut cap_params: Vec<(SymId, SymId)> = Vec::new();
 
         if is_ctor && let Some(msym) = sym {
+            // Match `TypeEnter`: anonymous classes extending a class (not implementing an
+            // interface) use `ANONCONSTR` so `ClassWriter` omits `Signature` on `<init>`.
+            if ctx.syms[csym].name == ctx.names.empty {
+                if types::interfaces(ctx, ctx.syms[csym].ty).is_empty() {
+                    ctx.syms[msym].flags |= flags::ANONCONSTR;
+                } else {
+                    ctx.syms[msym].flags &= !flags::ANONCONSTR;
+                }
+            }
             let mut prefix_params: Vec<(SymId, TreeId)> = Vec::new();
             let mut suffix_params: Vec<(SymId, TreeId)> = Vec::new();
 
@@ -4106,14 +4963,51 @@ impl Lower {
             }
         }
 
-        let prev_ctor_this = self.class_stack.last_mut().and_then(|s| {
-            let prev = s.ctor_this_param;
-            s.ctor_this_param = this_param.map(|(_, psym)| psym);
-            prev
-        });
+        let mut cap_val_map: HashMap<SymId, SymId> = HashMap::new();
+        if is_ctor {
+            for (&(orig_local, _), &(_, psym)) in
+                capture.captured_fields.iter().zip(cap_params.iter())
+            {
+                cap_val_map.insert(orig_local, psym);
+            }
+        }
+
+        let mut lambda_outer_this_param: Option<SymId> = None;
+        if !is_ctor
+            && let Some(msym) = sym
+            && (ctx.syms[msym].flags & (flags::STATIC | flags::LAMBDA_METHOD))
+                == (flags::STATIC | flags::LAMBDA_METHOD)
+            && let Some(encl_cls) = capture.encl_class
+            && let Some(&first_pt) = params.first()
+            && let TreeKind::VarDecl {
+                sym: Some(psym), ..
+            } = ctx.trees[first_pt].kind
+            && ctx.names.as_str(ctx.syms[psym].name) == "this$0"
+        {
+            let p_erased = types::erasure(ctx, ctx.syms[psym].ty);
+            let e_erased = types::erasure(ctx, ctx.syms[encl_cls].ty);
+            if types::is_same_type(ctx, p_erased, e_erased) {
+                lambda_outer_this_param = Some(psym);
+            }
+        }
+
+        let (prev_ctor_this, prev_ctor_vals) = self
+            .class_stack
+            .last_mut()
+            .map(|s| {
+                let prev_this = s.ctor_this_param;
+                let prev_vals = std::mem::replace(&mut s.ctor_val_params, cap_val_map);
+                s.ctor_this_param = this_param.map(|(_, psym)| psym).or(lambda_outer_this_param);
+                (prev_this, prev_vals)
+            })
+            .unwrap_or_default();
+        let prev_static_ctx = self.in_static_context;
+        self.in_static_context = sym.is_some_and(|s| ctx.syms[s].is_static());
         let lowered_body = body.map(|b| self.translate(ctx, b, None));
+        self.in_static_context = prev_static_ctx;
         if let Some(s) = self.class_stack.last_mut() {
             s.ctor_this_param = prev_ctor_this;
+            s.ctor_val_params = prev_ctor_vals;
         }
 
         // Patch constructor body: pre-`super()` field init (`this$0`, `val$x`) and forwarding
@@ -4203,16 +5097,18 @@ impl Lower {
                     new_stats.insert(0, super_stmt);
                 }
 
-                // Initialize `this.val$x = val$x;` BEFORE `super(...)` (when not `this(...)`),
-                // and schedule `this$0` null-check / assignment for `lower_class_decl` finalization.
+                // Initialize `this.val$x = val$x;` and `this$0` immediately before `super(...)`
+                // wrapped in a `Block` at `mdef.body.pos` (`Lower.visitClassDef`:
+                // `TreeInfo.mapSuperCalls(mdef.body, supercall -> make.Block(0, initializer.append(supercall)))`).
                 if !is_self_call && (this_param.is_some() || !cap_params.is_empty()) {
+                    let body_pos = ctx.trees[b].pos;
                     let mut pre_init = Vec::new();
                     for (vf, psym) in cap_params {
                         let fty = types::erasure(ctx, ctx.syms[vf].ty);
-                        let this_expr = Self::make_this(ctx, pos, csym);
+                        let this_expr = Self::make_this(ctx, body_pos, csym);
                         let lhs = ctx.trees.alloc(TreeNode {
-                            pos,
-                            end_pos: pos,
+                            pos: body_pos,
+                            end_pos: body_pos,
                             ty: Some(fty),
                             kind: TreeKind::Select {
                                 selected: this_expr,
@@ -4220,25 +5116,52 @@ impl Lower {
                                 sym: Some(vf),
                             },
                         });
-                        let rhs = Self::make_ident(ctx, pos, psym);
+                        let rhs = Self::make_ident(ctx, body_pos, psym);
                         let asg = ctx.trees.alloc(TreeNode {
-                            pos,
-                            end_pos: pos,
+                            pos: body_pos,
+                            end_pos: body_pos,
                             ty: Some(fty),
                             kind: TreeKind::Assign { lhs, rhs },
                         });
-                        pre_init.push(ctx.trees.alloc(TreeNode::new(pos, TreeKind::Exec { expr: asg })));
+                        pre_init.push(
+                            ctx.trees
+                                .alloc(TreeNode::new(body_pos, TreeKind::Exec { expr: asg })),
+                        );
                     }
                     let outer_this_insert_idx = pre_init.len();
-                    if let Some((_, psym)) = this_param
-                        && let Some(st) = self.class_stack.last_mut()
+                    if let Some(super_idx) = new_stats
+                        .iter()
+                        .position(|&st| tree_info::is_super_call(&ctx.trees, st, &ctx.names))
                     {
-                        let body_pos = ctx.trees[b].pos;
-                        st.ctors_needing_outer_this
-                            .push((b, outer_this_insert_idx, body_pos, psym));
+                        let super_stmt = new_stats[super_idx];
+                        pre_init.push(super_stmt);
+                        let wrapper = ctx.trees.alloc(TreeNode {
+                            pos: body_pos,
+                            end_pos: crate::util::NOPOS,
+                            ty: None,
+                            kind: TreeKind::Block {
+                                flags: 0,
+                                stats: pre_init,
+                                endpos: crate::util::NOPOS,
+                            },
+                        });
+                        new_stats[super_idx] = wrapper;
+                        if let Some((_, psym)) = this_param
+                            && let Some(st) = self.class_stack.last_mut()
+                        {
+                            st.ctors_needing_outer_this
+                                .push((wrapper, outer_this_insert_idx, body_pos, psym));
+                        }
+                    } else {
+                        if let Some((_, psym)) = this_param
+                            && let Some(st) = self.class_stack.last_mut()
+                        {
+                            st.ctors_needing_outer_this
+                                .push((b, outer_this_insert_idx, body_pos, psym));
+                        }
+                        pre_init.append(&mut new_stats);
+                        new_stats = pre_init;
                     }
-                    pre_init.append(&mut new_stats);
-                    new_stats = pre_init;
                 }
 
                 if let TreeKind::Block {
@@ -4557,15 +5480,31 @@ impl Lower {
             }
             TreeKind::Assert { cond, detail } => {
                 let pos = ctx.trees[tree].pos;
-                let ad_sym = self.get_or_make_assertions_disabled(ctx, pos);
                 let nc = self.translate(ctx, cond, Some(ctx.symtab.boolean_type));
+                let const_bool = ctx.trees[nc]
+                    .ty
+                    .and_then(|t| ctx.types[t].metadata.const_value.as_ref())
+                    .and_then(|cv| match cv {
+                        ConstValue::Int(v) => Some(*v != 0),
+                        _ => None,
+                    });
+                // `Lower.visitAssert`: constant-true assertion is pruned without creating
+                // `$assertionsDisabled`.
+                if const_bool == Some(true) {
+                    return ctx.trees.alloc(TreeNode::new(pos, TreeKind::Skip));
+                }
+                let ad_sym = self.get_or_make_assertions_disabled(ctx, pos);
                 let nd = detail.map(|d| self.translate(ctx, d, None));
 
                 // `if (!$assertionsDisabled && !cond) throw new AssertionError(detail);`
                 let ad_ident = Self::make_ident(ctx, pos, ad_sym);
                 let not_ad = Self::make_unary(ctx, pos, UnaryOp::Not, ad_ident);
-                let not_cond = Self::make_unary(ctx, pos, UnaryOp::Not, nc);
-                let full_cond = Self::make_binary(ctx, pos, BinaryOp::And, not_ad, not_cond);
+                let full_cond = if const_bool == Some(false) {
+                    not_ad
+                } else {
+                    let not_cond = Self::make_unary(ctx, pos, UnaryOp::Not, nc);
+                    Self::make_binary(ctx, pos, BinaryOp::And, not_ad, not_cond)
+                };
 
                 let ae_ty = ctx.symtab.assertion_error_type;
                 let (ctor_params, ctor_args): (Vec<TypeId>, Vec<TreeId>) = if let Some(d) = nd {
@@ -4684,54 +5623,129 @@ impl Lower {
                 ..
             } => {
                 let pos = ctx.trees[tree].pos;
-                // Check for qualified `Outer.super.m(...)` -> `Outer.access$NNN(outerThis, args...)`.
-                if let TreeKind::Select {
-                    selected,
-                    sym: Some(msym),
-                    ..
-                } = ctx.trees[meth].kind
-                    && let TreeKind::Select {
-                        selected: qual_cls,
-                        name: sup_name,
-                        ..
-                    } = ctx.trees[selected].kind
-                    && sup_name == ctx.names._super
-                    && let Some(outer_cls) = tree_info::symbol(&ctx.trees, qual_cls)
-                    && let Some(access_sym) =
-                        self.get_or_make_access_method(ctx, pos, outer_cls, msym, true)
-                {
+                // Check for qualified `Outer.super.m(...)` or cross-package `protected` `m(...)`
+                // -> `acc_owner.access$NNN([base], args...)`.
+                // Translate args BEFORE creating the access method to match `Lower.visitApply`.
+                if let Some(msym) = tree_info::symbol(&ctx.trees, meth) {
                     let em = types::erasure(ctx, ctx.syms[msym].ty);
                     let ptypes = types::param_types(ctx, em);
-                    let mut packed = self.pack_varargs(ctx, pos, args, &ptypes, varargs_element);
-                    if !ctx.syms[msym].is_static() {
-                        packed.insert(0, self.make_outer_this(ctx, pos, outer_cls));
-                    }
-                    let outer_tree = Self::make_type_tree(ctx, pos, ctx.syms[outer_cls].ty);
-                    let access_call =
-                        Self::make_call(ctx, pos, outer_tree, access_sym, packed);
-                    return self.box_or_unbox(ctx, access_call, target);
-                }
+                    let mut packed =
+                        self.pack_varargs(ctx, pos, args.clone(), &ptypes, varargs_element);
 
-                let nm = self.translate(ctx, meth, None);
-                let ptypes = tree_info::symbol(&ctx.trees, nm)
-                    .map(|s| {
-                        let e = types::erasure(ctx, ctx.syms[s].ty);
-                        types::param_types(ctx, e)
-                    })
-                    .unwrap_or_default();
-                let na = self.pack_varargs(ctx, pos, args, &ptypes, varargs_element);
-                if let TreeKind::Apply {
-                    meth: ref mut m,
-                    args: ref mut a,
-                    varargs_element: ref mut ve,
-                    ..
-                } = ctx.trees[tree].kind
-                {
-                    *m = nm;
-                    *a = na;
-                    *ve = None;
+                    // Qualified `encl.super(...)` constructor call (`Lower.visitApply` line 3185):
+                    // prepend `NullChk(translate(encl))` to `args` and replace `meth` with `Ident(super)`.
+                    if ctx.syms[msym].name == ctx.names.init
+                        && let TreeKind::Select {
+                            selected,
+                            name: mname,
+                            sym: Some(ctor_sym),
+                        } = ctx.trees[meth].kind
+                        && mname == ctx.names._super
+                    {
+                        let spos = Self::start_pos(ctx, selected);
+                        let lsel = self.translate(ctx, selected, None);
+                        let inner = tree_info::skip_parens(&ctx.trees, lsel);
+                        let skip_nc = match ctx.trees[inner].kind {
+                            TreeKind::NewClass { .. } => true,
+                            TreeKind::Ident { name, .. }
+                                if name == ctx.names._this || name == ctx.names._super =>
+                            {
+                                true
+                            }
+                            _ => false,
+                        };
+                        let this_arg = if skip_nc {
+                            lsel
+                        } else {
+                            let ety = ctx.trees[lsel].ty.unwrap_or(ctx.symtab.object_type);
+                            let nullchk_op =
+                                operators::resolve_unary(ctx, spos, UnaryOp::NullChk, ety);
+                            ctx.trees.alloc(TreeNode {
+                                pos: spos,
+                                end_pos: spos,
+                                ty: Some(ety),
+                                kind: TreeKind::Unary {
+                                    op: UnaryOp::NullChk,
+                                    arg: lsel,
+                                    operator: Some(nullchk_op),
+                                },
+                            })
+                        };
+                        packed.insert(0, this_arg);
+                        let super_id = ctx.trees.alloc(TreeNode {
+                            pos: ctx.trees[meth].pos,
+                            end_pos: ctx.trees[meth].pos,
+                            ty: ctx.trees[meth].ty,
+                            kind: TreeKind::Ident {
+                                name: mname,
+                                sym: Some(ctor_sym),
+                            },
+                        });
+                        if let TreeKind::Apply {
+                            meth: ref mut m,
+                            args: ref mut a,
+                            varargs_element: ref mut ve,
+                            ..
+                        } = ctx.trees[tree].kind
+                        {
+                            *m = super_id;
+                            *a = packed;
+                            *ve = None;
+                        }
+                        return tree;
+                    }
+
+                    if let Some((acc_owner, target_sym, ref_super, base)) =
+                        self.check_member_access(ctx, meth, 0)
+                        && let Some(accessor) =
+                            self.make_access_method(ctx, acc_owner, target_sym, 0, ref_super)
+                    {
+                        let access_call = self.build_access_call(
+                            ctx,
+                            pos,
+                            acc_owner,
+                            target_sym,
+                            base,
+                            accessor,
+                            packed,
+                        );
+                        return self.box_or_unbox(ctx, access_call, target);
+                    }
+                    let nm = self.translate(ctx, meth, None);
+                    if let TreeKind::Apply {
+                        meth: ref mut m,
+                        args: ref mut a,
+                        varargs_element: ref mut ve,
+                        ..
+                    } = ctx.trees[tree].kind
+                    {
+                        *m = nm;
+                        *a = packed;
+                        *ve = None;
+                    }
+                    tree
+                } else {
+                    let nm = self.translate(ctx, meth, None);
+                    let ptypes = tree_info::symbol(&ctx.trees, nm)
+                        .map(|s| {
+                            let e = types::erasure(ctx, ctx.syms[s].ty);
+                            types::param_types(ctx, e)
+                        })
+                        .unwrap_or_default();
+                    let na = self.pack_varargs(ctx, pos, args, &ptypes, varargs_element);
+                    if let TreeKind::Apply {
+                        meth: ref mut m,
+                        args: ref mut a,
+                        varargs_element: ref mut ve,
+                        ..
+                    } = ctx.trees[tree].kind
+                    {
+                        *m = nm;
+                        *a = na;
+                        *ve = None;
+                    }
+                    tree
                 }
-                tree
             }
             TreeKind::NewClass {
                 encl,
@@ -4744,6 +5758,7 @@ impl Lower {
                 let pos = ctx.trees[tree].pos;
                 let mut target_cls: Option<SymId> = constructor.and_then(|c| ctx.syms[c].owner);
                 let mut resolved_ctor = constructor;
+                let mut anon_super_encl = false;
                 if let Some(d) = def {
                     if let TreeKind::ClassDecl {
                         ref defs,
@@ -4752,20 +5767,26 @@ impl Lower {
                     } = ctx.trees[d].kind
                     {
                         target_cls = Some(dsym);
-                        // Ensure anonymous `NewClass.constructor` points to the anonymous
-                        // subclass's own `<init>` constructor rather than the super constructor.
-                        if resolved_ctor.and_then(|c| ctx.syms[c].owner) != Some(dsym) {
-                            for &mem in defs {
-                                if let TreeKind::MethodDecl {
-                                    name,
-                                    sym: Some(msym),
-                                    ..
-                                } = ctx.trees[mem].kind
-                                    && name == ctx.names.init
-                                {
+                        for &mem in defs {
+                            if let TreeKind::MethodDecl {
+                                name,
+                                sym: Some(msym),
+                                ..
+                            } = ctx.trees[mem].kind
+                                && name == ctx.names.init
+                            {
+                                if resolved_ctor.and_then(|c| ctx.syms[c].owner) != Some(dsym) {
                                     resolved_ctor = Some(msym);
-                                    break;
                                 }
+                                // `type_enter::build_default_constructor` marks qualified anonymous
+                                // subclasses (`other.new Member() { ... }`) with `ANONCONSTR_BASED`
+                                // and adds the leading `x0` param forwarding to `x0.super(...)`.
+                                if encl.is_some()
+                                    && (ctx.syms[msym].flags & flags::ANONCONSTR_BASED) != 0
+                                {
+                                    anon_super_encl = true;
+                                }
+                                break;
                             }
                         }
                     }
@@ -4776,7 +5797,29 @@ impl Lower {
                         let e = ctx.syms[s]
                             .erasure_field
                             .unwrap_or_else(|| types::erasure(ctx, ctx.syms[s].ty));
-                        types::param_types(ctx, e)
+                        let mut ps = types::param_types(ctx, e);
+                        // If `s` was already lowered, skip synthetic `extra_params` (`this$0`,
+                        // `$enum$name`, `$enum$ordinal`) when matching explicit user `args`,
+                        // except for enum constant `NewClass` which already carries `($enum$name, $enum$ordinal)` in `args`.
+                        if let SymKind::Method(ref m) = ctx.syms[s].detail
+                            && !m.extra_params.is_empty()
+                        {
+                            let is_enum_owner = ctx.syms[s]
+                                .owner
+                                .is_some_and(|o| ctx.syms[o].is_enum());
+                            let skip = if is_enum_owner {
+                                m.extra_params.len().saturating_sub(2)
+                            } else {
+                                m.extra_params.len()
+                            };
+                            if skip > 0 && ps.len() >= skip {
+                                ps.drain(0..skip);
+                            }
+                        }
+                        if anon_super_encl && !ps.is_empty() {
+                            ps.remove(0);
+                        }
+                        ps
                     })
                     .unwrap_or_default();
                 // Enum constant `NewClass` already has `($enum$name, $enum$ordinal)` prepended by
@@ -4793,13 +5836,78 @@ impl Lower {
                 }
                 let mut lowered_args = self.pack_varargs(ctx, pos, args, &ptypes, varargs_element);
 
+                if anon_super_encl
+                    && let Some(e) = encl
+                {
+                    let epos = Self::start_pos(ctx, e);
+                    let le = self.translate(ctx, e, None);
+                    let inner = tree_info::skip_parens(&ctx.trees, le);
+                    let skip_nc = match ctx.trees[inner].kind {
+                        TreeKind::NewClass { .. } => true,
+                        TreeKind::Ident { name, .. }
+                            if name == ctx.names._this || name == ctx.names._super =>
+                        {
+                            true
+                        }
+                        _ => false,
+                    };
+                    let checked_e = if skip_nc {
+                        le
+                    } else {
+                        let ety = ctx.trees[le].ty.unwrap_or(ctx.symtab.object_type);
+                        let nullchk_op =
+                            operators::resolve_unary(ctx, epos, UnaryOp::NullChk, ety);
+                        ctx.trees.alloc(TreeNode {
+                            pos: epos,
+                            end_pos: epos,
+                            ty: Some(ety),
+                            kind: TreeKind::Unary {
+                                op: UnaryOp::NullChk,
+                                arg: le,
+                                operator: Some(nullchk_op),
+                            },
+                        })
+                    };
+                    lowered_args.insert(0, checked_e);
+                }
+
                 // Inject enclosing instance (`this$0`) and captured locals (`val$x`) into `NewClass` args!
                 if let Some(tcls) = target_cls {
                     let cap = self.class_captures.get(&tcls).cloned();
                     if let Some(c) = cap {
                         if c.this_field.is_some() {
-                            let outer_arg = if let Some(e) = encl {
-                                self.translate(ctx, e, None)
+                            let outer_arg = if !anon_super_encl
+                                && let Some(e) = encl
+                            {
+                                let epos = Self::start_pos(ctx, e);
+                                let le = self.translate(ctx, e, None);
+                                let inner = tree_info::skip_parens(&ctx.trees, le);
+                                let skip_nc = match ctx.trees[inner].kind {
+                                    TreeKind::NewClass { .. } => true,
+                                    TreeKind::Ident { name, .. }
+                                        if name == ctx.names._this || name == ctx.names._super =>
+                                    {
+                                        true
+                                    }
+                                    _ => false,
+                                };
+                                if skip_nc {
+                                    le
+                                } else {
+                                    let ety = ctx.trees[le].ty.unwrap_or(ctx.symtab.object_type);
+                                    let nullchk_op =
+                                        operators::resolve_unary(ctx, epos, UnaryOp::NullChk, ety);
+                                    ctx.trees.alloc(TreeNode {
+                                        pos: epos,
+                                        end_pos: epos,
+                                        ty: Some(ety),
+                                        kind: TreeKind::Unary {
+                                            op: UnaryOp::NullChk,
+                                            arg: le,
+                                            operator: Some(nullchk_op),
+                                        },
+                                    })
+                                }
                             } else if let Some(encl_cls) = c.encl_class {
                                 self.make_outer_this(ctx, pos, encl_cls)
                             } else {
@@ -4808,13 +5916,61 @@ impl Lower {
                             lowered_args.insert(0, outer_arg);
                         }
                         for (orig_local, _) in c.captured_fields {
-                            let ident = Self::make_ident(ctx, pos, orig_local);
+                            // If we are inside a synthesized lambda method that transitively
+                            // captured `orig_local` as a synthetic parameter, pass that parameter.
+                            let cap_sym = self
+                                .current_method
+                                .and_then(|msym| {
+                                    if (ctx.syms[msym].flags & flags::LAMBDA_METHOD) == 0 {
+                                        return None;
+                                    }
+                                    let target_name = ctx.syms[orig_local].name;
+                                    let SymKind::Method(ref md) = ctx.syms[msym].detail else {
+                                        return None;
+                                    };
+                                    md.params.iter().copied().find(|&p| {
+                                        (ctx.syms[p].flags & flags::SYNTHETIC) != 0
+                                            && ctx.syms[p].name == target_name
+                                    })
+                                })
+                                .unwrap_or(orig_local);
+                            let ident = Self::make_ident(ctx, pos, cap_sym);
                             let lowered_cap = self.translate(ctx, ident, None);
                             lowered_args.push(lowered_cap);
                         }
-                    } else if let Some(e) = encl {
+                    } else if !anon_super_encl
+                        && let Some(e) = encl
+                    {
+                        let epos = Self::start_pos(ctx, e);
                         let le = self.translate(ctx, e, None);
-                        lowered_args.insert(0, le);
+                        let inner = tree_info::skip_parens(&ctx.trees, le);
+                        let skip_nc = match ctx.trees[inner].kind {
+                            TreeKind::NewClass { .. } => true,
+                            TreeKind::Ident { name, .. }
+                                if name == ctx.names._this || name == ctx.names._super =>
+                            {
+                                true
+                            }
+                            _ => false,
+                        };
+                        let checked = if skip_nc {
+                            le
+                        } else {
+                            let ety = ctx.trees[le].ty.unwrap_or(ctx.symtab.object_type);
+                            let nullchk_op =
+                                operators::resolve_unary(ctx, epos, UnaryOp::NullChk, ety);
+                            ctx.trees.alloc(TreeNode {
+                                pos: epos,
+                                end_pos: epos,
+                                ty: Some(ety),
+                                kind: TreeKind::Unary {
+                                    op: UnaryOp::NullChk,
+                                    arg: le,
+                                    operator: Some(nullchk_op),
+                                },
+                            })
+                        };
+                        lowered_args.insert(0, checked);
                     }
                 }
 
@@ -4858,6 +6014,25 @@ impl Lower {
                 tree
             }
             TreeKind::Assign { lhs, rhs } => {
+                let pos = ctx.trees[tree].pos;
+                if let Some((acc_owner, target_sym, ref_super, base)) =
+                    self.check_member_access(ctx, lhs, 2)
+                    && let Some(accessor) =
+                        self.make_access_method(ctx, acc_owner, target_sym, 2, ref_super)
+                {
+                    let l_ty = Some(types::erasure(ctx, ctx.syms[target_sym].ty));
+                    let nr = self.translate(ctx, rhs, l_ty);
+                    let call = self.build_access_call(
+                        ctx,
+                        pos,
+                        acc_owner,
+                        target_sym,
+                        base,
+                        accessor,
+                        vec![nr],
+                    );
+                    return self.box_or_unbox(ctx, call, target);
+                }
                 let nl = self.translate(ctx, lhs, None);
                 let l_ty = ctx.trees[nl].ty;
                 let nr = self.translate(ctx, rhs, l_ty);
@@ -4878,20 +6053,55 @@ impl Lower {
                 operator,
             } => {
                 let pos = ctx.trees[tree].pos;
-                let nl = self.translate(ctx, lhs, None);
-                let l_ty = ctx.trees[nl].ty.unwrap_or(ctx.symtab.int_type);
-                let r_pt = operator
-                    .and_then(|s| types::param_types(ctx, ctx.syms[s].ty).get(1).copied());
-                let nr = self.translate(ctx, rhs, r_pt);
-
-                // Boxed compound assignment (`Integer x; x += 1;` or `a[i++] += 1;`)!
+                let l_ty = ctx.trees[lhs]
+                    .ty
+                    .or(ctx.trees[tree].ty)
+                    .unwrap_or(ctx.symtab.int_type);
                 let l_unboxed = types::unboxed_type(ctx, l_ty);
                 if !types::is_primitive(ctx, l_ty)
                     && !types::is_same_type(ctx, l_ty, ctx.symtab.string_type)
                     && types::is_primitive(ctx, l_unboxed)
                 {
-                    self.lower_boxed_assign_op(ctx, pos, op, nl, nr, l_ty)
+                    let r_pt = operator
+                        .and_then(|s| types::param_types(ctx, ctx.syms[s].ty).get(1).copied());
+                    let nr = self.translate(ctx, rhs, r_pt);
+                    let boxed_ty = ctx.trees[tree].ty.unwrap_or(l_ty);
+                    self.lower_boxed_assign_op(ctx, pos, op, lhs, nr, boxed_ty)
                 } else {
+                    if let Some(op_sym) = operator
+                        && let Some(acode_even) = Self::access_code_for_assign_op(ctx, op_sym)
+                        && let Some((acc_owner, target_sym, ref_super, base)) =
+                            self.check_member_access(ctx, lhs, acode_even)
+                        && let Some(accessor) = self.make_access_method(
+                            ctx,
+                            acc_owner,
+                            target_sym,
+                            acode_even,
+                            ref_super,
+                        )
+                    {
+                        let r_pt = types::param_types(ctx, ctx.syms[op_sym].ty)
+                            .get(1)
+                            .copied();
+                        let mut nr = self.translate(ctx, rhs, r_pt);
+                        if acode_even == 84 {
+                            nr = self.box_or_unbox(ctx, nr, Some(ctx.symtab.object_type));
+                        }
+                        let call = self.build_access_call(
+                            ctx,
+                            pos,
+                            acc_owner,
+                            target_sym,
+                            base,
+                            accessor,
+                            vec![nr],
+                        );
+                        return self.box_or_unbox(ctx, call, target);
+                    }
+                    let nl = self.translate(ctx, lhs, None);
+                    let r_pt = operator
+                        .and_then(|s| types::param_types(ctx, ctx.syms[s].ty).get(1).copied());
+                    let nr = self.translate(ctx, rhs, r_pt);
                     if let TreeKind::AssignOp {
                         lhs: ref mut l,
                         rhs: ref mut r,
@@ -4910,12 +6120,42 @@ impl Lower {
                     op,
                     UnaryOp::PreInc | UnaryOp::PostInc | UnaryOp::PreDec | UnaryOp::PostDec
                 ) {
-                    let na = self.translate(ctx, arg, None);
-                    let a_ty = ctx.trees[na].ty.unwrap_or(ctx.symtab.int_type);
+                    let a_ty = ctx.trees[arg]
+                        .ty
+                        .or(ctx.trees[tree].ty)
+                        .unwrap_or(ctx.symtab.int_type);
                     let a_unboxed = types::unboxed_type(ctx, a_ty);
                     if !types::is_primitive(ctx, a_ty) && types::is_primitive(ctx, a_unboxed) {
-                        self.lower_boxed_inc_dec(ctx, pos, op, na, a_ty)
+                        self.lower_boxed_inc_dec(ctx, pos, op, arg, a_ty)
                     } else {
+                        let acode_even = match op {
+                            UnaryOp::PreInc => 4,
+                            UnaryOp::PreDec => 6,
+                            UnaryOp::PostInc => 8,
+                            _ => 10,
+                        };
+                        if let Some((acc_owner, target_sym, ref_super, base)) =
+                            self.check_member_access(ctx, arg, acode_even)
+                            && let Some(accessor) = self.make_access_method(
+                                ctx,
+                                acc_owner,
+                                target_sym,
+                                acode_even,
+                                ref_super,
+                            )
+                        {
+                            let call = self.build_access_call(
+                                ctx,
+                                pos,
+                                acc_owner,
+                                target_sym,
+                                base,
+                                accessor,
+                                Vec::new(),
+                            );
+                            return self.box_or_unbox(ctx, call, target);
+                        }
+                        let na = self.translate(ctx, arg, None);
                         if let TreeKind::Unary {
                             arg: ref mut a, ..
                         } = ctx.trees[tree].kind
@@ -4931,6 +6171,21 @@ impl Lower {
                         operator.and_then(|s| types::param_types(ctx, ctx.syms[s].ty).first().copied())
                     };
                     let na = self.translate(ctx, arg, arg_pt);
+                    // `Attr.makeNullCheck`: unparenthesized `this`/`super` or `new C(...)` can never be null.
+                    if op == UnaryOp::NullChk {
+                        let skip_nullchk = match ctx.trees[na].kind {
+                            TreeKind::NewClass { .. } => true,
+                            TreeKind::Ident { name, .. }
+                                if name == ctx.names._this || name == ctx.names._super =>
+                            {
+                                true
+                            }
+                            _ => false,
+                        };
+                        if skip_nullchk {
+                            return self.box_or_unbox(ctx, na, target);
+                        }
+                    }
                     if let TreeKind::Unary {
                         arg: ref mut a, ..
                     } = ctx.trees[tree].kind
@@ -4941,12 +6196,41 @@ impl Lower {
                 }
             }
             TreeKind::Binary {
-                lhs, rhs, operator, ..
+                op,
+                lhs,
+                rhs,
+                operator,
             } => {
                 let op_params = operator
                     .map(|s| types::param_types(ctx, ctx.syms[s].ty))
                     .unwrap_or_default();
                 let nl = self.translate(ctx, lhs, op_params.first().copied());
+                let lhs_const_bool = ctx.trees[nl]
+                    .ty
+                    .and_then(|t| ctx.types[t].metadata.const_value.as_ref())
+                    .and_then(|cv| match cv {
+                        ConstValue::Int(v) => Some(*v != 0),
+                        _ => None,
+                    });
+                match op {
+                    BinaryOp::Or => {
+                        if lhs_const_bool == Some(true) {
+                            return nl;
+                        }
+                        if lhs_const_bool == Some(false) {
+                            return self.translate(ctx, rhs, op_params.get(1).copied());
+                        }
+                    }
+                    BinaryOp::And => {
+                        if lhs_const_bool == Some(false) {
+                            return nl;
+                        }
+                        if lhs_const_bool == Some(true) {
+                            return self.translate(ctx, rhs, op_params.get(1).copied());
+                        }
+                    }
+                    _ => {}
+                }
                 let nr = self.translate(ctx, rhs, op_params.get(1).copied());
                 if let TreeKind::Binary {
                     lhs: ref mut l,
@@ -5049,6 +6333,25 @@ impl Lower {
                     return self.box_or_unbox(ctx, outer_this, target);
                 }
 
+                // Qualified `Outer.super.f` or cross-package `protected` field read -> `access$NNN`.
+                if let Some((acc_owner, target_sym, ref_super, base)) =
+                    self.check_member_access(ctx, tree, 0)
+                    && ctx.syms[target_sym].kind == Kind::Var
+                    && let Some(accessor) =
+                        self.make_access_method(ctx, acc_owner, target_sym, 0, ref_super)
+                {
+                    let call = self.build_access_call(
+                        ctx,
+                        pos,
+                        acc_owner,
+                        target_sym,
+                        base,
+                        accessor,
+                        Vec::new(),
+                    );
+                    return self.box_or_unbox(ctx, call, target);
+                }
+
                 let ns = self.translate(ctx, selected, None);
                 if let TreeKind::Select {
                     selected: ref mut s,
@@ -5062,6 +6365,14 @@ impl Lower {
             }
             TreeKind::Ident { sym: Some(s), .. } => {
                 let pos = ctx.trees[tree].pos;
+                // Inside a constructor, captured outer locals resolve directly to the synthetic
+                // `val$x` parameter (`Lower.proxies`).
+                if let Some(state) = self.class_stack.last()
+                    && let Some(&psym) = state.ctor_val_params.get(&s)
+                {
+                    let id = Self::make_ident(ctx, pos, psym);
+                    return self.box_or_unbox(ctx, id, target);
+                }
                 // Rewrite captured outer local variable to `this.val$x` (or outer `this$0.val$x`).
                 if let Some(state) = self.class_stack.last()
                     && let Some(&vf) = state.capture.captured_map.get(&s)
@@ -5080,6 +6391,25 @@ impl Lower {
                         },
                     });
                     return self.box_or_unbox(ctx, read, target);
+                }
+
+                // Cross-package `protected` field read via bare `Ident` -> `access$NNN`.
+                if let Some((acc_owner, target_sym, ref_super, base)) =
+                    self.check_member_access(ctx, tree, 0)
+                    && ctx.syms[target_sym].kind == Kind::Var
+                    && let Some(accessor) =
+                        self.make_access_method(ctx, acc_owner, target_sym, 0, ref_super)
+                {
+                    let call = self.build_access_call(
+                        ctx,
+                        pos,
+                        acc_owner,
+                        target_sym,
+                        base,
+                        accessor,
+                        Vec::new(),
+                    );
+                    return self.box_or_unbox(ctx, call, target);
                 }
 
                 // Implicit reference to instance member of an enclosing outer class -> `this$0.member`!

@@ -50,6 +50,7 @@ pub(crate) enum VerificationType {
     Null,
     UninitializedThis(TypeId),
     Object(TypeId),
+    Array(u8, TypeId),
     Uninitialized(TypeId, u16),
 }
 
@@ -108,8 +109,45 @@ impl VerificationType {
             | (Self::UninitializedThis(_), Self::UninitializedThis(_)) => true,
             (Self::Uninitialized(_, o1), Self::Uninitialized(_, o2)) => o1 == o2,
             (Self::Object(t1), Self::Object(t2)) => same_erased_type(ctx, t1, t2),
+            (Self::Array(d1, b1), Self::Array(d2, b2)) => {
+                d1 == d2 && same_erased_type(ctx, b1, b2)
+            }
+            (Self::Array(d1, b1), Self::Object(t2)) | (Self::Object(t2), Self::Array(d1, b1)) => {
+                decompose_array_type(ctx, t2)
+                    .is_some_and(|(d2, b2)| d1 == d2 && same_erased_type(ctx, b1, b2))
+            }
             _ => false,
         }
+    }
+}
+
+/// Resolve a class type to its canonical symbol type (`tsym.ty`), which holds
+/// `supertype_field` and `interfaces_field` (unlike cached `erasure_field` copies).
+fn canonical_erased_class(ctx: &CompilerContext<'_>, ty: TypeId) -> TypeId {
+    let e = erasure(ctx, ty);
+    if ctx.types[e].tag == TypeTag::Class
+        && let Some(sym) = ctx.types[e].tsym
+    {
+        return ctx.syms[sym].ty;
+    }
+    e
+}
+
+fn decompose_array_type(ctx: &CompilerContext<'_>, ty: TypeId) -> Option<(u8, TypeId)> {
+    let mut cur = erasure(ctx, ty);
+    let mut dims: u8 = 0;
+    while let TypeKind::Array { elemtype } = ctx.types[cur].kind {
+        dims = dims.saturating_add(1);
+        cur = erasure(ctx, elemtype);
+    }
+    if dims > 0 { Some((dims, cur)) } else { None }
+}
+
+fn decompose_array_vtype(ctx: &CompilerContext<'_>, vt: VerificationType) -> Option<(u8, TypeId)> {
+    match vt {
+        VerificationType::Array(d, b) => Some((d, erasure(ctx, b))),
+        VerificationType::Object(t) => decompose_array_type(ctx, t),
+        _ => None,
     }
 }
 
@@ -176,7 +214,7 @@ fn is_erased_subtype(ctx: &CompilerContext<'_>, sub: TypeId, sup: TypeId) -> boo
             || same_erased_type(ctx, e_sup, ctx.symtab.serializable_type);
     }
     if ctx.types[e_sub].tag == TypeTag::Class && ctx.types[e_sup].tag == TypeTag::Class {
-        let mut cur = e_sub;
+        let mut cur = canonical_erased_class(ctx, e_sub);
         let mut depth = 0;
         while depth < 64 {
             depth += 1;
@@ -194,8 +232,8 @@ fn is_erased_subtype(ctx: &CompilerContext<'_>, sub: TypeId, sup: TypeId) -> boo
                 }
             }
             match ct.supertype_field {
-                Some(next) if ctx.types[next].tag == TypeTag::Class && next != cur => {
-                    cur = erasure(ctx, next);
+                Some(next) if ctx.types[next].tag == TypeTag::Class && !same_erased_type(ctx, next, cur) => {
+                    cur = canonical_erased_class(ctx, next);
                 }
                 _ => break,
             }
@@ -208,7 +246,7 @@ fn erased_class_rank(ctx: &CompilerContext<'_>, ty: TypeId, depth: usize) -> i32
     if depth >= 64 || same_erased_type(ctx, ty, ctx.symtab.object_type) {
         return 0;
     }
-    let e = erasure(ctx, ty);
+    let e = canonical_erased_class(ctx, ty);
     let TypeKind::Class(ref ct) = ctx.types[e].kind else {
         return 0;
     };
@@ -249,7 +287,7 @@ fn collect_erased_supertypes(
     if depth >= 64 {
         return;
     }
-    let e = erasure(ctx, ty);
+    let e = canonical_erased_class(ctx, ty);
     if ctx.types[e].tag == TypeTag::Array {
         for sup in [
             ctx.symtab.serializable_type,
@@ -292,12 +330,11 @@ fn collect_erased_supertypes(
     }
 }
 
-fn erased_lub_class(ctx: &CompilerContext<'_>, t1: TypeId, t2: TypeId) -> TypeId {
-    let mut cl1 = Vec::new();
-    let mut cl2 = Vec::new();
-    collect_erased_supertypes(ctx, t1, &mut cl1, 0);
-    collect_erased_supertypes(ctx, t2, &mut cl2, 0);
-
+fn erased_lub_from_closures(
+    ctx: &CompilerContext<'_>,
+    cl1: Vec<TypeId>,
+    cl2: Vec<TypeId>,
+) -> TypeId {
     // Intersect supertype closures and order by `TypeSymbol.precedes` (rank desc, qname asc).
     let mut common: Vec<TypeId> = cl1
         .into_iter()
@@ -343,6 +380,32 @@ fn erased_lub_class(ctx: &CompilerContext<'_>, t1: TypeId, t2: TypeId) -> TypeId
         .unwrap_or(ctx.symtab.object_type)
 }
 
+fn erased_lub_class(ctx: &CompilerContext<'_>, t1: TypeId, t2: TypeId) -> TypeId {
+    let mut cl1 = Vec::new();
+    let mut cl2 = Vec::new();
+    collect_erased_supertypes(ctx, t1, &mut cl1, 0);
+    collect_erased_supertypes(ctx, t2, &mut cl2, 0);
+    erased_lub_from_closures(ctx, cl1, cl2)
+}
+
+fn array_lub_with_class(ctx: &CompilerContext<'_>, cls: TypeId) -> TypeId {
+    let e_cls = canonical_erased_class(ctx, cls);
+    if same_erased_type(ctx, e_cls, ctx.symtab.object_type)
+        || same_erased_type(ctx, e_cls, ctx.symtab.serializable_type)
+        || same_erased_type(ctx, e_cls, ctx.symtab.cloneable_type)
+    {
+        return e_cls;
+    }
+    let cl1 = vec![
+        ctx.symtab.serializable_type,
+        ctx.symtab.cloneable_type,
+        ctx.symtab.object_type,
+    ];
+    let mut cl2 = Vec::new();
+    collect_erased_supertypes(ctx, e_cls, &mut cl2, 0);
+    erased_lub_from_closures(ctx, cl1, cl2)
+}
+
 fn common_super_vtype(
     ctx: &CompilerContext<'_>,
     v1: VerificationType,
@@ -354,15 +417,70 @@ fn common_super_vtype(
     match (v1, v2) {
         (VerificationType::Null, VerificationType::Object(t))
         | (VerificationType::Object(t), VerificationType::Null) => VerificationType::Object(t),
-        (VerificationType::Object(t1), VerificationType::Object(t2)) => {
-            if is_erased_subtype(ctx, t1, t2) {
-                return VerificationType::Object(t2);
+        (VerificationType::Null, VerificationType::Array(d, b))
+        | (VerificationType::Array(d, b), VerificationType::Null) => VerificationType::Array(d, b),
+        (
+            VerificationType::Object(_) | VerificationType::Array(_, _),
+            VerificationType::Object(_) | VerificationType::Array(_, _),
+        ) => match (decompose_array_vtype(ctx, v1), decompose_array_vtype(ctx, v2)) {
+            (Some((d1, b1)), Some((d2, b2))) => {
+                if d1 == d2 {
+                    if ctx.types[b1].tag.is_primitive() || ctx.types[b2].tag.is_primitive() {
+                        if same_erased_type(ctx, b1, b2) {
+                            VerificationType::Array(d1, b1)
+                        } else if d1 > 1 {
+                            VerificationType::Array(d1 - 1, ctx.symtab.serializable_type)
+                        } else {
+                            VerificationType::Object(ctx.symtab.serializable_type)
+                        }
+                    } else {
+                        let elem = if is_erased_subtype(ctx, b1, b2) {
+                            b2
+                        } else if is_erased_subtype(ctx, b2, b1) {
+                            b1
+                        } else {
+                            erased_lub_class(ctx, b1, b2)
+                        };
+                        VerificationType::Array(d1, elem)
+                    }
+                } else {
+                    let (min_d, shallow_b) = if d1 < d2 { (d1, b1) } else { (d2, b2) };
+                    if ctx.types[shallow_b].tag.is_primitive() {
+                        if min_d > 1 {
+                            VerificationType::Array(min_d - 1, ctx.symtab.serializable_type)
+                        } else {
+                            VerificationType::Object(ctx.symtab.serializable_type)
+                        }
+                    } else {
+                        VerificationType::Array(min_d, array_lub_with_class(ctx, shallow_b))
+                    }
+                }
             }
-            if is_erased_subtype(ctx, t2, t1) {
-                return VerificationType::Object(t1);
+            (Some(_), None) => {
+                let VerificationType::Object(t2) = v2 else {
+                    return VerificationType::Object(ctx.symtab.object_type);
+                };
+                VerificationType::Object(array_lub_with_class(ctx, t2))
             }
-            VerificationType::Object(erased_lub_class(ctx, t1, t2))
-        }
+            (None, Some(_)) => {
+                let VerificationType::Object(t1) = v1 else {
+                    return VerificationType::Object(ctx.symtab.object_type);
+                };
+                VerificationType::Object(array_lub_with_class(ctx, t1))
+            }
+            (None, None) => {
+                let (VerificationType::Object(t1), VerificationType::Object(t2)) = (v1, v2) else {
+                    return VerificationType::Object(ctx.symtab.object_type);
+                };
+                if is_erased_subtype(ctx, t1, t2) {
+                    return VerificationType::Object(t2);
+                }
+                if is_erased_subtype(ctx, t2, t1) {
+                    return VerificationType::Object(t1);
+                }
+                VerificationType::Object(erased_lub_class(ctx, t1, t2))
+            }
+        },
         _ => VerificationType::Top,
     }
 }
@@ -856,6 +974,18 @@ impl Code {
     pub(crate) fn into_method_code(mut self, ctx: &CompilerContext<'_>) -> MethodCode {
         self.compress_catch_table();
         self.fill_exception_parameter_positions(ctx);
+        // Preserve AST declaration order for local/resource variable type annotations
+        // (matching javac, where `TypeAnnotations` appends them in source order and
+        // `Code.fillLocalVarPosition` fills their ranges in place).
+        self.code_type_annotations.sort_by_key(|ta| {
+            let first_pc = ta.position.lvar_offset.first().copied().unwrap_or(i32::MAX);
+            let pos_ord = if ta.position.pos >= 0 {
+                (0u8, ta.position.pos)
+            } else {
+                (1u8, 0)
+            };
+            (pos_ord, first_pc)
+        });
         MethodCode {
             max_stack: self.max_stack as u16,
             max_locals: self.max_locals as u16,
@@ -1182,6 +1312,13 @@ impl Code {
                             VerificationType::from_type(ctx, erasure(ctx, elemtype))
                         } else {
                             VerificationType::Object(ctx.symtab.object_type)
+                        }
+                    }
+                    VerificationType::Array(dims, base) => {
+                        if dims <= 1 {
+                            VerificationType::from_type(ctx, base)
+                        } else {
+                            VerificationType::Array(dims - 1, base)
                         }
                     }
                     _ => VerificationType::Object(ctx.symtab.object_type),

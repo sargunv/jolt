@@ -609,6 +609,13 @@ fn import_static_all(
     packge: SymId,
     star_scope: ScopeId,
 ) {
+    // Match javac `StarImportScope.importAll`: skip duplicate `import static T.*;`
+    // so earlier import precedence is preserved.
+    if let ScopeKind::Compound { ref sub_scopes } = ctx.scopes[star_scope].kind
+        && sub_scopes.iter().any(|&s| ctx.scopes[s].owner == target)
+    {
+        return;
+    }
     ctx.complete(target);
     let target_ty = ctx.syms[target].ty;
     let filtered = ctx.scopes.create_writeable(target, None);
@@ -906,27 +913,36 @@ fn attrib_super_types(
     let cty = ctx.syms[sym].ty;
     let pos = ctx.trees[tree].pos;
 
+    let is_anon = check::is_anonymous(ctx, sym);
+
     // 1. Determine superclass (`supertype_field`).
     let supertype = if let Some(ext) = extending {
-        let target = if strip_args {
-            strip_type_apply(ctx, ext)
-        } else {
-            ext
-        };
-        let st = attr::attrib_type(ctx, target, b_env);
-        let st = check::check_class_type_no_bounds(ctx, ctx.trees[ext].pos, st, !strip_args);
-        if !strip_args
-            && ctx.types[st].tsym == ctx.types[ctx.symtab.record_type].tsym
-            && ctx.types[ctx.symtab.record_type].tsym.is_some()
+        if is_anon
+            && let Some(pre_ty) = ctx.trees[ext].ty
+            && ctx.types[pre_ty].tag == TypeTag::Class
         {
-            ctx.log.error(
-                pos,
-                "compiler.err.invalid.supertype.record",
-                Vec::new(),
-                "classes cannot directly extend java.lang.Record".to_owned(),
-            );
+            pre_ty
+        } else {
+            let target = if strip_args {
+                strip_type_apply(ctx, ext)
+            } else {
+                ext
+            };
+            let st = attr::attrib_type(ctx, target, b_env);
+            let st = check::check_class_type_no_bounds(ctx, ctx.trees[ext].pos, st, !strip_args);
+            if !strip_args
+                && ctx.types[st].tsym == ctx.types[ctx.symtab.record_type].tsym
+                && ctx.types[ctx.symtab.record_type].tsym.is_some()
+            {
+                ctx.log.error(
+                    pos,
+                    "compiler.err.invalid.supertype.record",
+                    Vec::new(),
+                    "classes cannot directly extend java.lang.Record".to_owned(),
+                );
+            }
+            st
         }
-        st
     } else if (cflags & flags::ENUM) != 0 {
         // Implicit `extends java.lang.Enum<E>`.
         if let Some(enum_tsym) = ctx.types[ctx.symtab.enum_type].tsym {
@@ -962,13 +978,20 @@ fn attrib_super_types(
         all_ifaces.push(ctx.symtab.annotation_type);
     } else {
         for iface in implementing {
-            let target = if strip_args {
-                strip_type_apply(ctx, iface)
+            let it = if is_anon
+                && let Some(pre_ty) = ctx.trees[iface].ty
+                && ctx.types[pre_ty].tag == TypeTag::Class
+            {
+                pre_ty
             } else {
-                iface
+                let target = if strip_args {
+                    strip_type_apply(ctx, iface)
+                } else {
+                    iface
+                };
+                let it = attr::attrib_type(ctx, target, b_env);
+                check::check_class_type_no_bounds(ctx, ctx.trees[iface].pos, it, !strip_args)
             };
-            let it = attr::attrib_type(ctx, target, b_env);
-            let it = check::check_class_type_no_bounds(ctx, ctx.trees[iface].pos, it, !strip_args);
             if ctx.types[it].tag == TypeTag::Class {
                 ifaces.push(it);
                 all_ifaces.push(it);
@@ -1169,6 +1192,8 @@ fn fill_permits(ctx: &mut CompilerContext<'_>, sym: SymId, tree: TreeId, b_env: 
                 && ctx.syms[psym].kind == Kind::Typ
             {
                 permitted_syms.push(psym);
+            } else if types::is_erroneous(ctx, pty) {
+                permitted_syms.push(ctx.symtab.err_symbol);
             }
         }
         if let SymKind::Class(cd) = &mut ctx.syms[sym].detail {
@@ -1433,12 +1458,14 @@ fn build_default_constructor(
         && let TreeKind::NewClass {
             encl,
             constructor: Some(super_ctor),
+            constructor_type,
             ..
         } = ctx.trees[ctx.envs[next_env].tree].kind
     {
         if ctx.syms[super_ctor].kind == Kind::Err {
             return None;
         }
+        let is_va = (ctx.syms[super_ctor].flags & flags::VARARGS) != 0;
         ctor_flags |= flags::ANONCONSTR | (ctx.syms[super_ctor].flags & flags::VARARGS);
         let mut p_idx = 0usize;
         if let Some(encl_expr) = encl
@@ -1457,19 +1484,21 @@ fn build_default_constructor(
                 encl_ty,
             ));
         }
-        let mty = types::member_type(ctx, cty, super_ctor);
+        let mty = constructor_type
+            .filter(|&t| !types::is_erroneous(ctx, t))
+            .unwrap_or_else(|| types::member_type(ctx, cty, super_ctor));
         let argtypes = types::param_types(ctx, mty);
-        for arg_ty in argtypes {
+        let last_idx = argtypes.len().saturating_sub(1);
+        for (i, arg_ty) in argtypes.into_iter().enumerate() {
             let pname = ctx.names.from_str(&format!("x{p_idx}"));
             p_idx += 1;
             super_arg_names.push(pname);
-            param_trees.push(make_synthetic_param(
-                ctx,
-                pos,
-                flags::PARAMETER,
-                pname,
-                arg_ty,
-            ));
+            let pflags = if is_va && i == last_idx {
+                flags::PARAMETER | flags::VARARGS
+            } else {
+                flags::PARAMETER
+            };
+            param_trees.push(make_synthetic_param(ctx, pos, pflags, pname, arg_ty));
         }
     }
 

@@ -190,6 +190,29 @@ fn pick_better(ctx: &CompilerContext<'_>, a: SymId, b: SymId) -> SymId {
     if ka <= kb { a } else { b }
 }
 
+/// Combine resolution errors across phases (`BASIC` -> `BOX` -> `VARARITY`): prefer a later
+/// phase's `WrongMth`/`WrongMths` diagnostic over an earlier phase's (except when any candidate
+/// only failed with `"method is not varargs"`), matching javac `Resolve.lookupMethod`.
+fn pick_phase_error(ctx: &CompilerContext<'_>, prev: SymId, next: SymId) -> SymId {
+    let kn = ctx.syms[next].kind;
+    if matches!(kn, Kind::WrongMth | Kind::WrongMths) {
+        let has_not_varargs = match &ctx.syms[next].detail {
+            SymKind::ResolveError(d) => {
+                d.message == "method is not varargs"
+                    || d.candidates.iter().any(|&c| match &ctx.syms[c].detail {
+                        SymKind::ResolveError(cd) => cd.message == "method is not varargs",
+                        _ => false,
+                    })
+            }
+            _ => false,
+        };
+        if !has_not_varargs && matches!(ctx.syms[prev].kind, Kind::WrongMth | Kind::WrongMths) {
+            return next;
+        }
+    }
+    pick_better(ctx, prev, next)
+}
+
 // ============================================================================
 // Enclosing Class / Package / Module Helpers
 // ============================================================================
@@ -203,17 +226,20 @@ pub(crate) fn encl_class_sym(ctx: &CompilerContext<'_>, env: EnvId) -> Option<Sy
 }
 
 pub(crate) fn outermost_class(ctx: &CompilerContext<'_>, mut sym: SymId) -> SymId {
+    let mut last_class = sym;
     for _ in 0..64 {
+        if matches!(ctx.syms[sym].detail, SymKind::Class(_)) {
+            last_class = sym;
+        }
         let Some(owner) = ctx.syms[sym].owner else {
             break;
         };
-        if matches!(ctx.syms[owner].detail, SymKind::Class(_)) {
-            sym = owner;
-        } else {
+        if matches!(ctx.syms[owner].kind, Kind::Pck | Kind::Mdl | Kind::Nil) {
             break;
         }
+        sym = owner;
     }
-    sym
+    last_class
 }
 
 pub(crate) fn packge_of(ctx: &CompilerContext<'_>, mut sym: SymId) -> Option<SymId> {
@@ -258,6 +284,23 @@ pub(crate) fn format_qualified_sym_name(ctx: &CompilerContext<'_>, sym: SymId) -
         Kind::Typ => {
             if matches!(ctx.syms[sym].detail, SymKind::TypeVariable) {
                 format_sym_name(ctx, sym)
+            } else if ctx.syms[sym].name == ctx.names.empty {
+                format_anonymous_class_name(ctx, sym, &mut Vec::new())
+            } else if is_local_or_in_local(ctx, sym) {
+                let mut parts = Vec::new();
+                let mut cur = sym;
+                for _ in 0..64 {
+                    if ctx.syms[cur].kind != Kind::Typ {
+                        break;
+                    }
+                    parts.push(format_sym_name(ctx, cur));
+                    match ctx.syms[cur].owner {
+                        Some(o) if ctx.syms[o].kind == Kind::Typ => cur = o,
+                        _ => break,
+                    }
+                }
+                parts.reverse();
+                parts.join(".")
             } else {
                 ctx.names.as_str(types::qualified_name(ctx, sym)).to_owned()
             }
@@ -270,6 +313,52 @@ pub(crate) fn format_qualified_sym_name(ctx: &CompilerContext<'_>, sym: SymId) -
     }
 }
 
+fn is_local_or_in_local(ctx: &CompilerContext<'_>, mut sym: SymId) -> bool {
+    for _ in 0..64 {
+        let Some(owner) = ctx.syms[sym].owner else {
+            return false;
+        };
+        if matches!(ctx.syms[owner].kind, Kind::Mth | Kind::Var) {
+            return true;
+        }
+        if matches!(ctx.syms[owner].kind, Kind::Pck | Kind::Mdl) {
+            return false;
+        }
+        sym = owner;
+    }
+    false
+}
+
+fn format_anonymous_class_name(
+    ctx: &CompilerContext<'_>,
+    sym: SymId,
+    captures: &mut Vec<TypeId>,
+) -> String {
+    let cty = ctx.syms[sym].ty;
+    if let TypeKind::Class(ref c) = ctx.types[cty].kind {
+        let base_ty = c
+            .interfaces_field
+            .as_ref()
+            .and_then(|v| v.first().copied())
+            .or(c.supertype_field);
+        if let Some(bt) = base_ty
+            && ctx.types[bt].tag == TypeTag::Class
+        {
+            return format!(
+                "compiler.misc.anonymous.class: {}",
+                format_type_name_cap(ctx, bt, None, captures)
+            );
+        }
+    }
+    if let SymKind::Class(ref c) = ctx.syms[sym].detail {
+        return format!(
+            "compiler.misc.anonymous.class: {}",
+            ctx.names.as_str(c.flatname)
+        );
+    }
+    "compiler.misc.anonymous.class: java.lang.Object".to_owned()
+}
+
 pub(crate) fn format_method_sig(ctx: &CompilerContext<'_>, sym: SymId) -> String {
     format_method_sig_with_tvars(ctx, sym, false)
 }
@@ -279,11 +368,25 @@ pub(crate) fn format_method_sig_with_tvars(
     sym: SymId,
     include_tvars: bool,
 ) -> String {
+    let mut captures = Vec::new();
+    format_method_sig_with_type(ctx, sym, ctx.syms[sym].ty, include_tvars, &mut captures)
+}
+
+fn format_method_sig_with_type(
+    ctx: &CompilerContext<'_>,
+    sym: SymId,
+    mtype: TypeId,
+    include_tvars: bool,
+    captures: &mut Vec<TypeId>,
+) -> String {
     let tvar_prefix = if include_tvars
-        && let TypeKind::ForAll { ref tvars, .. } = ctx.types[ctx.syms[sym].ty].kind
+        && let TypeKind::ForAll { ref tvars, .. } = ctx.types[mtype].kind
         && !tvars.is_empty()
     {
-        let ts: Vec<String> = tvars.iter().map(|&t| format_type_name(ctx, t)).collect();
+        let ts: Vec<String> = tvars
+            .iter()
+            .map(|&t| format_type_name_cap(ctx, t, None, captures))
+            .collect();
         format!("<{}>", ts.join(","))
     } else {
         String::new()
@@ -302,7 +405,7 @@ pub(crate) fn format_method_sig_with_tvars(
     } else {
         format_sym_name(ctx, sym)
     };
-    let params = types::param_types(ctx, ctx.syms[sym].ty);
+    let params = types::param_types(ctx, mtype);
     let is_varargs = (ctx.syms[sym].flags & flags::VARARGS) != 0;
     let last_idx = params.len().saturating_sub(1);
     let pstr: Vec<String> = params
@@ -311,10 +414,13 @@ pub(crate) fn format_method_sig_with_tvars(
         .map(|(i, &p)| {
             if is_varargs && i == last_idx {
                 if let TypeKind::Array { elemtype } = ctx.types[p].kind {
-                    return format!("{}...", format_type_name(ctx, elemtype));
+                    return format!(
+                        "{}...",
+                        format_type_name_cap(ctx, elemtype, None, captures)
+                    );
                 }
             }
-            format_type_name(ctx, p)
+            format_type_name_cap(ctx, p, None, captures)
         })
         .collect();
     format!("{tvar_prefix}{name}({})", pstr.join(","))
@@ -347,8 +453,9 @@ pub(crate) fn format_inconvertible_fragment(
     found: TypeId,
     req: TypeId,
 ) -> String {
-    let f_str = format_type_name(ctx, found);
-    let r_str = format_type_name(ctx, req);
+    let mut captures = Vec::new();
+    let f_str = format_type_name_cap(ctx, found, None, &mut captures);
+    let r_str = format_type_name_cap(ctx, req, None, &mut captures);
     if ctx.types[found].tag.is_numeric() && ctx.types[req].tag.is_numeric() {
         format!("(compiler.misc.possible.loss.of.precision: {f_str}, {r_str})")
     } else {
@@ -429,39 +536,123 @@ pub(crate) fn type_kind_name_key(ctx: &CompilerContext<'_>, ty: TypeId) -> &'sta
 }
 
 pub(crate) fn format_type_name(ctx: &CompilerContext<'_>, ty: TypeId) -> String {
+    let mut captures = Vec::new();
+    format_type_name_cap(ctx, ty, None, &mut captures)
+}
+
+fn format_type_name_cap(
+    ctx: &CompilerContext<'_>,
+    ty: TypeId,
+    diag_pos: Option<Pos>,
+    captures: &mut Vec<TypeId>,
+) -> String {
     match &ctx.types[ty].kind {
         TypeKind::Primitive => format!("{:?}", ctx.types[ty].tag).to_lowercase(),
         TypeKind::Void => "void".to_owned(),
         TypeKind::Bottom => "compiler.misc.type.null".to_owned(),
-        TypeKind::Array { elemtype } => format!("{}[]", format_type_name(ctx, *elemtype)),
+        TypeKind::Array { elemtype } => {
+            format!("{}[]", format_type_name_cap(ctx, *elemtype, diag_pos, captures))
+        }
         TypeKind::Class(c) => {
-            let base = ctx.types[ty]
-                .tsym
-                .map_or_else(|| "<class>".to_owned(), |s| ctx.names.as_str(types::qualified_name(ctx, s)).to_owned());
-            if c.typarams_field.is_empty() {
-                base
+            if types::is_compound(ctx, ty) || types::is_intersection(ctx, ty) {
+                let mut parts = Vec::new();
+                if let Some(st) = c.supertype_field
+                    && ctx.types[st].tag == TypeTag::Class
+                {
+                    parts.push(format_type_name_cap(ctx, st, diag_pos, captures));
+                }
+                if let Some(ref ifaces) = c.interfaces_field {
+                    for &iface in ifaces {
+                        parts.push(format_type_name_cap(ctx, iface, diag_pos, captures));
+                    }
+                }
+                if !parts.is_empty() {
+                    return parts.join("&");
+                }
+            }
+            if let Some(tsym) = ctx.types[ty].tsym {
+                if ctx.syms[tsym].name == ctx.names.empty {
+                    return format_anonymous_class_name(ctx, tsym, captures);
+                }
+                let owner_is_type = ctx.syms[tsym]
+                    .owner
+                    .is_some_and(|o| ctx.syms[o].kind == Kind::Typ);
+                let base = if owner_is_type && ctx.types[c.outer_field].tag == TypeTag::Class {
+                    format!(
+                        "{}.{}",
+                        format_type_name_cap(ctx, c.outer_field, diag_pos, captures),
+                        format_sym_name(ctx, tsym)
+                    )
+                } else {
+                    format_qualified_sym_name(ctx, tsym)
+                };
+                if c.typarams_field.is_empty() {
+                    base
+                } else {
+                    let args: Vec<String> = c
+                        .typarams_field
+                        .iter()
+                        .map(|&a| format_type_name_cap(ctx, a, diag_pos, captures))
+                        .collect();
+                    format!("{base}<{}>", args.join(","))
+                }
             } else {
-                let args: Vec<String> = c
-                    .typarams_field
-                    .iter()
-                    .map(|&a| format_type_name(ctx, a))
-                    .collect();
-                format!("{base}<{}>", args.join(","))
+                "<class>".to_owned()
             }
         }
-        TypeKind::TypeVar { .. } | TypeKind::Captured { .. } => ctx.types[ty]
+        TypeKind::TypeVar { .. } => ctx.types[ty]
             .tsym
             .map_or_else(|| "T".to_owned(), |s| format_sym_name(ctx, s)),
+        TypeKind::Captured { wildcard, .. } => {
+            let idx = match captures.iter().position(|&t| t == ty) {
+                Some(i) => i + 1,
+                None => {
+                    captures.push(ty);
+                    captures.len()
+                }
+            };
+            format!(
+                "compiler.misc.type.captureof: {idx}, {}",
+                format_type_name_cap(ctx, *wildcard, diag_pos, captures)
+            )
+        }
         TypeKind::Wildcard { ty: inner, kind, .. } => match kind {
             crate::code::BoundKind::Unbound => "?".to_owned(),
-            crate::code::BoundKind::Extends => format!("? extends {}", format_type_name(ctx, *inner)),
-            crate::code::BoundKind::Super => format!("? super {}", format_type_name(ctx, *inner)),
+            crate::code::BoundKind::Extends => {
+                format!(
+                    "? extends {}",
+                    format_type_name_cap(ctx, *inner, diag_pos, captures)
+                )
+            }
+            crate::code::BoundKind::Super => {
+                format!(
+                    "? super {}",
+                    format_type_name_cap(ctx, *inner, diag_pos, captures)
+                )
+            }
         },
         TypeKind::Deferred { tree, .. } => {
+            let inner = tree_info::skip_parens(&ctx.trees, *tree);
+            if matches!(
+                ctx.trees[inner].kind,
+                TreeKind::Lambda { .. } | TreeKind::MemberReference { .. }
+            ) && let Some(dpos) = diag_pos
+                && let Some(src_idx) = ctx.log.current_source
+                && let Some(src) = ctx.log.sources.get(src_idx)
+            {
+                let exp_pos = ctx.trees[*tree].pos;
+                let (dline, _, _, _) = src.lines.location(&src.text, dpos);
+                let (eline, ecol, _, _) = src.lines.location(&src.text, exp_pos);
+                return if eline == dline {
+                    format!("@{ecol}")
+                } else {
+                    format!("@{eline}:{ecol}")
+                };
+            }
             if let Some(real_ty) = ctx.trees[*tree].ty
                 && ctx.types[real_ty].tag != TypeTag::Deferred
             {
-                format_type_name(ctx, real_ty)
+                format_type_name_cap(ctx, real_ty, diag_pos, captures)
             } else {
                 "<type>".to_owned()
             }
@@ -538,6 +729,17 @@ pub(crate) fn is_accessible(
     // Built-in synthetic classes (Array, etc.) are always accessible
     if owner == ctx.symtab.array_class || owner == ctx.symtab.predef_class {
         return true;
+    }
+
+    // Check qualifier type `site` accessibility (`Resolve.isAccessible`, JLS §6.6.1):
+    // accessing even a `public` member (e.g. `Object.hashCode()` or `Inner.value`) through an
+    // inaccessible qualifier type `Api.Inner` is illegal!
+    if site != ctx.symtab.no_type
+        && ctx.types[site].tag == TypeTag::Class
+        && let Some(site_sym) = ctx.types[site].tsym
+        && !is_type_accessible(ctx, env, site_sym)
+    {
+        return false;
     }
 
     // Check enclosing owner type accessibility first (unless we are inside owner or subclass)
@@ -718,7 +920,13 @@ pub(crate) fn find_ident(
     name: NameId,
     kind: KindSelector,
 ) -> SymId {
-    let mut best = absent_var(ctx);
+    let mut best = if kind.contains(KindSelector::VAR) || kind.contains(KindSelector::VAL) {
+        absent_var(ctx)
+    } else if kind.contains(KindSelector::TYP) {
+        absent_type(ctx)
+    } else {
+        ctx.symtab.no_symbol
+    };
 
     if kind.contains(KindSelector::VAR) || kind.contains(KindSelector::VAL) {
         let sym = find_var(ctx, env, name);
@@ -734,6 +942,12 @@ pub(crate) fn find_ident(
             return sym;
         }
         best = pick_better(ctx, best, sym);
+        if matches!(
+            ctx.syms[best].kind,
+            Kind::StaticErr | Kind::Hidden | Kind::Ambiguous
+        ) {
+            return best;
+        }
     }
 
     if kind.contains(KindSelector::PCK) {
@@ -1555,6 +1769,13 @@ fn combine_member(ctx: &mut CompilerContext<'_>, a: SymId, b: SymId) -> SymId {
         return a;
     }
     if ctx.syms[b].kind == Kind::Ambiguous {
+        if is_valid_sym(ctx, a)
+            && let SymKind::ResolveError(ref d) = ctx.syms[b].detail
+            && let Some(&b0) = d.candidates.first()
+            && b0 != a
+        {
+            return ambiguous_error(ctx, a, b0);
+        }
         return b;
     }
     let a_valid = is_valid_sym(ctx, a);
@@ -1588,6 +1809,186 @@ struct CandidateMatch {
     is_varargs: bool,
 }
 
+fn is_implicit_lambda(ctx: &CompilerContext<'_>, tree: TreeId) -> bool {
+    let inner = tree_info::skip_parens(&ctx.trees, tree);
+    matches!(
+        ctx.trees[inner].kind,
+        TreeKind::Lambda {
+            param_kind: LambdaParamKind::Implicit,
+            ..
+        }
+    )
+}
+
+/// JLS §15.12.2.1 potential compatibility check for an implicitly typed lambda during
+/// `Speculative` overload applicability: verifies functional interface, parameter arity, and
+/// void/value compatibility without attributing the lambda body.
+fn check_implicit_lambda_potential_compat(
+    ctx: &mut CompilerContext<'_>,
+    tree: TreeId,
+    formal_ty: TypeId,
+) -> Result<(), String> {
+    if matches!(
+        ctx.types[formal_ty].tag,
+        TypeTag::TypeVar | TypeTag::UndetVar | TypeTag::Error | TypeTag::None
+    ) {
+        return Ok(());
+    }
+    let inner = tree_info::skip_parens(&ctx.trees, tree);
+    let TreeKind::Lambda {
+        ref params, body, ..
+    } = ctx.trees[inner].kind
+    else {
+        return Ok(());
+    };
+    let param_count = params.len();
+    let Some(desc_ty) = types::find_descriptor_type(ctx, formal_ty) else {
+        return Err(format!(
+            "(compiler.misc.not.a.functional.intf: {})",
+            format_type_name(ctx, formal_ty)
+        ));
+    };
+    if matches!(ctx.types[desc_ty].kind, TypeKind::ForAll { .. }) {
+        return Err("(compiler.misc.illegal.generic.lambda)".to_owned());
+    }
+    let desc_params = types::param_types(ctx, desc_ty);
+    if desc_params.len() != param_count {
+        return Err("(compiler.misc.incompatible.arg.types.in.lambda)".to_owned());
+    }
+    let desc_ret = types::return_type(ctx, desc_ty);
+    let is_block = matches!(ctx.trees[body].kind, TreeKind::Block { .. });
+    if ctx.types[desc_ret].tag == TypeTag::Void {
+        if is_block {
+            if lambda_block_has_value_return(ctx, body) {
+                return Err("(compiler.misc.incompatible.ret.type.in.lambda: (compiler.misc.unexpected.ret.val))".to_owned());
+            }
+        } else if !is_lambda_stmt_expr(ctx, body) {
+            return Err("(compiler.misc.bad.stmt.expr.in.lambda)".to_owned());
+        }
+    } else if is_block
+        && (lambda_block_has_void_return(ctx, body)
+            || (!lambda_block_has_value_return(ctx, body) && !lambda_block_always_throws(ctx, body)))
+    {
+        return Err(format!(
+            "(compiler.misc.incompatible.ret.type.in.lambda: (compiler.misc.missing.ret.val: {}))",
+            format_type_name(ctx, desc_ret)
+        ));
+    }
+    Ok(())
+}
+
+fn lambda_block_always_throws(ctx: &CompilerContext<'_>, tree: TreeId) -> bool {
+    match &ctx.trees[tree].kind {
+        TreeKind::Throw { .. } => true,
+        TreeKind::Block { stats, .. } => stats.iter().any(|&s| lambda_block_always_throws(ctx, s)),
+        _ => false,
+    }
+}
+
+fn is_lambda_stmt_expr(ctx: &CompilerContext<'_>, tree: TreeId) -> bool {
+    let inner = tree_info::skip_parens(&ctx.trees, tree);
+    matches!(
+        ctx.trees[inner].kind,
+        TreeKind::Assign { .. }
+            | TreeKind::AssignOp { .. }
+            | TreeKind::Apply { .. }
+            | TreeKind::NewClass { .. }
+            | TreeKind::Unary {
+                op: crate::tree::UnaryOp::PreInc
+                    | crate::tree::UnaryOp::PreDec
+                    | crate::tree::UnaryOp::PostInc
+                    | crate::tree::UnaryOp::PostDec,
+                ..
+            }
+    )
+}
+
+fn lambda_block_has_value_return(ctx: &CompilerContext<'_>, tree: TreeId) -> bool {
+    match &ctx.trees[tree].kind {
+        TreeKind::Return { expr: Some(_) } => true,
+        TreeKind::Return { expr: None }
+        | TreeKind::Lambda { .. }
+        | TreeKind::ClassDecl { .. } => false,
+        TreeKind::Block { stats, .. } => stats.iter().any(|&s| lambda_block_has_value_return(ctx, s)),
+        TreeKind::If {
+            thenpart, elsepart, ..
+        } => {
+            lambda_block_has_value_return(ctx, *thenpart)
+                || elsepart.is_some_and(|e| lambda_block_has_value_return(ctx, e))
+        }
+        TreeKind::WhileLoop { body, .. }
+        | TreeKind::DoWhileLoop { body, .. }
+        | TreeKind::ForLoop { body, .. }
+        | TreeKind::EnhancedForLoop { body, .. }
+        | TreeKind::LabeledStatement { body, .. }
+        | TreeKind::Synchronized { body, .. }
+        | TreeKind::Catch { body, .. } => lambda_block_has_value_return(ctx, *body),
+        TreeKind::Try {
+            body,
+            catchers,
+            finalizer,
+            ..
+        } => {
+            lambda_block_has_value_return(ctx, *body)
+                || catchers
+                    .iter()
+                    .any(|&c| lambda_block_has_value_return(ctx, c))
+                || finalizer.is_some_and(|f| lambda_block_has_value_return(ctx, f))
+        }
+        TreeKind::Switch { cases, .. } => cases.iter().any(|&c| {
+            if let TreeKind::Case { stats, .. } = &ctx.trees[c].kind {
+                stats.iter().any(|&s| lambda_block_has_value_return(ctx, s))
+            } else {
+                false
+            }
+        }),
+        _ => false,
+    }
+}
+
+fn lambda_block_has_void_return(ctx: &CompilerContext<'_>, tree: TreeId) -> bool {
+    match &ctx.trees[tree].kind {
+        TreeKind::Return { expr: None } => true,
+        TreeKind::Return { expr: Some(_) }
+        | TreeKind::Lambda { .. }
+        | TreeKind::ClassDecl { .. } => false,
+        TreeKind::Block { stats, .. } => stats.iter().any(|&s| lambda_block_has_void_return(ctx, s)),
+        TreeKind::If {
+            thenpart, elsepart, ..
+        } => {
+            lambda_block_has_void_return(ctx, *thenpart)
+                || elsepart.is_some_and(|e| lambda_block_has_void_return(ctx, e))
+        }
+        TreeKind::WhileLoop { body, .. }
+        | TreeKind::DoWhileLoop { body, .. }
+        | TreeKind::ForLoop { body, .. }
+        | TreeKind::EnhancedForLoop { body, .. }
+        | TreeKind::LabeledStatement { body, .. }
+        | TreeKind::Synchronized { body, .. }
+        | TreeKind::Catch { body, .. } => lambda_block_has_void_return(ctx, *body),
+        TreeKind::Try {
+            body,
+            catchers,
+            finalizer,
+            ..
+        } => {
+            lambda_block_has_void_return(ctx, *body)
+                || catchers
+                    .iter()
+                    .any(|&c| lambda_block_has_void_return(ctx, c))
+                || finalizer.is_some_and(|f| lambda_block_has_void_return(ctx, f))
+        }
+        TreeKind::Switch { cases, .. } => cases.iter().any(|&c| {
+            if let TreeKind::Case { stats, .. } = &ctx.trees[c].kind {
+                stats.iter().any(|&s| lambda_block_has_void_return(ctx, s))
+            } else {
+                false
+            }
+        }),
+        _ => false,
+    }
+}
+
 /// Strip synthetic prefix (`extra_params`) and suffix (`captured_locals`) injected into a
 /// constructor's `MethodType` when its declaring class was already lowered by `Lower` under
 /// `BY_TODO` policy before a sibling top-level class was attributed.
@@ -1595,15 +1996,15 @@ fn source_constructor_type(ctx: &mut CompilerContext<'_>, sym: SymId, mtype: Typ
     if !ctx.syms[sym].is_constructor(ctx.names.init) {
         return mtype;
     }
-    let (extra_len, cap_len) = match &ctx.syms[sym].detail {
-        SymKind::Method(m) => (m.extra_params.len(), m.captured_locals.len()),
-        _ => (0, 0),
+    let (extra_len, user_len, cap_len) = match &ctx.syms[sym].detail {
+        SymKind::Method(m) => (m.extra_params.len(), m.params.len(), m.captured_locals.len()),
+        _ => (0, 0, 0),
     };
     if extra_len == 0 && cap_len == 0 {
         return mtype;
     }
     match ctx.types[mtype].kind.clone() {
-        TypeKind::Method(mt) if mt.argtypes.len() >= extra_len + cap_len => {
+        TypeKind::Method(mt) if mt.argtypes.len() == extra_len + user_len + cap_len => {
             let end = mt.argtypes.len() - cap_len;
             ctx.types.alloc_method(
                 mt.argtypes[extra_len..end].to_vec(),
@@ -1656,36 +2057,93 @@ pub(crate) fn raw_instantiate(
     }
 
     let raw_mtype = types::member_type(ctx, site, sym);
-    let mtype = source_constructor_type(ctx, sym, raw_mtype);
-    let is_forall = matches!(ctx.types[mtype].kind, TypeKind::ForAll { .. });
+    let mut mtype = source_constructor_type(ctx, sym, raw_mtype);
+    let mut is_forall = matches!(ctx.types[mtype].kind, TypeKind::ForAll { .. });
+
+    // If explicit type arguments are provided for a generic method, validate count/bounds and
+    // substitute them up front so argument mismatches report exact substituted formal types
+    // (`Resolve.rawInstantiate`, JLS §15.12.2.2).
+    if is_forall && !typeargtypes.is_empty() {
+        if let TypeKind::ForAll {
+            ref tvars,
+            qtype,
+        } = ctx.types[mtype].kind.clone()
+        {
+            if typeargtypes.len() != tvars.len() {
+                return Err(format!(
+                    "(compiler.misc.wrong.number.type.args: {})",
+                    tvars.len()
+                ));
+            }
+            for (&actual_ta, &tvar) in typeargtypes.iter().zip(tvars.iter()) {
+                if ctx.types[actual_ta].tag == TypeTag::Error {
+                    continue;
+                }
+                let raw_bound = types::upper_bound(ctx, tvar);
+                let bound = types::subst(ctx, raw_bound, tvars, typeargtypes);
+                if !types::is_subtype(ctx, actual_ta, bound) {
+                    return Err(format!(
+                        "(compiler.misc.explicit.param.do.not.conform.to.bounds: {}, {})",
+                        format_type_name(ctx, actual_ta),
+                        format_type_name(ctx, bound)
+                    ));
+                }
+            }
+            mtype = types::subst(ctx, qtype, tvars, typeargtypes);
+            is_forall = false;
+        }
+    }
 
     // JLS §15.12.2.1 (`Resolve.rawInstantiate`): explicit type arguments supplied to a
     // non-generic method (or a method whose signature was erased via a raw receiver) are
     // permitted and ignored.
 
     let formals = types::param_types(ctx, mtype);
-    let forall_tvars_str = || {
-        if let TypeKind::ForAll { ref tvars, .. } = ctx.types[mtype].kind {
-            tvars
-                .iter()
-                .map(|&t| format_type_name(ctx, t))
-                .collect::<Vec<_>>()
-                .join(",")
-        } else {
-            String::new()
-        }
+    let forall_tvars_str = if let TypeKind::ForAll { ref tvars, .. } = ctx.types[mtype].kind {
+        tvars
+            .iter()
+            .map(|&t| format_type_name(ctx, t))
+            .collect::<Vec<_>>()
+            .join(",")
+    } else {
+        String::new()
     };
     if !use_varargs {
         if formals.len() != argtypes.len() {
             return Err(if is_forall && typeargtypes.is_empty() {
-                format!("(compiler.misc.infer.arg.length.mismatch: {})", forall_tvars_str())
+                format!("(compiler.misc.infer.arg.length.mismatch: {forall_tvars_str})")
             } else {
                 "(compiler.misc.arg.length.mismatch)".to_owned()
             });
         }
     } else if formals.is_empty() || argtypes.len() + 1 < formals.len() {
+        // JLS §15.12.2.4 / `Resolve.checkVarargs`: check provided fixed-prefix arguments before
+        // reporting `arg.length.mismatch` when an earlier prefix argument is already incompatible.
+        if !is_forall && !formals.is_empty() {
+            let mut inf_tmp = InferenceContext::empty();
+            let mut w_tmp = false;
+            for (i, &actual) in argtypes.iter().enumerate() {
+                if i + 1 >= formals.len() {
+                    break;
+                }
+                let formal = formals[i];
+                if !infer::check_structural_invocation_arg(
+                    ctx,
+                    actual,
+                    formal,
+                    allow_boxing,
+                    &mut inf_tmp,
+                    &mut w_tmp,
+                ) {
+                    let frag = format_inconvertible_fragment(ctx, actual, formal);
+                    return Err(format!(
+                        "(compiler.misc.no.conforming.assignment.exists: {frag})"
+                    ));
+                }
+            }
+        }
         return Err(if is_forall && typeargtypes.is_empty() {
-            format!("(compiler.misc.infer.arg.length.mismatch: {})", forall_tvars_str())
+            format!("(compiler.misc.infer.arg.length.mismatch: {forall_tvars_str})")
         } else {
             "(compiler.misc.arg.length.mismatch)".to_owned()
         });
@@ -1720,6 +2178,30 @@ pub(crate) fn raw_instantiate(
             } else {
                 return Err("varargs parameter is not an array type".to_owned());
             };
+            // JLS §15.12.2.1 / §15.12.2.2: implicitly typed lambdas are NOT pertinent to
+            // applicability. During `Speculative` applicability checks, verify only potential
+            // compatibility (functional interface, arity, void/value shape) and defer full body
+            // attribution to `Check` mode (`finalize_method_match`).
+            if mode == DeferredAttrMode::Speculative
+                && is_implicit_lambda(ctx, arg_tree)
+            {
+                if let Err(reason) =
+                    check_implicit_lambda_potential_compat(ctx, arg_tree, formal_ty)
+                {
+                    if is_forall && typeargtypes.is_empty() && !forall_tvars_str.is_empty() {
+                        return Err(format!(
+                            "(compiler.misc.infer.no.conforming.assignment.exists: {forall_tvars_str}, {reason})"
+                        ));
+                    } else if use_varargs {
+                        return Err(format!("(compiler.misc.varargs.argument.mismatch: {reason})"));
+                    } else {
+                        return Err(format!(
+                            "(compiler.misc.no.conforming.assignment.exists: {reason})"
+                        ));
+                    }
+                }
+                continue;
+            }
             deferred_ctx.add_deferred(arg_tree, env, formal_ty);
         }
     }
@@ -1777,8 +2259,26 @@ pub(crate) fn raw_instantiate(
                 .map(|&t| format_type_name(ctx, t))
                 .collect::<Vec<_>>()
                 .join(",");
-            if e.message.starts_with("(compiler.misc.") {
+            if e.message.starts_with("(compiler.misc.infer.")
+                || e.message.starts_with("(compiler.misc.no.conforming.")
+                || e.message.starts_with("(compiler.misc.varargs.")
+                || e.message.starts_with("(compiler.misc.arg.length.")
+            {
                 e.message
+            } else if e.message.starts_with("(compiler.misc.") {
+                if !tvars_str.is_empty() && typeargtypes.is_empty() {
+                    format!(
+                        "(compiler.misc.infer.no.conforming.assignment.exists: {tvars_str}, {})",
+                        e.message
+                    )
+                } else if use_varargs {
+                    format!("(compiler.misc.varargs.argument.mismatch: {})", e.message)
+                } else {
+                    format!(
+                        "(compiler.misc.no.conforming.assignment.exists: {})",
+                        e.message
+                    )
+                }
             } else if !tvars_str.is_empty() && typeargtypes.is_empty() {
                 // Find first mismatched non-deferred argument to produce exact inconvertible fragment
                 for (i, &actual) in argtypes.iter().enumerate() {
@@ -1866,11 +2366,28 @@ pub(crate) fn raw_instantiate(
 
     // Complete deferred poly arguments (lambdas, method refs, diamonds, poly calls)
     if !deferred_ctx.is_empty() {
-        deferred_ctx
-            .complete(ctx, &mut inf_ctx)
-            .map_err(|e| e.message)?;
+        deferred_ctx.complete(ctx, &mut inf_ctx).map_err(|e| {
+            if e.message.starts_with("(compiler.misc.no.conforming.")
+                || e.message.starts_with("(compiler.misc.varargs.")
+                || e.message.starts_with("(compiler.misc.infer.")
+            {
+                e.message
+            } else if e.message.starts_with("(compiler.misc.") {
+                if use_varargs {
+                    format!("(compiler.misc.varargs.argument.mismatch: {})", e.message)
+                } else {
+                    format!(
+                        "(compiler.misc.no.conforming.assignment.exists: {})",
+                        e.message
+                    )
+                }
+            } else {
+                e.message
+            }
+        })?;
     }
 
+    inf_ctx.unchecked |= warn;
     Ok((mtype, inf_ctx, varargs_elem_raw))
 }
 
@@ -2792,7 +3309,7 @@ pub(crate) fn resolve_qualified_method(
                 pt,
             );
         }
-        best_err = pick_better(ctx, best_err, sym);
+        best_err = pick_phase_error(ctx, best_err, sym);
         if ctx.syms[sym].kind == Kind::Ambiguous {
             break;
         }
@@ -2857,7 +3374,7 @@ pub(crate) fn resolve_unqualified_method(
             );
         }
         let prev = best_err;
-        best_err = pick_better(ctx, best_err, sym);
+        best_err = pick_phase_error(ctx, best_err, sym);
         if best_err != prev && site != ctx.symtab.no_type {
             err_site = site;
         }
@@ -2906,7 +3423,41 @@ fn finalize_method_match(
     phase: MethodResolutionPhase,
     pt: Option<TypeId>,
 ) -> MethodResolutionResult {
-    match raw_instantiate(
+    let raw_mt_for_diag = types::member_type(ctx, site, sym);
+    let inferred_tvars_str: Option<String> = if typeargtypes.is_empty()
+        && let TypeKind::ForAll { ref tvars, .. } = ctx.types[raw_mt_for_diag].kind
+        && !tvars.is_empty()
+    {
+        Some(
+            tvars
+                .iter()
+                .map(|&t| format_type_name(ctx, t))
+                .collect::<Vec<_>>()
+                .join(","),
+        )
+    } else {
+        None
+    };
+
+    let tree_pos = ctx.trees[ctx.envs[env].tree].pos;
+    let check_diag_pos = if tree_pos != 0 { tree_pos } else { pos };
+
+    let has_functional_deferred_arg = argtypes.iter().any(|&a| {
+        deferred_attr::deferred_tree(ctx, a).is_some_and(|t| {
+            let inner = tree_info::skip_parens(&ctx.trees, t);
+            matches!(
+                ctx.trees[inner].kind,
+                TreeKind::Lambda { .. } | TreeKind::MemberReference { .. }
+            )
+        })
+    });
+    let should_intercept_diags = inferred_tvars_str.is_some() || has_functional_deferred_arg;
+
+    if should_intercept_diags {
+        ctx.log.push_deferred();
+    }
+    let errs_before = ctx.log.nerrors();
+    let inst_res = raw_instantiate(
         ctx,
         env,
         site,
@@ -2917,7 +3468,80 @@ fn finalize_method_match(
         phase.is_varargs_required(),
         pt,
         DeferredAttrMode::Check,
-    ) {
+    );
+    let check_diags = if should_intercept_diags {
+        ctx.log.pop_deferred()
+    } else {
+        Vec::new()
+    };
+
+    // When Check-mode attribution of a deferred lambda/conditional/switch argument fails with
+    // `prob.found.req: (compiler.misc.incompatible.*)`, report the call-site diagnostic at the
+    // call's `(` pos (1:1 with javac `Infer.checkInference` / `Resolve.checkMethod`).
+    let mut wrapped_infer_error = false;
+    let mut had_replayed_error = ctx.log.nerrors() > errs_before;
+    let any_deferred_arg_err = inst_res.is_err()
+        || argtypes.iter().any(|&a| {
+            deferred_attr::deferred_tree(ctx, a).is_some_and(|t| {
+                ctx.trees[t]
+                    .ty
+                    .is_some_and(|ty| ctx.types[ty].tag == TypeTag::Error)
+            })
+        });
+    if should_intercept_diags
+        && (inferred_tvars_str.is_some() || any_deferred_arg_err)
+        && let Some(incompat_frag) = check_diags.iter().find_map(|d| {
+            if d.kind == crate::util::DiagnosticKind::Error
+                && d.key.as_deref() == Some("compiler.err.prob.found.req")
+                && let Some(first_arg) = d.raw_args.first()
+                && first_arg.starts_with("(compiler.misc.incompatible.")
+            {
+                Some(first_arg.clone())
+            } else {
+                None
+            }
+        })
+    {
+        let non_err: Vec<_> = check_diags
+            .into_iter()
+            .filter(|d| d.kind != crate::util::DiagnosticKind::Error)
+            .collect();
+        ctx.log.report_deferred(non_err);
+        if let Some(ref tvars_str) = inferred_tvars_str {
+            let frag = format!(
+                "(compiler.misc.infer.no.conforming.assignment.exists: {tvars_str}, {incompat_frag})"
+            );
+            ctx.log.error(
+                check_diag_pos,
+                "compiler.err.prob.found.req",
+                vec![frag.clone()],
+                format!("incompatible types: {frag}"),
+            );
+        } else {
+            let reason = if phase.is_varargs_required() {
+                format!("(compiler.misc.varargs.argument.mismatch: {incompat_frag})")
+            } else {
+                format!("(compiler.misc.no.conforming.assignment.exists: {incompat_frag})")
+            };
+            let err_sym = wrong_method_error(ctx, sym, reason);
+            let _ = access_base(
+                ctx,
+                err_sym,
+                check_diag_pos,
+                site,
+                ctx.syms[sym].name,
+                true,
+                argtypes,
+                typeargtypes,
+            );
+        }
+        wrapped_infer_error = true;
+    } else if should_intercept_diags {
+        had_replayed_error |= deferred_attr::has_error_diag(&check_diags);
+        ctx.log.report_deferred(check_diags);
+    }
+
+    match inst_res {
         Ok((mtype, inf_ctx, varargs_element)) => {
             if phase.is_varargs_required()
                 && !ctx.envs[env].info.is_speculative
@@ -2993,12 +3617,19 @@ fn finalize_method_match(
             }
         }
         Err(msg) => {
-            ctx.log.error(
-                pos,
-                "compiler.err.cant.apply.symbol",
-                vec![format_sym_name(ctx, sym), msg.clone()],
-                format!("cannot apply method {}: {msg}", format_sym_name(ctx, sym)),
-            );
+            if !wrapped_infer_error && !had_replayed_error {
+                let err_sym = wrong_method_error(ctx, sym, msg);
+                let _ = access_base(
+                    ctx,
+                    err_sym,
+                    check_diag_pos,
+                    site,
+                    ctx.syms[sym].name,
+                    true,
+                    argtypes,
+                    typeargtypes,
+                );
+            }
             MethodResolutionResult {
                 sym,
                 mtype: types::member_type(ctx, site, sym),
@@ -3375,8 +4006,14 @@ pub(crate) fn resolve_method_reference(
         let compat = types::is_subtype(ctx, first_param, site)
             || types::is_subtype(ctx, erased_fp, erased_site);
         if compat {
-            let lookup_site = if types::is_raw(ctx, site) && types::is_subtype(ctx, first_param, site) {
-                first_param
+            let site_is_unparam_decl = ctx.types[site]
+                .tsym
+                .is_some_and(|s| ctx.syms[s].ty == site && !types::type_args(ctx, site).is_empty());
+            let lookup_site = if types::is_raw(ctx, site) || site_is_unparam_decl {
+                ctx.types[site]
+                    .tsym
+                    .and_then(|s| types::as_super(ctx, first_param, s))
+                    .unwrap_or(first_param)
             } else {
                 site
             };
@@ -3626,7 +4263,7 @@ pub(crate) fn check_enclosing_instance(
                 ctx.log.error(
                     pos,
                     "compiler.err.non-static.cant.be.ref",
-                    vec!["this".to_owned()],
+                    vec!["kindname.variable".to_owned(), "this".to_owned()],
                     "non-static variable this cannot be referenced from a static context".to_owned(),
                 );
             } else if ctx.envs[e].info.is_self_call || ctx.envs[e].info.is_ctor_prologue {
@@ -3701,16 +4338,31 @@ pub(crate) fn access_base(
                     _ => format_sym_name(ctx, s),
                 },
             );
-            let access_str = err_sym.map_or("private", |s| format_access_modifier(ctx.syms[s].flags));
+            let access_flags = err_sym.map_or(0, |s| ctx.syms[s].flags & flags::ACCESS_FLAGS);
             let owner_name = err_sym
                 .and_then(|s| ctx.syms[s].owner)
                 .map_or_else(|| site_str.clone(), |o| format_owner_for_diag(ctx, o));
-            ctx.log.error(
-                pos,
-                "compiler.err.report.access",
-                vec![target_name.clone(), access_str.to_owned(), owner_name.clone()],
-                format!("{target_name} has {access_str} access in {owner_name}"),
-            );
+            if access_flags == flags::PUBLIC {
+                ctx.log.error(
+                    pos,
+                    "compiler.err.not.def.access.class.intf.cant.access",
+                    vec![target_name.clone(), owner_name.clone()],
+                    format!("{target_name} in {owner_name} is defined in an inaccessible class or interface"),
+                );
+            } else {
+                let access_str =
+                    err_sym.map_or("private", |s| format_access_modifier(ctx.syms[s].flags));
+                ctx.log.error(
+                    pos,
+                    "compiler.err.report.access",
+                    vec![
+                        target_name.clone(),
+                        access_str.to_owned(),
+                        owner_name.clone(),
+                    ],
+                    format!("{target_name} has {access_str} access in {owner_name}"),
+                );
+            }
         }
         Kind::StaticErr => {
             if msg.contains("before supertype constructor") {
@@ -3732,7 +4384,7 @@ pub(crate) fn access_base(
                     || ("kindname.variable", name_str.clone()),
                     |s| {
                         let d = match ctx.syms[s].kind {
-                            Kind::Mth => format_method_sig(ctx, s),
+                            Kind::Mth => format_method_sig_with_tvars(ctx, s, true),
                             Kind::Typ => format_qualified_sym_name(ctx, s),
                             _ => format_sym_name(ctx, s),
                         };
@@ -3826,8 +4478,15 @@ pub(crate) fn access_base(
                     format!("method {m_name} in {owner_disp} cannot be applied: {msg}"),
                 );
             } else {
+                let mut captures = Vec::new();
                 let formal_params = if msym != ctx.symtab.no_symbol {
-                    types::param_types(ctx, ctx.syms[msym].ty)
+                    let mt = if site != ctx.symtab.no_type {
+                        let raw_mt = types::member_type(ctx, site, msym);
+                        source_constructor_type(ctx, msym, raw_mt)
+                    } else {
+                        ctx.syms[msym].ty
+                    };
+                    types::param_types(ctx, mt)
                 } else {
                     Vec::new()
                 };
@@ -3836,7 +4495,7 @@ pub(crate) fn access_base(
                 } else {
                     formal_params
                         .iter()
-                        .map(|&p| format_type_name(ctx, p))
+                        .map(|&p| format_type_name_cap(ctx, p, Some(pos), &mut captures))
                         .collect::<Vec<_>>()
                         .join(",")
                 };
@@ -3845,9 +4504,31 @@ pub(crate) fn access_base(
                 } else {
                     argtypes
                         .iter()
-                        .map(|&a| format_type_name(ctx, a))
+                        .map(|&a| format_type_name_cap(ctx, a, Some(pos), &mut captures))
                         .collect::<Vec<_>>()
                         .join(",")
+                };
+                let final_msg = if captures.len() >= 2
+                    && formal_params.len() == argtypes.len()
+                    && msg.starts_with(
+                        "(compiler.misc.no.conforming.assignment.exists: (compiler.misc.inconvertible.types:",
+                    ) {
+                    formal_params
+                        .iter()
+                        .zip(argtypes.iter())
+                        .find(|&(&f, &a)| !types::is_assignable(ctx, a, f, &mut false))
+                        .map_or_else(
+                            || msg.clone(),
+                            |(&f, &a)| {
+                                let a_str = format_type_name_cap(ctx, a, Some(pos), &mut captures);
+                                let f_str = format_type_name_cap(ctx, f, Some(pos), &mut captures);
+                                format!(
+                                    "(compiler.misc.no.conforming.assignment.exists: (compiler.misc.inconvertible.types: {a_str}, {f_str}))"
+                                )
+                            },
+                        )
+                } else {
+                    msg.clone()
                 };
                 ctx.log.error(
                     pos,
@@ -3859,10 +4540,10 @@ pub(crate) fn access_base(
                         actuals_str.clone(),
                         owner_kind,
                         owner_disp.clone(),
-                        msg.clone(),
+                        final_msg.clone(),
                     ],
                     format!(
-                        "method {m_name} in {owner_disp} cannot be applied to given types ({actuals_str}): {msg}"
+                        "method {m_name} in {owner_disp} cannot be applied to given types ({actuals_str}): {final_msg}"
                     ),
                 );
             }
@@ -3881,12 +4562,13 @@ pub(crate) fn access_base(
             } else {
                 name_str.clone()
             };
+            let mut captures = Vec::new();
             let actuals_str = if argtypes.is_empty() {
                 "compiler.misc.no.args".to_owned()
             } else {
                 argtypes
                     .iter()
-                    .map(|&a| format_type_name(ctx, a))
+                    .map(|&a| format_type_name_cap(ctx, a, Some(pos), &mut captures))
                     .collect::<Vec<_>>()
                     .join(",")
             };
@@ -3901,7 +4583,13 @@ pub(crate) fn access_base(
                 let owner_disp = ctx.syms[csym]
                     .owner
                     .map_or_else(|| site_str.clone(), |o| format_owner_for_diag(ctx, o));
-                let sig = format_method_sig_with_tvars(ctx, csym, true);
+                let cmt = if site != ctx.symtab.no_type {
+                    let raw_mt = types::member_type(ctx, site, csym);
+                    source_constructor_type(ctx, csym, raw_mt)
+                } else {
+                    ctx.syms[csym].ty
+                };
+                let sig = format_method_sig_with_type(ctx, csym, cmt, true, &mut captures);
                 let reason = if ckind == Kind::Hidden {
                     let acc = format_access_modifier(ctx.syms[csym].flags);
                     format!("(compiler.misc.report.access: {sig}, {acc}, {owner_disp})")
@@ -3946,9 +4634,14 @@ pub(crate) fn access_base(
             if qualified || site != ctx.symtab.no_type {
                 let loc_kind = type_kind_name_key(ctx, site);
                 let loc = format!("(compiler.misc.location: {loc_kind}, {site_str}, null)");
+                let err_key = if kind == Kind::AbsentMth {
+                    "compiler.err.cant.resolve.location.args"
+                } else {
+                    "compiler.err.cant.resolve.location"
+                };
                 ctx.log.error(
                     pos,
-                    "compiler.err.cant.resolve.location",
+                    err_key,
                     vec![
                         absent_kind.to_owned(),
                         name_str.clone(),

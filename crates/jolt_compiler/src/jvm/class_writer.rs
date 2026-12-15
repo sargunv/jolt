@@ -596,6 +596,11 @@ impl ClassWriter {
                 let idx = self.pool.put_class_type(ctx, ty);
                 self.put_u2(idx);
             }
+            VerificationType::Array(dims, elem) => {
+                self.put_u1(ITEM_OBJECT);
+                let idx = self.pool.put_class_array_type(ctx, dims, elem);
+                self.put_u2(idx);
+            }
             VerificationType::Uninitialized(_, offset) => {
                 self.put_u1(ITEM_UNINITIALIZED);
                 self.put_u2(offset);

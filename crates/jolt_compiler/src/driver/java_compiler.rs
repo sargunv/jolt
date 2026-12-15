@@ -36,11 +36,11 @@ pub(crate) fn compile(ctx: &mut CompilerContext<'_>, sources: &[Source]) {
     // 2. Modules + Enter (+ TypeEnter, MemberEnter, Annotate)
     crate::comp::modules::init_modules(ctx, &roots);
     crate::comp::enter::complete(ctx, &roots);
-    if ctx.log.nerrors() > 0 {
-        return;
-    }
 
     // 3. BY_TODO loop: attribute -> flow -> desugar -> generate
+    // Note: matching JavaCompiler.java BY_TODO, attribute() runs even when Enter
+    // reported errors so Check/Attr report secondary diagnostics; flow/desugar/generate
+    // are gated by error count.
     while let Some(env) = ctx.todo.pop() {
         compile_env(ctx, env);
     }
