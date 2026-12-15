@@ -716,14 +716,12 @@ impl Code {
 
     pub(crate) fn into_method_code(mut self) -> MethodCode {
         self.compress_catch_table();
-        let mut lines = self.line_info;
-        lines.reverse();
         MethodCode {
             max_stack: self.max_stack as u16,
             max_locals: self.max_locals as u16,
             code: self.code,
             exception_table: self.catch_info,
-            line_number_table: lines,
+            line_number_table: self.line_info,
             stack_map_table: self.stack_map_table,
             local_var_table: self.var_buffer,
             code_type_annotations: self.code_type_annotations,

@@ -251,6 +251,9 @@ fn do_call(
 }
 
 fn make_concat_with_constants_bsm(ctx: &mut CompilerContext<'_>) -> SymId {
+    if let Some(lookup_sym) = ctx.types[ctx.symtab.method_handles_lookup_type].tsym {
+        ctx.complete(lookup_sym);
+    }
     let owner = ctx.types[ctx.symtab.string_concat_factory_type]
         .tsym
         .expect("StringConcatFactory symbol");

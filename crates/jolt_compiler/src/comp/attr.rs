@@ -866,7 +866,7 @@ fn attrib_ctor_body(
     menv: EnvId,
     state: &mut AttrState,
 ) {
-    let stats = match ctx.trees[body_tree].kind.clone() {
+    let mut stats = match ctx.trees[body_tree].kind.clone() {
         TreeKind::Block { stats, .. } => stats,
         _ => {
             attrib_stat_inner(ctx, body_tree, menv, state);
@@ -874,9 +874,35 @@ fn attrib_ctor_body(
         }
     };
 
-    let ctor_call_idx = stats
+    let mut ctor_call_idx = stats
         .iter()
         .position(|&s| tree_info::is_constructor_call(&ctx.trees, s, &ctx.names));
+
+    // Prepend implicit `super();` if missing (JLS §8.8.7, `Attr.visitMethodDef`),
+    // except for `java.lang.Object` and `enum` classes (whose `Enum(String, int)` super call
+    // is synthesized during `Lower`).
+    if ctor_call_idx.is_none()
+        && let Some(csym) = resolve::encl_class_sym(ctx, menv)
+        && Some(csym) != ctx.types[ctx.symtab.object_type].tsym
+        && !ctx.syms[csym].is_enum()
+    {
+        let ctor_pos = ctx.envs[menv]
+            .encl_method
+            .map_or(ctx.trees[body_tree].pos, |m| ctx.trees[m].pos);
+        ctx.make.at(ctor_pos);
+        let super_id = ctx.make.ident(&mut ctx.trees, ctx.names._super);
+        let super_call = ctx.make.apply(&mut ctx.trees, Vec::new(), super_id, Vec::new());
+        let super_exec = ctx.make.exec(&mut ctx.trees, super_call);
+        stats.insert(0, super_exec);
+        if let TreeKind::Block {
+            stats: ref mut bstats,
+            ..
+        } = ctx.trees[body_tree].kind
+        {
+            bstats.insert(0, super_exec);
+        }
+        ctor_call_idx = Some(0);
+    }
 
     let mut info = ctx.envs[menv].info.clone();
     info.scope = ctx.scopes.dup(info.scope);
@@ -2535,7 +2561,9 @@ fn is_type_expr(ctx: &CompilerContext<'_>, tree: TreeId) -> bool {
                 && !matches!(
                     ctx.trees[inner].kind,
                     TreeKind::Ident { name, .. } | TreeKind::Select { name, .. }
-                    if name == ctx.names._this || name == ctx.names._super
+                    if name == ctx.names._this
+                        || name == ctx.names._super
+                        || name == ctx.names._class
                 )
         }
         TreeKind::TypeApply { .. }

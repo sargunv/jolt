@@ -764,6 +764,7 @@ fn base_env(ctx: &mut CompilerContext<'_>, tree: TreeId, env: EnvId) -> EnvId {
     let mut info = ctx.envs[outer].info.clone();
     info.scope = base_scope;
     let local_env = ctx.envs.dup(outer, tree, info);
+    ctx.envs[local_env].encl_class = tree;
     ctx.envs[local_env].base_clause = true;
     ctx.envs[local_env].outer = Some(outer);
     local_env

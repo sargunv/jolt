@@ -169,7 +169,7 @@ impl DeferredAttrContext {
             self.nodes[idx].resolved_type = Some(res_ty);
 
             // Harvest output constraints from the attributed expression into `inf_ctx`
-            incorporate_deferred_result(ctx, tree, res_ty, formal_type, inf_ctx)?;
+            incorporate_deferred_result(ctx, tree, res_ty, formal_type, self.phase, inf_ctx)?;
         }
 
         Ok(())
@@ -203,12 +203,17 @@ fn incorporate_deferred_result(
     tree: TreeId,
     res_ty: TypeId,
     formal_type: TypeId,
+    phase: MethodResolutionPhase,
     inf_ctx: &mut InferenceContext,
 ) -> Result<(), InferenceException> {
-    if ctx.types[res_ty].tag == TypeTag::Error || inf_ctx.is_empty() {
+    if ctx.types[res_ty].tag == TypeTag::Error {
         return Ok(());
     }
-    let formal_u = inf_ctx.as_undet_var(ctx, formal_type);
+    let formal_u = if inf_ctx.is_empty() {
+        formal_type
+    } else {
+        inf_ctx.as_undet_var(ctx, formal_type)
+    };
     let inner = tree_info::skip_parens(&ctx.trees, tree);
 
     match ctx.trees[inner].kind {
@@ -281,14 +286,19 @@ fn incorporate_deferred_result(
         }
         _ => {
             let mut warn = false;
-            let res_boxed = if types::is_primitive(ctx, res_ty)
-                && ctx.types[formal_u].tag == TypeTag::UndetVar
-            {
-                types::boxed_type_or_type(ctx, res_ty)
+            let compatible = if phase == MethodResolutionPhase::Basic {
+                types::is_subtype_unchecked(ctx, res_ty, formal_u, &mut warn)
             } else {
-                res_ty
+                let res_boxed = if types::is_primitive(ctx, res_ty)
+                    && ctx.types[formal_u].tag == TypeTag::UndetVar
+                {
+                    types::boxed_type_or_type(ctx, res_ty)
+                } else {
+                    res_ty
+                };
+                types::is_convertible(ctx, res_boxed, formal_u, &mut warn)
             };
-            if !types::is_convertible(ctx, res_boxed, formal_u, &mut warn) {
+            if !compatible {
                 return Err(InferenceException::new(
                     "compiler.misc.infer.no.conforming.instance.exists",
                     "deferred argument type is not convertible to formal parameter type",

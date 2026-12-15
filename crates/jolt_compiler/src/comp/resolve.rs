@@ -335,7 +335,15 @@ pub(crate) fn is_accessible(
         if access == flags::PUBLIC {
             return is_package_accessible(ctx, env, owner);
         }
-        return packge_of(ctx, cur_class) == Some(owner);
+        let cur_pkg = if cur_class == ctx.symtab.predef_class {
+            match ctx.trees[ctx.envs[env].toplevel].kind {
+                TreeKind::CompilationUnit { packge, .. } => packge,
+                _ => None,
+            }
+        } else {
+            packge_of(ctx, cur_class)
+        };
+        return cur_pkg == Some(owner);
     }
 
     // Class member (field, method, constructor, nested class)
@@ -629,7 +637,9 @@ pub(crate) fn find_ident_in_package(
                 }
             }
         }
-        // Enter and probe via ClassFinder
+        // Enter and return subpackage (matches `Resolve.findIdentInPackage`: intermediate
+        // package prefixes like `org.apache` in `org.apache.log4j.Level` need not contain
+        // direct `.class` files themselves).
         let msym = module_of_pkg(ctx, pck).unwrap_or(ctx.symtab.unnamed_module);
         let subpkg = ctx.symtab.enter_package(
             msym,
@@ -640,9 +650,7 @@ pub(crate) fn find_ident_in_package(
             &mut ctx.scopes,
         );
         ctx.complete(subpkg);
-        if (ctx.syms[subpkg].flags & flags::EXISTS) != 0 {
-            return subpkg;
-        }
+        return subpkg;
     }
 
     best

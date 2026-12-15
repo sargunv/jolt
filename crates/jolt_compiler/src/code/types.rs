@@ -2819,7 +2819,18 @@ fn is_subtype_internal(
             let ub = upper_bound(ctx, t);
             ub != t && is_subtype_internal(ctx, ub, s, false, cache, depth + 1)
         }
-        TypeKind::Class(_) => {
+        TypeKind::Class(c) => {
+            if c.is_union {
+                if !c.alternatives.is_empty() {
+                    return c
+                        .alternatives
+                        .iter()
+                        .all(|&alt| is_subtype_internal(ctx, alt, s, false, cache, depth + 1));
+                }
+                if let Some(sup) = c.supertype_field {
+                    return is_subtype_internal(ctx, sup, s, false, cache, depth + 1);
+                }
+            }
             let Some(s_sym) = ctx.types[s].tsym else {
                 return false;
             };

@@ -377,7 +377,10 @@ impl PoolWriter {
 
     /// Put a field or method reference (`PoolWriter.putMember`).
     pub(crate) fn put_member_ref(&mut self, ctx: &CompilerContext<'_>, sym: SymId) -> u16 {
-        let (tag, owner_sym, owner_name, name, desc) = member_ref_parts(ctx, sym);
+        let (tag, owner_sym, owner_name, name, desc, inners) = member_ref_parts(ctx, sym);
+        for c in inners {
+            self.enter_inner(ctx, c);
+        }
         let key = match tag {
             CONSTANT_FIELDREF => PoolKey::FieldRef {
                 owner: owner_name.clone(),
@@ -531,7 +534,10 @@ impl PoolWriter {
         ref_kind: u8,
         sym: SymId,
     ) -> u16 {
-        let (member_tag, _owner_sym, owner, name, desc) = member_ref_parts(ctx, sym);
+        let (member_tag, _owner_sym, owner, name, desc, inners) = member_ref_parts(ctx, sym);
+        for c in inners {
+            self.enter_inner(ctx, c);
+        }
         let key = PoolKey::MethodHandle {
             ref_kind,
             member_tag,
@@ -843,7 +849,10 @@ pub(crate) fn field_put_handle_kind(ctx: &CompilerContext<'_>, sym: SymId) -> u8
     }
 }
 
-fn member_ref_parts(ctx: &CompilerContext<'_>, sym: SymId) -> (u8, SymId, String, NameId, String) {
+fn member_ref_parts(
+    ctx: &CompilerContext<'_>,
+    sym: SymId,
+) -> (u8, SymId, String, NameId, String, Vec<SymId>) {
     let data = &ctx.syms[sym];
     let owner_sym = data
         .owner
@@ -857,9 +866,9 @@ fn member_ref_parts(ctx: &CompilerContext<'_>, sym: SymId) -> (u8, SymId, String
         CONSTANT_METHODREF
     };
     let owner_name = class_internal_name(ctx, owner_sym);
-    let mut unused_inners = Vec::new();
-    let desc = symbol_descriptor(ctx, sym, &mut unused_inners);
-    (tag, owner_sym, owner_name, data.name, desc)
+    let mut inners = Vec::new();
+    let desc = symbol_descriptor(ctx, sym, &mut inners);
+    (tag, owner_sym, owner_name, data.name, desc, inners)
 }
 
 fn build_bsm_key(
@@ -868,7 +877,7 @@ fn build_bsm_key(
     bsm_sym: SymId,
     static_args: &[LoadableConstant],
 ) -> BsmKey {
-    let (bsm_member_tag, _owner_sym, bsm_owner, bsm_name, bsm_desc) =
+    let (bsm_member_tag, _owner_sym, bsm_owner, bsm_name, bsm_desc, _) =
         member_ref_parts(ctx, bsm_sym);
     let args = static_args.iter().map(|a| bsm_arg_key(ctx, a)).collect();
     BsmKey {
@@ -907,7 +916,7 @@ fn bsm_arg_key(ctx: &CompilerContext<'_>, arg: &LoadableConstant) -> BsmArgKey {
             BsmArgKey::MethodType(type_sig(ctx, erased, &mut Vec::new()))
         }
         LoadableConstant::MethodHandle { kind, sym } => {
-            let (member_tag, _o, owner, name, desc) = member_ref_parts(ctx, *sym);
+            let (member_tag, _o, owner, name, desc, _) = member_ref_parts(ctx, *sym);
             BsmArgKey::MethodHandle {
                 ref_kind: *kind,
                 member_tag,
