@@ -1,194 +1,165 @@
 # How Jolt works
 
-This page is a high-level narration of how Jolt parses, lays out, and prints
-Java source code. For per-item signatures and invariants, build rustdoc with
+This page walks through how Jolt turns Java source into formatted output. For
+exact signatures and per-item contracts, build rustdoc with
 `cargo doc --workspace --no-deps --document-private-items`.
 
-## Crates and boundaries
+## Crates
 
-Both user-facing distributions—the native `jolt` CLI (`jolt_cli`) and the dprint
-WebAssembly plugin (`jolt_fmt_dprint`)—share the same configuration schema
-(`jolt_config`) and formatter engine (`jolt_formatter`):
+The native CLI (`jolt_cli`) and the dprint WebAssembly plugin
+(`jolt_fmt_dprint`) share the same configuration crate (`jolt_config`) and the
+same formatter (`jolt_formatter`):
 
-```text
-jolt_cli ───────┬─▶ jolt_config ─┐
-jolt_fmt_dprint ┘                ▼
-                          jolt_formatter ─▶ jolt_java_syntax ─▶ jolt_syntax
-                                 └───────────────────────────────────▲
-```
+<Diagram name="crates" />
 
-Each crate has one job:
+`jolt_syntax` provides the lossless arena tree, cursors, diagnostics, and parser
+primitives. `jolt_java_syntax` layers the Java lexer, grammar rules, error
+recovery, and schema-generated typed AST wrappers on top of it. `jolt_formatter`
+owns comment placement, `@formatter:off` handling, the document IR, the Java
+formatting rules, doc-comment reflow, and the printer.
 
-- **`jolt_syntax`** provides the language-agnostic lossless syntax tree (stored
-  in a flat arena), lightweight `Copy` cursors, diagnostics, and parser
-  primitives.
-- **`jolt_java_syntax`** implements the Java lexer, grammar rules, error
-  recovery, and schema-generated typed AST wrappers.
-- **`jolt_formatter`** owns comment placement, `@formatter:off` handling, the
-  layout Document IR, the Java formatting rules, Javadoc/Markdown doc-comment
-  reflow, and the bounded printer.
+Syntax crates own tree shape and error recovery; the formatter never re-parses
+or walks raw token streams to infer grammar rules.
 
-Layout decisions never leak into the parser, and the formatter never re-parses
-or inspects raw token streams to rediscover syntax.
+## Pipeline
 
-## The formatting pipeline
+Formatting a file runs in five linear or explicitly bounded stages:
 
-Formatting a file runs in five linear (or explicitly bounded) stages:
-
-```text
-source ──lex──▶ tokens+trivia ──parse──▶ completed nodes ──build──▶ SyntaxTree
-                                                                        │
-                                               comment placement pass ◀─┤
-                                               formatter-ignore scan  ◀─┘
-                                                                        │
-                             Formatter::node (chokepoint) ──rules──▶ Doc arena
-                                                                        │
-                                                     printer ──chunks──▶ Sink
-```
+<Diagram name="pipeline" />
 
 ### 1. Lexing and lossless parsing
 
-The lexer scans borrowed `&str` slices without copying text, attaching
-whitespace and comments as leading and trailing trivia on every token.
+The lexer scans borrowed slices of the input without cloning text, attaching
+whitespace and comments to every token as leading and trailing trivia.
 
-The parser consumes tokens and records completed nodes in postorder, then builds
-a single flat arena `SyntaxTree` where every node has a fixed slot layout
-generated from the Java schema. `SyntaxNode` and `SyntaxToken` are cheap `Copy`
-handles `(tree_ptr, source, u32)`—so navigating parents, siblings, and adjacent
-tokens is `O(1)`, and hashing or comparing cursors compares IDs rather than
-source text.
+The parser records completed nodes in postorder and packs them into one flat
+arena (`SyntaxTree`) where each node kind has a fixed slot layout generated from
+the Java schema. `SyntaxNode` and `SyntaxToken` are `Copy` handles carrying a
+tree pointer, source reference, and `u32` ID. Moving to a parent, sibling, or
+neighboring token is `O(1)`, and cursor equality compares IDs rather than text.
 
-Error recovery is lossless and explicit:
-
-- Deep speculative nesting is capped at `MAX_DEPTH` using a precomputed bracket
-  table so pathological input cannot blow the stack or go quadratic.
-- Any node whose children do not match its schema is flagged `MALFORMED` and
-  retains its raw children; `HAS_RECOVERY` propagates to ancestors.
-- Unparseable regions stay in the tree so `--format-with-errors` can format
-  clean parts normally and print malformed subtrees byte for byte without
-  dropping or inventing tokens.
+Error recovery stays bounded and lossless. Speculative nesting is capped at
+`MAX_DEPTH` using a precomputed table of matching brackets so pathological input
+cannot overflow the stack or go quadratic. Any node whose children do not fit
+its schema is marked `MALFORMED` and keeps its raw children, while
+`HAS_RECOVERY` propagates up to its ancestors. Nothing is dropped or invented,
+so `--format-with-errors` can format every clean subtree normally and print
+malformed subtrees verbatim.
 
 ### 2. Comment placement and ignore ranges
 
-Formatting rules never inspect token trivia directly and never decide ad hoc how
-a comment should print. Before layout begins, a single pre-layout pass walks all
-comments and classifies each one relative to its surrounding syntax:
+Formatting rules do not read token trivia or decide where comments go. Before
+layout starts, one pass walks every comment in the tree and attaches it as
+leading (own-line, start-of-line, or inline), trailing (end-of-line or inline),
+or dangling (inside an empty body or list).
 
-- **Leading** (own-line, start-of-line, or inline before a node/token)
-- **Trailing** (end-of-line or inline after a node/token)
-- **Dangling** (inside an empty body or list)
+Generic rules handle most cases, such as keeping comments inside delimiters and
+moving `,` or `;` before end-of-line comments. Five Java-specific hooks in
+`java::place_comment` (H1 through H5) handle the exceptions:
 
-Generic placement rules cover most cases (keeping comments inside delimiters,
-moving `,` and `;` before end-of-line comments). Five Java-specific hooks
-(`java::place_comment`, **H1–H5**) handle the remaining cases:
-
-- **H1**: moves non-inline comments between a header and its body `{` (or
-  promoted body) to the first line inside the body (except a `/**` comment
-  before a type body with members, which stays before `{`).
-- **H2**: treats `<`/`>` of type parameter and argument lists as brackets while
+- H1 moves a non-inline comment between a header and its body `{` (or promoted
+  body) to the first line inside the body, except a `/**` comment before a type
+  body with members, which stays before `{` so it does not document the first
+  member.
+- H2 treats `<` and `>` of type parameter and argument lists as brackets while
   leaving comparison operators alone.
-- **H3**: keeps end-of-line comments before a stray `;` attached to the code
-  before the `;` so removing the semicolon does not drop the comment onto a new
+- H3 keeps an end-of-line comment before a stray `;` attached to the code before
+  the `;`, so removing the semicolon does not drop the comment onto the next
   line.
-- **H4**: keeps end-of-line comments after a single-statement body inside the
-  braces added by brace promotion (`if (a) return; // c`).
-- **H5**: keeps end-of-line block comments after `(`, `[`, `<`, assignment
-  operators, or before header clauses inline with what follows so a second pass
-  makes the same decision.
+- H4 keeps an end-of-line comment after a promoted single-statement body inside
+  the new braces (`if (a) return; // c`).
+- H5 keeps an end-of-line block comment after `(`, `[`, `<`, or an assignment
+  operator, or before a declaration header clause, inline with what follows so a
+  second pass makes the same decision.
 
-At the same time, Jolt records `@formatter:off` / `@formatter:on` ranges between
-sibling items of a body or top-level compilation unit.
+In the same setup step, Jolt records `@formatter:off` and `@formatter:on` ranges
+between sibling items of a body or compilation unit.
 
 ### 3. Building the layout document
 
-Each Java syntax node is formatted through a single chokepoint
-(`Formatter::node` and `Formatter::token`), which automatically emits its
-attached leading, dangling, and trailing comments and records every comment and
-token emission. Debug builds assert that every comment in the tree is emitted
-exactly once.
+Every rule emits syntax nodes through `Formatter::node` and source tokens
+through `Formatter::token`. Those chokepoints automatically attach each item's
+leading, dangling, and trailing comments and track emissions. Debug builds
+assert that every comment in the tree is emitted once.
 
 Rules append compact 12-byte commands into a flat `Doc` arena with precomputed
-flat widths and forced-break flags: text slices borrowed from source, groups,
-indentation, soft/hard lines, `if_break`, line suffixes (for end-of-line
-comments), `hang`, `hug`, and dual-form `DocComment` nodes.
+flat widths and forced-break flags: borrowed text slices, groups, indentation,
+soft and hard lines, `if_break`, line suffixes for end-of-line comments, `hang`,
+`hug`, and dual-form `DocComment` nodes.
 
-Two structural safeguards keep document construction predictable:
+Two design constraints keep document building safe and predictable:
 
-- **Deep spines**: left-deep binary chains, `else if` chains, and postfix
-  receiver chains (`a.b().c()...`) can be arbitrarily deep in Java. Their rules
-  walk the spine iteratively instead of recursing through `Formatter::node`, so
-  20,000-element chains format cleanly even inside a 256 KiB native stack or 1
-  MiB WebAssembly stack.
-- **Closed normalizations (N1–N10)**: Jolt applies semantic-preserving edits
-  only on recovery-free nodes, restricted to ten explicit rules:
-  - **N1**: import grouping and sorting (respecting comment and error barriers)
-  - **N2**: declaration modifier ordering (respecting comment barriers)
-  - **N3**: module directive grouping/sorting and `requires` modifier order
-  - **N4**: brace promotion on single-statement control-flow bodies
-  - **N5**: redundant `;` removal
-  - **N6**: redundant parenthesis removal (binary chains, switch guards, single
-    untyped lambda parameters—only when comment-free)
-  - **N7**: readability parentheses around nested bitwise/shift binary operands
-  - **N8**: trailing commas on broken array initializers and member-free enums
-  - **N9**: comment margin/trailing-whitespace cleanup and doc-comment reflow
-  - **N10**: `\n` line endings, single trailing newline, BOM and trailing SUB
+Left-deep binary chains, `else if` chains, and postfix receiver chains
+(`a.b().c()...`) have unbounded depth in Java, so their rules walk the spine in
+an explicit loop instead of recursing through `Formatter::node`. That lets a
+20,000-element chain format inside a 256 KiB thread stack or a 1 MiB WebAssembly
+stack.
+
+Semantic-preserving rewrites apply only to recovery-free nodes and are limited
+to a closed list of ten normalizations (N1 through N10):
+
+- N1: import grouping and sorting, respecting comment and error barriers.
+- N2: declaration modifier ordering, respecting comment barriers.
+- N3: module directive grouping and sorting, and `requires` modifier order.
+- N4: adding braces around single-statement control-flow bodies.
+- N5: removing redundant semicolons.
+- N6: removing redundant parentheses (binary chains, switch guards, single
+  untyped lambda parameters) when they carry no comments.
+- N7: adding readability parentheses around nested bitwise and shift operands.
+- N8: trailing commas on broken array initializers and member-free enums.
+- N9: comment margin alignment, trailing-whitespace cleanup, and doc-comment
+  reflow.
+- N10: `\n` line endings, one trailing newline, and preserving BOM and trailing
+  SUB.
 
 ### 4. Reflowing doc comments
 
-The `markup` module parses Javadoc (`/** ... */`) using a port of `javac`'s own
-doc-comment reader and parses Markdown (`///`) doc comments using
-`pulldown-cmark` layered with `javac`'s block-tag and first-sentence rules.
+The `markup` module reads Javadoc (`/** ... */`) with a port of javac's own
+doc-comment reader and reads Markdown (`///`) doc comments with `pulldown-cmark`
+plus javac's block-tag and first-sentence rules.
 
-Rather than rewriting HTML or Markdown ASTs back to text, Jolt slices the
-original comment into fillable words and verbatim spans (`<pre>`, `<table>`,
-`{@code ...}`, fenced code blocks, aligned plain-text diagrams, etc.) and only
-reflows collapsible whitespace between fillable words. Anything whose `javadoc`
-reading could change stays verbatim.
+Rather than serializing a parsed HTML or Markdown AST back to text, Jolt slices
+the original comment into fillable words and verbatim spans (`<pre>`, `<table>`,
+`{@code ...}`, fenced code blocks, aligned ASCII diagrams, and so on) and only
+reflows collapsible whitespace between fillable words. Anything whose javadoc
+reading depends on raw whitespace stays as written.
 
-Whether a doc comment is safe to reflow also depends on its final output
-position: a comment sharing a line with code must stay as written. Instead of
-guessing before layout, the formatter builds both the reflowed and as-written
-forms in a `DocComment` command, and the printer uses a bounded lookahead
-(`LOOKAHEAD` commands) at print time to check whether the comment starts its
-line and ends with a line break. Because the choice depends only on the printed
-lines, formatting twice always picks the same form.
+Whether a doc comment can be reflowed also depends on its final position: a
+comment sharing a line with code must stay as written. Instead of guessing
+before printing, the formatter stores both the reflowed and as-written forms in
+a `DocComment` command, and the printer looks ahead up to `LOOKAHEAD` commands
+when it reaches the comment to see whether it starts its output line and ends
+with a line break. Because the choice depends only on printed lines, running
+Jolt twice always picks the same form.
 
-### 5. Bounded linear printing
+### 5. Bounded printing
 
-The printer walks the `Doc` arena and writes borrowed chunks directly into a
-`Sink`:
+The printer walks the `Doc` arena and writes borrowed slices to a `Sink`. In
+write mode the sink fills an output buffer; in `--check` mode it compares chunks
+against the original bytes and stops at the first mismatch.
 
-- In write mode, the sink appends to an output buffer.
-- In `--check` mode, the sink compares chunks against the original file bytes
-  and halts immediately at the first difference (`ControlFlow::Break`).
+Every group fit check stops at the end of the line or after `FIT_BUDGET`
+commands, so layout cost stays linear. Besides ordinary flat-or-broken groups,
+the printer supports two bounded layouts:
 
-To prevent pathological layout backtracking, every group fit check is bounded by
-`FIT_BUDGET` commands and stops at the end of the current line. Beyond plain
-flat-or-broken groups, Jolt uses two bounded constructs to produce natural Java
-layouts:
+`hang` lays out values after an operator (`x = value`, `case X -> value;`,
+casts) and a single trailing call on a receiver. It runs at most three bounded
+checks: flat on one line; flat on the next line indented; broken in place after
+the operator when the first line fits and the same outer part would break on the
+next line anyway; otherwise broken on the next line.
 
-- **Hang** (`x = value`, `case X -> value;`, casts, and single trailing member
-  calls): tries at most three bounded checks—(1) flat on one line, (2) flat on
-  the next line indented, (3) broken in place after the operator if the first
-  line fits and the same part would break on the next line anyway, or else (4)
-  broken on the next line.
-- **Hug** (`tasks.register(name, task -> { ... });`): when a call's last
-  argument has a block body (block lambda, anonymous class, switch expression,
-  or text block) and earlier arguments have no forced breaks, one bounded check
-  decides whether the call can stay open on its line up to the body's opening
-  brace instead of breaking every argument onto its own line.
+`hug` handles call arguments whose last argument has a block body (a block
+lambda, anonymous class, switch expression, or text block) when earlier
+arguments have no forced breaks. One bounded check decides whether the call can
+stay open on its line up to the body's opening brace
+(`tasks.register(name, task -> {`) instead of breaking every argument onto its
+own line.
 
-## What keeps Jolt fast
+## Performance notes
 
-- **Zero-copy text**: source tokens, comments, and printed chunks stay borrowed
-  slices of the input buffer.
-- **Flat arenas & compact nodes**: single-arena `SyntaxTree` and 12-byte `Doc`
-  commands keep cache locality high and allocations low.
-- **Bitset-gated comment lookup**: tokens without comments skip comment-table
-  lookups entirely.
-- **No wasted CLI work**: `--check` halts on the first differing byte, and the
-  worker pool caps threads to the number of input files so formatting one file
-  never spins up idle workers.
-- **Optimized builds**: release CLI binaries use profile-guided optimization
-  (`tools/pgo.py`), and the dprint plugin runs through `wasm-opt`
-  (`tools/wasm.sh`).
+Jolt stays fast by keeping text borrowed from the input buffer, packing the
+syntax tree and `Doc` commands into flat arenas, skipping comment-table lookups
+whenever a token's comment bit is clear, halting `--check` on the first
+differing byte, and capping CLI worker threads to the number of input files.
+Release builds add profile-guided optimization for the native binary
+(`tools/pgo.py`) and `wasm-opt` for the WebAssembly plugin (`tools/wasm.sh`).

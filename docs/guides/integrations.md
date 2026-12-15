@@ -1,34 +1,27 @@
 # Integrations
 
-Use Jolt directly as a native CLI, through [dprint](https://dprint.dev), in your
-editor, in Git hooks, or in CI.
+Jolt works directly as a CLI, as a dprint plugin, in editors, in Git hooks, and
+in CI.
 
 ## dprint
 
-Add Jolt to a project with a `dprint.json` file:
+Add Jolt to a project that uses [dprint](https://dprint.dev):
 
 ```sh
 dprint add sargunv/jolt
 ```
 
-Then format or check with dprint as usual:
-
-```sh
-dprint fmt
-dprint check
-```
-
-See [dprint configuration](./configuration#dprint-configuration) for setting
-options under the `"jolt"` key.
+Then run `dprint fmt` and `dprint check` as usual. See
+[dprint configuration](./configuration#dprint) for options in `dprint.json`.
 
 ## Editors
 
-Jolt does not ship dedicated editor plugins. Format in editors either via the
-native CLI over stdin or through dprint's editor extensions.
+Jolt has no dedicated editor plugins. Format in an editor either by piping to
+`jolt fmt -` or through dprint's editor extensions.
 
 ### Zed
 
-Configure the native CLI in `.zed/settings.json` or your user settings:
+Using the native CLI in `.zed/settings.json` or your user settings:
 
 ::: code-group
 
@@ -50,7 +43,7 @@ Configure the native CLI in `.zed/settings.json` or your user settings:
 
 :::
 
-Or format through dprint:
+Or through dprint:
 
 ::: code-group
 
@@ -76,7 +69,7 @@ Or format through dprint:
 
 Configure Jolt in `dprint.json`, install the
 [dprint extension](https://marketplace.visualstudio.com/items?itemName=dprint.dprint),
-and set it as the formatter:
+and select it as the default formatter:
 
 ::: code-group
 
@@ -92,21 +85,18 @@ and set it as the formatter:
 
 ### IntelliJ IDEA
 
-Configure Jolt in `dprint.json`, install the
-[dprint JetBrains plugin](https://plugins.jetbrains.com/plugin/18192-dprint),
-then in `Settings` / `Preferences` → `Tools` → `dprint`:
-
-1. Enable dprint.
-2. Enable **Run dprint on save**.
-3. Enable **Default formatter override** to route IntelliJ's reformat action
-   through dprint.
+Configure Jolt in `dprint.json` and install the
+[dprint JetBrains plugin](https://plugins.jetbrains.com/plugin/18192-dprint).
+Open Settings or Preferences > Tools > dprint, enable dprint, enable Run dprint
+on save, and enable Default formatter override so IntelliJ's reformat action
+routes through dprint.
 
 ### Other editors
 
-Any editor that supports external stdin formatters can run:
+Any editor that can pipe a buffer through an external command can run:
 
 ```sh
-jolt fmt - --stdin-filename <file-path>
+jolt fmt - --stdin-filename <path>
 ```
 
 ## Git hooks
@@ -114,7 +104,7 @@ jolt fmt - --stdin-filename <file-path>
 ### hk
 
 [hk](https://github.com/jdx/hk) passes changed files by name (`{{ files }}`),
-and Jolt still honors `files.exclude`:
+and Jolt still skips paths matched by `files.exclude`:
 
 ::: code-group
 
@@ -132,12 +122,12 @@ steps {
 
 :::
 
-Install once with `hk install`, and run manually with `hk check --all` or
-`hk fix --all`.
+Run `hk install` once to wire up the Git hook, and `hk check --all` or
+`hk fix --all` to run manually.
 
 ### pre-commit
 
-Add a local hook to `.pre-commit-config.yaml`:
+Define a local hook in `.pre-commit-config.yaml`:
 
 ::: code-group
 
@@ -154,13 +144,12 @@ repos:
 
 :::
 
-Install once with `pre-commit install`, and run manually with
-`pre-commit run --all-files`.
+Run `pre-commit install` once, and `pre-commit run --all-files` to run manually.
 
 ## CI
 
-Install Jolt and run `jolt fmt --check .` in your CI workflow. The command exits
-with status `1` if any file needs formatting:
+Install Jolt and run `jolt fmt --check .`, which exits with 1 if any file needs
+formatting:
 
 ```yaml
 - name: Install Jolt
