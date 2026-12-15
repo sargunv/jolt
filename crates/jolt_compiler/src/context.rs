@@ -10,16 +10,18 @@
  */
 // Central arena-backed compiler context (1:1 replacement for javac util/Context.java).
 
-use hashbrown::HashMap;
+use std::collections::VecDeque;
+use hashbrown::{HashMap, HashSet};
 use jolt_classpath::ClassPath;
 
 use crate::ClassFile;
 use crate::code::{ScopeArena, SymArena, SymId, Symtab, TypeArena};
 use crate::comp::env::{EnvArena, EnvId, Todo};
-use crate::tree::{TreeArena, TreeMaker};
-use crate::util::{Log, Names};
+use crate::tree::{TreeArena, TreeId, TreeMaker};
+use crate::util::{Log, NameId, Names};
 
 /// Owns all compiler arenas, tables, and phase state for a single compilation.
+#[expect(dead_code, reason = "pass state fields populated across comp/ phases")]
 pub(crate) struct CompilerContext<'cp> {
     pub(crate) names: Names,
     pub(crate) trees: TreeArena,
@@ -32,8 +34,28 @@ pub(crate) struct CompilerContext<'cp> {
     pub(crate) todo: Todo,
     pub(crate) log: Log,
     pub(crate) classpath: &'cp mut ClassPath,
-    /// Maps each source `ClassSymbol` to its `Enter` environment (`Enter.typeEnvs`).
+    /// Maps each source `ClassSymbol` / `PackageSymbol` / `ModuleSymbol` to its `Enter` environment (`Enter.typeEnvs`).
     pub(crate) type_envs: HashMap<SymId, EnvId>,
+    /// Maps each source `ClassSymbol` to its `JCClassDecl` `TreeId`.
+    pub(crate) class_defs: HashMap<SymId, TreeId>,
+    /// Compiled classes indexed by flatname (`Check.compiled`).
+    pub(crate) compiled: HashMap<NameId, SymId>,
+    /// Uncompleted source classes queue (`Enter.uncompleted`).
+    pub(crate) uncompleted: VecDeque<SymId>,
+    /// Dummy enclosing class tree for toplevel environments (`Enter.predefClassDef`).
+    pub(crate) predef_class_def: Option<TreeId>,
+    /// Classes currently in `TypeEnter` to guard recursive completion.
+    pub(crate) type_enter_active: HashSet<SymId>,
+    /// Classes whose `TypeEnter` has finished.
+    pub(crate) type_enter_done: HashSet<SymId>,
+    /// Whether `TypeEnter` completion is currently enabled (`TypeEnter.completionEnabled`).
+    pub(crate) type_enter_enabled: bool,
+    /// Classes whose `Attr.attribClass` has already completed.
+    pub(crate) attributed_classes: HashSet<SymId>,
+    /// Per-outer-class counters for local/anonymous class binary names (`Check.localClassNameIndexes`).
+    pub(crate) local_class_counts: HashMap<(SymId, NameId), u32>,
+    /// Active compilation module (`Modules.defaultModule` / named module).
+    pub(crate) current_module: SymId,
     /// Compiled class files produced by `ClassWriter`.
     pub(crate) outputs: Vec<ClassFile>,
 }
@@ -45,6 +67,7 @@ impl<'cp> CompilerContext<'cp> {
         let mut syms = SymArena::default();
         let mut scopes = ScopeArena::default();
         let symtab = Symtab::new(&mut names, &mut types, &mut syms, &mut scopes);
+        let current_module = symtab.unnamed_module;
         Self {
             names,
             trees: TreeArena::default(),
@@ -58,6 +81,16 @@ impl<'cp> CompilerContext<'cp> {
             log: Log::default(),
             classpath,
             type_envs: HashMap::new(),
+            class_defs: HashMap::new(),
+            compiled: HashMap::new(),
+            uncompleted: VecDeque::new(),
+            predef_class_def: None,
+            type_enter_active: HashSet::new(),
+            type_enter_done: HashSet::new(),
+            type_enter_enabled: true,
+            attributed_classes: HashSet::new(),
+            local_class_counts: HashMap::new(),
+            current_module,
             outputs: Vec::new(),
         }
     }
