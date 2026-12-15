@@ -7,17 +7,44 @@ import { permalink } from "./playground";
 
 const Home = defineAsyncComponent(() => import("./Home.vue"));
 const { page, frontmatter, isDark } = useData();
-const links = [
-  ["Overview", "guides/what-is-jolt"],
-  ["Installation", "guides/installation"],
-  ["Configuration", "guides/configuration"],
-  ["Java style", "guides/style"],
-  ["Integrations", "guides/integrations"],
-  ["CLI reference", "reference/cli"],
-  ["Formatter internals", "internals/formatter"],
-];
+const sections = [
+  {
+    title: "Using Jolt",
+    links: [
+      ["Installation", "guides/installation"],
+      ["Usage", "guides/usage"],
+      ["Configuration", "guides/configuration"],
+      ["Integrations", "guides/integrations"],
+      ["Java style", "guides/style"],
+      ["CLI reference", "reference/cli"],
+    ],
+  },
+  {
+    title: "Maintainers",
+    links: [
+      ["Development setup", "maintainers/development"],
+      ["How Jolt works", "maintainers/how-it-works"],
+      ["Testing and verification", "maintainers/testing"],
+    ],
+  },
+] as const;
+const currentSection = computed(() =>
+  sections.find((section) =>
+    section.links.some(([, path]) => page.value.relativePath === path + ".md"),
+  ),
+);
 const index = computed(() =>
-  links.findIndex(([, path]) => page.value.relativePath === path + ".md"),
+  currentSection.value
+    ? currentSection.value.links.findIndex(([, path]) => page.value.relativePath === path + ".md")
+    : -1,
+);
+const isMaintainerPage = computed(() => page.value.relativePath.startsWith("maintainers/"));
+const isUserDocPage = computed(
+  () =>
+    !home.value &&
+    !page.value.isNotFound &&
+    !isMaintainerPage.value &&
+    page.value.relativePath !== "guides/style.md",
 );
 const home = computed(() => frontmatter.value.layout === "home");
 const open = ref(false);
@@ -72,9 +99,14 @@ onContentUpdated(() => {
           >Java style</a
         >
         <a
-          :href="url('guides/what-is-jolt')"
-          :aria-current="page.relativePath === 'guides/what-is-jolt.md' ? 'page' : undefined"
+          :href="url('guides/installation')"
+          :aria-current="isUserDocPage ? 'page' : undefined"
           >Docs</a
+        >
+        <a
+          :href="url('maintainers/development')"
+          :aria-current="isMaintainerPage ? 'page' : undefined"
+          >Maintainers</a
         >
       </nav>
       <VPNavBarSearch />
@@ -104,35 +136,42 @@ onContentUpdated(() => {
     </div>
     <nav id="mobile-nav" v-if="open" aria-label="Documentation" @click="open = false">
       <a :href="withBase('/#playground')">Playground</a>
-      <a v-for="[title, path] in links" :key="path" :href="url(path)">{{ title }}</a>
+      <template v-for="section in sections" :key="section.title">
+        <h2>{{ section.title }}</h2>
+        <a v-for="[title, path] in section.links" :key="path" :href="url(path)">{{ title }}</a>
+      </template>
     </nav>
   </header>
   <main id="main" tabindex="-1">
     <Home v-if="home" v-model:expanded="expanded" />
     <div v-else-if="page.isNotFound" class="frame missing">
       <h1>Page not found</h1>
-      <a :href="url('guides/what-is-jolt')">Browse the documentation</a>
+      <a :href="url('guides/installation')">Browse the documentation</a>
     </div>
     <div v-else class="frame reader">
       <nav class="library" aria-label="Documentation">
-        <h2>Documentation</h2>
-        <a
-          v-for="([title, path], i) in links"
-          :key="path"
-          :aria-current="i === index ? 'page' : undefined"
-          :href="url(path)"
-          >{{ title }}</a
-        >
+        <template v-for="section in sections" :key="section.title">
+          <h2>{{ section.title }}</h2>
+          <a
+            v-for="[title, path] in section.links"
+            :key="path"
+            :aria-current="page.relativePath === path + '.md' ? 'page' : undefined"
+            :href="url(path)"
+            >{{ title }}</a
+          >
+        </template>
         <a class="return" :href="withBase('/#playground')"><Icon name="file" />Open playground</a>
       </nav>
       <article class="vp-doc">
         <Content />
-        <nav aria-label="More documentation" class="pager">
-          <a v-if="index > 0" :href="url(links[index - 1][1])"
-            ><small>Previous</small>{{ links[index - 1][0] }}</a
+        <nav v-if="currentSection" aria-label="More documentation" class="pager">
+          <a v-if="index > 0" :href="url(currentSection.links[index - 1][1])"
+            ><small>Previous</small>{{ currentSection.links[index - 1][0] }}</a
           >
-          <a v-if="index + 1 < links.length" :href="url(links[index + 1][1])"
-            ><small>Next</small>{{ links[index + 1][0] }}</a
+          <a
+            v-if="index >= 0 && index + 1 < currentSection.links.length"
+            :href="url(currentSection.links[index + 1][1])"
+            ><small>Next</small>{{ currentSection.links[index + 1][0] }}</a
           >
         </nav>
       </article>

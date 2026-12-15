@@ -71,6 +71,8 @@ try {
   assert.match(await output.innerText(), /Duration length\) \{/);
   const ruler = page.getByRole("slider");
   const width = page.getByLabel("Line width", { exact: true });
+  const hint = page.locator(".readout .hint");
+  const hintBefore = await hint.boundingBox();
   const marker = await ruler.locator("strong").boundingBox();
   const tick = await ruler.getByText("40", { exact: true }).boundingBox();
   await page.mouse.move(marker.x + marker.width / 2, marker.y + 10);
@@ -78,6 +80,11 @@ try {
   await page.mouse.move(tick.x + tick.width / 2, tick.y + 5, { steps: 6 });
   await page.mouse.up();
   await waitForOutput();
+  const hintAfterDrag = await hint.boundingBox();
+  assert(
+    Math.abs(hintBefore.x - hintAfterDrag.x) < 1,
+    `readout hint shifted from ${hintBefore.x} to ${hintAfterDrag.x}`,
+  );
   assert.equal(await width.inputValue(), "40");
   assert.match(await output.innerText(), /record Track\(\n/);
   await ruler.press("Shift+ArrowRight");
@@ -85,6 +92,12 @@ try {
   assert.equal(await width.inputValue(), "50");
   assert.match(await output.innerText(), /record Track\(String/);
   await button("Javadoc").click();
+  await waitForOutput();
+  const hintAfterSwitch = await hint.boundingBox();
+  assert(
+    Math.abs(hintBefore.x - hintAfterSwitch.x) < 1,
+    `readout hint shifted after switching example from ${hintBefore.x} to ${hintAfterSwitch.x}`,
+  );
   await page.getByLabel("Line width", { exact: true }).fill("40");
   await page.getByLabel("Line width", { exact: true }).press("Enter");
   await page.getByLabel("Indent style").selectOption({ label: "Tabs" });
@@ -144,6 +157,9 @@ try {
     await waitForOutput();
     await capture("home-" + w);
   }
+  await button("Documentation menu").click();
+  await page.locator("#mobile-nav").getByText("How Jolt works").click();
+  await page.getByRole("heading", { name: "How Jolt works" }).waitFor();
   await button("Documentation menu").click();
   await page.locator("#mobile-nav").getByText("Java style").click();
   await page.locator("article .try").first().waitFor();

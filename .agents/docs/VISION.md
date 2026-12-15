@@ -16,7 +16,7 @@ What it promises:
   compatibility modes, no per-construct knobs. The style is written down in
   [Java style](../../docs/guides/style.md).
 - **Layout only.** The formatter may sort imports and normalize a closed list of
-  punctuation (see [the formatter design](../../docs/internals/formatter.md)),
+  punctuation (see [How Jolt works](../../docs/maintainers/how-it-works.md)),
   but it never renames, removes unused imports, or refactors.
 
 How it is built: a lossless syntax tree that borrows the source, comments placed

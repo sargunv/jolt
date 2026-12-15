@@ -111,7 +111,7 @@ pub(crate) fn hugs_next(token: SyntaxToken<'_>) -> bool {
     closer_for(token).is_some() || matches!(kind(token), K::Dot | K::DoubleColon | K::At)
 }
 
-/// Hooks H1 to H5 (see `docs/internals/formatter.md`).
+/// Hooks H1 to H5 (see `docs/maintainers/how-it-works.md`).
 pub(crate) fn place_comment<'a>(context: &CommentContext<'a, '_>) -> Option<Placement<'a>> {
     let prev = context.prev?;
     body_comment(context, prev)

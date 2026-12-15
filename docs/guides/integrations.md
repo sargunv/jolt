@@ -1,57 +1,34 @@
 # Integrations
 
-Jolt can run as a native CLI or as a dprint Wasm plugin. Pick the integration
-mode that fits the place you want formatting to happen.
-
-For direct command-line usage, see [Installation](./installation). This page
-covers integration into other tooling like dprint, editors, and pre-commit
-hooks.
+Use Jolt directly as a native CLI, through [dprint](https://dprint.dev), in your
+editor, in Git hooks, or in CI.
 
 ## dprint
 
-You can use dprint's plugin and editor ecosystem to host Jolt.
-
-Add Jolt to a dprint project:
+Add Jolt to a project with a `dprint.json` file:
 
 ```sh
 dprint add sargunv/jolt
 ```
 
-Run dprint normally:
+Then format or check with dprint as usual:
 
 ```sh
 dprint fmt
 dprint check
 ```
 
-The Jolt options go under the `jolt` key using dprint-style names. See
-[Configuration](./configuration) for what each option does.
+See [dprint configuration](./configuration#dprint-configuration) for setting
+options under the `"jolt"` key.
 
 ## Editors
 
-Jolt does not ship native editor plugins yet. For editor formatting today,
-configure Jolt through dprint, then use dprint's editor support.
-
-### VS Code
-
-Install the dprint extension and use settings like:
-
-::: code-group
-
-```json [.vscode/settings.json]
-{
-  "editor.formatOnSave": true,
-  "editor.defaultFormatter": "dprint.dprint",
-  "json.schemaDownload.trustedDomains": ["https://dprint.dev"]
-}
-```
-
-:::
+Jolt does not ship dedicated editor plugins. Format in editors either via the
+native CLI over stdin or through dprint's editor extensions.
 
 ### Zed
 
-Zed supports external formatters per language. Configure jolt as the formatter
-for Java in `.zed/settings.json` or your user `settings.json`:
+Configure the native CLI in `.zed/settings.json` or your user settings:
 
 ::: code-group
 
@@ -95,25 +72,49 @@ Or format through dprint:
 
 :::
 
+### VS Code
+
+Configure Jolt in `dprint.json`, install the
+[dprint extension](https://marketplace.visualstudio.com/items?itemName=dprint.dprint),
+and set it as the formatter:
+
+::: code-group
+
+```json [.vscode/settings.json]
+{
+  "editor.formatOnSave": true,
+  "editor.defaultFormatter": "dprint.dprint",
+  "json.schemaDownload.trustedDomains": ["https://dprint.dev"]
+}
+```
+
+:::
+
 ### IntelliJ IDEA
 
-Install the
+Configure Jolt in `dprint.json`, install the
 [dprint JetBrains plugin](https://plugins.jetbrains.com/plugin/18192-dprint),
-then:
+then in `Settings` / `Preferences` → `Tools` → `dprint`:
 
-1. Open `Settings` or `Preferences` > `Tools` > `dprint`.
-2. Enable dprint.
-3. Enable `Run dprint on save` for format-on-save.
-4. Enable `Default formatter override` to route IntelliJ's reformat action
-   through dprint when the file is supported.
+1. Enable dprint.
+2. Enable **Run dprint on save**.
+3. Enable **Default formatter override** to route IntelliJ's reformat action
+   through dprint.
 
-## Pre-commit Hooks
+### Other editors
+
+Any editor that supports external stdin formatters can run:
+
+```sh
+jolt fmt - --stdin-filename <file-path>
+```
+
+## Git hooks
 
 ### hk
 
-[hk](https://github.com/jdx/hk) runs a step's `check` or `fix` command on the
-files that match its glob. `{{ files }}` passes them by name, and Jolt still
-skips files that the `files.exclude` globs match.
+[hk](https://github.com/jdx/hk) passes changed files by name (`{{ files }}`),
+and Jolt still honors `files.exclude`:
 
 ::: code-group
 
@@ -131,25 +132,12 @@ steps {
 
 :::
 
-Install the pre-commit hook once:
-
-```sh
-hk install
-```
-
-Then use hk directly when you want the same behavior without committing:
-
-```sh
-hk fix --all
-hk check --all
-```
+Install once with `hk install`, and run manually with `hk check --all` or
+`hk fix --all`.
 
 ### pre-commit
 
-With the [pre-commit](https://pre-commit.com) framework, define a local hook in
-`.pre-commit-config.yaml`.
-
-Native CLI:
+Add a local hook to `.pre-commit-config.yaml`:
 
 ::: code-group
 
@@ -166,14 +154,17 @@ repos:
 
 :::
 
-Install the hook once:
+Install once with `pre-commit install`, and run manually with
+`pre-commit run --all-files`.
 
-```sh
-pre-commit install
-```
+## CI
 
-Run it manually across the repository:
+Install Jolt and run `jolt fmt --check .` in your CI workflow. The command exits
+with status `1` if any file needs formatting:
 
-```sh
-pre-commit run --all-files
+```yaml
+- name: Install Jolt
+  run: curl -fsSL https://sargunv.github.io/jolt/install.sh | sh
+- name: Check Java formatting
+  run: jolt fmt --check .
 ```

@@ -109,7 +109,6 @@ select option {
 .utilities,
 .samples,
 .bar,
-.readout,
 .choices,
 .return,
 .example {
@@ -287,12 +286,21 @@ select option {
   font-variant-numeric: tabular-nums;
   background: var(--paper);
 }
-.setting input {
-  width: 48px;
-  appearance: textfield;
+.copy-label {
+  display: inline-grid;
+  align-items: center;
+  justify-items: start;
 }
-.setting input:focus {
-  width: 60px;
+.copy-label > span {
+  grid-area: 1 / 1;
+}
+.copy-label > [aria-hidden="true"] {
+  visibility: hidden;
+  user-select: none;
+}
+.setting input {
+  width: 54px;
+  appearance: textfield;
 }
 .setting input::-webkit-inner-spin-button {
   appearance: none;
@@ -325,8 +333,7 @@ select option {
   height: 100%;
   min-height: 0;
 }
-.bar,
-.readout {
+.bar {
   justify-content: space-between;
   padding-inline: 18px;
 }
@@ -380,6 +387,7 @@ select option {
   padding: 10px 12px 14px 0;
   caret-color: var(--action);
 }
+.ruler-slot,
 .ruler {
   height: 38px;
   flex: none;
@@ -516,11 +524,24 @@ select option {
 }
 .readout {
   grid-column: 1/-1;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
   font-size: 14px;
   color: var(--muted);
   min-height: 44px;
-  gap: 8px;
+  gap: 12px;
   padding-inline: 0;
+}
+.readout a {
+  justify-self: start;
+}
+.readout .hint {
+  justify-self: center;
+  white-space: nowrap;
+}
+.readout .hint.hidden {
+  visibility: hidden;
 }
 .readout a,
 .after a,
@@ -530,7 +551,14 @@ select option {
   text-underline-offset: 3px;
 }
 .readout [role="status"] {
+  justify-self: end;
+  white-space: nowrap;
   font-variant-numeric: tabular-nums;
+}
+.readout .elapsed {
+  display: inline-block;
+  min-width: 6.5ch;
+  text-align: right;
 }
 .readout .issue {
   color: var(--literal);
@@ -642,6 +670,9 @@ select option {
   font-size: 17px;
   font-weight: 600;
   letter-spacing: -0.01em;
+}
+.library h2:not(:first-child) {
+  margin-top: 24px;
 }
 .library a,
 .outline a {
@@ -804,6 +835,9 @@ select option {
   #install {
     padding-right: 0;
   }
+  .readout {
+    grid-template-columns: 1fr auto;
+  }
   .hint {
     display: none;
   }
@@ -831,6 +865,14 @@ select option {
   }
   #mobile-nav a {
     padding-block: 8px;
+  }
+  #mobile-nav h2 {
+    margin: 14px 0 2px;
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--muted);
   }
   .reader {
     display: block;
@@ -919,11 +961,8 @@ select option {
     gap: 7px;
   }
   .setting input {
-    width: 38px;
+    width: 42px;
     font-size: 16px;
-  }
-  .setting input:focus {
-    width: 46px;
   }
   .settings select {
     padding-inline: 2px;
@@ -981,12 +1020,17 @@ select option {
     grid-column: 1/-1;
   }
   .readout {
+    display: flex;
     grid-column: 1;
     grid-row: 5;
     flex-direction: column-reverse;
     align-items: start;
     gap: 0;
     padding-block: 6px;
+  }
+  .readout .elapsed {
+    min-width: 0;
+    text-align: left;
   }
   .samples {
     gap: 12px;

@@ -28,6 +28,7 @@ const pane = ref<"Input" | "Output" | "Diff">("Output");
 const diff = computed(() => pane.value === "Diff");
 const full = defineModel<boolean>("expanded", { required: true });
 const busy = ref(true);
+const showingBusy = ref(false);
 const result = ref<Result>({ id: 0 });
 const errors = computed(() =>
   !busy.value && result.value.error ? diagnostics(source.value, result.value.error) : [],
@@ -38,15 +39,20 @@ const share = computed(() =>
     : location.origin + location.pathname + permalink(source.value, options.value),
 );
 const custom = computed(() => source.value !== samples[example.value]);
-const status = computed(() => {
-  if (busy.value) return result.value.id ? "Formatting…" : "Loading Jolt…";
+const elapsed = computed(() => {
+  const t = result.value.elapsed ?? 0;
+  return (t < 0.1 ? "<0.1" : t.toFixed(1)) + " ms";
+});
+const statusMessage = computed(() => {
+  if (!result.value.id && busy.value) return "Loading Jolt…";
+  if (showingBusy.value) return "Formatting…";
   if (result.value.error)
     return errors.value.length ? "Check the highlighted code" : "Formatter unavailable";
-  const t = result.value.elapsed ?? 0;
-  return "Formatted locally in " + (t < 0.1 ? "<0.1" : t.toFixed(1)) + " ms";
+  return "";
 });
 let id = 0;
 let timer: ReturnType<typeof setTimeout>;
+let busyTimer: ReturnType<typeof setTimeout>;
 let worker: Worker | undefined;
 let snippet = false;
 let automatic = true;
@@ -68,6 +74,12 @@ function schedule() {
     diff: diff.value,
   };
   busy.value = true;
+  clearTimeout(busyTimer);
+  if (result.value.id) {
+    busyTimer = setTimeout(() => {
+      showingBusy.value = true;
+    }, 180);
+  }
   clearTimeout(timer);
   timer = setTimeout(
     () => {
@@ -78,6 +90,8 @@ function schedule() {
         worker.onmessage = ({ data }: MessageEvent<Result>) => {
           if (data.id !== id) return;
           snippet = false;
+          clearTimeout(busyTimer);
+          showingBusy.value = false;
           result.value = data;
           busy.value = false;
           if (data.wrapped) source.value = data.wrapped;
@@ -85,6 +99,8 @@ function schedule() {
         worker.onerror = () => {
           worker?.terminate();
           worker = undefined;
+          clearTimeout(busyTimer);
+          showingBusy.value = false;
           result.value = {
             id,
             error: "The formatter could not start. Check your connection and retry.",
@@ -140,6 +156,7 @@ watch([source, options, diff], schedule, { deep: true });
 onBeforeUnmount(() => {
   worker?.terminate();
   clearTimeout(timer);
+  clearTimeout(busyTimer);
   window.removeEventListener("hashchange", load);
   window.removeEventListener("keydown", escape);
 });
@@ -196,12 +213,12 @@ onBeforeUnmount(() => {
       <button
         v-if="pane === 'Input'"
         class="soft"
-        :disabled="busy || !result.output"
+        :disabled="!result.output || !!result.error"
         @click="source = result.output!"
       >
         Use output
       </button>
-      <CopyButton v-else :text="busy ? '' : result.output || ''" />
+      <CopyButton v-else :text="result.error ? '' : result.output || ''" />
     </div>
     <div class="settings">
       <label class="setting">
@@ -237,7 +254,11 @@ onBeforeUnmount(() => {
       <section class="pane input">
         <div class="bar">
           <h2>Input</h2>
-          <button class="soft" :disabled="busy || !result.output" @click="source = result.output!">
+          <button
+            class="soft"
+            :disabled="!result.output || !!result.error"
+            @click="source = result.output!"
+          >
             Use output
           </button>
         </div>
@@ -259,7 +280,7 @@ onBeforeUnmount(() => {
             <button :aria-pressed="!diff" @click="pane = 'Output'">Output</button>
             <button :aria-pressed="diff" @click="pane = 'Diff'">Diff</button>
           </div>
-          <CopyButton :text="busy ? '' : result.output || ''" />
+          <CopyButton :text="result.error ? '' : result.output || ''" />
         </div>
         <div v-if="result.error" role="alert" class="problem">
           <p v-if="errors.length">Fix the syntax to see formatted code.</p>
@@ -290,10 +311,15 @@ onBeforeUnmount(() => {
       <a :href="withBase('/guides/style.html#' + (custom ? 'principles' : rules[example][1]))">{{
         custom ? "Java style guide" : rules[example][0]
       }}</a>
-      <span class="hint" v-if="!diff && !result.error"
+      <span class="hint" :class="{ hidden: diff || !!result.error }" :aria-hidden="diff || !!result.error"
         >Drag the ruler to change the line width.</span
       >
-      <span role="status" :class="{ issue: result.error }">{{ status }}</span>
+      <span role="status" :class="{ issue: result.error }">
+        <template v-if="statusMessage">{{ statusMessage }}</template>
+        <template v-else
+          >Formatted locally in <span class="elapsed">{{ elapsed }}</span></template
+        >
+      </span>
     </div>
   </section>
 </template>
