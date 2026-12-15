@@ -10,7 +10,10 @@
  */
 // Rust port of OpenJDK javac 25.0.3 code/Type.java and code/BoundKind.java.
 
-#![expect(dead_code, reason = "complete 1:1 javac Type.java arena representation")]
+#![expect(
+    dead_code,
+    reason = "complete 1:1 javac Type.java arena representation"
+)]
 
 use std::fmt;
 use std::ops::{Index, IndexMut};
@@ -100,10 +103,7 @@ pub(crate) enum TypeKind {
         wildcard: TypeId,
     },
     /// `ForAll`
-    ForAll {
-        tvars: Vec<TypeId>,
-        qtype: TypeId,
-    },
+    ForAll { tvars: Vec<TypeId>, qtype: TypeId },
     /// `UndetVar` (inference variable)
     UndetVar(UndetVarData),
     /// `ErrorType`

@@ -10,8 +10,6 @@
  */
 // Rust port of OpenJDK javac 25.0.3 com.sun.tools.javac.tree.
 
-#![expect(unused_imports, reason = "re-exports used across compiler passes as they are ported")]
-
 pub(crate) mod cst_bridge;
 pub(crate) mod jctree;
 pub(crate) mod tree_info;

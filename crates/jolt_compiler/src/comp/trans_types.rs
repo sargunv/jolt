@@ -23,8 +23,8 @@
 use hashbrown::HashSet;
 
 use crate::code::{
-    Completer, Kind, MethodSymData, SymData, SymId, SymKind, TypeId, TypeKind, TypeTag,
-    VarSymData, flags, types,
+    Completer, Kind, MethodSymData, SymData, SymId, SymKind, TypeId, TypeKind, TypeTag, VarSymData,
+    flags, types,
 };
 use crate::comp::env::EnvId;
 use crate::context::CompilerContext;
@@ -416,9 +416,7 @@ impl TransTypes {
             } else {
                 ctx.names.from_str(&format!("x${i}"))
             };
-            let pflags = impl_params
-                .get(i)
-                .map_or(0, |&ip| ctx.syms[ip].flags)
+            let pflags = impl_params.get(i).map_or(0, |&ip| ctx.syms[ip].flags)
                 | flags::SYNTHETIC
                 | flags::PARAMETER;
             let pmeta = impl_params
@@ -567,7 +565,8 @@ impl TransTypes {
         });
 
         let stat = if ctx.types[impl_ret_type].tag == TypeTag::Void {
-            ctx.trees.alloc(TreeNode::new(pos, TreeKind::Exec { expr: call }))
+            ctx.trees
+                .alloc(TreeNode::new(pos, TreeKind::Exec { expr: call }))
         } else {
             let ret_val = self.coerce(ctx, call, bridge_ret_type);
             ctx.trees.alloc(TreeNode::new(
@@ -776,7 +775,13 @@ impl TransTypes {
                 implementing,
                 defs,
                 ..
-            } => (mods, extending, implementing, defs, ctx.trees[class_tree].pos),
+            } => (
+                mods,
+                extending,
+                implementing,
+                defs,
+                ctx.trees[class_tree].pos,
+            ),
             _ => {
                 self.current_class = prev_class;
                 self.pt = prev_pt;
@@ -1260,23 +1265,52 @@ impl TransTypes {
                 ctx.trees[tree].ty = Some(cond_erased);
                 self.retype(ctx, tree, cond_erased, pt)
             }
-            TreeKind::If {
-                cond,
-                thenpart,
-                elsepart,
-            } => {
-                let new_cond = self.translate(ctx, cond, Some(ctx.symtab.boolean_type));
-                let new_then = self.translate(ctx, thenpart, None);
-                let new_else = elsepart.map(|e| self.translate(ctx, e, None));
-                if let TreeKind::If {
-                    cond: ref mut c,
-                    thenpart: ref mut t,
-                    elsepart: ref mut el,
-                } = ctx.trees[tree].kind
-                {
-                    *c = new_cond;
-                    *t = new_then;
-                    *el = new_else;
+            TreeKind::If { .. } => {
+                let mut frames: Vec<TreeId> = Vec::new();
+                let mut cur = tree;
+                let mut tail_else: Option<TreeId> = None;
+                loop {
+                    let TreeKind::If {
+                        cond,
+                        thenpart,
+                        elsepart,
+                    } = ctx.trees[cur].kind
+                    else {
+                        unreachable!();
+                    };
+                    let new_cond = self.translate(ctx, cond, Some(ctx.symtab.boolean_type));
+                    let new_then = self.translate(ctx, thenpart, None);
+                    if let TreeKind::If {
+                        cond: ref mut c,
+                        thenpart: ref mut t,
+                        ..
+                    } = ctx.trees[cur].kind
+                    {
+                        *c = new_cond;
+                        *t = new_then;
+                    }
+                    frames.push(cur);
+                    match elsepart {
+                        Some(e) if matches!(ctx.trees[e].kind, TreeKind::If { .. }) => {
+                            cur = e;
+                        }
+                        Some(e) => {
+                            tail_else = Some(self.translate(ctx, e, None));
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+                let mut acc = tail_else;
+                for if_tree in frames.into_iter().rev() {
+                    if let TreeKind::If {
+                        elsepart: ref mut el,
+                        ..
+                    } = ctx.trees[if_tree].kind
+                    {
+                        *el = acc;
+                    }
+                    acc = Some(if_tree);
                 }
                 tree
             }
@@ -1295,7 +1329,9 @@ impl TransTypes {
             }
             TreeKind::Return { expr } => {
                 let new_expr = expr.map(|e| {
-                    let rpt = self.return_type.filter(|&rt| ctx.types[rt].tag != TypeTag::Void);
+                    let rpt = self
+                        .return_type
+                        .filter(|&rt| ctx.types[rt].tag != TypeTag::Void);
                     self.translate(ctx, e, rpt)
                 });
                 if let TreeKind::Return { expr: ref mut e } = ctx.trees[tree].kind {
@@ -1343,106 +1379,8 @@ impl TransTypes {
                 }
                 tree
             }
-            TreeKind::Apply {
-                meth,
-                args,
-                varargs_element,
-                ..
-            } => {
-                let new_meth = self.translate(ctx, meth, None);
-                let meth_sym = tree_info::symbol(&ctx.trees, new_meth);
-                let is_sig_poly = meth_sym.is_some_and(|s| types::is_signature_polymorphic(ctx, s));
-                let mut poly_ret_override: Option<TypeId> = None;
-                let mt = if is_sig_poly
-                    && let Some(msym) = meth_sym
-                    && let Some(poly_ty) = ctx.trees[new_meth].ty
-                {
-                    let mut poly_mt = types::erasure(ctx, poly_ty);
-                    // Match `Infer.instantiatePolymorphicSignatureInstance` +
-                    // `Resolve.findPolymorphicSignatureInstance`: when the declared return type
-                    // is `java.lang.Object` and the call sits directly inside `Exec` (`void`) or
-                    // `TypeCast` (`erasure(cast_target)`), adopt that return type.
-                    if let Some((target_apply, override_ret)) = self.poly_return_override
-                        && target_apply == tree
-                    {
-                        let decl_ret = types::return_type(ctx, ctx.syms[msym].ty);
-                        if types::is_same_type(ctx, decl_ret, ctx.symtab.object_type) {
-                            let p_args = types::param_types(ctx, poly_mt);
-                            let p_thrown = types::thrown_types(ctx, poly_mt);
-                            poly_mt = ctx.types.alloc_method(
-                                p_args,
-                                override_ret,
-                                p_thrown,
-                                ctx.symtab.method_class,
-                            );
-                            ctx.trees[new_meth].ty = Some(poly_mt);
-                            poly_ret_override = Some(override_ret);
-                        }
-                    }
-                    let mut cloned = ctx.syms[msym].clone();
-                    cloned.ty = poly_mt;
-                    cloned.erasure_field = Some(poly_mt);
-                    let poly_sym = ctx.syms.alloc(cloned);
-                    match ctx.trees[new_meth].kind {
-                        TreeKind::Select { ref mut sym, .. }
-                        | TreeKind::Ident { ref mut sym, .. } => {
-                            *sym = Some(poly_sym);
-                        }
-                        _ => {}
-                    }
-                    poly_mt
-                } else {
-                    meth_sym
-                        .map(|s| sym_erasure(ctx, s))
-                        .or_else(|| ctx.trees[new_meth].ty.map(|t| types::erasure(ctx, t)))
-                        .unwrap_or(ctx.symtab.no_type)
-                };
-
-                let mut argtypes = if !is_sig_poly {
-                    ctx.trees[new_meth]
-                        .ty
-                        .map(|t| types::param_types(ctx, t))
-                        .filter(|p| !p.is_empty())
-                        .unwrap_or_else(|| types::param_types(ctx, mt))
-                } else {
-                    types::param_types(ctx, mt)
-                };
-                // Enum `super(...)` call before Lower skips the 2 synthetic (String, int) params.
-                if let Some(msym) = meth_sym
-                    && ctx.syms[msym].name == ctx.names.init
-                    && ctx.syms[msym].owner == ctx.types[ctx.symtab.enum_type].tsym
-                    && argtypes.len() >= 2
-                {
-                    argtypes = argtypes[2..].to_vec();
-                }
-
-                let new_ve = if is_sig_poly {
-                    None
-                } else {
-                    varargs_element.map(|v| types::erasure(ctx, v))
-                };
-                let new_args = self.translate_args(ctx, args, &argtypes, new_ve);
-
-                if let TreeKind::Apply {
-                    meth: ref mut m,
-                    args: ref mut a,
-                    varargs_element: ref mut ve,
-                    ..
-                } = ctx.trees[tree].kind
-                {
-                    *m = new_meth;
-                    *a = new_args;
-                    *ve = new_ve;
-                }
-                let erased_tree_ty = poly_ret_override.unwrap_or_else(|| {
-                    ctx.trees[tree]
-                        .ty
-                        .map(|t| types::erasure(ctx, t))
-                        .unwrap_or_else(|| types::return_type(ctx, mt))
-                });
-                ctx.trees[tree].ty = Some(erased_tree_ty);
-                let erased_ret = types::return_type(ctx, mt);
-                self.retype(ctx, tree, erased_ret, pt)
+            TreeKind::Apply { .. } | TreeKind::Indexed { .. } | TreeKind::Select { .. } => {
+                self.translate_postfix_chain(ctx, tree, pt)
             }
             TreeKind::NewClass {
                 encl,
@@ -1736,13 +1674,11 @@ impl TransTypes {
                 self.retype(ctx, tree, lhs_erased, pt)
             }
             TreeKind::AssignOp {
-                lhs,
-                rhs,
-                operator,
-                ..
+                lhs, rhs, operator, ..
             } => {
                 let new_lhs = self.translate(ctx, lhs, None);
-                let rhs_pt = operator.and_then(|op| types::param_types(ctx, ctx.syms[op].ty).get(1).copied());
+                let rhs_pt = operator
+                    .and_then(|op| types::param_types(ctx, ctx.syms[op].ty).get(1).copied());
                 let new_rhs = self.translate(ctx, rhs, rhs_pt);
                 if let TreeKind::AssignOp {
                     lhs: ref mut l,
@@ -1765,52 +1701,69 @@ impl TransTypes {
                     operator.and_then(|s| types::param_types(ctx, ctx.syms[s].ty).first().copied())
                 };
                 let new_arg = self.translate(ctx, arg, arg_pt);
-                if let TreeKind::Unary {
-                    arg: ref mut a, ..
-                } = ctx.trees[tree].kind
-                {
+                if let TreeKind::Unary { arg: ref mut a, .. } = ctx.trees[tree].kind {
                     *a = new_arg;
                 }
                 if let Some(ty) = ctx.trees[tree].ty
                     && ctx.types[ty].metadata.const_value.is_some()
-                    && !ctx.trees[new_arg]
+                    && ctx.trees[new_arg]
                         .ty
-                        .is_some_and(|t| ctx.types[t].metadata.const_value.is_some())
+                        .is_none_or(|t| ctx.types[t].metadata.const_value.is_none())
                 {
                     ctx.trees[tree].ty = Some(base_type(ctx, ty));
                 }
                 tree
             }
-            TreeKind::Binary {
-                lhs, rhs, operator, ..
-            } => {
-                let op_params = operator
-                    .map(|s| types::param_types(ctx, ctx.syms[s].ty))
-                    .unwrap_or_default();
-                let new_lhs = self.translate(ctx, lhs, op_params.first().copied());
-                let new_rhs = self.translate(ctx, rhs, op_params.get(1).copied());
-                if let TreeKind::Binary {
-                    lhs: ref mut l,
-                    rhs: ref mut r,
-                    ..
-                } = ctx.trees[tree].kind
-                {
-                    *l = new_lhs;
-                    *r = new_rhs;
-                }
-                if let Some(ty) = ctx.trees[tree].ty
-                    && ctx.types[ty].metadata.const_value.is_some()
-                {
-                    let both_const = [new_lhs, new_rhs].iter().all(|&sub| {
-                        ctx.trees[sub]
-                            .ty
-                            .is_some_and(|t| ctx.types[t].metadata.const_value.is_some())
-                    });
-                    if !both_const {
-                        ctx.trees[tree].ty = Some(base_type(ctx, ty));
+            TreeKind::Binary { .. } => {
+                let mut steps: Vec<(TreeId, Option<TypeId>, Option<TypeId>, TreeId)> = Vec::new();
+                let mut cur = tree;
+                let base = loop {
+                    if let TreeKind::Binary {
+                        lhs, rhs, operator, ..
+                    } = ctx.trees[cur].kind
+                    {
+                        let op_params = operator
+                            .map(|s| types::param_types(ctx, ctx.syms[s].ty))
+                            .unwrap_or_default();
+                        steps.push((
+                            cur,
+                            op_params.first().copied(),
+                            op_params.get(1).copied(),
+                            rhs,
+                        ));
+                        cur = lhs;
+                    } else {
+                        break cur;
                     }
+                };
+                let first_lhs_pt = steps.last().and_then(|s| s.1);
+                let mut cur_lhs = self.translate(ctx, base, first_lhs_pt);
+                for (bin_tree, _lhs_pt, rhs_pt, rhs) in steps.into_iter().rev() {
+                    let new_rhs = self.translate(ctx, rhs, rhs_pt);
+                    if let TreeKind::Binary {
+                        lhs: ref mut l,
+                        rhs: ref mut r,
+                        ..
+                    } = ctx.trees[bin_tree].kind
+                    {
+                        *l = cur_lhs;
+                        *r = new_rhs;
+                    }
+                    if let Some(ty) = ctx.trees[bin_tree].ty
+                        && ctx.types[ty].metadata.const_value.is_some()
+                    {
+                        let both_const = [cur_lhs, new_rhs].iter().all(|&sub| {
+                            ctx.trees[sub]
+                                .ty
+                                .is_some_and(|t| ctx.types[t].metadata.const_value.is_some())
+                        });
+                        if !both_const {
+                            ctx.trees[bin_tree].ty = Some(base_type(ctx, ty));
+                        }
+                    }
+                    cur_lhs = bin_tree;
                 }
-                tree
+                cur_lhs
             }
             TreeKind::TypeCast { clazz, expr } => {
                 let new_clazz = self.translate(ctx, clazz, None);
@@ -1853,9 +1806,9 @@ impl TransTypes {
                     *ex = new_expr;
                 }
                 let final_target = if ctx.types[erased_target].metadata.const_value.is_some()
-                    && !ctx.trees[new_expr]
+                    && ctx.trees[new_expr]
                         .ty
-                        .is_some_and(|t| ctx.types[t].metadata.const_value.is_some())
+                        .is_none_or(|t| ctx.types[t].metadata.const_value.is_none())
                 {
                     let stripped = base_type(ctx, erased_target);
                     ctx.trees[tree].ty = Some(stripped);
@@ -1878,25 +1831,6 @@ impl TransTypes {
                 }
                 tree
             }
-            TreeKind::Indexed { indexed, index } => {
-                let idx_pt = ctx.trees[indexed].ty.map(|t| types::erasure(ctx, t));
-                let new_indexed = self.translate(ctx, indexed, idx_pt);
-                let new_index = self.translate(ctx, index, Some(ctx.symtab.int_type));
-                if let TreeKind::Indexed {
-                    indexed: ref mut arr,
-                    index: ref mut idx,
-                } = ctx.trees[tree].kind
-                {
-                    *arr = new_indexed;
-                    *idx = new_index;
-                }
-                let arr_elem = ctx.trees[new_indexed]
-                    .ty
-                    .and_then(|t| types::elemtype(ctx, t))
-                    .or_else(|| ctx.trees[tree].ty.map(|t| types::erasure(ctx, t)))
-                    .unwrap_or(ctx.symtab.object_type);
-                self.retype(ctx, tree, arr_elem, pt)
-            }
             TreeKind::Ident { sym, .. } => {
                 let Some(s) = sym else {
                     if let Some(ty) = ctx.trees[tree].ty {
@@ -1905,7 +1839,8 @@ impl TransTypes {
                     return tree;
                 };
                 let et = sym_erasure(ctx, s);
-                if ctx.syms[s].kind == Kind::Typ && ctx.types[ctx.syms[s].ty].tag == TypeTag::TypeVar
+                if ctx.syms[s].kind == Kind::Typ
+                    && ctx.types[ctx.syms[s].ty].tag == TypeTag::TypeVar
                 {
                     return make_type_tree(ctx, ctx.trees[tree].pos, et);
                 }
@@ -1916,46 +1851,6 @@ impl TransTypes {
                     return tree;
                 }
                 if ctx.syms[s].kind == Kind::Var {
-                    return self.retype(ctx, tree, et, pt);
-                }
-                if let Some(ty) = ctx.trees[tree].ty {
-                    ctx.trees[tree].ty = Some(types::erasure(ctx, ty));
-                }
-                tree
-            }
-            TreeKind::Select { selected, sym, .. } => {
-                let sel_ty = ctx.trees[selected].ty.unwrap_or(ctx.symtab.object_type);
-                let skipped = types::skip_type_vars(ctx, sel_ty, false);
-                let new_selected = if types::is_compound(ctx, skipped) {
-                    let erased_sel = types::erasure(ctx, sel_ty);
-                    let translated_sel = self.translate(ctx, selected, Some(erased_sel));
-                    if let Some(owner) = sym.and_then(|s| ctx.syms[s].owner) {
-                        let owner_erased = types::erasure(ctx, ctx.syms[owner].ty);
-                        self.coerce(ctx, translated_sel, owner_erased)
-                    } else {
-                        translated_sel
-                    }
-                } else {
-                    let target = types::erasure(ctx, skipped);
-                    self.translate(ctx, selected, Some(target))
-                };
-                if let TreeKind::Select {
-                    selected: ref mut s,
-                    ..
-                } = ctx.trees[tree].kind
-                {
-                    *s = new_selected;
-                }
-                if ctx.trees[tree]
-                    .ty
-                    .is_some_and(|t| ctx.types[t].metadata.const_value.is_some())
-                {
-                    return tree;
-                }
-                if let Some(s) = sym
-                    && ctx.syms[s].kind == Kind::Var
-                {
-                    let et = sym_erasure(ctx, s);
                     return self.retype(ctx, tree, et, pt);
                 }
                 if let Some(ty) = ctx.trees[tree].ty {
@@ -2019,11 +1914,254 @@ impl TransTypes {
         }
     }
 
+    /// Iteratively translate a left-recursive postfix/receiver chain (`Apply`, `Indexed`, `Select`)
+    /// in O(1) call stack.
+    #[inline(never)]
+    fn translate_postfix_chain(
+        &mut self,
+        ctx: &mut CompilerContext<'_>,
+        root: TreeId,
+        outer_pt: Option<TypeId>,
+    ) -> TreeId {
+        enum Step {
+            Apply {
+                tree: TreeId,
+                pt: Option<TypeId>,
+            },
+            Indexed {
+                tree: TreeId,
+                index: TreeId,
+                pt: Option<TypeId>,
+            },
+            Select {
+                tree: TreeId,
+                sym: Option<SymId>,
+                is_compound: bool,
+                pt: Option<TypeId>,
+            },
+        }
+
+        let mut steps: Vec<Step> = Vec::new();
+        let mut cur = root;
+        let mut cur_pt = outer_pt;
+        let base = loop {
+            match ctx.trees[cur].kind {
+                TreeKind::Apply { meth, .. } => {
+                    steps.push(Step::Apply {
+                        tree: cur,
+                        pt: cur_pt,
+                    });
+                    cur = meth;
+                    cur_pt = None;
+                }
+                TreeKind::Indexed { indexed, index } => {
+                    let idx_pt = ctx.trees[indexed].ty.map(|t| types::erasure(ctx, t));
+                    steps.push(Step::Indexed {
+                        tree: cur,
+                        index,
+                        pt: cur_pt,
+                    });
+                    cur = indexed;
+                    cur_pt = idx_pt;
+                }
+                TreeKind::Select { selected, sym, .. } => {
+                    let sel_ty = ctx.trees[selected].ty.unwrap_or(ctx.symtab.object_type);
+                    let skipped = types::skip_type_vars(ctx, sel_ty, false);
+                    let is_compound = types::is_compound(ctx, skipped);
+                    let child_pt = if is_compound {
+                        Some(types::erasure(ctx, sel_ty))
+                    } else {
+                        Some(types::erasure(ctx, skipped))
+                    };
+                    steps.push(Step::Select {
+                        tree: cur,
+                        sym,
+                        is_compound,
+                        pt: cur_pt,
+                    });
+                    cur = selected;
+                    cur_pt = child_pt;
+                }
+                _ => break cur,
+            }
+        };
+
+        let mut acc = self.translate(ctx, base, cur_pt);
+
+        for step in steps.into_iter().rev() {
+            acc = match step {
+                Step::Apply { tree, pt } => {
+                    let (args, varargs_element) = match &ctx.trees[tree].kind {
+                        TreeKind::Apply {
+                            args,
+                            varargs_element,
+                            ..
+                        } => (args.clone(), *varargs_element),
+                        _ => unreachable!(),
+                    };
+                    let new_meth = acc;
+                    let meth_sym = tree_info::symbol(&ctx.trees, new_meth);
+                    let is_sig_poly =
+                        meth_sym.is_some_and(|s| types::is_signature_polymorphic(ctx, s));
+                    let mut poly_ret_override: Option<TypeId> = None;
+                    let mt = if is_sig_poly
+                        && let Some(msym) = meth_sym
+                        && let Some(poly_ty) = ctx.trees[new_meth].ty
+                    {
+                        let mut poly_mt = types::erasure(ctx, poly_ty);
+                        if let Some((target_apply, override_ret)) = self.poly_return_override
+                            && target_apply == tree
+                        {
+                            let decl_ret = types::return_type(ctx, ctx.syms[msym].ty);
+                            if types::is_same_type(ctx, decl_ret, ctx.symtab.object_type) {
+                                let p_args = types::param_types(ctx, poly_mt);
+                                let p_thrown = types::thrown_types(ctx, poly_mt);
+                                poly_mt = ctx.types.alloc_method(
+                                    p_args,
+                                    override_ret,
+                                    p_thrown,
+                                    ctx.symtab.method_class,
+                                );
+                                ctx.trees[new_meth].ty = Some(poly_mt);
+                                poly_ret_override = Some(override_ret);
+                            }
+                        }
+                        let mut cloned = ctx.syms[msym].clone();
+                        cloned.ty = poly_mt;
+                        cloned.erasure_field = Some(poly_mt);
+                        let poly_sym = ctx.syms.alloc(cloned);
+                        match ctx.trees[new_meth].kind {
+                            TreeKind::Select { ref mut sym, .. }
+                            | TreeKind::Ident { ref mut sym, .. } => {
+                                *sym = Some(poly_sym);
+                            }
+                            _ => {}
+                        }
+                        poly_mt
+                    } else {
+                        meth_sym
+                            .map(|s| sym_erasure(ctx, s))
+                            .or_else(|| ctx.trees[new_meth].ty.map(|t| types::erasure(ctx, t)))
+                            .unwrap_or(ctx.symtab.no_type)
+                    };
+
+                    let mut argtypes = if !is_sig_poly {
+                        ctx.trees[new_meth]
+                            .ty
+                            .map(|t| types::param_types(ctx, t))
+                            .filter(|p| !p.is_empty())
+                            .unwrap_or_else(|| types::param_types(ctx, mt))
+                    } else {
+                        types::param_types(ctx, mt)
+                    };
+                    if let Some(msym) = meth_sym
+                        && ctx.syms[msym].name == ctx.names.init
+                        && ctx.syms[msym].owner == ctx.types[ctx.symtab.enum_type].tsym
+                        && argtypes.len() >= 2
+                    {
+                        argtypes = argtypes[2..].to_vec();
+                    }
+
+                    let new_ve = if is_sig_poly {
+                        None
+                    } else {
+                        varargs_element.map(|v| types::erasure(ctx, v))
+                    };
+                    let new_args = self.translate_args(ctx, args, &argtypes, new_ve);
+
+                    if let TreeKind::Apply {
+                        meth: ref mut m,
+                        args: ref mut a,
+                        varargs_element: ref mut ve,
+                        ..
+                    } = ctx.trees[tree].kind
+                    {
+                        *m = new_meth;
+                        *a = new_args;
+                        *ve = new_ve;
+                    }
+                    let erased_tree_ty = poly_ret_override.unwrap_or_else(|| {
+                        ctx.trees[tree]
+                            .ty
+                            .map(|t| types::erasure(ctx, t))
+                            .unwrap_or_else(|| types::return_type(ctx, mt))
+                    });
+                    ctx.trees[tree].ty = Some(erased_tree_ty);
+                    let erased_ret = types::return_type(ctx, mt);
+                    self.retype(ctx, tree, erased_ret, pt)
+                }
+                Step::Indexed { tree, index, pt } => {
+                    let new_indexed = acc;
+                    let new_index = self.translate(ctx, index, Some(ctx.symtab.int_type));
+                    if let TreeKind::Indexed {
+                        indexed: ref mut arr,
+                        index: ref mut idx,
+                    } = ctx.trees[tree].kind
+                    {
+                        *arr = new_indexed;
+                        *idx = new_index;
+                    }
+                    let arr_elem = ctx.trees[new_indexed]
+                        .ty
+                        .and_then(|t| types::elemtype(ctx, t))
+                        .or_else(|| ctx.trees[tree].ty.map(|t| types::erasure(ctx, t)))
+                        .unwrap_or(ctx.symtab.object_type);
+                    self.retype(ctx, tree, arr_elem, pt)
+                }
+                Step::Select {
+                    tree,
+                    sym,
+                    is_compound,
+                    pt,
+                } => {
+                    let new_selected = if is_compound {
+                        if let Some(owner) = sym.and_then(|s| ctx.syms[s].owner) {
+                            let owner_erased = types::erasure(ctx, ctx.syms[owner].ty);
+                            self.coerce(ctx, acc, owner_erased)
+                        } else {
+                            acc
+                        }
+                    } else {
+                        acc
+                    };
+                    if let TreeKind::Select {
+                        selected: ref mut s,
+                        ..
+                    } = ctx.trees[tree].kind
+                    {
+                        *s = new_selected;
+                    }
+                    if ctx.trees[tree]
+                        .ty
+                        .is_some_and(|t| ctx.types[t].metadata.const_value.is_some())
+                    {
+                        tree
+                    } else if let Some(s) = sym
+                        && ctx.syms[s].kind == Kind::Var
+                    {
+                        let et = sym_erasure(ctx, s);
+                        self.retype(ctx, tree, et, pt)
+                    } else {
+                        if let Some(ty) = ctx.trees[tree].ty {
+                            ctx.trees[tree].ty = Some(types::erasure(ctx, ty));
+                        }
+                        tree
+                    }
+                }
+            };
+        }
+
+        acc
+    }
+
     // ========================================================================
     // MemberReference -> Lambda conversion (`TransTypes.MemberReferenceToLambda`)
     // ========================================================================
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches javac TransTypes.MemberReferenceToLambda"
+    )]
     fn mref_needs_conversion_to_lambda(
         &self,
         ctx: &mut CompilerContext<'_>,
@@ -2196,7 +2334,10 @@ impl TransTypes {
         }
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches javac TransTypes.MemberReferenceToLambda"
+    )]
     fn convert_mref_to_lambda(
         &self,
         ctx: &mut CompilerContext<'_>,
@@ -2214,9 +2355,7 @@ impl TransTypes {
         let tree_ty = ctx.trees[tree].ty.unwrap_or(ctx.symtab.object_type);
         let target_ty = targets.first().copied().unwrap_or(tree_ty);
         let desc = types::find_descriptor_type(ctx, target_ty);
-        let desc_ptypes = desc
-            .map(|d| types::param_types(ctx, d))
-            .unwrap_or_default();
+        let desc_ptypes = desc.map(|d| types::param_types(ctx, d)).unwrap_or_default();
 
         let owner = ctx.syms.alloc(SymData {
             kind: Kind::Mth,
@@ -2236,46 +2375,47 @@ impl TransTypes {
         let mut receiver_init: Option<TreeId> = None;
         let mut desc_idx = 0usize;
 
-        let make_param = |ctx: &mut CompilerContext<'_>, pname: &str, pty: TypeId| -> (SymId, TreeId) {
-            let n = ctx.names.from_str(pname);
-            let vsym = ctx.syms.alloc(SymData {
-                kind: Kind::Var,
-                flags: flags::PARAMETER | flags::SYNTHETIC,
-                name: n,
-                owner: Some(owner),
-                ty: pty,
-                erasure_field: None,
-                completer: Completer::None,
-                metadata: Default::default(),
-                detail: SymKind::Var(VarSymData {
-                    pos,
-                    is_param: true,
-                    ..Default::default()
-                }),
-            });
-            let mods = ctx.trees.alloc(TreeNode::new(
-                pos,
-                TreeKind::Modifiers {
+        let make_param =
+            |ctx: &mut CompilerContext<'_>, pname: &str, pty: TypeId| -> (SymId, TreeId) {
+                let n = ctx.names.from_str(pname);
+                let vsym = ctx.syms.alloc(SymData {
+                    kind: Kind::Var,
                     flags: flags::PARAMETER | flags::SYNTHETIC,
-                    annotations: Vec::new(),
-                },
-            ));
-            let vtype = make_type_tree(ctx, pos, pty);
-            let vd = ctx.trees.alloc(TreeNode {
-                pos,
-                end_pos: pos,
-                ty: Some(pty),
-                kind: TreeKind::VarDecl {
-                    mods,
                     name: n,
-                    nameexpr: None,
-                    vartype: Some(vtype),
-                    init: None,
-                    sym: Some(vsym),
-                },
-            });
-            (vsym, vd)
-        };
+                    owner: Some(owner),
+                    ty: pty,
+                    erasure_field: None,
+                    completer: Completer::None,
+                    metadata: Default::default(),
+                    detail: SymKind::Var(VarSymData {
+                        pos,
+                        is_param: true,
+                        ..Default::default()
+                    }),
+                });
+                let mods = ctx.trees.alloc(TreeNode::new(
+                    pos,
+                    TreeKind::Modifiers {
+                        flags: flags::PARAMETER | flags::SYNTHETIC,
+                        annotations: Vec::new(),
+                    },
+                ));
+                let vtype = make_type_tree(ctx, pos, pty);
+                let vd = ctx.trees.alloc(TreeNode {
+                    pos,
+                    end_pos: pos,
+                    ty: Some(pty),
+                    kind: TreeKind::VarDecl {
+                        mods,
+                        name: n,
+                        nameexpr: None,
+                        vartype: Some(vtype),
+                        init: None,
+                        sym: Some(vsym),
+                    },
+                });
+                (vsym, vd)
+            };
 
         match kind {
             Some(ReferenceKind::Bound) => {

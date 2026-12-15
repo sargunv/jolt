@@ -31,6 +31,7 @@ struct PipelineState {
     states: HashMap<EnvId, CompileState>,
     desugared_envs: HashMap<EnvId, Vec<(EnvId, TreeId)>>,
     desugar_in_progress: HashSet<EnvId>,
+    output_sources: Vec<usize>,
 }
 
 impl PipelineState {
@@ -73,6 +74,15 @@ pub(crate) fn compile(ctx: &mut CompilerContext<'_>, sources: &[Source]) {
     while let Some(env) = ctx.todo.pop() {
         compile_env(ctx, &mut pipeline, env);
     }
+    if pipeline.output_sources.len() == ctx.outputs.len() && ctx.outputs.len() > 1 {
+        let mut indexed: Vec<(usize, crate::ClassFile)> = pipeline
+            .output_sources
+            .into_iter()
+            .zip(std::mem::take(&mut ctx.outputs))
+            .collect();
+        indexed.sort_by_key(|(src_idx, _)| *src_idx);
+        ctx.outputs = indexed.into_iter().map(|(_, file)| file).collect();
+    }
 }
 
 fn source_index_for(ctx: &CompilerContext<'_>, env: EnvId) -> Option<usize> {
@@ -113,7 +123,12 @@ fn compile_env(ctx: &mut CompilerContext<'_>, pipeline: &mut PipelineState, env:
         if ctx.log.nerrors() == 0 {
             let prev = ctx.log.use_source(source_index_for(ctx, env));
             for (cenv, cdef) in results {
+                let start = ctx.outputs.len();
                 generate(ctx, cenv, cdef);
+                let src_idx = source_index_for(ctx, cenv).unwrap_or(usize::MAX);
+                for _ in start..ctx.outputs.len() {
+                    pipeline.output_sources.push(src_idx);
+                }
             }
             ctx.log.use_source(prev);
         }
@@ -240,188 +255,145 @@ fn collect_super_dep(
 fn scan_nested_deps(
     ctx: &mut CompilerContext<'_>,
     current_env: EnvId,
-    tree: TreeId,
+    root: TreeId,
     seen_deps: &mut HashSet<EnvId>,
     dep_envs: &mut Vec<EnvId>,
 ) {
-    let kind = ctx.trees[tree].kind.clone();
-    match kind {
-        TreeKind::ClassDecl { sym, defs, .. } => {
-            if let Some(csym) = sym {
-                collect_super_dep(ctx, current_env, csym, seen_deps, dep_envs);
+    let mut stack = vec![root];
+    while let Some(tree) = stack.pop() {
+        let kind = ctx.trees[tree].kind.clone();
+        match kind {
+            TreeKind::ClassDecl { sym, defs, .. } => {
+                if let Some(csym) = sym {
+                    collect_super_dep(ctx, current_env, csym, seen_deps, dep_envs);
+                }
+                stack.extend(defs.into_iter().rev());
             }
-            for def in defs {
-                scan_nested_deps(ctx, current_env, def, seen_deps, dep_envs);
-            }
-        }
-        TreeKind::MethodDecl { body, .. } => {
-            if let Some(b) = body {
-                scan_nested_deps(ctx, current_env, b, seen_deps, dep_envs);
-            }
-        }
-        TreeKind::VarDecl { init, .. } => {
-            if let Some(i) = init {
-                scan_nested_deps(ctx, current_env, i, seen_deps, dep_envs);
-            }
-        }
-        TreeKind::Block { stats, .. } => {
-            for s in stats {
-                scan_nested_deps(ctx, current_env, s, seen_deps, dep_envs);
-            }
-        }
-        TreeKind::NewClass {
-            encl, args, def, ..
-        } => {
-            if let Some(e) = encl {
-                scan_nested_deps(ctx, current_env, e, seen_deps, dep_envs);
-            }
-            for a in args {
-                scan_nested_deps(ctx, current_env, a, seen_deps, dep_envs);
-            }
-            if let Some(d) = def {
-                scan_nested_deps(ctx, current_env, d, seen_deps, dep_envs);
-            }
-        }
-        TreeKind::Lambda { body, .. } => {
-            scan_nested_deps(ctx, current_env, body, seen_deps, dep_envs);
-        }
-        TreeKind::If {
-            cond,
-            thenpart,
-            elsepart,
-        } => {
-            scan_nested_deps(ctx, current_env, cond, seen_deps, dep_envs);
-            scan_nested_deps(ctx, current_env, thenpart, seen_deps, dep_envs);
-            if let Some(e) = elsepart {
-                scan_nested_deps(ctx, current_env, e, seen_deps, dep_envs);
-            }
-        }
-        TreeKind::ForLoop {
-            init,
-            cond,
-            step,
-            body,
-        } => {
-            for s in init {
-                scan_nested_deps(ctx, current_env, s, seen_deps, dep_envs);
-            }
-            if let Some(c) = cond {
-                scan_nested_deps(ctx, current_env, c, seen_deps, dep_envs);
-            }
-            for s in step {
-                scan_nested_deps(ctx, current_env, s, seen_deps, dep_envs);
-            }
-            scan_nested_deps(ctx, current_env, body, seen_deps, dep_envs);
-        }
-        TreeKind::EnhancedForLoop { expr, body, .. } => {
-            scan_nested_deps(ctx, current_env, expr, seen_deps, dep_envs);
-            scan_nested_deps(ctx, current_env, body, seen_deps, dep_envs);
-        }
-        TreeKind::WhileLoop { cond, body } | TreeKind::DoWhileLoop { body, cond } => {
-            scan_nested_deps(ctx, current_env, cond, seen_deps, dep_envs);
-            scan_nested_deps(ctx, current_env, body, seen_deps, dep_envs);
-        }
-        TreeKind::Try {
-            resources,
-            body,
-            catchers,
-            finalizer,
-            ..
-        } => {
-            for r in resources {
-                scan_nested_deps(ctx, current_env, r, seen_deps, dep_envs);
-            }
-            scan_nested_deps(ctx, current_env, body, seen_deps, dep_envs);
-            for c in catchers {
-                scan_nested_deps(ctx, current_env, c, seen_deps, dep_envs);
-            }
-            if let Some(f) = finalizer {
-                scan_nested_deps(ctx, current_env, f, seen_deps, dep_envs);
-            }
-        }
-        TreeKind::Catch { body, .. } | TreeKind::Synchronized { body, .. } => {
-            scan_nested_deps(ctx, current_env, body, seen_deps, dep_envs);
-        }
-        TreeKind::Switch {
-            selector, cases, ..
-        }
-        | TreeKind::SwitchExpression {
-            selector, cases, ..
-        } => {
-            scan_nested_deps(ctx, current_env, selector, seen_deps, dep_envs);
-            for c in cases {
-                scan_nested_deps(ctx, current_env, c, seen_deps, dep_envs);
-            }
-        }
-        TreeKind::Case { guard, stats, .. } => {
-            if let Some(g) = guard {
-                scan_nested_deps(ctx, current_env, g, seen_deps, dep_envs);
-            }
-            for s in stats {
-                scan_nested_deps(ctx, current_env, s, seen_deps, dep_envs);
-            }
-        }
-        TreeKind::Exec { expr }
-        | TreeKind::Throw { expr }
-        | TreeKind::Yield { value: expr, .. }
-        | TreeKind::Parens { expr }
-        | TreeKind::Unary { arg: expr, .. }
-        | TreeKind::TypeCast { expr, .. }
-        | TreeKind::InstanceOf { expr, .. }
-        | TreeKind::Select { selected: expr, .. } => {
-            scan_nested_deps(ctx, current_env, expr, seen_deps, dep_envs);
-        }
-        TreeKind::Return { expr } => {
-            if let Some(e) = expr {
-                scan_nested_deps(ctx, current_env, e, seen_deps, dep_envs);
-            }
-        }
-        TreeKind::LabeledStatement { body, .. } => {
-            scan_nested_deps(ctx, current_env, body, seen_deps, dep_envs);
-        }
-        TreeKind::Apply { meth, args, .. } => {
-            scan_nested_deps(ctx, current_env, meth, seen_deps, dep_envs);
-            for a in args {
-                scan_nested_deps(ctx, current_env, a, seen_deps, dep_envs);
-            }
-        }
-        TreeKind::Binary { lhs, rhs, .. }
-        | TreeKind::Assign { lhs, rhs }
-        | TreeKind::AssignOp { lhs, rhs, .. }
-        | TreeKind::Indexed {
-            indexed: lhs,
-            index: rhs,
-        } => {
-            scan_nested_deps(ctx, current_env, lhs, seen_deps, dep_envs);
-            scan_nested_deps(ctx, current_env, rhs, seen_deps, dep_envs);
-        }
-        TreeKind::Conditional {
-            cond,
-            truepart,
-            falsepart,
-            ..
-        } => {
-            scan_nested_deps(ctx, current_env, cond, seen_deps, dep_envs);
-            scan_nested_deps(ctx, current_env, truepart, seen_deps, dep_envs);
-            scan_nested_deps(ctx, current_env, falsepart, seen_deps, dep_envs);
-        }
-        TreeKind::NewArray { dims, elems, .. } => {
-            for d in dims {
-                scan_nested_deps(ctx, current_env, d, seen_deps, dep_envs);
-            }
-            if let Some(es) = elems {
-                for e in es {
-                    scan_nested_deps(ctx, current_env, e, seen_deps, dep_envs);
+            TreeKind::MethodDecl { body: Some(b), .. } => stack.push(b),
+            TreeKind::VarDecl { init: Some(i), .. } => stack.push(i),
+            TreeKind::Block { stats, .. } => stack.extend(stats.into_iter().rev()),
+            TreeKind::NewClass {
+                encl, args, def, ..
+            } => {
+                if let Some(d) = def {
+                    stack.push(d);
+                }
+                stack.extend(args.into_iter().rev());
+                if let Some(e) = encl {
+                    stack.push(e);
                 }
             }
-        }
-        TreeKind::Assert { cond, detail } => {
-            scan_nested_deps(ctx, current_env, cond, seen_deps, dep_envs);
-            if let Some(d) = detail {
-                scan_nested_deps(ctx, current_env, d, seen_deps, dep_envs);
+            TreeKind::Lambda { body, .. } => stack.push(body),
+            TreeKind::If {
+                cond,
+                thenpart,
+                elsepart,
+            } => {
+                if let Some(e) = elsepart {
+                    stack.push(e);
+                }
+                stack.push(thenpart);
+                stack.push(cond);
             }
+            TreeKind::ForLoop {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                stack.push(body);
+                stack.extend(step.into_iter().rev());
+                if let Some(c) = cond {
+                    stack.push(c);
+                }
+                stack.extend(init.into_iter().rev());
+            }
+            TreeKind::EnhancedForLoop { expr, body, .. } => {
+                stack.push(body);
+                stack.push(expr);
+            }
+            TreeKind::WhileLoop { cond, body } | TreeKind::DoWhileLoop { body, cond } => {
+                stack.push(body);
+                stack.push(cond);
+            }
+            TreeKind::Try {
+                resources,
+                body,
+                catchers,
+                finalizer,
+                ..
+            } => {
+                if let Some(f) = finalizer {
+                    stack.push(f);
+                }
+                stack.extend(catchers.into_iter().rev());
+                stack.push(body);
+                stack.extend(resources.into_iter().rev());
+            }
+            TreeKind::Catch { body, .. } | TreeKind::Synchronized { body, .. } => stack.push(body),
+            TreeKind::Switch {
+                selector, cases, ..
+            }
+            | TreeKind::SwitchExpression {
+                selector, cases, ..
+            } => {
+                stack.extend(cases.into_iter().rev());
+                stack.push(selector);
+            }
+            TreeKind::Case { guard, stats, .. } => {
+                stack.extend(stats.into_iter().rev());
+                if let Some(g) = guard {
+                    stack.push(g);
+                }
+            }
+            TreeKind::Exec { expr }
+            | TreeKind::Throw { expr }
+            | TreeKind::Yield { value: expr, .. }
+            | TreeKind::Parens { expr }
+            | TreeKind::Unary { arg: expr, .. }
+            | TreeKind::TypeCast { expr, .. }
+            | TreeKind::InstanceOf { expr, .. }
+            | TreeKind::Select { selected: expr, .. } => stack.push(expr),
+            TreeKind::Return { expr: Some(e) } => stack.push(e),
+            TreeKind::LabeledStatement { body, .. } => stack.push(body),
+            TreeKind::Apply { meth, args, .. } => {
+                stack.extend(args.into_iter().rev());
+                stack.push(meth);
+            }
+            TreeKind::Binary { lhs, rhs, .. }
+            | TreeKind::Assign { lhs, rhs }
+            | TreeKind::AssignOp { lhs, rhs, .. }
+            | TreeKind::Indexed {
+                indexed: lhs,
+                index: rhs,
+            } => {
+                stack.push(rhs);
+                stack.push(lhs);
+            }
+            TreeKind::Conditional {
+                cond,
+                truepart,
+                falsepart,
+                ..
+            } => {
+                stack.push(falsepart);
+                stack.push(truepart);
+                stack.push(cond);
+            }
+            TreeKind::NewArray { dims, elems, .. } => {
+                if let Some(es) = elems {
+                    stack.extend(es.into_iter().rev());
+                }
+                stack.extend(dims.into_iter().rev());
+            }
+            TreeKind::Assert { cond, detail } => {
+                if let Some(d) = detail {
+                    stack.push(d);
+                }
+                stack.push(cond);
+            }
+            _ => {}
         }
-        _ => {}
     }
 }
 

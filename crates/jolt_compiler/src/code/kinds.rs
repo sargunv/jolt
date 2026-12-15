@@ -10,7 +10,10 @@
  */
 // Rust port of OpenJDK javac 25.0.3 code/Kinds.java.
 
-#![expect(dead_code, reason = "complete 1:1 javac Kinds.java enum and selector set")]
+#![expect(
+    dead_code,
+    reason = "complete 1:1 javac Kinds.java enum and selector set"
+)]
 
 /// Ordered symbol kinds (`Kinds.Kind`). Ordering matters for overload/resolution precedence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

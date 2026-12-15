@@ -91,11 +91,9 @@ fn string_val(ty_tag: TypeTag, cv: &ConstValue) -> String {
                 "false".into()
             }
         }
-        (TypeTag::Char, ConstValue::Int(v)) => {
-            char::from_u32((*v as u16) as u32)
-                .map(|c| c.to_string())
-                .unwrap_or_default()
-        }
+        (TypeTag::Char, ConstValue::Int(v)) => char::from_u32((*v as u16) as u32)
+            .map(|c| c.to_string())
+            .unwrap_or_default(),
         (_, ConstValue::Int(v)) => v.to_string(),
         (_, ConstValue::Long(v)) => v.to_string(),
         (_, ConstValue::Float(v)) => java_float_string(*v),
@@ -226,48 +224,63 @@ pub(crate) fn fold1(ctx: &mut CompilerContext<'_>, opcode: i32, operand: TypeId)
     let double_t = ctx.symtab.double_type;
     match opcode {
         x if x == i32::from(bc::NOP) => Some(operand),
-        x if x == i32::from(bc::INEG) => {
-            Some(ctx.types.alloc_const(int_t, ConstValue::Int(int_val(&od)?.wrapping_neg())))
-        }
-        x if x == i32::from(bc::IXOR) => {
-            Some(ctx.types.alloc_const(int_t, ConstValue::Int(!int_val(&od)?)))
-        }
-        x if x == bc::BOOL_NOT || x == i32::from(bc::IFEQ) => {
-            Some(ctx.types.alloc_const(bool_t, ConstValue::Int(b2i(int_val(&od)? == 0))))
-        }
-        x if x == i32::from(bc::IFNE) => {
-            Some(ctx.types.alloc_const(bool_t, ConstValue::Int(b2i(int_val(&od)? != 0))))
-        }
-        x if x == i32::from(bc::IFLT) => {
-            Some(ctx.types.alloc_const(bool_t, ConstValue::Int(b2i(int_val(&od)? < 0))))
-        }
-        x if x == i32::from(bc::IFGT) => {
-            Some(ctx.types.alloc_const(bool_t, ConstValue::Int(b2i(int_val(&od)? > 0))))
-        }
-        x if x == i32::from(bc::IFLE) => {
-            Some(ctx.types.alloc_const(bool_t, ConstValue::Int(b2i(int_val(&od)? <= 0))))
-        }
-        x if x == i32::from(bc::IFGE) => {
-            Some(ctx.types.alloc_const(bool_t, ConstValue::Int(b2i(int_val(&od)? >= 0))))
-        }
-        x if x == i32::from(bc::LNEG) => {
-            Some(ctx.types.alloc_const(long_t, ConstValue::Long(long_val(&od)?.wrapping_neg())))
-        }
-        x if x == i32::from(bc::LXOR) => {
-            Some(ctx.types.alloc_const(long_t, ConstValue::Long(!long_val(&od)?)))
-        }
-        x if x == i32::from(bc::FNEG) => {
-            Some(ctx.types.alloc_const(float_t, ConstValue::Float(-float_val(&od)?)))
-        }
-        x if x == i32::from(bc::DNEG) => {
-            Some(ctx.types.alloc_const(double_t, ConstValue::Double(-double_val(&od)?)))
-        }
+        x if x == i32::from(bc::INEG) => Some(
+            ctx.types
+                .alloc_const(int_t, ConstValue::Int(int_val(&od)?.wrapping_neg())),
+        ),
+        x if x == i32::from(bc::IXOR) => Some(
+            ctx.types
+                .alloc_const(int_t, ConstValue::Int(!int_val(&od)?)),
+        ),
+        x if x == bc::BOOL_NOT || x == i32::from(bc::IFEQ) => Some(
+            ctx.types
+                .alloc_const(bool_t, ConstValue::Int(b2i(int_val(&od)? == 0))),
+        ),
+        x if x == i32::from(bc::IFNE) => Some(
+            ctx.types
+                .alloc_const(bool_t, ConstValue::Int(b2i(int_val(&od)? != 0))),
+        ),
+        x if x == i32::from(bc::IFLT) => Some(
+            ctx.types
+                .alloc_const(bool_t, ConstValue::Int(b2i(int_val(&od)? < 0))),
+        ),
+        x if x == i32::from(bc::IFGT) => Some(
+            ctx.types
+                .alloc_const(bool_t, ConstValue::Int(b2i(int_val(&od)? > 0))),
+        ),
+        x if x == i32::from(bc::IFLE) => Some(
+            ctx.types
+                .alloc_const(bool_t, ConstValue::Int(b2i(int_val(&od)? <= 0))),
+        ),
+        x if x == i32::from(bc::IFGE) => Some(
+            ctx.types
+                .alloc_const(bool_t, ConstValue::Int(b2i(int_val(&od)? >= 0))),
+        ),
+        x if x == i32::from(bc::LNEG) => Some(
+            ctx.types
+                .alloc_const(long_t, ConstValue::Long(long_val(&od)?.wrapping_neg())),
+        ),
+        x if x == i32::from(bc::LXOR) => Some(
+            ctx.types
+                .alloc_const(long_t, ConstValue::Long(!long_val(&od)?)),
+        ),
+        x if x == i32::from(bc::FNEG) => Some(
+            ctx.types
+                .alloc_const(float_t, ConstValue::Float(-float_val(&od)?)),
+        ),
+        x if x == i32::from(bc::DNEG) => Some(
+            ctx.types
+                .alloc_const(double_t, ConstValue::Double(-double_val(&od)?)),
+        ),
         _ => None,
     }
 }
 
 /// Fold binary operation (`ConstFold.fold2`).
-#[expect(clippy::too_many_lines, reason = "1:1 switch table from javac ConstFold.fold2")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "1:1 switch table from javac ConstFold.fold2"
+)]
 pub(crate) fn fold2(
     ctx: &mut CompilerContext<'_>,
     opcode: i32,
@@ -295,115 +308,167 @@ pub(crate) fn fold2(
     let str_t = ctx.symtab.string_type;
 
     match opcode {
-        x if x == i32::from(bc::IADD) => {
-            Some(ctx.types.alloc_const(int_t, ConstValue::Int(int_val(&l)?.wrapping_add(int_val(&r)?))))
-        }
-        x if x == i32::from(bc::ISUB) => {
-            Some(ctx.types.alloc_const(int_t, ConstValue::Int(int_val(&l)?.wrapping_sub(int_val(&r)?))))
-        }
-        x if x == i32::from(bc::IMUL) => {
-            Some(ctx.types.alloc_const(int_t, ConstValue::Int(int_val(&l)?.wrapping_mul(int_val(&r)?))))
-        }
+        x if x == i32::from(bc::IADD) => Some(ctx.types.alloc_const(
+            int_t,
+            ConstValue::Int(int_val(&l)?.wrapping_add(int_val(&r)?)),
+        )),
+        x if x == i32::from(bc::ISUB) => Some(ctx.types.alloc_const(
+            int_t,
+            ConstValue::Int(int_val(&l)?.wrapping_sub(int_val(&r)?)),
+        )),
+        x if x == i32::from(bc::IMUL) => Some(ctx.types.alloc_const(
+            int_t,
+            ConstValue::Int(int_val(&l)?.wrapping_mul(int_val(&r)?)),
+        )),
         x if x == i32::from(bc::IDIV) => {
             let rv = int_val(&r)?;
             if rv == 0 {
                 return None;
             }
-            Some(ctx.types.alloc_const(int_t, ConstValue::Int(int_val(&l)?.wrapping_div(rv))))
+            Some(
+                ctx.types
+                    .alloc_const(int_t, ConstValue::Int(int_val(&l)?.wrapping_div(rv))),
+            )
         }
         x if x == i32::from(bc::IMOD) => {
             let rv = int_val(&r)?;
             if rv == 0 {
                 return None;
             }
-            Some(ctx.types.alloc_const(int_t, ConstValue::Int(int_val(&l)?.wrapping_rem(rv))))
+            Some(
+                ctx.types
+                    .alloc_const(int_t, ConstValue::Int(int_val(&l)?.wrapping_rem(rv))),
+            )
         }
         x if x == i32::from(bc::IAND) => {
-            let res_t = if l_tag == TypeTag::Boolean { bool_t } else { int_t };
-            Some(ctx.types.alloc_const(res_t, ConstValue::Int(int_val(&l)? & int_val(&r)?)))
+            let res_t = if l_tag == TypeTag::Boolean {
+                bool_t
+            } else {
+                int_t
+            };
+            Some(
+                ctx.types
+                    .alloc_const(res_t, ConstValue::Int(int_val(&l)? & int_val(&r)?)),
+            )
         }
         x if x == bc::BOOL_AND => Some(ctx.types.alloc_const(
             bool_t,
             ConstValue::Int(b2i((int_val(&l)? & int_val(&r)?) != 0)),
         )),
         x if x == i32::from(bc::IOR) => {
-            let res_t = if l_tag == TypeTag::Boolean { bool_t } else { int_t };
-            Some(ctx.types.alloc_const(res_t, ConstValue::Int(int_val(&l)? | int_val(&r)?)))
+            let res_t = if l_tag == TypeTag::Boolean {
+                bool_t
+            } else {
+                int_t
+            };
+            Some(
+                ctx.types
+                    .alloc_const(res_t, ConstValue::Int(int_val(&l)? | int_val(&r)?)),
+            )
         }
         x if x == bc::BOOL_OR => Some(ctx.types.alloc_const(
             bool_t,
             ConstValue::Int(b2i((int_val(&l)? | int_val(&r)?) != 0)),
         )),
         x if x == i32::from(bc::IXOR) => {
-            let res_t = if l_tag == TypeTag::Boolean { bool_t } else { int_t };
-            Some(ctx.types.alloc_const(res_t, ConstValue::Int(int_val(&l)? ^ int_val(&r)?)))
+            let res_t = if l_tag == TypeTag::Boolean {
+                bool_t
+            } else {
+                int_t
+            };
+            Some(
+                ctx.types
+                    .alloc_const(res_t, ConstValue::Int(int_val(&l)? ^ int_val(&r)?)),
+            )
         }
-        x if x == i32::from(bc::ISHL) || x == bc::ISHLL => {
-            Some(ctx.types.alloc_const(int_t, ConstValue::Int(int_val(&l)?.wrapping_shl(int_val(&r)? as u32))))
-        }
-        x if x == i32::from(bc::ISHR) || x == bc::ISHRL => {
-            Some(ctx.types.alloc_const(int_t, ConstValue::Int(int_val(&l)?.wrapping_shr(int_val(&r)? as u32))))
-        }
+        x if x == i32::from(bc::ISHL) || x == bc::ISHLL => Some(ctx.types.alloc_const(
+            int_t,
+            ConstValue::Int(int_val(&l)?.wrapping_shl(int_val(&r)? as u32)),
+        )),
+        x if x == i32::from(bc::ISHR) || x == bc::ISHRL => Some(ctx.types.alloc_const(
+            int_t,
+            ConstValue::Int(int_val(&l)?.wrapping_shr(int_val(&r)? as u32)),
+        )),
         x if x == i32::from(bc::IUSHR) || x == bc::IUSHRL => Some(ctx.types.alloc_const(
             int_t,
             ConstValue::Int(((int_val(&l)? as u32).wrapping_shr(int_val(&r)? as u32)) as i32),
         )),
-        x if x == i32::from(bc::IF_ICMPEQ) => {
-            Some(ctx.types.alloc_const(bool_t, ConstValue::Int(b2i(int_val(&l)? == int_val(&r)?))))
-        }
-        x if x == i32::from(bc::IF_ICMPNE) => {
-            Some(ctx.types.alloc_const(bool_t, ConstValue::Int(b2i(int_val(&l)? != int_val(&r)?))))
-        }
-        x if x == i32::from(bc::IF_ICMPLT) => {
-            Some(ctx.types.alloc_const(bool_t, ConstValue::Int(b2i(int_val(&l)? < int_val(&r)?))))
-        }
-        x if x == i32::from(bc::IF_ICMPGT) => {
-            Some(ctx.types.alloc_const(bool_t, ConstValue::Int(b2i(int_val(&l)? > int_val(&r)?))))
-        }
-        x if x == i32::from(bc::IF_ICMPLE) => {
-            Some(ctx.types.alloc_const(bool_t, ConstValue::Int(b2i(int_val(&l)? <= int_val(&r)?))))
-        }
-        x if x == i32::from(bc::IF_ICMPGE) => {
-            Some(ctx.types.alloc_const(bool_t, ConstValue::Int(b2i(int_val(&l)? >= int_val(&r)?))))
-        }
-        x if x == i32::from(bc::LADD) => {
-            Some(ctx.types.alloc_const(long_t, ConstValue::Long(long_val(&l)?.wrapping_add(long_val(&r)?))))
-        }
-        x if x == i32::from(bc::LSUB) => {
-            Some(ctx.types.alloc_const(long_t, ConstValue::Long(long_val(&l)?.wrapping_sub(long_val(&r)?))))
-        }
-        x if x == i32::from(bc::LMUL) => {
-            Some(ctx.types.alloc_const(long_t, ConstValue::Long(long_val(&l)?.wrapping_mul(long_val(&r)?))))
-        }
+        x if x == i32::from(bc::IF_ICMPEQ) => Some(
+            ctx.types
+                .alloc_const(bool_t, ConstValue::Int(b2i(int_val(&l)? == int_val(&r)?))),
+        ),
+        x if x == i32::from(bc::IF_ICMPNE) => Some(
+            ctx.types
+                .alloc_const(bool_t, ConstValue::Int(b2i(int_val(&l)? != int_val(&r)?))),
+        ),
+        x if x == i32::from(bc::IF_ICMPLT) => Some(
+            ctx.types
+                .alloc_const(bool_t, ConstValue::Int(b2i(int_val(&l)? < int_val(&r)?))),
+        ),
+        x if x == i32::from(bc::IF_ICMPGT) => Some(
+            ctx.types
+                .alloc_const(bool_t, ConstValue::Int(b2i(int_val(&l)? > int_val(&r)?))),
+        ),
+        x if x == i32::from(bc::IF_ICMPLE) => Some(
+            ctx.types
+                .alloc_const(bool_t, ConstValue::Int(b2i(int_val(&l)? <= int_val(&r)?))),
+        ),
+        x if x == i32::from(bc::IF_ICMPGE) => Some(
+            ctx.types
+                .alloc_const(bool_t, ConstValue::Int(b2i(int_val(&l)? >= int_val(&r)?))),
+        ),
+        x if x == i32::from(bc::LADD) => Some(ctx.types.alloc_const(
+            long_t,
+            ConstValue::Long(long_val(&l)?.wrapping_add(long_val(&r)?)),
+        )),
+        x if x == i32::from(bc::LSUB) => Some(ctx.types.alloc_const(
+            long_t,
+            ConstValue::Long(long_val(&l)?.wrapping_sub(long_val(&r)?)),
+        )),
+        x if x == i32::from(bc::LMUL) => Some(ctx.types.alloc_const(
+            long_t,
+            ConstValue::Long(long_val(&l)?.wrapping_mul(long_val(&r)?)),
+        )),
         x if x == i32::from(bc::LDIV) => {
             let rv = long_val(&r)?;
             if rv == 0 {
                 return None;
             }
-            Some(ctx.types.alloc_const(long_t, ConstValue::Long(long_val(&l)?.wrapping_div(rv))))
+            Some(
+                ctx.types
+                    .alloc_const(long_t, ConstValue::Long(long_val(&l)?.wrapping_div(rv))),
+            )
         }
         x if x == i32::from(bc::LMOD) => {
             let rv = long_val(&r)?;
             if rv == 0 {
                 return None;
             }
-            Some(ctx.types.alloc_const(long_t, ConstValue::Long(long_val(&l)?.wrapping_rem(rv))))
+            Some(
+                ctx.types
+                    .alloc_const(long_t, ConstValue::Long(long_val(&l)?.wrapping_rem(rv))),
+            )
         }
-        x if x == i32::from(bc::LAND) => {
-            Some(ctx.types.alloc_const(long_t, ConstValue::Long(long_val(&l)? & long_val(&r)?)))
-        }
-        x if x == i32::from(bc::LOR) => {
-            Some(ctx.types.alloc_const(long_t, ConstValue::Long(long_val(&l)? | long_val(&r)?)))
-        }
-        x if x == i32::from(bc::LXOR) => {
-            Some(ctx.types.alloc_const(long_t, ConstValue::Long(long_val(&l)? ^ long_val(&r)?)))
-        }
-        x if x == i32::from(bc::LSHL) || x == bc::LSHLL => {
-            Some(ctx.types.alloc_const(long_t, ConstValue::Long(long_val(&l)?.wrapping_shl(int_val(&r)? as u32))))
-        }
-        x if x == i32::from(bc::LSHR) || x == bc::LSHRL => {
-            Some(ctx.types.alloc_const(long_t, ConstValue::Long(long_val(&l)?.wrapping_shr(int_val(&r)? as u32))))
-        }
+        x if x == i32::from(bc::LAND) => Some(
+            ctx.types
+                .alloc_const(long_t, ConstValue::Long(long_val(&l)? & long_val(&r)?)),
+        ),
+        x if x == i32::from(bc::LOR) => Some(
+            ctx.types
+                .alloc_const(long_t, ConstValue::Long(long_val(&l)? | long_val(&r)?)),
+        ),
+        x if x == i32::from(bc::LXOR) => Some(
+            ctx.types
+                .alloc_const(long_t, ConstValue::Long(long_val(&l)? ^ long_val(&r)?)),
+        ),
+        x if x == i32::from(bc::LSHL) || x == bc::LSHLL => Some(ctx.types.alloc_const(
+            long_t,
+            ConstValue::Long(long_val(&l)?.wrapping_shl(int_val(&r)? as u32)),
+        )),
+        x if x == i32::from(bc::LSHR) || x == bc::LSHRL => Some(ctx.types.alloc_const(
+            long_t,
+            ConstValue::Long(long_val(&l)?.wrapping_shr(int_val(&r)? as u32)),
+        )),
         // Matches javac 25.0.3 ConstFold.java line 230: `lushr` only (omits `lushrl`).
         x if x == i32::from(bc::LUSHR) => Some(ctx.types.alloc_const(
             long_t,
@@ -421,21 +486,26 @@ pub(crate) fn fold2(
             };
             Some(ctx.types.alloc_const(int_t, ConstValue::Int(c)))
         }
-        x if x == i32::from(bc::FADD) => {
-            Some(ctx.types.alloc_const(float_t, ConstValue::Float(float_val(&l)? + float_val(&r)?)))
-        }
-        x if x == i32::from(bc::FSUB) => {
-            Some(ctx.types.alloc_const(float_t, ConstValue::Float(float_val(&l)? - float_val(&r)?)))
-        }
-        x if x == i32::from(bc::FMUL) => {
-            Some(ctx.types.alloc_const(float_t, ConstValue::Float(float_val(&l)? * float_val(&r)?)))
-        }
-        x if x == i32::from(bc::FDIV) => {
-            Some(ctx.types.alloc_const(float_t, ConstValue::Float(float_val(&l)? / float_val(&r)?)))
-        }
-        x if x == i32::from(bc::FMOD) => {
-            Some(ctx.types.alloc_const(float_t, ConstValue::Float(float_val(&l)? % float_val(&r)?)))
-        }
+        x if x == i32::from(bc::FADD) => Some(
+            ctx.types
+                .alloc_const(float_t, ConstValue::Float(float_val(&l)? + float_val(&r)?)),
+        ),
+        x if x == i32::from(bc::FSUB) => Some(
+            ctx.types
+                .alloc_const(float_t, ConstValue::Float(float_val(&l)? - float_val(&r)?)),
+        ),
+        x if x == i32::from(bc::FMUL) => Some(
+            ctx.types
+                .alloc_const(float_t, ConstValue::Float(float_val(&l)? * float_val(&r)?)),
+        ),
+        x if x == i32::from(bc::FDIV) => Some(
+            ctx.types
+                .alloc_const(float_t, ConstValue::Float(float_val(&l)? / float_val(&r)?)),
+        ),
+        x if x == i32::from(bc::FMOD) => Some(
+            ctx.types
+                .alloc_const(float_t, ConstValue::Float(float_val(&l)? % float_val(&r)?)),
+        ),
         x if x == i32::from(bc::FCMPG) || x == i32::from(bc::FCMPL) => {
             let lv = float_val(&l)?;
             let rv = float_val(&r)?;
@@ -452,21 +522,26 @@ pub(crate) fn fold2(
             };
             Some(ctx.types.alloc_const(int_t, ConstValue::Int(c)))
         }
-        x if x == i32::from(bc::DADD) => {
-            Some(ctx.types.alloc_const(double_t, ConstValue::Double(double_val(&l)? + double_val(&r)?)))
-        }
-        x if x == i32::from(bc::DSUB) => {
-            Some(ctx.types.alloc_const(double_t, ConstValue::Double(double_val(&l)? - double_val(&r)?)))
-        }
-        x if x == i32::from(bc::DMUL) => {
-            Some(ctx.types.alloc_const(double_t, ConstValue::Double(double_val(&l)? * double_val(&r)?)))
-        }
-        x if x == i32::from(bc::DDIV) => {
-            Some(ctx.types.alloc_const(double_t, ConstValue::Double(double_val(&l)? / double_val(&r)?)))
-        }
-        x if x == i32::from(bc::DMOD) => {
-            Some(ctx.types.alloc_const(double_t, ConstValue::Double(double_val(&l)? % double_val(&r)?)))
-        }
+        x if x == i32::from(bc::DADD) => Some(ctx.types.alloc_const(
+            double_t,
+            ConstValue::Double(double_val(&l)? + double_val(&r)?),
+        )),
+        x if x == i32::from(bc::DSUB) => Some(ctx.types.alloc_const(
+            double_t,
+            ConstValue::Double(double_val(&l)? - double_val(&r)?),
+        )),
+        x if x == i32::from(bc::DMUL) => Some(ctx.types.alloc_const(
+            double_t,
+            ConstValue::Double(double_val(&l)? * double_val(&r)?),
+        )),
+        x if x == i32::from(bc::DDIV) => Some(ctx.types.alloc_const(
+            double_t,
+            ConstValue::Double(double_val(&l)? / double_val(&r)?),
+        )),
+        x if x == i32::from(bc::DMOD) => Some(ctx.types.alloc_const(
+            double_t,
+            ConstValue::Double(double_val(&l)? % double_val(&r)?),
+        )),
         x if x == i32::from(bc::DCMPG) || x == i32::from(bc::DCMPL) => {
             let lv = double_val(&l)?;
             let rv = double_val(&r)?;
@@ -483,19 +558,21 @@ pub(crate) fn fold2(
             };
             Some(ctx.types.alloc_const(int_t, ConstValue::Int(c)))
         }
-        x if x == i32::from(bc::IF_ACMPEQ) => {
-            Some(ctx.types.alloc_const(bool_t, ConstValue::Int(b2i(const_string_eq(&l, &r)))))
-        }
-        x if x == i32::from(bc::IF_ACMPNE) => {
-            Some(ctx.types.alloc_const(bool_t, ConstValue::Int(b2i(!const_string_eq(&l, &r)))))
-        }
+        x if x == i32::from(bc::IF_ACMPEQ) => Some(
+            ctx.types
+                .alloc_const(bool_t, ConstValue::Int(b2i(const_string_eq(&l, &r)))),
+        ),
+        x if x == i32::from(bc::IF_ACMPNE) => Some(
+            ctx.types
+                .alloc_const(bool_t, ConstValue::Int(b2i(!const_string_eq(&l, &r)))),
+        ),
         x if x == bc::STRING_ADD => {
             if needs_utf16(l_tag, &l) || needs_utf16(r_tag, &r) {
                 let mut units = Vec::new();
                 append_utf16(l_tag, &l, &mut units);
                 append_utf16(r_tag, &r, &mut units);
-                let cv = String::from_utf16(&units)
-                    .map_or(ConstValue::Utf16(units), ConstValue::String);
+                let cv =
+                    String::from_utf16(&units).map_or(ConstValue::Utf16(units), ConstValue::String);
                 Some(ctx.types.alloc_const(str_t, cv))
             } else {
                 let combined = format!("{}{}", string_val(l_tag, &l), string_val(r_tag, &r));
@@ -519,37 +596,51 @@ pub(crate) fn coerce(ctx: &mut CompilerContext<'_>, etype: TypeId, ttype: TypeId
         match ttag {
             TypeTag::Byte => {
                 if let Some(v) = int_val(&cv) {
-                    return ctx.types.alloc_const(ctx.symtab.byte_type, ConstValue::Int(i32::from(v as i8)));
+                    return ctx
+                        .types
+                        .alloc_const(ctx.symtab.byte_type, ConstValue::Int(i32::from(v as i8)));
                 }
             }
             TypeTag::Char => {
                 if let Some(v) = int_val(&cv) {
-                    return ctx.types.alloc_const(ctx.symtab.char_type, ConstValue::Int(i32::from(v as u16)));
+                    return ctx
+                        .types
+                        .alloc_const(ctx.symtab.char_type, ConstValue::Int(i32::from(v as u16)));
                 }
             }
             TypeTag::Short => {
                 if let Some(v) = int_val(&cv) {
-                    return ctx.types.alloc_const(ctx.symtab.short_type, ConstValue::Int(i32::from(v as i16)));
+                    return ctx
+                        .types
+                        .alloc_const(ctx.symtab.short_type, ConstValue::Int(i32::from(v as i16)));
                 }
             }
             TypeTag::Int => {
                 if let Some(v) = int_val(&cv) {
-                    return ctx.types.alloc_const(ctx.symtab.int_type, ConstValue::Int(v));
+                    return ctx
+                        .types
+                        .alloc_const(ctx.symtab.int_type, ConstValue::Int(v));
                 }
             }
             TypeTag::Long => {
                 if let Some(v) = long_val(&cv) {
-                    return ctx.types.alloc_const(ctx.symtab.long_type, ConstValue::Long(v));
+                    return ctx
+                        .types
+                        .alloc_const(ctx.symtab.long_type, ConstValue::Long(v));
                 }
             }
             TypeTag::Float => {
                 if let Some(v) = float_val(&cv) {
-                    return ctx.types.alloc_const(ctx.symtab.float_type, ConstValue::Float(v));
+                    return ctx
+                        .types
+                        .alloc_const(ctx.symtab.float_type, ConstValue::Float(v));
                 }
             }
             TypeTag::Double => {
                 if let Some(v) = double_val(&cv) {
-                    return ctx.types.alloc_const(ctx.symtab.double_type, ConstValue::Double(v));
+                    return ctx
+                        .types
+                        .alloc_const(ctx.symtab.double_type, ConstValue::Double(v));
                 }
             }
             _ => {}

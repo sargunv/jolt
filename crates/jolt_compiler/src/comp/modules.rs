@@ -430,7 +430,10 @@ pub(crate) fn load_module(
 
 /// Load a system module readable by default from the unnamed module (JEP 261),
 /// registering its unqualified exports into `unnamed_module.visible_packages`.
-pub(crate) fn load_default_module(ctx: &mut CompilerContext<'_>, mod_name: NameId) -> Option<SymId> {
+pub(crate) fn load_default_module(
+    ctx: &mut CompilerContext<'_>,
+    mod_name: NameId,
+) -> Option<SymId> {
     let name_str = ctx.names.as_str(mod_name).to_owned();
     let bin = ctx.classpath.default_module(&name_str).ok()??;
     let msym = if let Some(&existing) = ctx.symtab.modules.get(&mod_name) {
@@ -1070,12 +1073,14 @@ fn setup_unnamed_module_graph(ctx: &mut CompilerContext<'_>, unnamed: SymId) {
 fn enter_module_class_ref(ctx: &mut CompilerContext<'_>, msym: SymId, fullname: NameId) -> SymId {
     let pkg_name = ctx.names.package_part(fullname);
     let owner_mod = match &ctx.syms[msym].detail {
-        SymKind::Module(m) => m.visible_packages.get(&pkg_name).and_then(|&psym| {
-            match &ctx.syms[psym].detail {
-                SymKind::Package(p) => p.modle,
-                _ => None,
-            }
-        }),
+        SymKind::Module(m) => {
+            m.visible_packages
+                .get(&pkg_name)
+                .and_then(|&psym| match &ctx.syms[psym].detail {
+                    SymKind::Package(p) => p.modle,
+                    _ => None,
+                })
+        }
         _ => None,
     }
     .unwrap_or(msym);

@@ -10,7 +10,10 @@
  */
 // Rust port of OpenJDK javac 25.0.3 code/Attribute.java and code/TypeAnnotationPosition.java.
 
-#![expect(dead_code, reason = "complete 1:1 javac Attribute.java and TypeAnnotationPosition.java")]
+#![expect(
+    dead_code,
+    reason = "complete 1:1 javac Attribute.java and TypeAnnotationPosition.java"
+)]
 
 use crate::code::{SymId, TypeId};
 use crate::util::Pos;
@@ -75,31 +78,14 @@ impl ConstValue {
 /// Annotation element value (`com.sun.tools.javac.code.Attribute`).
 #[derive(Debug, Clone)]
 pub(crate) enum Attribute {
-    Constant {
-        ty: TypeId,
-        value: ConstValue,
-    },
-    Class {
-        ty: TypeId,
-        class_type: TypeId,
-    },
+    Constant { ty: TypeId, value: ConstValue },
+    Class { ty: TypeId, class_type: TypeId },
     Compound(Compound),
     TypeCompound(TypeCompound),
-    Array {
-        ty: TypeId,
-        values: Vec<Attribute>,
-    },
-    Enum {
-        ty: TypeId,
-        value: SymId,
-    },
-    Error {
-        ty: TypeId,
-    },
-    UnresolvedClass {
-        ty: TypeId,
-        class_type: TypeId,
-    },
+    Array { ty: TypeId, values: Vec<Attribute> },
+    Enum { ty: TypeId, value: SymId },
+    Error { ty: TypeId },
+    UnresolvedClass { ty: TypeId, class_type: TypeId },
 }
 
 /// Retention policy (`Attribute.RetentionPolicy`).

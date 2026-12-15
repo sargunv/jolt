@@ -4,7 +4,7 @@ use std::{env, path::PathBuf};
 
 use jolt_compiler::{ClassFile, ClassPath, Source, compile};
 
-fn compile_members(members: &str) -> Result<Vec<ClassFile>, jolt_compiler::Diagnostic> {
+fn compile_members(members: &str) -> Result<Vec<ClassFile>, Box<jolt_compiler::Diagnostic>> {
     let home = PathBuf::from(env::var_os("JAVA_HOME").expect("run with mise to set JAVA_HOME"));
     let mut path = ClassPath::new(&home, &[]).unwrap();
     let source = Source {
@@ -18,7 +18,7 @@ fn compile_members(members: &str) -> Result<Vec<ClassFile>, jolt_compiler::Diagn
         .into_iter()
         .find(|d| d.kind != jolt_compiler::DiagnosticKind::Warning)
     {
-        Some(diagnostic) => Err(diagnostic),
+        Some(diagnostic) => Err(Box::new(diagnostic)),
         None => Ok(compiled.files),
     }
 }

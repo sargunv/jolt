@@ -10,7 +10,10 @@
  */
 // Rust port of OpenJDK javac 25.0.3 code/Symbol.java and code/SymbolMetadata.java.
 
-#![expect(dead_code, reason = "complete 1:1 javac Symbol.java arena representation")]
+#![expect(
+    dead_code,
+    reason = "complete 1:1 javac Symbol.java arena representation"
+)]
 
 use std::fmt;
 use std::ops::{Index, IndexMut};
@@ -18,7 +21,7 @@ use std::ops::{Index, IndexMut};
 use crate::code::{Attribute, Compound, ConstValue, Kind, ScopeId, TypeCompound, TypeId};
 use crate::comp::env::EnvId;
 use crate::tree::TreeId;
-use crate::util::{NameId, NOPOS, Pos};
+use crate::util::{NOPOS, NameId, Pos};
 
 /// Handle into `SymArena` (1:1 with a `com.sun.tools.javac.code.Symbol` reference).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
@@ -97,7 +100,9 @@ pub(crate) enum SymKind {
     Class(ClassSymData),
     Var(VarSymData),
     Method(MethodSymData),
-    Operator { opcode: i32 },
+    Operator {
+        opcode: i32,
+    },
     /// Resolution error sentinel (`Resolve.ResolveError`).
     ResolveError(ResolveErrorData),
 }

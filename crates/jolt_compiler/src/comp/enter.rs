@@ -663,11 +663,12 @@ fn visit_class_def(ctx: &mut CompilerContext<'_>, tree: TreeId, env: EnvId) -> O
         for _ in 0..64 {
             let k = ctx.syms[owner1].kind;
             let f = ctx.syms[owner1].flags;
-            if matches!(k, Kind::Var | Kind::Mth) && (f & flags::STATIC) == 0 {
-                if let Some(next_o) = ctx.syms[owner1].owner {
-                    owner1 = next_o;
-                    continue;
-                }
+            if matches!(k, Kind::Var | Kind::Mth)
+                && (f & flags::STATIC) == 0
+                && let Some(next_o) = ctx.syms[owner1].owner
+            {
+                owner1 = next_o;
+                continue;
             }
             break;
         }
@@ -802,9 +803,7 @@ fn visit_module_def(ctx: &mut CompilerContext<'_>, tree: TreeId, env: EnvId) {
             },
         );
         ctx.trees[mi_decl].ty = Some(mi_ty);
-        let mi_env = ctx
-            .envs
-            .dup(menv, mi_decl, ctx.envs[menv].info.clone());
+        let mi_env = ctx.envs.dup(menv, mi_decl, ctx.envs[menv].info.clone());
         ctx.envs[mi_env].encl_class = mi_decl;
         ctx.type_envs.insert(mi_sym, mi_env);
         ctx.class_defs.insert(mi_sym, mi_decl);

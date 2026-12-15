@@ -79,9 +79,7 @@ def check(work, index, name, jolt):
             phase = "verification or execution"
             # No jtreg command or argument is interpreted. All reviewed mains
             # are in the unnamed package, with a name matching the source.
-            result = observe(
-                work, classes, empty, source.stem, assertions=True
-            )
+            result = observe(work, classes, empty, source.stem, assertions=True)
         except (RuntimeError, subprocess.TimeoutExpired) as error:
             return f"{side} {phase} failed", str(error)
         for key, value in result.items():

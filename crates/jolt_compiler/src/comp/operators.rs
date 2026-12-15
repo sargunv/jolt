@@ -178,16 +178,32 @@ pub(crate) fn resolve_unary(
                 let name = if is_inc { "++" } else { "--" };
                 let code = match utag {
                     TypeTag::Byte | TypeTag::Char | TypeTag::Short | TypeTag::Int => {
-                        if is_inc { bc::IADD } else { bc::ISUB }
+                        if is_inc {
+                            bc::IADD
+                        } else {
+                            bc::ISUB
+                        }
                     }
                     TypeTag::Long => {
-                        if is_inc { bc::LADD } else { bc::LSUB }
+                        if is_inc {
+                            bc::LADD
+                        } else {
+                            bc::LSUB
+                        }
                     }
                     TypeTag::Float => {
-                        if is_inc { bc::FADD } else { bc::FSUB }
+                        if is_inc {
+                            bc::FADD
+                        } else {
+                            bc::FSUB
+                        }
                     }
                     TypeTag::Double => {
-                        if is_inc { bc::DADD } else { bc::DSUB }
+                        if is_inc {
+                            bc::DADD
+                        } else {
+                            bc::DSUB
+                        }
                     }
                     _ => bc::NOP,
                 };
@@ -251,7 +267,10 @@ fn binary_op_str(op: BinaryOp) -> &'static str {
 }
 
 /// Resolve a binary operator (`Operators.resolveBinary`).
-#[expect(clippy::too_many_lines, reason = "complete 1:1 javac Operators.resolveBinary")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "complete 1:1 javac Operators.resolveBinary"
+)]
 pub(crate) fn resolve_binary(
     ctx: &mut CompilerContext<'_>,
     pos: Pos,
@@ -423,15 +442,27 @@ pub(crate) fn resolve_binary(
                         }),
                         TypeTag::Long => merge_opcodes(
                             bc::LCMP,
-                            if op == BinaryOp::Eq { bc::IFEQ } else { bc::IFNE },
+                            if op == BinaryOp::Eq {
+                                bc::IFEQ
+                            } else {
+                                bc::IFNE
+                            },
                         ),
                         TypeTag::Float => merge_opcodes(
                             bc::FCMPL,
-                            if op == BinaryOp::Eq { bc::IFEQ } else { bc::IFNE },
+                            if op == BinaryOp::Eq {
+                                bc::IFEQ
+                            } else {
+                                bc::IFNE
+                            },
                         ),
                         TypeTag::Double => merge_opcodes(
                             bc::DCMPL,
-                            if op == BinaryOp::Eq { bc::IFEQ } else { bc::IFNE },
+                            if op == BinaryOp::Eq {
+                                bc::IFEQ
+                            } else {
+                                bc::IFNE
+                            },
                         ),
                         _ => bc::ILLEGAL,
                     };

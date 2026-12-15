@@ -36,7 +36,15 @@ pub(crate) fn parse_unit(ctx: &mut CompilerContext<'_>, source_index: usize, tex
     }
 
     let root = parsed.root();
-    let mut bridge = CstBridge { ctx, source_index };
+    let mut bridge = CstBridge {
+        ctx,
+        source_index,
+        lambda_depth: 0,
+        type_decl_depth: 0,
+        local_type_depth: 0,
+        expr_depth: 0,
+        array_creation_depth: 0,
+    };
     bridge.convert_compilation_unit(root)
 }
 
@@ -233,9 +241,20 @@ fn map_syntax_diagnostic(
     }
 }
 
+const MAX_LAMBDA_NESTING: usize = 32;
+const MAX_TYPE_DECL_NESTING: usize = 32;
+const MAX_LOCAL_TYPE_NESTING: usize = 16;
+const MAX_EXPR_NESTING: usize = 80;
+const MAX_ARRAY_CREATION_NESTING: usize = 32;
+
 struct CstBridge<'a, 'cp> {
     ctx: &'a mut CompilerContext<'cp>,
     source_index: usize,
+    lambda_depth: usize,
+    type_decl_depth: usize,
+    local_type_depth: usize,
+    expr_depth: usize,
+    array_creation_depth: usize,
 }
 
 impl<'a, 'cp> CstBridge<'a, 'cp> {
@@ -953,6 +972,14 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
         let syn = decl.syntax();
         let (node_pos, end_pos) = node_span(syn);
         let pos = decl.class_keyword().map_or(node_pos, tok_pos);
+        if self.type_decl_depth >= MAX_TYPE_DECL_NESTING {
+            self.ctx.log.unsupported(
+                pos,
+                "class declaration nesting exceeds maximum supported depth",
+            );
+            return self.erroneous(pos, end_pos, Vec::new());
+        }
+        self.type_decl_depth += 1;
         let mods = self.convert_modifier_list(syn, decl.modifiers(), 0);
         let name = decl
             .name()
@@ -973,6 +1000,7 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
         {
             self.convert_class_body_members(members, None, &mut defs);
         }
+        self.type_decl_depth -= 1;
 
         self.alloc(
             pos,
@@ -994,6 +1022,14 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
         let syn = decl.syntax();
         let (node_pos, end_pos) = node_span(syn);
         let pos = decl.interface_keyword().map_or(node_pos, tok_pos);
+        if self.type_decl_depth >= MAX_TYPE_DECL_NESTING {
+            self.ctx.log.unsupported(
+                pos,
+                "interface declaration nesting exceeds maximum supported depth",
+            );
+            return self.erroneous(pos, end_pos, Vec::new());
+        }
+        self.type_decl_depth += 1;
         let mods = self.convert_modifier_list(syn, decl.modifiers(), flags::INTERFACE);
         let name = decl
             .name()
@@ -1014,6 +1050,7 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
                 self.convert_interface_body_member(member, &mut defs);
             }
         }
+        self.type_decl_depth -= 1;
 
         self.alloc(
             pos,
@@ -1038,6 +1075,14 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
         let syn = decl.syntax();
         let (node_pos, end_pos) = node_span(syn);
         let pos = decl.interface_keyword().map_or(node_pos, tok_pos);
+        if self.type_decl_depth >= MAX_TYPE_DECL_NESTING {
+            self.ctx.log.unsupported(
+                pos,
+                "annotation declaration nesting exceeds maximum supported depth",
+            );
+            return self.erroneous(pos, end_pos, Vec::new());
+        }
+        self.type_decl_depth += 1;
         let mods =
             self.convert_modifier_list(syn, decl.modifiers(), flags::INTERFACE | flags::ANNOTATION);
         let name = decl
@@ -1051,6 +1096,7 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
                 self.convert_annotation_body_member(member, &mut defs);
             }
         }
+        self.type_decl_depth -= 1;
 
         self.alloc(
             pos,
@@ -1072,6 +1118,14 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
         let syn = decl.syntax();
         let (node_pos, end_pos) = node_span(syn);
         let pos = decl.enum_keyword().map_or(node_pos, tok_pos);
+        if self.type_decl_depth >= MAX_TYPE_DECL_NESTING {
+            self.ctx.log.unsupported(
+                pos,
+                "enum declaration nesting exceeds maximum supported depth",
+            );
+            return self.erroneous(pos, end_pos, Vec::new());
+        }
+        self.type_decl_depth += 1;
         let mods = self.convert_modifier_list(syn, decl.modifiers(), flags::ENUM);
         let name = decl
             .name()
@@ -1096,6 +1150,7 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
                 self.convert_class_body_members(members, None, &mut defs);
             }
         }
+        self.type_decl_depth -= 1;
 
         self.alloc(
             pos,
@@ -1236,6 +1291,14 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
         let syn = decl.syntax();
         let (node_pos, end_pos) = node_span(syn);
         let pos = decl.record_keyword().map_or(node_pos, tok_pos);
+        if self.type_decl_depth >= MAX_TYPE_DECL_NESTING {
+            self.ctx.log.unsupported(
+                pos,
+                "record declaration nesting exceeds maximum supported depth",
+            );
+            return self.erroneous(pos, end_pos, Vec::new());
+        }
+        self.type_decl_depth += 1;
         let mods = self.convert_modifier_list(syn, decl.modifiers(), flags::RECORD);
         let name = decl
             .name()
@@ -1270,6 +1333,7 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
                 self.convert_class_body_member(member, Some(&components), &mut defs);
             }
         }
+        self.type_decl_depth -= 1;
 
         self.alloc(
             pos,
@@ -2293,7 +2357,15 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
         &mut self,
         decl: cst::LocalClassOrInterfaceDeclaration<'_>,
     ) -> TreeId {
-        match decl.declaration() {
+        let (pos, end_pos) = node_span(decl.syntax());
+        if self.local_type_depth >= MAX_LOCAL_TYPE_NESTING {
+            self.ctx
+                .log
+                .unsupported(pos, "local class nesting exceeds maximum supported depth");
+            return self.erroneous(pos, end_pos, Vec::new());
+        }
+        self.local_type_depth += 1;
+        let res = match decl.declaration() {
             Some(cst::LocalTypeDeclaration::ClassDeclaration(c)) => {
                 self.convert_class_declaration(c)
             }
@@ -2309,7 +2381,9 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
             }
             Some(cst::LocalTypeDeclaration::Bogus(b)) => self.erroneous_node(b.syntax()),
             None => self.erroneous_node(decl.syntax()),
-        }
+        };
+        self.local_type_depth -= 1;
+        res
     }
 
     fn convert_empty_statement(&mut self, stmt: cst::EmptyStatement<'_>) -> TreeId {
@@ -2340,27 +2414,46 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
     }
 
     fn convert_if_statement(&mut self, stmt: cst::IfStatement<'_>) -> TreeId {
-        let (node_pos, end_pos) = node_span(stmt.syntax());
-        let pos = stmt.if_keyword().map_or(node_pos, tok_pos);
-        let inner_cond = match stmt.condition() {
-            Some(e) => self.convert_expression(e),
-            None => self.erroneous(pos, end_pos, Vec::new()),
-        };
-        let cond = self.wrap_parens(stmt.open_paren(), stmt.close_paren(), inner_cond);
-        let thenpart = match stmt.then_branch() {
-            Some(s) => self.convert_statement(s),
-            None => self.erroneous(pos, end_pos, Vec::new()),
-        };
-        let elsepart = stmt.else_branch().map(|s| self.convert_statement(s));
-        self.alloc(
-            pos,
-            end_pos,
-            TreeKind::If {
-                cond,
-                thenpart,
-                elsepart,
-            },
-        )
+        let mut frames: Vec<(Pos, Pos, TreeId, TreeId)> = Vec::new();
+        let mut cur = stmt;
+        let mut tail_else: Option<TreeId> = None;
+        loop {
+            let (node_pos, end_pos) = node_span(cur.syntax());
+            let pos = cur.if_keyword().map_or(node_pos, tok_pos);
+            let inner_cond = match cur.condition() {
+                Some(e) => self.convert_expression(e),
+                None => self.erroneous(pos, end_pos, Vec::new()),
+            };
+            let cond = self.wrap_parens(cur.open_paren(), cur.close_paren(), inner_cond);
+            let thenpart = match cur.then_branch() {
+                Some(s) => self.convert_statement(s),
+                None => self.erroneous(pos, end_pos, Vec::new()),
+            };
+            frames.push((pos, end_pos, cond, thenpart));
+            match cur.else_branch() {
+                Some(cst::Statement::IfStatement(next_if)) => {
+                    cur = next_if;
+                }
+                Some(other) => {
+                    tail_else = Some(self.convert_statement(other));
+                    break;
+                }
+                None => break,
+            }
+        }
+        let mut acc = tail_else;
+        for (pos, end_pos, cond, thenpart) in frames.into_iter().rev() {
+            acc = Some(self.alloc(
+                pos,
+                end_pos,
+                TreeKind::If {
+                    cond,
+                    thenpart,
+                    elsepart: acc,
+                },
+            ));
+        }
+        acc.unwrap()
     }
 
     fn convert_assert_statement(&mut self, stmt: cst::AssertStatement<'_>) -> TreeId {
@@ -3901,53 +3994,165 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
         )
     }
 
-    fn convert_field_access_expression(&mut self, expr: cst::FieldAccessExpression<'_>) -> TreeId {
-        let (node_pos, end_pos) = node_span(expr.syntax());
-        let selected = match expr.receiver() {
-            Some(r) => self.convert_expression(r),
-            None => self.erroneous(node_pos, end_pos, Vec::new()),
-        };
-        let pos = expr.dot().map_or(node_pos, tok_pos);
-        let name_tok = expr.name();
-        let name = name_tok.map_or(self.ctx.names.error, |t| self.ident_token(t));
-        let sel_end = name_tok.map_or(end_pos, tok_end);
-        let mut result = self.alloc(
-            pos,
-            sel_end,
-            TreeKind::Select {
-                selected,
-                name,
-                sym: None,
-            },
-        );
-        if let Some(ta) = expr.type_arguments() {
-            let (ta_pos, ta_end) = node_span(ta.syntax());
-            let open_pos = ta.open_angle().map_or(ta_pos, tok_pos);
-            let arguments = self.convert_type_argument_list(Some(ta));
-            result = self.alloc(
-                open_pos,
-                ta_end,
-                TreeKind::TypeApply {
-                    clazz: result,
-                    arguments,
-                },
-            );
+    fn convert_receiver_chain(&mut self, first: cst::Expression<'_>) -> TreeId {
+        enum ChainStep<'t> {
+            Field(cst::FieldAccessExpression<'t>),
+            Array(cst::ArrayAccessExpression<'t>),
+            Call(cst::QualifiedMethodInvocation<'t>),
         }
-        result
+
+        let mut steps: Vec<ChainStep<'_>> = Vec::new();
+        let mut cur = Some(first);
+        let base = loop {
+            match cur {
+                Some(cst::Expression::FieldAccessExpression(f)) => {
+                    let next = f.receiver();
+                    let span = node_span(f.syntax());
+                    steps.push(ChainStep::Field(f));
+                    if next.is_none() {
+                        break self.erroneous(span.0, span.1, Vec::new());
+                    }
+                    cur = next;
+                }
+                Some(cst::Expression::ArrayAccessExpression(a)) => {
+                    let next = a.array();
+                    let span = node_span(a.syntax());
+                    steps.push(ChainStep::Array(a));
+                    if next.is_none() {
+                        break self.erroneous(span.0, span.1, Vec::new());
+                    }
+                    cur = next;
+                }
+                Some(cst::Expression::MethodInvocationExpression(m))
+                    if matches!(
+                        m.form(),
+                        Some(cst::MethodInvocationFormSyntax::QualifiedMethodInvocation(
+                            _
+                        ))
+                    ) =>
+                {
+                    let Some(cst::MethodInvocationFormSyntax::QualifiedMethodInvocation(q)) =
+                        m.form()
+                    else {
+                        unreachable!();
+                    };
+                    let next = q.receiver();
+                    let span = node_span(q.syntax());
+                    steps.push(ChainStep::Call(q));
+                    if next.is_none() {
+                        break self.erroneous(span.0, span.1, Vec::new());
+                    }
+                    cur = next;
+                }
+                Some(other) => break self.convert_expression(other),
+                None => unreachable!(),
+            }
+        };
+
+        let mut acc = base;
+        for step in steps.into_iter().rev() {
+            acc = match step {
+                ChainStep::Field(expr) => {
+                    let (node_pos, end_pos) = node_span(expr.syntax());
+                    let pos = expr.dot().map_or(node_pos, tok_pos);
+                    let name_tok = expr.name();
+                    let name = name_tok.map_or(self.ctx.names.error, |t| self.ident_token(t));
+                    let sel_end = name_tok.map_or(end_pos, tok_end);
+                    let mut result = self.alloc(
+                        pos,
+                        sel_end,
+                        TreeKind::Select {
+                            selected: acc,
+                            name,
+                            sym: None,
+                        },
+                    );
+                    if let Some(ta) = expr.type_arguments() {
+                        let (ta_pos, ta_end) = node_span(ta.syntax());
+                        let open_pos = ta.open_angle().map_or(ta_pos, tok_pos);
+                        let arguments = self.convert_type_argument_list(Some(ta));
+                        result = self.alloc(
+                            open_pos,
+                            ta_end,
+                            TreeKind::TypeApply {
+                                clazz: result,
+                                arguments,
+                            },
+                        );
+                    }
+                    result
+                }
+                ChainStep::Array(expr) => {
+                    let (node_pos, end_pos) = node_span(expr.syntax());
+                    let pos = expr.open_bracket().map_or(node_pos, tok_pos);
+                    let index = match expr.index() {
+                        Some(i) => self.convert_expression(i),
+                        None => self.erroneous(pos, end_pos, Vec::new()),
+                    };
+                    self.alloc(
+                        pos,
+                        end_pos,
+                        TreeKind::Indexed {
+                            indexed: acc,
+                            index,
+                        },
+                    )
+                }
+                ChainStep::Call(q) => {
+                    let (node_pos, end_pos) = node_span(q.syntax());
+                    let dot_pos = q.dot().map_or(node_pos, tok_pos);
+                    let typeargs = self.convert_type_argument_list(q.type_arguments());
+                    let (meth_name, meth_end) = match q.name() {
+                        Some(cst::QualifiedInvocationName::NameExpression(n)) => {
+                            match n.identifier() {
+                                Some(t) => (self.ident_token(t), tok_end(t)),
+                                None => (self.ctx.names.error, node_span(n.syntax()).1),
+                            }
+                        }
+                        Some(cst::QualifiedInvocationName::Token(t)) => {
+                            (self.ident_token(t), tok_end(t))
+                        }
+                        None => (self.ctx.names.error, dot_pos),
+                    };
+                    let meth = self.alloc(
+                        dot_pos,
+                        meth_end,
+                        TreeKind::Select {
+                            selected: acc,
+                            name: meth_name,
+                            sym: None,
+                        },
+                    );
+                    let (args, pos) = match q.arguments() {
+                        Some(al) => {
+                            let p = al.open_paren().map_or(dot_pos, tok_pos);
+                            (self.convert_argument_list(al), p)
+                        }
+                        None => (Vec::new(), dot_pos),
+                    };
+                    self.alloc(
+                        pos,
+                        end_pos,
+                        TreeKind::Apply {
+                            typeargs,
+                            meth,
+                            args,
+                            varargs_element: None,
+                            poly_kind: PolyKind::Standalone,
+                        },
+                    )
+                }
+            };
+        }
+        acc
+    }
+
+    fn convert_field_access_expression(&mut self, expr: cst::FieldAccessExpression<'_>) -> TreeId {
+        self.convert_receiver_chain(cst::Expression::FieldAccessExpression(expr))
     }
 
     fn convert_array_access_expression(&mut self, expr: cst::ArrayAccessExpression<'_>) -> TreeId {
-        let (node_pos, end_pos) = node_span(expr.syntax());
-        let indexed = match expr.array() {
-            Some(a) => self.convert_expression(a),
-            None => self.erroneous(node_pos, end_pos, Vec::new()),
-        };
-        let pos = expr.open_bracket().map_or(node_pos, tok_pos);
-        let index = match expr.index() {
-            Some(i) => self.convert_expression(i),
-            None => self.erroneous(pos, end_pos, Vec::new()),
-        };
-        self.alloc(pos, end_pos, TreeKind::Indexed { indexed, index })
+        self.convert_receiver_chain(cst::Expression::ArrayAccessExpression(expr))
     }
 
     fn convert_method_invocation_expression(
@@ -3984,51 +4189,8 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
                     },
                 )
             }
-            Some(cst::MethodInvocationFormSyntax::QualifiedMethodInvocation(q)) => {
-                let (node_pos, end_pos) = node_span(q.syntax());
-                let selected = match q.receiver() {
-                    Some(r) => self.convert_expression(r),
-                    None => self.erroneous(node_pos, end_pos, Vec::new()),
-                };
-                let dot_pos = q.dot().map_or(node_pos, tok_pos);
-                let typeargs = self.convert_type_argument_list(q.type_arguments());
-                let (meth_name, meth_end) = match q.name() {
-                    Some(cst::QualifiedInvocationName::NameExpression(n)) => match n.identifier() {
-                        Some(t) => (self.ident_token(t), tok_end(t)),
-                        None => (self.ctx.names.error, node_span(n.syntax()).1),
-                    },
-                    Some(cst::QualifiedInvocationName::Token(t)) => {
-                        (self.ident_token(t), tok_end(t))
-                    }
-                    None => (self.ctx.names.error, dot_pos),
-                };
-                let meth = self.alloc(
-                    dot_pos,
-                    meth_end,
-                    TreeKind::Select {
-                        selected,
-                        name: meth_name,
-                        sym: None,
-                    },
-                );
-                let (args, pos) = match q.arguments() {
-                    Some(al) => {
-                        let p = al.open_paren().map_or(dot_pos, tok_pos);
-                        (self.convert_argument_list(al), p)
-                    }
-                    None => (Vec::new(), dot_pos),
-                };
-                self.alloc(
-                    pos,
-                    end_pos,
-                    TreeKind::Apply {
-                        typeargs,
-                        meth,
-                        args,
-                        varargs_element: None,
-                        poly_kind: PolyKind::Standalone,
-                    },
-                )
+            Some(cst::MethodInvocationFormSyntax::QualifiedMethodInvocation(_)) => {
+                self.convert_receiver_chain(cst::Expression::MethodInvocationExpression(expr))
             }
             Some(cst::MethodInvocationFormSyntax::Bogus(b)) => self.erroneous_node(b.syntax()),
             None => self.erroneous_node(expr.syntax()),
@@ -4204,7 +4366,25 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
     ) -> TreeId {
         let (node_pos, end_pos) = node_span(expr.syntax());
         let pos = expr.new_keyword().map_or(node_pos, tok_pos);
+        if self.array_creation_depth >= MAX_ARRAY_CREATION_NESTING {
+            self.ctx.log.unsupported(
+                pos,
+                "array creation nesting exceeds maximum supported depth",
+            );
+            return self.erroneous(pos, end_pos, Vec::new());
+        }
+        self.array_creation_depth += 1;
+        let res = self.convert_array_creation_expression_inner(expr, pos, end_pos);
+        self.array_creation_depth -= 1;
+        res
+    }
 
+    fn convert_array_creation_expression_inner(
+        &mut self,
+        expr: cst::ArrayCreationExpression<'_>,
+        pos: Pos,
+        end_pos: Pos,
+    ) -> TreeId {
         let mut dims = Vec::new();
         let mut dim_annotations = Vec::new();
         if let Some(dim_list) = expr.dimension_expressions() {
@@ -4340,6 +4520,14 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
 
     fn convert_assignment_expression(&mut self, expr: cst::AssignmentExpression<'_>) -> TreeId {
         let (node_pos, end_pos) = node_span(expr.syntax());
+        if self.expr_depth >= MAX_EXPR_NESTING {
+            self.ctx.log.unsupported(
+                node_pos,
+                "assignment expression nesting exceeds maximum supported depth",
+            );
+            return self.erroneous(node_pos, end_pos, Vec::new());
+        }
+        self.expr_depth += 1;
         let lhs = match expr.left() {
             Some(cst::AssignmentTargetSyntax::NameExpression(n)) => self.convert_name_expression(n),
             Some(cst::AssignmentTargetSyntax::FieldAccessExpression(f)) => {
@@ -4360,6 +4548,7 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
             Some(r) => self.convert_expression(r),
             None => self.erroneous(pos, end_pos, Vec::new()),
         };
+        self.expr_depth -= 1;
 
         let kind = match op_tok.map(tok_kind) {
             Some(K::Assign) | None => TreeKind::Assign { lhs, rhs },
@@ -4391,6 +4580,14 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
 
     fn convert_conditional_expression(&mut self, expr: cst::ConditionalExpression<'_>) -> TreeId {
         let (node_pos, end_pos) = node_span(expr.syntax());
+        if self.expr_depth >= MAX_EXPR_NESTING {
+            self.ctx.log.unsupported(
+                node_pos,
+                "conditional expression nesting exceeds maximum supported depth",
+            );
+            return self.erroneous(node_pos, end_pos, Vec::new());
+        }
+        self.expr_depth += 1;
         let cond = match expr.condition() {
             Some(c) => self.convert_expression(c),
             None => self.erroneous(node_pos, end_pos, Vec::new()),
@@ -4404,6 +4601,7 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
             Some(f) => self.convert_expression(f),
             None => self.erroneous(pos, end_pos, Vec::new()),
         };
+        self.expr_depth -= 1;
         self.alloc(
             pos,
             end_pos,
@@ -4437,30 +4635,43 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
     }
 
     fn convert_binary_expression(&mut self, expr: cst::BinaryExpression<'_>) -> TreeId {
-        let (node_pos, end_pos) = node_span(expr.syntax());
-        let lhs = match expr.left() {
-            Some(l) => self.convert_expression(l),
-            None => self.erroneous(node_pos, end_pos, Vec::new()),
+        let mut chain: Vec<cst::BinaryExpression<'_>> = Vec::new();
+        let mut cur = expr;
+        let base = loop {
+            let left = cur.left();
+            let span = node_span(cur.syntax());
+            chain.push(cur);
+            match left {
+                Some(cst::Expression::BinaryExpression(next)) => cur = next,
+                Some(other) => break self.convert_expression(other),
+                None => break self.erroneous(span.0, span.1, Vec::new()),
+            }
         };
-        let op_tok = expr.operator();
-        let pos = op_tok.map_or(node_pos, tok_pos);
-        let rhs = match expr.right() {
-            Some(r) => self.convert_expression(r),
-            None => self.erroneous(pos, end_pos, Vec::new()),
-        };
-        let Some(op) = op_tok.and_then(|t| binary_op_from_kind(tok_kind(t))) else {
-            return self.erroneous(pos, end_pos, vec![lhs, rhs]);
-        };
-        self.alloc(
-            pos,
-            end_pos,
-            TreeKind::Binary {
-                op,
-                lhs,
-                rhs,
-                operator: None,
-            },
-        )
+        let mut lhs = base;
+        for bin in chain.into_iter().rev() {
+            let (node_pos, end_pos) = node_span(bin.syntax());
+            let op_tok = bin.operator();
+            let pos = op_tok.map_or(node_pos, tok_pos);
+            let rhs = match bin.right() {
+                Some(r) => self.convert_expression(r),
+                None => self.erroneous(pos, end_pos, Vec::new()),
+            };
+            lhs = if let Some(op) = op_tok.and_then(|t| binary_op_from_kind(tok_kind(t))) {
+                self.alloc(
+                    pos,
+                    end_pos,
+                    TreeKind::Binary {
+                        op,
+                        lhs,
+                        rhs,
+                        operator: None,
+                    },
+                )
+            } else {
+                self.erroneous(pos, end_pos, vec![lhs, rhs])
+            };
+        }
+        lhs
     }
 
     fn convert_unary_expression(&mut self, expr: cst::UnaryExpression<'_>) -> TreeId {
@@ -4553,7 +4764,24 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
     fn convert_lambda_expression(&mut self, expr: cst::LambdaExpression<'_>) -> TreeId {
         let (node_pos, end_pos) = node_span(expr.syntax());
         let pos = expr.open_paren().map_or(node_pos, tok_pos);
+        if self.lambda_depth >= MAX_LAMBDA_NESTING {
+            self.ctx
+                .log
+                .unsupported(pos, "lambda nesting exceeds maximum supported depth");
+            return self.erroneous(pos, end_pos, Vec::new());
+        }
+        self.lambda_depth += 1;
+        let res = self.convert_lambda_expression_inner(expr, pos, end_pos);
+        self.lambda_depth -= 1;
+        res
+    }
 
+    fn convert_lambda_expression_inner(
+        &mut self,
+        expr: cst::LambdaExpression<'_>,
+        pos: Pos,
+        end_pos: Pos,
+    ) -> TreeId {
         let mut params = Vec::new();
         if let Some(list) = expr.parameters() {
             for elem in list.elements() {

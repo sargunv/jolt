@@ -260,12 +260,21 @@ impl Log {
 
     pub(crate) fn report_deferred(&mut self, diags: Vec<Diagnostic>) {
         for d in diags {
+            if d.kind == DiagnosticKind::Unsupported {
+                continue;
+            }
             self.emit(d, None);
         }
     }
 
     pub(crate) fn error(&mut self, pos: Pos, key: &str, args: Vec<String>, message: String) {
-        let d = self.make_diag(pos, DiagnosticKind::Error, Some(key.to_owned()), args, message);
+        let d = self.make_diag(
+            pos,
+            DiagnosticKind::Error,
+            Some(key.to_owned()),
+            args,
+            message,
+        );
         let dedup = self.current_source.map(|s| (s, pos));
         self.emit(d, dedup);
     }
@@ -381,10 +390,35 @@ impl Log {
         self.diagnostics.notes = notes;
     }
 
-    #[expect(dead_code, reason = "cross-module Log contract")]
+    pub(crate) fn has_unsupported(&self) -> bool {
+        self.diagnostics
+            .messages
+            .iter()
+            .any(|d| d.kind == DiagnosticKind::Unsupported)
+    }
+
     pub(crate) fn unsupported(&mut self, pos: Pos, message: impl Into<String>) {
-        let d = self.make_diag(pos, DiagnosticKind::Unsupported, None, Vec::new(), message.into());
-        self.emit(d, None);
+        let d = self.make_diag(
+            pos,
+            DiagnosticKind::Unsupported,
+            None,
+            Vec::new(),
+            message.into(),
+        );
+        if let Some(buf) = self.deferred.last_mut() {
+            buf.push(d.clone());
+        }
+        let dedup = self.current_source.map(|s| (s, pos));
+        if let Some((src, p)) = dedup
+            && p >= 0
+            && !self.recorded.insert((src, p))
+        {
+            return;
+        }
+        self.diagnostics.total_errors += 1;
+        if self.diagnostics.total_errors <= self.max_errors {
+            self.diagnostics.messages.push(d);
+        }
     }
 
     fn make_diag(

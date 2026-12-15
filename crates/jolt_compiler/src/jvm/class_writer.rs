@@ -26,7 +26,7 @@ use crate::jvm::code::{
     ITEM_UNINITIALIZED, ITEM_UNINITIALIZED_THIS, MethodCode, SAME_FRAME_EXTENDED, SAME_FRAME_SIZE,
     SAME_LOCALS_1_STACK_ITEM_EXTENDED, StackMapTableFrame, VerificationType,
 };
-use crate::jvm::codegen::{self, GeneratedClass};
+use crate::jvm::codegen::GeneratedClass;
 use crate::jvm::pool_writer::{
     PoolError, PoolWriter, class_internal_name, class_needs_signature, encl_class, erasure,
     has_generic_signature,
@@ -37,8 +37,12 @@ use crate::util::NameId;
 /// Entry point called by `JavaCompiler.generate` (`ClassWriter.writeClass`).
 pub(crate) fn write_class(ctx: &mut CompilerContext<'_>, cdef: TreeId) {
     let csym = match ctx.trees[cdef].kind {
-        TreeKind::ClassDecl { sym: Some(csym), .. } => csym,
-        TreeKind::ModuleDecl { sym: Some(msym), .. } => match &ctx.syms[msym].detail {
+        TreeKind::ClassDecl {
+            sym: Some(csym), ..
+        } => csym,
+        TreeKind::ModuleDecl {
+            sym: Some(msym), ..
+        } => match &ctx.syms[msym].detail {
             SymKind::Module(m) => {
                 let Some(mi) = m.module_info else { return };
                 mi
@@ -56,10 +60,13 @@ pub(crate) fn write_class(ctx: &mut CompilerContext<'_>, cdef: TreeId) {
         },
         _ => return,
     };
-    let generated = codegen::take_generated(csym).unwrap_or_else(|| GeneratedClass {
-        pool: PoolWriter::new(),
-        methods: hashbrown::HashMap::new(),
-    });
+    let generated = ctx
+        .generated_classes
+        .remove(&csym)
+        .unwrap_or_else(|| GeneratedClass {
+            pool: PoolWriter::new(),
+            methods: hashbrown::HashMap::new(),
+        });
     // Ensure binary inner classes already in the pool (and `MethodHandles$Lookup`
     // referenced by BootstrapMethods) are completed so their InnerClasses flags are loaded.
     if let Some(lookup_sym) = ctx.types[ctx.symtab.method_handles_lookup_type].tsym {
@@ -212,9 +219,7 @@ impl ClassWriter {
             && let Some(sup_sym) = ctx.types[sup].tsym
         {
             self.pool.put_class(ctx, sup_sym)
-        } else if is_package_info
-            && let Some(obj_sym) = ctx.types[ctx.symtab.object_type].tsym
-        {
+        } else if is_package_info && let Some(obj_sym) = ctx.types[ctx.symtab.object_type].tsym {
             self.pool.put_class(ctx, obj_sym)
         } else {
             0
@@ -240,10 +245,8 @@ impl ClassWriter {
                 for &msym in &syms {
                     match ctx.syms[msym].kind {
                         Kind::Var => fields.push(msym),
-                        Kind::Mth => {
-                            if (ctx.syms[msym].flags & flags::HYPOTHETICAL) == 0 {
-                                methods.push(msym);
-                            }
+                        Kind::Mth if (ctx.syms[msym].flags & flags::HYPOTHETICAL) == 0 => {
+                            methods.push(msym);
                         }
                         _ => {}
                     }
@@ -449,9 +452,7 @@ impl ClassWriter {
         acount += self.write_member_attrs(ctx, msym, false);
 
         // 6. RuntimeVisible/InvisibleParameterAnnotations
-        if !is_lambda
-            && let SymKind::Method(ref mdata) = ctx.syms[msym].detail
-        {
+        if !is_lambda && let SymKind::Method(ref mdata) = ctx.syms[msym].detail {
             acount += self.write_parameter_attrs(ctx, &mdata.params);
         }
 
@@ -730,8 +731,7 @@ impl ClassWriter {
         self.put_u1(all_params.len() as u8);
         for psym in all_params {
             let pflags =
-                (ctx.syms[psym].flags & (flags::FINAL | flags::SYNTHETIC | flags::MANDATED))
-                    as u16
+                (ctx.syms[psym].flags & (flags::FINAL | flags::SYNTHETIC | flags::MANDATED)) as u16
                     | m_synth;
             let name_idx = if write_param_names {
                 self.pool.put_name(ctx, ctx.syms[psym].name)
@@ -931,8 +931,7 @@ impl ClassWriter {
                 self.put_u2(desc_idx);
                 self.put_u2(name_idx);
             }
-            Attribute::Class { class_type, .. }
-            | Attribute::UnresolvedClass { class_type, .. } => {
+            Attribute::Class { class_type, .. } | Attribute::UnresolvedClass { class_type, .. } => {
                 self.put_u1(b'c');
                 let desc_idx = self.pool.put_descriptor_type(ctx, *class_type);
                 self.put_u2(desc_idx);
@@ -1658,7 +1657,9 @@ mod tests {
                 poly_kind: PolyKind::Standalone,
             },
         });
-        let super_exec = ctx.trees.alloc(TreeNode::new(0, TreeKind::Exec { expr: super_apply }));
+        let super_exec = ctx
+            .trees
+            .alloc(TreeNode::new(0, TreeKind::Exec { expr: super_apply }));
         let init_body = ctx.trees.alloc(TreeNode::new(
             0,
             TreeKind::Block {
@@ -1815,9 +1816,10 @@ mod tests {
                 sym: Some(println_sym),
             },
         });
-        let hello_ty = ctx
-            .types
-            .alloc_const(ctx.symtab.string_type, ConstValue::String("Hello, World!".to_owned()));
+        let hello_ty = ctx.types.alloc_const(
+            ctx.symtab.string_type,
+            ConstValue::String("Hello, World!".to_owned()),
+        );
         let hello_lit = ctx.trees.alloc(TreeNode {
             pos: 89,
             end_pos: 104,
@@ -1967,7 +1969,10 @@ mod tests {
         assert_eq!(read_u2(bytes, &mut off), JAVA_25_MAJOR);
 
         let cp_count = read_u2(bytes, &mut off);
-        assert!(cp_count > 10, "expected populated constant pool, got {cp_count}");
+        assert!(
+            cp_count > 10,
+            "expected populated constant pool, got {cp_count}"
+        );
 
         // Parse entire constant pool to validate structural integrity & FIFO entries
         let mut utf8s: Vec<Option<String>> = vec![None; usize::from(cp_count)];
@@ -1998,7 +2003,10 @@ mod tests {
                 other => panic!("unexpected constant pool tag {other} at index {idx}"),
             }
         }
-        assert!(found_hello_string, "constant pool must contain \"Hello, World!\"");
+        assert!(
+            found_hello_string,
+            "constant pool must contain \"Hello, World!\""
+        );
 
         // access_flags, this_class, super_class, interfaces_count
         let access_flags = read_u2(bytes, &mut off);
@@ -2060,7 +2068,11 @@ mod tests {
         assert_eq!(sf_len, 2);
         let sf_val = usize::from(read_u2(bytes, &mut off));
         assert_eq!(utf8s[sf_val].as_deref(), Some("HelloWorld.java"));
-        assert_eq!(off, bytes.len(), "entire classfile must be consumed cleanly");
+        assert_eq!(
+            off,
+            bytes.len(),
+            "entire classfile must be consumed cleanly"
+        );
     }
 
     #[test]
@@ -2151,7 +2163,9 @@ mod tests {
                 sym: Some(x_sym),
             },
         });
-        let zero_ty = ctx.types.alloc_const(ctx.symtab.int_type, ConstValue::Int(0));
+        let zero_ty = ctx
+            .types
+            .alloc_const(ctx.symtab.int_type, ConstValue::Int(0));
         let zero_lit = ctx.trees.alloc(TreeNode {
             pos: 0,
             end_pos: 0,
@@ -2311,7 +2325,10 @@ mod tests {
         });
 
         assert!(gen_class(&mut ctx, env, cdef));
-        let generated = codegen::take_generated(csym).expect("generated class");
+        let generated = ctx
+            .generated_classes
+            .remove(&csym)
+            .expect("generated class");
         let mcode = generated.methods.get(&abs_sym).expect("abs method code");
         // Expect: iload_0; ifge +6; iload_0; ineg; ireturn; iload_0; ireturn
         assert_eq!(
@@ -2390,11 +2407,19 @@ mod tests {
 
         let l_idx = pool.put_constant(&ctx, &ConstValue::Long(42));
         let next_idx = pool.put_constant(&ctx, &ConstValue::Int(7));
-        assert_eq!(next_idx, l_idx + 2, "CONSTANT_Long must consume 2 pool slots");
+        assert_eq!(
+            next_idx,
+            l_idx + 2,
+            "CONSTANT_Long must consume 2 pool slots"
+        );
 
         let d_idx = pool.put_constant(&ctx, &ConstValue::Double(-0.0f64));
         let d_pos = pool.put_constant(&ctx, &ConstValue::Double(0.0f64));
-        assert_eq!(d_pos, d_idx + 2, "CONSTANT_Double must consume 2 pool slots");
+        assert_eq!(
+            d_pos,
+            d_idx + 2,
+            "CONSTANT_Double must consume 2 pool slots"
+        );
         assert_ne!(d_idx, d_pos, "-0.0d and +0.0d must be distinct");
     }
 }

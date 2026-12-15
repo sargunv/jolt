@@ -84,10 +84,9 @@ fn reorder_member_body_diags(ctx: &mut CompilerContext<'_>, pos: Pos, before_len
         let mut map = map.borrow_mut();
         for _ in 0..32 {
             if let Some(entry) = map.get_mut(&cur_sym)
-                && let Some(m_idx) = entry
-                    .member_ranges
-                    .iter()
-                    .position(|&(start, end)| start >= 0 && end >= start && pos >= start && pos <= end)
+                && let Some(m_idx) = entry.member_ranges.iter().position(|&(start, end)| {
+                    start >= 0 && end >= start && pos >= start && pos <= end
+                })
             {
                 if let Some(&(insert_at, _)) = entry
                     .header_diags
@@ -249,7 +248,9 @@ fn check_class_referenced_imports(ctx: &mut CompilerContext<'_>, tree: TreeId) {
 
 fn check_type_tree_referenced_imports(ctx: &mut CompilerContext<'_>, tree: TreeId) {
     let sym_opt = match ctx.trees[tree].kind.clone() {
-        TreeKind::Ident { sym, .. } => sym.or_else(|| ctx.trees[tree].ty.and_then(|t| ctx.types[t].tsym)),
+        TreeKind::Ident { sym, .. } => {
+            sym.or_else(|| ctx.trees[tree].ty.and_then(|t| ctx.types[t].tsym))
+        }
         TreeKind::Select { selected, sym, .. } => {
             check_type_tree_referenced_imports(ctx, selected);
             sym.or_else(|| ctx.trees[tree].ty.and_then(|t| ctx.types[t].tsym))
@@ -557,7 +558,8 @@ pub(crate) fn effective_lint(ctx: &CompilerContext<'_>, mut sym: SymId) -> Lint 
             }
         }
         // Deprecated entity implicitly suppresses `deprecation` (but NOT `removal`).
-        if (ctx.syms[sym].flags & flags::DEPRECATED) != 0 && is_deprecatable_via_annotation(ctx, sym)
+        if (ctx.syms[sym].flags & flags::DEPRECATED) != 0
+            && is_deprecatable_via_annotation(ctx, sym)
         {
             lint.suppress(LintCategory::Deprecation);
         }
@@ -758,9 +760,10 @@ pub(crate) fn type_display_name(ctx: &CompilerContext<'_>, ty: TypeId) -> String
             },
             _ => "?".to_owned(),
         },
-        TypeTag::TypeVar => ctx.types[ty]
-            .tsym
-            .map_or_else(|| "<tvar>".to_owned(), |s| ctx.names.as_str(ctx.syms[s].name).to_owned()),
+        TypeTag::TypeVar => ctx.types[ty].tsym.map_or_else(
+            || "<tvar>".to_owned(),
+            |s| ctx.names.as_str(ctx.syms[s].name).to_owned(),
+        ),
         TypeTag::Class => {
             let base = ctx.types[ty]
                 .tsym
@@ -1882,7 +1885,10 @@ pub(crate) fn check_class(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId) 
         && let TreeKind::ClassDecl { ref defs, .. } = ctx.trees[cdef].kind
     {
         for &def in defs {
-            if let TreeKind::MethodDecl { sym: Some(msym), .. } = ctx.trees[def].kind {
+            if let TreeKind::MethodDecl {
+                sym: Some(msym), ..
+            } = ctx.trees[def].kind
+            {
                 method_positions.insert(msym, ctx.trees[def].pos);
                 method_trees.insert(msym, def);
             }
@@ -1924,7 +1930,9 @@ pub(crate) fn check_class(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId) 
             pos,
             "compiler.err.does.not.override.abstract",
             vec![cname.clone(), mname.clone(), oname.clone()],
-            format!("{cname} is not abstract and does not override abstract method {mname} in {oname}"),
+            format!(
+                "{cname} is not abstract and does not override abstract method {mname} in {oname}"
+            ),
         );
     }
 
@@ -2243,7 +2251,9 @@ fn check_compatible_abstracts(
             if ctx.syms[s1].kind != Kind::Mth
                 || ctx.syms[s1].name == ctx.names.init
                 || ctx.syms[s1].name == ctx.names.clinit
-                || (ctx.syms[s1].flags & (flags::SYNTHETIC | flags::BRIDGE | flags::PRIVATE | flags::STATIC)) != 0
+                || (ctx.syms[s1].flags
+                    & (flags::SYNTHETIC | flags::BRIDGE | flags::PRIVATE | flags::STATIC))
+                    != 0
                 || !types::is_inherited_in(ctx, s1, site_sym)
             {
                 continue;
@@ -2265,7 +2275,9 @@ fn check_compatible_abstracts(
                 for s2 in ctx.scopes.get_symbols_by_name(sc4, s1_name) {
                     if s1 == s2
                         || ctx.syms[s2].kind != Kind::Mth
-                        || (ctx.syms[s2].flags & (flags::SYNTHETIC | flags::BRIDGE | flags::PRIVATE | flags::STATIC)) != 0
+                        || (ctx.syms[s2].flags
+                            & (flags::SYNTHETIC | flags::BRIDGE | flags::PRIVATE | flags::STATIC))
+                            != 0
                         || !types::is_inherited_in(ctx, s2, site_sym)
                     {
                         continue;
@@ -2549,7 +2561,10 @@ fn check_functional_interface(
                 let TreeKind::ClassDecl { mods, .. } = ctx.trees[cdef].kind else {
                     return None;
                 };
-                let TreeKind::Modifiers { ref annotations, .. } = ctx.trees[mods].kind else {
+                let TreeKind::Modifiers {
+                    ref annotations, ..
+                } = ctx.trees[mods].kind
+                else {
                     return None;
                 };
                 annotations.iter().find_map(|&a| {
@@ -2815,7 +2830,9 @@ fn check_member_overrides(
                         override_lint,
                         "compiler.warn.override.unchecked.ret",
                         vec![frag, mtres.clone(), otres.clone()],
-                        format!("return type requires unchecked conversion from {mtres} to {otres}"),
+                        format!(
+                            "return type requires unchecked conversion from {mtres} to {otres}"
+                        ),
                     );
                 }
 
@@ -2921,15 +2938,15 @@ fn check_override_throws(
     // Unchecked throws when overriding a generic method with a non-generic raw-like signature
     // whose overridden throws clause contains a type variable from `other`.
     if m_tvars.is_empty() && !o_tvars.is_empty() {
-        let has_tvar_throw = o_thrown.iter().any(|&t| ctx.types[t].tag == TypeTag::TypeVar);
+        let has_tvar_throw = o_thrown
+            .iter()
+            .any(|&t| ctx.types[t].tag == TypeTag::TypeVar);
         if has_tvar_throw && m_thrown.is_empty() {
             // Check return type or throws unchecked (e.g. `abstract <T extends Exception> T make() throws T;`
             // overridden by `RuntimeException make()`).
             let m_ret = types::return_type(ctx, m_ty);
             let o_ret = types::return_type(ctx, o_ty);
-            if ctx.types[o_ret].tag == TypeTag::TypeVar
-                && !types::is_same_type(ctx, m_ret, o_ret)
-            {
+            if ctx.types[o_ret].tag == TypeTag::TypeVar && !types::is_same_type(ctx, m_ret, o_ret) {
                 let m_ret_s = type_display_name(ctx, m_ret);
                 let o_ret_s = type_display_name(ctx, o_ret);
                 warn_unchecked(
@@ -3062,11 +3079,7 @@ fn is_deprecated_override_ignorable(
     if (ctx.syms[mc].flags & flags::INTERFACE) != 0 {
         let intfs = types::interfaces(ctx, origin_ty);
         let direct_intf = intfs.iter().any(|&it| ctx.types[it].tsym == Some(mc));
-        if direct_intf {
-            false
-        } else {
-            stimpl.is_some()
-        }
+        if direct_intf { false } else { stimpl.is_some() }
     } else {
         stimpl != Some(other)
     }
@@ -3181,12 +3194,7 @@ fn check_inherited_clashes(
 // `@deprecated`, deprecated type references, cyclic annotation elements)
 // =========================================================================
 
-fn check_class_decl_members(
-    ctx: &mut CompilerContext<'_>,
-    cdef: TreeId,
-    cenv: EnvId,
-    csym: SymId,
-) {
+fn check_class_decl_members(ctx: &mut CompilerContext<'_>, cdef: TreeId, cenv: EnvId, csym: SymId) {
     let already_checked = CHECKED_DECL_MEMBERS.with(|s| !s.borrow_mut().insert(csym));
     if already_checked {
         return;
@@ -3342,8 +3350,7 @@ fn check_class_decl_members(
 
                 // Default interface method cannot override a member of `java.lang.Object`
                 // (`Attr.java:1022-1024`).
-                if (mflags & flags::DEFAULT) != 0
-                    && types::overrides_object_method(ctx, csym, msym)
+                if (mflags & flags::DEFAULT) != 0 && types::overrides_object_method(ctx, csym, msym)
                 {
                     let mname = ctx.names.as_str(ctx.syms[msym].name).to_owned();
                     let loc = sym_display_name(ctx, csym);
@@ -3352,7 +3359,9 @@ fn check_class_decl_members(
                         mpos,
                         "compiler.err.default.overrides.object.member",
                         vec![mname.clone(), kname.to_owned(), loc.clone()],
-                        format!("default method {mname} in {loc} overrides a member of java.lang.Object"),
+                        format!(
+                            "default method {mname} in {loc} overrides a member of java.lang.Object"
+                        ),
                     );
                 }
 
@@ -3374,13 +3383,7 @@ fn check_class_decl_members(
                 // Annotation interface member validation (`Attr.java:1159-1174`, `Check.java:3100-3131`).
                 if is_annot && !is_ctor {
                     check_annotation_interface_method(
-                        ctx,
-                        mpos,
-                        msym,
-                        &typarams,
-                        restype,
-                        &params,
-                        &thrown,
+                        ctx, mpos, msym, &typarams, restype, &params, &thrown,
                     );
                 }
 
@@ -3393,7 +3396,8 @@ fn check_class_decl_members(
 
                 // Javadoc `@deprecated` without `@Deprecated` (`Check.checkDeprecatedAnnotation`).
                 if !anon_prechecked
-                    && (mflags & (flags::GENERATEDCONSTR | flags::GENERATED_MEMBER | flags::SYNTHETIC))
+                    && (mflags
+                        & (flags::GENERATEDCONSTR | flags::GENERATED_MEMBER | flags::SYNTHETIC))
                         == 0
                 {
                     check_deprecated_annotation(ctx, mpos, msym, mlint);
@@ -3415,7 +3419,8 @@ fn check_class_decl_members(
                 }
                 for th in thrown {
                     if let Some(th_ty) = ctx.trees[th].ty {
-                        let _ = check_type(ctx, ctx.trees[th].pos, th_ty, ctx.symtab.throwable_type);
+                        let _ =
+                            check_type(ctx, ctx.trees[th].pos, th_ty, ctx.symtab.throwable_type);
                     }
                     validate_type_tree_bounds(ctx, th);
                     check_deprecated_type_tree(ctx, th, msym, mlint);
@@ -3432,7 +3437,11 @@ fn check_class_decl_members(
                 let vflags = ctx.syms[vsym].flags;
                 let vlint = effective_lint(ctx, vsym);
                 if is_record
-                    && (vflags & (flags::STATIC | flags::RECORD | flags::SYNTHETIC | flags::GENERATED_MEMBER))
+                    && (vflags
+                        & (flags::STATIC
+                            | flags::RECORD
+                            | flags::SYNTHETIC
+                            | flags::GENERATED_MEMBER))
                         == 0
                 {
                     ctx.log.error(
@@ -3442,7 +3451,8 @@ fn check_class_decl_members(
                         "field declaration must be static\n(consider replacing field with record component)".to_owned(),
                     );
                 }
-                if !anon_prechecked && (vflags & (flags::GENERATED_MEMBER | flags::SYNTHETIC)) == 0 {
+                if !anon_prechecked && (vflags & (flags::GENERATED_MEMBER | flags::SYNTHETIC)) == 0
+                {
                     check_deprecated_annotation(ctx, fpos, vsym, vlint);
                 }
                 if let Some(vt) = vartype
@@ -3492,7 +3502,10 @@ fn check_class_decl_members(
 
 /// Validate explicit record component accessors and canonical/non-canonical record constructors
 /// (`Attr.java:1068-1156`, JLS §8.10.3 & §8.10.4).
-#[expect(clippy::too_many_arguments, reason = "matches Attr.visitMethodDef record checks")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches Attr.visitMethodDef record checks"
+)]
 fn check_record_method(
     ctx: &mut CompilerContext<'_>,
     csym: SymId,
@@ -3523,8 +3536,13 @@ fn check_record_method(
             ctx.log.error(
                 mpos,
                 "compiler.err.invalid.accessor.method.in.record",
-                vec![cname.clone(), "(compiler.misc.method.must.be.public)".to_owned()],
-                format!("invalid accessor method in record {cname}: accessor method must be public"),
+                vec![
+                    cname.clone(),
+                    "(compiler.misc.method.must.be.public)".to_owned(),
+                ],
+                format!(
+                    "invalid accessor method in record {cname}: accessor method must be public"
+                ),
             );
         }
         let m_ret = types::return_type(ctx, ctx.syms[msym].ty);
@@ -3564,7 +3582,9 @@ fn check_record_method(
                     cname.clone(),
                     "(compiler.misc.accessor.method.must.not.be.generic)".to_owned(),
                 ],
-                format!("invalid accessor method in record {cname}: accessor method cannot be generic"),
+                format!(
+                    "invalid accessor method in record {cname}: accessor method cannot be generic"
+                ),
             );
         }
         if (mflags & flags::STATIC) != 0 {
@@ -3575,7 +3595,9 @@ fn check_record_method(
                     cname.clone(),
                     "(compiler.misc.accessor.method.must.not.be.static)".to_owned(),
                 ],
-                format!("invalid accessor method in record {cname}: accessor method cannot be static"),
+                format!(
+                    "invalid accessor method in record {cname}: accessor method cannot be static"
+                ),
             );
         }
     }
@@ -3588,8 +3610,8 @@ fn check_record_method(
             TreeKind::Block { stats, .. } => stats.first().copied(),
             _ => None,
         });
-        let has_this_call = first_stat
-            .is_some_and(|st| tree_info::is_self_call(&ctx.trees, st, &ctx.names));
+        let has_this_call =
+            first_stat.is_some_and(|st| tree_info::is_self_call(&ctx.trees, st, &ctx.names));
         let has_any_ctor_call = first_stat.is_some_and(|st| {
             tree_info::is_self_call(&ctx.trees, st, &ctx.names)
                 || tree_info::is_super_call(&ctx.trees, st, &ctx.names)
@@ -3832,7 +3854,10 @@ fn validate_type_tree_bounds(ctx: &mut CompilerContext<'_>, tree: TreeId) {
                 let forms = types::type_args(ctx, decl_ty);
                 let args_ty = types::type_args(ctx, ty);
 
-                if !forms.is_empty() && forms.len() == args_ty.len() && formals.len() == actuals.len() {
+                if !forms.is_empty()
+                    && forms.len() == args_ty.len()
+                    && formals.len() == actuals.len()
+                {
                     for (idx, (&actual, &formal)) in args_ty.iter().zip(forms.iter()).enumerate() {
                         if is_type_arg_erroneous(ctx, actual) {
                             continue;
@@ -3869,8 +3894,12 @@ fn validate_type_tree_bounds(ctx: &mut CompilerContext<'_>, tree: TreeId) {
             }
         }
         TreeKind::TypeArray { elemtype } => validate_type_tree_bounds(ctx, elemtype),
-        TreeKind::Wildcard { inner: Some(inner), .. } => validate_type_tree_bounds(ctx, inner),
-        TreeKind::AnnotatedType { underlying_type, .. } => {
+        TreeKind::Wildcard {
+            inner: Some(inner), ..
+        } => validate_type_tree_bounds(ctx, inner),
+        TreeKind::AnnotatedType {
+            underlying_type, ..
+        } => {
             validate_type_tree_bounds(ctx, underlying_type);
         }
         TreeKind::Select { selected, .. } => validate_type_tree_bounds(ctx, selected),
@@ -3882,7 +3911,10 @@ fn is_type_arg_erroneous(ctx: &CompilerContext<'_>, ty: TypeId) -> bool {
     if types::is_erroneous(ctx, ty) {
         return true;
     }
-    if let TypeKind::Wildcard { ty: inner, kind, .. } = ctx.types[ty].kind {
+    if let TypeKind::Wildcard {
+        ty: inner, kind, ..
+    } = ctx.types[ty].kind
+    {
         return kind != crate::code::BoundKind::Unbound && types::is_erroneous(ctx, inner);
     }
     false
@@ -3891,7 +3923,10 @@ fn is_type_arg_erroneous(ctx: &CompilerContext<'_>, ty: TypeId) -> bool {
 /// Check whether type argument `a` satisfies upper bound `bound` (`Check.checkExtends`).
 fn check_extends_bound(ctx: &mut CompilerContext<'_>, a: TypeId, bound: TypeId) -> bool {
     match ctx.types[a].kind {
-        TypeKind::Wildcard { kind: crate::code::BoundKind::Unbound, .. } => true,
+        TypeKind::Wildcard {
+            kind: crate::code::BoundKind::Unbound,
+            ..
+        } => true,
         TypeKind::Wildcard {
             kind: crate::code::BoundKind::Extends,
             ty: inner,
@@ -4003,7 +4038,10 @@ fn has_raw_suppress_dep_ann(ctx: &CompilerContext<'_>, annotations: &[TreeId]) -
                 }
                 _ => false,
             };
-            is_sw && args.iter().any(|&a| expr_contains_string_lit(ctx, a, "dep-ann"))
+            is_sw
+                && args
+                    .iter()
+                    .any(|&a| expr_contains_string_lit(ctx, a, "dep-ann"))
         } else {
             false
         }
@@ -4019,7 +4057,9 @@ fn expr_contains_string_lit(ctx: &CompilerContext<'_>, tree: TreeId, needle: &st
         TreeKind::Assign { rhs, .. } => expr_contains_string_lit(ctx, *rhs, needle),
         TreeKind::NewArray {
             elems: Some(elems), ..
-        } => elems.iter().any(|&e| expr_contains_string_lit(ctx, e, needle)),
+        } => elems
+            .iter()
+            .any(|&e| expr_contains_string_lit(ctx, e, needle)),
         _ => false,
     }
 }
@@ -4044,8 +4084,8 @@ fn check_varargs_method_decl(
     let mflags = ctx.syms[msym].flags;
     let is_varargs = (mflags & flags::VARARGS) != 0;
     let is_ctor = ctx.syms[msym].name == ctx.names.init;
-    let is_allowed = is_varargs
-        && (is_ctor || (mflags & (flags::STATIC | flags::FINAL | flags::PRIVATE)) != 0);
+    let is_allowed =
+        is_varargs && (is_ctor || (mflags & (flags::STATIC | flags::FINAL | flags::PRIVATE)) != 0);
 
     let vararg_elem_ty = if is_varargs {
         let ptypes = types::param_types(ctx, ctx.syms[msym].ty);
@@ -4058,8 +4098,10 @@ fn check_varargs_method_decl(
 
     if has_trust_me && !is_allowed {
         let m_disp = method_display_name(ctx, msym);
-        let ann_name = safe_varargs_tsym
-            .map_or_else(|| "java.lang.SafeVarargs".to_owned(), |s| sym_display_name(ctx, s));
+        let ann_name = safe_varargs_tsym.map_or_else(
+            || "java.lang.SafeVarargs".to_owned(),
+            |s| sym_display_name(ctx, s),
+        );
         if vararg_elem_ty.is_some() {
             ctx.log.error(
                 pos,
@@ -4086,9 +4128,7 @@ fn check_varargs_method_decl(
         && !types::is_erroneous(ctx, elem_ty)
         && !types::is_reifiable(ctx, elem_ty)
     {
-        let warn_pos = params
-            .first()
-            .map_or(pos, |&p| ctx.trees[p].pos);
+        let warn_pos = params.first().map_or(pos, |&p| ctx.trees[p].pos);
         let elem_s = type_display_name(ctx, elem_ty);
         warn_unchecked(
             ctx,
@@ -4102,11 +4142,7 @@ fn check_varargs_method_decl(
 }
 
 /// Check for cycles in annotation element return types (`Check.checkNonCyclicElements`).
-pub(crate) fn check_non_cyclic_elements(
-    ctx: &mut CompilerContext<'_>,
-    cdef: TreeId,
-    csym: SymId,
-) {
+pub(crate) fn check_non_cyclic_elements(ctx: &mut CompilerContext<'_>, cdef: TreeId, csym: SymId) {
     if (ctx.syms[csym].flags & flags::ANNOTATION) == 0 {
         return;
     }
@@ -4244,12 +4280,7 @@ pub(crate) fn check_deprecated(
 
 /// Emit a deprecation or deprecation-for-removal warning respecting `lint`
 /// (`Check.warnDeprecated`).
-pub(crate) fn warn_deprecated(
-    ctx: &mut CompilerContext<'_>,
-    pos: Pos,
-    sym: SymId,
-    lint: Lint,
-) {
+pub(crate) fn warn_deprecated(ctx: &mut CompilerContext<'_>, pos: Pos, sym: SymId, lint: Lint) {
     let before_len = ctx.log.diagnostics.messages.len();
     let is_removal = (ctx.syms[sym].flags & flags::DEPRECATED_REMOVAL) != 0;
     let sname = sym_member_display_name(ctx, sym);
@@ -4401,10 +4432,11 @@ fn check_compilation_unit_imports(ctx: &mut CompilerContext<'_>, toplevel: TreeI
         // `selected` (if a class, e.g. `Outer` in `import p.Outer.Inner`) is checked for both,
         // while `qualid` (`C`) has `importSuppression = true` so only `check_sun_api` fires.
         check_import_qualifier_chain(ctx, selected, site_sym, modle_sym, true);
-        if !static_import && !is_star {
-            if let Some(csym) = lookup_imported_class(ctx, qualid, modle_sym) {
-                check_sun_api(ctx, ctx.trees[qualid].pos, csym);
-            }
+        if !static_import
+            && !is_star
+            && let Some(csym) = lookup_imported_class(ctx, qualid, modle_sym)
+        {
+            check_sun_api(ctx, ctx.trees[qualid].pos, csym);
         }
     }
     ctx.log.use_source(prev);
@@ -4634,12 +4666,7 @@ fn is_receiver_param_sym(ctx: &CompilerContext<'_>, env: EnvId, sym: SymId) -> b
 }
 
 /// Validate one declaration annotation against its target symbol (`Check.validateAnnotation`).
-fn validate_annotation(
-    ctx: &mut CompilerContext<'_>,
-    ann_tree: TreeId,
-    env: EnvId,
-    sym: SymId,
-) {
+fn validate_annotation(ctx: &mut CompilerContext<'_>, ann_tree: TreeId, env: EnvId, sym: SymId) {
     validate_annotation_tree(ctx, ann_tree);
 
     let Some(ann_ty) = ctx.trees[ann_tree].ty else {
@@ -4973,7 +5000,9 @@ fn validate_annotation_members(ctx: &mut CompilerContext<'_>, ann_tree: TreeId) 
             ann_pos,
             key,
             vec![ann_disp.clone(), missing_joined.clone()],
-            format!("annotation @{ann_disp} is missing default values for elements {missing_joined}"),
+            format!(
+                "annotation @{ann_disp} is missing default values for elements {missing_joined}"
+            ),
         );
     }
 
@@ -5273,11 +5302,7 @@ fn is_target_subset_of(
     true
 }
 
-fn validate_repeatable_default(
-    ctx: &mut CompilerContext<'_>,
-    container: SymId,
-    pos: Pos,
-) {
+fn validate_repeatable_default(ctx: &mut CompilerContext<'_>, container: SymId, pos: Pos) {
     let scope = match &ctx.syms[container].detail {
         SymKind::Class(c) => c.members_field,
         _ => return,
@@ -5306,7 +5331,10 @@ fn validate_repeatable_default(
 }
 
 /// Extract explicit `@Target` element names, or `None` if `@Target` is absent on `ann_sym`.
-pub(crate) fn get_explicit_target_names(ctx: &CompilerContext<'_>, ann_sym: SymId) -> Option<Vec<NameId>> {
+pub(crate) fn get_explicit_target_names(
+    ctx: &CompilerContext<'_>,
+    ann_sym: SymId,
+) -> Option<Vec<NameId>> {
     let target_tsym = ctx.types[ctx.symtab.target_type].tsym?;
     let compound = ctx.syms[ann_sym]
         .metadata
@@ -5395,9 +5423,7 @@ fn get_applicable_targets(
     let sflags = ctx.syms[sym].flags;
     let sname = ctx.syms[sym].name;
     let sty = ctx.syms[sym].ty;
-    let sowner_kind = ctx.syms[sym]
-        .owner
-        .map_or(Kind::Nil, |o| ctx.syms[o].kind);
+    let sowner_kind = ctx.syms[sym].owner.map_or(Kind::Nil, |o| ctx.syms[o].kind);
     let is_ctor = skind == Kind::Mth && sname == ctx.names.init;
     let is_record_comp = is_record_component_sym(ctx, sym);
     let is_pkg_info = skind == Kind::Pck || (skind == Kind::Typ && sname == ctx.names.package_info);
@@ -5454,10 +5480,9 @@ fn get_applicable_targets(
             }
             if is_normal_type
                 || skind == Kind::Var
-                || (skind == Kind::Mth
-                    && !is_ctor
-                    && ctx.types[types::return_type(ctx, sty)].tag != TypeTag::Void)
                 || is_ctor
+                || (skind == Kind::Mth
+                    && ctx.types[types::return_type(ctx, sty)].tag != TypeTag::Void)
             {
                 applicable.insert(target);
             }
@@ -5477,11 +5502,7 @@ fn get_applicable_targets(
 // Type annotation AST walker for a class body
 // =========================================================================
 
-fn validate_class_type_annotations(
-    ctx: &mut CompilerContext<'_>,
-    cdef: TreeId,
-    cenv: EnvId,
-) {
+fn validate_class_type_annotations(ctx: &mut CompilerContext<'_>, cdef: TreeId, cenv: EnvId) {
     let (typarams, extending, implementing, defs) = match &ctx.trees[cdef].kind {
         TreeKind::ClassDecl {
             typarams,
@@ -5782,11 +5803,7 @@ fn scan_type_annotations(
             }
             scan_type_annotations(ctx, body, env, inside_body);
         }
-        TreeKind::MemberReference {
-            expr,
-            typeargs,
-            ..
-        } => {
+        TreeKind::MemberReference { expr, typeargs, .. } => {
             scan_type_annotations(ctx, expr, env, inside_body);
             if let Some(tas) = typeargs {
                 for ta in tas {

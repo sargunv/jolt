@@ -10,8 +10,6 @@
  */
 // Rust port of OpenJDK javac 25.0.3 code/Lint.java.
 
-#![expect(dead_code, reason = "complete 1:1 javac Lint.java categories")]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum LintCategory {
     Cast,

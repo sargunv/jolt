@@ -9,6 +9,10 @@
  * by Oracle in the LICENSE file that accompanied this code.
  */
 // Native Rust 1:1 port of OpenJDK javac 25.0.3 using Jolt's borrowed CST parser.
+#![allow(
+    clippy::pedantic,
+    reason = "1:1 port of OpenJDK 25 javac preserving upstream structure, naming, and JVM integer casts"
+)]
 
 mod code;
 mod comp;

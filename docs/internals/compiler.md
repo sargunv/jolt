@@ -184,182 +184,73 @@ readability and exports.
 
 ## How a batch compiles
 
-1. **Parse.** `jolt_compiler::compile` keeps the source and parse buffers alive
-   for the batch. Large batches use up to eight workers for file reads and
-   parsing. Parsing workers split the inputs by source size and build line
-   indexes alongside the syntax trees. The compiler collects parser diagnostics
-   from all inputs in order before deciding whether to enter declarations. Names
-   borrow their source spelling unless Unicode translation or Java's identifier
-   comparison rules change it. The compiler asks the shared parser to retain
-   declaration modifiers for symbol entry. During the lexical walk it reports
-   repeated modifiers, checks parameter and record component modifiers, and
-   rejects instance fields and instance initializers in records.
-2. **Enter declarations.** Register every source type before resolving member
-   types. Resolve imports and establish the superclass and interface graph for
-   the batch before resolving fields and methods. This lets the first file refer
-   to a member type inherited from the last. In a large batch, workers resolve
-   field and method signatures in parallel. Each worker handles whole top-level
-   types with their nested declarations so inner constructors can use the
-   enclosing instance depth. Type and member entry select the permitted flags
-   from the declaration kind and its owner. For example, a type declared in an
-   interface gains `public static` before conflict checks. A field declared in
-   an interface gains `public static final` after those checks. Entry reports
-   each invalid field declarator at its name and keeps the permitted flags so
-   attribution can check the body and issue deferred warnings. For a method,
-   member entry checks type parameters, formal parameters, return type, receiver
-   and thrown types in that order. A per-class index checks erased parameter
-   lists and generic signatures with type variables renamed by position. This
-   also detects generic constructors whose bounds have different orders and
-   different first erasures. A method with a varargs or erasure clash stays
-   visible to overload resolution. Later declarations still compare against the
-   first method. An inaccessible type parameter still hides a class with the
-   same name. After reporting the error, member entry can use `Object` as a
-   temporary erasure to check the remaining declarations. The compiler merges
-   the results in source order before checking bounds or resolving
-   meta-annotations. A cycle in the source hierarchy breaks the invalid
-   inheritance edges so the compiler can continue checking independent types.
-   Source and binary symbols share the same member representation.
-   `jolt_classpath` looks up platform types in the JDK runtime image or JMODs,
-   then searches class directories and JARs in order. Workers share a loader
-   that caches hits and misses. Each worker keeps local references to the binary
-   classes it uses so repeated lookups need no lock. A breadth-first search for
-   inherited members can borrow up to 16 names from these declarations on the
-   stack. A cache miss or a larger hierarchy moves the pending names to a
-   growable queue and preserves the set of visited types. Once headers are
-   complete, this walk can rule out an inherited member type. If it finds the
-   name, the compiler checks hiding, access and ambiguity along each inheritance
-   path. Create a fresh classpath after changing a dependency.
-3. **Check declarations.** Workers use the completed signatures to check
-   inherited methods and overrides in parallel. Migration overrides can erase
-   the entire inherited parameter list after substituting the receiver's type
-   arguments. Each declaration retains its attribution errors until its
-   top-level type reaches the compiler queue. The compiler resolves declaration
-   annotations after evaluating constant fields. It groups repeated uses by
-   annotation type, checks the container and reports duplicate and missing
-   element values. It checks initializer annotations when the enclosing class
-   reaches attribution. Constant folding and field reads use the same declarator
-   positions for self-references and forward references. A simple assignment can
-   write a later field. Updates and compound assignments read it, even when the
-   field name is parenthesized. A failed constant-folding attempt cannot publish
-   errors from an annotated cast ahead of that class. Bridges and the class
-   writer share the resulting metadata. Type annotations on signatures carry a
-   target and a path to the annotated part of the type, such as an array
-   component or a wildcard bound. The compiler records annotations on the
-   superclass and interfaces before those on type parameters and bounds. For a
-   method, it visits the return type, type parameters, bounds and throws clause
-   first. It then collects type annotations from declaration modifiers on the
-   method, receiver and parameters. Annotations inside the receiver and
-   parameter types come last. Evaluate constant fields across the batch so a
-   client can inline a constant from a later file. Generate bridge methods where
-   callers use a different erased descriptor from the implementation. A bridge
-   can cast arguments and results. For example, a superclass method can return
-   `Object` after erasure while its interface requires `String`. The compiler
-   walks each superclass and its interfaces, then the direct interfaces, in
-   javac's bridge order. The first matching contract supplies the checked
-   exceptions. A bridge that calls a superclass implementation qualifies it
-   through the direct superclass, except for methods of `Object`. Bridges copy
-   method, parameter and type annotations from source implementations in the
-   batch. Annotations on a bridge target in a binary dependency or a separate
-   group of local classes may be missing.
-4. **Check bodies and generate instructions.** After declaration checks and
-   constant evaluation, workers can read the complete set of source symbols. A
-   top-level type and all its nested classes stay on one worker. The compiler
-   divides these groups into contiguous ranges by token count. This keeps large
-   comments from skewing the division of work. Each worker tracks local classes,
-   anonymous classes and enclosing-instance captures. A nested method may
-   require an enclosing instance several levels up, so inner constructors are
-   finalized after checking the entire nest. Workers return results in input
-   order. Expression attribution determines types and emits symbolic JVM
-   instructions. Local flow tracks definite assignment, reachability and pattern
-   bindings. A constant condition can rule out one edge for assignment analysis
-   and bytecode generation. Both branches of an `if` still undergo type
-   checking. A loop records writes that depend on a variable being unassigned
-   when the loop starts. The compiler checks these writes against the paths that
-   can start another iteration. Captures, resource expressions and guards keep
-   the identity of the original local through synthetic parameters and fields.
-   Once all writes are known, `CaptureAnalyzer` checks each source use. A
-   synthetic constructor argument does not count as a read. For a type that
-   completes attribution, Flow checks reachability and missing returns, then
-   definite assignment, checked exceptions and captures. After an unreachable
-   statement, the compiler resumes checking the following statements. This
-   recovery path cannot establish normal completion of a method. Pending Flow
-   errors reserve neither a source position nor a place in the error limit until
-   attribution succeeds. Argument fragments preserve evaluation order while
-   overload resolution chooses conversions. Each fragment retains its source
-   argument. Boxing and unboxing calls take the start of that operand as their
-   line position. A qualifier's null check uses the position of the expression
-   tree, which may point to a dot or opening parenthesis on a different line. A
-   folded primitive retains its value until the target type determines which
-   constant to load. For a boxed update such as `values[i++] += n`, lowering
-   evaluates the array and index from left to right, saving unstable operands in
-   temporaries. It can then repeat the address for the read and the write
-   without repeating the increment. A postfix update saves the old wrapper so
-   the expression returns the original object. Constant locals retain their
-   lexical bindings without consuming JVM slots. Named transfers to an enclosing
-   statement run intervening cleanup code. Generic signatures describe source
-   types. Descriptors describe the types used at JVM linkage.
-5. **Generate method code.** The compiler records references from static
-   constant initializers in declaration order and from conditions removed by
-   lowering in reverse translation order. Other folded expressions contribute
-   their references when the method loads the value. In `Child.TAG.trim()`,
-   folding the inherited constant `TAG` still records `Child` in the constant
-   pool. A value qualifier such as `make().TAG` must execute `make()` even for a
-   static field. `jolt_classfile` propagates stack and local types through each
-   method, resolves branch targets and encodes the instructions. A pending
-   branch to a second jump can target the second jump's destination directly.
-   The writer processes forward targets in reverse instruction order so it
-   visits each branch once. It preserves the points where javac fixes an offset,
-   including the start of an empty switch case, local range ends and protected
-   region boundaries. Generation saves the first free JVM slot at each block,
-   loop and handler. Leaving a scope frees its slots, including temporaries. The
-   largest allocation determines `max_locals` even when a declaration has no
-   store. The exceptional copy of a `finally` block starts a fresh segment above
-   previously allocated slots. A reference load pushes the declared local type
-   even when the most recent store had a more specific type. A stack map keeps a
-   value only if the defining store and the branch target belong to the same
-   lifetime of that slot. Local type annotations use those same boundaries. The
-   loop variable of an enhanced `for` ends before the step and back edge. A
-   `continue` targets the update step even if that step is empty. When a jump
-   goes through the loop's final branch, the assembler retains the original
-   label until it knows which branches are live. A pending live jump fixes the
-   bytecode offset where the chain resolves.
+`jolt_compiler` is a 1:1 Rust port of OpenJDK 25 `javac` (`jdk.compiler`) using
+arena-indexed `Copy` handles (`NameId`, `TreeId`, `TypeId`, `SymId`, `ScopeId`,
+`EnvId`) owned by `CompilerContext`, with `jolt_java_syntax` as the front-end
+parser and `jolt_classpath` as the binary classfile and JMOD/jimage reader. See
+`licenses/openjdk/README.md` for the module-to-`javac` mapping.
 
-   When branches meet, identical reference types on the stack retain their type,
-   even if the expression has a wider assignment target. For different reference
-   types in the two arms of a conditional, the stack map can use the erasure of
-   their least upper bound. For example, choosing between an `ArrayList` and a
-   `LinkedList` can leave `AbstractList` on the stack even when the result goes
-   into a `List`. A return through resource cleanup saves the value in a
-   temporary with the declared return type. A comparison can branch directly or
-   produce a boolean value. The constant pool assigns an index on first
-   reference, then processes that entry's dependencies in FIFO order. Equal
-   strings share one entry in modified UTF-8, including isolated UTF-16
-   surrogates.
-6. **Write class files.** The writer enters class headers, fields, methods and
-   attributes after instruction references. It writes compressed stack maps and
-   line numbers with the corresponding method. Generation order and declaration
-   order can differ. For example, the implicit canonical constructor of a record
-   generates code first, while source constructors precede it in the class file.
-   Ordinary lambda methods share a counter per source method name, including
-   overloads. Once attribution determines which method references need adapters,
-   Jolt assigns ordinary lambda names in source order. Call sites refer to
-   implementation handles by index until those names are available. Jolt orders
-   the implementation methods by source end position, with an inner lambda first
-   when it shares an end with its parent. It writes that sequence in reverse,
-   then writes the static initializer. Constructors that run the same field
-   initializer share its lambda method.
-7. **Publish results.** The in-memory `Compilation` holds both class files and
-   diagnostics. Workers can assemble classes ahead of the compiler queue. When
-   there are diagnostics, Jolt follows javac's `BY_TODO` policy to decide which
-   results to publish. Imports, supertypes, explicit permits and member
-   signatures can bring another top-level type forward in the queue. Attribution
-   visits a source superclass before its subclass. An error prevents publication
-   of the failing type, its nest and all later types. Attribution can still
-   report errors for those later types. The CLI writes the selected files.
-   Batches of at least 32 class files use up to four writers. Each creates files
-   exclusively. If an output already exists, the workers finish before the CLI
-   writes the batch in order. This serializes writes through aliases on
-   case-insensitive filesystems.
+1. **Parse and bridge CST (`jolt_java_syntax` + `tree::cst_bridge`).**
+   `jolt_compiler::compile` parses each source unit with
+   `jolt_java_syntax::parse_for_compiler`, borrowing the source buffer and line
+   index, and lowers the CST into arena-allocated `JCTree` nodes
+   (`tree/jc_tree.rs`) with exact UTF-16 source positions and end positions.
+   Parser diagnostics are collected in input order before declaration entry
+   begins.
+2. **Enter declarations and modules (`comp::enter`, `comp::member_enter`,
+   `comp::modules`, `code::class_finder`).** `Enter` registers all top-level and
+   member types and establishes package and module environments. `Modules`
+   resolves `module-info.java`, platform module exports, automatic modules and
+   readability graphs. `TypeEnter` resolves imports, superclasses,
+   superinterfaces, permits clauses, record components, and member headers,
+   while `ClassFinder` loads referenced binary classes lazily from
+   `jolt_classpath`.
+3. **Attribute, resolve and check (`comp::attr`, `comp::resolve`, `comp::infer`,
+   `comp::deferred_attr`, `comp::check`, `comp::annotate`, `comp::const_fold`,
+   `comp::operators`).** `JavaCompiler` drives attribution in `javac`'s
+   `BY_TODO` order. `Attr` type-checks declarations and method bodies without
+   generating bytecode. `Resolve`, `Infer`, `DeferredAttr` and `ArgumentAttr`
+   perform overload resolution, generic type inference, poly-expression target
+   typing, incorporation and speculative checking. `Check` verifies modifiers,
+   overrides, clashes, access and bounds; `ConstFold` evaluates compile-time
+   constants; `Annotate` validates declaration, repeating and type-use
+   annotations.
+4. **Flow analysis (`comp::flow`).** For each attributed top-level type, `Flow`
+   runs reachability (`AliveAnalyzer`), checked exception tracking
+   (`FlowAnalyzer`), definite assignment and unassignment (`AssignAnalyzer`),
+   and effectively-final capture checking (`CaptureAnalyzer`) in `javac`'s phase
+   order.
+5. **Desugar (`comp::trans_types`, `comp::trans_patterns`,
+   `comp::lambda_to_method`, `comp::lower`).** `JavaCompiler::desugar` runs the
+   four OpenJDK desugaring passes in order, visiting source superclasses before
+   subclasses (`ScanNested`):
+   - `TransTypes` erases generic types, inserts synthetic casts, and synthesizes
+     bridge methods.
+   - `TransPatterns` lowers `instanceof` patterns, record deconstruction
+     patterns, and pattern switches (including `SwitchBootstraps` dynamic calls
+     and `MatchException` wrappers).
+   - `LambdaToMethod` translates lambdas and method references into synthetic
+     methods, `LambdaMetafactory` / `altMetafactory` bootstrap calls, and
+     `$deserializeLambda$` dispatch for serializable lambdas.
+   - `Lower` desugars inner/local/anonymous classes (`this$0`, `val$x`,
+     `access$NNN` helpers), enum switches (`$SwitchMap$`), string switches,
+     try-with-resources, assertions, enhanced `for` loops, and boxed updates.
+6. **Generate bytecode and write class files (`jvm::gen`, `jvm::code`,
+   `jvm::items`, `jvm::string_concat`, `jvm::pool_writer`,
+   `jvm::class_writer`).** `Gen` lowers desugared method trees into JVM
+   instructions through `Items` and `Code` (including branch chaining, local
+   slot lifetimes, `finally` duplication, operand-stack spilling around switch
+   expressions, `LineNumberTable`, and compressed `StackMapTable` frames), with
+   `StringConcat` emitting `StringConcatFactory.makeConcatWithConstants`
+   invokedynamic sites. `PoolWriter` and `ClassWriter` serialize the constant
+   pool, attributes, annotations, `InnerClasses`, `NestHost`/`NestMembers`,
+   `PermittedSubclasses`, `Record`, `Module`, and bytecode into classfile bytes
+   in memory.
+7. **Publish results (`driver::java_compiler`).** The in-memory `Compilation`
+   returns emitted classfiles and diagnostics in deterministic source order.
+   Under `BY_TODO`, a compilation error suppresses classfile publication for the
+   failing top-level type and later units while retaining classes completed
+   before the error. The CLI writes the resulting class files to `-d`.
 
 ## Coverage and limits
 
@@ -602,28 +493,21 @@ user-defined deserialization method as unsupported. The tests cover round trips
 within a single build. Avoid using serialized lambdas as a persistent data
 format.
 
-A `MethodSearch` keeps the ordered declarations for a call. Deferred arguments,
-overload selection and diagnostics use that order. Each worker decodes a generic
-method signature into a symbolic `MethodType` on first use. The parameter types,
-result, variable bounds and thrown types can be shared by declarations with
-identical signatures. The declaring class and the receiver's projection onto
-that class belong to the member lookup.
+`Resolve` selects overloads in `javac`'s strict, loose and variable-arity phases
+using `Infer::instantiate_method` and `DeferredAttr`. Type parameters and
+wildcard captures are distinct arena-allocated `Type` identities in
+`CompilerContext`, so a shadowed declaration cannot alias an enclosing parameter
+of the same name.
 
-The signature reader leaves a formal like `T` symbolic. A source type parameter
-is identified by its compilation unit and declaration node. The name is used to
-resolve a reference and to write a classfile signature. Once resolved, the
-declaration supplies the bounds even if a nearer declaration has the same name.
-Wildcard captures have their own identities. Generic functional descriptors use
-parameter positions to compare declarations that differ only in spelling.
-
-Each attempt to instantiate a candidate has its own `InferenceContext`. Receiver
-substitutions and explicit arguments enter that context. For an inherited member
-of `Outer<T>.Inner`, the declaring type includes the enclosing instance's
-argument for `T`, even when `Inner` declares no type parameters. A method type
-parameter shadows a class parameter in the method signature. For example, in
-`class Box<T> { <T> Box(T value) {} }` the argument to `new Box<>("s")`
-constrains only the constructor's `T`. Without a target type the class argument
-defaults to `Object`.
+Each attempt to instantiate a candidate allocates an `InferenceContext` with
+fresh `UndetVar` entries carrying equality, lower, upper and throws bounds.
+Receiver substitutions and explicit arguments enter that context. For an
+inherited member of `Outer<T>.Inner`, the declaring type includes the enclosing
+instance's argument for `T`, even when `Inner` declares no type parameters. A
+method type parameter shadows a class parameter in the method signature. For
+example, in `class Box<T> { <T> Box(T value) {} }` the argument to
+`new Box<>("s")` constrains only the constructor's `T`. Without a target type
+the class argument defaults to `Object`.
 
 Argument and target types supply equality, lower and upper bounds. For example,
 when a method returns `T[]`, assignment to `Number[]` constrains `T` from above.
@@ -631,47 +515,16 @@ An `Integer` argument can still fix `T` to `Integer`. In contrast, assigning
 `List<T>` to `List<Number>` requires equality. A variable-arity call contributes
 one constraint per supplied trailing argument. An empty tail contributes none.
 
-A queue propagates lower bounds along direct dependencies and projects known
-types onto parameterized bounds. For `C extends List<D>`, a value of type
-`ArrayList<String>` fixes `D` to `String`. A changed binding schedules its
-declaration again. Each incorporation pass allows 65,536 visits to declared
-bounds and 4,096 bytes of projected substitutions in signature form. For a
-candidate with several functional operands, the compiler uses one provisional
-context to compute their descriptor results before substituting defaults. A
-default for one operand cannot determine another operand's result. Checking the
-completed argument list starts a fresh attempt.
-
-A deferred operand can refer to an unsolved variable of the enclosing call.
-`MethodSearch` assigns each candidate a scope. The scope and the formal's
-position identify that variable across provisional targets and the completed
-argument list. Only the corresponding candidate can substitute a solution for
-it. Simultaneous substitution preserves variables belonging to other calls. The
-scope carries no bounds or speculative solution. Bindings inside a decoded
-signature still use the declaration's names.
-
-For a generic call with one declaration, inferred type arguments and several
-operands, a nested expression can need its target before an argument to its
-right supplies a bound. `PartialInvocation` collects constraints before emitting
-any argument. For example, in `show(relay(null), i)` with formal `T... items`
-and an `Integer i`, the null argument supplies no lower bound. The second
-argument lets the compiler instantiate the array as `Integer[]`. An
-`ArgumentPlan` supplies provisional targets while the compiler evaluates the
-arguments from left to right.
-
-Nested calls contribute bounds through their result types. Equality between type
-arguments transfers both lower and upper bounds. A subtype constraint transfers
-bounds in one direction. For a nested diamond, the compiler treats the class and
-constructor parameters as variables of a method returning the parameterized
-class. Repeated links between the same variables count once. Each speculative
-traversal allows 256 dependent operands and a budget of 65,536 signature bytes
-for substitutions and propagated bounds.
-
-The compiler still uses the preceding argument types when it cannot build a
-plan. This includes overloaded outer calls, constructor calls at the root,
-ambiguous fixed versus variable arity, and exhausted speculation budgets. Some
-nested calls cannot supply a partial result, including diamonds where a
-constructor parameter shadows a class type parameter. The compiler cannot yet
-suspend arbitrary operands and resume them as their dependencies resolve.
+`Infer::do_incorporation` propagates equality, lower and upper bounds between
+undetermined variables and projects known types onto parameterized bounds. For
+`C extends List<D>`, a value of type `ArrayList<String>` fixes `D` to `String`.
+`DeferredAttr` holds poly arguments (lambdas, method references, conditionals,
+switches, nested generic calls and diamond constructors) in a
+`DeferredAttrContext` so sibling arguments and return targets can constrain
+shared inference variables before deferred bodies are stuck or committed. Nested
+generic invocations and diamond constructors merge their inference contexts with
+the enclosing call via `Infer`'s outer-context propagation, and speculative
+attribution caches results per candidate so nested overloads stay bounded.
 
 Capture conversion keeps separate upper and lower bounds for wildcard arguments.
 In an array component, matching `Rule<? super Number>` against `Rule<? super T>`

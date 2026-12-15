@@ -244,8 +244,7 @@ pub(crate) fn refresh_class_imports(ctx: &mut CompilerContext<'_>, roots: &[Tree
                     };
                     if let Some(mscope) = members {
                         for s in ctx.scopes.local_symbols(mscope) {
-                            if ctx.syms[s].kind == Kind::Typ
-                                && is_import_accessible(ctx, s, packge)
+                            if ctx.syms[s].kind == Kind::Typ && is_import_accessible(ctx, s, packge)
                             {
                                 let sname = ctx.syms[s].name;
                                 for &sub in &sub_scopes {
@@ -259,7 +258,9 @@ pub(crate) fn refresh_class_imports(ctx: &mut CompilerContext<'_>, roots: &[Tree
                 let Some(target) = resolve_import_qualifier(ctx, selected, modle) else {
                     continue;
                 };
-                if ctx.syms[target].kind == Kind::Typ && (ctx.syms[target].flags & flags::FROM_SOURCE) != 0 {
+                if ctx.syms[target].kind == Kind::Typ
+                    && (ctx.syms[target].flags & flags::FROM_SOURCE) != 0
+                {
                     import_named_static(ctx, pos, target, name, packge, named_scope, true);
                 }
             }
@@ -410,26 +411,24 @@ fn resolve_imports(ctx: &mut CompilerContext<'_>, unit: TreeId, env: EnvId) {
             }
             TreeKind::PackageDecl {
                 pid, annotations, ..
-            } => {
-                if !has_module_decl {
-                    let pid = *pid;
-                    let anns = annotations.clone();
-                    let pkg_name = tree_info::full_name(&ctx.trees, pid, &mut ctx.names);
-                    let pkg_dot = ctx.names.as_str(pkg_name).to_owned();
-                    let pkg_slash = convert::internalize(&pkg_dot);
-                    if !pkg_slash.is_empty()
-                        && ctx.classpath.exported_package(&pkg_slash).unwrap_or(false)
-                    {
-                        ctx.log.error(
-                            ctx.trees[def].pos,
-                            "compiler.err.package.in.other.module",
-                            vec![pkg_dot.clone()],
-                            format!("package exists in another module: {pkg_dot}"),
-                        );
-                    }
-                    if !anns.is_empty() {
-                        annotate::annotate_later(ctx, &anns, env, packge);
-                    }
+            } if !has_module_decl => {
+                let pid = *pid;
+                let anns = annotations.clone();
+                let pkg_name = tree_info::full_name(&ctx.trees, pid, &mut ctx.names);
+                let pkg_dot = ctx.names.as_str(pkg_name).to_owned();
+                let pkg_slash = convert::internalize(&pkg_dot);
+                if !pkg_slash.is_empty()
+                    && ctx.classpath.exported_package(&pkg_slash).unwrap_or(false)
+                {
+                    ctx.log.error(
+                        ctx.trees[def].pos,
+                        "compiler.err.package.in.other.module",
+                        vec![pkg_dot.clone()],
+                        format!("package exists in another module: {pkg_dot}"),
+                    );
+                }
+                if !anns.is_empty() {
+                    annotate::annotate_later(ctx, &anns, env, packge);
                 }
             }
             _ => {}
@@ -571,9 +570,7 @@ fn import_module_by_name(
                 }
             }
         }
-        if !cur_is_unnamed
-            && (ctx.syms[cur].flags & flags::AUTOMATIC_MODULE) != 0
-            && !expanded_auto
+        if !cur_is_unnamed && (ctx.syms[cur].flags & flags::AUTOMATIC_MODULE) != 0 && !expanded_auto
         {
             expanded_auto = true;
             let auto_names: Vec<String> = ctx.classpath.automatic_modules().to_vec();
@@ -610,8 +607,8 @@ fn do_import(
             let qname = tree_info::full_name(&ctx.trees, selected, &mut ctx.names);
             let qstr = ctx.names.as_str(qname).to_owned();
             let pkg_slash = convert::internalize(&qstr);
-            let is_hidden_pkg = !pkg_slash.is_empty()
-                && ctx.classpath.is_package(&pkg_slash).unwrap_or(false);
+            let is_hidden_pkg =
+                !pkg_slash.is_empty() && ctx.classpath.is_package(&pkg_slash).unwrap_or(false);
             if is_hidden_pkg {
                 ctx.log.error(
                     pos,
@@ -1016,12 +1013,14 @@ fn resolve_parts_as_class(
 
         // 2. Check class in the exporting module recorded in `modle.visible_packages`.
         let visible_mod = match &ctx.syms[modle].detail {
-            SymKind::Module(m) => m.visible_packages.get(&pkg_name).and_then(|&psym| {
-                match &ctx.syms[psym].detail {
-                    SymKind::Package(p) => p.modle,
-                    _ => None,
-                }
-            }),
+            SymKind::Module(m) => {
+                m.visible_packages
+                    .get(&pkg_name)
+                    .and_then(|&psym| match &ctx.syms[psym].detail {
+                        SymKind::Package(p) => p.modle,
+                        _ => None,
+                    })
+            }
             _ => None,
         };
         if let Some(vmod) = visible_mod

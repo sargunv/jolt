@@ -14,7 +14,7 @@
 
 use crate::code::{ConstValue, SymId, TypeId, TypeTag};
 use crate::tree::{AssignOp, BinaryOp, PolyKind, TreeArena, TreeId, TreeKind, TreeNode, UnaryOp};
-use crate::util::{NameId, NOPOS, Pos};
+use crate::util::{NOPOS, NameId, Pos};
 
 /// Stateful tree factory matching `com.sun.tools.javac.tree.TreeMaker`.
 ///
@@ -212,7 +212,12 @@ impl TreeMaker {
         self.make(trees, TreeKind::TypeCast { clazz, expr })
     }
 
-    pub(crate) fn let_expr(&self, trees: &mut TreeArena, defs: Vec<TreeId>, expr: TreeId) -> TreeId {
+    pub(crate) fn let_expr(
+        &self,
+        trees: &mut TreeArena,
+        defs: Vec<TreeId>,
+        expr: TreeId,
+    ) -> TreeId {
         self.make(trees, TreeKind::LetExpr { defs, expr })
     }
 }

@@ -361,31 +361,30 @@ impl DeferredAttrContext {
             // `throws` clause before attributing a Lambda, so read-only post-checks like
             // `is_unchecked_exception(UndetVar(E))` in `attr.rs` cannot pollute `E` with a
             // spurious `Upper: RuntimeException` bound!
-            let saved_throws_uppers: Vec<(TypeId, Vec<TypeId>)> =
+            let saved_throws_uppers =
                 if matches!(ctx.trees[inner_node].kind, TreeKind::Lambda { .. })
                     && !inf_ctx.is_empty()
                 {
-                    let inst_f = inf_ctx.as_inst_type(ctx, formal_type);
-                    if let Some(desc) = types::find_descriptor_type(ctx, inst_f) {
-                        let f_thrown = types::thrown_types(ctx, desc);
-                        inf_ctx
-                            .restvars(ctx)
-                            .into_iter()
-                            .filter(|&v| f_thrown.iter().any(|&th| types::contains(ctx, th, v)))
-                            .filter_map(|v| {
-                                let u = inf_ctx.undet_for(v)?;
-                                match &ctx.types[u].kind {
-                                    TypeKind::UndetVar(d) => Some((u, d.upper.clone())),
-                                    _ => None,
-                                }
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    }
+                    save_lambda_throws_uppers(ctx, formal_type, inf_ctx)
                 } else {
                     Vec::new()
                 };
+
+            // OpenJDK `ArgumentAttr.argumentTypeCache`: during speculative attribution of a nested
+            // `Apply` argument (with arguments), cache its standalone speculative type once per
+            // canonical `TreeId` and reuse it in O(1) when compatible with `formal_type`, avoiding
+            // quadratic/exponential re-attribution of nested generic invocations like
+            // `and(p, and(p, ...))`.
+            if (self.mode == DeferredAttrMode::Speculative || ctx.envs[env].info.is_speculative)
+                && ctx.envs[env].info.speculative_implicit_lambda_depth == 0
+                && matches!(ctx.trees[inner_node].kind, TreeKind::Apply { ref args, .. } if !args.is_empty())
+                && let Some(standalone_ty) =
+                    try_speculative_apply_cache(ctx, tree, env, formal_type, self.phase, inf_ctx)
+            {
+                self.nodes[idx].resolved = true;
+                self.nodes[idx].resolved_type = Some(standalone_ty);
+                continue;
+            }
 
             let (res_ty, attributed_tree, propagated_children) = match self.mode {
                 DeferredAttrMode::Speculative => {
@@ -496,11 +495,11 @@ impl DeferredAttrContext {
         let mut deps: Vec<Vec<usize>> = vec![Vec::new(); m];
         for i in 0..m {
             let closure_i = inf_ctx.dependency_closure(ctx, &inputs_per[i]);
-            for j in 0..m {
+            for (j, outputs_j) in outputs_per.iter().enumerate() {
                 if i == j {
                     continue;
                 }
-                if outputs_per[j].iter().any(|ov| closure_i.contains(ov)) {
+                if outputs_j.iter().any(|ov| closure_i.contains(ov)) {
                     deps[i].push(j);
                 }
             }
@@ -580,6 +579,67 @@ impl DeferredAttrContext {
                 }
             }
         }
+    }
+}
+
+/// Save upper bounds of unsolved inference variables appearing in a lambda descriptor's `throws`.
+#[inline(never)]
+fn save_lambda_throws_uppers(
+    ctx: &mut CompilerContext<'_>,
+    formal_type: TypeId,
+    inf_ctx: &InferenceContext,
+) -> Vec<(TypeId, Vec<TypeId>)> {
+    let inst_f = inf_ctx.as_inst_type(ctx, formal_type);
+    if let Some(desc) = types::find_descriptor_type(ctx, inst_f) {
+        let f_thrown = types::thrown_types(ctx, desc);
+        inf_ctx
+            .restvars(ctx)
+            .into_iter()
+            .filter(|&v| f_thrown.iter().any(|&th| types::contains(ctx, th, v)))
+            .filter_map(|v| {
+                let u = inf_ctx.undet_for(v)?;
+                match &ctx.types[u].kind {
+                    TypeKind::UndetVar(d) => Some((u, d.upper.clone())),
+                    _ => None,
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
+#[inline(never)]
+fn try_speculative_apply_cache(
+    ctx: &mut CompilerContext<'_>,
+    tree: TreeId,
+    env: EnvId,
+    formal_type: TypeId,
+    phase: MethodResolutionPhase,
+    inf_ctx: &mut InferenceContext,
+) -> Option<TypeId> {
+    let canon = ctx.canonical_tree(tree);
+    let cached_standalone = if let Some(&cached) = ctx.speculative_apply_cache.get(&canon) {
+        cached
+    } else {
+        let (ty, _cloned, diags) = attrib_speculative_with_tree(ctx, tree, env, ctx.symtab.no_type);
+        let res = (!has_error_diag(&diags) && ctx.types[ty].tag != TypeTag::Error).then_some(ty);
+        ctx.speculative_apply_cache.insert(canon, res);
+        res
+    };
+    let standalone_ty = cached_standalone?;
+    let saved = (!inf_ctx.is_empty()).then(|| inf_ctx.save(ctx));
+    let ok =
+        incorporate_deferred_result(ctx, tree, env, standalone_ty, formal_type, phase, inf_ctx)
+            .is_ok()
+            && inf_ctx.do_incorporation(ctx).is_ok();
+    if ok {
+        Some(standalone_ty)
+    } else {
+        if let Some(saved) = saved {
+            inf_ctx.restore(ctx, saved);
+        }
+        None
     }
 }
 
@@ -1099,13 +1159,7 @@ fn incorporate_deferred_result(
                                 if let TypeKind::UndetVar(ref mut d) = ctx.types[f_ret_u].kind {
                                     d.lower.retain(|&l| l != recv_ty);
                                 }
-                                instantiate_raw_ctor_ref_type(
-                                    ctx,
-                                    csym,
-                                    sym,
-                                    formal_desc,
-                                    inf_ctx,
-                                )
+                                instantiate_raw_ctor_ref_type(ctx, csym, sym, formal_desc, inf_ctx)
                             } else {
                                 recv_ty
                             };
@@ -1372,13 +1426,15 @@ fn instantiate_raw_ctor_ref_type(
         if f_params.len() == ctor_params.len() {
             for (&fp, &cp) in f_params.iter().zip(ctor_params.iter()) {
                 let mut warn = false;
-                let _ = infer::check_structural_invocation_arg(ctx, fp, cp, true, inf_ctx, &mut warn);
+                let _ =
+                    infer::check_structural_invocation_arg(ctx, fp, cp, true, inf_ctx, &mut warn);
             }
         } else if is_varargs && f_params.len() + 1 >= ctor_params.len() {
             let fixed = ctor_params.len() - 1;
             for (&fp, &cp) in f_params[..fixed].iter().zip(ctor_params[..fixed].iter()) {
                 let mut warn = false;
-                let _ = infer::check_structural_invocation_arg(ctx, fp, cp, true, inf_ctx, &mut warn);
+                let _ =
+                    infer::check_structural_invocation_arg(ctx, fp, cp, true, inf_ctx, &mut warn);
             }
             if let Some(va_elem) = types::elemtype(ctx, ctor_params[fixed]) {
                 for &fp in &f_params[fixed..] {
@@ -2363,6 +2419,11 @@ pub(crate) fn is_poly_apply_speculative(
     arg: TreeId,
     env: EnvId,
 ) -> bool {
+    let can_cache = ctx.envs[env].info.speculative_implicit_lambda_depth == 0;
+    let canon = ctx.canonical_tree(arg);
+    if can_cache && let Some(&cached) = ctx.poly_apply_cache.get(&canon) {
+        return cached;
+    }
     let cloned = clone_tree(ctx, arg);
     let mut info = ctx.envs[env].info.clone();
     info.is_speculative = true;
@@ -2391,15 +2452,19 @@ pub(crate) fn is_poly_apply_speculative(
         }
         false
     };
-    if is_poly_method(ctx, msym) {
-        return true;
-    }
-    if ctx.syms[msym].kind == Kind::Ambiguous
+    let res = if is_poly_method(ctx, msym) {
+        true
+    } else if ctx.syms[msym].kind == Kind::Ambiguous
         && let SymKind::ResolveError(ref err) = ctx.syms[msym].detail
     {
-        return err.candidates.iter().any(|&c| is_poly_method(ctx, c));
+        err.candidates.iter().any(|&c| is_poly_method(ctx, c))
+    } else {
+        false
+    };
+    if can_cache {
+        ctx.poly_apply_cache.insert(canon, res);
     }
-    false
+    res
 }
 
 /// Decide whether argument `tree` should be represented as a `TypeKind::Deferred` during overload
@@ -2466,505 +2531,537 @@ pub(crate) fn deferred_tree(ctx: &CompilerContext<'_>, ty: TypeId) -> Option<Tre
 // Deep AST Cloning for Speculative Attribution (`TreeCopier` subset)
 // ============================================================================
 
-/// Deep-clone an AST subtree in `ctx.trees` so speculative attribution can freely populate
-/// `ty`, `sym`, `constructor`, `targets`, etc. without mutating the original AST.
+/// Deep-clone an AST subtree iteratively in `ctx.trees` (O(1) call stack) so speculative
+/// attribution can freely populate `ty`, `sym`, `constructor`, `targets`, etc. without mutating
+/// the original AST.
 #[expect(
     clippy::too_many_lines,
-    reason = "exhaustive clone across all TreeKind variants"
+    reason = "exhaustive iterative clone across all TreeKind variants"
 )]
-pub(crate) fn clone_tree(ctx: &mut CompilerContext<'_>, id: TreeId) -> TreeId {
-    let node = ctx.trees[id].clone();
-    let new_kind = match node.kind {
-        TreeKind::CompilationUnit {
-            source_index,
-            defs,
-            packge,
-            named_import_scope,
-            star_import_scope,
-            modle,
-            toplevel_scope,
-        } => TreeKind::CompilationUnit {
-            source_index,
-            defs: clone_vec(ctx, &defs),
-            packge,
-            named_import_scope,
-            star_import_scope,
-            modle,
-            toplevel_scope,
-        },
-        TreeKind::PackageDecl {
-            annotations,
-            pid,
-            packge,
-        } => TreeKind::PackageDecl {
-            annotations: clone_vec(ctx, &annotations),
-            pid: clone_tree(ctx, pid),
-            packge,
-        },
-        TreeKind::Import {
-            qualid,
-            static_import,
-            is_module,
-        } => TreeKind::Import {
-            qualid: clone_tree(ctx, qualid),
-            static_import,
-            is_module,
-        },
-        TreeKind::Modifiers { flags, annotations } => TreeKind::Modifiers {
-            flags,
-            annotations: clone_vec(ctx, &annotations),
-        },
-        TreeKind::ClassDecl {
-            mods,
-            name,
-            typarams,
-            extending,
-            implementing,
-            permitting,
-            defs,
-            ..
-        } => TreeKind::ClassDecl {
-            mods: clone_tree(ctx, mods),
-            name,
-            typarams: clone_vec(ctx, &typarams),
-            extending: clone_opt(ctx, extending),
-            implementing: clone_vec(ctx, &implementing),
-            permitting: clone_vec(ctx, &permitting),
-            defs: clone_vec(ctx, &defs),
-            sym: None,
-        },
-        TreeKind::MethodDecl {
-            mods,
-            name,
-            restype,
-            typarams,
-            recvparam,
-            params,
-            thrown,
-            body,
-            default_value,
-            ..
-        } => TreeKind::MethodDecl {
-            mods: clone_tree(ctx, mods),
-            name,
-            restype: clone_opt(ctx, restype),
-            typarams: clone_vec(ctx, &typarams),
-            recvparam: clone_opt(ctx, recvparam),
-            params: clone_vec(ctx, &params),
-            thrown: clone_vec(ctx, &thrown),
-            body: clone_opt(ctx, body),
-            default_value: clone_opt(ctx, default_value),
-            sym: None,
-        },
-        TreeKind::VarDecl {
-            mods,
-            name,
-            nameexpr,
-            vartype,
-            init,
-            ..
-        } => TreeKind::VarDecl {
-            mods: clone_tree(ctx, mods),
-            name,
-            nameexpr: clone_opt(ctx, nameexpr),
-            vartype: clone_opt(ctx, vartype),
-            init: clone_opt(ctx, init),
-            sym: None,
-        },
-        TreeKind::Skip => TreeKind::Skip,
-        TreeKind::Block {
-            flags,
-            stats,
-            endpos,
-        } => TreeKind::Block {
-            flags,
-            stats: clone_vec(ctx, &stats),
-            endpos,
-        },
-        TreeKind::DoWhileLoop { body, cond } => TreeKind::DoWhileLoop {
-            body: clone_tree(ctx, body),
-            cond: clone_tree(ctx, cond),
-        },
-        TreeKind::WhileLoop { cond, body } => TreeKind::WhileLoop {
-            cond: clone_tree(ctx, cond),
-            body: clone_tree(ctx, body),
-        },
-        TreeKind::ForLoop {
-            init,
-            cond,
-            step,
-            body,
-        } => TreeKind::ForLoop {
-            init: clone_vec(ctx, &init),
-            cond: clone_opt(ctx, cond),
-            step: clone_vec(ctx, &step),
-            body: clone_tree(ctx, body),
-        },
-        TreeKind::EnhancedForLoop { var, expr, body } => TreeKind::EnhancedForLoop {
-            var: clone_tree(ctx, var),
-            expr: clone_tree(ctx, expr),
-            body: clone_tree(ctx, body),
-        },
-        TreeKind::LabeledStatement { label, body } => TreeKind::LabeledStatement {
-            label,
-            body: clone_tree(ctx, body),
-        },
-        TreeKind::Switch {
-            selector,
-            cases,
-            has_total_pattern,
-            pattern_switch,
-        } => TreeKind::Switch {
-            selector: clone_tree(ctx, selector),
-            cases: clone_vec(ctx, &cases),
-            has_total_pattern,
-            pattern_switch,
-        },
-        TreeKind::SwitchExpression {
-            selector,
-            cases,
-            has_total_pattern,
-            pattern_switch,
-            poly_kind,
-        } => TreeKind::SwitchExpression {
-            selector: clone_tree(ctx, selector),
-            cases: clone_vec(ctx, &cases),
-            has_total_pattern,
-            pattern_switch,
-            poly_kind,
-        },
-        TreeKind::Case {
-            case_kind,
-            labels,
-            guard,
-            stats,
-            completes_normally,
-        } => TreeKind::Case {
-            case_kind,
-            labels: clone_vec(ctx, &labels),
-            guard: clone_opt(ctx, guard),
-            stats: clone_vec(ctx, &stats),
-            completes_normally,
-        },
-        TreeKind::DefaultCaseLabel => TreeKind::DefaultCaseLabel,
-        TreeKind::ConstantCaseLabel { expr } => TreeKind::ConstantCaseLabel {
-            expr: clone_tree(ctx, expr),
-        },
-        TreeKind::PatternCaseLabel { pat } => TreeKind::PatternCaseLabel {
-            pat: clone_tree(ctx, pat),
-        },
-        TreeKind::Synchronized { lock, body } => TreeKind::Synchronized {
-            lock: clone_tree(ctx, lock),
-            body: clone_tree(ctx, body),
-        },
-        TreeKind::Try {
-            resources,
-            body,
-            catchers,
-            finalizer,
-            finally_can_complete_normally,
-        } => TreeKind::Try {
-            resources: clone_vec(ctx, &resources),
-            body: clone_tree(ctx, body),
-            catchers: clone_vec(ctx, &catchers),
-            finalizer: clone_opt(ctx, finalizer),
-            finally_can_complete_normally,
-        },
-        TreeKind::Catch { param, body } => TreeKind::Catch {
-            param: clone_tree(ctx, param),
-            body: clone_tree(ctx, body),
-        },
-        TreeKind::Conditional {
-            cond,
-            truepart,
-            falsepart,
-            poly_kind,
-        } => TreeKind::Conditional {
-            cond: clone_tree(ctx, cond),
-            truepart: clone_tree(ctx, truepart),
-            falsepart: clone_tree(ctx, falsepart),
-            poly_kind,
-        },
-        TreeKind::If {
-            cond,
-            thenpart,
-            elsepart,
-        } => TreeKind::If {
-            cond: clone_tree(ctx, cond),
-            thenpart: clone_tree(ctx, thenpart),
-            elsepart: clone_opt(ctx, elsepart),
-        },
-        TreeKind::Exec { expr } => TreeKind::Exec {
-            expr: clone_tree(ctx, expr),
-        },
-        TreeKind::Break { label, .. } => TreeKind::Break {
-            label,
-            target: None,
-        },
-        TreeKind::Yield { value, .. } => TreeKind::Yield {
-            value: clone_tree(ctx, value),
-            target: None,
-        },
-        TreeKind::Continue { label, .. } => TreeKind::Continue {
-            label,
-            target: None,
-        },
-        TreeKind::Return { expr } => TreeKind::Return {
-            expr: clone_opt(ctx, expr),
-        },
-        TreeKind::Throw { expr } => TreeKind::Throw {
-            expr: clone_tree(ctx, expr),
-        },
-        TreeKind::Assert { cond, detail } => TreeKind::Assert {
-            cond: clone_tree(ctx, cond),
-            detail: clone_opt(ctx, detail),
-        },
-        TreeKind::Apply {
-            typeargs,
-            meth,
-            args,
-            poly_kind,
-            ..
-        } => TreeKind::Apply {
-            typeargs: clone_vec(ctx, &typeargs),
-            meth: clone_tree(ctx, meth),
-            args: clone_vec(ctx, &args),
-            varargs_element: None,
-            poly_kind,
-        },
-        TreeKind::NewClass {
-            encl,
-            typeargs,
-            clazz,
-            args,
-            def,
-            poly_kind,
-            ..
-        } => TreeKind::NewClass {
-            encl: clone_opt(ctx, encl),
-            typeargs: clone_vec(ctx, &typeargs),
-            clazz: clone_tree(ctx, clazz),
-            args: clone_vec(ctx, &args),
-            def: clone_opt(ctx, def),
-            constructor: None,
-            varargs_element: None,
-            constructor_type: None,
-            poly_kind,
-        },
-        TreeKind::NewArray {
-            elemtype,
-            dims,
-            annotations,
-            dim_annotations,
-            elems,
-        } => TreeKind::NewArray {
-            elemtype: clone_opt(ctx, elemtype),
-            dims: clone_vec(ctx, &dims),
-            annotations: clone_vec(ctx, &annotations),
-            dim_annotations: dim_annotations.iter().map(|v| clone_vec(ctx, v)).collect(),
-            elems: elems.map(|v| clone_vec(ctx, &v)),
-        },
-        TreeKind::Lambda {
-            params,
-            body,
-            param_kind,
-            can_complete_normally,
-            poly_kind,
-            ..
-        } => TreeKind::Lambda {
-            params: clone_vec(ctx, &params),
-            body: clone_tree(ctx, body),
-            param_kind,
-            can_complete_normally,
-            targets: Vec::new(),
-            poly_kind,
-        },
-        TreeKind::Parens { expr } => TreeKind::Parens {
-            expr: clone_tree(ctx, expr),
-        },
-        TreeKind::Assign { lhs, rhs } => TreeKind::Assign {
-            lhs: clone_tree(ctx, lhs),
-            rhs: clone_tree(ctx, rhs),
-        },
-        TreeKind::AssignOp { op, lhs, rhs, .. } => TreeKind::AssignOp {
-            op,
-            lhs: clone_tree(ctx, lhs),
-            rhs: clone_tree(ctx, rhs),
-            operator: None,
-        },
-        TreeKind::Unary { op, arg, .. } => TreeKind::Unary {
-            op,
-            arg: clone_tree(ctx, arg),
-            operator: None,
-        },
-        TreeKind::Binary { op, lhs, rhs, .. } => TreeKind::Binary {
-            op,
-            lhs: clone_tree(ctx, lhs),
-            rhs: clone_tree(ctx, rhs),
-            operator: None,
-        },
-        TreeKind::TypeCast { clazz, expr } => TreeKind::TypeCast {
-            clazz: clone_tree(ctx, clazz),
-            expr: clone_tree(ctx, expr),
-        },
-        TreeKind::InstanceOf { expr, pattern } => TreeKind::InstanceOf {
-            expr: clone_tree(ctx, expr),
-            pattern: clone_tree(ctx, pattern),
-        },
-        TreeKind::AnyPattern => TreeKind::AnyPattern,
-        TreeKind::BindingPattern { var } => TreeKind::BindingPattern {
-            var: clone_tree(ctx, var),
-        },
-        TreeKind::RecordPattern {
-            deconstructor,
-            nested,
-            ..
-        } => TreeKind::RecordPattern {
-            deconstructor: clone_tree(ctx, deconstructor),
-            nested: clone_vec(ctx, &nested),
-            record: None,
-            full_component_types: Vec::new(),
-        },
-        TreeKind::Indexed { indexed, index } => TreeKind::Indexed {
-            indexed: clone_tree(ctx, indexed),
-            index: clone_tree(ctx, index),
-        },
-        TreeKind::Select { selected, name, .. } => TreeKind::Select {
-            selected: clone_tree(ctx, selected),
-            name,
-            sym: None,
-        },
-        TreeKind::MemberReference {
-            mode,
-            name,
-            expr,
-            typeargs,
-            poly_kind,
-            ..
-        } => TreeKind::MemberReference {
-            mode,
-            name,
-            expr: clone_tree(ctx, expr),
-            typeargs: typeargs.map(|v| clone_vec(ctx, &v)),
-            sym: None,
-            varargs_element: None,
-            kind: None,
-            overload_kind: None,
-            referent_type: None,
-            targets: Vec::new(),
-            poly_kind,
-        },
-        TreeKind::Ident { name, .. } => TreeKind::Ident { name, sym: None },
-        TreeKind::Literal { typetag, value } => TreeKind::Literal { typetag, value },
-        TreeKind::TypeIdent { typetag } => TreeKind::TypeIdent { typetag },
-        TreeKind::TypeArray { elemtype } => TreeKind::TypeArray {
-            elemtype: clone_tree(ctx, elemtype),
-        },
-        TreeKind::TypeApply { clazz, arguments } => TreeKind::TypeApply {
-            clazz: clone_tree(ctx, clazz),
-            arguments: clone_vec(ctx, &arguments),
-        },
-        TreeKind::TypeUnion { alternatives } => TreeKind::TypeUnion {
-            alternatives: clone_vec(ctx, &alternatives),
-        },
-        TreeKind::TypeIntersection { bounds } => TreeKind::TypeIntersection {
-            bounds: clone_vec(ctx, &bounds),
-        },
-        TreeKind::TypeParameter {
-            name,
-            bounds,
-            annotations,
-        } => TreeKind::TypeParameter {
-            name,
-            bounds: clone_vec(ctx, &bounds),
-            annotations: clone_vec(ctx, &annotations),
-        },
-        TreeKind::Wildcard { kind, inner } => TreeKind::Wildcard {
-            kind,
-            inner: clone_opt(ctx, inner),
-        },
-        TreeKind::Annotation {
-            annotation_type,
-            args,
-            is_type_annotation,
-        } => TreeKind::Annotation {
-            annotation_type: clone_tree(ctx, annotation_type),
-            args: clone_vec(ctx, &args),
-            is_type_annotation,
-        },
-        TreeKind::AnnotatedType {
-            annotations,
-            underlying_type,
-        } => TreeKind::AnnotatedType {
-            annotations: clone_vec(ctx, &annotations),
-            underlying_type: clone_tree(ctx, underlying_type),
-        },
-        TreeKind::ModuleDecl {
-            mods,
-            is_open,
-            qualid,
-            directives,
-            sym,
-        } => TreeKind::ModuleDecl {
-            mods: clone_tree(ctx, mods),
-            is_open,
-            qualid: clone_tree(ctx, qualid),
-            directives: clone_vec(ctx, &directives),
-            sym,
-        },
-        TreeKind::Exports {
-            qualid,
-            module_names,
-        } => TreeKind::Exports {
-            qualid: clone_tree(ctx, qualid),
-            module_names: module_names.map(|v| clone_vec(ctx, &v)),
-        },
-        TreeKind::Opens {
-            qualid,
-            module_names,
-        } => TreeKind::Opens {
-            qualid: clone_tree(ctx, qualid),
-            module_names: module_names.map(|v| clone_vec(ctx, &v)),
-        },
-        TreeKind::Provides {
-            service_name,
-            impl_names,
-        } => TreeKind::Provides {
-            service_name: clone_tree(ctx, service_name),
-            impl_names: clone_vec(ctx, &impl_names),
-        },
-        TreeKind::Requires {
-            is_transitive,
-            is_static_phase,
-            module_name,
-        } => TreeKind::Requires {
-            is_transitive,
-            is_static_phase,
-            module_name: clone_tree(ctx, module_name),
-        },
-        TreeKind::Uses { qualid } => TreeKind::Uses {
-            qualid: clone_tree(ctx, qualid),
-        },
-        TreeKind::LetExpr { defs, expr } => TreeKind::LetExpr {
-            defs: clone_vec(ctx, &defs),
-            expr: clone_tree(ctx, expr),
-        },
-        TreeKind::Erroneous { errs } => TreeKind::Erroneous {
-            errs: clone_vec(ctx, &errs),
-        },
-    };
-    ctx.trees.alloc(TreeNode {
-        pos: node.pos,
-        end_pos: node.end_pos,
-        ty: None,
-        kind: new_kind,
-    })
-}
+pub(crate) fn clone_tree(ctx: &mut CompilerContext<'_>, root: TreeId) -> TreeId {
+    fn schedule(
+        ctx: &mut CompilerContext<'_>,
+        worklist: &mut Vec<(TreeId, TreeId)>,
+        id: TreeId,
+    ) -> TreeId {
+        let pos = ctx.trees[id].pos;
+        let end_pos = ctx.trees[id].end_pos;
+        let new_id = ctx.trees.alloc(TreeNode {
+            pos,
+            end_pos,
+            ty: None,
+            kind: TreeKind::Skip,
+        });
+        let orig = ctx.canonical_tree(id);
+        ctx.cloned_from.insert(new_id, orig);
+        worklist.push((id, new_id));
+        new_id
+    }
+    fn schedule_vec(
+        ctx: &mut CompilerContext<'_>,
+        worklist: &mut Vec<(TreeId, TreeId)>,
+        ids: &[TreeId],
+    ) -> Vec<TreeId> {
+        ids.iter().map(|&id| schedule(ctx, worklist, id)).collect()
+    }
+    fn schedule_opt(
+        ctx: &mut CompilerContext<'_>,
+        worklist: &mut Vec<(TreeId, TreeId)>,
+        opt: Option<TreeId>,
+    ) -> Option<TreeId> {
+        opt.map(|id| schedule(ctx, worklist, id))
+    }
 
-fn clone_vec(ctx: &mut CompilerContext<'_>, ids: &[TreeId]) -> Vec<TreeId> {
-    ids.iter().map(|&id| clone_tree(ctx, id)).collect()
-}
+    let mut worklist = Vec::new();
+    let root_clone = schedule(ctx, &mut worklist, root);
+    let wl = &mut worklist;
 
-fn clone_opt(ctx: &mut CompilerContext<'_>, opt: Option<TreeId>) -> Option<TreeId> {
-    opt.map(|id| clone_tree(ctx, id))
+    while let Some((id, dst)) = wl.pop() {
+        let kind = ctx.trees[id].kind.clone();
+        let new_kind = match kind {
+            TreeKind::CompilationUnit {
+                source_index,
+                defs,
+                packge,
+                named_import_scope,
+                star_import_scope,
+                modle,
+                toplevel_scope,
+            } => TreeKind::CompilationUnit {
+                source_index,
+                defs: schedule_vec(ctx, wl, &defs),
+                packge,
+                named_import_scope,
+                star_import_scope,
+                modle,
+                toplevel_scope,
+            },
+            TreeKind::PackageDecl {
+                annotations,
+                pid,
+                packge,
+            } => TreeKind::PackageDecl {
+                annotations: schedule_vec(ctx, wl, &annotations),
+                pid: schedule(ctx, wl, pid),
+                packge,
+            },
+            TreeKind::Import {
+                qualid,
+                static_import,
+                is_module,
+            } => TreeKind::Import {
+                qualid: schedule(ctx, wl, qualid),
+                static_import,
+                is_module,
+            },
+            TreeKind::Modifiers { flags, annotations } => TreeKind::Modifiers {
+                flags,
+                annotations: schedule_vec(ctx, wl, &annotations),
+            },
+            TreeKind::ClassDecl {
+                mods,
+                name,
+                typarams,
+                extending,
+                implementing,
+                permitting,
+                defs,
+                ..
+            } => TreeKind::ClassDecl {
+                mods: schedule(ctx, wl, mods),
+                name,
+                typarams: schedule_vec(ctx, wl, &typarams),
+                extending: schedule_opt(ctx, wl, extending),
+                implementing: schedule_vec(ctx, wl, &implementing),
+                permitting: schedule_vec(ctx, wl, &permitting),
+                defs: schedule_vec(ctx, wl, &defs),
+                sym: None,
+            },
+            TreeKind::MethodDecl {
+                mods,
+                name,
+                restype,
+                typarams,
+                recvparam,
+                params,
+                thrown,
+                body,
+                default_value,
+                ..
+            } => TreeKind::MethodDecl {
+                mods: schedule(ctx, wl, mods),
+                name,
+                restype: schedule_opt(ctx, wl, restype),
+                typarams: schedule_vec(ctx, wl, &typarams),
+                recvparam: schedule_opt(ctx, wl, recvparam),
+                params: schedule_vec(ctx, wl, &params),
+                thrown: schedule_vec(ctx, wl, &thrown),
+                body: schedule_opt(ctx, wl, body),
+                default_value: schedule_opt(ctx, wl, default_value),
+                sym: None,
+            },
+            TreeKind::VarDecl {
+                mods,
+                name,
+                nameexpr,
+                vartype,
+                init,
+                ..
+            } => TreeKind::VarDecl {
+                mods: schedule(ctx, wl, mods),
+                name,
+                nameexpr: schedule_opt(ctx, wl, nameexpr),
+                vartype: schedule_opt(ctx, wl, vartype),
+                init: schedule_opt(ctx, wl, init),
+                sym: None,
+            },
+            TreeKind::Skip => TreeKind::Skip,
+            TreeKind::Block {
+                flags,
+                stats,
+                endpos,
+            } => TreeKind::Block {
+                flags,
+                stats: schedule_vec(ctx, wl, &stats),
+                endpos,
+            },
+            TreeKind::DoWhileLoop { body, cond } => TreeKind::DoWhileLoop {
+                body: schedule(ctx, wl, body),
+                cond: schedule(ctx, wl, cond),
+            },
+            TreeKind::WhileLoop { cond, body } => TreeKind::WhileLoop {
+                cond: schedule(ctx, wl, cond),
+                body: schedule(ctx, wl, body),
+            },
+            TreeKind::ForLoop {
+                init,
+                cond,
+                step,
+                body,
+            } => TreeKind::ForLoop {
+                init: schedule_vec(ctx, wl, &init),
+                cond: schedule_opt(ctx, wl, cond),
+                step: schedule_vec(ctx, wl, &step),
+                body: schedule(ctx, wl, body),
+            },
+            TreeKind::EnhancedForLoop { var, expr, body } => TreeKind::EnhancedForLoop {
+                var: schedule(ctx, wl, var),
+                expr: schedule(ctx, wl, expr),
+                body: schedule(ctx, wl, body),
+            },
+            TreeKind::LabeledStatement { label, body } => TreeKind::LabeledStatement {
+                label,
+                body: schedule(ctx, wl, body),
+            },
+            TreeKind::Switch {
+                selector,
+                cases,
+                has_total_pattern,
+                pattern_switch,
+            } => TreeKind::Switch {
+                selector: schedule(ctx, wl, selector),
+                cases: schedule_vec(ctx, wl, &cases),
+                has_total_pattern,
+                pattern_switch,
+            },
+            TreeKind::SwitchExpression {
+                selector,
+                cases,
+                has_total_pattern,
+                pattern_switch,
+                poly_kind,
+            } => TreeKind::SwitchExpression {
+                selector: schedule(ctx, wl, selector),
+                cases: schedule_vec(ctx, wl, &cases),
+                has_total_pattern,
+                pattern_switch,
+                poly_kind,
+            },
+            TreeKind::Case {
+                case_kind,
+                labels,
+                guard,
+                stats,
+                completes_normally,
+            } => TreeKind::Case {
+                case_kind,
+                labels: schedule_vec(ctx, wl, &labels),
+                guard: schedule_opt(ctx, wl, guard),
+                stats: schedule_vec(ctx, wl, &stats),
+                completes_normally,
+            },
+            TreeKind::DefaultCaseLabel => TreeKind::DefaultCaseLabel,
+            TreeKind::ConstantCaseLabel { expr } => TreeKind::ConstantCaseLabel {
+                expr: schedule(ctx, wl, expr),
+            },
+            TreeKind::PatternCaseLabel { pat } => TreeKind::PatternCaseLabel {
+                pat: schedule(ctx, wl, pat),
+            },
+            TreeKind::Synchronized { lock, body } => TreeKind::Synchronized {
+                lock: schedule(ctx, wl, lock),
+                body: schedule(ctx, wl, body),
+            },
+            TreeKind::Try {
+                resources,
+                body,
+                catchers,
+                finalizer,
+                finally_can_complete_normally,
+            } => TreeKind::Try {
+                resources: schedule_vec(ctx, wl, &resources),
+                body: schedule(ctx, wl, body),
+                catchers: schedule_vec(ctx, wl, &catchers),
+                finalizer: schedule_opt(ctx, wl, finalizer),
+                finally_can_complete_normally,
+            },
+            TreeKind::Catch { param, body } => TreeKind::Catch {
+                param: schedule(ctx, wl, param),
+                body: schedule(ctx, wl, body),
+            },
+            TreeKind::Conditional {
+                cond,
+                truepart,
+                falsepart,
+                poly_kind,
+            } => TreeKind::Conditional {
+                cond: schedule(ctx, wl, cond),
+                truepart: schedule(ctx, wl, truepart),
+                falsepart: schedule(ctx, wl, falsepart),
+                poly_kind,
+            },
+            TreeKind::If {
+                cond,
+                thenpart,
+                elsepart,
+            } => TreeKind::If {
+                cond: schedule(ctx, wl, cond),
+                thenpart: schedule(ctx, wl, thenpart),
+                elsepart: schedule_opt(ctx, wl, elsepart),
+            },
+            TreeKind::Exec { expr } => TreeKind::Exec {
+                expr: schedule(ctx, wl, expr),
+            },
+            TreeKind::Break { label, .. } => TreeKind::Break {
+                label,
+                target: None,
+            },
+            TreeKind::Yield { value, .. } => TreeKind::Yield {
+                value: schedule(ctx, wl, value),
+                target: None,
+            },
+            TreeKind::Continue { label, .. } => TreeKind::Continue {
+                label,
+                target: None,
+            },
+            TreeKind::Return { expr } => TreeKind::Return {
+                expr: schedule_opt(ctx, wl, expr),
+            },
+            TreeKind::Throw { expr } => TreeKind::Throw {
+                expr: schedule(ctx, wl, expr),
+            },
+            TreeKind::Assert { cond, detail } => TreeKind::Assert {
+                cond: schedule(ctx, wl, cond),
+                detail: schedule_opt(ctx, wl, detail),
+            },
+            TreeKind::Apply {
+                typeargs,
+                meth,
+                args,
+                poly_kind,
+                ..
+            } => TreeKind::Apply {
+                typeargs: schedule_vec(ctx, wl, &typeargs),
+                meth: schedule(ctx, wl, meth),
+                args: schedule_vec(ctx, wl, &args),
+                varargs_element: None,
+                poly_kind,
+            },
+            TreeKind::NewClass {
+                encl,
+                typeargs,
+                clazz,
+                args,
+                def,
+                poly_kind,
+                ..
+            } => TreeKind::NewClass {
+                encl: schedule_opt(ctx, wl, encl),
+                typeargs: schedule_vec(ctx, wl, &typeargs),
+                clazz: schedule(ctx, wl, clazz),
+                args: schedule_vec(ctx, wl, &args),
+                def: schedule_opt(ctx, wl, def),
+                constructor: None,
+                varargs_element: None,
+                constructor_type: None,
+                poly_kind,
+            },
+            TreeKind::NewArray {
+                elemtype,
+                dims,
+                annotations,
+                dim_annotations,
+                elems,
+            } => TreeKind::NewArray {
+                elemtype: schedule_opt(ctx, wl, elemtype),
+                dims: schedule_vec(ctx, wl, &dims),
+                annotations: schedule_vec(ctx, wl, &annotations),
+                dim_annotations: dim_annotations
+                    .iter()
+                    .map(|v| schedule_vec(ctx, wl, v))
+                    .collect(),
+                elems: elems.map(|v| schedule_vec(ctx, wl, &v)),
+            },
+            TreeKind::Lambda {
+                params,
+                body,
+                param_kind,
+                can_complete_normally,
+                poly_kind,
+                ..
+            } => TreeKind::Lambda {
+                params: schedule_vec(ctx, wl, &params),
+                body: schedule(ctx, wl, body),
+                param_kind,
+                can_complete_normally,
+                targets: Vec::new(),
+                poly_kind,
+            },
+            TreeKind::Parens { expr } => TreeKind::Parens {
+                expr: schedule(ctx, wl, expr),
+            },
+            TreeKind::Assign { lhs, rhs } => TreeKind::Assign {
+                lhs: schedule(ctx, wl, lhs),
+                rhs: schedule(ctx, wl, rhs),
+            },
+            TreeKind::AssignOp { op, lhs, rhs, .. } => TreeKind::AssignOp {
+                op,
+                lhs: schedule(ctx, wl, lhs),
+                rhs: schedule(ctx, wl, rhs),
+                operator: None,
+            },
+            TreeKind::Unary { op, arg, .. } => TreeKind::Unary {
+                op,
+                arg: schedule(ctx, wl, arg),
+                operator: None,
+            },
+            TreeKind::Binary { op, lhs, rhs, .. } => TreeKind::Binary {
+                op,
+                lhs: schedule(ctx, wl, lhs),
+                rhs: schedule(ctx, wl, rhs),
+                operator: None,
+            },
+            TreeKind::TypeCast { clazz, expr } => TreeKind::TypeCast {
+                clazz: schedule(ctx, wl, clazz),
+                expr: schedule(ctx, wl, expr),
+            },
+            TreeKind::InstanceOf { expr, pattern } => TreeKind::InstanceOf {
+                expr: schedule(ctx, wl, expr),
+                pattern: schedule(ctx, wl, pattern),
+            },
+            TreeKind::AnyPattern => TreeKind::AnyPattern,
+            TreeKind::BindingPattern { var } => TreeKind::BindingPattern {
+                var: schedule(ctx, wl, var),
+            },
+            TreeKind::RecordPattern {
+                deconstructor,
+                nested,
+                ..
+            } => TreeKind::RecordPattern {
+                deconstructor: schedule(ctx, wl, deconstructor),
+                nested: schedule_vec(ctx, wl, &nested),
+                record: None,
+                full_component_types: Vec::new(),
+            },
+            TreeKind::Indexed { indexed, index } => TreeKind::Indexed {
+                indexed: schedule(ctx, wl, indexed),
+                index: schedule(ctx, wl, index),
+            },
+            TreeKind::Select { selected, name, .. } => TreeKind::Select {
+                selected: schedule(ctx, wl, selected),
+                name,
+                sym: None,
+            },
+            TreeKind::MemberReference {
+                mode,
+                name,
+                expr,
+                typeargs,
+                poly_kind,
+                ..
+            } => TreeKind::MemberReference {
+                mode,
+                name,
+                expr: schedule(ctx, wl, expr),
+                typeargs: typeargs.map(|v| schedule_vec(ctx, wl, &v)),
+                sym: None,
+                varargs_element: None,
+                kind: None,
+                overload_kind: None,
+                referent_type: None,
+                targets: Vec::new(),
+                poly_kind,
+            },
+            TreeKind::Ident { name, .. } => TreeKind::Ident { name, sym: None },
+            TreeKind::Literal { typetag, value } => TreeKind::Literal { typetag, value },
+            TreeKind::TypeIdent { typetag } => TreeKind::TypeIdent { typetag },
+            TreeKind::TypeArray { elemtype } => TreeKind::TypeArray {
+                elemtype: schedule(ctx, wl, elemtype),
+            },
+            TreeKind::TypeApply { clazz, arguments } => TreeKind::TypeApply {
+                clazz: schedule(ctx, wl, clazz),
+                arguments: schedule_vec(ctx, wl, &arguments),
+            },
+            TreeKind::TypeUnion { alternatives } => TreeKind::TypeUnion {
+                alternatives: schedule_vec(ctx, wl, &alternatives),
+            },
+            TreeKind::TypeIntersection { bounds } => TreeKind::TypeIntersection {
+                bounds: schedule_vec(ctx, wl, &bounds),
+            },
+            TreeKind::TypeParameter {
+                name,
+                bounds,
+                annotations,
+            } => TreeKind::TypeParameter {
+                name,
+                bounds: schedule_vec(ctx, wl, &bounds),
+                annotations: schedule_vec(ctx, wl, &annotations),
+            },
+            TreeKind::Wildcard { kind, inner } => TreeKind::Wildcard {
+                kind,
+                inner: schedule_opt(ctx, wl, inner),
+            },
+            TreeKind::Annotation {
+                annotation_type,
+                args,
+                is_type_annotation,
+            } => TreeKind::Annotation {
+                annotation_type: schedule(ctx, wl, annotation_type),
+                args: schedule_vec(ctx, wl, &args),
+                is_type_annotation,
+            },
+            TreeKind::AnnotatedType {
+                annotations,
+                underlying_type,
+            } => TreeKind::AnnotatedType {
+                annotations: schedule_vec(ctx, wl, &annotations),
+                underlying_type: schedule(ctx, wl, underlying_type),
+            },
+            TreeKind::ModuleDecl {
+                mods,
+                is_open,
+                qualid,
+                directives,
+                sym,
+            } => TreeKind::ModuleDecl {
+                mods: schedule(ctx, wl, mods),
+                is_open,
+                qualid: schedule(ctx, wl, qualid),
+                directives: schedule_vec(ctx, wl, &directives),
+                sym,
+            },
+            TreeKind::Exports {
+                qualid,
+                module_names,
+            } => TreeKind::Exports {
+                qualid: schedule(ctx, wl, qualid),
+                module_names: module_names.map(|v| schedule_vec(ctx, wl, &v)),
+            },
+            TreeKind::Opens {
+                qualid,
+                module_names,
+            } => TreeKind::Opens {
+                qualid: schedule(ctx, wl, qualid),
+                module_names: module_names.map(|v| schedule_vec(ctx, wl, &v)),
+            },
+            TreeKind::Provides {
+                service_name,
+                impl_names,
+            } => TreeKind::Provides {
+                service_name: schedule(ctx, wl, service_name),
+                impl_names: schedule_vec(ctx, wl, &impl_names),
+            },
+            TreeKind::Requires {
+                is_transitive,
+                is_static_phase,
+                module_name,
+            } => TreeKind::Requires {
+                is_transitive,
+                is_static_phase,
+                module_name: schedule(ctx, wl, module_name),
+            },
+            TreeKind::Uses { qualid } => TreeKind::Uses {
+                qualid: schedule(ctx, wl, qualid),
+            },
+            TreeKind::LetExpr { defs, expr } => TreeKind::LetExpr {
+                defs: schedule_vec(ctx, wl, &defs),
+                expr: schedule(ctx, wl, expr),
+            },
+            TreeKind::Erroneous { errs } => TreeKind::Erroneous {
+                errs: schedule_vec(ctx, wl, &errs),
+            },
+        };
+        ctx.trees[dst].kind = new_kind;
+    }
+
+    root_clone
 }

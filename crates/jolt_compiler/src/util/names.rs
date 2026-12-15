@@ -10,6 +10,11 @@
  */
 // Rust port of OpenJDK javac 25.0.3 util/Name.java and util/Names.java.
 
+#![expect(
+    dead_code,
+    reason = "complete 1:1 javac Names.java interned name table"
+)]
+
 use hashbrown::HashMap;
 use std::fmt;
 
@@ -210,7 +215,10 @@ pub(crate) struct Names {
 }
 
 impl Names {
-    #[expect(clippy::too_many_lines, reason = "1:1 table of javac Names.java constants")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "1:1 table of javac Names.java constants"
+    )]
     pub(crate) fn new() -> Self {
         let mut strings = Vec::with_capacity(512);
         let mut index = HashMap::with_capacity(512);
@@ -324,7 +332,8 @@ impl Names {
         let nest_members = intern("NestMembers");
         let record_attr = intern("Record");
         let runtime_invisible_annotations = intern("RuntimeInvisibleAnnotations");
-        let runtime_invisible_parameter_annotations = intern("RuntimeInvisibleParameterAnnotations");
+        let runtime_invisible_parameter_annotations =
+            intern("RuntimeInvisibleParameterAnnotations");
         let runtime_invisible_type_annotations = intern("RuntimeInvisibleTypeAnnotations");
         let runtime_visible_annotations = intern("RuntimeVisibleAnnotations");
         let runtime_visible_parameter_annotations = intern("RuntimeVisibleParameterAnnotations");
@@ -539,6 +548,10 @@ impl Names {
         }
     }
 
+    #[expect(
+        clippy::wrong_self_convention,
+        reason = "matches javac Names.fromString interning method"
+    )]
     pub(crate) fn from_str(&mut self, s: &str) -> NameId {
         if let Some(&id) = self.index.get(s) {
             return id;

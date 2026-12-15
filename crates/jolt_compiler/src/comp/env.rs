@@ -10,7 +10,10 @@
  */
 // Rust port of OpenJDK javac 25.0.3 comp/Env.java, comp/AttrContext.java, and comp/Todo.java.
 
-#![expect(dead_code, reason = "complete 1:1 javac Env/AttrContext/Todo structures")]
+#![expect(
+    dead_code,
+    reason = "complete 1:1 javac Env/AttrContext/Todo structures"
+)]
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -42,6 +45,7 @@ pub(crate) struct AttrContext {
     pub(crate) lint: Lint,
     pub(crate) is_speculative: bool,
     pub(crate) is_ctor_prologue: bool,
+    pub(crate) speculative_implicit_lambda_depth: u32,
 }
 
 impl AttrContext {
@@ -57,6 +61,7 @@ impl AttrContext {
             lint: Lint::default(),
             is_speculative: false,
             is_ctor_prologue: false,
+            speculative_implicit_lambda_depth: 0,
         }
     }
 }

@@ -33,7 +33,7 @@ pub(crate) fn utf16_to_mutf8(units: &[u16]) -> Vec<u8> {
 
 #[inline]
 fn encode_utf16_unit(out: &mut Vec<u8>, unit: u16) {
-    if unit >= 0x0001 && unit <= 0x007f {
+    if (0x0001..=0x007f).contains(&unit) {
         out.push(unit as u8);
     } else if unit <= 0x07ff {
         out.push(0xc0 | ((unit >> 6) as u8 & 0x1f));
@@ -49,7 +49,7 @@ fn encode_utf16_unit(out: &mut Vec<u8>, unit: u16) {
 /// when decoded as Rust `String`, or use `mutf8_to_utf16` when exact UTF-16 units matter).
 pub(crate) fn mutf8_to_string(bytes: &[u8]) -> Result<String, &'static str> {
     if bytes.is_ascii() && !bytes.contains(&0) {
-        return Ok(String::from_utf8(bytes.to_vec()).map_err(|_| "invalid utf8")?);
+        return String::from_utf8(bytes.to_vec()).map_err(|_| "invalid utf8");
     }
     match simd_cesu8::mutf8::decode(bytes) {
         Ok(cow) => Ok(cow.into_owned()),
@@ -83,9 +83,8 @@ pub(crate) fn mutf8_to_utf16(bytes: &[u8]) -> Result<Vec<u16>, &'static str> {
             }
             let b1 = bytes[i + 1];
             let b2 = bytes[i + 2];
-            let unit = (u16::from(b0 & 0x0f) << 12)
-                | (u16::from(b1 & 0x3f) << 6)
-                | u16::from(b2 & 0x3f);
+            let unit =
+                (u16::from(b0 & 0x0f) << 12) | (u16::from(b1 & 0x3f) << 6) | u16::from(b2 & 0x3f);
             out.push(unit);
             i += 3;
         } else {

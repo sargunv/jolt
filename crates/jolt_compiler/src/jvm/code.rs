@@ -16,9 +16,7 @@ use crate::code::{SymId, SymKind, TargetType, TypeCompound, TypeId, TypeKind, Ty
 use crate::context::CompilerContext;
 use crate::jvm::bytecodes::*;
 use crate::jvm::class_file::{MAX_CODE, MAX_LOCALS, MAX_STACK};
-use crate::jvm::pool_writer::{
-    LoadableConstant, PoolWriter, class_internal_name, erasure,
-};
+use crate::jvm::pool_writer::{LoadableConstant, PoolWriter, class_internal_name, erasure};
 use crate::util::{LineMap, NOPOS, Pos};
 
 /// StackMapTable frame constants (JVMS §4.7.4).
@@ -110,9 +108,7 @@ impl VerificationType {
             | (Self::UninitializedThis(_), Self::UninitializedThis(_)) => true,
             (Self::Uninitialized(_, o1), Self::Uninitialized(_, o2)) => o1 == o2,
             (Self::Object(t1), Self::Object(t2)) => same_erased_type(ctx, t1, t2),
-            (Self::Array(d1, b1), Self::Array(d2, b2)) => {
-                d1 == d2 && same_erased_type(ctx, b1, b2)
-            }
+            (Self::Array(d1, b1), Self::Array(d2, b2)) => d1 == d2 && same_erased_type(ctx, b1, b2),
             (Self::Array(d1, b1), Self::Object(t2)) | (Self::Object(t2), Self::Array(d1, b1)) => {
                 decompose_array_type(ctx, t2)
                     .is_some_and(|(d2, b2)| d1 == d2 && same_erased_type(ctx, b1, b2))
@@ -172,10 +168,8 @@ fn same_erased_type(ctx: &CompilerContext<'_>, t1: TypeId, t2: TypeId) -> bool {
             false
         }
         (TypeTag::Array, TypeTag::Array) => {
-            if let (
-                TypeKind::Array { elemtype: a1 },
-                TypeKind::Array { elemtype: a2 },
-            ) = (&ctx.types[e1].kind, &ctx.types[e2].kind)
+            if let (TypeKind::Array { elemtype: a1 }, TypeKind::Array { elemtype: a2 }) =
+                (&ctx.types[e1].kind, &ctx.types[e2].kind)
             {
                 return same_erased_type(ctx, *a1, *a2);
             }
@@ -199,10 +193,8 @@ fn is_erased_subtype(ctx: &CompilerContext<'_>, sub: TypeId, sup: TypeId) -> boo
     }
     if ctx.types[e_sub].tag == TypeTag::Array {
         if ctx.types[e_sup].tag == TypeTag::Array {
-            if let (
-                TypeKind::Array { elemtype: a1 },
-                TypeKind::Array { elemtype: a2 },
-            ) = (&ctx.types[e_sub].kind, &ctx.types[e_sup].kind)
+            if let (TypeKind::Array { elemtype: a1 }, TypeKind::Array { elemtype: a2 }) =
+                (&ctx.types[e_sub].kind, &ctx.types[e_sup].kind)
             {
                 if ctx.types[*a1].tag.is_primitive() || ctx.types[*a2].tag.is_primitive() {
                     return same_erased_type(ctx, *a1, *a2);
@@ -233,7 +225,10 @@ fn is_erased_subtype(ctx: &CompilerContext<'_>, sub: TypeId, sup: TypeId) -> boo
                 }
             }
             match ct.supertype_field {
-                Some(next) if ctx.types[next].tag == TypeTag::Class && !same_erased_type(ctx, next, cur) => {
+                Some(next)
+                    if ctx.types[next].tag == TypeTag::Class
+                        && !same_erased_type(ctx, next, cur) =>
+                {
                     cur = canonical_erased_class(ctx, next);
                 }
                 _ => break,
@@ -375,10 +370,7 @@ fn erased_lub_from_closures(
         }
     }
     classes.extend(intfs);
-    classes
-        .first()
-        .copied()
-        .unwrap_or(ctx.symtab.object_type)
+    classes.first().copied().unwrap_or(ctx.symtab.object_type)
 }
 
 fn erased_lub_class(ctx: &CompilerContext<'_>, t1: TypeId, t2: TypeId) -> TypeId {
@@ -423,7 +415,10 @@ fn common_super_vtype(
         (
             VerificationType::Object(_) | VerificationType::Array(_, _),
             VerificationType::Object(_) | VerificationType::Array(_, _),
-        ) => match (decompose_array_vtype(ctx, v1), decompose_array_vtype(ctx, v2)) {
+        ) => match (
+            decompose_array_vtype(ctx, v1),
+            decompose_array_vtype(ctx, v2),
+        ) {
             (Some((d1, b1)), Some((d2, b2))) => {
                 if d1 == d2 {
                     if ctx.types[b1].tag.is_primitive() || ctx.types[b2].tag.is_primitive() {
@@ -533,9 +528,7 @@ impl StackMapTableFrame {
         let stack = &this_frame.stack;
         let offset_delta = (this_frame.pc - prev_pc - 1) as u16;
         if stack.len() == 1 {
-            if locals.len() == prev_locals.len()
-                && compare_locals(ctx, prev_locals, locals) == 0
-            {
+            if locals.len() == prev_locals.len() && compare_locals(ctx, prev_locals, locals) == 0 {
                 return Self::SameLocals1StackItem {
                     offset_delta,
                     stack: stack[0],
@@ -573,7 +566,7 @@ fn compare_locals(
     arr2: &[VerificationType],
 ) -> isize {
     let diff_length = arr1.len() as isize - arr2.len() as isize;
-    if diff_length > MAX_LOCAL_LENGTH_DIFF || diff_length < -MAX_LOCAL_LENGTH_DIFF {
+    if !(-MAX_LOCAL_LENGTH_DIFF..=MAX_LOCAL_LENGTH_DIFF).contains(&diff_length) {
         return isize::MAX;
     }
     let len = arr1.len().min(arr2.len());
@@ -776,12 +769,7 @@ impl State {
         }
     }
 
-    pub(crate) fn push(
-        &mut self,
-        ctx: &CompilerContext<'_>,
-        ty: TypeId,
-        max_stack: &mut usize,
-    ) {
+    pub(crate) fn push(&mut self, ctx: &CompilerContext<'_>, ty: TypeId, max_stack: &mut usize) {
         if ctx.types[ty].tag == TypeTag::Void {
             return;
         }
@@ -823,10 +811,8 @@ impl State {
     pub(crate) fn force_stack_top(&mut self, ctx: &CompilerContext<'_>, ty: TypeId) {
         let e = erasure(ctx, ty);
         match ctx.types[e].tag {
-            TypeTag::Class | TypeTag::Array => {
-                if self.stacksize >= 1 {
-                    self.stack[self.stacksize - 1] = Some(VerificationType::Object(e));
-                }
+            TypeTag::Class | TypeTag::Array if self.stacksize >= 1 => {
+                self.stack[self.stacksize - 1] = Some(VerificationType::Object(e));
             }
             _ => {}
         }
@@ -871,11 +857,44 @@ impl State {
 }
 
 /// Linked list of unresolved jump instructions sorted by decreasing `pc` (`Code.Chain`).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct Chain {
     pub(crate) pc: usize,
     pub(crate) state: State,
     pub(crate) next: Option<Box<Chain>>,
+}
+
+impl Clone for Chain {
+    fn clone(&self) -> Self {
+        let mut nodes = Vec::new();
+        let mut cur = self.next.as_deref();
+        while let Some(node) = cur {
+            nodes.push((node.pc, node.state.clone()));
+            cur = node.next.as_deref();
+        }
+        let mut tail: Option<Box<Self>> = None;
+        for (pc, state) in nodes.into_iter().rev() {
+            tail = Some(Box::new(Self {
+                pc,
+                state,
+                next: tail,
+            }));
+        }
+        Self {
+            pc: self.pc,
+            state: self.state.clone(),
+            next: tail,
+        }
+    }
+}
+
+impl Drop for Chain {
+    fn drop(&mut self) {
+        let mut cur = self.next.take();
+        while let Some(mut node) = cur {
+            cur = node.next.take();
+        }
+    }
 }
 
 impl Chain {
@@ -1358,7 +1377,9 @@ impl Code {
                     .lvar
                     .get(slot)
                     .and_then(|v| v.as_ref())
-                    .map_or(VerificationType::Object(ctx.symtab.object_type), |v| v.vtype);
+                    .map_or(VerificationType::Object(ctx.symtab.object_type), |v| {
+                        v.vtype
+                    });
                 self.state.push_vtype(vt, &mut self.max_stack);
             }
             IALOAD | BALOAD | CALOAD | SALOAD => {
@@ -1382,8 +1403,8 @@ impl Code {
                     .push_vtype(VerificationType::Double, &mut self.max_stack);
             }
             ISTORE_0 | ISTORE_1 | ISTORE_2 | ISTORE_3 | FSTORE_0 | FSTORE_1 | FSTORE_2
-            | FSTORE_3 | ASTORE_0 | ASTORE_1 | ASTORE_2 | ASTORE_3 | POP | LSHR | LSHL
-            | LUSHR | MONITORENTER | MONITOREXIT => {
+            | FSTORE_3 | ASTORE_0 | ASTORE_1 | ASTORE_2 | ASTORE_3 | POP | LSHR | LSHL | LUSHR
+            | MONITORENTER | MONITOREXIT => {
                 self.state.pop(1);
             }
             ARETURN | IRETURN | FRETURN => {
@@ -1648,7 +1669,9 @@ impl Code {
                     .lvar
                     .get(usize::from(od))
                     .and_then(|v| v.as_ref())
-                    .map_or(VerificationType::Object(ctx.symtab.object_type), |v| v.vtype);
+                    .map_or(VerificationType::Object(ctx.symtab.object_type), |v| {
+                        v.vtype
+                    });
                 self.state.push_vtype(vt, &mut self.max_stack);
             }
             LSTORE | DSTORE => self.state.pop(2),
@@ -1659,7 +1682,7 @@ impl Code {
     }
 
     pub(crate) fn emitop1w_iinc(&mut self, ctx: &CompilerContext<'_>, od1: u16, od2: i16) {
-        if od1 > 0xFF || od2 < -128 || od2 > 127 {
+        if od1 > 0xFF || !(-128..=127).contains(&od2) {
             self.emitop(ctx, WIDE);
             self.emitop(ctx, IINC);
             self.emit2(od1);
@@ -1675,13 +1698,7 @@ impl Code {
         self.emitop2_vtype(ctx, op, od, None);
     }
 
-    pub(crate) fn emitop2_type(
-        &mut self,
-        ctx: &CompilerContext<'_>,
-        op: u8,
-        od: u16,
-        ty: TypeId,
-    ) {
+    pub(crate) fn emitop2_type(&mut self, ctx: &CompilerContext<'_>, op: u8, od: u16, ty: TypeId) {
         let vt = VerificationType::from_type(ctx, erasure(ctx, ty));
         self.emitop2_vtype(ctx, op, od, Some(vt));
     }
@@ -1712,8 +1729,10 @@ impl Code {
         }
         self.emit2(od);
         let new_pc = (self.cp - 3) as u16;
-        self.state
-            .push_vtype(VerificationType::Uninitialized(e, new_pc), &mut self.max_stack);
+        self.state.push_vtype(
+            VerificationType::Uninitialized(e, new_pc),
+            &mut self.max_stack,
+        );
     }
 
     fn emitop2_vtype(
@@ -1757,8 +1776,10 @@ impl Code {
                     Some(VerificationType::Object(ty)) => ty,
                     _ => ctx.symtab.object_type,
                 };
-                self.state
-                    .push_vtype(VerificationType::Uninitialized(t, new_pc), &mut self.max_stack);
+                self.state.push_vtype(
+                    VerificationType::Uninitialized(t, new_pc),
+                    &mut self.max_stack,
+                );
             }
             SIPUSH => {
                 self.state
@@ -1951,8 +1972,7 @@ impl Code {
 
         let frame = StackMapFrame { pc, locals, stack };
         let prev = self.last_frame.as_ref().expect("last_frame initialized");
-        let compressed =
-            StackMapTableFrame::from_delta(ctx, &frame, prev.pc, &prev.locals);
+        let compressed = StackMapTableFrame::from_delta(ctx, &frame, prev.pc, &prev.locals);
         self.stack_map_table.push(compressed);
         self.frame_before_last = self.last_frame.replace(frame);
     }
@@ -2022,11 +2042,7 @@ impl Code {
     }
 
     /// Emit a branch with given opcode and return its chain (`Code.branch`).
-    pub(crate) fn branch(
-        &mut self,
-        ctx: &CompilerContext<'_>,
-        opcode: u8,
-    ) -> Option<Box<Chain>> {
+    pub(crate) fn branch(&mut self, ctx: &CompilerContext<'_>, opcode: u8) -> Option<Box<Chain>> {
         let mut result = None;
         if opcode == GOTO {
             result = self.pending_jumps.take();
@@ -2095,9 +2111,9 @@ impl Code {
                 changed = true;
                 if self.alive {
                     node.state.join(ctx, &new_state);
-                    new_state = node.state;
+                    std::mem::swap(&mut new_state, &mut node.state);
                 } else {
-                    new_state = node.state;
+                    std::mem::swap(&mut new_state, &mut node.state);
                     self.alive = true;
                 }
             }
@@ -2124,24 +2140,37 @@ impl Code {
 
     /// Merge two jump chains sorted by decreasing `pc` (`Code.mergeChains`).
     pub(crate) fn merge_chains(
-        chain1: Option<Box<Chain>>,
-        chain2: Option<Box<Chain>>,
+        mut chain1: Option<Box<Chain>>,
+        mut chain2: Option<Box<Chain>>,
     ) -> Option<Box<Chain>> {
-        match (chain1, chain2) {
-            (c1, None) => c1,
-            (None, c2) => c2,
-            (Some(mut c1), Some(mut c2)) => {
-                if c1.pc < c2.pc {
-                    let next = Self::merge_chains(Some(c1), c2.next.take());
-                    c2.next = next;
-                    Some(c2)
-                } else {
-                    let next = Self::merge_chains(c1.next.take(), Some(c2));
-                    c1.next = next;
-                    Some(c1)
+        let mut head: Option<Box<Chain>> = None;
+        let mut tail = &mut head;
+        loop {
+            match (chain1, chain2) {
+                (c1, None) => {
+                    *tail = c1;
+                    break;
+                }
+                (None, c2) => {
+                    *tail = c2;
+                    break;
+                }
+                (Some(mut c1), Some(mut c2)) => {
+                    if c1.pc < c2.pc {
+                        chain2 = c2.next.take();
+                        chain1 = Some(c1);
+                        let slot = tail.insert(c2);
+                        tail = &mut slot.next;
+                    } else {
+                        chain1 = c1.next.take();
+                        chain2 = Some(c2);
+                        let slot = tail.insert(c1);
+                        tail = &mut slot.next;
+                    }
                 }
             }
         }
+        head
     }
 
     // -----------------------------------------------------------------------
@@ -2196,7 +2225,11 @@ impl Code {
 
     pub(crate) fn add_line_number(&mut self, start_pc: u16, line_number: u16) {
         if self.line_debug_info {
-            if self.line_info.last().is_some_and(|e| e.start_pc == start_pc) {
+            if self
+                .line_info
+                .last()
+                .is_some_and(|e| e.start_pc == start_pc)
+            {
                 self.line_info.pop();
             }
             if self
@@ -2274,13 +2307,10 @@ impl Code {
     }
 
     fn adjust_alive_ranges(&mut self, old_cp: u16, delta: i32) {
-        for slot in &mut self.lvar {
-            if let Some(lv) = slot {
-                for r in &mut lv.alive_ranges {
-                    if r.closed() && u32::from(r.start_pc) + u32::from(r.length) >= u32::from(old_cp)
-                    {
-                        r.length = (i32::from(r.length) + delta).max(0) as u16;
-                    }
+        for lv in self.lvar.iter_mut().flatten() {
+            for r in &mut lv.alive_ranges {
+                if r.closed() && u32::from(r.start_pc) + u32::from(r.length) >= u32::from(old_cp) {
+                    r.length = (i32::from(r.length) + delta).max(0) as u16;
                 }
             }
         }
@@ -2437,11 +2467,9 @@ impl Code {
                 if filled.position.type_index >= 0 {
                     let catch_type = filled.position.type_index as u16;
                     let start_pos = filled.position.offset;
-                    if let Some(idx) = self
-                        .catch_info
-                        .iter()
-                        .position(|c| c.catch_type == catch_type && i32::from(c.start_pc) == start_pos)
-                    {
+                    if let Some(idx) = self.catch_info.iter().position(|c| {
+                        c.catch_type == catch_type && i32::from(c.start_pc) == start_pos
+                    }) {
                         filled.position.exception_index = idx as i32;
                         self.code_type_annotations.push(filled);
                     }

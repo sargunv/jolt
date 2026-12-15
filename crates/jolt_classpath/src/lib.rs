@@ -79,6 +79,8 @@ fn indexed<'a>(index: &'a OnceLock<Archive>, path: &Path, jmod: bool) -> Result<
     Ok(index.get_or_init(|| archive))
 }
 
+type RawClassEntry = (Vec<u8>, Option<String>, bool);
+
 impl Location {
     fn archive(path: PathBuf, jmod: bool) -> Self {
         Self::Archive {
@@ -163,7 +165,7 @@ impl Location {
         }
     }
 
-    fn read_raw(&self, name: &str) -> Result<Option<(Vec<u8>, Option<String>, bool)>> {
+    fn read_raw(&self, name: &str) -> Result<Option<RawClassEntry>> {
         match self {
             Self::Image(image) => Ok(lock(image)?.read_raw_class(name)?.map(|(bytes, module)| {
                 let proprietary = module == UNSUPPORTED_MODULE;
@@ -673,7 +675,7 @@ impl Loader {
     }
 }
 
-fn find_raw(locations: &[Location], name: &str) -> Result<Option<(Vec<u8>, Option<String>, bool)>> {
+fn find_raw(locations: &[Location], name: &str) -> Result<Option<RawClassEntry>> {
     for location in locations {
         if let Some(raw) = location.read_raw(name)? {
             return Ok(Some(raw));

@@ -25,9 +25,9 @@ use crate::jvm::class_file::{
     CONSTANT_CLASS, CONSTANT_DOUBLE, CONSTANT_DYNAMIC, CONSTANT_FIELDREF, CONSTANT_FLOAT,
     CONSTANT_INTEGER, CONSTANT_INTERFACEMETHODREF, CONSTANT_INVOKEDYNAMIC, CONSTANT_LONG,
     CONSTANT_METHODHANDLE, CONSTANT_METHODREF, CONSTANT_METHODTYPE, CONSTANT_MODULE,
-    CONSTANT_NAMEANDTYPE, CONSTANT_PACKAGE, CONSTANT_STRING, CONSTANT_UTF8, MAX_POOL,
-    REF_GETFIELD, REF_GETSTATIC, REF_INVOKEINTERFACE, REF_INVOKESTATIC, REF_INVOKEVIRTUAL,
-    REF_NEWINVOKESPECIAL, REF_PUTFIELD, REF_PUTSTATIC,
+    CONSTANT_NAMEANDTYPE, CONSTANT_PACKAGE, CONSTANT_STRING, CONSTANT_UTF8, MAX_POOL, REF_GETFIELD,
+    REF_GETSTATIC, REF_INVOKEINTERFACE, REF_INVOKESTATIC, REF_INVOKEVIRTUAL, REF_NEWINVOKESPECIAL,
+    REF_PUTFIELD, REF_PUTSTATIC,
 };
 use crate::util::NameId;
 use crate::util::convert::{internalize, string_to_mutf8, utf16_to_mutf8};
@@ -525,9 +525,12 @@ impl PoolWriter {
     /// Put a `LoadableConstant` into the constant pool (`PoolWriter.putConstant(LoadableConstant)`).
     pub(crate) fn put_loadable(&mut self, ctx: &CompilerContext<'_>, c: &LoadableConstant) -> u16 {
         match c {
-            LoadableConstant::Int(v) => {
-                self.write_if_needed(ctx, PoolKey::Integer(*v), PendingPoolItem::Integer(*v), false)
-            }
+            LoadableConstant::Int(v) => self.write_if_needed(
+                ctx,
+                PoolKey::Integer(*v),
+                PendingPoolItem::Integer(*v),
+                false,
+            ),
             LoadableConstant::Float(v) => self.write_if_needed(
                 ctx,
                 PoolKey::Float(v.to_bits()),
@@ -618,8 +621,14 @@ impl PoolWriter {
         let mut inners = Vec::new();
         let desc = symbol_descriptor(ctx, sym, &mut inners);
         let meta = match &ctx.syms[sym].detail {
-            SymKind::Method(m) => m.dynamic.as_ref().expect("DynamicMethodSymbol missing dynamic meta"),
-            SymKind::Var(v) => v.dynamic.as_ref().expect("DynamicVarSymbol missing dynamic meta"),
+            SymKind::Method(m) => m
+                .dynamic
+                .as_ref()
+                .expect("DynamicMethodSymbol missing dynamic meta"),
+            SymKind::Var(v) => v
+                .dynamic
+                .as_ref()
+                .expect("DynamicVarSymbol missing dynamic meta"),
             _ => panic!("put_dynamic called on non-dynamic symbol {sym:?}"),
         };
         let static_args: Vec<LoadableConstant> = meta
@@ -665,7 +674,12 @@ impl PoolWriter {
     /// Put a `CONSTANT_Module` entry (`PoolWriter.putModule`).
     pub(crate) fn put_module(&mut self, ctx: &CompilerContext<'_>, msym: SymId) -> u16 {
         let name = ctx.syms[msym].name;
-        self.write_if_needed(ctx, PoolKey::Module(name), PendingPoolItem::Module(name), false)
+        self.write_if_needed(
+            ctx,
+            PoolKey::Module(name),
+            PendingPoolItem::Module(name),
+            false,
+        )
     }
 
     /// Put a `CONSTANT_Package` entry (`PoolWriter.putPackage`).
@@ -1077,9 +1091,12 @@ fn is_anonymous_interface_member(ctx: &CompilerContext<'_>, sym: SymId) -> bool 
     let in_object = if let SymKind::Class(c) = &ctx.syms[obj_sym].detail
         && let Some(scope) = c.members_field
     {
-        ctx.scopes.get_symbols_by_name(scope, name).iter().any(|&m| {
-            ctx.syms[m].kind == Kind::Mth && symbol_descriptor(ctx, m, &mut Vec::new()) == desc
-        })
+        ctx.scopes
+            .get_symbols_by_name(scope, name)
+            .iter()
+            .any(|&m| {
+                ctx.syms[m].kind == Kind::Mth && symbol_descriptor(ctx, m, &mut Vec::new()) == desc
+            })
     } else {
         false
     };
@@ -1171,7 +1188,11 @@ pub(crate) fn erasure(ctx: &CompilerContext<'_>, ty: TypeId) -> TypeId {
             Some(b) => erasure(ctx, *b),
             None => ctx.symtab.object_type,
         },
-        TypeKind::Wildcard { ty: inner, kind, bound } => match kind {
+        TypeKind::Wildcard {
+            ty: inner,
+            kind,
+            bound,
+        } => match kind {
             BoundKind::Extends => erasure(ctx, *inner),
             BoundKind::Super | BoundKind::Unbound => match bound {
                 Some(b) => erasure(ctx, *b),
@@ -1184,9 +1205,10 @@ pub(crate) fn erasure(ctx: &CompilerContext<'_>, ty: TypeId) -> TypeId {
             None => erasure(ctx, u.qtype),
         },
         TypeKind::Array { .. } | TypeKind::Method(_) => ty,
-        TypeKind::Error { .. } | TypeKind::Deferred { .. } | TypeKind::Package | TypeKind::Module => {
-            ctx.symtab.object_type
-        }
+        TypeKind::Error { .. }
+        | TypeKind::Deferred { .. }
+        | TypeKind::Package
+        | TypeKind::Module => ctx.symtab.object_type,
     }
 }
 
@@ -1323,7 +1345,10 @@ pub(crate) fn has_generic_signature(ctx: &CompilerContext<'_>, ty: TypeId) -> bo
         TypeKind::Method(mt) => {
             mt.argtypes.iter().any(|&a| has_generic_signature(ctx, a))
                 || has_generic_signature(ctx, mt.restype)
-                || mt.thrown.iter().any(|&t| ctx.types[t].tag == TypeTag::TypeVar)
+                || mt
+                    .thrown
+                    .iter()
+                    .any(|&t| ctx.types[t].tag == TypeTag::TypeVar)
         }
         _ => false,
     }
@@ -1391,7 +1416,11 @@ fn assemble_sig(
                 }
                 out.push(')');
                 assemble_sig(ctx, mt.restype, out, inner_refs);
-                if mt.thrown.iter().any(|&t| ctx.types[t].tag == TypeTag::TypeVar) {
+                if mt
+                    .thrown
+                    .iter()
+                    .any(|&t| ctx.types[t].tag == TypeTag::TypeVar)
+                {
                     for &th in &mt.thrown {
                         out.push('^');
                         assemble_sig(ctx, th, out, inner_refs);
@@ -1400,7 +1429,10 @@ fn assemble_sig(
             }
         }
         TypeTag::Wildcard => {
-            if let TypeKind::Wildcard { ty: inner, kind, .. } = ctx.types[ty].kind {
+            if let TypeKind::Wildcard {
+                ty: inner, kind, ..
+            } = ctx.types[ty].kind
+            {
                 match kind {
                     BoundKind::Super => {
                         out.push('-');
@@ -1453,7 +1485,9 @@ fn assemble_class_sig(
     let outer = ct.outer_field;
     let outer_has_params = ctx.types[outer].tag == TypeTag::Class && has_all_params(ctx, outer);
     if outer_has_params {
-        let is_local_or_anon = ctx.syms[csym].owner.is_some_and(|o| ctx.syms[o].kind == Kind::Mth)
+        let is_local_or_anon = ctx.syms[csym]
+            .owner
+            .is_some_and(|o| ctx.syms[o].kind == Kind::Mth)
             || ctx.syms[csym].name == ctx.names.empty;
         if is_local_or_anon {
             let e_outer = erasure(ctx, outer);
@@ -1462,7 +1496,10 @@ fn assemble_class_sig(
             let flat = ctx.names.as_str(class_flat_name(ctx, csym));
             if let Some(encl) = ctx.syms[csym].owner.and_then(|o| encl_class(ctx, o)) {
                 let encl_flat = ctx.names.as_str(class_flat_name(ctx, encl));
-                if let Some(rest) = flat.strip_prefix(encl_flat).and_then(|r| r.strip_prefix('$')) {
+                if let Some(rest) = flat
+                    .strip_prefix(encl_flat)
+                    .and_then(|r| r.strip_prefix('$'))
+                {
                     out.push_str(rest);
                 } else {
                     out.push_str(ctx.names.as_str(ctx.syms[csym].name));
@@ -1541,9 +1578,7 @@ fn tvar_bounds(ctx: &CompilerContext<'_>, tv: TypeId) -> Vec<TypeId> {
         let erased_is_interface = ctx.types[erased]
             .tsym
             .is_some_and(|s| ctx.syms[s].is_interface());
-        if !erased_is_interface
-            && let Some(sup) = ct.supertype_field
-        {
+        if !erased_is_interface && let Some(sup) = ct.supertype_field {
             res.push(sup);
         }
         if let Some(ref ifaces) = ct.interfaces_field {

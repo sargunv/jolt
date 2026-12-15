@@ -10,7 +10,10 @@
  */
 // Rust port of OpenJDK javac 25.0.3 com.sun.tools.javac.code.
 
-#![expect(unused_imports, reason = "re-exports used across compiler passes as they are ported")]
+#![expect(
+    unused_imports,
+    reason = "re-exports used across compiler passes as they are ported"
+)]
 
 pub(crate) mod attribute;
 pub(crate) mod flags;

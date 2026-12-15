@@ -6,9 +6,9 @@ Fast, opinionated Java formatter and experimental Java 25 compiler.
 
 - `crates/` contains the Rust workspace. The `jolt_cli` binary and
   `jolt_fmt_dprint` plugin format through `jolt_formatter` and `jolt_config`.
-  The CLI also calls `jolt_compiler`, which shares `jolt_java_syntax` with the
-  formatter, reads classes through `jolt_classpath`, and writes JVM bytecode
-  through `jolt_classfile`.
+  The CLI also calls `jolt_compiler` (a 1:1 Rust port of OpenJDK 25 `javac`),
+  which shares `jolt_java_syntax` with the formatter, reads classes through
+  `jolt_classpath`, and emits JVM bytecode directly via its `jvm/` backend.
 - `docs/internals/compiler.md` describes the compiler and its scope.
   `tools/compiler/README.md` covers the javac oracle, sweep and benchmarks.
 - `tools/`: corpus import (`import/import.py`), the baseline outputs

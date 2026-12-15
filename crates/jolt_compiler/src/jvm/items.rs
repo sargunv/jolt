@@ -110,12 +110,18 @@ impl CondItem {
             code.emitop0(ctx, ICONST_0);
         }
         code.resolve_here(true_chain);
-        Item::Stack { typecode: BYTE_CODE }
+        Item::Stack {
+            typecode: BYTE_CODE,
+        }
     }
 }
 
 /// Addressable JVM bytecode value (`com.sun.tools.javac.jvm.Items.Item`).
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::enum_variant_names,
+    reason = "matches javac Items.SelfItem; Self is a Rust keyword"
+)]
 pub(crate) enum Item {
     Void,
     Stack {
@@ -230,11 +236,7 @@ impl Item {
         }
     }
 
-    pub(crate) fn make_member(
-        ctx: &CompilerContext<'_>,
-        member: SymId,
-        nonvirtual: bool,
-    ) -> Self {
+    pub(crate) fn make_member(ctx: &CompilerContext<'_>, member: SymId, nonvirtual: bool) -> Self {
         let ty = erasure(ctx, ctx.syms[member].ty);
         Self::Member {
             typecode: Code::typecode(ctx, ty),
@@ -243,11 +245,7 @@ impl Item {
         }
     }
 
-    pub(crate) fn make_immediate(
-        ctx: &CompilerContext<'_>,
-        ty: TypeId,
-        value: ConstValue,
-    ) -> Self {
+    pub(crate) fn make_immediate(ctx: &CompilerContext<'_>, ty: TypeId, value: ConstValue) -> Self {
         Self::Immediate {
             typecode: Code::typecode(ctx, ty),
             value,
@@ -410,12 +408,7 @@ impl Item {
     }
 
     /// Generate code to store top of stack into this item (`Item.store`).
-    pub(crate) fn store(
-        &self,
-        ctx: &CompilerContext<'_>,
-        code: &mut Code,
-        pool: &mut PoolWriter,
-    ) {
+    pub(crate) fn store(&self, ctx: &CompilerContext<'_>, code: &mut Code, pool: &mut PoolWriter) {
         match self {
             Self::Indexed { typecode } => {
                 code.emitop0(ctx, IASTORE + *typecode);
@@ -488,7 +481,14 @@ impl Item {
     ) {
         match self {
             Self::Stack { typecode } => {
-                code.emitop0(ctx, if Code::width_of_code(*typecode) == 2 { DUP2 } else { DUP });
+                code.emitop0(
+                    ctx,
+                    if Code::width_of_code(*typecode) == 2 {
+                        DUP2
+                    } else {
+                        DUP
+                    },
+                );
             }
             Self::Indexed { .. } => {
                 code.emitop0(ctx, DUP2);
@@ -505,15 +505,17 @@ impl Item {
     }
 
     /// Drop/discard this item (`Item.drop`).
-    pub(crate) fn drop(
-        self,
-        ctx: &CompilerContext<'_>,
-        code: &mut Code,
-        pool: &mut PoolWriter,
-    ) {
+    pub(crate) fn drop(self, ctx: &CompilerContext<'_>, code: &mut Code, pool: &mut PoolWriter) {
         match self {
             Self::Stack { typecode } => {
-                code.emitop0(ctx, if Code::width_of_code(typecode) == 2 { POP2 } else { POP });
+                code.emitop0(
+                    ctx,
+                    if Code::width_of_code(typecode) == 2 {
+                        POP2
+                    } else {
+                        POP
+                    },
+                );
             }
             Self::Indexed { .. } => {
                 code.emitop0(ctx, POP2);
@@ -582,8 +584,12 @@ impl Item {
                         .load(ctx, code, pool);
                     code.emitop0(ctx, IADD);
                 } else {
-                    Self::make_immediate(ctx, ctx.symtab.int_type, ConstValue::Int(x.wrapping_neg()))
-                        .load(ctx, code, pool);
+                    Self::make_immediate(
+                        ctx,
+                        ctx.symtab.int_type,
+                        ConstValue::Int(x.wrapping_neg()),
+                    )
+                    .load(ctx, code, pool);
                     code.emitop0(ctx, ISUB);
                 }
                 Self::make_stack_code(INT_CODE).coerce_code(ctx, code, pool, typecode);
@@ -640,7 +646,10 @@ impl Item {
         if let Self::Immediate { ref value, .. } = self {
             let num = numeric_convert(value, targetcode);
             if let Some(converted) = num {
-                if targetcode == INT_CODE && Code::truncate(typecode) == INT_CODE && typecode != CHAR_CODE {
+                if targetcode == INT_CODE
+                    && Code::truncate(typecode) == INT_CODE
+                    && typecode != CHAR_CODE
+                {
                     return self;
                 }
                 return Self::Immediate {
@@ -660,7 +669,7 @@ impl Item {
             };
             code.emitop0(ctx, I2L + typecode1 * 3 + offset);
         }
-        if targetcode != targetcode1 && targetcode >= BYTE_CODE && targetcode <= SHORT_CODE {
+        if targetcode != targetcode1 && (BYTE_CODE..=SHORT_CODE).contains(&targetcode) {
             code.emitop0(ctx, INT2BYTE + targetcode - BYTE_CODE);
         }
         Self::make_stack_code(targetcode)

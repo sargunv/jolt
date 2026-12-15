@@ -10,7 +10,10 @@
  */
 // Rust port of OpenJDK javac 25.0.3 code/Scope.java.
 
-#![expect(dead_code, reason = "complete 1:1 javac Scope.java arena representation")]
+#![expect(
+    dead_code,
+    reason = "complete 1:1 javac Scope.java arena representation"
+)]
 
 use std::fmt;
 use std::ops::{Index, IndexMut};
@@ -48,9 +51,7 @@ pub(crate) enum ScopeKind {
         by_name: hashbrown::HashMap<NameId, Vec<usize>>,
     },
     /// `NamedImportScope` / `StarImportScope` / `CompoundScope`: delegates to sub-scopes.
-    Compound {
-        sub_scopes: Vec<ScopeId>,
-    },
+    Compound { sub_scopes: Vec<ScopeId> },
     /// `ErrorScope`: always returns an error symbol.
     Error,
 }
@@ -197,9 +198,7 @@ impl ScopeArena {
                     .iter()
                     .enumerate()
                     .filter(|(idx, (name, _))| {
-                        by_name
-                            .get(name)
-                            .is_some_and(|list| list.contains(idx))
+                        by_name.get(name).is_some_and(|list| list.contains(idx))
                     })
                     .map(|(_, &(_, sym))| sym)
                     .collect()

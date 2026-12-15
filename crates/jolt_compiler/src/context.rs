@@ -10,18 +10,19 @@
  */
 // Central arena-backed compiler context (1:1 replacement for javac util/Context.java).
 
-use std::collections::VecDeque;
 use hashbrown::{HashMap, HashSet};
 use jolt_classpath::ClassPath;
+use std::collections::VecDeque;
 
 use crate::ClassFile;
-use crate::code::{ScopeArena, SymArena, SymId, Symtab, TypeArena};
+use crate::code::{ScopeArena, SymArena, SymId, Symtab, TypeArena, TypeId};
 use crate::comp::env::{EnvArena, EnvId, Todo};
+use crate::comp::resolve::MethodResolutionPhase;
+use crate::jvm::codegen::GeneratedClass;
 use crate::tree::{TreeArena, TreeId, TreeMaker};
 use crate::util::{Log, NameId, Names};
 
 /// Owns all compiler arenas, tables, and phase state for a single compilation.
-#[expect(dead_code, reason = "pass state fields populated across comp/ phases")]
 pub(crate) struct CompilerContext<'cp> {
     pub(crate) names: Names,
     pub(crate) trees: TreeArena,
@@ -56,8 +57,20 @@ pub(crate) struct CompilerContext<'cp> {
     pub(crate) local_class_counts: HashMap<(SymId, NameId), u32>,
     /// Active compilation module (`Modules.defaultModule` / named module).
     pub(crate) current_module: SymId,
+    /// Generated constant pools and method bytecode awaiting `ClassWriter` serialization.
+    pub(crate) generated_classes: HashMap<SymId, GeneratedClass>,
     /// Compiled class files produced by `ClassWriter`.
     pub(crate) outputs: Vec<ClassFile>,
+    /// Maps speculatively cloned `TreeId`s back to their canonical source `TreeId`.
+    pub(crate) cloned_from: HashMap<TreeId, TreeId>,
+    /// Memoized winning overload `(sym, site, phase)` per canonical `Apply` `TreeId`
+    /// (`ArgumentAttr` speculative cache, avoiding exponential re-attribution of nested calls).
+    pub(crate) overload_cache: HashMap<TreeId, (SymId, TypeId, MethodResolutionPhase)>,
+    /// Memoized `is_poly_apply_speculative` predicate per canonical `Apply` `TreeId`.
+    pub(crate) poly_apply_cache: HashMap<TreeId, bool>,
+    /// Memoized standalone speculative type (`pt = no_type`) per canonical `Apply` `TreeId`
+    /// (`ArgumentAttr.argumentTypeCache` for nested generic invocations).
+    pub(crate) speculative_apply_cache: HashMap<TreeId, Option<TypeId>>,
 }
 
 impl<'cp> CompilerContext<'cp> {
@@ -91,8 +104,18 @@ impl<'cp> CompilerContext<'cp> {
             attributed_classes: HashSet::new(),
             local_class_counts: HashMap::new(),
             current_module,
+            generated_classes: HashMap::new(),
             outputs: Vec::new(),
+            cloned_from: HashMap::new(),
+            overload_cache: HashMap::new(),
+            poly_apply_cache: HashMap::new(),
+            speculative_apply_cache: HashMap::new(),
         }
+    }
+
+    /// Return the canonical (pre-clone) `TreeId` for `id`.
+    pub(crate) fn canonical_tree(&self, id: TreeId) -> TreeId {
+        self.cloned_from.get(&id).copied().unwrap_or(id)
     }
 
     /// Complete a symbol lazily (`Symbol.complete()`).

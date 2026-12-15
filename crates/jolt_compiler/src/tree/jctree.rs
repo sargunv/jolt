@@ -10,7 +10,10 @@
  */
 // Rust port of OpenJDK javac 25.0.3 tree/JCTree.java.
 
-#![expect(dead_code, reason = "complete 1:1 javac JCTree.java arena representation")]
+#![expect(
+    dead_code,
+    reason = "complete 1:1 javac JCTree.java arena representation"
+)]
 
 use std::fmt;
 use std::ops::{Index, IndexMut};
@@ -18,7 +21,7 @@ use std::ops::{Index, IndexMut};
 use hashbrown::{HashMap, HashSet};
 
 use crate::code::{BoundKind, ConstValue, ScopeId, SymId, TypeId, TypeTag};
-use crate::util::{NameId, NOPOS, Pos};
+use crate::util::{NOPOS, NameId, Pos};
 
 /// Handle into `TreeArena` (1:1 with a `com.sun.tools.javac.tree.JCTree` reference).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
@@ -71,6 +74,10 @@ pub(crate) enum BinaryOp {
 
 /// Compound assignment operator tags (`JCTree.Tag` `*_ASG` subset).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[expect(
+    clippy::enum_variant_names,
+    reason = "matches javac JCTree.Tag *_ASG variant names"
+)]
 pub(crate) enum AssignOp {
     BitOrAsg,
     BitXorAsg,
@@ -236,15 +243,9 @@ pub(crate) enum TreeKind {
         endpos: Pos,
     },
     /// `JCDoWhileLoop`
-    DoWhileLoop {
-        body: TreeId,
-        cond: TreeId,
-    },
+    DoWhileLoop { body: TreeId, cond: TreeId },
     /// `JCWhileLoop`
-    WhileLoop {
-        cond: TreeId,
-        body: TreeId,
-    },
+    WhileLoop { cond: TreeId, body: TreeId },
     /// `JCForLoop`
     ForLoop {
         init: Vec<TreeId>,
@@ -259,10 +260,7 @@ pub(crate) enum TreeKind {
         body: TreeId,
     },
     /// `JCLabeledStatement`
-    LabeledStatement {
-        label: NameId,
-        body: TreeId,
-    },
+    LabeledStatement { label: NameId, body: TreeId },
     /// `JCSwitch`
     Switch {
         selector: TreeId,
@@ -289,18 +287,11 @@ pub(crate) enum TreeKind {
     /// `JCDefaultCaseLabel`
     DefaultCaseLabel,
     /// `JCConstantCaseLabel`
-    ConstantCaseLabel {
-        expr: TreeId,
-    },
+    ConstantCaseLabel { expr: TreeId },
     /// `JCPatternCaseLabel`
-    PatternCaseLabel {
-        pat: TreeId,
-    },
+    PatternCaseLabel { pat: TreeId },
     /// `JCSynchronized`
-    Synchronized {
-        lock: TreeId,
-        body: TreeId,
-    },
+    Synchronized { lock: TreeId, body: TreeId },
     /// `JCTry`
     Try {
         resources: Vec<TreeId>,
@@ -310,10 +301,7 @@ pub(crate) enum TreeKind {
         finally_can_complete_normally: bool,
     },
     /// `JCCatch`
-    Catch {
-        param: TreeId,
-        body: TreeId,
-    },
+    Catch { param: TreeId, body: TreeId },
     /// `JCConditional`
     Conditional {
         cond: TreeId,
@@ -328,9 +316,7 @@ pub(crate) enum TreeKind {
         elsepart: Option<TreeId>,
     },
     /// `JCExpressionStatement`
-    Exec {
-        expr: TreeId,
-    },
+    Exec { expr: TreeId },
     /// `JCBreak`
     Break {
         label: Option<NameId>,
@@ -347,13 +333,9 @@ pub(crate) enum TreeKind {
         target: Option<TreeId>,
     },
     /// `JCReturn`
-    Return {
-        expr: Option<TreeId>,
-    },
+    Return { expr: Option<TreeId> },
     /// `JCThrow`
-    Throw {
-        expr: TreeId,
-    },
+    Throw { expr: TreeId },
     /// `JCAssert`
     Assert {
         cond: TreeId,
@@ -397,14 +379,9 @@ pub(crate) enum TreeKind {
         poly_kind: PolyKind,
     },
     /// `JCParens`
-    Parens {
-        expr: TreeId,
-    },
+    Parens { expr: TreeId },
     /// `JCAssign`
-    Assign {
-        lhs: TreeId,
-        rhs: TreeId,
-    },
+    Assign { lhs: TreeId, rhs: TreeId },
     /// `JCAssignOp`
     AssignOp {
         op: AssignOp,
@@ -426,21 +403,13 @@ pub(crate) enum TreeKind {
         operator: Option<SymId>,
     },
     /// `JCTypeCast`
-    TypeCast {
-        clazz: TreeId,
-        expr: TreeId,
-    },
+    TypeCast { clazz: TreeId, expr: TreeId },
     /// `JCInstanceOf`
-    InstanceOf {
-        expr: TreeId,
-        pattern: TreeId,
-    },
+    InstanceOf { expr: TreeId, pattern: TreeId },
     /// `JCAnyPattern` (`_`)
     AnyPattern,
     /// `JCBindingPattern`
-    BindingPattern {
-        var: TreeId,
-    },
+    BindingPattern { var: TreeId },
     /// `JCRecordPattern`
     RecordPattern {
         deconstructor: TreeId,
@@ -449,10 +418,7 @@ pub(crate) enum TreeKind {
         full_component_types: Vec<TypeId>,
     },
     /// `JCArrayAccess`
-    Indexed {
-        indexed: TreeId,
-        index: TreeId,
-    },
+    Indexed { indexed: TreeId, index: TreeId },
     /// `JCFieldAccess`
     Select {
         selected: TreeId,
@@ -474,36 +440,25 @@ pub(crate) enum TreeKind {
         poly_kind: PolyKind,
     },
     /// `JCIdent`
-    Ident {
-        name: NameId,
-        sym: Option<SymId>,
-    },
+    Ident { name: NameId, sym: Option<SymId> },
     /// `JCLiteral`
     Literal {
         typetag: TypeTag,
         value: Option<ConstValue>,
     },
     /// `JCPrimitiveTypeTree`
-    TypeIdent {
-        typetag: TypeTag,
-    },
+    TypeIdent { typetag: TypeTag },
     /// `JCArrayTypeTree`
-    TypeArray {
-        elemtype: TreeId,
-    },
+    TypeArray { elemtype: TreeId },
     /// `JCTypeApply`
     TypeApply {
         clazz: TreeId,
         arguments: Vec<TreeId>,
     },
     /// `JCTypeUnion`
-    TypeUnion {
-        alternatives: Vec<TreeId>,
-    },
+    TypeUnion { alternatives: Vec<TreeId> },
     /// `JCTypeIntersection`
-    TypeIntersection {
-        bounds: Vec<TreeId>,
-    },
+    TypeIntersection { bounds: Vec<TreeId> },
     /// `JCTypeParameter`
     TypeParameter {
         name: NameId,
@@ -556,18 +511,11 @@ pub(crate) enum TreeKind {
         module_name: TreeId,
     },
     /// `JCUses`
-    Uses {
-        qualid: TreeId,
-    },
+    Uses { qualid: TreeId },
     /// `LetExpr` (synthetic expression with statement prologue, used by `Lower`/`TransPatterns`)
-    LetExpr {
-        defs: Vec<TreeId>,
-        expr: TreeId,
-    },
+    LetExpr { defs: Vec<TreeId>, expr: TreeId },
     /// `JCErroneous`
-    Erroneous {
-        errs: Vec<TreeId>,
-    },
+    Erroneous { errs: Vec<TreeId> },
 }
 
 /// `JCPolyExpression.PolyKind`.

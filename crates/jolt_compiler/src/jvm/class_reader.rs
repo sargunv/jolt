@@ -73,7 +73,10 @@ pub(crate) fn complete_symbol(ctx: &mut CompilerContext<'_>, sym: SymId) {
 /// Returns `None` without panicking if the class does not exist on the classpath.
 /// Mirrors `ClassFinder.loadClass`.
 #[allow(dead_code, reason = "used by tests and compiler entry points")]
-pub(crate) fn load_class_by_flatname(ctx: &mut CompilerContext<'_>, flatname: &str) -> Option<SymId> {
+pub(crate) fn load_class_by_flatname(
+    ctx: &mut CompilerContext<'_>,
+    flatname: &str,
+) -> Option<SymId> {
     let flat_id = ctx.names.from_str(flatname);
     let pkg_id = ctx.names.package_part(flat_id);
     let pkg_slash = convert::internalize(ctx.names.as_str(pkg_id));
@@ -94,18 +97,22 @@ pub(crate) fn load_class_by_flatname(ctx: &mut CompilerContext<'_>, flatname: &s
     //    never arbitrary subpackages like `java.util.logging` or `java.sql`).
     // 3. Otherwise default to `unnamed_module`.
     let visible_owner_mod = match &ctx.syms[ctx.current_module].detail {
-        SymKind::Module(m) => m.visible_packages.get(&pkg_id).and_then(|&psym| {
-            match &ctx.syms[psym].detail {
-                SymKind::Package(p) => p.modle,
-                _ => None,
-            }
-        }),
+        SymKind::Module(m) => {
+            m.visible_packages
+                .get(&pkg_id)
+                .and_then(|&psym| match &ctx.syms[psym].detail {
+                    SymKind::Package(p) => p.modle,
+                    _ => None,
+                })
+        }
         _ => None,
     };
     let in_java_base_exports = match &ctx.syms[ctx.symtab.java_base].detail {
         SymKind::Module(m) => {
             if m.exports.is_empty() {
-                ctx.symtab.packages.contains_key(&(ctx.symtab.java_base, pkg_id))
+                ctx.symtab
+                    .packages
+                    .contains_key(&(ctx.symtab.java_base, pkg_id))
             } else {
                 m.exports.iter().any(|exp| {
                     matches!(&ctx.syms[exp.package].detail, SymKind::Package(p) if p.fullname == pkg_id)
@@ -114,7 +121,7 @@ pub(crate) fn load_class_by_flatname(ctx: &mut CompilerContext<'_>, flatname: &s
         }
         _ => false,
     };
-    let msym = visible_owner_mod.unwrap_or_else(|| {
+    let msym = visible_owner_mod.unwrap_or({
         if in_java_base_exports {
             ctx.symtab.java_base
         } else {
@@ -129,7 +136,11 @@ pub(crate) fn load_class_by_flatname(ctx: &mut CompilerContext<'_>, flatname: &s
         .classes
         .get(&(msym, flat_id))
         .or_else(|| ctx.symtab.classes.get(&(ctx.symtab.java_base, flat_id)))
-        .or_else(|| ctx.symtab.classes.get(&(ctx.symtab.unnamed_module, flat_id)))
+        .or_else(|| {
+            ctx.symtab
+                .classes
+                .get(&(ctx.symtab.unnamed_module, flat_id))
+        })
         .copied();
 
     if let Some(csym) = existing {
@@ -521,7 +532,10 @@ impl<'a> ByteReader<'a> {
     }
 }
 
-#[expect(dead_code, reason = "complete JVMS 25 constant pool tag representation")]
+#[expect(
+    dead_code,
+    reason = "complete JVMS 25 constant pool tag representation"
+)]
 #[derive(Debug, Clone, Copy)]
 enum PoolEntry {
     Empty,
@@ -767,8 +781,8 @@ impl<'a> ConstPool<'a> {
 
 fn decode_const_string(raw: &[u8]) -> Result<ConstValue, BadClassFile> {
     if raw.is_ascii() && !raw.contains(&0) {
-        let s = String::from_utf8(raw.to_vec())
-            .map_err(|_| BadClassFile::new("invalid ascii utf8"))?;
+        let s =
+            String::from_utf8(raw.to_vec()).map_err(|_| BadClassFile::new("invalid ascii utf8"))?;
         return Ok(ConstValue::String(s));
     }
     let units = convert::mutf8_to_utf16(raw).map_err(BadClassFile::new)?;
@@ -890,7 +904,10 @@ fn read_class_file(
     read_class(ctx, state, &pool, &mut reader, c)
 }
 
-#[expect(clippy::too_many_lines, reason = "1:1 port of javac ClassReader.readClass")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "1:1 port of javac ClassReader.readClass"
+)]
 fn read_class(
     ctx: &mut CompilerContext<'_>,
     state: &mut ReaderState,
@@ -924,8 +941,7 @@ fn read_class(
     let class_flags = adjust_class_flags(u64::from(raw_flags));
 
     if (class_flags & flags::MODULE) == 0 {
-        let owner_is_pck_or_err = ctx
-            .syms[c]
+        let owner_is_pck_or_err = ctx.syms[c]
             .owner
             .is_none_or(|o| matches!(ctx.syms[o].kind, Kind::Pck | Kind::Err));
         if owner_is_pck_or_err {
@@ -1231,7 +1247,10 @@ fn read_method(
     }
     if (ctx.syms[method_sym].flags & flags::VARARGS) != 0 {
         let params = method_param_types(ctx, ctx.syms[method_sym].ty);
-        if params.last().is_none_or(|&t| ctx.types[t].tag != TypeTag::Array) {
+        if params
+            .last()
+            .is_none_or(|&t| ctx.types[t].tag != TypeTag::Array)
+        {
             ctx.syms[method_sym].flags &= !flags::VARARGS;
         }
     }
@@ -1616,7 +1635,10 @@ fn read_member_attrs(
     Ok(())
 }
 
-#[expect(clippy::too_many_lines, reason = "complete JVMS 25 member attribute dispatch")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "complete JVMS 25 member attribute dispatch"
+)]
 fn read_member_attr(
     ctx: &mut CompilerContext<'_>,
     state: &mut ReaderState,
@@ -1950,9 +1972,7 @@ fn find_enclosing_method(
     }
 
     // Inner-class constructor: retry with first parameter (`this$0`) stripped.
-    if mname == ctx.names.init
-        && (self_flags & flags::INTERFACE) == 0
-        && !target_params.is_empty()
+    if mname == ctx.names.init && (self_flags & flags::INTERFACE) == 0 && !target_params.is_empty()
     {
         let stripped = &target_params[1..];
         for sym in ctx.scopes.get_symbols_by_name(scope, mname) {
@@ -2005,12 +2025,8 @@ fn same_erased_type(ctx: &CompilerContext<'_>, a: TypeId, b: TypeId) -> bool {
 fn erased_head(ctx: &CompilerContext<'_>, mut ty: TypeId) -> TypeId {
     for _ in 0..16 {
         match ctx.types[ty].kind {
-            TypeKind::TypeVar {
-                bound: Some(b), ..
-            }
-            | TypeKind::Captured {
-                bound: Some(b), ..
-            } => ty = b,
+            TypeKind::TypeVar { bound: Some(b), .. }
+            | TypeKind::Captured { bound: Some(b), .. } => ty = b,
             TypeKind::TypeVar { bound: None, .. } | TypeKind::Captured { bound: None, .. } => {
                 return ctx.symtab.object_type;
             }
@@ -2194,12 +2210,9 @@ impl<'a> SigParser<'a> {
             b'+' => {
                 self.sigp += 1;
                 let t = self.sig_to_type(ctx, state)?;
-                Ok(ctx.types.alloc_wildcard(
-                    t,
-                    BoundKind::Extends,
-                    ctx.symtab.bound_class,
-                    None,
-                ))
+                Ok(ctx
+                    .types
+                    .alloc_wildcard(t, BoundKind::Extends, ctx.symtab.bound_class, None))
             }
             b'*' => {
                 self.sigp += 1;
@@ -2594,7 +2607,11 @@ fn make_intersection_type(
 
     let bc_sym = ctx.syms.alloc(SymData {
         kind: Kind::Typ,
-        flags: flags::ABSTRACT | flags::PUBLIC | flags::SYNTHETIC | flags::COMPOUND | flags::ACYCLIC,
+        flags: flags::ABSTRACT
+            | flags::PUBLIC
+            | flags::SYNTHETIC
+            | flags::COMPOUND
+            | flags::ACYCLIC,
         name: ctx.names.empty,
         owner: Some(ctx.symtab.no_symbol),
         ty: ctx.symtab.no_type,
@@ -2642,12 +2659,7 @@ fn make_intersection_type(
     inter_ty
 }
 
-fn enter_typevars(
-    ctx: &mut CompilerContext<'_>,
-    typevars_scope: ScopeId,
-    sym: SymId,
-    ty: TypeId,
-) {
+fn enter_typevars(ctx: &mut CompilerContext<'_>, typevars_scope: ScopeId, sym: SymId, ty: TypeId) {
     match &ctx.types[ty].kind {
         TypeKind::Class(ct) => {
             let outer = ct.outer_field;
@@ -3117,17 +3129,15 @@ fn attach_annotations(
     }
 
     if !kept.is_empty() {
-        state.pending_annotations.push(PendingAnnotations {
-            sym,
-            proxies: kept,
-        });
+        state
+            .pending_annotations
+            .push(PendingAnnotations { sym, proxies: kept });
     }
 }
 
 fn proxy_bool_attr(proxy: &ProxyCompound, attr_name: NameId) -> bool {
     proxy.values.iter().any(|(name, val)| {
-        *name == attr_name
-            && matches!(val, ProxyAttr::Constant(_, ConstValue::Int(v)) if *v != 0)
+        *name == attr_name && matches!(val, ProxyAttr::Constant(_, ConstValue::Int(v)) if *v != 0)
     })
 }
 
@@ -3135,11 +3145,7 @@ fn proxy_bool_attr(proxy: &ProxyCompound, attr_name: NameId) -> bool {
 // Annotation Deproxying, AnnotationTypeMeta, and Type-Annotation Attachment
 // =========================================================================
 
-fn finish_pending_annotations(
-    ctx: &mut CompilerContext<'_>,
-    c: SymId,
-    state: &mut ReaderState,
-) {
+fn finish_pending_annotations(ctx: &mut CompilerContext<'_>, c: SymId, state: &mut ReaderState) {
     let pending_defaults = std::mem::take(&mut state.pending_defaults);
     for item in pending_defaults {
         let ret_ty = method_return_type(ctx, ctx.syms[item.method].ty);
@@ -3208,9 +3214,7 @@ fn deproxy_attr(ctx: &mut CompilerContext<'_>, expected_ty: TypeId, proxy: Proxy
         },
         ProxyAttr::Enum(enum_ty, enumerator_name) => {
             let value = find_enum_constant(ctx, enum_ty, enumerator_name);
-            let actual_ty = ctx.types[enum_ty]
-                .tsym
-                .map_or(enum_ty, |s| ctx.syms[s].ty);
+            let actual_ty = ctx.types[enum_ty].tsym.map_or(enum_ty, |s| ctx.syms[s].ty);
             Attribute::Enum {
                 ty: actual_ty,
                 value,
@@ -3273,11 +3277,7 @@ fn find_annotation_access_method(
     ctx.symtab.no_symbol
 }
 
-fn find_enum_constant(
-    ctx: &mut CompilerContext<'_>,
-    enum_ty: TypeId,
-    enumerator: NameId,
-) -> SymId {
+fn find_enum_constant(ctx: &mut CompilerContext<'_>, enum_ty: TypeId, enumerator: NameId) -> SymId {
     if let Some(enum_sym) = ctx.types[enum_ty].tsym {
         ctx.complete(enum_sym);
         if let Some(scope) = symbol_members_scope(ctx, enum_sym) {
@@ -3512,7 +3512,8 @@ fn rewrite_type_param_bounds(
             continue;
         };
 
-        let is_intersection = matches!(&ctx.types[bound].kind, TypeKind::Class(ct) if ct.is_intersection);
+        let is_intersection =
+            matches!(&ctx.types[bound].kind, TypeKind::Class(ct) if ct.is_intersection);
         if is_intersection {
             let (st, itfs) = match &ctx.types[bound].kind {
                 TypeKind::Class(ct) => (ct.supertype_field, ct.interfaces_field.clone()),
@@ -4095,7 +4096,9 @@ mod tests {
         ctx.scopes
             .local_symbols(scope)
             .into_iter()
-            .filter(|&s| ctx.syms[s].kind == Kind::Mth && ctx.names.as_str(ctx.syms[s].name) == name)
+            .filter(|&s| {
+                ctx.syms[s].kind == Kind::Mth && ctx.names.as_str(ctx.syms[s].name) == name
+            })
             .collect()
     }
 
@@ -4182,7 +4185,10 @@ mod tests {
         match &ctx.types[str_ty].kind {
             TypeKind::Class(ct) => {
                 let super_ty = ct.supertype_field.expect("supertype set");
-                assert_eq!(ctx.types[super_ty].tsym, ctx.types[ctx.symtab.object_type].tsym);
+                assert_eq!(
+                    ctx.types[super_ty].tsym,
+                    ctx.types[ctx.symtab.object_type].tsym
+                );
                 let ifaces = ct.interfaces_field.as_ref().expect("interfaces set");
                 // String implements Comparable<String>
                 let comparable = ifaces.iter().find(|&&itf| {
@@ -4203,7 +4209,10 @@ mod tests {
         // Check `CASE_INSENSITIVE_ORDER` generic field `Comparator<String>`
         let field =
             find_field(&ctx, str_sym, "CASE_INSENSITIVE_ORDER").expect("CASE_INSENSITIVE_ORDER");
-        assert_ne!(ctx.syms[field].flags & (flags::PUBLIC | flags::STATIC | flags::FINAL), 0);
+        assert_ne!(
+            ctx.syms[field].flags & (flags::PUBLIC | flags::STATIC | flags::FINAL),
+            0
+        );
         match &ctx.types[ctx.syms[field].ty].kind {
             TypeKind::Class(ct) => {
                 assert_eq!(ct.typarams_field.len(), 1);
@@ -4279,7 +4288,9 @@ mod tests {
                 assert_eq!(tvars.len(), 1);
                 let t_var = tvars[0];
                 let ret = method_return_type(&ctx, *qtype);
-                assert!(matches!(ctx.types[ret].kind, TypeKind::Array { elemtype } if elemtype == t_var));
+                assert!(
+                    matches!(ctx.types[ret].kind, TypeKind::Array { elemtype } if elemtype == t_var)
+                );
             }
             other => panic!("expected ForAll, got {other:?}"),
         }
@@ -4366,7 +4377,10 @@ mod tests {
             .expect("ConstantDesc should load");
         assert_ne!(ctx.syms[cdesc].flags & flags::SEALED, 0);
         if let SymKind::Class(cd) = &ctx.syms[cdesc].detail {
-            assert!(!cd.permitted.is_empty(), "ConstantDesc must have permitted subclasses");
+            assert!(
+                !cd.permitted.is_empty(),
+                "ConstantDesc must have permitted subclasses"
+            );
         }
 
         // NestHost / NestMembers: `java.lang.invoke.MethodHandles` and `MethodHandles$Lookup`
@@ -4470,7 +4484,10 @@ mod tests {
         let mut ctx = CompilerContext::new(&mut cp);
 
         // Absent class returns None without panicking.
-        assert_eq!(load_class_by_flatname(&mut ctx, "no.such.pkg.DoesNotExist"), None);
+        assert_eq!(
+            load_class_by_flatname(&mut ctx, "no.such.pkg.DoesNotExist"),
+            None
+        );
 
         // Package completion sets EXISTS and populates classes in scope.
         let pkg_name = ctx.names.java_lang;
@@ -4577,6 +4594,9 @@ mod tests {
         let invoke = find_methods(&ctx, mh, "invoke")[0];
         let invoke_exact = find_methods(&ctx, mh, "invokeExact")[0];
         assert_ne!(ctx.syms[invoke].flags & flags::SIGNATURE_POLYMORPHIC, 0);
-        assert_ne!(ctx.syms[invoke_exact].flags & flags::SIGNATURE_POLYMORPHIC, 0);
+        assert_ne!(
+            ctx.syms[invoke_exact].flags & flags::SIGNATURE_POLYMORPHIC,
+            0
+        );
     }
 }

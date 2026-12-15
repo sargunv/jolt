@@ -3155,9 +3155,7 @@ fn is_subtype_unchecked_internal(
             return false;
         };
         if is_primitive(ctx, te) || is_primitive(ctx, se) {
-            is_primitive(ctx, te)
-                && is_primitive(ctx, se)
-                && ctx.types[te].tag == ctx.types[se].tag
+            is_primitive(ctx, te) && is_primitive(ctx, se) && ctx.types[te].tag == ctx.types[se].tag
         } else {
             is_subtype_unchecked_internal(ctx, te, se, false, warn, depth + 1)
         }

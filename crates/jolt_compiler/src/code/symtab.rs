@@ -10,14 +10,17 @@
  */
 // Rust port of OpenJDK javac 25.0.3 code/Symtab.java.
 
-#![expect(dead_code, reason = "complete 1:1 javac Symtab.java builtin symbol and type table")]
+#![expect(
+    dead_code,
+    reason = "complete 1:1 javac Symtab.java builtin symbol and type table"
+)]
 
 use hashbrown::HashMap;
 
 use crate::code::{
-    ClassSymData, Completer, Kind, ModuleSymData, PackageSymData, ScopeArena, SymArena,
-    SymData, SymId, SymKind, TypeArena, TypeData, TypeId, TypeKind, TypeMetadata, TypeTag,
-    VarSymData, flags,
+    ClassSymData, Completer, Kind, ModuleSymData, PackageSymData, ScopeArena, SymArena, SymData,
+    SymId, SymKind, TypeArena, TypeData, TypeId, TypeKind, TypeMetadata, TypeTag, VarSymData,
+    flags,
 };
 use crate::util::{NameId, Names};
 
@@ -123,7 +126,10 @@ pub(crate) struct Symtab {
 }
 
 impl Symtab {
-    #[expect(clippy::too_many_lines, reason = "1:1 initialization of javac Symtab.java")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "1:1 initialization of javac Symtab.java"
+    )]
     pub(crate) fn new(
         names: &mut Names,
         types: &mut TypeArena,
@@ -436,63 +442,238 @@ impl Symtab {
 
         // Enter standard java.base classes (lazily completed by ClassFinder on first use)
         let jb = java_base;
-        symtab.object_type = symtab.enter_class_str(jb, "java.lang.Object", names, types, syms, scopes);
-        symtab.class_type = symtab.enter_class_str(jb, "java.lang.Class", names, types, syms, scopes);
-        symtab.string_type = symtab.enter_class_str(jb, "java.lang.String", names, types, syms, scopes);
-        symtab.string_buffer_type = symtab.enter_class_str(jb, "java.lang.StringBuffer", names, types, syms, scopes);
-        symtab.string_builder_type = symtab.enter_class_str(jb, "java.lang.StringBuilder", names, types, syms, scopes);
-        symtab.cloneable_type = symtab.enter_class_str(jb, "java.lang.Cloneable", names, types, syms, scopes);
-        symtab.serializable_type = symtab.enter_class_str(jb, "java.io.Serializable", names, types, syms, scopes);
-        symtab.throwable_type = symtab.enter_class_str(jb, "java.lang.Throwable", names, types, syms, scopes);
-        symtab.error_type = symtab.enter_class_str(jb, "java.lang.Error", names, types, syms, scopes);
-        symtab.exception_type = symtab.enter_class_str(jb, "java.lang.Exception", names, types, syms, scopes);
-        symtab.runtime_exception_type = symtab.enter_class_str(jb, "java.lang.RuntimeException", names, types, syms, scopes);
-        symtab.class_not_found_exception_type = symtab.enter_class_str(jb, "java.lang.ClassNotFoundException", names, types, syms, scopes);
-        symtab.no_class_def_found_error_type = symtab.enter_class_str(jb, "java.lang.NoClassDefFoundError", names, types, syms, scopes);
-        symtab.assertion_error_type = symtab.enter_class_str(jb, "java.lang.AssertionError", names, types, syms, scopes);
-        symtab.incompatible_class_change_error_type = symtab.enter_class_str(jb, "java.lang.IncompatibleClassChangeError", names, types, syms, scopes);
-        symtab.match_exception_type = symtab.enter_class_str(jb, "java.lang.MatchException", names, types, syms, scopes);
-        symtab.no_such_field_error_type = symtab.enter_class_str(jb, "java.lang.NoSuchFieldError", names, types, syms, scopes);
+        symtab.object_type =
+            symtab.enter_class_str(jb, "java.lang.Object", names, types, syms, scopes);
+        symtab.class_type =
+            symtab.enter_class_str(jb, "java.lang.Class", names, types, syms, scopes);
+        symtab.string_type =
+            symtab.enter_class_str(jb, "java.lang.String", names, types, syms, scopes);
+        symtab.string_buffer_type =
+            symtab.enter_class_str(jb, "java.lang.StringBuffer", names, types, syms, scopes);
+        symtab.string_builder_type =
+            symtab.enter_class_str(jb, "java.lang.StringBuilder", names, types, syms, scopes);
+        symtab.cloneable_type =
+            symtab.enter_class_str(jb, "java.lang.Cloneable", names, types, syms, scopes);
+        symtab.serializable_type =
+            symtab.enter_class_str(jb, "java.io.Serializable", names, types, syms, scopes);
+        symtab.throwable_type =
+            symtab.enter_class_str(jb, "java.lang.Throwable", names, types, syms, scopes);
+        symtab.error_type =
+            symtab.enter_class_str(jb, "java.lang.Error", names, types, syms, scopes);
+        symtab.exception_type =
+            symtab.enter_class_str(jb, "java.lang.Exception", names, types, syms, scopes);
+        symtab.runtime_exception_type =
+            symtab.enter_class_str(jb, "java.lang.RuntimeException", names, types, syms, scopes);
+        symtab.class_not_found_exception_type = symtab.enter_class_str(
+            jb,
+            "java.lang.ClassNotFoundException",
+            names,
+            types,
+            syms,
+            scopes,
+        );
+        symtab.no_class_def_found_error_type = symtab.enter_class_str(
+            jb,
+            "java.lang.NoClassDefFoundError",
+            names,
+            types,
+            syms,
+            scopes,
+        );
+        symtab.assertion_error_type =
+            symtab.enter_class_str(jb, "java.lang.AssertionError", names, types, syms, scopes);
+        symtab.incompatible_class_change_error_type = symtab.enter_class_str(
+            jb,
+            "java.lang.IncompatibleClassChangeError",
+            names,
+            types,
+            syms,
+            scopes,
+        );
+        symtab.match_exception_type =
+            symtab.enter_class_str(jb, "java.lang.MatchException", names, types, syms, scopes);
+        symtab.no_such_field_error_type =
+            symtab.enter_class_str(jb, "java.lang.NoSuchFieldError", names, types, syms, scopes);
         symtab.enum_type = symtab.enter_class_str(jb, "java.lang.Enum", names, types, syms, scopes);
-        symtab.record_type = symtab.enter_class_str(jb, "java.lang.Record", names, types, syms, scopes);
-        symtab.annotation_type = symtab.enter_class_str(jb, "java.lang.annotation.Annotation", names, types, syms, scopes);
-        symtab.auto_closeable_type = symtab.enter_class_str(jb, "java.lang.AutoCloseable", names, types, syms, scopes);
-        symtab.iterable_type = symtab.enter_class_str(jb, "java.lang.Iterable", names, types, syms, scopes);
-        symtab.iterator_type = symtab.enter_class_str(jb, "java.util.Iterator", names, types, syms, scopes);
-        symtab.comparable_type = symtab.enter_class_str(jb, "java.lang.Comparable", names, types, syms, scopes);
-        symtab.override_type = symtab.enter_class_str(jb, "java.lang.Override", names, types, syms, scopes);
-        symtab.deprecated_type = symtab.enter_class_str(jb, "java.lang.Deprecated", names, types, syms, scopes);
-        symtab.suppress_warnings_type = symtab.enter_class_str(jb, "java.lang.SuppressWarnings", names, types, syms, scopes);
-        symtab.functional_interface_type = symtab.enter_class_str(jb, "java.lang.FunctionalInterface", names, types, syms, scopes);
-        symtab.safe_varargs_type = symtab.enter_class_str(jb, "java.lang.SafeVarargs", names, types, syms, scopes);
-        symtab.retention_type = symtab.enter_class_str(jb, "java.lang.annotation.Retention", names, types, syms, scopes);
-        symtab.target_type = symtab.enter_class_str(jb, "java.lang.annotation.Target", names, types, syms, scopes);
-        symtab.repeatable_type = symtab.enter_class_str(jb, "java.lang.annotation.Repeatable", names, types, syms, scopes);
-        symtab.documented_type = symtab.enter_class_str(jb, "java.lang.annotation.Documented", names, types, syms, scopes);
-        symtab.inherited_type = symtab.enter_class_str(jb, "java.lang.annotation.Inherited", names, types, syms, scopes);
-        symtab.objects_type = symtab.enter_class_str(jb, "java.util.Objects", names, types, syms, scopes);
-        symtab.serialized_lambda_type = symtab.enter_class_str(jb, "java.lang.invoke.SerializedLambda", names, types, syms, scopes);
-        symtab.method_handle_type = symtab.enter_class_str(jb, "java.lang.invoke.MethodHandle", names, types, syms, scopes);
-        symtab.method_handles_lookup_type = symtab.enter_class_str(jb, "java.lang.invoke.MethodHandles$Lookup", names, types, syms, scopes);
-        symtab.method_type_type = symtab.enter_class_str(jb, "java.lang.invoke.MethodType", names, types, syms, scopes);
-        symtab.call_site_type = symtab.enter_class_str(jb, "java.lang.invoke.CallSite", names, types, syms, scopes);
-        symtab.lambda_metafactory_type = symtab.enter_class_str(jb, "java.lang.invoke.LambdaMetafactory", names, types, syms, scopes);
-        symtab.string_concat_factory_type = symtab.enter_class_str(jb, "java.lang.invoke.StringConcatFactory", names, types, syms, scopes);
-        symtab.object_methods_type = symtab.enter_class_str(jb, "java.lang.runtime.ObjectMethods", names, types, syms, scopes);
-        symtab.switch_bootstraps_type = symtab.enter_class_str(jb, "java.lang.runtime.SwitchBootstraps", names, types, syms, scopes);
-        symtab.constant_bootstraps_type = symtab.enter_class_str(jb, "java.lang.invoke.ConstantBootstraps", names, types, syms, scopes);
-        symtab.enum_desc_type = symtab.enter_class_str(jb, "java.lang.Enum$EnumDesc", names, types, syms, scopes);
-        symtab.class_desc_type = symtab.enter_class_str(jb, "java.lang.constant.ClassDesc", names, types, syms, scopes);
+        symtab.record_type =
+            symtab.enter_class_str(jb, "java.lang.Record", names, types, syms, scopes);
+        symtab.annotation_type = symtab.enter_class_str(
+            jb,
+            "java.lang.annotation.Annotation",
+            names,
+            types,
+            syms,
+            scopes,
+        );
+        symtab.auto_closeable_type =
+            symtab.enter_class_str(jb, "java.lang.AutoCloseable", names, types, syms, scopes);
+        symtab.iterable_type =
+            symtab.enter_class_str(jb, "java.lang.Iterable", names, types, syms, scopes);
+        symtab.iterator_type =
+            symtab.enter_class_str(jb, "java.util.Iterator", names, types, syms, scopes);
+        symtab.comparable_type =
+            symtab.enter_class_str(jb, "java.lang.Comparable", names, types, syms, scopes);
+        symtab.override_type =
+            symtab.enter_class_str(jb, "java.lang.Override", names, types, syms, scopes);
+        symtab.deprecated_type =
+            symtab.enter_class_str(jb, "java.lang.Deprecated", names, types, syms, scopes);
+        symtab.suppress_warnings_type =
+            symtab.enter_class_str(jb, "java.lang.SuppressWarnings", names, types, syms, scopes);
+        symtab.functional_interface_type = symtab.enter_class_str(
+            jb,
+            "java.lang.FunctionalInterface",
+            names,
+            types,
+            syms,
+            scopes,
+        );
+        symtab.safe_varargs_type =
+            symtab.enter_class_str(jb, "java.lang.SafeVarargs", names, types, syms, scopes);
+        symtab.retention_type = symtab.enter_class_str(
+            jb,
+            "java.lang.annotation.Retention",
+            names,
+            types,
+            syms,
+            scopes,
+        );
+        symtab.target_type = symtab.enter_class_str(
+            jb,
+            "java.lang.annotation.Target",
+            names,
+            types,
+            syms,
+            scopes,
+        );
+        symtab.repeatable_type = symtab.enter_class_str(
+            jb,
+            "java.lang.annotation.Repeatable",
+            names,
+            types,
+            syms,
+            scopes,
+        );
+        symtab.documented_type = symtab.enter_class_str(
+            jb,
+            "java.lang.annotation.Documented",
+            names,
+            types,
+            syms,
+            scopes,
+        );
+        symtab.inherited_type = symtab.enter_class_str(
+            jb,
+            "java.lang.annotation.Inherited",
+            names,
+            types,
+            syms,
+            scopes,
+        );
+        symtab.objects_type =
+            symtab.enter_class_str(jb, "java.util.Objects", names, types, syms, scopes);
+        symtab.serialized_lambda_type = symtab.enter_class_str(
+            jb,
+            "java.lang.invoke.SerializedLambda",
+            names,
+            types,
+            syms,
+            scopes,
+        );
+        symtab.method_handle_type = symtab.enter_class_str(
+            jb,
+            "java.lang.invoke.MethodHandle",
+            names,
+            types,
+            syms,
+            scopes,
+        );
+        symtab.method_handles_lookup_type = symtab.enter_class_str(
+            jb,
+            "java.lang.invoke.MethodHandles$Lookup",
+            names,
+            types,
+            syms,
+            scopes,
+        );
+        symtab.method_type_type = symtab.enter_class_str(
+            jb,
+            "java.lang.invoke.MethodType",
+            names,
+            types,
+            syms,
+            scopes,
+        );
+        symtab.call_site_type =
+            symtab.enter_class_str(jb, "java.lang.invoke.CallSite", names, types, syms, scopes);
+        symtab.lambda_metafactory_type = symtab.enter_class_str(
+            jb,
+            "java.lang.invoke.LambdaMetafactory",
+            names,
+            types,
+            syms,
+            scopes,
+        );
+        symtab.string_concat_factory_type = symtab.enter_class_str(
+            jb,
+            "java.lang.invoke.StringConcatFactory",
+            names,
+            types,
+            syms,
+            scopes,
+        );
+        symtab.object_methods_type = symtab.enter_class_str(
+            jb,
+            "java.lang.runtime.ObjectMethods",
+            names,
+            types,
+            syms,
+            scopes,
+        );
+        symtab.switch_bootstraps_type = symtab.enter_class_str(
+            jb,
+            "java.lang.runtime.SwitchBootstraps",
+            names,
+            types,
+            syms,
+            scopes,
+        );
+        symtab.constant_bootstraps_type = symtab.enter_class_str(
+            jb,
+            "java.lang.invoke.ConstantBootstraps",
+            names,
+            types,
+            syms,
+            scopes,
+        );
+        symtab.enum_desc_type =
+            symtab.enter_class_str(jb, "java.lang.Enum$EnumDesc", names, types, syms, scopes);
+        symtab.class_desc_type = symtab.enter_class_str(
+            jb,
+            "java.lang.constant.ClassDesc",
+            names,
+            types,
+            syms,
+            scopes,
+        );
 
-        symtab.boxed_byte_type = symtab.enter_class_str(jb, "java.lang.Byte", names, types, syms, scopes);
-        symtab.boxed_char_type = symtab.enter_class_str(jb, "java.lang.Character", names, types, syms, scopes);
-        symtab.boxed_short_type = symtab.enter_class_str(jb, "java.lang.Short", names, types, syms, scopes);
-        symtab.boxed_int_type = symtab.enter_class_str(jb, "java.lang.Integer", names, types, syms, scopes);
-        symtab.boxed_long_type = symtab.enter_class_str(jb, "java.lang.Long", names, types, syms, scopes);
-        symtab.boxed_float_type = symtab.enter_class_str(jb, "java.lang.Float", names, types, syms, scopes);
-        symtab.boxed_double_type = symtab.enter_class_str(jb, "java.lang.Double", names, types, syms, scopes);
-        symtab.boxed_boolean_type = symtab.enter_class_str(jb, "java.lang.Boolean", names, types, syms, scopes);
-        symtab.boxed_void_type = symtab.enter_class_str(jb, "java.lang.Void", names, types, syms, scopes);
+        symtab.boxed_byte_type =
+            symtab.enter_class_str(jb, "java.lang.Byte", names, types, syms, scopes);
+        symtab.boxed_char_type =
+            symtab.enter_class_str(jb, "java.lang.Character", names, types, syms, scopes);
+        symtab.boxed_short_type =
+            symtab.enter_class_str(jb, "java.lang.Short", names, types, syms, scopes);
+        symtab.boxed_int_type =
+            symtab.enter_class_str(jb, "java.lang.Integer", names, types, syms, scopes);
+        symtab.boxed_long_type =
+            symtab.enter_class_str(jb, "java.lang.Long", names, types, syms, scopes);
+        symtab.boxed_float_type =
+            symtab.enter_class_str(jb, "java.lang.Float", names, types, syms, scopes);
+        symtab.boxed_double_type =
+            symtab.enter_class_str(jb, "java.lang.Double", names, types, syms, scopes);
+        symtab.boxed_boolean_type =
+            symtab.enter_class_str(jb, "java.lang.Boolean", names, types, syms, scopes);
+        symtab.boxed_void_type =
+            symtab.enter_class_str(jb, "java.lang.Void", names, types, syms, scopes);
 
         // Configure arrayClass supertype = Object, interfaces = [Cloneable, Serializable], clone() method
         let array_ty = syms[array_class].ty;
@@ -500,7 +681,8 @@ impl Symtab {
             c.supertype_field = Some(symtab.object_type);
             c.interfaces_field = Some(vec![symtab.cloneable_type, symtab.serializable_type]);
         }
-        let clone_mtype = types.alloc_method(Vec::new(), symtab.object_type, Vec::new(), method_class);
+        let clone_mtype =
+            types.alloc_method(Vec::new(), symtab.object_type, Vec::new(), method_class);
         let array_clone_method = syms.alloc(SymData {
             kind: Kind::Mth,
             flags: flags::PUBLIC,

@@ -80,31 +80,32 @@ fn collect(
     tree: TreeId,
     out: &mut Vec<TreeId>,
 ) {
-    let tree = tree_info::skip_parens(trees, tree);
-    let is_const = trees[tree]
-        .ty
-        .is_some_and(|t| types[t].metadata.const_value.is_some());
-    if !is_const
-        && let TreeKind::Binary {
-            op: BinaryOp::Plus,
-            lhs,
-            rhs,
-            operator,
-        } = trees[tree].kind
-        && operator.is_some_and(|op_sym| {
-            matches!(
-                syms[op_sym].detail,
-                SymKind::Operator {
-                    opcode: STRING_ADD
-                }
-            )
-        })
-    {
-        collect(trees, types, syms, lhs, out);
-        collect(trees, types, syms, rhs, out);
-        return;
+    let mut stack = vec![tree];
+    while let Some(cur) = stack.pop() {
+        let cur = tree_info::skip_parens(trees, cur);
+        let is_const = trees[cur]
+            .ty
+            .is_some_and(|t| types[t].metadata.const_value.is_some());
+        if !is_const
+            && let TreeKind::Binary {
+                op: BinaryOp::Plus,
+                lhs,
+                rhs,
+                operator,
+            } = trees[cur].kind
+            && operator.is_some_and(|op_sym| {
+                matches!(
+                    syms[op_sym].detail,
+                    SymKind::Operator { opcode: STRING_ADD }
+                )
+            })
+        {
+            stack.push(rhs);
+            stack.push(lhs);
+            continue;
+        }
+        out.push(cur);
     }
-    out.push(tree);
 }
 
 fn split_args(ctx: &CompilerContext<'_>, args: &[TreeId]) -> Vec<Vec<TreeId>> {
