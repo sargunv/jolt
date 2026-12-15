@@ -1,5 +1,1850 @@
+/*
+ * Copyright (c) 2003, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ */
 //! Rust port of OpenJDK javac 25.0.3 `comp/TypeEnter.java`.
-use crate::code::SymId;
-use crate::context::CompilerContext;
 
-pub(crate) fn complete_class(_ctx: &mut CompilerContext<'_>, _sym: SymId) {}
+use std::collections::VecDeque;
+
+use hashbrown::HashSet;
+
+use crate::code::{
+    AnnotationTypeMeta, Completer, Kind, ScopeId, ScopeKind, SymData, SymId, SymKind, TypeId,
+    TypeKind, TypeTag, VarSymData, flags, types,
+};
+use crate::comp::env::EnvId;
+use crate::comp::{annotate, attr, check, enter, member_enter, modules};
+use crate::context::CompilerContext;
+use crate::jvm::class_reader;
+use crate::tree::{TreeId, TreeKind, tree_info};
+use crate::util::{NameId, Pos, convert};
+
+const FIRSTPOS: Pos = 0;
+
+// =========================================================================
+// Entry points (`TypeEnter.complete`, `TypeEnter.ensureImportsChecked`)
+// =========================================================================
+
+/// Complete entering a source class through the 4 `TypeEnter` phases:
+/// `ImportsPhase` -> `HierarchyPhase` -> `HeaderPhase` -> `RecordPhase` + `MembersPhase`
+/// (`TypeEnter.complete`).
+pub(crate) fn complete_class(ctx: &mut CompilerContext<'_>, sym: SymId) {
+    if !ctx.type_enter_enabled {
+        ctx.syms[sym].completer = Completer::TypeEnter;
+        return;
+    }
+    if ctx.type_enter_done.contains(&sym) || !ctx.type_enter_active.insert(sym) {
+        return;
+    }
+
+    let Some(&env) = ctx.type_envs.get(&sym) else {
+        ctx.type_enter_active.remove(&sym);
+        return;
+    };
+
+    let toplevel = ctx.envs[env].toplevel;
+    let src_idx = match ctx.trees[toplevel].kind {
+        TreeKind::CompilationUnit { source_index, .. } => Some(source_index),
+        _ => None,
+    };
+    let prev_src = ctx.log.use_source(src_idx);
+    annotate::block_annotations();
+
+    ctx.syms[sym].flags |= flags::UNATTRIBUTED;
+
+    // Phase 1: ImportsPhase
+    imports_phase(ctx, sym, env);
+
+    // Phase 2: HierarchyPhase
+    hierarchy_phase(ctx, sym, env);
+
+    // Phase 3: HeaderPhase
+    header_phase(ctx, sym, env);
+
+    // Phase 4a: RecordPhase
+    record_phase(ctx, sym, env);
+
+    // Phase 4b: MembersPhase
+    members_phase(ctx, sym, env);
+
+    ctx.type_enter_active.remove(&sym);
+    ctx.type_enter_done.insert(sym);
+
+    annotate::unblock_annotations(ctx);
+    ctx.log.use_source(prev_src);
+}
+
+/// Process imports for any compilation units that had no top-level class declarations
+/// (e.g., `package-info.java`, `module-info.java`, or empty files with imports)
+/// (`TypeEnter.ensureImportsChecked`).
+pub(crate) fn ensure_imports_checked(ctx: &mut CompilerContext<'_>, roots: &[TreeId]) {
+    for &unit in roots {
+        if is_star_import_filled(ctx, unit) {
+            continue;
+        }
+        let src_idx = match ctx.trees[unit].kind {
+            TreeKind::CompilationUnit { source_index, .. } => Some(source_index),
+            _ => None,
+        };
+        let prev = ctx.log.use_source(src_idx);
+        let top_env = enter::get_top_level_env(ctx, unit);
+        resolve_imports(ctx, unit, top_env);
+        ctx.log.use_source(prev);
+    }
+}
+
+fn is_star_import_filled(ctx: &CompilerContext<'_>, unit: TreeId) -> bool {
+    let TreeKind::CompilationUnit {
+        star_import_scope: Some(sis),
+        ..
+    } = ctx.trees[unit].kind
+    else {
+        return false;
+    };
+    match &ctx.scopes[sis].kind {
+        ScopeKind::Compound { sub_scopes } => !sub_scopes.is_empty(),
+        ScopeKind::Writeable { entries, .. } => !entries.is_empty(),
+        ScopeKind::Error => false,
+    }
+}
+
+// =========================================================================
+// Phase 1: ImportsPhase
+// =========================================================================
+
+fn imports_phase(ctx: &mut CompilerContext<'_>, sym: SymId, env: EnvId) {
+    let owner = ctx.syms[sym].owner;
+    if let Some(o) = owner {
+        match ctx.syms[o].kind {
+            Kind::Pck => {
+                let toplevel = ctx.envs[env].toplevel;
+                let top_env = enclosing_top_level_env(ctx, env);
+                resolve_imports(ctx, toplevel, top_env);
+                // Top-level class envs are queued to `ctx.todo` for Attr/Flow/Desugar/Gen.
+                ctx.todo.append(env);
+            }
+            Kind::Typ => {
+                ctx.complete(o);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn enclosing_top_level_env(ctx: &mut CompilerContext<'_>, mut env: EnvId) -> EnvId {
+    for _ in 0..64 {
+        if matches!(
+            ctx.trees[ctx.envs[env].tree].kind,
+            TreeKind::CompilationUnit { .. }
+        ) {
+            return env;
+        }
+        if let Some(outer) = ctx.envs[env].outer {
+            env = outer;
+        } else if let Some(next) = ctx.envs[env].next {
+            env = next;
+        } else {
+            break;
+        }
+    }
+    let toplevel = ctx.envs[env].toplevel;
+    enter::get_top_level_env(ctx, toplevel)
+}
+
+fn resolve_imports(ctx: &mut CompilerContext<'_>, unit: TreeId, env: EnvId) {
+    if is_star_import_filled(ctx, unit) {
+        return;
+    }
+
+    let (defs, packge, modle, named_scope, star_scope) = match &ctx.trees[unit].kind {
+        TreeKind::CompilationUnit {
+            defs,
+            packge,
+            modle,
+            named_import_scope,
+            star_import_scope,
+            ..
+        } => (
+            defs.clone(),
+            packge.unwrap_or(ctx.symtab.unnamed_package),
+            modle.unwrap_or(ctx.current_module),
+            *named_import_scope,
+            *star_import_scope,
+        ),
+        _ => return,
+    };
+
+    let (Some(named_scope), Some(star_scope)) = (named_scope, star_scope) else {
+        return;
+    };
+
+    // 1. Implicit `import java.lang.*;`
+    let jb = ctx.symtab.java_base;
+    let jl_name = ctx.names.java_lang;
+    let java_lang = ctx.symtab.enter_package(
+        jb,
+        jl_name,
+        &mut ctx.names,
+        &mut ctx.types,
+        &mut ctx.syms,
+        &mut ctx.scopes,
+    );
+    ctx.complete(java_lang);
+    if let SymKind::Package(p) = &ctx.syms[java_lang].detail
+        && let Some(jl_scope) = p.members_field
+    {
+        ctx.scopes.prepend_subscope(star_scope, jl_scope);
+    }
+
+    // 2. Implicit `import module java.base;` for compact source files (implicit classes, JEP 512).
+    let is_implicit_class = defs.iter().any(|&d| {
+        matches!(ctx.trees[d].kind, TreeKind::ClassDecl { mods, .. }
+            if (tree_info::flags(&ctx.trees, mods) & flags::IMPLICIT_CLASS) != 0)
+    });
+    if is_implicit_class {
+        import_module_by_name(
+            ctx,
+            ctx.names.java_base,
+            ctx.trees[unit].pos,
+            modle,
+            star_scope,
+        );
+    }
+
+    // 3. Process package annotations & module annotations.
+    let mut has_module_decl = false;
+    for &def in &defs {
+        match &ctx.trees[def].kind {
+            TreeKind::ModuleDecl {
+                mods,
+                sym: Some(msym),
+                ..
+            } => {
+                has_module_decl = true;
+                let msym = *msym;
+                let mods = *mods;
+                if let TreeKind::Modifiers {
+                    ref annotations, ..
+                } = ctx.trees[mods].kind
+                {
+                    let anns = annotations.clone();
+                    annotate::mark_deprecated(ctx, msym, &anns, env);
+                    annotate::annotate_later(ctx, &anns, env, msym);
+                }
+            }
+            TreeKind::PackageDecl { annotations, .. } => {
+                if !has_module_decl && !annotations.is_empty() {
+                    let anns = annotations.clone();
+                    annotate::annotate_later(ctx, &anns, env, packge);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 4. Process explicit import declarations in source order.
+    let mut imported_named_types: hashbrown::HashMap<NameId, SymId> = hashbrown::HashMap::new();
+    for &def in &defs {
+        let TreeKind::Import {
+            qualid,
+            static_import,
+            is_module,
+        } = ctx.trees[def].kind
+        else {
+            continue;
+        };
+        let pos = ctx.trees[def].pos;
+        if is_module {
+            let mod_name = tree_info::full_name(&ctx.trees, qualid, &mut ctx.names);
+            import_module_by_name(ctx, mod_name, pos, modle, star_scope);
+        } else {
+            do_import(
+                ctx,
+                pos,
+                qualid,
+                static_import,
+                modle,
+                packge,
+                named_scope,
+                star_scope,
+                &mut imported_named_types,
+            );
+        }
+    }
+}
+
+fn import_module_by_name(
+    ctx: &mut CompilerContext<'_>,
+    mod_name: NameId,
+    pos: Pos,
+    cur_modle: SymId,
+    star_scope: ScopeId,
+) {
+    if mod_name == ctx.names.empty {
+        return;
+    }
+    let target_name = ctx.names.as_str(ctx.syms[cur_modle].name).to_owned();
+    let Some(msym) = modules::load_module(ctx, mod_name, &target_name) else {
+        let mstr = ctx.names.as_str(mod_name).to_owned();
+        ctx.log.error(
+            pos,
+            "compiler.err.module.not.found",
+            vec![mstr.clone()],
+            format!("module not found: {mstr}"),
+        );
+        return;
+    };
+
+    // Check readability when compiling a named module.
+    let cur_is_unnamed = match &ctx.syms[cur_modle].detail {
+        SymKind::Module(m) => m.is_unnamed,
+        _ => true,
+    };
+    if !cur_is_unnamed {
+        let reads = match &ctx.syms[cur_modle].detail {
+            SymKind::Module(m) => m.read_modules.contains(&msym),
+            _ => false,
+        };
+        if !reads {
+            let cur_str = ctx.names.as_str(ctx.syms[cur_modle].name).to_owned();
+            let req_str = ctx.names.as_str(mod_name).to_owned();
+            ctx.log.error(
+                pos,
+                "compiler.err.import.module.does.not.read",
+                vec![cur_str.clone(), req_str.clone()],
+                format!("module {cur_str} does not read: {req_str}"),
+            );
+        }
+    }
+
+    // BFS across `msym` and its transitive `requires`, importing all exported packages.
+    let mut queue = VecDeque::new();
+    let mut seen = HashSet::new();
+    queue.push_back(msym);
+
+    while let Some(cur) = queue.pop_front() {
+        if !seen.insert(cur) {
+            continue;
+        }
+        ctx.complete(cur);
+        let (exports, requires) = match &ctx.syms[cur].detail {
+            SymKind::Module(m) => (m.exports.clone(), m.requires.clone()),
+            _ => continue,
+        };
+        for exp in exports {
+            if let Some(ref targets) = exp.modules
+                && !targets.contains(&cur_modle)
+            {
+                continue;
+            }
+            let pkg = exp.package;
+            ctx.complete(pkg);
+            if let SymKind::Package(p) = &ctx.syms[pkg].detail
+                && let Some(pscope) = p.members_field
+            {
+                ctx.scopes.prepend_subscope(star_scope, pscope);
+            }
+        }
+        for req in requires {
+            if (req.flags & modules::REQUIRES_TRANSITIVE) != 0 {
+                // Ensure transitive binary module is populated.
+                let rname = ctx.syms[req.module].name;
+                let _ = modules::load_module(ctx, rname, &target_name);
+                queue.push_back(req.module);
+            }
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "import resolution state")]
+fn do_import(
+    ctx: &mut CompilerContext<'_>,
+    pos: Pos,
+    qualid: TreeId,
+    static_import: bool,
+    modle: SymId,
+    packge: SymId,
+    named_scope: ScopeId,
+    star_scope: ScopeId,
+    imported_named_types: &mut hashbrown::HashMap<NameId, SymId>,
+) {
+    let TreeKind::Select { selected, name, .. } = ctx.trees[qualid].kind else {
+        // Single-identifier import (invalid unless erroneous).
+        return;
+    };
+
+    if name == ctx.names.asterisk {
+        // Wildcard import (`import p.*;`, `import Outer.*;`, `import static Cls.*;`).
+        let Some(target) = resolve_import_qualifier(ctx, selected, modle) else {
+            let qname = tree_info::full_name(&ctx.trees, selected, &mut ctx.names);
+            let qstr = ctx.names.as_str(qname).to_owned();
+            ctx.log.error(
+                pos,
+                "compiler.err.doesnt.exist",
+                vec![qstr.clone()],
+                format!("package {qstr} does not exist"),
+            );
+            return;
+        };
+
+        if static_import {
+            if ctx.syms[target].kind != Kind::Typ {
+                ctx.log.error(
+                    pos,
+                    "compiler.err.static.imp.only.classes.and.interfaces",
+                    Vec::new(),
+                    "static import only from classes and interfaces".to_owned(),
+                );
+                return;
+            }
+            import_static_all(ctx, target, packge, star_scope);
+        } else {
+            import_all_types(ctx, target, star_scope);
+        }
+    } else if static_import {
+        // Single static import (`import static Cls.member;`).
+        let Some(target) = resolve_import_qualifier(ctx, selected, modle) else {
+            let qname = tree_info::full_name(&ctx.trees, selected, &mut ctx.names);
+            let qstr = ctx.names.as_str(qname).to_owned();
+            ctx.log.error(
+                pos,
+                "compiler.err.doesnt.exist",
+                vec![qstr.clone()],
+                format!("cannot find symbol: {qstr}"),
+            );
+            return;
+        };
+        if ctx.syms[target].kind != Kind::Typ {
+            ctx.log.error(
+                pos,
+                "compiler.err.static.imp.only.classes.and.interfaces",
+                Vec::new(),
+                "static import only from classes and interfaces".to_owned(),
+            );
+            return;
+        }
+        import_named_static(ctx, pos, target, name, packge, named_scope);
+    } else {
+        // Single-type import (`import pkg.Foo;` or `import pkg.Outer.Inner;`).
+        let Some(csym) = resolve_import_type(ctx, qualid, modle) else {
+            let full = tree_info::full_name(&ctx.trees, qualid, &mut ctx.names);
+            let fstr = ctx.names.as_str(full).to_owned();
+            ctx.log.error(
+                pos,
+                "compiler.err.cant.resolve.location",
+                vec![fstr.clone()],
+                format!("cannot find symbol: {fstr}"),
+            );
+            return;
+        };
+        if ctx.syms[csym].kind == Kind::Typ {
+            if let Some(&prev) = imported_named_types.get(&name)
+                && prev != csym
+            {
+                let nstr = ctx.names.as_str(name).to_owned();
+                ctx.log.error(
+                    pos,
+                    "compiler.err.already.defined.single.import",
+                    vec![nstr.clone()],
+                    format!("a type with the same simple name {nstr} is already defined by the single-type-import"),
+                );
+                return;
+            }
+            imported_named_types.insert(name, csym);
+            ctx.scopes.enter_if_absent(named_scope, name, csym);
+        }
+    }
+}
+
+fn import_all_types(ctx: &mut CompilerContext<'_>, target: SymId, star_scope: ScopeId) {
+    ctx.complete(target);
+    match &ctx.syms[target].detail {
+        SymKind::Package(p) => {
+            if let Some(pscope) = p.members_field {
+                ctx.scopes.prepend_subscope(star_scope, pscope);
+            }
+        }
+        SymKind::Class(_) => {
+            // Import accessible member types from `target` and its supertype closure.
+            let target_ty = ctx.syms[target].ty;
+            let filtered = ctx.scopes.create_writeable(target, None);
+            let closure = types::closure(ctx, target_ty);
+            for sup_ty in closure {
+                let Some(ssym) = ctx.types[sup_ty].tsym else {
+                    continue;
+                };
+                ctx.complete(ssym);
+                let members = match &ctx.syms[ssym].detail {
+                    SymKind::Class(c) => c.members_field,
+                    _ => None,
+                };
+                let Some(mscope) = members else { continue };
+                for s in ctx.scopes.local_symbols(mscope) {
+                    if ctx.syms[s].kind == Kind::Typ && (ctx.syms[s].flags & flags::PRIVATE) == 0 {
+                        let sname = ctx.syms[s].name;
+                        ctx.scopes.enter_if_absent(filtered, sname, s);
+                    }
+                }
+            }
+            ctx.scopes.prepend_subscope(star_scope, filtered);
+        }
+        _ => {}
+    }
+}
+
+fn import_static_all(
+    ctx: &mut CompilerContext<'_>,
+    target: SymId,
+    packge: SymId,
+    star_scope: ScopeId,
+) {
+    ctx.complete(target);
+    let target_ty = ctx.syms[target].ty;
+    let filtered = ctx.scopes.create_writeable(target, None);
+    let closure = types::closure(ctx, target_ty);
+    for sup_ty in closure {
+        let Some(ssym) = ctx.types[sup_ty].tsym else {
+            continue;
+        };
+        ctx.complete(ssym);
+        let members = match &ctx.syms[ssym].detail {
+            SymKind::Class(c) => c.members_field,
+            _ => None,
+        };
+        let Some(mscope) = members else { continue };
+        for s in ctx.scopes.local_symbols(mscope) {
+            if ctx.syms[s].is_static() && is_import_accessible(ctx, s, packge) {
+                let sname = ctx.syms[s].name;
+                ctx.scopes.enter_if_absent(filtered, sname, s);
+            }
+        }
+    }
+    ctx.scopes.prepend_subscope(star_scope, filtered);
+}
+
+fn import_named_static(
+    ctx: &mut CompilerContext<'_>,
+    pos: Pos,
+    target: SymId,
+    name: NameId,
+    packge: SymId,
+    named_scope: ScopeId,
+) {
+    ctx.complete(target);
+    let target_ty = ctx.syms[target].ty;
+    let closure = types::closure(ctx, target_ty);
+    let mut found_any = false;
+    for sup_ty in closure {
+        let Some(ssym) = ctx.types[sup_ty].tsym else {
+            continue;
+        };
+        ctx.complete(ssym);
+        let members = match &ctx.syms[ssym].detail {
+            SymKind::Class(c) => c.members_field,
+            _ => None,
+        };
+        let Some(mscope) = members else { continue };
+        for s in ctx.scopes.get_symbols_by_name(mscope, name) {
+            if ctx.syms[s].is_static() && is_import_accessible(ctx, s, packge) {
+                ctx.scopes.enter_if_absent(named_scope, name, s);
+                found_any = true;
+            }
+        }
+    }
+    if !found_any {
+        let nstr = ctx.names.as_str(name).to_owned();
+        ctx.log.error(
+            pos,
+            "compiler.err.cant.resolve.location",
+            vec![nstr.clone()],
+            format!("cannot find static symbol {nstr}"),
+        );
+    }
+}
+
+fn is_import_accessible(ctx: &CompilerContext<'_>, sym: SymId, from_pkg: SymId) -> bool {
+    let f = ctx.syms[sym].flags;
+    if (f & flags::PUBLIC) != 0 {
+        return true;
+    }
+    if (f & flags::PRIVATE) != 0 {
+        return false;
+    }
+    // Protected or package-private: accessible if in the same package.
+    let sym_pkg = check::packge(ctx, sym);
+    match (sym_pkg, Some(from_pkg)) {
+        (Some(p1), Some(p2)) => {
+            if p1 == p2 {
+                return true;
+            }
+            match (&ctx.syms[p1].detail, &ctx.syms[p2].detail) {
+                (SymKind::Package(d1), SymKind::Package(d2)) => d1.fullname == d2.fullname,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Resolve an import qualifier (`a.b.c`) to either a `PackageSymbol` or a `ClassSymbol`.
+fn resolve_import_qualifier(
+    ctx: &mut CompilerContext<'_>,
+    tree: TreeId,
+    modle: SymId,
+) -> Option<SymId> {
+    let parts = collect_qual_parts(ctx, tree);
+    if parts.is_empty() {
+        return None;
+    }
+
+    // Try resolving as a class (including nested class chains like `pkg.Outer.Inner`).
+    if let Some(csym) = resolve_parts_as_class(ctx, &parts, modle) {
+        return Some(csym);
+    }
+
+    // Otherwise resolve as a package.
+    let pkg_full = join_parts(ctx, &parts, '.');
+    resolve_package(ctx, pkg_full, modle)
+}
+
+/// Resolve an import single-type (`pkg.Foo` or `pkg.Outer.Inner`) to a `ClassSymbol`.
+fn resolve_import_type(ctx: &mut CompilerContext<'_>, tree: TreeId, modle: SymId) -> Option<SymId> {
+    let parts = collect_qual_parts(ctx, tree);
+    if parts.is_empty() {
+        return None;
+    }
+    resolve_parts_as_class(ctx, &parts, modle)
+}
+
+fn collect_qual_parts(ctx: &CompilerContext<'_>, tree: TreeId) -> Vec<NameId> {
+    let mut parts = Vec::new();
+    let mut cur = tree;
+    loop {
+        match ctx.trees[cur].kind {
+            TreeKind::Ident { name, .. } => {
+                parts.push(name);
+                break;
+            }
+            TreeKind::Select { selected, name, .. } => {
+                parts.push(name);
+                cur = selected;
+            }
+            _ => break,
+        }
+    }
+    parts.reverse();
+    parts
+}
+
+fn join_parts(ctx: &mut CompilerContext<'_>, parts: &[NameId], sep: char) -> NameId {
+    let mut acc = ctx.names.empty;
+    for &p in parts {
+        acc = ctx.names.append_sep(acc, sep, p);
+    }
+    acc
+}
+
+fn resolve_package(ctx: &mut CompilerContext<'_>, fullname: NameId, modle: SymId) -> Option<SymId> {
+    // 1. Check module's visible packages.
+    if let SymKind::Module(m) = &ctx.syms[modle].detail
+        && let Some(&pkg) = m.visible_packages.get(&fullname)
+    {
+        ctx.complete(pkg);
+        return Some(pkg);
+    }
+    // 2. Check already-entered package under `modle`, `java_base`, or `unnamed_module`.
+    for cand_mod in [modle, ctx.symtab.java_base, ctx.symtab.unnamed_module] {
+        if let Some(&pkg) = ctx.symtab.packages.get(&(cand_mod, fullname)) {
+            ctx.complete(pkg);
+            if (ctx.syms[pkg].flags & flags::EXISTS) != 0 {
+                return Some(pkg);
+            }
+        }
+    }
+    // 3. Probe classpath.
+    let pkg_slash = convert::internalize(ctx.names.as_str(fullname));
+    if ctx.classpath.is_package(&pkg_slash).unwrap_or(false) {
+        let pkg = ctx.symtab.enter_package(
+            modle,
+            fullname,
+            &mut ctx.names,
+            &mut ctx.types,
+            &mut ctx.syms,
+            &mut ctx.scopes,
+        );
+        ctx.complete(pkg);
+        return Some(pkg);
+    }
+    None
+}
+
+fn resolve_parts_as_class(
+    ctx: &mut CompilerContext<'_>,
+    parts: &[NameId],
+    modle: SymId,
+) -> Option<SymId> {
+    // Try every split `parts[..split]` (package) + `parts[split..]` (Outer$Inner$...).
+    for split in (0..parts.len()).rev() {
+        let pkg_name = join_parts(ctx, &parts[..split], '.');
+        let class_part = join_parts(ctx, &parts[split..], '$');
+        let flatname = if pkg_name == ctx.names.empty {
+            class_part
+        } else {
+            ctx.names.append_sep(pkg_name, '.', class_part)
+        };
+
+        // 1. Check source/compiled/entered classes first across active/visible modules.
+        if let Some(&csym) = ctx.compiled.get(&flatname) {
+            return Some(csym);
+        }
+        for cand_mod in [modle, ctx.symtab.java_base, ctx.symtab.unnamed_module] {
+            if let Some(&csym) = ctx.symtab.classes.get(&(cand_mod, flatname)) {
+                ctx.complete(csym);
+                if (ctx.syms[csym].flags & (flags::CLASS_SEEN | flags::SOURCE_SEEN | flags::EXISTS))
+                    != 0
+                {
+                    return Some(csym);
+                }
+            }
+        }
+
+        // 2. Try loading binary class from classpath by flatname.
+        let flat_str = ctx.names.as_str(flatname).to_owned();
+        if let Some(csym) = class_reader::load_class_by_flatname(ctx, &flat_str) {
+            return Some(csym);
+        }
+    }
+    None
+}
+
+// =========================================================================
+// Base environment helper (shared by HierarchyPhase and HeaderPhase)
+// =========================================================================
+
+fn base_env(ctx: &mut CompilerContext<'_>, tree: TreeId, env: EnvId) -> EnvId {
+    let (csym, typarams) = match &ctx.trees[tree].kind {
+        TreeKind::ClassDecl {
+            sym: Some(s),
+            typarams,
+            ..
+        } => (*s, typarams.clone()),
+        _ => return env,
+    };
+
+    let base_scope = ctx.scopes.create_writeable(csym, None);
+
+    // Import already-entered local classes from outer scope.
+    if let Some(outer) = ctx.envs[env].outer {
+        let outer_scope = ctx.envs[outer].info.scope;
+        for s in ctx.scopes.local_symbols(outer_scope) {
+            if check::is_directly_or_indirectly_local(ctx, s) {
+                let sname = ctx.syms[s].name;
+                ctx.scopes.enter(base_scope, sname, s);
+            }
+        }
+    }
+
+    // Import this class's own type parameters into base_scope.
+    for tp in typarams {
+        if let Some(ty) = ctx.trees[tp].ty
+            && let Some(tsym) = ctx.types[ty].tsym
+        {
+            let tname = ctx.syms[tsym].name;
+            ctx.scopes.enter(base_scope, tname, tsym);
+        }
+    }
+
+    let outer = ctx.envs[env].outer.unwrap_or(env);
+    let mut info = ctx.envs[outer].info.clone();
+    info.scope = base_scope;
+    let local_env = ctx.envs.dup(outer, tree, info);
+    ctx.envs[local_env].base_clause = true;
+    ctx.envs[local_env].outer = Some(outer);
+    local_env
+}
+
+fn strip_type_apply(ctx: &CompilerContext<'_>, tree: TreeId) -> TreeId {
+    match ctx.trees[tree].kind {
+        TreeKind::TypeApply { clazz, .. } => clazz,
+        TreeKind::AnnotatedType {
+            underlying_type, ..
+        } => strip_type_apply(ctx, underlying_type),
+        _ => tree,
+    }
+}
+
+fn attrib_super_types(
+    ctx: &mut CompilerContext<'_>,
+    sym: SymId,
+    tree: TreeId,
+    b_env: EnvId,
+    strip_args: bool,
+) {
+    let (extending, implementing) = match &ctx.trees[tree].kind {
+        TreeKind::ClassDecl {
+            extending,
+            implementing,
+            ..
+        } => (*extending, implementing.clone()),
+        _ => return,
+    };
+
+    let cflags = ctx.syms[sym].flags;
+    let cty = ctx.syms[sym].ty;
+    let pos = ctx.trees[tree].pos;
+
+    // 1. Determine superclass (`supertype_field`).
+    let supertype = if let Some(ext) = extending {
+        let target = if strip_args {
+            strip_type_apply(ctx, ext)
+        } else {
+            ext
+        };
+        let st = attr::attrib_type(ctx, target, b_env);
+        let st = check::check_class_type_no_bounds(ctx, ctx.trees[ext].pos, st, !strip_args);
+        if !strip_args
+            && ctx.types[st].tsym == ctx.types[ctx.symtab.record_type].tsym
+            && ctx.types[ctx.symtab.record_type].tsym.is_some()
+        {
+            ctx.log.error(
+                pos,
+                "compiler.err.invalid.supertype.record",
+                Vec::new(),
+                "classes cannot directly extend java.lang.Record".to_owned(),
+            );
+        }
+        st
+    } else if (cflags & flags::ENUM) != 0 {
+        // Implicit `extends java.lang.Enum<E>`.
+        if let Some(enum_tsym) = ctx.types[ctx.symtab.enum_type].tsym {
+            ctx.complete(enum_tsym);
+            ctx.types
+                .alloc_class(ctx.symtab.no_type, vec![cty], enum_tsym)
+        } else {
+            ctx.symtab.enum_type
+        }
+    } else if types::flat_name(ctx, sym) == ctx.names.java_lang_object {
+        ctx.symtab.no_type
+    } else if (cflags & flags::RECORD) != 0 {
+        if let Some(rec_tsym) = ctx.types[ctx.symtab.record_type].tsym {
+            ctx.complete(rec_tsym);
+        }
+        ctx.symtab.record_type
+    } else {
+        if let Some(obj_tsym) = ctx.types[ctx.symtab.object_type].tsym {
+            ctx.complete(obj_tsym);
+        }
+        ctx.symtab.object_type
+    };
+
+    // 2. Determine superinterfaces (`interfaces_field`).
+    let mut ifaces = Vec::with_capacity(implementing.len());
+    let mut all_ifaces = Vec::with_capacity(implementing.len());
+
+    if (cflags & flags::ANNOTATION) != 0 {
+        if let Some(ann_tsym) = ctx.types[ctx.symtab.annotation_type].tsym {
+            ctx.complete(ann_tsym);
+        }
+        ifaces.push(ctx.symtab.annotation_type);
+        all_ifaces.push(ctx.symtab.annotation_type);
+    } else {
+        for iface in implementing {
+            let target = if strip_args {
+                strip_type_apply(ctx, iface)
+            } else {
+                iface
+            };
+            let it = attr::attrib_type(ctx, target, b_env);
+            let it = check::check_class_type_no_bounds(ctx, ctx.trees[iface].pos, it, !strip_args);
+            if ctx.types[it].tag == TypeTag::Class {
+                ifaces.push(it);
+                all_ifaces.push(it);
+            } else {
+                all_ifaces.push(it);
+            }
+        }
+    }
+
+    if let TypeKind::Class(ct) = &mut ctx.types[cty].kind {
+        ct.supertype_field = Some(supertype);
+        ct.interfaces_field = Some(ifaces);
+        ct.all_interfaces_field = Some(all_ifaces);
+    }
+}
+
+// =========================================================================
+// Phase 2: HierarchyPhase
+// =========================================================================
+
+fn hierarchy_phase(ctx: &mut CompilerContext<'_>, sym: SymId, env: EnvId) {
+    let tree = ctx.envs[env].encl_class;
+    let b_env = base_env(ctx, tree, env);
+
+    attrib_super_types(ctx, sym, tree, b_env, true);
+
+    // Special guard if compiling `java.lang.Object` itself.
+    if types::flat_name(ctx, sym) == ctx.names.java_lang_object {
+        let (extending, implementing) = match &ctx.trees[tree].kind {
+            TreeKind::ClassDecl {
+                extending,
+                implementing,
+                ..
+            } => (*extending, implementing.clone()),
+            _ => (None, Vec::new()),
+        };
+        let cty = ctx.syms[sym].ty;
+        if let Some(ext) = extending {
+            if let TypeKind::Class(c) = &ctx.types[cty].kind
+                && let Some(st) = c.supertype_field
+            {
+                check::check_non_cyclic(ctx, ctx.trees[ext].pos, st);
+            }
+            if let TypeKind::Class(c) = &mut ctx.types[cty].kind {
+                c.supertype_field = Some(ctx.symtab.no_type);
+            }
+        } else if let Some(&first_impl) = implementing.first() {
+            if let TypeKind::Class(c) = &ctx.types[cty].kind
+                && let Some(it) = c.interfaces_field.as_ref().and_then(|v| v.first().copied())
+            {
+                check::check_non_cyclic(ctx, ctx.trees[first_impl].pos, it);
+            }
+            if let TypeKind::Class(c) = &mut ctx.types[cty].kind {
+                c.interfaces_field = Some(Vec::new());
+            }
+        }
+    }
+
+    // Early `@Deprecated` check.
+    if let TreeKind::ClassDecl { mods, .. } = ctx.trees[tree].kind
+        && let TreeKind::Modifiers {
+            ref annotations, ..
+        } = ctx.trees[mods].kind
+    {
+        let anns = annotations.clone();
+        annotate::mark_deprecated(ctx, sym, &anns, b_env);
+    }
+
+    // Check inheritance cycles.
+    check::check_non_cyclic_decl(ctx, tree);
+}
+
+// =========================================================================
+// Phase 3: HeaderPhase
+// =========================================================================
+
+fn header_phase(ctx: &mut CompilerContext<'_>, sym: SymId, env: EnvId) {
+    let tree = ctx.envs[env].encl_class;
+    let b_env = base_env(ctx, tree, env);
+
+    // Re-attribute supertypes with full type arguments.
+    attrib_super_types(ctx, sym, tree, b_env, false);
+
+    // Resolve explicit `permits` and infer implicit `permits` for same-unit subclasses.
+    fill_permits(ctx, sym, tree, b_env);
+
+    // Check repeated superinterfaces.
+    let (mods_tree, typarams, implementing) = match &ctx.trees[tree].kind {
+        TreeKind::ClassDecl {
+            mods,
+            typarams,
+            implementing,
+            ..
+        } => (*mods, typarams.clone(), implementing.clone()),
+        _ => return,
+    };
+
+    let mut seen_ifaces = HashSet::new();
+    for iface in implementing {
+        if let Some(it) = ctx.trees[iface].ty
+            && ctx.types[it].tag == TypeTag::Class
+        {
+            let erased = types::erasure(ctx, it);
+            check::check_not_repeated(ctx, ctx.trees[iface].pos, erased, &mut seen_ifaces);
+        }
+    }
+
+    // Schedule declaration annotations.
+    if let TreeKind::Modifiers {
+        ref annotations, ..
+    } = ctx.trees[mods_tree].kind
+    {
+        let anns = annotations.clone();
+        annotate::annotate_later(ctx, &anns, b_env, sym);
+    }
+
+    // Attribute type parameter bounds and check for cyclic bounds.
+    if !typarams.is_empty() {
+        attr::attrib_type_variables(ctx, &typarams, b_env, false);
+        for &tp in &typarams {
+            if let Some(tv) = ctx.trees[tp].ty {
+                check::check_non_cyclic_tvar(ctx, ctx.trees[tp].pos, tv);
+            }
+        }
+    }
+
+    // Mark auxiliary top-level non-public classes whose name doesn't match filename.
+    if let Some(owner) = ctx.syms[sym].owner
+        && ctx.syms[owner].kind == Kind::Pck
+        && (ctx.syms[sym].flags & flags::PUBLIC) == 0
+    {
+        let toplevel = ctx.envs[env].toplevel;
+        if let TreeKind::CompilationUnit { source_index, .. } = ctx.trees[toplevel].kind
+            && let Some(stem) = ctx
+                .log
+                .sources
+                .get(source_index)
+                .and_then(|s| s.path.file_name())
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".java"))
+            && stem != ctx.names.as_str(ctx.syms[sym].name)
+        {
+            ctx.syms[sym].flags |= flags::AUXILIARY;
+        }
+    }
+
+    // Install `this` and `super` VarSymbols into class scope.
+    enter_this_and_super(ctx, sym, env);
+}
+
+fn fill_permits(ctx: &mut CompilerContext<'_>, sym: SymId, tree: TreeId, b_env: EnvId) {
+    let cflags = ctx.syms[sym].flags;
+    let cty = ctx.syms[sym].ty;
+    let cur_toplevel = ctx.envs[b_env].toplevel;
+
+    // 1. Implicit permits: if a same-unit sealed supertype has no explicit `permits` clause,
+    //    register `sym` as a permitted subclass of that supertype.
+    if !check::is_anonymous(ctx, sym) || (cflags & flags::ENUM) != 0 {
+        let direct_supers = types::direct_supertypes(ctx, cty);
+        for st in direct_supers {
+            let Some(sup_sym) = ctx.types[st].tsym else {
+                continue;
+            };
+            if (ctx.syms[sup_sym].flags & flags::SEALED) == 0 {
+                continue;
+            }
+            let sup_has_explicit =
+                ctx.class_defs
+                    .get(&sup_sym)
+                    .is_some_and(|&sdef| match &ctx.trees[sdef].kind {
+                        TreeKind::ClassDecl { permitting, .. } => !permitting.is_empty(),
+                        _ => false,
+                    });
+            let same_unit = ctx
+                .type_envs
+                .get(&sup_sym)
+                .is_some_and(|&senv| ctx.envs[senv].toplevel == cur_toplevel);
+            if !sup_has_explicit
+                && same_unit
+                && let SymKind::Class(cd) = &mut ctx.syms[sup_sym].detail
+                && !cd.permitted.contains(&sym)
+            {
+                cd.permitted.push(sym);
+            }
+        }
+    }
+
+    // 2. Explicit `permits` clause on `sym`.
+    let permitting = match &ctx.trees[tree].kind {
+        TreeKind::ClassDecl { permitting, .. } => permitting.clone(),
+        _ => Vec::new(),
+    };
+    if !permitting.is_empty() {
+        let mut permitted_syms = Vec::with_capacity(permitting.len());
+        for perm_tree in permitting {
+            let pty = attr::attrib_type(ctx, perm_tree, b_env);
+            if let Some(psym) = ctx.types[pty].tsym
+                && ctx.syms[psym].kind == Kind::Typ
+            {
+                permitted_syms.push(psym);
+            }
+        }
+        if let SymKind::Class(cd) = &mut ctx.syms[sym].detail {
+            cd.permitted = permitted_syms;
+        }
+    }
+}
+
+fn enter_this_and_super(ctx: &mut CompilerContext<'_>, sym: SymId, env: EnvId) {
+    let scope = ctx.envs[env].info.scope;
+    let this_name = ctx.names._this;
+    let super_name = ctx.names._super;
+
+    // Avoid duplicating if already entered.
+    if ctx.scopes.find_first(scope, this_name).is_some() {
+        return;
+    }
+
+    let cty = ctx.syms[sym].ty;
+    let this_sym = ctx.syms.alloc(SymData {
+        kind: Kind::Var,
+        flags: flags::FINAL | flags::HASINIT,
+        name: this_name,
+        owner: Some(sym),
+        ty: cty,
+        erasure_field: None,
+        completer: Completer::None,
+        metadata: Default::default(),
+        detail: SymKind::Var(VarSymData {
+            pos: FIRSTPOS,
+            ..Default::default()
+        }),
+    });
+    ctx.scopes.enter(scope, this_name, this_sym);
+
+    if (ctx.syms[sym].flags & flags::INTERFACE) == 0 {
+        let super_ty = match &ctx.types[cty].kind {
+            TypeKind::Class(c) => c.supertype_field,
+            _ => None,
+        };
+        if let Some(st) = super_ty
+            && ctx.types[st].tag == TypeTag::Class
+        {
+            let super_sym = ctx.syms.alloc(SymData {
+                kind: Kind::Var,
+                flags: flags::FINAL | flags::HASINIT,
+                name: super_name,
+                owner: Some(sym),
+                ty: st,
+                erasure_field: None,
+                completer: Completer::None,
+                metadata: Default::default(),
+                detail: SymKind::Var(VarSymData {
+                    pos: FIRSTPOS,
+                    ..Default::default()
+                }),
+            });
+            ctx.scopes.enter(scope, super_name, super_sym);
+        }
+    }
+}
+
+// =========================================================================
+// Phase 4a: RecordPhase
+// =========================================================================
+
+fn record_phase(ctx: &mut CompilerContext<'_>, sym: SymId, env: EnvId) {
+    if (ctx.syms[sym].flags & flags::RECORD) == 0 {
+        return;
+    }
+    let tree = ctx.envs[env].encl_class;
+    let defs = match &ctx.trees[tree].kind {
+        TreeKind::ClassDecl { defs, .. } => defs.clone(),
+        _ => return,
+    };
+
+    // 1. Enter record component backing fields and create `RecordComponent` symbols.
+    let mut rec_comps = Vec::new();
+    for &def in &defs {
+        if !is_record_field(ctx, def) {
+            continue;
+        }
+        member_enter::member_enter(ctx, def, env);
+        if let TreeKind::VarDecl {
+            mods,
+            name,
+            sym: Some(fsym),
+            ..
+        } = ctx.trees[def].kind
+        {
+            let fty = ctx.syms[fsym].ty;
+            let fpos = ctx.trees[def].pos;
+            let rc_sym = ctx.syms.alloc(SymData {
+                kind: Kind::Var,
+                flags: ctx.syms[fsym].flags,
+                name,
+                owner: Some(sym),
+                ty: fty,
+                erasure_field: None,
+                completer: Completer::None,
+                metadata: Default::default(),
+                detail: SymKind::Var(VarSymData {
+                    pos: fpos,
+                    is_record_component: true,
+                    ..Default::default()
+                }),
+            });
+            if let TreeKind::Modifiers {
+                ref annotations, ..
+            } = ctx.trees[mods].kind
+            {
+                let anns = annotations.clone();
+                annotate::annotate_later(ctx, &anns, env, rc_sym);
+            }
+            rec_comps.push(rc_sym);
+        }
+    }
+    if let SymKind::Class(cd) = &mut ctx.syms[sym].detail {
+        cd.record_components = rec_comps;
+    }
+
+    // 2. Enter explicit constructors early so MembersPhase can detect canonical constructor.
+    for &def in &defs {
+        if tree_info::is_constructor(&ctx.trees, def, &ctx.names) {
+            member_enter::member_enter(ctx, def, env);
+        }
+    }
+}
+
+fn is_record_field(ctx: &CompilerContext<'_>, tree: TreeId) -> bool {
+    if let TreeKind::VarDecl { mods, .. } = ctx.trees[tree].kind {
+        (tree_info::flags(&ctx.trees, mods) & flags::RECORD) != 0
+    } else {
+        false
+    }
+}
+
+// =========================================================================
+// Phase 4b: MembersPhase (default constructor, enum members, record members)
+// =========================================================================
+
+fn members_phase(ctx: &mut CompilerContext<'_>, sym: SymId, env: EnvId) {
+    let tree = ctx.envs[env].encl_class;
+    let pos = ctx.trees[tree].pos;
+    let cflags = ctx.syms[sym].flags;
+    let is_record = (cflags & flags::RECORD) != 0;
+
+    // 1. Synthesize default constructor (or canonical record constructor) if needed.
+    let mut default_ctor: Option<TreeId> = None;
+    let has_ctors = has_constructors(ctx, tree);
+
+    if (cflags & flags::INTERFACE) == 0 && !is_record && !has_ctors {
+        check::check_default_constructor(ctx, sym, pos);
+        let ctor = build_default_constructor(ctx, sym, env, pos);
+        if let Some(c) = ctor {
+            if let TreeKind::ClassDecl { ref mut defs, .. } = ctx.trees[tree].kind {
+                defs.insert(0, c);
+            }
+            default_ctor = Some(c);
+        }
+    } else if is_record {
+        if let Some(canonical) = find_canonical_constructor(ctx, tree) {
+            if let TreeKind::MethodDecl {
+                sym: Some(csym), ..
+            } = ctx.trees[canonical].kind
+            {
+                ctx.syms[csym].flags |= flags::RECORD;
+            }
+        } else {
+            let ctor = build_record_canonical_constructor(ctx, sym, tree, pos);
+            if let TreeKind::ClassDecl { ref mut defs, .. } = ctx.trees[tree].kind {
+                defs.insert(0, ctor);
+            }
+            default_ctor = Some(ctor);
+        }
+    }
+
+    // 2. For true enums, synthesize `values()` and `valueOf(String)` declarations.
+    if (cflags & flags::ENUM) != 0 {
+        let cty = ctx.syms[sym].ty;
+        let super_is_enum = if types::is_erroneous(ctx, cty) {
+            false
+        } else {
+            let st = types::supertype(ctx, cty);
+            ctx.types[st]
+                .tsym
+                .is_some_and(|s| (ctx.syms[s].flags & flags::ENUM) != 0)
+        };
+        if !super_is_enum {
+            add_enum_members(ctx, sym, env, pos);
+        }
+    }
+
+    // 3. Enter class body members via `member_enter`.
+    let defs = match &ctx.trees[tree].kind {
+        TreeKind::ClassDecl { defs, .. } => defs.clone(),
+        _ => Vec::new(),
+    };
+    if is_record {
+        let mut to_enter = Vec::new();
+        for def in defs {
+            if is_record_field(ctx, def) {
+                continue;
+            }
+            if tree_info::is_constructor(&ctx.trees, def, &ctx.names) && Some(def) != default_ctor {
+                continue;
+            }
+            to_enter.push(def);
+        }
+        member_enter::member_enter_list(ctx, &to_enter, env);
+        add_record_members_if_needed(ctx, sym, tree, env, pos);
+    } else {
+        member_enter::member_enter_list(ctx, &defs, env);
+    }
+
+    // 4. Initialize `AnnotationTypeMeta` for `@interface` declarations.
+    if (cflags & flags::ANNOTATION) != 0
+        && let SymKind::Class(cd) = &mut ctx.syms[sym].detail
+        && cd.annotation_type_metadata.is_none()
+    {
+        cd.annotation_type_metadata = Some(AnnotationTypeMeta::default());
+    }
+}
+
+fn has_constructors(ctx: &CompilerContext<'_>, cdef: TreeId) -> bool {
+    let TreeKind::ClassDecl { ref defs, .. } = ctx.trees[cdef].kind else {
+        return false;
+    };
+    defs.iter()
+        .any(|&d| tree_info::is_constructor(&ctx.trees, d, &ctx.names))
+}
+
+fn build_default_constructor(
+    ctx: &mut CompilerContext<'_>,
+    sym: SymId,
+    env: EnvId,
+    pos: Pos,
+) -> Option<TreeId> {
+    let cflags = ctx.syms[sym].flags;
+    let cty = ctx.syms[sym].ty;
+
+    let st = types::supertype(ctx, cty);
+    let super_tsym = ctx.types[st].tsym;
+    let enum_tsym = ctx.types[ctx.symtab.enum_type].tsym;
+
+    let mut ctor_flags =
+        if (cflags & flags::ENUM) != 0 && super_tsym == enum_tsym && enum_tsym.is_some() {
+            flags::PRIVATE | flags::GENERATEDCONSTR
+        } else if (cflags & flags::IMPLICIT_CLASS) != 0 {
+            flags::PUBLIC | flags::GENERATEDCONSTR
+        } else {
+            (cflags & flags::ACCESS_FLAGS) | flags::GENERATEDCONSTR
+        };
+
+    // Anonymous class constructor mirrors the chosen superclass constructor if available.
+    let mut param_trees = Vec::new();
+    let mut super_arg_names = Vec::new();
+    let mut encl_param_name: Option<NameId> = None;
+
+    if check::is_anonymous(ctx, sym)
+        && let Some(next_env) = ctx.envs[env].next
+        && let TreeKind::NewClass {
+            encl,
+            constructor: Some(super_ctor),
+            ..
+        } = ctx.trees[ctx.envs[next_env].tree].kind
+    {
+        if ctx.syms[super_ctor].kind == Kind::Err {
+            return None;
+        }
+        ctor_flags |= flags::ANONCONSTR | (ctx.syms[super_ctor].flags & flags::VARARGS);
+        let mut p_idx = 0usize;
+        if let Some(encl_expr) = encl
+            && let Some(encl_ty) = ctx.trees[encl_expr].ty
+            && ctx.types[encl_ty].tag != TypeTag::None
+        {
+            ctor_flags |= flags::ANONCONSTR_BASED;
+            let pname = ctx.names.from_str(&format!("x{p_idx}"));
+            p_idx += 1;
+            encl_param_name = Some(pname);
+            param_trees.push(make_synthetic_param(
+                ctx,
+                pos,
+                flags::PARAMETER,
+                pname,
+                encl_ty,
+            ));
+        }
+        let mty = types::member_type(ctx, cty, super_ctor);
+        let argtypes = types::param_types(ctx, mty);
+        for arg_ty in argtypes {
+            let pname = ctx.names.from_str(&format!("x{p_idx}"));
+            p_idx += 1;
+            super_arg_names.push(pname);
+            param_trees.push(make_synthetic_param(
+                ctx,
+                pos,
+                flags::PARAMETER,
+                pname,
+                arg_ty,
+            ));
+        }
+    }
+
+    // Build body `{ super(...); }` (empty `{}` for `java.lang.Object`).
+    let mut stats = Vec::new();
+    let is_object = types::flat_name(ctx, sym) == ctx.names.java_lang_object;
+    if !is_object {
+        ctx.make.at(pos);
+        let super_name = ctx.names._super;
+        let meth = if let Some(ep) = encl_param_name {
+            let id = ctx.make.ident(&mut ctx.trees, ep);
+            ctx.make.select(&mut ctx.trees, id, super_name)
+        } else {
+            ctx.make.ident(&mut ctx.trees, super_name)
+        };
+        let mut args = Vec::with_capacity(super_arg_names.len());
+        for aname in super_arg_names {
+            args.push(ctx.make.ident(&mut ctx.trees, aname));
+        }
+        let call = ctx.make.apply(&mut ctx.trees, Vec::new(), meth, args);
+        let exec = ctx.make.exec(&mut ctx.trees, call);
+        stats.push(exec);
+    }
+
+    ctx.make.at(pos);
+    let body = ctx.make.block(&mut ctx.trees, 0, stats);
+    let mods = ctx.make.modifiers(&mut ctx.trees, ctor_flags, Vec::new());
+    let init_name = ctx.names.init;
+    Some(ctx.make.make(
+        &mut ctx.trees,
+        TreeKind::MethodDecl {
+            mods,
+            name: init_name,
+            restype: None,
+            typarams: Vec::new(),
+            recvparam: None,
+            params: param_trees,
+            thrown: Vec::new(),
+            body: Some(body),
+            default_value: None,
+            sym: None,
+        },
+    ))
+}
+
+fn find_canonical_constructor(ctx: &mut CompilerContext<'_>, cdef: TreeId) -> Option<TreeId> {
+    let defs = match &ctx.trees[cdef].kind {
+        TreeKind::ClassDecl { defs, .. } => defs.clone(),
+        _ => return None,
+    };
+    let mut comp_erased = Vec::new();
+    for &def in &defs {
+        if is_record_field(ctx, def)
+            && let TreeKind::VarDecl {
+                sym: Some(fsym), ..
+            } = ctx.trees[def].kind
+        {
+            comp_erased.push(types::erasure(ctx, ctx.syms[fsym].ty));
+        }
+    }
+
+    for &def in &defs {
+        if !tree_info::is_constructor(&ctx.trees, def, &ctx.names) {
+            continue;
+        }
+        if let TreeKind::MethodDecl { ref params, .. } = ctx.trees[def].kind {
+            if params.len() != comp_erased.len() {
+                continue;
+            }
+            let params_clone = params.clone();
+            let mut param_erased = Vec::with_capacity(params_clone.len());
+            for p in params_clone {
+                let pty = match ctx.trees[p].kind {
+                    TreeKind::VarDecl {
+                        sym: Some(psym), ..
+                    } => ctx.syms[psym].ty,
+                    _ => ctx.symtab.err_type,
+                };
+                param_erased.push(types::erasure(ctx, pty));
+            }
+            if types::is_same_types(ctx, &param_erased, &comp_erased) {
+                return Some(def);
+            }
+        }
+    }
+    None
+}
+
+fn build_record_canonical_constructor(
+    ctx: &mut CompilerContext<'_>,
+    sym: SymId,
+    cdef: TreeId,
+    pos: Pos,
+) -> TreeId {
+    let defs = match &ctx.trees[cdef].kind {
+        TreeKind::ClassDecl { defs, .. } => defs.clone(),
+        _ => Vec::new(),
+    };
+    let record_fields: Vec<TreeId> = defs
+        .into_iter()
+        .filter(|&d| is_record_field(ctx, d))
+        .collect();
+
+    let mut param_trees = Vec::with_capacity(record_fields.len());
+    let mut field_assigns = Vec::with_capacity(record_fields.len());
+    let last_idx = record_fields.len().saturating_sub(1);
+
+    for (idx, &fdecl) in record_fields.iter().enumerate() {
+        let (fmods, fname, fsym_opt) = match ctx.trees[fdecl].kind {
+            TreeKind::VarDecl {
+                mods, name, sym, ..
+            } => (mods, name, sym),
+            _ => continue,
+        };
+        let fty = fsym_opt.map_or(ctx.symtab.err_type, |s| ctx.syms[s].ty);
+        let is_varargs =
+            idx == last_idx && (tree_info::flags(&ctx.trees, fmods) & flags::VARARGS) != 0;
+        let pflags = flags::GENERATED_MEMBER
+            | flags::PARAMETER
+            | flags::RECORD
+            | if is_varargs { flags::VARARGS } else { 0 };
+        param_trees.push(make_synthetic_param(ctx, pos, pflags, fname, fty));
+        field_assigns.push(fname);
+    }
+
+    // Body: `{ super(); this.c1 = c1; ... }`
+    ctx.make.at(pos);
+    let mut stats = Vec::with_capacity(1 + field_assigns.len());
+    let super_ident = ctx.make.ident(&mut ctx.trees, ctx.names._super);
+    let super_call = ctx
+        .make
+        .apply(&mut ctx.trees, Vec::new(), super_ident, Vec::new());
+    stats.push(ctx.make.exec(&mut ctx.trees, super_call));
+
+    let this_name = ctx.names._this;
+    for fname in field_assigns {
+        let this_id = ctx.make.ident(&mut ctx.trees, this_name);
+        let lhs = ctx.make.select(&mut ctx.trees, this_id, fname);
+        let rhs = ctx.make.ident(&mut ctx.trees, fname);
+        let asg = ctx.make.assign(&mut ctx.trees, lhs, rhs);
+        stats.push(ctx.make.exec(&mut ctx.trees, asg));
+    }
+
+    let body = ctx.make.block(&mut ctx.trees, 0, stats);
+    let ctor_flags =
+        (ctx.syms[sym].flags & flags::ACCESS_FLAGS) | flags::GENERATEDCONSTR | flags::RECORD;
+    let mods = ctx.make.modifiers(&mut ctx.trees, ctor_flags, Vec::new());
+    let init_name = ctx.names.init;
+    ctx.make.make(
+        &mut ctx.trees,
+        TreeKind::MethodDecl {
+            mods,
+            name: init_name,
+            restype: None,
+            typarams: Vec::new(),
+            recvparam: None,
+            params: param_trees,
+            thrown: Vec::new(),
+            body: Some(body),
+            default_value: None,
+            sym: None,
+        },
+    )
+}
+
+fn add_enum_members(ctx: &mut CompilerContext<'_>, sym: SymId, env: EnvId, pos: Pos) {
+    let cty = ctx.syms[sym].ty;
+    let arr_ty = types::make_array_type(ctx, cty);
+
+    // `public static E[] values()`
+    let values_ret = make_synthetic_type_tree(ctx, pos, arr_ty);
+    ctx.make.at(pos);
+    let values_mods = ctx
+        .make
+        .modifiers(&mut ctx.trees, flags::PUBLIC | flags::STATIC, Vec::new());
+    let values_name = ctx.names.values;
+    let values_decl = ctx.make.make(
+        &mut ctx.trees,
+        TreeKind::MethodDecl {
+            mods: values_mods,
+            name: values_name,
+            restype: Some(values_ret),
+            typarams: Vec::new(),
+            recvparam: None,
+            params: Vec::new(),
+            thrown: Vec::new(),
+            body: None,
+            default_value: None,
+            sym: None,
+        },
+    );
+    member_enter::member_enter(ctx, values_decl, env);
+
+    // `public static E valueOf(String name)`
+    let value_of_ret = make_synthetic_type_tree(ctx, pos, cty);
+    let param_name = ctx.names._name;
+    let str_ty = ctx.symtab.string_type;
+    let name_param = make_synthetic_param(
+        ctx,
+        pos,
+        flags::PARAMETER | flags::MANDATED,
+        param_name,
+        str_ty,
+    );
+    ctx.make.at(pos);
+    let value_of_mods =
+        ctx.make
+            .modifiers(&mut ctx.trees, flags::PUBLIC | flags::STATIC, Vec::new());
+    let value_of_name = ctx.names.value_of;
+    let value_of_decl = ctx.make.make(
+        &mut ctx.trees,
+        TreeKind::MethodDecl {
+            mods: value_of_mods,
+            name: value_of_name,
+            restype: Some(value_of_ret),
+            typarams: Vec::new(),
+            recvparam: None,
+            params: vec![name_param],
+            thrown: Vec::new(),
+            body: None,
+            default_value: None,
+            sym: None,
+        },
+    );
+    member_enter::member_enter(ctx, value_of_decl, env);
+}
+
+fn add_record_members_if_needed(
+    ctx: &mut CompilerContext<'_>,
+    sym: SymId,
+    cdef: TreeId,
+    env: EnvId,
+    pos: Pos,
+) {
+    let rec_meth_flags = flags::PUBLIC | flags::RECORD | flags::FINAL | flags::GENERATED_MEMBER;
+
+    // 1. `public final String toString()`
+    let to_string_name = ctx.names.to_string;
+    if lookup_method(ctx, sym, to_string_name, &[]).is_none() {
+        let ret = make_synthetic_type_tree(ctx, pos, ctx.symtab.string_type);
+        ctx.make.at(pos);
+        let mods = ctx
+            .make
+            .modifiers(&mut ctx.trees, rec_meth_flags, Vec::new());
+        let decl = ctx.make.make(
+            &mut ctx.trees,
+            TreeKind::MethodDecl {
+                mods,
+                name: to_string_name,
+                restype: Some(ret),
+                typarams: Vec::new(),
+                recvparam: None,
+                params: Vec::new(),
+                thrown: Vec::new(),
+                body: None,
+                default_value: None,
+                sym: None,
+            },
+        );
+        member_enter::member_enter(ctx, decl, env);
+    }
+
+    // 2. `public final int hashCode()`
+    let hash_code_name = ctx.names.hash_code;
+    if lookup_method(ctx, sym, hash_code_name, &[]).is_none() {
+        let ret = make_synthetic_type_tree(ctx, pos, ctx.symtab.int_type);
+        ctx.make.at(pos);
+        let mods = ctx
+            .make
+            .modifiers(&mut ctx.trees, rec_meth_flags, Vec::new());
+        let decl = ctx.make.make(
+            &mut ctx.trees,
+            TreeKind::MethodDecl {
+                mods,
+                name: hash_code_name,
+                restype: Some(ret),
+                typarams: Vec::new(),
+                recvparam: None,
+                params: Vec::new(),
+                thrown: Vec::new(),
+                body: None,
+                default_value: None,
+                sym: None,
+            },
+        );
+        member_enter::member_enter(ctx, decl, env);
+    }
+
+    // 3. `public final boolean equals(Object o)`
+    let equals_name = ctx.names.equals;
+    let obj_ty = ctx.symtab.object_type;
+    if lookup_method(ctx, sym, equals_name, &[obj_ty]).is_none() {
+        let ret = make_synthetic_type_tree(ctx, pos, ctx.symtab.boolean_type);
+        let o_name = ctx.names.from_str("o");
+        let o_param = make_synthetic_param(ctx, pos, flags::PARAMETER, o_name, obj_ty);
+        ctx.make.at(pos);
+        let mods = ctx
+            .make
+            .modifiers(&mut ctx.trees, rec_meth_flags, Vec::new());
+        let decl = ctx.make.make(
+            &mut ctx.trees,
+            TreeKind::MethodDecl {
+                mods,
+                name: equals_name,
+                restype: Some(ret),
+                typarams: Vec::new(),
+                recvparam: None,
+                params: vec![o_param],
+                thrown: Vec::new(),
+                body: None,
+                default_value: None,
+                sym: None,
+            },
+        );
+        member_enter::member_enter(ctx, decl, env);
+    }
+
+    // 4. Strip `VARARGS` from record backing fields and synthesize accessor methods.
+    let defs = match &ctx.trees[cdef].kind {
+        TreeKind::ClassDecl { defs, .. } => defs.clone(),
+        _ => Vec::new(),
+    };
+    let rec_comps = match &ctx.syms[sym].detail {
+        SymKind::Class(cd) => cd.record_components.clone(),
+        _ => Vec::new(),
+    };
+    let obj_tsym = ctx.types[obj_ty].tsym;
+
+    let record_field_decls: Vec<TreeId> = defs
+        .into_iter()
+        .filter(|&d| is_record_field(ctx, d))
+        .collect();
+    for (idx, fdecl) in record_field_decls.into_iter().enumerate() {
+        if let TreeKind::VarDecl {
+            mods,
+            name,
+            sym: Some(fsym),
+            ..
+        } = ctx.trees[fdecl].kind
+        {
+            if let TreeKind::Modifiers { ref mut flags, .. } = ctx.trees[mods].kind {
+                *flags &= !flags::VARARGS;
+            }
+            ctx.syms[fsym].flags &= !flags::VARARGS;
+
+            // Skip accessor generation if name collides with a zero-arg Object method.
+            if let Some(osym) = obj_tsym
+                && lookup_method(ctx, osym, name, &[]).is_some()
+            {
+                continue;
+            }
+
+            let existing = lookup_method(ctx, sym, name, &[]);
+            let accessor_sym = if let Some(impl_sym) = existing
+                && (ctx.syms[impl_sym].flags & flags::GENERATED_MEMBER) == 0
+            {
+                impl_sym
+            } else {
+                let fpos = ctx.trees[fdecl].pos;
+                let fty = ctx.syms[fsym].ty;
+                let ret = make_synthetic_type_tree(ctx, fpos, fty);
+                let orig_anns = match &ctx.trees[mods].kind {
+                    TreeKind::Modifiers { annotations, .. } => annotations.clone(),
+                    _ => Vec::new(),
+                };
+                ctx.make.at(fpos);
+                let gmods = ctx.make.modifiers(
+                    &mut ctx.trees,
+                    flags::PUBLIC | flags::GENERATED_MEMBER,
+                    orig_anns,
+                );
+                let getter = ctx.make.make(
+                    &mut ctx.trees,
+                    TreeKind::MethodDecl {
+                        mods: gmods,
+                        name,
+                        restype: Some(ret),
+                        typarams: Vec::new(),
+                        recvparam: None,
+                        params: Vec::new(),
+                        thrown: Vec::new(),
+                        body: None,
+                        default_value: None,
+                        sym: None,
+                    },
+                );
+                member_enter::member_enter(ctx, getter, env);
+                match ctx.trees[getter].kind {
+                    TreeKind::MethodDecl { sym: Some(gs), .. } => gs,
+                    _ => continue,
+                }
+            };
+
+            if let Some(&rc_sym) = rec_comps.get(idx)
+                && let SymKind::Var(ref mut vd) = ctx.syms[rc_sym].detail
+            {
+                vd.accessor = Some(accessor_sym);
+            }
+        }
+    }
+}
+
+fn lookup_method(
+    ctx: &mut CompilerContext<'_>,
+    csym: SymId,
+    name: NameId,
+    argtypes: &[TypeId],
+) -> Option<SymId> {
+    ctx.complete(csym);
+    let scope = match &ctx.syms[csym].detail {
+        SymKind::Class(c) => c.members_field?,
+        _ => return None,
+    };
+    for s in ctx.scopes.get_symbols_by_name(scope, name) {
+        if ctx.syms[s].kind == Kind::Mth {
+            let ptypes = types::param_types(ctx, ctx.syms[s].ty);
+            if types::is_same_types(ctx, &ptypes, argtypes) {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+// =========================================================================
+// Synthetic tree helpers
+// =========================================================================
+
+fn make_synthetic_type_tree(ctx: &mut CompilerContext<'_>, pos: Pos, ty: TypeId) -> TreeId {
+    ctx.make.at(pos);
+    let tag = ctx.types[ty].tag;
+    if tag.is_primitive() || tag == TypeTag::Void {
+        return ctx
+            .make
+            .make_typed(&mut ctx.trees, ty, TreeKind::TypeIdent { typetag: tag });
+    }
+    if let TypeKind::Array { elemtype } = ctx.types[ty].kind {
+        let elem_tree = make_synthetic_type_tree(ctx, pos, elemtype);
+        return ctx.make.make_typed(
+            &mut ctx.trees,
+            ty,
+            TreeKind::TypeArray {
+                elemtype: elem_tree,
+            },
+        );
+    }
+    if let Some(tsym) = ctx.types[ty].tsym {
+        let name = ctx.syms[tsym].name;
+        return ctx.make.ident_sym(&mut ctx.trees, name, tsym, ty);
+    }
+    let err = ctx.names.error;
+    ctx.make.make_typed(
+        &mut ctx.trees,
+        ty,
+        TreeKind::Ident {
+            name: err,
+            sym: None,
+        },
+    )
+}
+
+fn make_synthetic_param(
+    ctx: &mut CompilerContext<'_>,
+    pos: Pos,
+    pflags: u64,
+    name: NameId,
+    ty: TypeId,
+) -> TreeId {
+    let type_tree = make_synthetic_type_tree(ctx, pos, ty);
+    ctx.make.at(pos);
+    let mods = ctx.make.modifiers(&mut ctx.trees, pflags, Vec::new());
+    let id = ctx.make.make(
+        &mut ctx.trees,
+        TreeKind::VarDecl {
+            mods,
+            name,
+            nameexpr: None,
+            vartype: Some(type_tree),
+            init: None,
+            sym: None,
+        },
+    );
+    ctx.trees[id].ty = Some(ty);
+    id
+}

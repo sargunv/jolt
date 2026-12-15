@@ -1,7 +1,850 @@
+/*
+ * Copyright (c) 2009, 2025, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.  Oracle designates this
+ * particular file as subject to the "Classpath" exception as provided
+ * by Oracle in the LICENSE file that accompanied this code.
+ */
 //! Rust port of OpenJDK javac 25.0.3 `comp/Modules.java`.
-use crate::code::SymId;
-use crate::context::CompilerContext;
-use crate::tree::TreeId;
 
-pub(crate) fn init_modules(_ctx: &mut CompilerContext<'_>, _roots: &[TreeId]) {}
-pub(crate) fn complete_module(_ctx: &mut CompilerContext<'_>, _sym: SymId) {}
+use std::cell::RefCell;
+use std::collections::{HashMap as StdHashMap, VecDeque};
+
+use hashbrown::{HashMap, HashSet};
+
+use crate::code::{
+    ClassSymData, Completer, ExportsDirective, Kind, ModuleSymData, OpensDirective,
+    ProvidesDirective, RequiresDirective, SymData, SymId, SymKind, TypeData, TypeKind,
+    TypeMetadata, TypeTag, flags,
+};
+use crate::context::CompilerContext;
+use crate::tree::{TreeId, TreeKind, tree_info};
+use crate::util::{NameId, convert};
+
+/// JVMS §4.7.25 `requires_flags` constants.
+pub(crate) const REQUIRES_TRANSITIVE: u16 = 0x0020;
+pub(crate) const REQUIRES_STATIC_PHASE: u16 = 0x0040;
+pub(crate) const REQUIRES_MANDATED: u16 = 0x8000;
+
+thread_local! {
+    /// Maps source `ModuleSymbol` -> its `TreeKind::ModuleDecl` `TreeId` for lazy completion.
+    static MODULE_DECLS: RefCell<HashMap<SymId, (TreeId, usize)>> = RefCell::new(HashMap::new());
+    /// Tracks whether `init_modules` has already completed for this compilation.
+    static MODULES_INITIALIZED: RefCell<bool> = const { RefCell::new(false) };
+}
+
+/// Reset per-thread module state at the start of a new compilation.
+fn reset_state() {
+    MODULE_DECLS.with(|m| m.borrow_mut().clear());
+    MODULES_INITIALIZED.with(|f| *f.borrow_mut() = false);
+}
+
+/// Return whether module initialization has completed.
+#[expect(dead_code, reason = "helper for Enter/TypeEnter module graph checks")]
+pub(crate) fn modules_initialized() -> bool {
+    MODULES_INITIALIZED.with(|f| *f.borrow())
+}
+
+/// Initialize modules across all parsed compilation units (`Modules.initModules`).
+///
+/// - Detects `module-info.java` (`TreeKind::ModuleDecl`), creates the named `ModuleSymbol`
+///   and its synthetic `module-info` `ClassSymbol`.
+/// - Populates `ctx.current_module`.
+/// - Resolves direct & transitive `requires`, automatic modules, and exported packages.
+/// - Switches `ctx.classpath` to a named view when compiling a named module.
+/// - Assigns `CompilationUnit.modle` on every root.
+pub(crate) fn init_modules(ctx: &mut CompilerContext<'_>, roots: &[TreeId]) {
+    reset_state();
+
+    // 1. Scan roots for `TreeKind::ModuleDecl`
+    let mut found_module: Option<(SymId, TreeId, usize)> = None;
+
+    for &root in roots {
+        let (src_idx, defs) = match &ctx.trees[root].kind {
+            TreeKind::CompilationUnit {
+                source_index, defs, ..
+            } => (*source_index, defs.clone()),
+            _ => continue,
+        };
+
+        for def in defs {
+            let (is_open, qualid, pos) = match ctx.trees[def].kind {
+                TreeKind::ModuleDecl {
+                    is_open, qualid, ..
+                } => (is_open, qualid, ctx.trees[def].pos),
+                _ => continue,
+            };
+
+            let mod_name = tree_info::full_name(&ctx.trees, qualid, &mut ctx.names);
+
+            if found_module.is_some() {
+                let prev = ctx.log.use_source(Some(src_idx));
+                let mname = ctx.names.as_str(mod_name).to_owned();
+                ctx.log.error(
+                    pos,
+                    "compiler.err.duplicate.module",
+                    vec![mname.clone()],
+                    format!("duplicate module: {mname}"),
+                );
+                ctx.log.use_source(prev);
+                continue;
+            }
+
+            let msym = enter_source_module(ctx, mod_name, is_open, src_idx);
+            if let TreeKind::ModuleDecl { ref mut sym, .. } = ctx.trees[def].kind {
+                *sym = Some(msym);
+            }
+            MODULE_DECLS.with(|m| {
+                m.borrow_mut().insert(msym, (def, src_idx));
+            });
+            found_module = Some((msym, def, src_idx));
+        }
+    }
+
+    // 2. Assign current_module and assign CompilationUnit.modle on all roots.
+    let active_module = if let Some((msym, _, _)) = found_module {
+        ctx.current_module = msym;
+        msym
+    } else {
+        ctx.current_module = ctx.symtab.unnamed_module;
+        ctx.symtab.unnamed_module
+    };
+
+    for &root in roots {
+        if let TreeKind::CompilationUnit { ref mut modle, .. } = ctx.trees[root].kind {
+            *modle = Some(active_module);
+        }
+    }
+
+    // 3. Always populate `java.base` from the classpath so `import module java.base` and
+    //    readable-package checks work for both named and unnamed compilations.
+    let target_name = ctx.names.as_str(ctx.syms[active_module].name).to_owned();
+    let java_base = ctx.symtab.java_base;
+    populate_binary_module(ctx, java_base, &target_name);
+
+    // 4. Complete the named module (if any) and compute readability + classpath named view.
+    if let Some((msym, _, _)) = found_module {
+        ctx.complete(msym);
+        setup_named_module_graph(ctx, msym);
+    } else {
+        setup_unnamed_module_graph(ctx, active_module);
+    }
+
+    MODULES_INITIALIZED.with(|f| *f.borrow_mut() = true);
+}
+
+/// Complete a `ModuleSymbol` by resolving its `requires`, `exports`, `opens`,
+/// `uses`, and `provides` directives onto `ModuleSymData` (`Modules.completeModule`).
+pub(crate) fn complete_module(ctx: &mut CompilerContext<'_>, sym: SymId) {
+    let decl_entry = MODULE_DECLS.with(|m| m.borrow().get(&sym).copied());
+    let Some((mdecl, src_idx)) = decl_entry else {
+        // Binary module completion: load from classpath.
+        let target_name = ctx
+            .names
+            .as_str(ctx.syms[ctx.current_module].name)
+            .to_owned();
+        populate_binary_module(ctx, sym, &target_name);
+        return;
+    };
+
+    let prev_src = ctx.log.use_source(Some(src_idx));
+
+    let (is_open, directives) = match &ctx.trees[mdecl].kind {
+        TreeKind::ModuleDecl {
+            is_open,
+            directives,
+            ..
+        } => (*is_open, directives.clone()),
+        _ => {
+            ctx.log.use_source(prev_src);
+            return;
+        }
+    };
+
+    let self_name = ctx.syms[sym].name;
+    let self_name_str = ctx.names.as_str(self_name).to_owned();
+
+    let mut requires: Vec<RequiresDirective> = Vec::new();
+    let mut exports: Vec<ExportsDirective> = Vec::new();
+    let mut opens: Vec<OpensDirective> = Vec::new();
+    let mut uses: Vec<SymId> = Vec::new();
+    let mut provides: Vec<ProvidesDirective> = Vec::new();
+
+    let mut seen_requires: HashSet<NameId> = HashSet::new();
+    let mut seen_exports: HashSet<NameId> = HashSet::new();
+    let mut seen_opens: HashSet<NameId> = HashSet::new();
+    let mut requires_java_base = false;
+
+    for dir in directives {
+        let pos = ctx.trees[dir].pos;
+        match ctx.trees[dir].kind.clone() {
+            TreeKind::Requires {
+                is_transitive,
+                is_static_phase,
+                module_name,
+            } => {
+                let req_name = tree_info::full_name(&ctx.trees, module_name, &mut ctx.names);
+                if req_name == ctx.names.empty {
+                    continue;
+                }
+                if !seen_requires.insert(req_name) {
+                    let rstr = ctx.names.as_str(req_name).to_owned();
+                    ctx.log.error(
+                        pos,
+                        "compiler.err.duplicate.requires",
+                        vec![rstr.clone()],
+                        format!("duplicate requires: {rstr}"),
+                    );
+                    continue;
+                }
+                if req_name == self_name {
+                    let rstr = ctx.names.as_str(req_name).to_owned();
+                    ctx.log.error(
+                        pos,
+                        "compiler.err.cyclic.requires",
+                        vec![rstr.clone()],
+                        format!("cyclic dependence involving {rstr}"),
+                    );
+                    continue;
+                }
+
+                let mut rflags: u16 = 0;
+                if is_transitive {
+                    rflags |= REQUIRES_TRANSITIVE;
+                }
+                if is_static_phase {
+                    rflags |= REQUIRES_STATIC_PHASE;
+                }
+                if req_name == ctx.names.java_base {
+                    requires_java_base = true;
+                    if is_transitive || is_static_phase {
+                        ctx.log.error(
+                            pos,
+                            "compiler.err.mod.not.allowed.here",
+                            vec!["java.base".to_owned()],
+                            "modifier not allowed on requires java.base".to_owned(),
+                        );
+                    }
+                }
+
+                match load_module(ctx, req_name, &self_name_str) {
+                    Some(req_sym) => {
+                        let version = match &ctx.syms[req_sym].detail {
+                            SymKind::Module(m) => m.version,
+                            _ => None,
+                        };
+                        requires.push(RequiresDirective {
+                            module: req_sym,
+                            flags: rflags,
+                            version,
+                        });
+                    }
+                    None => {
+                        let rstr = ctx.names.as_str(req_name).to_owned();
+                        ctx.log.error(
+                            pos,
+                            "compiler.err.module.not.found",
+                            vec![rstr.clone()],
+                            format!("module not found: {rstr}"),
+                        );
+                    }
+                }
+            }
+            TreeKind::Exports {
+                qualid,
+                module_names,
+            } => {
+                let pkg_name = tree_info::full_name(&ctx.trees, qualid, &mut ctx.names);
+                if pkg_name == ctx.names.empty {
+                    continue;
+                }
+                if !seen_exports.insert(pkg_name) {
+                    let pstr = ctx.names.as_str(pkg_name).to_owned();
+                    ctx.log.error(
+                        pos,
+                        "compiler.err.duplicate.exports",
+                        vec![pstr.clone()],
+                        format!("duplicate exports: {pstr}"),
+                    );
+                    continue;
+                }
+                let pkg_sym = ctx.symtab.enter_package(
+                    sym,
+                    pkg_name,
+                    &mut ctx.names,
+                    &mut ctx.types,
+                    &mut ctx.syms,
+                    &mut ctx.scopes,
+                );
+                let target_mods = module_names.map(|targets| {
+                    let mut seen_t = HashSet::new();
+                    let mut out = Vec::with_capacity(targets.len());
+                    for t in targets {
+                        let tpos = ctx.trees[t].pos;
+                        let tname = tree_info::full_name(&ctx.trees, t, &mut ctx.names);
+                        if !seen_t.insert(tname) {
+                            let tstr = ctx.names.as_str(tname).to_owned();
+                            ctx.log.error(
+                                tpos,
+                                "compiler.err.duplicate.module.on.exports",
+                                vec![tstr.clone()],
+                                format!("duplicate module on exports: {tstr}"),
+                            );
+                            continue;
+                        }
+                        out.push(get_or_create_module_symbol(ctx, tname));
+                    }
+                    out
+                });
+                exports.push(ExportsDirective {
+                    package: pkg_sym,
+                    modules: target_mods,
+                    flags: 0,
+                });
+            }
+            TreeKind::Opens {
+                qualid,
+                module_names,
+            } => {
+                if is_open {
+                    ctx.log.error(
+                        pos,
+                        "compiler.err.no.opens.unless.strong",
+                        Vec::new(),
+                        "opens directive not allowed in open module".to_owned(),
+                    );
+                    continue;
+                }
+                let pkg_name = tree_info::full_name(&ctx.trees, qualid, &mut ctx.names);
+                if pkg_name == ctx.names.empty {
+                    continue;
+                }
+                if !seen_opens.insert(pkg_name) {
+                    let pstr = ctx.names.as_str(pkg_name).to_owned();
+                    ctx.log.error(
+                        pos,
+                        "compiler.err.duplicate.opens",
+                        vec![pstr.clone()],
+                        format!("duplicate opens: {pstr}"),
+                    );
+                    continue;
+                }
+                let pkg_sym = ctx.symtab.enter_package(
+                    sym,
+                    pkg_name,
+                    &mut ctx.names,
+                    &mut ctx.types,
+                    &mut ctx.syms,
+                    &mut ctx.scopes,
+                );
+                let target_mods = module_names.map(|targets| {
+                    let mut seen_t = HashSet::new();
+                    let mut out = Vec::with_capacity(targets.len());
+                    for t in targets {
+                        let tpos = ctx.trees[t].pos;
+                        let tname = tree_info::full_name(&ctx.trees, t, &mut ctx.names);
+                        if !seen_t.insert(tname) {
+                            let tstr = ctx.names.as_str(tname).to_owned();
+                            ctx.log.error(
+                                tpos,
+                                "compiler.err.duplicate.module.on.opens",
+                                vec![tstr.clone()],
+                                format!("duplicate module on opens: {tstr}"),
+                            );
+                            continue;
+                        }
+                        out.push(get_or_create_module_symbol(ctx, tname));
+                    }
+                    out
+                });
+                opens.push(OpensDirective {
+                    package: pkg_sym,
+                    modules: target_mods,
+                    flags: 0,
+                });
+            }
+            TreeKind::Uses { qualid } => {
+                let svc_name = tree_info::full_name(&ctx.trees, qualid, &mut ctx.names);
+                if svc_name != ctx.names.empty {
+                    let csym = enter_module_class_ref(ctx, sym, svc_name);
+                    uses.push(csym);
+                }
+            }
+            TreeKind::Provides {
+                service_name,
+                impl_names,
+            } => {
+                let svc_name = tree_info::full_name(&ctx.trees, service_name, &mut ctx.names);
+                if svc_name == ctx.names.empty {
+                    continue;
+                }
+                let service = enter_module_class_ref(ctx, sym, svc_name);
+                let mut impls = Vec::with_capacity(impl_names.len());
+                for imp in impl_names {
+                    let iname = tree_info::full_name(&ctx.trees, imp, &mut ctx.names);
+                    if iname != ctx.names.empty {
+                        impls.push(enter_module_class_ref(ctx, sym, iname));
+                    }
+                }
+                provides.push(ProvidesDirective { service, impls });
+            }
+            _ => {}
+        }
+    }
+
+    // Add implicit `requires mandated java.base` unless compiling `java.base` itself.
+    if self_name != ctx.names.java_base && !requires_java_base {
+        let jb = ctx.symtab.java_base;
+        let jb_version = match &ctx.syms[jb].detail {
+            SymKind::Module(m) => m.version,
+            _ => None,
+        };
+        requires.insert(
+            0,
+            RequiresDirective {
+                module: jb,
+                flags: REQUIRES_MANDATED,
+                version: jb_version,
+            },
+        );
+    }
+
+    if let SymKind::Module(mdata) = &mut ctx.syms[sym].detail {
+        mdata.requires = requires;
+        mdata.exports = exports;
+        mdata.opens = opens;
+        mdata.uses = uses;
+        mdata.provides = provides;
+    }
+
+    ctx.log.use_source(prev_src);
+}
+
+/// Look up a module by name in `ctx.symtab.modules` or load it from `ctx.classpath`
+/// (`Modules.getObservableModule` / `Symtab.enterModule`).
+pub(crate) fn load_module(
+    ctx: &mut CompilerContext<'_>,
+    mod_name: NameId,
+    target_module_name: &str,
+) -> Option<SymId> {
+    if let Some(&existing) = ctx.symtab.modules.get(&mod_name) {
+        // Ensure binary module exports/requires are populated.
+        if !is_source_module(existing) {
+            let needs_fill = match &ctx.syms[existing].detail {
+                SymKind::Module(m) => m.exports.is_empty() && m.requires.is_empty(),
+                _ => false,
+            };
+            if needs_fill {
+                populate_binary_module(ctx, existing, target_module_name);
+            }
+        }
+        return Some(existing);
+    }
+
+    let name_str = ctx.names.as_str(mod_name).to_owned();
+    let bin = ctx.classpath.module(&name_str, target_module_name).ok()??;
+    let msym = alloc_module_symbol(ctx, mod_name, false, false, Completer::None);
+    ctx.symtab.modules.insert(mod_name, msym);
+    apply_binary_module(ctx, msym, &bin, target_module_name);
+    Some(msym)
+}
+
+fn is_source_module(sym: SymId) -> bool {
+    MODULE_DECLS.with(|m| m.borrow().contains_key(&sym))
+}
+
+fn enter_source_module(
+    ctx: &mut CompilerContext<'_>,
+    mod_name: NameId,
+    is_open: bool,
+    src_idx: usize,
+) -> SymId {
+    let msym = if mod_name == ctx.names.java_base {
+        let jb = ctx.symtab.java_base;
+        if let SymKind::Module(m) = &mut ctx.syms[jb].detail {
+            m.is_open = is_open;
+        }
+        ctx.syms[jb].completer = Completer::Modules;
+        jb
+    } else {
+        let sym = alloc_module_symbol(ctx, mod_name, is_open, false, Completer::Modules);
+        ctx.symtab.modules.insert(mod_name, sym);
+        sym
+    };
+
+    // Create the synthetic `module-info` ClassSymbol owned by `msym`.
+    let sourcefile = ctx
+        .log
+        .sources
+        .get(src_idx)
+        .and_then(|s| s.path.file_name())
+        .and_then(|n| n.to_str())
+        .map(str::to_owned);
+    let mi_name = ctx.names.module_info;
+    let mi_sym = ctx.syms.alloc(SymData {
+        kind: Kind::Typ,
+        flags: flags::MODULE | flags::FROM_SOURCE,
+        name: mi_name,
+        owner: Some(msym),
+        ty: ctx.symtab.no_type,
+        erasure_field: None,
+        completer: Completer::None,
+        metadata: Default::default(),
+        detail: SymKind::Class(ClassSymData {
+            members_field: None,
+            fullname: mi_name,
+            flatname: mi_name,
+            sourcefile,
+            is_binary: false,
+            trans_local: None,
+            record_components: Vec::new(),
+            permitted: Vec::new(),
+            nest_host: None,
+            nest_members: Vec::new(),
+            enclosing_method: None,
+            annotation_type_metadata: None,
+        }),
+    });
+    let mi_ty = ctx
+        .types
+        .alloc_class(ctx.symtab.no_type, Vec::new(), mi_sym);
+    ctx.syms[mi_sym].ty = mi_ty;
+    let mi_scope = ctx.scopes.create_writeable(mi_sym, None);
+    if let SymKind::Class(c) = &mut ctx.syms[mi_sym].detail {
+        c.members_field = Some(mi_scope);
+    }
+    if let SymKind::Module(m) = &mut ctx.syms[msym].detail {
+        m.module_info = Some(mi_sym);
+    }
+
+    msym
+}
+
+fn alloc_module_symbol(
+    ctx: &mut CompilerContext<'_>,
+    name: NameId,
+    is_open: bool,
+    is_unnamed: bool,
+    completer: Completer,
+) -> SymId {
+    let mtype = ctx.types.alloc(TypeData {
+        tag: TypeTag::Module,
+        tsym: None,
+        metadata: TypeMetadata::default(),
+        kind: TypeKind::Module,
+    });
+    let sym = ctx.syms.alloc(SymData {
+        kind: Kind::Mdl,
+        flags: 0,
+        name,
+        owner: None,
+        ty: mtype,
+        erasure_field: None,
+        completer,
+        metadata: Default::default(),
+        detail: SymKind::Module(ModuleSymData {
+            is_open,
+            is_unnamed,
+            ..Default::default()
+        }),
+    });
+    ctx.types[mtype].tsym = Some(sym);
+    sym
+}
+
+fn get_or_create_module_symbol(ctx: &mut CompilerContext<'_>, name: NameId) -> SymId {
+    if let Some(&existing) = ctx.symtab.modules.get(&name) {
+        return existing;
+    }
+    let sym = alloc_module_symbol(ctx, name, false, false, Completer::None);
+    ctx.symtab.modules.insert(name, sym);
+    sym
+}
+
+fn populate_binary_module(ctx: &mut CompilerContext<'_>, msym: SymId, target_module_name: &str) {
+    let mod_name_str = ctx.names.as_str(ctx.syms[msym].name).to_owned();
+    if mod_name_str.is_empty() {
+        return;
+    }
+    let Ok(Some(bin)) = ctx.classpath.module(&mod_name_str, target_module_name) else {
+        return;
+    };
+    apply_binary_module(ctx, msym, &bin, target_module_name);
+}
+
+fn apply_binary_module(
+    ctx: &mut CompilerContext<'_>,
+    msym: SymId,
+    bin: &jolt_classpath::BinaryModule,
+    target_module_name: &str,
+) {
+    if bin.automatic {
+        ctx.syms[msym].flags |= flags::AUTOMATIC_MODULE;
+    }
+    let version = bin.version.as_deref().map(|v| ctx.names.from_str(v));
+
+    let mut exports = Vec::with_capacity(bin.exports.len());
+    for pkg_slash in &bin.exports {
+        let pkg_dot = convert::externalize(pkg_slash);
+        let pkg_name = ctx.names.from_str(&pkg_dot);
+        let pkg_sym = ctx.symtab.enter_package(
+            msym,
+            pkg_name,
+            &mut ctx.names,
+            &mut ctx.types,
+            &mut ctx.syms,
+            &mut ctx.scopes,
+        );
+        ctx.syms[pkg_sym].flags |= flags::EXISTS;
+        exports.push(ExportsDirective {
+            package: pkg_sym,
+            modules: None,
+            flags: 0,
+        });
+    }
+
+    let mut requires = Vec::with_capacity(bin.requires.len());
+    for req in &bin.requires {
+        let req_name = ctx.names.from_str(&req.name);
+        let req_sym = get_or_create_module_symbol(ctx, req_name);
+        let mut rflags = 0u16;
+        if req.transitive {
+            rflags |= REQUIRES_TRANSITIVE;
+        }
+        if req.optional {
+            rflags |= REQUIRES_STATIC_PHASE;
+        }
+        requires.push(RequiresDirective {
+            module: req_sym,
+            flags: rflags,
+            version: None,
+        });
+    }
+
+    if let SymKind::Module(mdata) = &mut ctx.syms[msym].detail {
+        mdata.version = version;
+        mdata.exports = exports;
+        mdata.requires = requires;
+    }
+    let _ = target_module_name;
+}
+
+/// Compute transitive readability, automatic module closure, visible packages, and
+/// switch `ctx.classpath` to the named module view (`Modules.computeTransitiveClosure`).
+fn setup_named_module_graph(ctx: &mut CompilerContext<'_>, root_mod: SymId) {
+    let target_name = ctx.names.as_str(ctx.syms[root_mod].name).to_owned();
+
+    // BFS over direct requires, then transitive requires of dependencies.
+    let mut read_modules: Vec<SymId> = Vec::new();
+    let mut seen: HashSet<SymId> = HashSet::new();
+    let mut queue: VecDeque<SymId> = VecDeque::new();
+    let mut reads_automatic = false;
+
+    // A module always reads itself.
+    seen.insert(root_mod);
+    read_modules.push(root_mod);
+
+    let direct_reqs = match &ctx.syms[root_mod].detail {
+        SymKind::Module(m) => m.requires.clone(),
+        _ => Vec::new(),
+    };
+
+    for req in direct_reqs {
+        if seen.insert(req.module) {
+            read_modules.push(req.module);
+            queue.push_back(req.module);
+            if (ctx.syms[req.module].flags & flags::AUTOMATIC_MODULE) != 0 {
+                reads_automatic = true;
+            }
+        }
+    }
+
+    while let Some(dep) = queue.pop_front() {
+        // Ensure transitive dependencies are loaded from classpath.
+        if !is_source_module(dep) {
+            let needs_fill = match &ctx.syms[dep].detail {
+                SymKind::Module(m) => m.exports.is_empty() && m.requires.is_empty(),
+                _ => false,
+            };
+            if needs_fill {
+                populate_binary_module(ctx, dep, &target_name);
+            }
+        }
+        let dep_reqs = match &ctx.syms[dep].detail {
+            SymKind::Module(m) => m.requires.clone(),
+            _ => Vec::new(),
+        };
+        for req in dep_reqs {
+            if (req.flags & REQUIRES_TRANSITIVE) != 0 && seen.insert(req.module) {
+                read_modules.push(req.module);
+                queue.push_back(req.module);
+                if (ctx.syms[req.module].flags & flags::AUTOMATIC_MODULE) != 0 {
+                    reads_automatic = true;
+                }
+            }
+        }
+    }
+
+    // JPMS rule: if a named module reads any automatic module, it reads ALL automatic modules.
+    if reads_automatic {
+        let auto_names: Vec<String> = ctx.classpath.automatic_modules().to_vec();
+        for auto_name in auto_names {
+            let nid = ctx.names.from_str(&auto_name);
+            if let Some(asym) = load_module(ctx, nid, &target_name)
+                && seen.insert(asym)
+            {
+                read_modules.push(asym);
+            }
+        }
+    }
+
+    // Build visible_packages and classpath named-view routing table.
+    let mut visible_packages: HashMap<NameId, SymId> = HashMap::new();
+    let mut resolved_names: Vec<String> = Vec::new();
+    let mut owners: StdHashMap<String, String> = StdHashMap::new();
+
+    for &rmod in &read_modules {
+        if rmod == root_mod {
+            continue;
+        }
+        let rmod_name = ctx.names.as_str(ctx.syms[rmod].name).to_owned();
+        if !rmod_name.is_empty() {
+            resolved_names.push(rmod_name.clone());
+        }
+
+        let r_exports = match &ctx.syms[rmod].detail {
+            SymKind::Module(m) => m.exports.clone(),
+            _ => Vec::new(),
+        };
+        for exp in r_exports {
+            if let Some(ref targets) = exp.modules
+                && !targets.contains(&root_mod)
+            {
+                continue;
+            }
+            let pkg_sym = exp.package;
+            let pkg_fullname = match &ctx.syms[pkg_sym].detail {
+                SymKind::Package(p) => p.fullname,
+                _ => continue,
+            };
+            let pkg_dot = ctx.names.as_str(pkg_fullname).to_owned();
+            let pkg_slash = convert::internalize(&pkg_dot);
+
+            if let Some(&prev_pkg) = visible_packages.get(&pkg_fullname)
+                && prev_pkg != pkg_sym
+            {
+                let prev_mod_name = match &ctx.syms[prev_pkg].detail {
+                    SymKind::Package(p) => p
+                        .modle
+                        .map(|m| ctx.names.as_str(ctx.syms[m].name).to_owned())
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                };
+                if prev_mod_name != rmod_name {
+                    let decl_pos = MODULE_DECLS
+                        .with(|m| m.borrow().get(&root_mod).map(|&(t, _)| ctx.trees[t].pos))
+                        .unwrap_or(crate::util::NOPOS);
+                    let src_idx = MODULE_DECLS.with(|m| m.borrow().get(&root_mod).map(|&(_, s)| s));
+                    let prev_src = ctx.log.use_source(src_idx);
+                    ctx.log.error(
+                        decl_pos,
+                        "compiler.err.package.clash.from.requires",
+                        vec![
+                            target_name.clone(),
+                            pkg_dot.clone(),
+                            prev_mod_name.clone(),
+                            rmod_name.clone(),
+                        ],
+                        format!(
+                            "module {target_name} reads package {pkg_dot} from both {prev_mod_name} and {rmod_name}"
+                        ),
+                    );
+                    ctx.log.use_source(prev_src);
+                    continue;
+                }
+            }
+
+            visible_packages.insert(pkg_fullname, pkg_sym);
+            owners.insert(pkg_slash, rmod_name.clone());
+        }
+    }
+
+    if let SymKind::Module(mdata) = &mut ctx.syms[root_mod].detail {
+        mdata.read_modules = read_modules;
+        mdata.visible_packages = visible_packages;
+    }
+
+    // Update `ctx.classpath` to the named module view when error-free.
+    if ctx.log.nerrors() == 0
+        && let Ok(named_cp) = ctx.classpath.named(&resolved_names, &owners)
+    {
+        *ctx.classpath = named_cp;
+    }
+}
+
+/// Set up readability for the unnamed module (reads `java.base`, all automatic modules,
+/// and any observable platform modules).
+fn setup_unnamed_module_graph(ctx: &mut CompilerContext<'_>, unnamed: SymId) {
+    let mut read_modules = vec![unnamed, ctx.symtab.java_base];
+    let mut visible_packages: HashMap<NameId, SymId> = HashMap::new();
+
+    // Populate java.base exported packages into visible_packages.
+    let jb = ctx.symtab.java_base;
+    let jb_exports = match &ctx.syms[jb].detail {
+        SymKind::Module(m) => m.exports.clone(),
+        _ => Vec::new(),
+    };
+    for exp in jb_exports {
+        if exp.modules.is_none()
+            && let SymKind::Package(p) = &ctx.syms[exp.package].detail
+        {
+            visible_packages.insert(p.fullname, exp.package);
+        }
+    }
+
+    // Also include automatic modules on module path if any.
+    let auto_names: Vec<String> = ctx.classpath.automatic_modules().to_vec();
+    for auto_name in auto_names {
+        let nid = ctx.names.from_str(&auto_name);
+        if let Some(asym) = load_module(ctx, nid, "") {
+            read_modules.push(asym);
+            let a_exports = match &ctx.syms[asym].detail {
+                SymKind::Module(m) => m.exports.clone(),
+                _ => Vec::new(),
+            };
+            for exp in a_exports {
+                if exp.modules.is_none()
+                    && let SymKind::Package(p) = &ctx.syms[exp.package].detail
+                {
+                    visible_packages.entry(p.fullname).or_insert(exp.package);
+                }
+            }
+        }
+    }
+
+    if let SymKind::Module(mdata) = &mut ctx.syms[unnamed].detail {
+        mdata.read_modules = read_modules;
+        mdata.visible_packages = visible_packages;
+    }
+}
+
+/// Enter or look up a class symbol referenced by a `uses` / `provides` directive.
+fn enter_module_class_ref(ctx: &mut CompilerContext<'_>, msym: SymId, fullname: NameId) -> SymId {
+    if let Some(&existing) = ctx.symtab.classes.get(&(msym, fullname)) {
+        return existing;
+    }
+    if let Some(&existing) = ctx.symtab.classes.get(&(ctx.symtab.java_base, fullname)) {
+        return existing;
+    }
+    ctx.symtab.enter_class(
+        msym,
+        fullname,
+        &mut ctx.names,
+        &mut ctx.types,
+        &mut ctx.syms,
+        &mut ctx.scopes,
+    )
+}
