@@ -1701,19 +1701,32 @@ fn collect_input_vars(
     let inst_formal = inf_ctx.as_inst_type(ctx, formal_ty);
 
     match ctx.trees[inner].kind.clone() {
-        TreeKind::Lambda { param_kind, .. } => {
+        TreeKind::Lambda {
+            param_kind, body, ..
+        } => {
             // If target type itself is an unsolved inference variable, it is an input variable!
             if rest.contains(&inst_formal) {
                 push_unique(out, inst_formal);
                 return;
             }
-            if param_kind == LambdaParamKind::Implicit
-                && let Some(desc) = types::find_descriptor_type(ctx, inst_formal)
-            {
-                let params = types::param_types(ctx, desc);
-                for &v in rest {
-                    if params.iter().any(|&p| types::contains(ctx, p, v)) {
-                        push_unique(out, v);
+            if let Some(desc) = types::find_descriptor_type(ctx, inst_formal) {
+                if param_kind == LambdaParamKind::Implicit {
+                    let params = types::param_types(ctx, desc);
+                    for &v in rest {
+                        if params.iter().any(|&p| types::contains(ctx, p, v)) {
+                            push_unique(out, v);
+                        }
+                    }
+                }
+                // JLS §18.5.2.2: recursively collect input variables from lambda return
+                // expressions (e.g. `s -> () -> {}` with target `Mapper<T, R>` depends on `R`
+                // as an input variable for the inner lambda `() -> {}`).
+                let ret = types::return_type(ctx, desc);
+                if ctx.types[ret].tag != TypeTag::Void {
+                    let mut ret_exprs = Vec::new();
+                    collect_return_expr_trees(ctx, body, &mut ret_exprs);
+                    for re in ret_exprs {
+                        collect_input_vars(ctx, re, env, ret, inf_ctx, rest, out);
                     }
                 }
             }
@@ -2113,7 +2126,20 @@ impl ArgumentAttr {
         if let Some(&cached) = self.standalone_cache.get(&arg) {
             return cached;
         }
-        if is_deferred_arg(ctx, arg) {
+        let inner = tree_info::skip_parens(&ctx.trees, arg);
+        let should_defer = match &ctx.trees[inner].kind {
+            TreeKind::Apply { typeargs, args, .. } => {
+                if args.iter().any(|&a| is_deferred_arg(ctx, a)) {
+                    true
+                } else if typeargs.is_empty() {
+                    is_poly_apply_speculative(ctx, arg, env)
+                } else {
+                    false
+                }
+            }
+            _ => is_deferred_arg(ctx, arg),
+        };
+        if should_defer {
             let def_ty = make_deferred_type(ctx, arg);
             self.standalone_cache.insert(arg, def_ty);
             return def_ty;
@@ -2122,6 +2148,116 @@ impl ArgumentAttr {
         self.standalone_cache.insert(arg, ty);
         ty
     }
+}
+
+fn collect_return_expr_trees(ctx: &CompilerContext<'_>, tree: TreeId, out: &mut Vec<TreeId>) {
+    match &ctx.trees[tree].kind {
+        TreeKind::Block { stats, .. } => {
+            for &s in stats {
+                collect_return_expr_trees_in_stat(ctx, s, out);
+            }
+        }
+        _ => out.push(tree),
+    }
+}
+
+fn collect_return_expr_trees_in_stat(
+    ctx: &CompilerContext<'_>,
+    tree: TreeId,
+    out: &mut Vec<TreeId>,
+) {
+    match &ctx.trees[tree].kind {
+        TreeKind::Return { expr: Some(e) } => out.push(*e),
+        TreeKind::Lambda { .. } | TreeKind::ClassDecl { .. } => {}
+        TreeKind::Block { stats, .. } => {
+            for &s in stats {
+                collect_return_expr_trees_in_stat(ctx, s, out);
+            }
+        }
+        TreeKind::If {
+            thenpart, elsepart, ..
+        } => {
+            collect_return_expr_trees_in_stat(ctx, *thenpart, out);
+            if let Some(ep) = elsepart {
+                collect_return_expr_trees_in_stat(ctx, *ep, out);
+            }
+        }
+        TreeKind::WhileLoop { body, .. }
+        | TreeKind::DoWhileLoop { body, .. }
+        | TreeKind::ForLoop { body, .. }
+        | TreeKind::EnhancedForLoop { body, .. }
+        | TreeKind::LabeledStatement { body, .. }
+        | TreeKind::Synchronized { body, .. } => {
+            collect_return_expr_trees_in_stat(ctx, *body, out);
+        }
+        TreeKind::Try {
+            body,
+            catchers,
+            finalizer,
+            ..
+        } => {
+            collect_return_expr_trees_in_stat(ctx, *body, out);
+            for &c in catchers {
+                if let TreeKind::Catch { body: cb, .. } = ctx.trees[c].kind {
+                    collect_return_expr_trees_in_stat(ctx, cb, out);
+                }
+            }
+            if let Some(fin) = finalizer {
+                collect_return_expr_trees_in_stat(ctx, *fin, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Probe speculatively whether a bare `Apply` argument (with no explicit type arguments and no
+/// poly sub-arguments) resolves to a poly generic method whose return type depends on one of its
+/// own method type parameters (`JLS §15.12` / `ArgumentAttr.ResolvedMethodType`).
+///
+/// Standalone calls (like `read()` or `n.get(0)`) return `false` so they are attributed eagerly
+/// as normal arguments, preserving exact error reporting and capture types!
+pub(crate) fn is_poly_apply_speculative(
+    ctx: &mut CompilerContext<'_>,
+    arg: TreeId,
+    env: EnvId,
+) -> bool {
+    let cloned = clone_tree(ctx, arg);
+    let mut info = ctx.envs[env].info.clone();
+    info.is_speculative = true;
+    let spec_env = ctx.envs.dup(env, cloned, info);
+    ctx.log.push_deferred();
+    let _ = attr::attrib_expr(ctx, cloned, spec_env);
+    let _ = ctx.log.pop_deferred();
+
+    let inner = tree_info::skip_parens(&ctx.trees, cloned);
+    let TreeKind::Apply { meth, .. } = ctx.trees[inner].kind else {
+        return false;
+    };
+    let Some(msym) = tree_info::symbol_for(&ctx.trees, meth) else {
+        return false;
+    };
+    let is_poly_method = |ctx: &CompilerContext<'_>, s: SymId| -> bool {
+        if ctx.syms[s].kind != Kind::Mth {
+            return false;
+        }
+        let mty = ctx.syms[s].ty;
+        if let TypeKind::ForAll { ref tvars, qtype } = ctx.types[mty].kind
+            && !tvars.is_empty()
+        {
+            let ret = types::return_type(ctx, qtype);
+            return tvars.iter().any(|&tv| types::contains(ctx, ret, tv));
+        }
+        false
+    };
+    if is_poly_method(ctx, msym) {
+        return true;
+    }
+    if ctx.syms[msym].kind == Kind::Ambiguous
+        && let SymKind::ResolveError(ref err) = ctx.syms[msym].detail
+    {
+        return err.candidates.iter().any(|&c| is_poly_method(ctx, c));
+    }
+    false
 }
 
 /// Decide whether argument `tree` should be represented as a `TypeKind::Deferred` during overload

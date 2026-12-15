@@ -32,6 +32,7 @@ use crate::comp::env::EnvId;
 use crate::comp::operators;
 use crate::context::CompilerContext;
 use crate::jvm::class_file::REF_INVOKESTATIC;
+use crate::tree::jctree::PatternMatchingCatch;
 use crate::tree::{
     BinaryOp, CaseKind, PolyKind, TreeId, TreeKind, TreeNode, UnaryOp, tree_info,
 };
@@ -124,6 +125,11 @@ struct TransPatterns {
     synthetic_guards: HashMap<TreeId, TreeId>,
     /// Whether an `InstanceOf` pattern test allows `null` (for unconditional nested record components).
     allow_null_tests: HashMap<TreeId, bool>,
+    /// Record component accessor calls collected within the current enclosing block
+    /// (`TransPatterns.deconstructorCalls`).
+    deconstructor_calls: Option<Vec<TreeId>>,
+    /// Current `TreeMaker.pos` mirrored from `TransPatterns.make.pos`.
+    make_pos: Pos,
 }
 
 impl TransPatterns {
@@ -136,6 +142,8 @@ impl TransPatterns {
             scopes: vec![BindingScope::block_fence()],
             synthetic_guards: HashMap::new(),
             allow_null_tests: HashMap::new(),
+            deconstructor_calls: None,
+            make_pos: 0,
         }
     }
 
@@ -543,58 +551,35 @@ impl TransPatterns {
         stats.push(stat);
         ctx.trees.alloc(TreeNode {
             pos,
-            end_pos: pos,
+            end_pos: crate::util::NOPOS,
             ty: None,
             kind: TreeKind::Block {
                 flags: 0,
                 stats,
-                endpos: pos,
+                endpos: crate::util::NOPOS,
             },
         })
     }
 
     // ========================================================================
-    // Record pattern unrolling + MatchException wrapper
+    // Record pattern unrolling + shared PatternMatchingCatch (`TransPatterns.java`)
     // ========================================================================
 
-    /// Wrap a record component accessor call in `try { tmp = rec.acc(); } catch (Throwable t) { throw new MatchException(t.toString(), t); }`.
-    fn wrap_accessor_with_match_exception(
+    /// Attach a shared `catch (Throwable t) { throw new MatchException(t.toString(), t); }`
+    /// handler to `block` for all collected `deconstructor_calls`
+    /// (`TransPatterns.preparePatternMatchingCatchIfNeeded`).
+    fn prepare_pattern_matching_catch_if_needed(
         &mut self,
         ctx: &mut CompilerContext<'_>,
-        pos: Pos,
-        call_expr: TreeId,
-        comp_ty: TypeId,
-    ) -> TreeId {
-        let tmp_name = self.fresh_name(ctx, "rc");
-        let tmp_sym = self.make_local_var(ctx, pos, tmp_name, comp_ty, 0);
-        let tmp_decl = Self::make_var_decl(ctx, pos, tmp_sym, None);
-
-        let assign_lhs = Self::make_ident(ctx, pos, tmp_sym);
-        let assign_expr = ctx.trees.alloc(TreeNode {
-            pos,
-            end_pos: pos,
-            ty: Some(comp_ty),
-            kind: TreeKind::Assign {
-                lhs: assign_lhs,
-                rhs: call_expr,
-            },
-        });
-        let assign_stmt = ctx.trees.alloc(TreeNode::new(
-            pos,
-            TreeKind::Exec { expr: assign_expr },
-        ));
-        let try_body = ctx.trees.alloc(TreeNode {
-            pos,
-            end_pos: pos,
-            ty: None,
-            kind: TreeKind::Block {
-                flags: 0,
-                stats: vec![assign_stmt],
-                endpos: pos,
-            },
-        });
-
-        // `catch (Throwable $ex) { throw new MatchException($ex.toString(), $ex); }`
+        block: TreeId,
+    ) {
+        let Some(calls) = self.deconstructor_calls.take() else {
+            return;
+        };
+        if calls.is_empty() {
+            return;
+        }
+        let pos = self.make_pos;
         let ex_name = self.fresh_name(ctx, "catch");
         let thr_ty = ctx.symtab.throwable_type;
         let ex_sym = self.make_local_var(ctx, pos, ex_name, thr_ty, 0);
@@ -678,26 +663,13 @@ impl TransPatterns {
                 body: catch_body,
             },
         ));
-        let try_tree = ctx.trees.alloc(TreeNode::new(
-            pos,
-            TreeKind::Try {
-                resources: Vec::new(),
-                body: try_body,
-                catchers: vec![catch_tree],
-                finalizer: None,
-                finally_can_complete_normally: false,
+        ctx.trees.pattern_matching_catches.insert(
+            block,
+            PatternMatchingCatch {
+                handler: catch_tree,
+                calls_to_handle: calls,
             },
-        ));
-        let res_ident = Self::make_ident(ctx, pos, tmp_sym);
-        ctx.trees.alloc(TreeNode {
-            pos,
-            end_pos: pos,
-            ty: Some(comp_ty),
-            kind: TreeKind::LetExpr {
-                defs: vec![tmp_decl, try_tree],
-                expr: res_ident,
-            },
-        })
+        );
     }
 
     /// Right-associative `&&` join matching `TransPatterns.mergeConditions`.
@@ -828,8 +800,11 @@ impl TransPatterns {
                     poly_kind: PolyKind::Standalone,
                 },
             });
-            let safe_val = self.wrap_accessor_with_match_exception(ctx, pos, acc_call, acc_ret_ty);
-            let cast_val = Self::make_cast(ctx, pos, safe_val, comp_ty);
+            self.make_pos = pos;
+            self.deconstructor_calls
+                .get_or_insert_with(Vec::new)
+                .push(acc_call);
+            let cast_val = Self::make_cast(ctx, pos, acc_call, comp_ty);
 
             let check = ctx.trees.alloc(TreeNode {
                 pos,
@@ -1678,8 +1653,8 @@ impl TransPatterns {
                 let mut has_guard = false;
                 let mut leading_label = None;
 
+                let sw_pos = this.make_pos;
                 for (idx, &acc_case) in acc.iter().enumerate() {
-                    let cpos = ctx.trees[acc_case].pos;
                     let (acc_labels, acc_guard, acc_stats) = match ctx.trees[acc_case].kind.clone() {
                         TreeKind::Case {
                             labels,
@@ -1739,16 +1714,16 @@ impl TransPatterns {
                     } && is_last;
 
                     let new_pat_lbl = ctx.trees.alloc(TreeNode::new(
-                        cpos,
+                        sw_pos,
                         TreeKind::PatternCaseLabel { pat: binding_pat },
                     ));
                     if let Some(ng) = new_guard {
                         this.synthetic_guards.insert(new_pat_lbl, ng);
                     }
                     let new_labels = if has_unconditional {
-                        let null_lit = Self::make_null_lit(ctx, cpos);
+                        let null_lit = Self::make_null_lit(ctx, sw_pos);
                         let null_lbl = ctx.trees.alloc(TreeNode::new(
-                            cpos,
+                            sw_pos,
                             TreeKind::ConstantCaseLabel { expr: null_lit },
                         ));
                         vec![null_lbl, new_pat_lbl]
@@ -1756,7 +1731,7 @@ impl TransPatterns {
                         vec![new_pat_lbl]
                     };
                     let nested_case = ctx.trees.alloc(TreeNode::new(
-                        cpos,
+                        sw_pos,
                         TreeKind::Case {
                             case_kind: CaseKind::Statement,
                             labels: new_labels,
@@ -1769,7 +1744,6 @@ impl TransPatterns {
                     has_guard = new_guard.is_some() || acc_guard.is_some();
                 }
 
-                let sw_pos = ctx.trees[common_nested_expr].pos;
                 if has_guard || !has_unconditional {
                     let cont = ctx.trees.alloc(TreeNode::new(
                         sw_pos,
@@ -1816,7 +1790,7 @@ impl TransPatterns {
                 let lead_lbl = leading_label.expect("leading_label set");
                 this.synthetic_guards.remove(&lead_lbl);
                 let merged_case = ctx.trees.alloc(TreeNode::new(
-                    ctx.trees[acc[0]].pos,
+                    sw_pos,
                     TreeKind::Case {
                         case_kind: CaseKind::Statement,
                         labels: vec![lead_lbl],
@@ -1954,6 +1928,7 @@ impl TransPatterns {
         tree: TreeId,
         index_var: SymId,
         current_case_index: i32,
+        make_pos: Pos,
     ) {
         match ctx.trees[tree].kind.clone() {
             TreeKind::Case { stats, .. } => {
@@ -1961,18 +1936,17 @@ impl TransPatterns {
                     && let TreeKind::Continue { target, .. } = ctx.trees[stats[0]].kind
                     && target == Some(switch_tree)
                 {
-                    let cpos = ctx.trees[stats[0]].pos;
-                    let lhs = Self::make_ident(ctx, cpos, index_var);
-                    let rhs = Self::make_int_lit(ctx, cpos, current_case_index + 1);
+                    let lhs = Self::make_ident(ctx, make_pos, index_var);
+                    let rhs = Self::make_int_lit(ctx, make_pos, current_case_index + 1);
                     let assign = ctx.trees.alloc(TreeNode {
-                        pos: cpos,
-                        end_pos: cpos,
+                        pos: make_pos,
+                        end_pos: make_pos,
                         ty: Some(ctx.symtab.int_type),
                         kind: TreeKind::Assign { lhs, rhs },
                     });
                     let exec = ctx
                         .trees
-                        .alloc(TreeNode::new(cpos, TreeKind::Exec { expr: assign }));
+                        .alloc(TreeNode::new(make_pos, TreeKind::Exec { expr: assign }));
                     if let TreeKind::Case {
                         stats: ref mut ss, ..
                     } = ctx.trees[tree].kind
@@ -1982,35 +1956,84 @@ impl TransPatterns {
                     return;
                 }
                 for s in stats {
-                    Self::fixup_continue(ctx, switch_tree, s, index_var, current_case_index);
+                    Self::fixup_continue(ctx, switch_tree, s, index_var, current_case_index, make_pos);
                 }
             }
             TreeKind::Block { stats, .. } => {
                 for s in stats {
-                    Self::fixup_continue(ctx, switch_tree, s, index_var, current_case_index);
+                    Self::fixup_continue(
+                        ctx,
+                        switch_tree,
+                        s,
+                        index_var,
+                        current_case_index,
+                        make_pos,
+                    );
                 }
             }
             TreeKind::Switch { cases, .. } | TreeKind::SwitchExpression { cases, .. } => {
                 for c in cases {
-                    Self::fixup_continue(ctx, switch_tree, c, index_var, current_case_index);
+                    Self::fixup_continue(
+                        ctx,
+                        switch_tree,
+                        c,
+                        index_var,
+                        current_case_index,
+                        make_pos,
+                    );
                 }
             }
             TreeKind::If {
                 thenpart, elsepart, ..
             } => {
-                Self::fixup_continue(ctx, switch_tree, thenpart, index_var, current_case_index);
+                Self::fixup_continue(
+                    ctx,
+                    switch_tree,
+                    thenpart,
+                    index_var,
+                    current_case_index,
+                    make_pos,
+                );
                 if let Some(el) = elsepart {
-                    Self::fixup_continue(ctx, switch_tree, el, index_var, current_case_index);
+                    Self::fixup_continue(
+                        ctx,
+                        switch_tree,
+                        el,
+                        index_var,
+                        current_case_index,
+                        make_pos,
+                    );
                 }
             }
             TreeKind::LetExpr { defs, expr } => {
                 for d in defs {
-                    Self::fixup_continue(ctx, switch_tree, d, index_var, current_case_index);
+                    Self::fixup_continue(
+                        ctx,
+                        switch_tree,
+                        d,
+                        index_var,
+                        current_case_index,
+                        make_pos,
+                    );
                 }
-                Self::fixup_continue(ctx, switch_tree, expr, index_var, current_case_index);
+                Self::fixup_continue(
+                    ctx,
+                    switch_tree,
+                    expr,
+                    index_var,
+                    current_case_index,
+                    make_pos,
+                );
             }
             TreeKind::LabeledStatement { body, .. } => {
-                Self::fixup_continue(ctx, switch_tree, body, index_var, current_case_index);
+                Self::fixup_continue(
+                    ctx,
+                    switch_tree,
+                    body,
+                    index_var,
+                    current_case_index,
+                    make_pos,
+                );
             }
             _ => {}
         }
@@ -2099,18 +2122,21 @@ impl TransPatterns {
                     new_labels.push(lbl);
                 }
             }
-            if !is_expr && (case_kind == CaseKind::Rule || (idx + 1 == num_cases && completes_normally)) {
+            if case_kind == CaseKind::Rule || (idx + 1 == num_cases && completes_normally) {
                 let bpos = stats
                     .last()
                     .map_or(ctx.trees[case_tree].pos, |&s| ctx.trees[s].pos);
-                let brk = ctx.trees.alloc(TreeNode::new(
-                    bpos,
-                    TreeKind::Break {
-                        label: None,
-                        target: Some(tree),
-                    },
-                ));
-                stats.push(brk);
+                self.make_pos = bpos;
+                if !is_expr {
+                    let brk = ctx.trees.alloc(TreeNode::new(
+                        bpos,
+                        TreeKind::Break {
+                            label: None,
+                            target: Some(tree),
+                        },
+                    ));
+                    stats.push(brk);
+                }
             }
             if let TreeKind::Case {
                 labels: ref mut ls,
@@ -2145,6 +2171,7 @@ impl TransPatterns {
             translated_sel
         };
         let sel_name = self.fresh_name(ctx, "selector");
+        self.make_pos = pos;
         let sel_var = self.make_local_var(ctx, pos, sel_name, sel_ty, 0);
         prelude_stats.push(Self::make_var_decl(ctx, pos, sel_var, Some(sel_init)));
 
@@ -2311,19 +2338,22 @@ impl TransPatterns {
                 let translated_body: Vec<TreeId> =
                     stats.into_iter().map(|s| self.translate(ctx, s)).collect();
 
+                let fail_pos = pattern_labels.first().map_or(cpos, |&l| ctx.trees[l].pos);
                 let scope_decls = self.binding_vars(ctx, cpos);
                 self.scopes.pop();
                 self.current_value = prev_val;
 
+                let has_scope_decls = !scope_decls.is_empty();
                 new_stats.extend(scope_decls);
                 if let Some(test) = test_expr {
+                    self.make_pos = fail_pos;
                     let next_idx = case_index + (pattern_labels.len().max(1) as i32);
-                    let not_test = Self::make_unary(ctx, cpos, UnaryOp::Not, test);
-                    let idx_lhs = Self::make_ident(ctx, cpos, idx_var);
-                    let idx_rhs = Self::make_int_lit(ctx, cpos, next_idx);
+                    let not_test = Self::make_unary(ctx, fail_pos, UnaryOp::Not, test);
+                    let idx_lhs = Self::make_ident(ctx, fail_pos, idx_var);
+                    let idx_rhs = Self::make_int_lit(ctx, fail_pos, next_idx);
                     let set_idx = ctx.trees.alloc(TreeNode {
-                        pos: cpos,
-                        end_pos: cpos,
+                        pos: fail_pos,
+                        end_pos: fail_pos,
                         ty: Some(ctx.symtab.int_type),
                         kind: TreeKind::Assign {
                             lhs: idx_lhs,
@@ -2331,26 +2361,26 @@ impl TransPatterns {
                         },
                     });
                     let set_idx_stmt =
-                        ctx.trees.alloc(TreeNode::new(cpos, TreeKind::Exec { expr: set_idx }));
+                        ctx.trees.alloc(TreeNode::new(fail_pos, TreeKind::Exec { expr: set_idx }));
                     let cont_stmt = ctx.trees.alloc(TreeNode::new(
-                        cpos,
+                        fail_pos,
                         TreeKind::Continue {
                             label: None,
                             target: Some(tree),
                         },
                     ));
                     let fail_block = ctx.trees.alloc(TreeNode {
-                        pos: cpos,
-                        end_pos: cpos,
+                        pos: fail_pos,
+                        end_pos: fail_pos,
                         ty: None,
                         kind: TreeKind::Block {
                             flags: 0,
                             stats: vec![set_idx_stmt, cont_stmt],
-                            endpos: cpos,
+                            endpos: fail_pos,
                         },
                     });
                     let guard_if = ctx.trees.alloc(TreeNode::new(
-                        cpos,
+                        fail_pos,
                         TreeKind::If {
                             cond: not_test,
                             thenpart: fail_block,
@@ -2359,13 +2389,16 @@ impl TransPatterns {
                     ));
                     new_stats.push(guard_if);
                 }
+                if has_scope_decls {
+                    self.make_pos = cpos;
+                }
                 new_stats.extend(translated_body);
             } else {
                 new_stats = stats.into_iter().map(|s| self.translate(ctx, s)).collect();
             }
 
             for &s in &new_stats {
-                Self::fixup_continue(ctx, tree, s, idx_var, case_index);
+                Self::fixup_continue(ctx, tree, s, idx_var, case_index, self.make_pos);
             }
 
             // Convert labels to integer constant labels (or default), flattening multi-label cases
@@ -2572,10 +2605,14 @@ impl TransPatterns {
             TreeKind::MethodDecl { body, sym, .. } => {
                 let prev_method = self.current_method;
                 let prev_idx = self.var_index;
+                let prev_decon = self.deconstructor_calls.take();
                 self.current_method = sym;
                 self.var_index = 0;
                 self.scopes.push(BindingScope::fence());
                 let new_body = body.map(|b| self.translate(ctx, b));
+                if let Some(b) = new_body {
+                    self.prepare_pattern_matching_catch_if_needed(ctx, b);
+                }
                 self.scopes.pop();
                 if let TreeKind::MethodDecl {
                     body: ref mut bd, ..
@@ -2583,11 +2620,18 @@ impl TransPatterns {
                 {
                     *bd = new_body;
                 }
+                self.deconstructor_calls = prev_decon;
                 self.current_method = prev_method;
                 self.var_index = prev_idx;
                 tree
             }
             TreeKind::Block { stats, .. } => {
+                let is_init = self.current_method.is_none();
+                let prev_decon = if is_init {
+                    self.deconstructor_calls.take()
+                } else {
+                    None
+                };
                 self.scopes.push(BindingScope::block_fence());
                 let mut out_stats = Vec::with_capacity(stats.len());
                 for stmt in stats {
@@ -2598,6 +2642,10 @@ impl TransPatterns {
                         out_stats.extend(scope.hoisted_for_stmt.drain(..));
                     }
                     out_stats.push(translated);
+                }
+                if is_init {
+                    self.prepare_pattern_matching_catch_if_needed(ctx, tree);
+                    self.deconstructor_calls = prev_decon;
                 }
                 self.scopes.pop();
                 if let TreeKind::Block {
@@ -2675,7 +2723,24 @@ impl TransPatterns {
                     let tt = if types::is_primitive(ctx, temp_ty)
                         && types::is_same_type(ctx, temp_ty, principal_ty)
                     {
-                        Self::make_bool_lit(ctx, pos, true)
+                        // Match `Lower.visitTypeTest`: `let final tmp$ = temp_sym; true`
+                        // with `needsCond = false` so `Gen.genCond` evaluates it via `mkCond()`.
+                        let tname = self.fresh_name(ctx, "tmp");
+                        let tmp_sym = self.make_local_var(ctx, pos, tname, temp_ty, flags::FINAL);
+                        let t_ident = Self::make_ident(ctx, pos, temp_sym);
+                        let tmp_decl = Self::make_var_decl(ctx, pos, tmp_sym, Some(t_ident));
+                        let true_lit = Self::make_bool_lit(ctx, pos, true);
+                        let let_expr = ctx.trees.alloc(TreeNode {
+                            pos,
+                            end_pos: pos,
+                            ty: Some(ctx.symtab.boolean_type),
+                            kind: TreeKind::LetExpr {
+                                defs: vec![tmp_decl],
+                                expr: true_lit,
+                            },
+                        });
+                        ctx.trees.non_cond_let_exprs.insert(let_expr);
+                        let_expr
                     } else {
                         let t_ident = Self::make_ident(ctx, pos, temp_sym);
                         Self::make_type_test(ctx, pos, t_ident, principal_ty)
@@ -2689,6 +2754,7 @@ impl TransPatterns {
                 }
 
                 if expr_local_sym != Some(temp_sym) {
+                    self.make_pos = pos;
                     let temp_decl = Self::make_var_decl(ctx, pos, temp_sym, Some(translated_expr));
                     res_expr = ctx.trees.alloc(TreeNode {
                         pos,
@@ -2709,6 +2775,7 @@ impl TransPatterns {
             TreeKind::AnyPattern => Self::make_bool_lit(ctx, ctx.trees[tree].pos, true),
             TreeKind::BindingPattern { var } => {
                 let pos = ctx.trees[tree].pos;
+                self.make_pos = pos;
                 let orig_sym = match ctx.trees[var].kind {
                     TreeKind::VarDecl { sym: Some(s), .. } => s,
                     _ => return Self::make_bool_lit(ctx, pos, true),
@@ -2974,7 +3041,10 @@ impl TransPatterns {
                 ..
             } => {
                 let new_res = self.translate_list(ctx, resources);
+                let prev_decon = self.deconstructor_calls.take();
                 let new_body = self.translate(ctx, body);
+                self.prepare_pattern_matching_catch_if_needed(ctx, new_body);
+                self.deconstructor_calls = prev_decon;
                 let new_catchers = self.translate_list(ctx, catchers);
                 let new_fin = finalizer.map(|f| self.translate(ctx, f));
                 if let TreeKind::Try {
@@ -3107,7 +3177,38 @@ impl TransPatterns {
             }
             TreeKind::Lambda { body, .. } => {
                 self.scopes.push(BindingScope::fence());
-                let new_body = self.translate(ctx, body);
+                let prev_decon = self.deconstructor_calls.take();
+                let mut new_body = self.translate(ctx, body);
+                if self.deconstructor_calls.is_some() {
+                    if !matches!(ctx.trees[new_body].kind, TreeKind::Block { .. }) {
+                        let bpos = ctx.trees[new_body].pos;
+                        let is_void = ctx.trees[new_body]
+                            .ty
+                            .is_some_and(|t| ctx.types[t].tag == TypeTag::Void);
+                        let stmt = if is_void {
+                            ctx.trees.alloc(TreeNode::new(bpos, TreeKind::Exec { expr: new_body }))
+                        } else {
+                            ctx.trees.alloc(TreeNode::new(
+                                bpos,
+                                TreeKind::Return {
+                                    expr: Some(new_body),
+                                },
+                            ))
+                        };
+                        new_body = ctx.trees.alloc(TreeNode {
+                            pos: bpos,
+                            end_pos: bpos,
+                            ty: None,
+                            kind: TreeKind::Block {
+                                flags: 0,
+                                stats: vec![stmt],
+                                endpos: bpos,
+                            },
+                        });
+                    }
+                    self.prepare_pattern_matching_catch_if_needed(ctx, new_body);
+                }
+                self.deconstructor_calls = prev_decon;
                 self.scopes.pop();
                 if let TreeKind::Lambda {
                     body: ref mut b, ..

@@ -10,9 +10,8 @@
  */
 // Rust port of OpenJDK javac 25.0.3 comp/Operators.java.
 
-#![expect(dead_code, reason = "complete 1:1 javac Operators.java operator resolution")]
-
 use crate::code::{Completer, Kind, SymData, SymId, SymKind, TypeId, TypeTag};
+use crate::comp::check;
 use crate::context::CompilerContext;
 use crate::jvm::bytecodes as bc;
 use crate::tree::{BinaryOp, UnaryOp};
@@ -175,14 +174,52 @@ pub(crate) fn resolve_unary(
     }
 
     if ctx.types[arg].tag != TypeTag::Error && ctx.types[arg].tag != TypeTag::None {
+        let op_str = unary_op_str(op);
+        let arg_str = check::type_display_name(ctx, arg);
         ctx.log.error(
             pos,
             "compiler.err.operator.cant.be.applied",
-            vec![format!("{op:?}")],
-            format!("bad operand type for unary operator {op:?}"),
+            vec![op_str.to_owned(), arg_str.clone()],
+            format!("bad operand type {arg_str} for unary operator '{op_str}'"),
         );
     }
     make_op(ctx, "", Vec::new(), ctx.symtab.err_type, bc::ILLEGAL)
+}
+
+fn unary_op_str(op: UnaryOp) -> &'static str {
+    match op {
+        UnaryOp::Pos => "+",
+        UnaryOp::Neg => "-",
+        UnaryOp::Not => "!",
+        UnaryOp::Compl => "~",
+        UnaryOp::PreInc | UnaryOp::PostInc => "++",
+        UnaryOp::PreDec | UnaryOp::PostDec => "--",
+        UnaryOp::NullChk => "<*nullchk*>",
+    }
+}
+
+fn binary_op_str(op: BinaryOp) -> &'static str {
+    match op {
+        BinaryOp::Or => "||",
+        BinaryOp::And => "&&",
+        BinaryOp::BitOr => "|",
+        BinaryOp::BitXor => "^",
+        BinaryOp::BitAnd => "&",
+        BinaryOp::Eq => "==",
+        BinaryOp::Ne => "!=",
+        BinaryOp::Lt => "<",
+        BinaryOp::Gt => ">",
+        BinaryOp::Le => "<=",
+        BinaryOp::Ge => ">=",
+        BinaryOp::Sl => "<<",
+        BinaryOp::Sr => ">>",
+        BinaryOp::Usr => ">>>",
+        BinaryOp::Plus => "+",
+        BinaryOp::Minus => "-",
+        BinaryOp::Mul => "*",
+        BinaryOp::Div => "/",
+        BinaryOp::Mod => "%",
+    }
 }
 
 /// Resolve a binary operator (`Operators.resolveBinary`).
@@ -385,12 +422,19 @@ pub(crate) fn resolve_binary(
         }
     }
 
-    if ctx.types[lhs].tag != TypeTag::Error && ctx.types[rhs].tag != TypeTag::Error {
+    if ctx.types[lhs].tag != TypeTag::Error
+        && ctx.types[lhs].tag != TypeTag::None
+        && ctx.types[rhs].tag != TypeTag::Error
+        && ctx.types[rhs].tag != TypeTag::None
+    {
+        let op_str = binary_op_str(op);
+        let lhs_str = check::type_display_name(ctx, lhs);
+        let rhs_str = check::type_display_name(ctx, rhs);
         ctx.log.error(
             pos,
             "compiler.err.operator.cant.be.applied.1",
-            vec![format!("{op:?}")],
-            format!("bad operand types for binary operator {op:?}"),
+            vec![op_str.to_owned(), lhs_str.clone(), rhs_str.clone()],
+            format!("bad operand types for binary operator '{op_str}': {lhs_str}, {rhs_str}"),
         );
     }
     make_op(ctx, "", Vec::new(), ctx.symtab.err_type, bc::ILLEGAL)

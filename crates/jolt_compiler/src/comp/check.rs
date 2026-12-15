@@ -12,7 +12,7 @@
 
 #![expect(dead_code, reason = "cross-module contract signatures")]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use hashbrown::{HashMap, HashSet};
 
@@ -36,12 +36,23 @@ struct DeferredStrictfp {
     sym: SymId,
 }
 
+struct ClassHeaderDiags {
+    member_ranges: Vec<(Pos, Pos)>,
+    /// `(diag_index_in_log_messages, member_idx)` for each member-header diagnostic emitted by
+    /// `check_class_decl_members`, so diagnostics emitted later while attributing an earlier
+    /// member's body can be placed before later members' header diagnostics (matching javac's
+    /// single-pass `Attr.attribClassBody` declaration order).
+    header_diags: Vec<(usize, usize)>,
+}
+
 thread_local! {
     static DEFERRED_STRICTFP: RefCell<Vec<DeferredStrictfp>> = const { RefCell::new(Vec::new()) };
     static CHECKED_IMPORT_UNITS: RefCell<HashSet<TreeId>> = RefCell::new(HashSet::new());
     static CHECKED_DECL_MEMBERS: RefCell<HashSet<SymId>> = RefCell::new(HashSet::new());
     static CHECKED_ANON_TREES: RefCell<HashSet<TreeId>> = RefCell::new(HashSet::new());
     static CURRENT_CLASS: RefCell<Option<SymId>> = const { RefCell::new(None) };
+    static CLASS_HEADER_DIAGS: RefCell<HashMap<SymId, ClassHeaderDiags>> = RefCell::new(HashMap::new());
+    static IN_CHECK_CLASS_MEMBERS: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Clear any queued deferred lint items and per-compilation check state at the start of a compilation.
@@ -51,6 +62,59 @@ pub(crate) fn reset_deferred_lint() {
     CHECKED_DECL_MEMBERS.with(|s| s.borrow_mut().clear());
     CHECKED_ANON_TREES.with(|s| s.borrow_mut().clear());
     CURRENT_CLASS.with(|c| *c.borrow_mut() = None);
+    CLASS_HEADER_DIAGS.with(|m| m.borrow_mut().clear());
+    IN_CHECK_CLASS_MEMBERS.with(|f| f.set(false));
+}
+
+/// Place body diagnostics newly appended to `ctx.log.diagnostics.messages[before_len..]` before
+/// any pre-emitted member-header diagnostics belonging to later members of the enclosing class.
+fn reorder_member_body_diags(ctx: &mut CompilerContext<'_>, pos: Pos, before_len: usize) {
+    if pos < 0 || IN_CHECK_CLASS_MEMBERS.with(Cell::get) {
+        return;
+    }
+    let after_len = ctx.log.diagnostics.messages.len();
+    if after_len <= before_len {
+        return;
+    }
+    let Some(mut cur_sym) = CURRENT_CLASS.with(|c| *c.borrow()) else {
+        return;
+    };
+    let added = after_len - before_len;
+    CLASS_HEADER_DIAGS.with(|map| {
+        let mut map = map.borrow_mut();
+        for _ in 0..32 {
+            if let Some(entry) = map.get_mut(&cur_sym)
+                && let Some(m_idx) = entry
+                    .member_ranges
+                    .iter()
+                    .position(|&(start, end)| start >= 0 && end >= start && pos >= start && pos <= end)
+            {
+                if let Some(&(insert_at, _)) = entry
+                    .header_diags
+                    .iter()
+                    .find(|&&(diag_idx, hdr_m_idx)| hdr_m_idx > m_idx && diag_idx < before_len)
+                {
+                    ctx.log.diagnostics.messages[insert_at..after_len].rotate_right(added);
+                    for (diag_idx, _) in &mut entry.header_diags {
+                        if *diag_idx >= insert_at {
+                            *diag_idx += added;
+                        }
+                    }
+                }
+                return;
+            }
+            let Some(owner) = ctx.syms[cur_sym].owner else {
+                break;
+            };
+            let Some(parent_cls) = encl_class(ctx, owner) else {
+                break;
+            };
+            if parent_cls == cur_sym {
+                break;
+            }
+            cur_sym = parent_cls;
+        }
+    });
 }
 
 fn queue_deferred_strictfp(ctx: &CompilerContext<'_>, pos: Pos, sym: SymId) {
@@ -1628,6 +1692,7 @@ fn check_member_overrides(
         })
         .collect();
 
+    let class_lint = effective_lint(ctx, csym);
     let closure = types::closure(ctx, cty);
     for m in methods {
         let m_flags = ctx.syms[m].flags;
@@ -1780,21 +1845,32 @@ fn check_member_overrides(
                     );
                     continue;
                 }
+                // Match javac: `Check.checkImplementations` checks overriding of `ABSTRACT`
+                // methods under the enclosing class's lint context (so `@SuppressWarnings("unchecked")`
+                // on the implementing method alone does not suppress `override.unchecked.ret`),
+                // whereas `Check.checkOverride(env, tree, m)` checks non-abstract overrides under
+                // `m`'s lint context (`Check.java:1844, 2170, 2534`).
+                let override_lint = if (other_flags & flags::ABSTRACT) != 0 {
+                    class_lint
+                } else {
+                    m_lint
+                };
                 if warn_ret {
                     let mtres = type_display_name(ctx, types::return_type(ctx, m_ty));
                     let otres = type_display_name(ctx, types::return_type(ctx, o_ty));
+                    let frag = unchecked_overrides_frag(ctx, m, other);
                     warn_unchecked(
                         ctx,
                         pos,
-                        m_lint,
+                        override_lint,
                         "compiler.warn.override.unchecked.ret",
-                        vec![method_display_name(ctx, m), mtres.clone(), otres.clone()],
+                        vec![frag, mtres.clone(), otres.clone()],
                         format!("return type requires unchecked conversion from {mtres} to {otres}"),
                     );
                 }
 
                 // Check unchecked throws conversion when overriding generic method (`Check.java:1850-1863`).
-                check_override_throws(ctx, pos, m, other, m_ty, o_ty, m_lint);
+                check_override_throws(ctx, pos, m, other, m_ty, o_ty, override_lint);
 
                 // Warn if a deprecated method is overridden by a non-deprecated one (`Check.java:1880-1887`).
                 if !is_deprecated_override_ignorable(ctx, other, csym) {
@@ -1927,6 +2003,32 @@ fn cannot_override_frag(ctx: &CompilerContext<'_>, m: SymId, other: SymId) -> St
         "compiler.misc.cant.implement"
     } else {
         "compiler.misc.cant.override"
+    };
+    format!("({key}: {m_disp}, {m_owner}, {o_disp}, {o_owner})")
+}
+
+/// Port of `Check.uncheckedOverrides` (`Check.java:1715-1725`).
+fn unchecked_overrides_frag(ctx: &CompilerContext<'_>, m: SymId, other: SymId) -> String {
+    let m_disp = method_display_name(ctx, m);
+    let m_owner = ctx.syms[m]
+        .owner
+        .map_or_else(String::new, |o| sym_display_name(ctx, o));
+    let o_disp = method_display_name(ctx, other);
+    let o_owner = ctx.syms[other]
+        .owner
+        .map_or_else(String::new, |o| sym_display_name(ctx, o));
+    let other_is_intf = ctx.syms[other]
+        .owner
+        .is_some_and(|o| (ctx.syms[o].flags & flags::INTERFACE) != 0);
+    let m_is_intf = ctx.syms[m]
+        .owner
+        .is_some_and(|o| (ctx.syms[o].flags & flags::INTERFACE) != 0);
+    let key = if !other_is_intf {
+        "compiler.misc.unchecked.override"
+    } else if !m_is_intf {
+        "compiler.misc.unchecked.implement"
+    } else {
+        "compiler.misc.unchecked.clash.with"
     };
     format!("({key}: {m_disp}, {m_owner}, {o_disp}, {o_owner})")
 }
@@ -2103,6 +2205,13 @@ fn check_class_decl_members(
     let is_annot = (cflags & flags::ANNOTATION) != 0;
     let class_lint = effective_lint(ctx, csym);
 
+    let prev_in_check = IN_CHECK_CLASS_MEMBERS.with(|f| f.replace(true));
+    let member_ranges: Vec<(Pos, Pos)> = defs
+        .iter()
+        .map(|&d| (ctx.trees[d].pos, ctx.trees[d].end_pos))
+        .collect();
+    let mut header_diags: Vec<(usize, usize)> = Vec::new();
+
     // Flush deferred `strictfp` on the class itself BEFORE visiting members
     // (matching javac `Attr.attribClass` line 5532).
     flush_deferred_strictfp_for_sym(ctx, csym);
@@ -2117,7 +2226,9 @@ fn check_class_decl_members(
         check_deprecated_type_tree(ctx, itf, csym, class_lint);
     }
 
-    for def in defs {
+    for (member_idx, def) in defs.into_iter().enumerate() {
+        let before_member = ctx.log.diagnostics.messages.len();
+        let mut track_member_diags = false;
         match ctx.trees[def].kind.clone() {
             TreeKind::ClassDecl {
                 sym: Some(nested_sym),
@@ -2136,6 +2247,7 @@ fn check_class_decl_members(
                 sym: Some(msym),
                 ..
             } => {
+                track_member_diags = true;
                 let mpos = ctx.trees[def].pos;
                 let mflags = ctx.syms[msym].flags;
                 let mlint = effective_lint(ctx, msym);
@@ -2214,6 +2326,7 @@ fn check_class_decl_members(
                 sym: Some(vsym),
                 ..
             } => {
+                track_member_diags = true;
                 let fpos = ctx.trees[def].pos;
                 let vflags = ctx.syms[vsym].flags;
                 let vlint = effective_lint(ctx, vsym);
@@ -2232,13 +2345,37 @@ fn check_class_decl_members(
             }
             _ => {}
         }
+        if track_member_diags {
+            let after_member = ctx.log.diagnostics.messages.len();
+            for diag_idx in before_member..after_member {
+                header_diags.push((diag_idx, member_idx));
+            }
+        }
     }
 
     // Check Javadoc `@deprecated` on the class itself AFTER members
     // (matching javac `Attr.visitClassDef` order).
+    let before_class_dep = ctx.log.diagnostics.messages.len();
     if (cflags & (flags::SYNTHETIC | flags::IMPLICIT_CLASS)) == 0 {
         check_deprecated_annotation(ctx, cdef_pos, csym, class_lint);
     }
+    let after_class_dep = ctx.log.diagnostics.messages.len();
+    for diag_idx in before_class_dep..after_class_dep {
+        header_diags.push((diag_idx, member_ranges.len()));
+    }
+
+    if !header_diags.is_empty() {
+        CLASS_HEADER_DIAGS.with(|map| {
+            map.borrow_mut().insert(
+                csym,
+                ClassHeaderDiags {
+                    member_ranges,
+                    header_diags,
+                },
+            );
+        });
+    }
+    IN_CHECK_CLASS_MEMBERS.with(|f| f.set(prev_in_check));
 }
 
 /// Validate type arguments in a type expression against declared type parameter bounds
@@ -2674,6 +2811,7 @@ pub(crate) fn warn_deprecated(
     sym: SymId,
     lint: Lint,
 ) {
+    let before_len = ctx.log.diagnostics.messages.len();
     let is_removal = (ctx.syms[sym].flags & flags::DEPRECATED_REMOVAL) != 0;
     let sname = sym_member_display_name(ctx, sym);
     let loc = sym_location_name(ctx, sym);
@@ -2712,6 +2850,7 @@ pub(crate) fn warn_deprecated(
             );
         }
     }
+    reorder_member_body_diags(ctx, pos, before_len);
 }
 
 /// Emit an unchecked warning respecting `lint` (`Check.warnUnchecked`).
@@ -2723,14 +2862,17 @@ pub(crate) fn warn_unchecked(
     args: Vec<String>,
     message: String,
 ) {
+    let before_len = ctx.log.diagnostics.messages.len();
     if !lint.is_suppressed(LintCategory::Unchecked) {
         ctx.log.report_unchecked_warning(pos, key, args, message);
     }
+    reorder_member_body_diags(ctx, pos, before_len);
 }
 
 /// Emit `compiler.warn.sun.proprietary` when referencing an internal proprietary API class
 /// (`Check.checkSunAPI`, lines 3796-3802).
 pub(crate) fn check_sun_api(ctx: &mut CompilerContext<'_>, pos: Pos, sym: SymId) {
+    let before_len = ctx.log.diagnostics.messages.len();
     if (ctx.syms[sym].flags & flags::PROPRIETARY) != 0 {
         let sname = sym_display_name(ctx, sym);
         ctx.log.warning(
@@ -2740,6 +2882,7 @@ pub(crate) fn check_sun_api(ctx: &mut CompilerContext<'_>, pos: Pos, sym: SymId)
             format!("{sname} is internal proprietary API and may be removed in a future release"),
         );
     }
+    reorder_member_body_diags(ctx, pos, before_len);
 }
 
 /// Emit `compiler.warn.inexact.non-varargs.call` for non-varargs invocations of a varargs method

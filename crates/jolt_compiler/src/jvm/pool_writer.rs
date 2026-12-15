@@ -95,6 +95,7 @@ pub(crate) enum BsmArgKey {
         owner: String,
         name: NameId,
         desc: String,
+        distinct_sym: Option<SymId>,
     },
     Dynamic {
         name: NameId,
@@ -146,6 +147,7 @@ enum PoolKey {
         owner: String,
         name: NameId,
         desc: String,
+        distinct_sym: Option<SymId>,
     },
     NameAndType {
         name: NameId,
@@ -157,6 +159,7 @@ enum PoolKey {
         owner: String,
         name: NameId,
         desc: String,
+        distinct_sym: Option<SymId>,
     },
     MethodType(String),
     Dynamic {
@@ -192,21 +195,27 @@ enum PendingPoolItem {
         owner_name: String,
         name: NameId,
         desc: String,
+        inners: Vec<SymId>,
     },
     NameAndType {
         name: NameId,
         desc: String,
+        inners: Vec<SymId>,
     },
     MethodHandle {
         ref_kind: u8,
         sym: SymId,
     },
-    MethodType(String),
+    MethodType {
+        desc: String,
+        inners: Vec<SymId>,
+    },
     Dynamic {
         tag: u8,
         sym: SymId,
         name: NameId,
         desc: String,
+        inners: Vec<SymId>,
         bsm_key: BsmKey,
         bsm_entry: BsmEntry,
     },
@@ -406,9 +415,6 @@ impl PoolWriter {
     /// Put a field or method reference (`PoolWriter.putMember`).
     pub(crate) fn put_member_ref(&mut self, ctx: &CompilerContext<'_>, sym: SymId) -> u16 {
         let (tag, owner_sym, owner_name, name, desc, inners) = member_ref_parts(ctx, sym);
-        for c in inners {
-            self.enter_inner(ctx, c);
-        }
         let key = match tag {
             CONSTANT_FIELDREF => PoolKey::FieldRef {
                 owner: owner_name.clone(),
@@ -419,6 +425,7 @@ impl PoolWriter {
                 owner: owner_name.clone(),
                 name,
                 desc: desc.clone(),
+                distinct_sym: is_anonymous_interface_member(ctx, sym).then_some(sym),
             },
             _ => PoolKey::MethodRef {
                 owner: owner_name.clone(),
@@ -435,6 +442,7 @@ impl PoolWriter {
                 owner_name,
                 name,
                 desc,
+                inners,
             },
             false,
         )
@@ -443,8 +451,9 @@ impl PoolWriter {
     /// Put a `CONSTANT_NameAndType` for a symbol (`PoolWriter.putNameAndType`).
     pub(crate) fn put_name_and_type(&mut self, ctx: &CompilerContext<'_>, sym: SymId) -> u16 {
         let name = ctx.syms[sym].name;
-        let desc = self.symbol_descriptor_string(ctx, sym);
-        self.put_name_and_type_raw(ctx, name, desc)
+        let mut inners = Vec::new();
+        let desc = symbol_descriptor(ctx, sym, &mut inners);
+        self.put_name_and_type_with_inners(ctx, name, desc, inners)
     }
 
     /// Put a `CONSTANT_NameAndType` from a `NameId` and descriptor string.
@@ -454,6 +463,16 @@ impl PoolWriter {
         name: NameId,
         desc: String,
     ) -> u16 {
+        self.put_name_and_type_with_inners(ctx, name, desc, Vec::new())
+    }
+
+    fn put_name_and_type_with_inners(
+        &mut self,
+        ctx: &CompilerContext<'_>,
+        name: NameId,
+        desc: String,
+        inners: Vec<SymId>,
+    ) -> u16 {
         let key = PoolKey::NameAndType {
             name,
             desc: desc.clone(),
@@ -461,7 +480,7 @@ impl PoolWriter {
         self.write_if_needed(
             ctx,
             key,
-            PendingPoolItem::NameAndType { name, desc },
+            PendingPoolItem::NameAndType { name, desc, inners },
             false,
         )
     }
@@ -548,11 +567,16 @@ impl PoolWriter {
         let mut inner_refs = Vec::new();
         let mut desc = String::new();
         assemble_erased_sig(ctx, ty, &mut desc, &mut inner_refs);
-        for c in inner_refs {
-            self.enter_inner(ctx, c);
-        }
         let key = PoolKey::MethodType(desc.clone());
-        self.write_if_needed(ctx, key, PendingPoolItem::MethodType(desc), false)
+        self.write_if_needed(
+            ctx,
+            key,
+            PendingPoolItem::MethodType {
+                desc,
+                inners: inner_refs,
+            },
+            false,
+        )
     }
 
     /// Put a `CONSTANT_MethodHandle` entry (`PoolWriter.putConstant(MethodHandleSymbol)`).
@@ -562,16 +586,14 @@ impl PoolWriter {
         ref_kind: u8,
         sym: SymId,
     ) -> u16 {
-        let (member_tag, _owner_sym, owner, name, desc, inners) = member_ref_parts(ctx, sym);
-        for c in inners {
-            self.enter_inner(ctx, c);
-        }
+        let (member_tag, _owner_sym, owner, name, desc, _inners) = member_ref_parts(ctx, sym);
         let key = PoolKey::MethodHandle {
             ref_kind,
             member_tag,
             owner,
             name,
             desc,
+            distinct_sym: is_anonymous_interface_member(ctx, sym).then_some(sym),
         };
         self.write_if_needed(
             ctx,
@@ -593,7 +615,8 @@ impl PoolWriter {
 
     fn put_dynamic_common(&mut self, ctx: &CompilerContext<'_>, sym: SymId, tag: u8) -> u16 {
         let name = ctx.syms[sym].name;
-        let desc = self.symbol_descriptor_string(ctx, sym);
+        let mut inners = Vec::new();
+        let desc = symbol_descriptor(ctx, sym, &mut inners);
         let meta = match &ctx.syms[sym].detail {
             SymKind::Method(m) => m.dynamic.as_ref().expect("DynamicMethodSymbol missing dynamic meta"),
             SymKind::Var(v) => v.dynamic.as_ref().expect("DynamicVarSymbol missing dynamic meta"),
@@ -631,6 +654,7 @@ impl PoolWriter {
                 sym,
                 name,
                 desc,
+                inners,
                 bsm_key,
                 bsm_entry,
             },
@@ -750,15 +774,19 @@ impl PoolWriter {
                 owner_name: _,
                 name,
                 desc,
+                inners,
             } => {
                 let class_idx = self.put_class(ctx, owner_sym);
-                let nat_idx = self.put_name_and_type_raw(ctx, name, desc);
+                let nat_idx = self.put_name_and_type_with_inners(ctx, name, desc, inners);
                 self.poolbuf.push(tag);
                 self.poolbuf.extend_from_slice(&class_idx.to_be_bytes());
                 self.poolbuf.extend_from_slice(&nat_idx.to_be_bytes());
             }
-            PendingPoolItem::NameAndType { name, desc } => {
+            PendingPoolItem::NameAndType { name, desc, inners } => {
                 let name_idx = self.put_name(ctx, name);
+                for c in inners {
+                    self.enter_inner(ctx, c);
+                }
                 let desc_idx = self.put_utf8(ctx, &desc);
                 self.poolbuf.push(CONSTANT_NAMEANDTYPE);
                 self.poolbuf.extend_from_slice(&name_idx.to_be_bytes());
@@ -770,7 +798,10 @@ impl PoolWriter {
                 self.poolbuf.push(ref_kind);
                 self.poolbuf.extend_from_slice(&member_idx.to_be_bytes());
             }
-            PendingPoolItem::MethodType(desc) => {
+            PendingPoolItem::MethodType { desc, inners } => {
+                for c in inners {
+                    self.enter_inner(ctx, c);
+                }
                 let desc_idx = self.put_utf8(ctx, &desc);
                 self.poolbuf.push(CONSTANT_METHODTYPE);
                 self.poolbuf.extend_from_slice(&desc_idx.to_be_bytes());
@@ -780,11 +811,12 @@ impl PoolWriter {
                 sym: _,
                 name,
                 desc,
+                inners,
                 bsm_key,
                 bsm_entry,
             } => {
                 let bsm_idx = self.make_bootstrap_entry(bsm_key, bsm_entry);
-                let nat_idx = self.put_name_and_type_raw(ctx, name, desc);
+                let nat_idx = self.put_name_and_type_with_inners(ctx, name, desc, inners);
                 self.poolbuf.push(tag);
                 self.poolbuf.extend_from_slice(&bsm_idx.to_be_bytes());
                 self.poolbuf.extend_from_slice(&nat_idx.to_be_bytes());
@@ -954,6 +986,7 @@ fn bsm_arg_key(ctx: &CompilerContext<'_>, arg: &LoadableConstant) -> BsmArgKey {
                 owner,
                 name,
                 desc,
+                distinct_sym: is_anonymous_interface_member(ctx, *sym).then_some(*sym),
             }
         }
         LoadableConstant::Dynamic(sym) => {
@@ -979,6 +1012,70 @@ fn bsm_arg_key(ctx: &CompilerContext<'_>, arg: &LoadableConstant) -> BsmArgKey {
     }
 }
 
+/// Returns true when `sym` is a synthetic anonymous `MethodSymbol` created for a `java.lang.Object`
+/// method referenced via an interface that does not declare it (`Resolve.java:1931`).
+/// In javac, those anonymous symbols inherit `PoolConstant.poolKey` = `this` (object identity),
+/// so neither their `MethodHandle` nor their `InterfaceMethodref` deduplicates across call sites.
+fn is_anonymous_interface_member(ctx: &CompilerContext<'_>, sym: SymId) -> bool {
+    if ctx.syms[sym].kind != Kind::Mth {
+        return false;
+    }
+    let Some(owner) = ctx.syms[sym].owner else {
+        return false;
+    };
+    if !ctx.syms[owner].is_interface() {
+        return false;
+    }
+    let name = ctx.syms[sym].name;
+    let desc = symbol_descriptor(ctx, sym, &mut Vec::new());
+    // Must correspond to a `java.lang.Object` method.
+    let Some(obj_sym) = ctx.types[ctx.symtab.object_type].tsym else {
+        return false;
+    };
+    let in_object = if let SymKind::Class(c) = &ctx.syms[obj_sym].detail
+        && let Some(scope) = c.members_field
+    {
+        ctx.scopes.get_symbols_by_name(scope, name).iter().any(|&m| {
+            ctx.syms[m].kind == Kind::Mth && symbol_descriptor(ctx, m, &mut Vec::new()) == desc
+        })
+    } else {
+        false
+    };
+    if !in_object {
+        return false;
+    }
+    // Check whether `owner` or any superinterface declares a matching method.
+    let mut stack = vec![owner];
+    let mut visited = hashbrown::HashSet::new();
+    while let Some(intf) = stack.pop() {
+        if !visited.insert(intf) {
+            continue;
+        }
+        if let SymKind::Class(c) = &ctx.syms[intf].detail
+            && let Some(scope) = c.members_field
+        {
+            for m in ctx.scopes.get_symbols_by_name(scope, name) {
+                if ctx.syms[m].kind == Kind::Mth
+                    && symbol_descriptor(ctx, m, &mut Vec::new()) == desc
+                {
+                    return false;
+                }
+            }
+        }
+        let intf_ty = ctx.syms[intf].ty;
+        if let TypeKind::Class(ct) = &ctx.types[intf_ty].kind
+            && let Some(ref supers) = ct.interfaces_field
+        {
+            for &sup in supers {
+                if let Some(stsym) = ctx.types[sup].tsym {
+                    stack.push(stsym);
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Self-contained JVM type erasure (`Types.erasure`).
 pub(crate) fn erasure(ctx: &CompilerContext<'_>, ty: TypeId) -> TypeId {
     match &ctx.types[ty].kind {
@@ -986,8 +1083,20 @@ pub(crate) fn erasure(ctx: &CompilerContext<'_>, ty: TypeId) -> TypeId {
         TypeKind::Uninitialized { qtype, .. } => erasure(ctx, *qtype),
         TypeKind::Class(c) => {
             if c.is_intersection {
+                if let Some(csym) = ctx.types[ty].tsym
+                    && let Some(erased) = ctx.syms[csym].erasure_field
+                {
+                    return erasure(ctx, erased);
+                }
                 if let Some(sup) = c.supertype_field {
-                    return erasure(ctx, sup);
+                    let is_obj = ctx.types[sup].tsym == ctx.types[ctx.symtab.object_type].tsym;
+                    if !is_obj
+                        || c.interfaces_field
+                            .as_ref()
+                            .is_none_or(|ifaces| ifaces.is_empty())
+                    {
+                        return erasure(ctx, sup);
+                    }
                 }
                 if let Some(ref ifaces) = c.interfaces_field
                     && let Some(&first) = ifaces.first()
@@ -1377,7 +1486,13 @@ fn tvar_bounds(ctx: &CompilerContext<'_>, tv: TypeId) -> Vec<TypeId> {
         && ct.is_intersection
     {
         let mut res = Vec::new();
-        if let Some(sup) = ct.supertype_field {
+        let erased = erasure(ctx, tv);
+        let erased_is_interface = ctx.types[erased]
+            .tsym
+            .is_some_and(|s| ctx.syms[s].is_interface());
+        if !erased_is_interface
+            && let Some(sup) = ct.supertype_field
+        {
             res.push(sup);
         }
         if let Some(ref ifaces) = ct.interfaces_field {

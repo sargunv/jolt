@@ -40,6 +40,10 @@ pub(crate) fn translate_toplevel_class(
     tree: TreeId,
     _env: EnvId,
 ) -> TreeId {
+    // Match `JavaCompiler.desugar`: `make.at(Position.FIRSTPOS)` before translating each
+    // top-level class so `Gen`'s root `TreeMaker.pos` starts at `0` (line 1) for every
+    // top-level unit unless updated by `Attr.makeNullCheck` during desugaring.
+    ctx.trees.root_make_pos = 0;
     let mut tt = TransTypes {
         pt: None,
         return_type: None,
@@ -1216,9 +1220,19 @@ impl TransTypes {
                 falsepart,
                 ..
             } => {
+                let cond_is_const = ctx.trees[cond]
+                    .ty
+                    .is_some_and(|t| ctx.types[t].metadata.const_value.is_some());
                 let cond_erased = ctx.trees[tree]
                     .ty
-                    .map(|t| types::erasure(ctx, t))
+                    .map(|t| {
+                        let e = types::erasure(ctx, t);
+                        if cond_is_const {
+                            e
+                        } else {
+                            base_type(ctx, e)
+                        }
+                    })
                     .unwrap_or(ctx.symtab.object_type);
                 let new_cond = self.translate(ctx, cond, Some(ctx.symtab.boolean_type));
                 let new_true = self.translate(ctx, truepart, Some(cond_erased));
@@ -1493,6 +1507,19 @@ impl TransTypes {
                 }
                 if let Some(ty) = ctx.trees[tree].ty {
                     let new_ty = if types::is_intersection(ctx, ty) {
+                        let intfs = types::interfaces(ctx, ty);
+                        if let TreeKind::Lambda {
+                            targets: ref mut ts,
+                            ..
+                        } = ctx.trees[tree].kind
+                            && ts.len() <= 1
+                            && !intfs.is_empty()
+                        {
+                            let mut expanded = Vec::with_capacity(1 + intfs.len());
+                            expanded.push(ty);
+                            expanded.extend(intfs);
+                            *ts = expanded;
+                        }
                         ctx.types[ty]
                             .tsym
                             .and_then(|s| types::find_descriptor_symbol(ctx, s))
@@ -1563,6 +1590,19 @@ impl TransTypes {
                 }
                 if let Some(ty) = ctx.trees[tree].ty {
                     let new_ty = if types::is_intersection(ctx, ty) {
+                        let intfs = types::interfaces(ctx, ty);
+                        if let TreeKind::MemberReference {
+                            targets: ref mut ts,
+                            ..
+                        } = ctx.trees[tree].kind
+                            && ts.len() <= 1
+                            && !intfs.is_empty()
+                        {
+                            let mut expanded = Vec::with_capacity(1 + intfs.len());
+                            expanded.push(ty);
+                            expanded.extend(intfs);
+                            *ts = expanded;
+                        }
                         ctx.types[ty]
                             .tsym
                             .and_then(|s| types::find_descriptor_symbol(ctx, s))

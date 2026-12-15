@@ -56,6 +56,21 @@ pub(crate) enum VerificationType {
 
 impl VerificationType {
     pub(crate) fn from_type(ctx: &CompilerContext<'_>, ty: TypeId) -> Self {
+        match ctx.types[ty].tag {
+            TypeTag::UninitializedThis => {
+                if let TypeKind::Uninitialized { qtype, .. } = ctx.types[ty].kind {
+                    return Self::UninitializedThis(qtype);
+                }
+                return Self::UninitializedThis(ctx.symtab.object_type);
+            }
+            TypeTag::UninitializedObject => {
+                if let TypeKind::Uninitialized { qtype, offset, .. } = ctx.types[ty].kind {
+                    return Self::Uninitialized(qtype, offset as u16);
+                }
+                return Self::Uninitialized(ctx.symtab.object_type, 0);
+            }
+            _ => {}
+        }
         let e = erasure(ctx, ty);
         match ctx.types[e].tag {
             TypeTag::Byte | TypeTag::Char | TypeTag::Short | TypeTag::Int | TypeTag::Boolean => {
@@ -65,20 +80,6 @@ impl VerificationType {
             TypeTag::Long => Self::Long,
             TypeTag::Double => Self::Double,
             TypeTag::Bot => Self::Null,
-            TypeTag::UninitializedThis => {
-                if let TypeKind::Uninitialized { qtype, .. } = ctx.types[ty].kind {
-                    Self::UninitializedThis(qtype)
-                } else {
-                    Self::UninitializedThis(ctx.symtab.object_type)
-                }
-            }
-            TypeTag::UninitializedObject => {
-                if let TypeKind::Uninitialized { qtype, offset, .. } = ctx.types[ty].kind {
-                    Self::Uninitialized(qtype, offset as u16)
-                } else {
-                    Self::Uninitialized(ctx.symtab.object_type, 0)
-                }
-            }
             TypeTag::Void => Self::Top,
             _ => Self::Object(e),
         }

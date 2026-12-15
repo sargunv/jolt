@@ -1482,6 +1482,61 @@ impl Lower {
         expr
     }
 
+    /// Build outer `this` expression for an unqualified `super(...)` constructor call,
+    /// never selecting `this` on the first hop (`Lower.makeOwnerThisN(..., false)`).
+    fn make_outer_this_for_super(
+        &mut self,
+        ctx: &mut CompilerContext<'_>,
+        pos: Pos,
+        target_class: SymId,
+    ) -> TreeId {
+        let Some(cur_state) = self.class_stack.last() else {
+            return Self::make_this(ctx, pos, target_class);
+        };
+        let mut cur_cls = cur_state.class_sym;
+        let ctor_param = cur_state.ctor_this_param;
+        let mut expr = Self::make_this(ctx, pos, cur_cls);
+        let mut first_hop = true;
+        for _ in 0..32 {
+            if !first_hop
+                && (cur_cls == target_class || types::is_subclass(ctx, cur_cls, target_class))
+            {
+                return expr;
+            }
+            let cap = self
+                .class_stack
+                .iter()
+                .rev()
+                .find(|s| s.class_sym == cur_cls)
+                .map(|s| s.capture.clone())
+                .or_else(|| self.class_captures.get(&cur_cls).cloned());
+            let Some(c) = cap else { break };
+            let Some(this_field) = c.this_field else {
+                break;
+            };
+            let Some(next_cls) = c.encl_class else { break };
+            if first_hop && let Some(psym) = ctor_param {
+                expr = Self::make_ident(ctx, pos, psym);
+            } else {
+                self.used_this_fields.insert(this_field);
+                let fty = types::erasure(ctx, ctx.syms[this_field].ty);
+                expr = ctx.trees.alloc(TreeNode {
+                    pos,
+                    end_pos: pos,
+                    ty: Some(fty),
+                    kind: TreeKind::Select {
+                        selected: expr,
+                        name: ctx.syms[this_field].name,
+                        sym: Some(this_field),
+                    },
+                });
+            }
+            first_hop = false;
+            cur_cls = next_cls;
+        }
+        expr
+    }
+
     // ========================================================================
     // `access$NNN` bridge synthesis (`Lower.accessSymbol` / `Lower.accessDef`)
     // ========================================================================
@@ -3281,9 +3336,10 @@ impl Lower {
                     _ => continue,
                 };
             let mut body_stats = stats;
-            if !is_expr && case_kind == CaseKind::Rule {
+            if !is_expr && case_kind == CaseKind::Rule && completes_normally {
+                let brk_pos = Self::rule_break_pos(ctx, &body_stats, cpos);
                 let brk = ctx.trees.alloc(TreeNode::new(
-                    cpos,
+                    brk_pos,
                     TreeKind::Break {
                         label: None,
                         target: Some(tree),
@@ -3635,9 +3691,10 @@ impl Lower {
                     } => (case_kind, labels, stats, completes_normally),
                     _ => continue,
                 };
-            if !is_expr && case_kind == CaseKind::Rule {
+            if !is_expr && case_kind == CaseKind::Rule && completes_normally {
+                let brk_pos = Self::rule_break_pos(ctx, &stats, cpos);
                 let brk = ctx.trees.alloc(TreeNode::new(
-                    cpos,
+                    brk_pos,
                     TreeKind::Break {
                         label: None,
                         target: Some(tree),
@@ -3703,6 +3760,10 @@ impl Lower {
             }
         }
 
+        // Match `Lower.visitEnumSwitch` (lines 3946-3950), which constructs a fresh
+        // `make.Switch`/`make.SwitchExpression` whose `endpos` is `NOPOS` (so `Gen` uses
+        // the switch's start line at the join point rather than its closing brace).
+        ctx.trees[tree].end_pos = crate::util::NOPOS;
         match &mut ctx.trees[tree].kind {
             TreeKind::Switch {
                 selector: s,
@@ -3889,7 +3950,25 @@ impl Lower {
             let it_id_2 = Self::make_ident(ctx, pos, it_sym);
             let next_call = Self::make_call(ctx, pos, it_id_2, next_sym, Vec::new());
 
-            let elem_target = types::boxed_type_or_type(ctx, var_ty);
+            // Match `Lower.visitIterableForeachLoop` (`Lower.java:3660-3693`):
+            // when the loop variable is primitive, cast `Iterator.next()` to the erased
+            // `Iterable` element type (`iteratorTarget`, e.g. `Integer` for `for (long v : List<Integer>)`),
+            // then unbox (and widen if needed); otherwise cast directly to `var_ty`.
+            let elem_target = if types::is_primitive(ctx, var_ty) {
+                let mut iterator_target = ctx.symtab.object_type;
+                let upper = types::cvar_upper_bound(ctx, orig_expr_ty);
+                if let Some(iterable_tsym) = ctx.types[ctx.symtab.iterable_type].tsym
+                    && let Some(iterable_super) = types::as_super(ctx, upper, iterable_tsym)
+                {
+                    let targs = types::type_args(ctx, iterable_super);
+                    if let Some(&first) = targs.first() {
+                        iterator_target = types::erasure(ctx, first);
+                    }
+                }
+                types::cvar_upper_bound(ctx, iterator_target)
+            } else {
+                var_ty
+            };
             let cast_next = Self::make_cast(ctx, pos, next_call, elem_target);
             let elem_val = self.box_or_unbox(ctx, cast_next, Some(var_ty));
             ctx.trees[var].pos = pos;
@@ -4674,9 +4753,10 @@ impl Lower {
         let state = self.class_stack.pop().unwrap();
         self.in_static_context = prev_static_ctx;
 
-        // OpenJDK runs `Lower` before `LambdaToMethod`, so `access$NNN` bridges entered in
-        // `members_field` precede `lambda$*` / `$deserializeLambda$` methods in `ClassWriter`.
-        if state.has_access_methods
+        // OpenJDK runs `Lower` before `LambdaToMethod`, so `access$NNN` bridges and enum
+        // `$values()` entered in `members_field` precede `lambda$*` / `$deserializeLambda$`
+        // methods in `ClassWriter`.
+        if (state.has_access_methods || (ctx.syms[csym].flags & flags::ENUM) != 0)
             && let SymKind::Class(ref cdata) = ctx.syms[csym].detail
             && let Some(sc) = cdata.members_field
         {
@@ -5695,6 +5775,41 @@ impl Lower {
                         return tree;
                     }
 
+                    // Unqualified `super(...)` call to a superclass with an outer instance or
+                    // captured local variables (`Lower.visitApply`, lines 3158-3203).
+                    if ctx.syms[msym].name == ctx.names.init
+                        && let TreeKind::Ident { name: mname, .. } = ctx.trees[meth].kind
+                        && mname == ctx.names._super
+                        && let Some(super_cls) = ctx.syms[msym].owner
+                    {
+                        let cap = self.class_captures.get(&super_cls).cloned();
+                        let super_encl = if let Some(ref c) = cap {
+                            if c.this_field.is_some() {
+                                c.encl_class
+                            } else {
+                                None
+                            }
+                        } else if ctx.syms[super_cls]
+                            .owner
+                            .is_some_and(|o| ctx.syms[o].kind == Kind::Typ)
+                        {
+                            Self::needs_outer_this(ctx, super_cls, false)
+                        } else {
+                            None
+                        };
+                        if let Some(encl_cls) = super_encl {
+                            let this_arg = self.make_outer_this_for_super(ctx, pos, encl_cls);
+                            packed.insert(0, this_arg);
+                        }
+                        if let Some(c) = cap {
+                            for (orig_local, _) in c.captured_fields {
+                                let ident = Self::make_ident(ctx, pos, orig_local);
+                                let lowered_cap = self.translate(ctx, ident, None);
+                                packed.push(lowered_cap);
+                            }
+                        }
+                    }
+
                     if let Some((acc_owner, target_sym, ref_super, base)) =
                         self.check_member_access(ctx, meth, 0)
                         && let Some(accessor) =
@@ -6466,12 +6581,116 @@ impl Lower {
         self.box_or_unbox(ctx, res, target)
     }
 
+    /// Closing position of a statement tree (`TreeInfo.endPos`, `TreeInfo.java:506-523`).
+    fn tree_end_pos(ctx: &CompilerContext<'_>, tree: TreeId) -> Pos {
+        match ctx.trees[tree].kind {
+            TreeKind::Block { endpos, .. } if endpos != crate::util::NOPOS => endpos,
+            TreeKind::Synchronized { body, .. } => Self::tree_end_pos(ctx, body),
+            TreeKind::Try {
+                body,
+                ref catchers,
+                finalizer,
+                ..
+            } => {
+                if let Some(fin) = finalizer {
+                    Self::tree_end_pos(ctx, fin)
+                } else if let Some(&last_catch) = catchers.last()
+                    && let TreeKind::Catch { body: cbody, .. } = ctx.trees[last_catch].kind
+                {
+                    Self::tree_end_pos(ctx, cbody)
+                } else {
+                    Self::tree_end_pos(ctx, body)
+                }
+            }
+            TreeKind::Switch { .. } | TreeKind::SwitchExpression { .. }
+                if ctx.trees[tree].end_pos != crate::util::NOPOS =>
+            {
+                ctx.trees[tree].end_pos
+            }
+            _ => ctx.trees[tree].pos,
+        }
+    }
+
+    /// Position for the synthetic `break` appended to a `CaseKind::Rule` case
+    /// (`Lower.handleSwitch`, `Lower.java:3858`: `TreeInfo.endPos(c.stats.last())`).
+    fn rule_break_pos(ctx: &CompilerContext<'_>, stats: &[TreeId], fallback: Pos) -> Pos {
+        stats
+            .last()
+            .map_or(fallback, |&last| Self::tree_end_pos(ctx, last))
+    }
+
+    /// Prepend `default: throw new MatchException(null, null);` when a switch expression
+    /// has no explicit `default` label (`Lower.addDefaultIfNeeded`, `Lower.java:3808-3823`).
+    fn add_default_if_needed(
+        ctx: &mut CompilerContext<'_>,
+        pos: Pos,
+        mut cases: Vec<TreeId>,
+    ) -> Vec<TreeId> {
+        let has_default = cases.iter().any(|&c| {
+            if let TreeKind::Case { ref labels, .. } = ctx.trees[c].kind {
+                labels
+                    .iter()
+                    .any(|&l| matches!(ctx.trees[l].kind, TreeKind::DefaultCaseLabel))
+            } else {
+                false
+            }
+        });
+        if !has_default {
+            let match_exc_ty = ctx.symtab.match_exception_type;
+            let ctor = Self::lookup_method(
+                ctx,
+                match_exc_ty,
+                ctx.names.init,
+                &[ctx.symtab.string_type, ctx.symtab.throwable_type],
+                ctx.symtab.void_type,
+                false,
+            );
+            let clazz = Self::make_type_tree(ctx, pos, match_exc_ty);
+            let null1 = Self::make_null_lit(ctx, pos);
+            let null2 = Self::make_null_lit(ctx, pos);
+            let new_me = ctx.trees.alloc(TreeNode {
+                pos,
+                end_pos: pos,
+                ty: Some(match_exc_ty),
+                kind: TreeKind::NewClass {
+                    encl: None,
+                    typeargs: Vec::new(),
+                    clazz,
+                    args: vec![null1, null2],
+                    def: None,
+                    constructor: Some(ctor),
+                    varargs_element: None,
+                    constructor_type: Some(ctx.syms[ctor].ty),
+                    poly_kind: PolyKind::Standalone,
+                },
+            });
+            let throw_me = ctx
+                .trees
+                .alloc(TreeNode::new(pos, TreeKind::Throw { expr: new_me }));
+            let def_lbl = ctx
+                .trees
+                .alloc(TreeNode::new(pos, TreeKind::DefaultCaseLabel));
+            let def_case = ctx.trees.alloc(TreeNode::new(
+                pos,
+                TreeKind::Case {
+                    case_kind: CaseKind::Statement,
+                    labels: vec![def_lbl],
+                    guard: None,
+                    stats: vec![throw_me],
+                    completes_normally: false,
+                },
+            ));
+            cases.insert(0, def_case);
+        }
+        cases
+    }
+
     fn lower_switch(
         &mut self,
         ctx: &mut CompilerContext<'_>,
         tree: TreeId,
         selector: TreeId,
-        cases: Vec<TreeId>,
+        mut cases: Vec<TreeId>,
         pattern_switch: bool,
         is_expr: bool,
     ) -> TreeId {
@@ -6498,6 +6717,13 @@ impl Lower {
                 _ => {}
             }
             return tree;
+        }
+
+        // `Lower.visitSwitchExpression` (`Lower.java:3804`): prepend synthetic
+        // `default: throw new MatchException(null, null);` when exhaustive switch expression
+        // (e.g. over an enum) has no explicit `default` label.
+        if is_expr {
+            cases = Self::add_default_if_needed(ctx, ctx.trees[tree].pos, cases);
         }
 
         // String switch -> two-stage `hashCode()` + `equals()` + index switch.
@@ -6537,9 +6763,10 @@ impl Lower {
                     }
                 };
             let mut lowered_stats = self.translate_list(ctx, stats);
-            if !is_expr && case_kind == CaseKind::Rule {
+            if !is_expr && case_kind == CaseKind::Rule && completes_normally {
+                let brk_pos = Self::rule_break_pos(ctx, &lowered_stats, cpos);
                 let brk = ctx.trees.alloc(TreeNode::new(
-                    cpos,
+                    brk_pos,
                     TreeKind::Break {
                         label: None,
                         target: Some(tree),

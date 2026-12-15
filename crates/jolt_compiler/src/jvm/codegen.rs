@@ -24,7 +24,7 @@ use crate::comp::env::EnvId;
 use crate::context::CompilerContext;
 use crate::jvm::bytecodes::*;
 use crate::jvm::class_file::{MAX_DIMENSIONS, MAX_PARAMETERS};
-use crate::jvm::code::{Chain, Code, MethodCode, VerificationType};
+use crate::jvm::code::{Chain, Code, MethodCode, State, VerificationType};
 use crate::jvm::items::{CondItem, Item};
 use crate::jvm::pool_writer::{LoadableConstant, MAX_ENTRIES, MAX_STRING_LENGTH, PoolWriter, erasure};
 use crate::jvm::string_concat;
@@ -109,6 +109,16 @@ impl GenEnvFrame {
     }
 }
 
+/// Active shared `MatchException` handler state for the current block
+/// (`Gen.PatternMatchingCatchConfiguration`).
+#[derive(Default)]
+struct PatternMatchingCatchConfig {
+    invocations: Vec<TreeId>,
+    ranges: Vec<(usize, usize)>,
+    handler: Option<TreeId>,
+    start_state: Option<State>,
+}
+
 /// Bytecode generator state for a single class (`com.sun.tools.javac.jvm.Gen`).
 pub(crate) struct Gen {
     pub(crate) pool: PoolWriter,
@@ -131,6 +141,7 @@ pub(crate) struct Gen {
     switch_expr_false_chain: Option<Box<Chain>>,
     stack_before_switch_expr: Vec<Item>,
     switch_result: Option<Item>,
+    pmc_config: PatternMatchingCatchConfig,
     qualified_array_cache: HashMap<TypeId, SymId>,
 }
 
@@ -178,6 +189,7 @@ pub(crate) fn gen_class(ctx: &mut CompilerContext<'_>, env: EnvId, cdef: TreeId)
         switch_expr_false_chain: None,
         stack_before_switch_expr: Vec::new(),
         switch_result: None,
+        pmc_config: PatternMatchingCatchConfig::default(),
         qualified_array_cache: HashMap::new(),
     };
 
@@ -186,8 +198,8 @@ pub(crate) fn gen_class(ctx: &mut CompilerContext<'_>, env: EnvId, cdef: TreeId)
         _ => Vec::new(),
     };
     let _ = toplevel;
-    // Match `TreeMaker.forToplevel`, which initializes `make.pos = Position.FIRSTPOS` (0).
-    let method_defs = g.normalize_defs(ctx, &defs, csym, 0);
+    let initial_make_pos = ctx.trees.root_make_pos;
+    let method_defs = g.normalize_defs(ctx, &defs, csym, initial_make_pos);
     g.generate_references_to_pruned_consts(ctx, &method_defs, csym);
 
     let root_frame = GenEnvFrame::new(cdef, None, 0);
@@ -442,9 +454,7 @@ impl Gen {
         {
             return sym;
         }
-        if sym_owner == ctx.types[ctx.symtab.object_type].tsym
-            && !site_tsym.is_some_and(|s| ctx.syms[s].is_interface())
-        {
+        if sym_owner == ctx.types[ctx.symtab.object_type].tsym {
             return sym;
         }
         if let Some(new_owner) = site_tsym {
@@ -575,6 +585,7 @@ impl Gen {
                 ctx.scopes.enter(scope, ctx.names.clinit, clinit_sym);
             }
             let start_pos = ctx.trees[clinit_code[0]].pos;
+            last_make_pos = start_pos;
             let end_pos = end_pos_of(ctx, *clinit_code.last().unwrap());
             let block = ctx.trees.alloc(TreeNode {
                 pos: start_pos,
@@ -613,6 +624,7 @@ impl Gen {
             method_defs.push(mdecl);
         }
 
+        ctx.trees.root_make_pos = last_make_pos;
         method_defs
     }
 
@@ -885,7 +897,7 @@ impl Gen {
                 self.switch_expr_false_chain = prev_f;
                 res
             }
-            TreeKind::LetExpr { defs, expr } => {
+            TreeKind::LetExpr { defs, expr } if !ctx.trees.non_cond_let_exprs.contains(&inner) => {
                 // Match `Lower.visitStringSwitch`, whose synthetic inner `SwitchExpression`
                 // has `endpos = NOPOS` (so `end_pos_of` resolves to `pos`, not the closing `}`).
                 if matches!(
@@ -1256,6 +1268,33 @@ impl Gen {
         stats: &[TreeId],
         endpos: Pos,
     ) {
+        if let Some(pmc) = ctx.trees.pattern_matching_catches.get(&tree).cloned() {
+            let start_state = self.code_ref().state.clone();
+            let prev = std::mem::replace(
+                &mut self.pmc_config,
+                PatternMatchingCatchConfig {
+                    invocations: pmc.calls_to_handle,
+                    ranges: Vec::new(),
+                    handler: Some(pmc.handler),
+                    start_state: Some(start_state),
+                },
+            );
+            self.internal_visit_block(ctx, tree, stats, endpos);
+            let cur_env = self.current_env;
+            self.generate_pattern_matching_catch(ctx, cur_env);
+            self.pmc_config = prev;
+        } else {
+            self.internal_visit_block(ctx, tree, stats, endpos);
+        }
+    }
+
+    fn internal_visit_block(
+        &mut self,
+        ctx: &mut CompilerContext<'_>,
+        tree: TreeId,
+        stats: &[TreeId],
+        endpos: Pos,
+    ) {
         let limit = self.code_ref().nextreg;
         let local_env = self.push_env(tree, self.current_env);
         self.gen_stats(ctx, stats, local_env);
@@ -1268,6 +1307,50 @@ impl Gen {
             self.code_mut().end_scopes(ctx, limit);
             self.code_mut().pending_stat_pos = NOPOS;
         }
+    }
+
+    fn generate_pattern_matching_catch(&mut self, ctx: &mut CompilerContext<'_>, env_idx: usize) {
+        let Some(handler) = self.pmc_config.handler else {
+            return;
+        };
+        if self.pmc_config.ranges.is_empty() {
+            return;
+        }
+        let ranges = std::mem::take(&mut self.pmc_config.ranges);
+        let Some(start_state) = self.pmc_config.start_state.clone() else {
+            return;
+        };
+        let TreeKind::Catch { param, body } = ctx.trees[handler].kind else {
+            return;
+        };
+        let param_ty = match ctx.trees[param].kind {
+            TreeKind::VarDecl { sym: Some(s), .. } => ctx.syms[s].ty,
+            _ => ctx.symtab.throwable_type,
+        };
+        let skip_catch = self.code_mut().branch(ctx, GOTO);
+        let handler_pc = self.code_mut().entry_point_pushed(ctx, &start_state, param_ty);
+        let catch_pos = ctx.trees[handler].pos;
+        for (start, end) in ranges {
+            let catch_type_idx = self.make_ref(ctx, catch_pos, param_ty);
+            self.register_catch(ctx, catch_pos, start, end, handler_pc, catch_type_idx);
+        }
+        self.code_mut().stat_begin(catch_pos);
+        self.code_mut().mark_stat_begin();
+        let limit = self.code_ref().nextreg;
+        if let TreeKind::VarDecl { sym: Some(exparam), .. } = ctx.trees[param].kind {
+            self.code_mut().new_local(ctx, exparam);
+            let local = Item::make_local(ctx, exparam);
+            local.store(ctx, self.code.as_mut().unwrap(), &mut self.pool);
+        } else {
+            self.code_mut().emitop0(ctx, POP);
+        }
+        let first_pos = first_stat_pos(ctx, body);
+        self.code_mut().stat_begin(first_pos);
+        self.gen_stat(ctx, body, env_idx);
+        self.code_mut().end_scopes(ctx, limit);
+        let body_end = end_pos_of(ctx, body);
+        self.code_mut().stat_begin(body_end);
+        self.code_mut().resolve_here(skip_catch);
     }
 
     fn visit_if(
@@ -2059,7 +2142,29 @@ impl Gen {
         if msym.is_none_or(|s| !Self::is_invoke_dynamic(ctx, s)) {
             self.code_mut().stat_begin(pos);
         }
-        m.invoke(ctx, self.code.as_mut().unwrap(), &mut self.pool)
+        if self.pmc_config.invocations.contains(&tree) {
+            let start = self.code_mut().cur_cp(ctx);
+            let res = m.invoke(ctx, self.code.as_mut().unwrap(), &mut self.pool);
+            let end = self.code_mut().cur_cp(ctx);
+            self.pmc_config.ranges.push((start, end));
+            res
+        } else if msym.is_some_and(|s| ctx.syms[s].is_constructor(ctx.names.init))
+            && matches!(
+                ctx.trees[meth].kind,
+                TreeKind::Ident { name, .. } if name == ctx.names._this || name == ctx.names._super
+            )
+        {
+            let cur_env = self.current_env;
+            self.generate_pattern_matching_catch(ctx, cur_env);
+            let res = m.invoke(ctx, self.code.as_mut().unwrap(), &mut self.pool);
+            if self.pmc_config.handler.is_some() {
+                self.pmc_config.ranges.clear();
+                self.pmc_config.start_state = Some(self.code_ref().state.clone());
+            }
+            res
+        } else {
+            m.invoke(ctx, self.code.as_mut().unwrap(), &mut self.pool)
+        }
     }
 
     fn visit_new_class(
@@ -2490,12 +2595,17 @@ impl Gen {
         let pos = ctx.trees[tree].pos;
         self.set_type_annotation_positions(ctx, pos);
         if !ctx.types[target_ty].tag.is_primitive() {
-            let expr_ty = ctx.trees[expr].ty.unwrap_or(ctx.symtab.object_type);
-            let e_expr = erasure(ctx, expr_ty);
-            let e_target = erasure(ctx, target_ty);
-            if ctx.types[e_expr].tag == TypeTag::Bot
-                || (e_expr != e_target && !is_statically_assignable_ref(ctx, e_expr, e_target))
-            {
+            let expr_ty = ctx.trees[expr]
+                .ty
+                .map(|t| crate::code::types::erasure(ctx, t))
+                .unwrap_or(ctx.symtab.object_type);
+            let same = crate::code::types::is_same_type(ctx, expr_ty, target_ty);
+            let is_super = same
+                || ctx.types[target_ty]
+                    .tsym
+                    .and_then(|tsym| crate::code::types::as_super(ctx, expr_ty, tsym))
+                    .is_some();
+            if !is_super {
                 let ref_idx = self.make_ref(ctx, pos, target_ty);
                 self.code_mut()
                     .emitop2_type(ctx, CHECKCAST, ref_idx, target_ty);
@@ -3061,49 +3171,6 @@ fn is_null_literal(ctx: &CompilerContext<'_>, tree: TreeId) -> bool {
     )
 }
 
-fn is_statically_assignable_ref(
-    ctx: &CompilerContext<'_>,
-    from: TypeId,
-    to: TypeId,
-) -> bool {
-    if ctx.types[to].tsym == ctx.types[ctx.symtab.object_type].tsym {
-        return true;
-    }
-    if ctx.types[from].tag == TypeTag::Bot {
-        return true;
-    }
-    if ctx.types[from].tag == TypeTag::Class && ctx.types[to].tag == TypeTag::Class {
-        if ctx.types[from].tsym == ctx.types[to].tsym {
-            return true;
-        }
-        let mut cur = from;
-        let mut depth = 0;
-        while depth < 64 {
-            depth += 1;
-            if ctx.types[cur].tsym == ctx.types[to].tsym {
-                return true;
-            }
-            let TypeKind::Class(ref ct) = ctx.types[cur].kind else {
-                break;
-            };
-            if let Some(ref ifaces) = ct.interfaces_field {
-                for &iface in ifaces {
-                    if is_statically_assignable_ref(ctx, erasure(ctx, iface), to) {
-                        return true;
-                    }
-                }
-            }
-            match ct.supertype_field {
-                Some(sup) if ctx.types[sup].tag == TypeTag::Class && sup != cur => {
-                    cur = erasure(ctx, sup);
-                }
-                _ => break,
-            }
-        }
-    }
-    false
-}
-
 fn collect_catch_types(ctx: &CompilerContext<'_>, param: TreeId) -> Vec<TypeId> {
     if let TreeKind::VarDecl {
         vartype: Some(vt),
@@ -3243,28 +3310,76 @@ fn finalizer_pos(ctx: &CompilerContext<'_>, tree: TreeId, kind: FinalizerPosKind
     }
 }
 
-fn is_member_of_class(ctx: &CompilerContext<'_>, owner: SymId, csym: SymId) -> bool {
+fn is_member_of_class(ctx: &mut CompilerContext<'_>, owner: SymId, csym: SymId) -> bool {
     if owner == csym {
         return true;
     }
-    let cty = erasure(ctx, ctx.syms[csym].ty);
-    let oty = erasure(ctx, ctx.syms[owner].ty);
-    is_statically_assignable_ref(ctx, cty, oty)
+    crate::code::types::is_subclass(ctx, csym, owner)
+}
+
+fn const_bool_value(ctx: &CompilerContext<'_>, tree: TreeId) -> Option<bool> {
+    let ty = ctx.trees[tree].ty?;
+    if ctx.types[ty].tag != TypeTag::Boolean {
+        return None;
+    }
+    match ctx.types[ty].metadata.const_value {
+        Some(ConstValue::Int(v)) => Some(v != 0),
+        _ => None,
+    }
+}
+
+fn no_class_def_in(ctx: &CompilerContext<'_>, tree: TreeId) -> bool {
+    match &ctx.trees[tree].kind {
+        TreeKind::ClassDecl { .. } => false,
+        TreeKind::Block { stats, .. } => stats.iter().all(|&s| no_class_def_in(ctx, s)),
+        TreeKind::If {
+            cond,
+            thenpart,
+            elsepart,
+        } => {
+            no_class_def_in(ctx, *cond)
+                && no_class_def_in(ctx, *thenpart)
+                && elsepart.is_none_or(|e| no_class_def_in(ctx, e))
+        }
+        TreeKind::Conditional {
+            cond,
+            truepart,
+            falsepart,
+            ..
+        } => {
+            no_class_def_in(ctx, *cond)
+                && no_class_def_in(ctx, *truepart)
+                && no_class_def_in(ctx, *falsepart)
+        }
+        TreeKind::NewClass { def: Some(_), .. } => false,
+        TreeKind::Return { expr } => expr.is_none_or(|e| no_class_def_in(ctx, e)),
+        TreeKind::Exec { expr }
+        | TreeKind::Throw { expr }
+        | TreeKind::Parens { expr }
+        | TreeKind::TypeCast { expr, .. }
+        | TreeKind::Unary { arg: expr, .. } => no_class_def_in(ctx, *expr),
+        TreeKind::Binary { lhs, rhs, .. }
+        | TreeKind::Assign { lhs, rhs }
+        | TreeKind::AssignOp { lhs, rhs, .. } => {
+            no_class_def_in(ctx, *lhs) && no_class_def_in(ctx, *rhs)
+        }
+        _ => true,
+    }
 }
 
 fn collect_pruned_const_idents(
-    ctx: &CompilerContext<'_>,
+    ctx: &mut CompilerContext<'_>,
     tree: TreeId,
     csym: SymId,
     out: &mut Vec<TreeId>,
 ) {
-    match &ctx.trees[tree].kind {
+    match ctx.trees[tree].kind.clone() {
         TreeKind::ClassDecl { .. } => {}
         TreeKind::Ident { sym: Some(s), .. } => {
-            if ctx.syms[*s].kind == Kind::Var
-                && let SymKind::Var(ref vd) = ctx.syms[*s].detail
-                && vd.const_value.is_some()
-                && let Some(owner) = ctx.syms[*s].owner
+            let is_const_var = ctx.syms[s].kind == Kind::Var
+                && matches!(&ctx.syms[s].detail, SymKind::Var(vd) if vd.const_value.is_some());
+            if is_const_var
+                && let Some(owner) = ctx.syms[s].owner
                 && ctx.syms[owner].kind == Kind::Typ
                 && owner != ctx.symtab.predef_class
                 && !is_member_of_class(ctx, owner, csym)
@@ -3273,27 +3388,27 @@ fn collect_pruned_const_idents(
             }
         }
         TreeKind::MethodDecl { body, .. } => {
-            if let Some(b) = *body {
+            if let Some(b) = body {
                 collect_pruned_const_idents(ctx, b, csym, out);
             }
         }
         TreeKind::VarDecl { init, .. } => {
-            if let Some(e) = *init {
+            if let Some(e) = init {
                 collect_pruned_const_idents(ctx, e, csym, out);
             }
         }
         TreeKind::Block { stats, .. } => {
-            for &s in stats {
+            for s in stats {
                 collect_pruned_const_idents(ctx, s, csym, out);
             }
         }
         TreeKind::DoWhileLoop { body, cond } => {
-            collect_pruned_const_idents(ctx, *body, csym, out);
-            collect_pruned_const_idents(ctx, *cond, csym, out);
+            collect_pruned_const_idents(ctx, body, csym, out);
+            collect_pruned_const_idents(ctx, cond, csym, out);
         }
         TreeKind::WhileLoop { cond, body } => {
-            collect_pruned_const_idents(ctx, *cond, csym, out);
-            collect_pruned_const_idents(ctx, *body, csym, out);
+            collect_pruned_const_idents(ctx, cond, csym, out);
+            collect_pruned_const_idents(ctx, body, csym, out);
         }
         TreeKind::ForLoop {
             init,
@@ -3301,19 +3416,19 @@ fn collect_pruned_const_idents(
             step,
             body,
         } => {
-            for &s in init {
+            for s in init {
                 collect_pruned_const_idents(ctx, s, csym, out);
             }
-            if let Some(c) = *cond {
+            if let Some(c) = cond {
                 collect_pruned_const_idents(ctx, c, csym, out);
             }
-            for &s in step {
+            for s in step {
                 collect_pruned_const_idents(ctx, s, csym, out);
             }
-            collect_pruned_const_idents(ctx, *body, csym, out);
+            collect_pruned_const_idents(ctx, body, csym, out);
         }
         TreeKind::LabeledStatement { body, .. } => {
-            collect_pruned_const_idents(ctx, *body, csym, out);
+            collect_pruned_const_idents(ctx, body, csym, out);
         }
         TreeKind::Switch {
             selector, cases, ..
@@ -3321,8 +3436,8 @@ fn collect_pruned_const_idents(
         | TreeKind::SwitchExpression {
             selector, cases, ..
         } => {
-            collect_pruned_const_idents(ctx, *selector, csym, out);
-            for &c in cases {
+            collect_pruned_const_idents(ctx, selector, csym, out);
+            for c in cases {
                 collect_pruned_const_idents(ctx, c, csym, out);
             }
         }
@@ -3332,22 +3447,22 @@ fn collect_pruned_const_idents(
             stats,
             ..
         } => {
-            for &l in labels {
+            for l in labels {
                 collect_pruned_const_idents(ctx, l, csym, out);
             }
-            if let Some(g) = *guard {
+            if let Some(g) = guard {
                 collect_pruned_const_idents(ctx, g, csym, out);
             }
-            for &s in stats {
+            for s in stats {
                 collect_pruned_const_idents(ctx, s, csym, out);
             }
         }
         TreeKind::ConstantCaseLabel { expr } => {
-            collect_pruned_const_idents(ctx, *expr, csym, out);
+            collect_pruned_const_idents(ctx, expr, csym, out);
         }
         TreeKind::Synchronized { lock, body } => {
-            collect_pruned_const_idents(ctx, *lock, csym, out);
-            collect_pruned_const_idents(ctx, *body, csym, out);
+            collect_pruned_const_idents(ctx, lock, csym, out);
+            collect_pruned_const_idents(ctx, body, csym, out);
         }
         TreeKind::Try {
             resources,
@@ -3356,29 +3471,47 @@ fn collect_pruned_const_idents(
             finalizer,
             ..
         } => {
-            for &r in resources {
+            for r in resources {
                 collect_pruned_const_idents(ctx, r, csym, out);
             }
-            collect_pruned_const_idents(ctx, *body, csym, out);
-            for &c in catchers {
+            collect_pruned_const_idents(ctx, body, csym, out);
+            for c in catchers {
                 collect_pruned_const_idents(ctx, c, csym, out);
             }
-            if let Some(f) = *finalizer {
+            if let Some(f) = finalizer {
                 collect_pruned_const_idents(ctx, f, csym, out);
             }
         }
         TreeKind::Catch { body, .. } => {
-            collect_pruned_const_idents(ctx, *body, csym, out);
+            collect_pruned_const_idents(ctx, body, csym, out);
         }
         TreeKind::If {
             cond,
             thenpart,
             elsepart,
         } => {
-            collect_pruned_const_idents(ctx, *cond, csym, out);
-            collect_pruned_const_idents(ctx, *thenpart, csym, out);
-            if let Some(e) = *elsepart {
-                collect_pruned_const_idents(ctx, e, csym, out);
+            if let Some(cv) = const_bool_value(ctx, cond) {
+                if cv && elsepart.is_none_or(|e| no_class_def_in(ctx, e)) {
+                    collect_pruned_const_idents(ctx, thenpart, csym, out);
+                    out.push(cond);
+                } else if !cv && no_class_def_in(ctx, thenpart) {
+                    if let Some(e) = elsepart {
+                        collect_pruned_const_idents(ctx, e, csym, out);
+                    }
+                    out.push(cond);
+                } else {
+                    collect_pruned_const_idents(ctx, cond, csym, out);
+                    collect_pruned_const_idents(ctx, thenpart, csym, out);
+                    if let Some(e) = elsepart {
+                        collect_pruned_const_idents(ctx, e, csym, out);
+                    }
+                }
+            } else {
+                collect_pruned_const_idents(ctx, cond, csym, out);
+                collect_pruned_const_idents(ctx, thenpart, csym, out);
+                if let Some(e) = elsepart {
+                    collect_pruned_const_idents(ctx, e, csym, out);
+                }
             }
         }
         TreeKind::Exec { expr }
@@ -3386,15 +3519,15 @@ fn collect_pruned_const_idents(
         | TreeKind::Parens { expr }
         | TreeKind::TypeCast { expr, .. }
         | TreeKind::InstanceOf { expr, .. } => {
-            collect_pruned_const_idents(ctx, *expr, csym, out);
+            collect_pruned_const_idents(ctx, expr, csym, out);
         }
         TreeKind::Return { expr } => {
-            if let Some(e) = *expr {
+            if let Some(e) = expr {
                 collect_pruned_const_idents(ctx, e, csym, out);
             }
         }
         TreeKind::Yield { value, .. } => {
-            collect_pruned_const_idents(ctx, *value, csym, out);
+            collect_pruned_const_idents(ctx, value, csym, out);
         }
         TreeKind::Conditional {
             cond,
@@ -3402,30 +3535,44 @@ fn collect_pruned_const_idents(
             falsepart,
             ..
         } => {
-            collect_pruned_const_idents(ctx, *cond, csym, out);
-            collect_pruned_const_idents(ctx, *truepart, csym, out);
-            collect_pruned_const_idents(ctx, *falsepart, csym, out);
+            if let Some(cv) = const_bool_value(ctx, cond) {
+                if cv && no_class_def_in(ctx, falsepart) {
+                    collect_pruned_const_idents(ctx, truepart, csym, out);
+                    out.push(cond);
+                } else if !cv && no_class_def_in(ctx, truepart) {
+                    collect_pruned_const_idents(ctx, falsepart, csym, out);
+                    out.push(cond);
+                } else {
+                    collect_pruned_const_idents(ctx, cond, csym, out);
+                    collect_pruned_const_idents(ctx, truepart, csym, out);
+                    collect_pruned_const_idents(ctx, falsepart, csym, out);
+                }
+            } else {
+                collect_pruned_const_idents(ctx, cond, csym, out);
+                collect_pruned_const_idents(ctx, truepart, csym, out);
+                collect_pruned_const_idents(ctx, falsepart, csym, out);
+            }
         }
         TreeKind::Apply { meth, args, .. } => {
-            collect_pruned_const_idents(ctx, *meth, csym, out);
-            for &a in args {
+            collect_pruned_const_idents(ctx, meth, csym, out);
+            for a in args {
                 collect_pruned_const_idents(ctx, a, csym, out);
             }
         }
         TreeKind::NewClass { encl, args, .. } => {
-            if let Some(e) = *encl {
+            if let Some(e) = encl {
                 collect_pruned_const_idents(ctx, e, csym, out);
             }
-            for &a in args {
+            for a in args {
                 collect_pruned_const_idents(ctx, a, csym, out);
             }
         }
         TreeKind::NewArray { dims, elems, .. } => {
-            for &d in dims {
+            for d in dims {
                 collect_pruned_const_idents(ctx, d, csym, out);
             }
             if let Some(els) = elems {
-                for &e in els {
+                for e in els {
                     collect_pruned_const_idents(ctx, e, csym, out);
                 }
             }
@@ -3433,24 +3580,24 @@ fn collect_pruned_const_idents(
         TreeKind::Assign { lhs, rhs }
         | TreeKind::AssignOp { lhs, rhs, .. }
         | TreeKind::Binary { lhs, rhs, .. } => {
-            collect_pruned_const_idents(ctx, *lhs, csym, out);
-            collect_pruned_const_idents(ctx, *rhs, csym, out);
+            collect_pruned_const_idents(ctx, lhs, csym, out);
+            collect_pruned_const_idents(ctx, rhs, csym, out);
         }
         TreeKind::Unary { arg, .. } => {
-            collect_pruned_const_idents(ctx, *arg, csym, out);
+            collect_pruned_const_idents(ctx, arg, csym, out);
         }
         TreeKind::Indexed { indexed, index } => {
-            collect_pruned_const_idents(ctx, *indexed, csym, out);
-            collect_pruned_const_idents(ctx, *index, csym, out);
+            collect_pruned_const_idents(ctx, indexed, csym, out);
+            collect_pruned_const_idents(ctx, index, csym, out);
         }
         TreeKind::Select { selected, .. } => {
-            collect_pruned_const_idents(ctx, *selected, csym, out);
+            collect_pruned_const_idents(ctx, selected, csym, out);
         }
         TreeKind::LetExpr { defs, expr } => {
-            for &d in defs {
+            for d in defs {
                 collect_pruned_const_idents(ctx, d, csym, out);
             }
-            collect_pruned_const_idents(ctx, *expr, csym, out);
+            collect_pruned_const_idents(ctx, expr, csym, out);
         }
         _ => {}
     }
@@ -3530,9 +3677,27 @@ fn vtype_to_type(ctx: &mut CompilerContext<'_>, vt: VerificationType) -> TypeId 
         VerificationType::Long => ctx.symtab.long_type,
         VerificationType::Double => ctx.symtab.double_type,
         VerificationType::Null => ctx.symtab.bot_type,
-        VerificationType::Object(t)
-        | VerificationType::UninitializedThis(t)
-        | VerificationType::Uninitialized(t, _) => t,
+        VerificationType::Object(t) => t,
+        VerificationType::UninitializedThis(t) => ctx.types.alloc(crate::code::TypeData {
+            tag: TypeTag::UninitializedThis,
+            tsym: ctx.types[t].tsym,
+            metadata: Default::default(),
+            kind: TypeKind::Uninitialized {
+                qtype: t,
+                offset: -1,
+                is_this: true,
+            },
+        }),
+        VerificationType::Uninitialized(t, offset) => ctx.types.alloc(crate::code::TypeData {
+            tag: TypeTag::UninitializedObject,
+            tsym: ctx.types[t].tsym,
+            metadata: Default::default(),
+            kind: TypeKind::Uninitialized {
+                qtype: t,
+                offset: i32::from(offset),
+                is_this: false,
+            },
+        }),
         VerificationType::Array(dims, base) => {
             let mut cur = base;
             for _ in 0..dims {

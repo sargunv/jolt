@@ -183,7 +183,7 @@ pub(crate) fn top_level_env(ctx: &mut CompilerContext<'_>, tree: TreeId) -> EnvI
     };
 
     let toplevel_scope = ctx.scopes.create_writeable(packge, None);
-    let named_import_scope = ctx.scopes.create_writeable(packge, None);
+    let named_import_scope = ctx.scopes.create_compound(packge);
     let star_import_scope = ctx.scopes.create_compound(packge);
 
     if let TreeKind::CompilationUnit {
@@ -557,7 +557,6 @@ fn visit_class_def(ctx: &mut CompilerContext<'_>, tree: TreeId, env: EnvId) -> O
             let flatname = check::local_class_name(ctx, c);
             if let SymKind::Class(cd) = &mut ctx.syms[c].detail {
                 cd.flatname = flatname;
-                cd.fullname = flatname;
             }
             if name != ctx.names.empty {
                 let cur_scope = ctx.envs[env].info.scope;

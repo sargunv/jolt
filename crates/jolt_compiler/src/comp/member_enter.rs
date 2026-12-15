@@ -434,6 +434,10 @@ fn visit_var_def(ctx: &mut CompilerContext<'_>, tree: TreeId, env: EnvId) {
     let encl_scope = enter::enter_scope(ctx, env);
     let owner = ctx.scopes[encl_scope].owner;
 
+    let is_record_component = (mods_flags
+        & (flags::PRIVATE | flags::FINAL | flags::GENERATED_MEMBER | flags::RECORD))
+        == (flags::PRIVATE | flags::FINAL | flags::GENERATED_MEMBER | flags::RECORD);
+
     let vsym = ctx.syms.alloc(SymData {
         kind: Kind::Var,
         flags: 0,
@@ -448,7 +452,7 @@ fn visit_var_def(ctx: &mut CompilerContext<'_>, tree: TreeId, env: EnvId) {
             adr: -1,
             const_value: None,
             is_const_evaluating: false,
-            is_record_component: false,
+            is_record_component,
             is_param: (mods_flags & flags::PARAMETER) != 0,
             is_binding: (mods_flags & flags::MATCH_BINDING) != 0,
             accessor: None,
@@ -488,7 +492,12 @@ fn visit_var_def(ctx: &mut CompilerContext<'_>, tree: TreeId, env: EnvId) {
     // Unnamed variables (`_`) are not entered into scope.
     let is_unnamed = name == ctx.names.empty;
     if !is_unnamed {
-        if check::check_unique(ctx, pos, vsym, encl_scope) {
+        let is_gen_record_ctor_param = ctx.syms[owner].kind == Kind::Mth
+            && (ctx.syms[owner].flags & (flags::GENERATEDCONSTR | flags::RECORD))
+                == (flags::GENERATEDCONSTR | flags::RECORD);
+        if is_gen_record_ctor_param {
+            ctx.scopes.enter(encl_scope, name, vsym);
+        } else if check::check_unique(ctx, pos, vsym, encl_scope) {
             check::check_transparent_var(ctx, pos, vsym, encl_scope);
             ctx.scopes.enter(encl_scope, name, vsym);
         } else if ctx.syms[owner].kind == Kind::Mth

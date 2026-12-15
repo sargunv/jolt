@@ -4714,7 +4714,13 @@ pub(crate) fn array_super_type(ctx: &mut CompilerContext<'_>) -> TypeId {
 /// Compute the least upper bound (LUB) of `ts` (JLS §4.10.4, `Types.lub`).
 pub(crate) fn lub(ctx: &mut CompilerContext<'_>, ts: &[TypeId]) -> TypeId {
     let mut merge_cache = Vec::new();
-    lub_rec(ctx, ts, &mut merge_cache, 0)
+    let res = lub_rec(ctx, ts, &mut merge_cache, 0);
+    if ctx.types[res].metadata.const_value.is_some()
+        && let Some(tsym) = ctx.types[res].tsym
+    {
+        return ctx.syms[tsym].ty;
+    }
+    res
 }
 
 #[expect(clippy::too_many_lines, reason = "1:1 port of javac Types.lub")]
@@ -5703,7 +5709,7 @@ fn collect_members_closure(
             if st != ctx.symtab.no_type {
                 collect_members_closure(ctx, st, skip_interface, seen, out, depth + 1);
             }
-            for intf in interfaces(ctx, site) {
+            for intf in interfaces(ctx, site).into_iter().rev() {
                 collect_members_closure(ctx, intf, skip_interface, seen, out, depth + 1);
             }
         }

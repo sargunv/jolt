@@ -15,6 +15,8 @@
 use std::fmt;
 use std::ops::{Index, IndexMut};
 
+use hashbrown::{HashMap, HashSet};
+
 use crate::code::{BoundKind, ConstValue, ScopeId, SymId, TypeId, TypeTag};
 use crate::util::{NameId, NOPOS, Pos};
 
@@ -576,14 +578,42 @@ pub(crate) enum PolyKind {
     Poly,
 }
 
+/// Shared `MatchException` handler attached to an enclosing `Block`
+/// (`JCTree.JCBlock.PatternMatchingCatch`).
+#[derive(Debug, Clone)]
+pub(crate) struct PatternMatchingCatch {
+    /// Synthetic `TreeKind::Catch` node (`catch (Throwable t) { throw new MatchException(t.toString(), t); }`).
+    pub(crate) handler: TreeId,
+    /// Record component accessor `TreeKind::Apply` nodes whose invocation PCs are covered by `handler`.
+    pub(crate) calls_to_handle: Vec<TreeId>,
+}
+
 /// Flat arena storing all `TreeNode`s (`Vec<TreeNode>` indexed by `TreeId`).
 #[derive(Debug, Default)]
 pub(crate) struct TreeArena {
     items: Vec<TreeNode>,
+    /// Tracks the shared root `TreeMaker.pos` mutated by `Attr.makeNullCheck` (`UnaryOp::NullChk`)
+    /// and `Gen.normalizeDefs` (`Position.FIRSTPOS` = `0` initially).
+    pub(crate) root_make_pos: Pos,
+    /// Side-table mapping enclosing `Block` `TreeId`s to their `PatternMatchingCatch`.
+    pub(crate) pattern_matching_catches: HashMap<TreeId, PatternMatchingCatch>,
+    /// `LetExpr` nodes with `needsCond == false` (e.g. `Lower.visitTypeTest` primitive exactness checks),
+    /// so `Gen.genCond` evaluates them as expressions via `genExpr(...).mkCond()`.
+    pub(crate) non_cond_let_exprs: HashSet<TreeId>,
 }
 
 impl TreeArena {
     pub(crate) fn alloc(&mut self, node: TreeNode) -> TreeId {
+        if matches!(
+            node.kind,
+            TreeKind::Unary {
+                op: UnaryOp::NullChk,
+                ..
+            }
+        ) && node.pos != NOPOS
+        {
+            self.root_make_pos = node.pos;
+        }
         let id = TreeId(u32::try_from(self.items.len()).expect("tree arena overflow"));
         self.items.push(node);
         id

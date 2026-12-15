@@ -1258,6 +1258,7 @@ pub(crate) fn find_global_type(
     if let Some(ts) = toplevel_scope {
         for sym in ctx.scopes.get_symbols_by_name(ts, name) {
             if ctx.syms[sym].kind == Kind::Typ {
+                ctx.complete(sym);
                 return sym;
             }
         }
@@ -1427,53 +1428,73 @@ pub(crate) fn find_var(ctx: &mut CompilerContext<'_>, env: EnvId, name: NameId) 
         _ => (None, None),
     };
 
-    if let Some(nis) = named_import_scope {
-        let mut found: Option<SymId> = None;
-        for sym in ctx.scopes.get_symbols_by_name(nis, name) {
+    for import_scope in [named_import_scope, star_import_scope].into_iter().flatten() {
+        let mut found: Option<(SymId, SymId)> = None;
+        for (sym, origin) in import_scope_symbols_with_origin(ctx, import_scope, name) {
             if ctx.syms[sym].kind == Kind::Var {
-                if !is_accessible(ctx, env, ctx.symtab.no_type, sym) {
+                let access_site = if ctx.syms[origin].kind == Kind::Typ {
+                    ctx.syms[origin].ty
+                } else {
+                    ctx.symtab.no_type
+                };
+                if !is_accessible(ctx, env, access_site, sym) {
                     let ae = access_error(ctx, sym);
                     best = pick_better(ctx, best, ae);
                     continue;
                 }
-                if let Some(prev) = found {
+                if let Some((prev, _)) = found {
                     if prev != sym {
                         return ambiguous_error(ctx, prev, sym);
                     }
                 } else {
-                    found = Some(sym);
+                    found = Some((sym, origin));
                 }
             }
         }
-        if let Some(sym) = found {
-            return sym;
-        }
-    }
-
-    if let Some(sis) = star_import_scope {
-        let mut found: Option<SymId> = None;
-        for sym in ctx.scopes.get_symbols_by_name(sis, name) {
-            if ctx.syms[sym].kind == Kind::Var {
-                if !is_accessible(ctx, env, ctx.symtab.no_type, sym) {
-                    let ae = access_error(ctx, sym);
-                    best = pick_better(ctx, best, ae);
-                    continue;
-                }
-                if let Some(prev) = found {
-                    if prev != sym {
-                        return ambiguous_error(ctx, prev, sym);
-                    }
-                } else {
-                    found = Some(sym);
-                }
+        if let Some((sym, origin)) = found {
+            if ctx.syms[origin].kind == Kind::Typ && ctx.syms[sym].owner != Some(origin) {
+                return clone_sym_with_owner(ctx, sym, origin);
             }
-        }
-        if let Some(sym) = found {
             return sym;
         }
     }
 
     best
+}
+
+fn import_scope_symbols_with_origin(
+    ctx: &CompilerContext<'_>,
+    scope: ScopeId,
+    name: NameId,
+) -> Vec<(SymId, SymId)> {
+    use crate::code::ScopeKind;
+    match &ctx.scopes[scope].kind {
+        ScopeKind::Compound { sub_scopes } => {
+            let subs = sub_scopes.clone();
+            let mut out = Vec::new();
+            for sub in subs {
+                let origin = ctx.scopes[sub].owner;
+                for sym in ctx.scopes.get_symbols_by_name(sub, name) {
+                    out.push((sym, origin));
+                }
+            }
+            out
+        }
+        _ => {
+            let origin = ctx.scopes[scope].owner;
+            ctx.scopes
+                .get_symbols_by_name(scope, name)
+                .into_iter()
+                .map(|sym| (sym, origin))
+                .collect()
+        }
+    }
+}
+
+fn clone_sym_with_owner(ctx: &mut CompilerContext<'_>, sym: SymId, new_owner: SymId) -> SymId {
+    let mut data = ctx.syms[sym].clone();
+    data.owner = Some(new_owner);
+    ctx.syms.alloc(data)
 }
 
 /// Look up field `name` in class `csym` (accessed through `site`), walking superclasses and
@@ -2931,7 +2952,9 @@ pub(crate) fn find_method(
         return absent_method(ctx);
     }
 
-    // Handle intersection types -> search all component bounds
+    // Handle intersection types -> search class supertype first, then interfaces;
+    // concrete class methods (e.g. `Object.equals`) win over abstract interface declarations
+    // (matching javac `Resolve.findMethod` lines 1900-1924).
     if types::is_intersection(ctx, site) {
         let mut best = absent_method(ctx);
         let mut visited = HashSet::new();
@@ -2953,6 +2976,11 @@ pub(crate) fn find_method(
                 &mut visited,
             );
         }
+        let concrete = if is_valid_sym(ctx, best) && (ctx.syms[best].flags & flags::ABSTRACT) == 0 {
+            Some(best)
+        } else {
+            None
+        };
         for intf in types::interfaces(ctx, site) {
             if let Some(isym) = ctx.types[intf].tsym {
                 best = find_method_in_class(
@@ -2968,6 +2996,13 @@ pub(crate) fn find_method(
                     use_varargs,
                     &mut visited,
                 );
+                if let Some(c) = concrete
+                    && best != c
+                    && is_valid_sym(ctx, best)
+                    && types::is_subsignature(ctx, ctx.syms[c].ty, ctx.syms[best].ty)
+                {
+                    best = c;
+                }
             }
         }
         return best;
@@ -3046,27 +3081,13 @@ fn find_method_in_class(
 
     let ctype = ctx.syms[csym].ty;
 
-    // 2. Superclass
-    let st = types::supertype(ctx, ctype);
-    if st != ctx.symtab.no_type
-        && let Some(st_sym) = ctx.types[st].tsym
-    {
-        best = find_method_in_class(
-            ctx,
-            env,
-            site,
-            name,
-            argtypes,
-            typeargtypes,
-            st_sym,
-            best,
-            allow_boxing,
-            use_varargs,
-            visited,
-        );
-    } else if ctx.syms[csym].is_interface() {
-        // Interfaces implicitly inherit public non-static methods of `java.lang.Object`
-        if let Some(obj_sym) = ctx.types[ctx.symtab.object_type].tsym {
+    // 2. Superclass (non-interface only; interfaces fall back to `java.lang.Object` in step 4
+    //    matching `Resolve.findMethod` lines 1926-1938).
+    if !ctx.syms[csym].is_interface() {
+        let st = types::supertype(ctx, ctype);
+        if st != ctx.symtab.no_type
+            && let Some(st_sym) = ctx.types[st].tsym
+        {
             best = find_method_in_class(
                 ctx,
                 env,
@@ -3074,7 +3095,7 @@ fn find_method_in_class(
                 name,
                 argtypes,
                 typeargtypes,
-                obj_sym,
+                st_sym,
                 best,
                 allow_boxing,
                 use_varargs,
@@ -3099,6 +3120,35 @@ fn find_method_in_class(
                 use_varargs,
                 visited,
             );
+        }
+    }
+
+    // 4. Interface fallback to `java.lang.Object` (`Resolve.findMethod` lines 1926-1938):
+    // when looking up a method on an interface (not an intersection) and no interface method
+    // matched, search `Object` and clone the matched symbol with `owner = csym` (the interface).
+    if ctx.syms[csym].is_interface()
+        && ctx.types[site].tsym == Some(csym)
+        && !is_valid_sym(ctx, best)
+        && ctx.syms[best].kind != Kind::Ambiguous
+        && let Some(obj_sym) = ctx.types[ctx.symtab.object_type].tsym
+    {
+        let obj_best = find_method_in_class(
+            ctx,
+            env,
+            site,
+            name,
+            argtypes,
+            typeargtypes,
+            obj_sym,
+            best,
+            allow_boxing,
+            use_varargs,
+            visited,
+        );
+        if is_valid_sym(ctx, obj_best) && ctx.syms[obj_best].owner == Some(obj_sym) {
+            best = clone_sym_with_owner(ctx, obj_best, csym);
+        } else {
+            best = obj_best;
         }
     }
 
@@ -3203,10 +3253,20 @@ pub(crate) fn find_fun(
 
     for import_scope in [named_import_scope, star_import_scope].into_iter().flatten() {
         let mut import_best = absent_method(ctx);
-        for sym in ctx.scopes.get_symbols_by_name(import_scope, name) {
+        let mut first_origins: Vec<(SymId, SymId)> = Vec::new();
+        for (sym, origin) in import_scope_symbols_with_origin(ctx, import_scope, name) {
             if ctx.syms[sym].kind == Kind::Mth {
-                let owner_site = ctx.syms[sym]
-                    .owner
+                let effective_origin = if ctx.syms[origin].kind == Kind::Typ {
+                    Some(origin)
+                } else {
+                    ctx.syms[sym].owner
+                };
+                if let Some(eo) = effective_origin
+                    && !first_origins.iter().any(|&(s, _)| s == sym)
+                {
+                    first_origins.push((sym, eo));
+                }
+                let owner_site = effective_origin
                     .map_or(ctx.symtab.no_type, |o| ctx.syms[o].ty);
                 import_best = select_best(
                     ctx,
@@ -3222,10 +3282,21 @@ pub(crate) fn find_fun(
             }
         }
         if is_valid_sym(ctx, import_best) {
-            let owner_site = ctx.syms[import_best]
-                .owner
-                .map_or(ctx.symtab.no_type, |o| ctx.syms[o].ty);
-            return (import_best, owner_site);
+            let origin = first_origins
+                .iter()
+                .find(|&&(s, _)| s == import_best)
+                .map(|&(_, o)| o)
+                .or(ctx.syms[import_best].owner);
+            let final_sym = if let Some(o) = origin
+                && ctx.syms[o].kind == Kind::Typ
+                && ctx.syms[import_best].owner != Some(o)
+            {
+                clone_sym_with_owner(ctx, import_best, o)
+            } else {
+                import_best
+            };
+            let owner_site = origin.map_or(ctx.symtab.no_type, |o| ctx.syms[o].ty);
+            return (final_sym, owner_site);
         }
         best = pick_better(ctx, best, import_best);
     }
@@ -3285,6 +3356,7 @@ pub(crate) fn resolve_qualified_method(
     ];
 
     let mut best_err = absent_method(ctx);
+    let mut ambig_phase = MethodResolutionPhase::Basic;
     for phase in phases {
         let sym = find_method(
             ctx,
@@ -3311,11 +3383,35 @@ pub(crate) fn resolve_qualified_method(
         }
         best_err = pick_phase_error(ctx, best_err, sym);
         if ctx.syms[sym].kind == Kind::Ambiguous {
+            ambig_phase = phase;
             break;
         }
     }
 
+    let ambig_first = if ctx.syms[best_err].kind == Kind::Ambiguous
+        && let SymKind::ResolveError(ref data) = ctx.syms[best_err].detail
+    {
+        data.candidates
+            .first()
+            .copied()
+            .filter(|&c| ctx.syms[c].kind == Kind::Mth)
+    } else {
+        None
+    };
     let reported = access_base(ctx, best_err, pos, site, name, true, argtypes, typeargtypes);
+    if let Some(first_cand) = ambig_first {
+        return finalize_method_match(
+            ctx,
+            pos,
+            env,
+            site,
+            first_cand,
+            argtypes,
+            typeargtypes,
+            ambig_phase,
+            pt,
+        );
+    }
     MethodResolutionResult {
         sym: reported,
         mtype: ctx.symtab.err_type,
@@ -3349,6 +3445,7 @@ pub(crate) fn resolve_unqualified_method(
     let mut best_err = absent_method(ctx);
     let mut err_site = encl_class_sym(ctx, env)
         .map_or(ctx.symtab.no_type, |c| ctx.syms[c].ty);
+    let mut ambig_phase = MethodResolutionPhase::Basic;
 
     for phase in phases {
         let (sym, site) = find_fun(
@@ -3379,11 +3476,35 @@ pub(crate) fn resolve_unqualified_method(
             err_site = site;
         }
         if ctx.syms[sym].kind == Kind::Ambiguous {
+            ambig_phase = phase;
             break;
         }
     }
 
+    let ambig_first = if ctx.syms[best_err].kind == Kind::Ambiguous
+        && let SymKind::ResolveError(ref data) = ctx.syms[best_err].detail
+    {
+        data.candidates
+            .first()
+            .copied()
+            .filter(|&c| ctx.syms[c].kind == Kind::Mth)
+    } else {
+        None
+    };
     let reported = access_base(ctx, best_err, pos, err_site, name, false, argtypes, typeargtypes);
+    if let Some(first_cand) = ambig_first {
+        return finalize_method_match(
+            ctx,
+            pos,
+            env,
+            err_site,
+            first_cand,
+            argtypes,
+            typeargtypes,
+            ambig_phase,
+            pt,
+        );
+    }
     MethodResolutionResult {
         sym: reported,
         mtype: ctx.symtab.err_type,
@@ -3717,7 +3838,8 @@ pub(crate) fn find_diamond(
     ];
 
     for phase in phases {
-        let mut winning: Option<(SymId, TypeId, TypeId, Option<TypeId>, InferenceContext)> = None;
+        let mut winning: Option<(SymId, SymId, TypeId, TypeId, Option<TypeId>, InferenceContext)> =
+            None;
         for &ctor in &ctors {
             if !is_accessible(ctx, env, decl_ty, ctor) {
                 continue;
@@ -3806,36 +3928,62 @@ pub(crate) fn find_diamond(
                 } else {
                     None
                 };
-                if let Some((prev_ctor, ..)) = winning {
+                // Synthesize a temporary MethodSymbol with `synth_forall` (matching
+                // `Resolve.findDiamond` line 3073) so `most_specific` compares the
+                // generic diamond constructors `<T> C(T)` vs `<T> C(Number)` rather than
+                // the target-instantiated `C<Integer>(Integer)` vs `C<Integer>(Number)`!
+                let mut synth_data = ctx.syms[ctor].clone();
+                synth_data.ty = synth_forall;
+                let synth_sym = ctx.syms.alloc(synth_data);
+
+                if let Some((_, prev_synth_sym, ..)) = winning {
                     let chosen = most_specific(
                         ctx,
                         env,
-                        inferred_class_ty,
-                        ctor,
-                        prev_ctor,
+                        decl_ty,
+                        synth_sym,
+                        prev_synth_sym,
                         argtypes,
                         phase.is_boxing_required(),
                         phase.is_varargs_required(),
                     );
-                    if chosen == ctor {
-                        winning = Some((ctor, inferred_class_ty, inst_synth, va_elem, inf_ctx));
+                    if chosen == synth_sym {
+                        winning = Some((
+                            ctor,
+                            synth_sym,
+                            inferred_class_ty,
+                            inst_synth,
+                            va_elem,
+                            inf_ctx,
+                        ));
                     }
                 } else {
-                    winning = Some((ctor, inferred_class_ty, inst_synth, va_elem, inf_ctx));
+                    winning = Some((
+                        ctor,
+                        synth_sym,
+                        inferred_class_ty,
+                        inst_synth,
+                        va_elem,
+                        inf_ctx,
+                    ));
                 }
             }
         }
 
-        if let Some((_ctor, inferred_class_ty, _spec_mt, _va, _ic)) = winning {
-            // Re-run in Check mode on the inferred class type so deferred arguments get real AST attribution!
-            let final_res = resolve_constructor_full(
+        if let Some((ctor, _synth_sym, inferred_class_ty, _spec_mt, _va, _ic)) = winning {
+            // Finalize the winning diamond constructor directly on `inferred_class_ty`
+            // (do NOT re-run overload resolution on `inferred_class_ty`, which could pick
+            // a different constructor like `Selection(T)` instead of `Selection(Number)`!).
+            let final_res = finalize_method_match(
                 ctx,
                 pos,
                 env,
                 inferred_class_ty,
+                ctor,
                 argtypes,
                 typeargtypes,
-                pt,
+                phase,
+                None,
             );
             return (inferred_class_ty, final_res);
         }
@@ -4520,7 +4668,17 @@ pub(crate) fn access_base(
                         .map_or_else(
                             || msg.clone(),
                             |(&f, &a)| {
-                                let a_str = format_type_name_cap(ctx, a, Some(pos), &mut captures);
+                                // Match javac `Resolve.MethodResultInfo.U(found)`:
+                                // `types.cvarUpperBound(found)` when `found != pt`.
+                                let a_u = if a != f
+                                    && matches!(ctx.types[a].kind, TypeKind::Captured { .. })
+                                {
+                                    types::upper_bound(ctx, a)
+                                } else {
+                                    a
+                                };
+                                let a_str =
+                                    format_type_name_cap(ctx, a_u, Some(pos), &mut captures);
                                 let f_str = format_type_name_cap(ctx, f, Some(pos), &mut captures);
                                 format!(
                                     "(compiler.misc.no.conforming.assignment.exists: (compiler.misc.inconvertible.types: {a_str}, {f_str}))"
