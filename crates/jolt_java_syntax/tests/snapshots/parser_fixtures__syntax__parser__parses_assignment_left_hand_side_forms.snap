@@ -11,6 +11,8 @@ class AssignmentLeftHandSides {
         local = 1;
         this.field = 2;
         values[0] = 3;
+        ((local)) = (this.field) = 4;
+        (values[0]) += local;
     }
 }
 
@@ -99,9 +101,51 @@ CompilationUnit
                       LiteralExpression
                         IntegerLiteral "3" @ 162..163
                     Semicolon ";" @ 163..164
-              RBrace "}" @ 169..170 leading=[Newline "\n", Whitespace "    "]
-        RBrace "}" @ 171..172 leading=[Newline "\n"]
-  Eof "" @ 173..173 leading=[Newline "\n"]
+                BlockStatement
+                  ExpressionStatement
+                    AssignmentExpression
+                      ParenthesizedExpression
+                        LParen "(" @ 173..174 leading=[Newline "\n", Whitespace "        "]
+                        ParenthesizedExpression
+                          LParen "(" @ 174..175
+                          NameExpression
+                            Identifier "local" @ 175..180
+                          RParen ")" @ 180..181
+                        RParen ")" @ 181..182 trailing=[Whitespace " "]
+                      Assign "=" @ 183..184 trailing=[Whitespace " "]
+                      AssignmentExpression
+                        ParenthesizedExpression
+                          LParen "(" @ 185..186
+                          FieldAccessExpression
+                            ThisExpression
+                              ThisKw "this" @ 186..190
+                            Dot "." @ 190..191
+                            Identifier "field" @ 191..196
+                          RParen ")" @ 196..197 trailing=[Whitespace " "]
+                        Assign "=" @ 198..199 trailing=[Whitespace " "]
+                        LiteralExpression
+                          IntegerLiteral "4" @ 200..201
+                    Semicolon ";" @ 201..202
+                BlockStatement
+                  ExpressionStatement
+                    AssignmentExpression
+                      ParenthesizedExpression
+                        LParen "(" @ 211..212 leading=[Newline "\n", Whitespace "        "]
+                        ArrayAccessExpression
+                          NameExpression
+                            Identifier "values" @ 212..218
+                          LBracket "[" @ 218..219
+                          LiteralExpression
+                            IntegerLiteral "0" @ 219..220
+                          RBracket "]" @ 220..221
+                        RParen ")" @ 221..222 trailing=[Whitespace " "]
+                      PlusEq "+=" @ 223..225 trailing=[Whitespace " "]
+                      NameExpression
+                        Identifier "local" @ 226..231
+                    Semicolon ";" @ 231..232
+              RBrace "}" @ 237..238 leading=[Newline "\n", Whitespace "    "]
+        RBrace "}" @ 239..240 leading=[Newline "\n"]
+  Eof "" @ 241..241 leading=[Newline "\n"]
 
 diagnostics:
 (none)

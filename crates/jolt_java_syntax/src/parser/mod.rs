@@ -67,8 +67,21 @@ impl<'s> JavaParse<'s> {
 /// Parses a Java compilation unit.
 #[must_use]
 pub fn parse(source: &str) -> JavaParse<'_> {
+    parse_unit(source, false)
+}
+
+/// Retains declaration modifiers in the tree for the compiler to check
+/// against the declared symbol, its owner and its implicit modifiers.
+#[must_use]
+pub fn parse_for_compiler(source: &str) -> JavaParse<'_> {
+    parse_unit(source, true)
+}
+
+fn parse_unit(source: &str, defer_modifiers: bool) -> JavaParse<'_> {
     let mut normalized = normalize_unicode_escapes(source);
-    let mut output = Parser::new(normalized.source()).parse_compilation_unit();
+    let mut parser = Parser::new(normalized.source());
+    parser.defer_modifiers = defer_modifiers;
+    let mut output = parser.parse_compilation_unit();
     let mut diagnostics = normalized.take_diagnostics();
     if normalized.has_replacements() {
         remap_to_raw_source(&normalized, &mut output);

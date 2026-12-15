@@ -623,7 +623,7 @@ fn end(unformatted: usize, failed: usize, unreadable: usize) -> Result<Exit> {
         return Ok(Exit::Success);
     }
     writeln!(io::stderr(), "{}", problems.join(", ")).map_err(write_error("stderr"))?;
-    Ok(Exit::Unformatted)
+    Ok(Exit::Failure)
 }
 
 fn write_error(stream: &'static str) -> impl Fn(io::Error) -> String {

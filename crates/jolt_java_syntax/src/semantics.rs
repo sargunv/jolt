@@ -6,6 +6,41 @@ use crate::{
     JavaSyntaxKind, ModifierElement, ModifierList, ParameterModifier, ParameterModifierList,
 };
 
+/// Whether a declaration starting at this token has a traditional Javadoc
+/// `@deprecated` block tag. Java 25 recognizes it lexically, before resolving
+/// annotations. A same-line comment may belong to the previous token.
+#[must_use]
+pub fn has_deprecated_tag(first: SyntaxToken<'_>) -> bool {
+    const SPACE: [char; 3] = [' ', '\t', '\x0c'];
+    first
+        .prev()
+        .into_iter()
+        .flat_map(SyntaxToken::trailing)
+        .chain(first.leading())
+        .any(|piece| {
+            if piece.kind != jolt_syntax::TriviaKind::DocComment
+                || !piece.text.contains(['@', '\\'])
+            {
+                return false;
+            }
+            let comment = crate::lexer::normalize_unicode_escapes(piece.text);
+            let Some(text) = comment
+                .source()
+                .strip_prefix("/**")
+                .and_then(|s| s.strip_suffix("*/"))
+            else {
+                return false;
+            };
+            text.split(['\r', '\n']).any(|line| {
+                line.trim_start_matches(SPACE)
+                    .trim_start_matches('*')
+                    .trim_start_matches(SPACE)
+                    .strip_prefix("@deprecated")
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(SPACE))
+            })
+        })
+}
+
 /// Assignment operator tokens.
 #[must_use]
 pub const fn is_assignment_operator(kind: JavaSyntaxKind) -> bool {

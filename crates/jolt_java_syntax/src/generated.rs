@@ -4174,7 +4174,7 @@ impl<'a> EnumConstantList<'a> {
     /// Items, separators, and missing elements in order.
     pub fn elements(self) -> impl Iterator<Item = ListElement<'a, EnumConstant<'a>>> + 'a {
         self.0.slots().enumerate().map(|(index, element)| {
-            if index % 2 == 0 {
+            if index % 2 == 0 && !matches!(element, Some(SyntaxElement::Token(_))) {
                 ListElement::item(element, cast::<EnumConstant<'a>>)
             } else {
                 ListElement::separator(element)
@@ -4358,14 +4358,20 @@ impl<'a> StaticInitializer<'a> {
     pub fn static_keyword(self) -> Option<SyntaxToken<'a>> {
         self.0.slot(0).and_then(SyntaxElement::as_token)
     }
+    pub fn modifiers(self) -> Option<ModifierList<'a>> {
+        self.0.slot(1).and_then(cast::<ModifierList<'a>>)
+    }
     pub fn body(self) -> Option<Block<'a>> {
-        self.0.slot(1).and_then(cast::<Block<'a>>)
+        self.0.slot(2).and_then(cast::<Block<'a>>)
     }
 }
 
 impl<'a> InstanceInitializer<'a> {
+    pub fn modifiers(self) -> Option<ModifierList<'a>> {
+        self.0.slot(0).and_then(cast::<ModifierList<'a>>)
+    }
     pub fn body(self) -> Option<Block<'a>> {
-        self.0.slot(0).and_then(cast::<Block<'a>>)
+        self.0.slot(1).and_then(cast::<Block<'a>>)
     }
 }
 
@@ -4407,17 +4413,20 @@ impl<'a> ReceiverParameter<'a> {
     pub fn annotations(self) -> Option<AnnotationList<'a>> {
         self.0.slot(0).and_then(cast::<AnnotationList<'a>>)
     }
+    pub fn modifiers(self) -> Option<ParameterModifierList<'a>> {
+        self.0.slot(1).and_then(cast::<ParameterModifierList<'a>>)
+    }
     pub fn r#type(self) -> Option<Type<'a>> {
-        self.0.slot(1).and_then(cast::<Type<'a>>)
+        self.0.slot(2).and_then(cast::<Type<'a>>)
     }
     pub fn qualifier(self) -> Option<SyntaxToken<'a>> {
-        self.0.slot(2).and_then(SyntaxElement::as_token)
-    }
-    pub fn dot(self) -> Option<SyntaxToken<'a>> {
         self.0.slot(3).and_then(SyntaxElement::as_token)
     }
-    pub fn this_keyword(self) -> Option<SyntaxToken<'a>> {
+    pub fn dot(self) -> Option<SyntaxToken<'a>> {
         self.0.slot(4).and_then(SyntaxElement::as_token)
+    }
+    pub fn this_keyword(self) -> Option<SyntaxToken<'a>> {
+        self.0.slot(5).and_then(SyntaxElement::as_token)
     }
 }
 
@@ -5735,7 +5744,7 @@ impl<'a> AnnotationElementValueList<'a> {
         self,
     ) -> impl Iterator<Item = ListElement<'a, AnnotationElementValue<'a>>> + 'a {
         self.0.slots().enumerate().map(|(index, element)| {
-            if index % 2 == 0 {
+            if index % 2 == 0 && !matches!(element, Some(SyntaxElement::Token(_))) {
                 ListElement::item(element, cast::<AnnotationElementValue<'a>>)
             } else {
                 ListElement::separator(element)
@@ -5956,7 +5965,7 @@ impl<'a> VariableInitializerList<'a> {
         self,
     ) -> impl Iterator<Item = ListElement<'a, VariableInitializerValue<'a>>> + 'a {
         self.0.slots().enumerate().map(|(index, element)| {
-            if index % 2 == 0 {
+            if index % 2 == 0 && !matches!(element, Some(SyntaxElement::Token(_))) {
                 ListElement::item(element, cast::<VariableInitializerValue<'a>>)
             } else {
                 ListElement::separator(element)
@@ -6543,6 +6552,7 @@ fn is_expression(kind: JavaSyntaxKind) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AssignmentTargetSyntax<'a> {
+    ParenthesizedExpression(ParenthesizedExpression<'a>),
     NameExpression(NameExpression<'a>),
     FieldAccessExpression(FieldAccessExpression<'a>),
     ArrayAccessExpression(ArrayAccessExpression<'a>),
@@ -6553,11 +6563,18 @@ impl<'a> AstNode<'a> for AssignmentTargetSyntax<'a> {
     fn can_cast(kind: RawSyntaxKind) -> bool {
         matches!(
             K::from_raw(kind),
-            K::NameExpression | K::FieldAccessExpression | K::ArrayAccessExpression | K::Bogus
+            K::ParenthesizedExpression
+                | K::NameExpression
+                | K::FieldAccessExpression
+                | K::ArrayAccessExpression
+                | K::Bogus
         )
     }
     fn cast(node: SyntaxNode<'a>) -> Option<Self> {
         Some(match K::from_raw(node.kind()) {
+            K::ParenthesizedExpression => {
+                Self::ParenthesizedExpression(ParenthesizedExpression(node))
+            }
             K::NameExpression => Self::NameExpression(NameExpression(node)),
             K::FieldAccessExpression => Self::FieldAccessExpression(FieldAccessExpression(node)),
             K::ArrayAccessExpression => Self::ArrayAccessExpression(ArrayAccessExpression(node)),
@@ -6567,6 +6584,7 @@ impl<'a> AstNode<'a> for AssignmentTargetSyntax<'a> {
     }
     fn syntax(self) -> SyntaxNode<'a> {
         match self {
+            Self::ParenthesizedExpression(node) => node.syntax(),
             Self::NameExpression(node) => node.syntax(),
             Self::FieldAccessExpression(node) => node.syntax(),
             Self::ArrayAccessExpression(node) => node.syntax(),
@@ -6584,7 +6602,11 @@ impl<'a> AssignmentTargetSyntax<'a> {
 fn is_assignment_target_syntax(kind: JavaSyntaxKind) -> bool {
     matches!(
         kind,
-        K::NameExpression | K::FieldAccessExpression | K::ArrayAccessExpression | K::Bogus
+        K::ParenthesizedExpression
+            | K::NameExpression
+            | K::FieldAccessExpression
+            | K::ArrayAccessExpression
+            | K::Bogus
     )
 }
 
@@ -9117,6 +9139,7 @@ impl SyntaxFactory for JavaSyntaxFactory {
                         token(i, c),
                         Some(
                             K::AbstractKw
+                                | K::DefaultKw
                                 | K::FinalKw
                                 | K::NativeKw
                                 | K::PrivateKw
@@ -9129,7 +9152,6 @@ impl SyntaxFactory for JavaSyntaxFactory {
                                 | K::VolatileKw
                         )
                     )
-                    || token(i, c) == Some(K::DefaultKw)
                     || contextual(i, c, "sealed")
                     || node(i, c) == Some(K::NonSealedModifier)
                     || node(i, c) == Some(K::Bogus)
@@ -9900,7 +9922,7 @@ impl SyntaxFactory for JavaSyntaxFactory {
             K::EnumConstantList => sink.separated_list(
                 raw,
                 i.len(),
-                1,
+                0,
                 Trailing::Optional,
                 |c| node(i, c) == Some(K::EnumConstant) || node(i, c) == Some(K::Bogus),
                 |c| token(i, c) == Some(K::Comma),
@@ -10249,7 +10271,33 @@ impl SyntaxFactory for JavaSyntaxFactory {
                     c += 1;
                     FactorySlot::Child(c - 1)
                 } else {
+                    FactorySlot::Absent
+                };
+                let s1 = if node(i, c) == Some(K::ModifierList) {
+                    c += 1;
+                    FactorySlot::Child(c - 1)
+                } else {
+                    FactorySlot::Absent
+                };
+                let s2 = if node(i, c) == Some(K::Block) {
+                    c += 1;
+                    FactorySlot::Child(c - 1)
+                } else {
                     FactorySlot::Missing
+                };
+                if c == i.len() {
+                    sink.fixed(raw, [s0, s1, s2])
+                } else {
+                    sink.malformed(raw)
+                }
+            }
+            K::InstanceInitializer => {
+                let mut c = 0;
+                let s0 = if node(i, c) == Some(K::ModifierList) {
+                    c += 1;
+                    FactorySlot::Child(c - 1)
+                } else {
+                    FactorySlot::Absent
                 };
                 let s1 = if node(i, c) == Some(K::Block) {
                     c += 1;
@@ -10259,20 +10307,6 @@ impl SyntaxFactory for JavaSyntaxFactory {
                 };
                 if c == i.len() {
                     sink.fixed(raw, [s0, s1])
-                } else {
-                    sink.malformed(raw)
-                }
-            }
-            K::InstanceInitializer => {
-                let mut c = 0;
-                let s0 = if node(i, c) == Some(K::Block) {
-                    c += 1;
-                    FactorySlot::Child(c - 1)
-                } else {
-                    FactorySlot::Missing
-                };
-                if c == i.len() {
-                    sink.fixed(raw, [s0])
                 } else {
                     sink.malformed(raw)
                 }
@@ -10340,32 +10374,38 @@ impl SyntaxFactory for JavaSyntaxFactory {
                 } else {
                     FactorySlot::Missing
                 };
-                let s1 = if node(i, c).is_some_and(is_type) {
+                let s1 = if node(i, c) == Some(K::ParameterModifierList) {
+                    c += 1;
+                    FactorySlot::Child(c - 1)
+                } else {
+                    FactorySlot::Absent
+                };
+                let s2 = if node(i, c).is_some_and(is_type) {
                     c += 1;
                     FactorySlot::Child(c - 1)
                 } else {
                     FactorySlot::Missing
                 };
-                let s2 = if token(i, c) == Some(K::Identifier) {
+                let s3 = if token(i, c) == Some(K::Identifier) {
                     c += 1;
                     FactorySlot::Child(c - 1)
                 } else {
                     FactorySlot::Absent
                 };
-                let s3 = if token(i, c) == Some(K::Dot) {
+                let s4 = if token(i, c) == Some(K::Dot) {
                     c += 1;
                     FactorySlot::Child(c - 1)
                 } else {
                     FactorySlot::Absent
                 };
-                let s4 = if token(i, c) == Some(K::ThisKw) {
+                let s5 = if token(i, c) == Some(K::ThisKw) {
                     c += 1;
                     FactorySlot::Child(c - 1)
                 } else {
                     FactorySlot::Missing
                 };
                 if c == i.len() {
-                    sink.fixed(raw, [s0, s1, s2, s3, s4])
+                    sink.fixed(raw, [s0, s1, s2, s3, s4, s5])
                 } else {
                     sink.malformed(raw)
                 }
@@ -13024,7 +13064,25 @@ impl SyntaxFactory for JavaSyntaxFactory {
                 node(i, c).is_some_and(is_interface_body_member) || node(i, c) == Some(K::Bogus)
             }),
             K::ParameterModifierList => sink.list(raw, i.len(), 0, |c| {
-                matches!(kind(i, c), Some(K::Annotation | K::Bogus | K::FinalKw))
+                node(i, c) == Some(K::Annotation)
+                    || node(i, c) == Some(K::Bogus)
+                    || matches!(
+                        token(i, c),
+                        Some(
+                            K::AbstractKw
+                                | K::DefaultKw
+                                | K::FinalKw
+                                | K::NativeKw
+                                | K::PrivateKw
+                                | K::ProtectedKw
+                                | K::PublicKw
+                                | K::StaticKw
+                                | K::StrictfpKw
+                                | K::SynchronizedKw
+                                | K::TransientKw
+                                | K::VolatileKw
+                        )
+                    )
                     || node(i, c) == Some(K::Bogus)
             }),
             K::ConstructorBodyEntryList => sink.list(raw, i.len(), 0, |c| {

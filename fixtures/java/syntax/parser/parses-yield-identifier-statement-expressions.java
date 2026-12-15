@@ -6,4 +6,17 @@ class YieldIdentifierStatementExpressions {
         yield++;
         yield.foo();
     }
+
+    int nested(int n) {
+        int yield = 0;
+        return switch (n) {
+            case 0 -> { yield++; yield ++n; }
+            default -> {
+                yield --;
+                yield switch (yield) {
+                    default -> { yield --n; }
+                };
+            }
+        };
+    }
 }

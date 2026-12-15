@@ -292,10 +292,16 @@ fn render(schema: &Schema, w: &mut String) -> fmt::Result {
                 let item = rust_type(&ty);
                 let cast = cast_element(&ty);
                 writeln!(w, "impl<'a> {name}<'a> {{")?;
-                if list.separator.is_some() {
+                if let Some((_, trailing)) = list.separator {
+                    let item_slot = if matches!(trailing, Trailing::Optional) && list.minimum == 0 {
+                        // A lone trailing comma occupies the first slot.
+                        "index % 2 == 0 && !matches!(element, Some(SyntaxElement::Token(_)))"
+                    } else {
+                        "index % 2 == 0"
+                    };
                     writeln!(
                         w,
-                        "/// Items, separators, and missing elements in order.\npub fn elements(self) -> impl Iterator<Item = ListElement<'a, {item}>> + 'a {{ self.0.slots().enumerate().map(|(index, element)| if index % 2 == 0 {{ ListElement::item(element, {cast}) }} else {{ ListElement::separator(element) }}) }}"
+                        "/// Items, separators, and missing elements in order.\npub fn elements(self) -> impl Iterator<Item = ListElement<'a, {item}>> + 'a {{ self.0.slots().enumerate().map(|(index, element)| if {item_slot} {{ ListElement::item(element, {cast}) }} else {{ ListElement::separator(element) }}) }}"
                     )?;
                 } else if matches!(ty, Ty::Category(_) | Ty::Role(_)) {
                     writeln!(

@@ -1,7 +1,7 @@
 use std::path::Path;
 
-use jolt_java_syntax::{JavaLanguage, ModuleDeclaration, ModuleDirective, parse};
-use jolt_syntax::{AstNode, SyntaxNode, debug_tree};
+use jolt_java_syntax::{JavaLanguage, JavaSyntaxKind, ModuleDeclaration, ModuleDirective, parse};
+use jolt_syntax::{AstNode, Expected, SyntaxNode, TextSize, debug_tree};
 use jolt_test_support::{
     SnapshotBuilder, collect_java_files, fixture_manifest, fixture_snapshot_name,
     java_fixture_root, read_to_string, render_diagnostics, workspace_root,
@@ -22,6 +22,37 @@ fn syntax_fixture_snapshots() {
             .section("diagnostics", render_diagnostics(parse.diagnostics()))
             .finish();
         insta::assert_snapshot!(fixture_snapshot_name(&root, &path), snapshot);
+    }
+}
+
+#[test]
+fn missing_token_precedes_trivia_in_raw_source() {
+    for (before, after, expected) in [
+        (
+            r"class C { int f() { return \u0031",
+            " /* note */\n} }",
+            JavaSyntaxKind::Semicolon,
+        ),
+        (
+            "class C { int f() { return (1",
+            " // note\n; } }",
+            JavaSyntaxKind::RParen,
+        ),
+    ] {
+        let source = format!("{before}{after}");
+        let parse = parse(&source);
+        let diagnostic = &parse.diagnostics()[0];
+        assert_eq!(
+            diagnostic.expected,
+            Some(Expected::Token {
+                kind: expected.to_raw(),
+                offset: TextSize::new(before.len()),
+            }),
+        );
+        assert_eq!(
+            diagnostic.range.start().get(),
+            source.find('\n').unwrap() + 1
+        );
     }
 }
 

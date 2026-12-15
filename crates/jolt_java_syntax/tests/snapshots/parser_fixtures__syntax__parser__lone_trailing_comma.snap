@@ -1,0 +1,177 @@
+---
+source: crates/jolt_java_syntax/tests/parser_fixtures.rs
+expression: snapshot
+---
+input:
+@interface Tags { int[] value() default {,}; }
+@Tags({,})
+class Empty {
+  int[] xs = {,};
+  int[][] rows = { { /* empty */ , }, new int[] {,} };
+  enum NoValues {,}
+  enum WithMethod {,; int n() { return 0; }}
+}
+
+syntax:
+CompilationUnit
+  CompilationUnitItemList
+    AnnotationInterfaceDeclaration
+      At "@" @ 0..1
+      InterfaceKw "interface" @ 1..10 trailing=[Whitespace " "]
+      Identifier "Tags" @ 11..15 trailing=[Whitespace " "]
+      AnnotationInterfaceBody
+        LBrace "{" @ 16..17 trailing=[Whitespace " "]
+        AnnotationInterfaceBodyMemberList
+          AnnotationElementDeclaration
+            ArrayType
+              PrimitiveType
+                AnnotationList
+                IntKw "int" @ 18..21
+              ArrayDimensions
+                ArrayDimension
+                  AnnotationList
+                  LBracket "[" @ 21..22
+                  RBracket "]" @ 22..23 trailing=[Whitespace " "]
+            Identifier "value" @ 24..29
+            LParen "(" @ 29..30
+            RParen ")" @ 30..31 trailing=[Whitespace " "]
+            DefaultValue
+              DefaultKw "default" @ 32..39 trailing=[Whitespace " "]
+              AnnotationElementValue
+                AnnotationArrayInitializer
+                  LBrace "{" @ 40..41
+                  AnnotationElementValueList
+                    Comma "," @ 41..42
+                  RBrace "}" @ 42..43
+            Semicolon ";" @ 43..44 trailing=[Whitespace " "]
+        RBrace "}" @ 45..46
+    ClassDeclaration
+      ModifierList
+        Annotation
+          At "@" @ 47..48 leading=[Newline "\n"]
+          Name
+            Identifier "Tags" @ 48..52
+          AnnotationArgumentList
+            LParen "(" @ 52..53
+            AnnotationElementArgumentList
+              AnnotationElementValue
+                AnnotationArrayInitializer
+                  LBrace "{" @ 53..54
+                  AnnotationElementValueList
+                    Comma "," @ 54..55
+                  RBrace "}" @ 55..56
+            RParen ")" @ 56..57
+      ClassKw "class" @ 58..63 leading=[Newline "\n"] trailing=[Whitespace " "]
+      Identifier "Empty" @ 64..69 trailing=[Whitespace " "]
+      ClassBody
+        LBrace "{" @ 70..71
+        ClassBodyMemberList
+          FieldDeclaration
+            ArrayType
+              PrimitiveType
+                AnnotationList
+                IntKw "int" @ 74..77 leading=[Newline "\n", Whitespace "  "]
+              ArrayDimensions
+                ArrayDimension
+                  AnnotationList
+                  LBracket "[" @ 77..78
+                  RBracket "]" @ 78..79 trailing=[Whitespace " "]
+            VariableDeclaratorList
+              VariableDeclarator
+                Identifier "xs" @ 80..82 trailing=[Whitespace " "]
+                Assign "=" @ 83..84 trailing=[Whitespace " "]
+                VariableInitializer
+                  ArrayInitializer
+                    LBrace "{" @ 85..86
+                    VariableInitializerList
+                      Comma "," @ 86..87
+                    RBrace "}" @ 87..88
+            Semicolon ";" @ 88..89
+          FieldDeclaration
+            ArrayType
+              PrimitiveType
+                AnnotationList
+                IntKw "int" @ 92..95 leading=[Newline "\n", Whitespace "  "]
+              ArrayDimensions
+                ArrayDimension
+                  AnnotationList
+                  LBracket "[" @ 95..96
+                  RBracket "]" @ 96..97
+                ArrayDimension
+                  AnnotationList
+                  LBracket "[" @ 97..98
+                  RBracket "]" @ 98..99 trailing=[Whitespace " "]
+            VariableDeclaratorList
+              VariableDeclarator
+                Identifier "rows" @ 100..104 trailing=[Whitespace " "]
+                Assign "=" @ 105..106 trailing=[Whitespace " "]
+                VariableInitializer
+                  ArrayInitializer
+                    LBrace "{" @ 107..108 trailing=[Whitespace " "]
+                    VariableInitializerList
+                      ArrayInitializer
+                        LBrace "{" @ 109..110 trailing=[Whitespace " ", BlockComment "/* empty */", Whitespace " "]
+                        VariableInitializerList
+                          Comma "," @ 123..124 trailing=[Whitespace " "]
+                        RBrace "}" @ 125..126
+                      Comma "," @ 126..127 trailing=[Whitespace " "]
+                      ArrayCreationExpression
+                        NewKw "new" @ 128..131 trailing=[Whitespace " "]
+                        ArrayType
+                          PrimitiveType
+                            AnnotationList
+                            IntKw "int" @ 132..135
+                          ArrayDimensions
+                            ArrayDimension
+                              AnnotationList
+                              LBracket "[" @ 135..136
+                              RBracket "]" @ 136..137 trailing=[Whitespace " "]
+                        DimExpressionList
+                        ArrayInitializer
+                          LBrace "{" @ 138..139
+                          VariableInitializerList
+                            Comma "," @ 139..140
+                          RBrace "}" @ 140..141 trailing=[Whitespace " "]
+                    RBrace "}" @ 142..143
+            Semicolon ";" @ 143..144
+          EnumDeclaration
+            EnumKw "enum" @ 147..151 leading=[Newline "\n", Whitespace "  "] trailing=[Whitespace " "]
+            Identifier "NoValues" @ 152..160 trailing=[Whitespace " "]
+            EnumBody
+              LBrace "{" @ 161..162
+              EnumConstantList
+                Comma "," @ 162..163
+              ClassBodyMemberList
+              RBrace "}" @ 163..164
+          EnumDeclaration
+            EnumKw "enum" @ 167..171 leading=[Newline "\n", Whitespace "  "] trailing=[Whitespace " "]
+            Identifier "WithMethod" @ 172..182 trailing=[Whitespace " "]
+            EnumBody
+              LBrace "{" @ 183..184
+              EnumConstantList
+                Comma "," @ 184..185
+              Semicolon ";" @ 185..186 trailing=[Whitespace " "]
+              ClassBodyMemberList
+                MethodDeclaration
+                  PrimitiveType
+                    AnnotationList
+                    IntKw "int" @ 187..190 trailing=[Whitespace " "]
+                  Identifier "n" @ 191..192
+                  LParen "(" @ 192..193
+                  RParen ")" @ 193..194 trailing=[Whitespace " "]
+                  Block
+                    LBrace "{" @ 195..196 trailing=[Whitespace " "]
+                    BlockStatementList
+                      BlockStatement
+                        ReturnStatement
+                          ReturnKw "return" @ 197..203 trailing=[Whitespace " "]
+                          LiteralExpression
+                            IntegerLiteral "0" @ 204..205
+                          Semicolon ";" @ 205..206 trailing=[Whitespace " "]
+                    RBrace "}" @ 207..208
+              RBrace "}" @ 208..209
+        RBrace "}" @ 210..211 leading=[Newline "\n"]
+  Eof "" @ 212..212 leading=[Newline "\n"]
+
+diagnostics:
+(none)

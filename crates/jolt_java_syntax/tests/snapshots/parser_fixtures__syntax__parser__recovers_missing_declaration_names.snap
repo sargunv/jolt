@@ -68,8 +68,6 @@ CompilationUnit
       EnumBody
         LBrace "{" @ 149..150 trailing=[Whitespace " "]
         EnumConstantList
-          EnumConstant
-            AnnotationList
           Comma "," @ 151..152 trailing=[Whitespace " "]
         ClassBodyMemberList
         RBrace "}" @ 153..154
@@ -79,4 +77,3 @@ diagnostics:
 code=java.parse.expected_syntax range=39..40 message=expected constructor name
 code=java.parse.expected_syntax range=54..55 message=expected method name
 code=java.parse.expected_syntax range=113..114 message=expected annotation element name
-code=java.parse.expected_syntax range=151..152 message=expected enum constant name

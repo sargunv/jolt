@@ -5,9 +5,57 @@
 
 use std::{borrow::Cow, ops::Range};
 
-use jolt_syntax::{Diagnostic, TextRange, TextSize};
+use jolt_syntax::{Diagnostic, Expected, SyntaxToken, TextRange, TextSize};
 
 use super::JavaLexDiagnosticCode;
+
+/// Token spelling after Unicode escape translation (JLS §3.3). For identifiers,
+/// also remove ignorable characters for name comparison (JLS §3.8). Ordinary
+/// tokens borrow their original spelling. Use [`literal_utf16`] for literals
+/// that may contain isolated surrogate escapes.
+#[must_use]
+pub fn lexical_text(token: SyntaxToken<'_>) -> Cow<'_, str> {
+    let raw = token.text();
+    let mut text = if raw.as_bytes().contains(&b'\\') {
+        normalize_unicode_escapes(raw).source
+    } else {
+        Cow::Borrowed(raw)
+    };
+    if crate::JavaSyntaxKind::from_raw(token.kind()) == crate::JavaSyntaxKind::Identifier
+        && text
+            .chars()
+            .any(|c| (!c.is_ascii() || c.is_ascii_control()) && super::is_identifier_ignorable(c))
+    {
+        text.to_mut().retain(|c| !super::is_identifier_ignorable(c));
+    }
+    text
+}
+
+/// Literal spelling, including delimiters, after Unicode translation and
+/// before Java escape interpretation. Preserve every UTF-16 code unit,
+/// including surrogates the UTF-8 lexer represents as a replacement scalar.
+#[must_use]
+pub fn literal_utf16(token: SyntaxToken<'_>) -> Vec<u16> {
+    let raw = token.text();
+    let text = normalize_unicode_escapes(raw);
+    if !text.source.contains(char::REPLACEMENT_CHARACTER) {
+        return text.source.encode_utf16().collect();
+    }
+    let mut result = Vec::new();
+    let mut start = 0;
+    for replacement in text.replacements {
+        if &text.source[replacement.normalized.clone()] == "\u{fffd}"
+            && let Some(escape) = parse_unicode_escape(raw, replacement.raw.start)
+            && let Ok(unit) = u16::try_from(escape.value)
+        {
+            result.extend(text.source[start..replacement.normalized.start].encode_utf16());
+            result.push(unit);
+            start = replacement.normalized.end;
+        }
+    }
+    result.extend(text.source[start..].encode_utf16());
+    result
+}
 
 /// The source with its Unicode escapes translated, and the map back to raw
 /// source offsets.
@@ -36,6 +84,9 @@ impl NormalizedJavaSource<'_> {
     pub(crate) fn remap_diagnostics(&self, diagnostics: &mut [Diagnostic]) {
         for diagnostic in diagnostics {
             diagnostic.range = self.raw_range(diagnostic.range);
+            if let Some(Expected::Token { offset, .. }) = &mut diagnostic.expected {
+                *offset = TextSize::new(self.raw_offset(offset.get()));
+            }
         }
     }
 

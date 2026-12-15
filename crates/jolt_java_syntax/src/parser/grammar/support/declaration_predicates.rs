@@ -80,6 +80,14 @@ impl Parser<'_> {
         }
 
         lookahead.skip_type();
+        // A body on an annotation element is an illegal interface method
+        // body. Keep it for attribution when checking compiler input.
+        if self.defer_modifiers
+            && lookahead.at_name_segment()
+            && lookahead.nth(3) == JavaSyntaxKind::LBrace
+        {
+            return false;
+        }
         (lookahead.at(JavaSyntaxKind::LParen) && lookahead.nth(1) == JavaSyntaxKind::RParen)
             || (lookahead.at_name_segment()
                 && lookahead.nth(1) == JavaSyntaxKind::LParen
