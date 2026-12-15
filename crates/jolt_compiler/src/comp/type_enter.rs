@@ -210,9 +210,9 @@ pub(crate) fn refresh_class_imports(ctx: &mut CompilerContext<'_>, roots: &[Tree
                     if static_import {
                         import_static_all(ctx, target, packge, star_scope);
                     } else {
-                        import_all_types(ctx, target, star_scope);
+                        import_all_types(ctx, target, packge, star_scope);
                     }
-                } else {
+                } else if static_import {
                     let target_ty = ctx.syms[target].ty;
                     let closure = types::closure(ctx, target_ty);
                     for sup_ty in closure {
@@ -226,13 +226,27 @@ pub(crate) fn refresh_class_imports(ctx: &mut CompilerContext<'_>, roots: &[Tree
                         };
                         let Some(mscope) = members else { continue };
                         for s in ctx.scopes.local_symbols(mscope) {
-                            let include = if static_import {
-                                ctx.syms[s].is_static() && is_import_accessible(ctx, s, packge)
-                            } else {
-                                ctx.syms[s].kind == Kind::Typ
-                                    && (ctx.syms[s].flags & flags::PRIVATE) == 0
-                            };
-                            if include {
+                            if ctx.syms[s].is_static() && is_import_accessible(ctx, s, packge) {
+                                let sname = ctx.syms[s].name;
+                                for &sub in &sub_scopes {
+                                    ctx.scopes.enter_if_absent(sub, sname, s);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Non-static `import Type.*;` imports only directly declared accessible
+                    // member types of `target` (JLS §7.5.2), never inherited ones.
+                    ctx.complete(target);
+                    let members = match &ctx.syms[target].detail {
+                        SymKind::Class(c) => c.members_field,
+                        _ => None,
+                    };
+                    if let Some(mscope) = members {
+                        for s in ctx.scopes.local_symbols(mscope) {
+                            if ctx.syms[s].kind == Kind::Typ
+                                && is_import_accessible(ctx, s, packge)
+                            {
                                 let sname = ctx.syms[s].name;
                                 for &sub in &sub_scopes {
                                     ctx.scopes.enter_if_absent(sub, sname, s);
@@ -394,10 +408,28 @@ fn resolve_imports(ctx: &mut CompilerContext<'_>, unit: TreeId, env: EnvId) {
                     annotate::annotate_later(ctx, &anns, env, msym);
                 }
             }
-            TreeKind::PackageDecl { annotations, .. } => {
-                if !has_module_decl && !annotations.is_empty() {
+            TreeKind::PackageDecl {
+                pid, annotations, ..
+            } => {
+                if !has_module_decl {
+                    let pid = *pid;
                     let anns = annotations.clone();
-                    annotate::annotate_later(ctx, &anns, env, packge);
+                    let pkg_name = tree_info::full_name(&ctx.trees, pid, &mut ctx.names);
+                    let pkg_dot = ctx.names.as_str(pkg_name).to_owned();
+                    let pkg_slash = convert::internalize(&pkg_dot);
+                    if !pkg_slash.is_empty()
+                        && ctx.classpath.exported_package(&pkg_slash).unwrap_or(false)
+                    {
+                        ctx.log.error(
+                            ctx.trees[def].pos,
+                            "compiler.err.package.in.other.module",
+                            vec![pkg_dot.clone()],
+                            format!("package exists in another module: {pkg_dot}"),
+                        );
+                    }
+                    if !anns.is_empty() {
+                        annotate::annotate_later(ctx, &anns, env, packge);
+                    }
                 }
             }
             _ => {}
@@ -445,26 +477,41 @@ fn import_module_by_name(
     if mod_name == ctx.names.empty {
         return;
     }
-    let target_name = ctx.names.as_str(ctx.syms[cur_modle].name).to_owned();
-    let Some(msym) = modules::load_module(ctx, mod_name, &target_name) else {
-        let mstr = ctx.names.as_str(mod_name).to_owned();
-        ctx.log.error(
-            pos,
-            "compiler.err.module.not.found",
-            vec![mstr.clone()],
-            format!("module not found: {mstr}"),
-        );
-        return;
-    };
-
-    // Check readability when compiling a named module.
     let cur_is_unnamed = match &ctx.syms[cur_modle].detail {
         SymKind::Module(m) => m.is_unnamed,
         _ => true,
     };
-    if !cur_is_unnamed {
+    let target_name = ctx.names.as_str(ctx.syms[cur_modle].name).to_owned();
+    let msym = if cur_is_unnamed {
+        let Some(m) = modules::load_default_module(ctx, mod_name) else {
+            let req_str = ctx.names.as_str(mod_name).to_owned();
+            ctx.log.error(
+                pos,
+                "compiler.err.import.module.does.not.read.unnamed",
+                vec![req_str.clone()],
+                format!("unnamed module does not read: {req_str}"),
+            );
+            return;
+        };
+        m
+    } else {
+        let m = if mod_name == ctx.syms[cur_modle].name {
+            cur_modle
+        } else {
+            let Some(m) = modules::load_module(ctx, mod_name, &target_name) else {
+                let mstr = ctx.names.as_str(mod_name).to_owned();
+                ctx.log.error(
+                    pos,
+                    "compiler.err.module.not.found",
+                    vec![mstr.clone()],
+                    format!("module not found: {mstr}"),
+                );
+                return;
+            };
+            m
+        };
         let reads = match &ctx.syms[cur_modle].detail {
-            SymKind::Module(m) => m.read_modules.contains(&msym),
+            SymKind::Module(md) => md.read_modules.contains(&m),
             _ => false,
         };
         if !reads {
@@ -476,12 +523,16 @@ fn import_module_by_name(
                 vec![cur_str.clone(), req_str.clone()],
                 format!("module {cur_str} does not read: {req_str}"),
             );
+            return;
         }
-    }
+        m
+    };
 
-    // BFS across `msym` and its transitive `requires`, importing all exported packages.
+    // BFS across `msym`, its `requires transitive` closure, and automatic-module peers
+    // (every automatic module implicitly `requires transitive` all other automatic modules).
     let mut queue = VecDeque::new();
     let mut seen = HashSet::new();
+    let mut expanded_auto = false;
     queue.push_back(msym);
 
     while let Some(cur) = queue.pop_front() {
@@ -509,10 +560,28 @@ fn import_module_by_name(
         }
         for req in requires {
             if (req.flags & modules::REQUIRES_TRANSITIVE) != 0 {
-                // Ensure transitive binary module is populated.
                 let rname = ctx.syms[req.module].name;
-                let _ = modules::load_module(ctx, rname, &target_name);
-                queue.push_back(req.module);
+                let loaded = if cur_is_unnamed {
+                    modules::load_default_module(ctx, rname)
+                } else {
+                    modules::load_module(ctx, rname, &target_name)
+                };
+                if let Some(rm) = loaded {
+                    queue.push_back(rm);
+                }
+            }
+        }
+        if !cur_is_unnamed
+            && (ctx.syms[cur].flags & flags::AUTOMATIC_MODULE) != 0
+            && !expanded_auto
+        {
+            expanded_auto = true;
+            let auto_names: Vec<String> = ctx.classpath.automatic_modules().to_vec();
+            for auto_name in auto_names {
+                let nid = ctx.names.from_str(&auto_name);
+                if let Some(asym) = modules::load_module(ctx, nid, &target_name) {
+                    queue.push_back(asym);
+                }
             }
         }
     }
@@ -540,12 +609,24 @@ fn do_import(
         let Some(target) = resolve_import_qualifier(ctx, selected, modle) else {
             let qname = tree_info::full_name(&ctx.trees, selected, &mut ctx.names);
             let qstr = ctx.names.as_str(qname).to_owned();
-            ctx.log.error(
-                pos,
-                "compiler.err.doesnt.exist",
-                vec![qstr.clone()],
-                format!("package {qstr} does not exist"),
-            );
+            let pkg_slash = convert::internalize(&qstr);
+            let is_hidden_pkg = !pkg_slash.is_empty()
+                && ctx.classpath.is_package(&pkg_slash).unwrap_or(false);
+            if is_hidden_pkg {
+                ctx.log.error(
+                    pos,
+                    "compiler.err.package.not.visible",
+                    vec![qstr.clone()],
+                    format!("package {qstr} is not visible"),
+                );
+            } else {
+                ctx.log.error(
+                    pos,
+                    "compiler.err.doesnt.exist",
+                    vec![qstr.clone()],
+                    format!("package {qstr} does not exist"),
+                );
+            }
             return;
         };
 
@@ -561,7 +642,7 @@ fn do_import(
             }
             import_static_all(ctx, target, packge, star_scope);
         } else {
-            import_all_types(ctx, target, star_scope);
+            import_all_types(ctx, target, packge, star_scope);
         }
     } else if static_import {
         // Single static import (`import static Cls.member;`).
@@ -590,14 +671,29 @@ fn do_import(
     } else {
         // Single-type import (`import pkg.Foo;` or `import pkg.Outer.Inner;`).
         let Some(csym) = resolve_import_type(ctx, qualid, modle) else {
-            let full = tree_info::full_name(&ctx.trees, qualid, &mut ctx.names);
-            let fstr = ctx.names.as_str(full).to_owned();
-            ctx.log.error(
-                pos,
-                "compiler.err.cant.resolve.location",
-                vec![fstr.clone()],
-                format!("cannot find symbol: {fstr}"),
-            );
+            let sel_name = tree_info::full_name(&ctx.trees, selected, &mut ctx.names);
+            let sel_str = ctx.names.as_str(sel_name).to_owned();
+            let sel_slash = convert::internalize(&sel_str);
+            let is_hidden_pkg = !sel_slash.is_empty()
+                && !ctx.classpath.visible_package(&sel_slash).unwrap_or(false)
+                && ctx.classpath.is_package(&sel_slash).unwrap_or(false);
+            if is_hidden_pkg {
+                ctx.log.error(
+                    pos,
+                    "compiler.err.package.not.visible",
+                    vec![sel_str.clone()],
+                    format!("package {sel_str} is not visible"),
+                );
+            } else {
+                let full = tree_info::full_name(&ctx.trees, qualid, &mut ctx.names);
+                let fstr = ctx.names.as_str(full).to_owned();
+                ctx.log.error(
+                    pos,
+                    "compiler.err.cant.resolve.location",
+                    vec![fstr.clone()],
+                    format!("cannot find symbol: {fstr}"),
+                );
+            }
             return;
         };
         if ctx.syms[csym].kind == Kind::Typ {
@@ -619,7 +715,12 @@ fn do_import(
     }
 }
 
-fn import_all_types(ctx: &mut CompilerContext<'_>, target: SymId, star_scope: ScopeId) {
+fn import_all_types(
+    ctx: &mut CompilerContext<'_>,
+    target: SymId,
+    packge: SymId,
+    star_scope: ScopeId,
+) {
     ctx.complete(target);
     match &ctx.syms[target].detail {
         SymKind::Package(p) => {
@@ -628,22 +729,16 @@ fn import_all_types(ctx: &mut CompilerContext<'_>, target: SymId, star_scope: Sc
             }
         }
         SymKind::Class(_) => {
-            // Import accessible member types from `target` and its supertype closure.
-            let target_ty = ctx.syms[target].ty;
+            // Non-static `import Type.*;` imports only directly declared accessible
+            // member types of `target` (JLS §7.5.2), never inherited member types.
             let filtered = ctx.scopes.create_writeable(target, None);
-            let closure = types::closure(ctx, target_ty);
-            for sup_ty in closure {
-                let Some(ssym) = ctx.types[sup_ty].tsym else {
-                    continue;
-                };
-                ctx.complete(ssym);
-                let members = match &ctx.syms[ssym].detail {
-                    SymKind::Class(c) => c.members_field,
-                    _ => None,
-                };
-                let Some(mscope) = members else { continue };
+            let members = match &ctx.syms[target].detail {
+                SymKind::Class(c) => c.members_field,
+                _ => None,
+            };
+            if let Some(mscope) = members {
                 for s in ctx.scopes.local_symbols(mscope) {
-                    if ctx.syms[s].kind == Kind::Typ && (ctx.syms[s].flags & flags::PRIVATE) == 0 {
+                    if ctx.syms[s].kind == Kind::Typ && is_import_accessible(ctx, s, packge) {
                         let sname = ctx.syms[s].name;
                         ctx.scopes.enter_if_absent(filtered, sname, s);
                     }
@@ -865,25 +960,24 @@ fn join_parts(ctx: &mut CompilerContext<'_>, parts: &[NameId], sep: char) -> Nam
 }
 
 fn resolve_package(ctx: &mut CompilerContext<'_>, fullname: NameId, modle: SymId) -> Option<SymId> {
-    // 1. Check module's visible packages.
+    // 1. Check module's visible packages (exported by readable modules).
     if let SymKind::Module(m) = &ctx.syms[modle].detail
         && let Some(&pkg) = m.visible_packages.get(&fullname)
     {
         ctx.complete(pkg);
         return Some(pkg);
     }
-    // 2. Check already-entered package under `modle`, `java_base`, or `unnamed_module`.
-    for cand_mod in [modle, ctx.symtab.java_base, ctx.symtab.unnamed_module] {
-        if let Some(&pkg) = ctx.symtab.packages.get(&(cand_mod, fullname)) {
-            ctx.complete(pkg);
-            if (ctx.syms[pkg].flags & flags::EXISTS) != 0 {
-                return Some(pkg);
-            }
+    // 2. Check already-entered source/local package under `modle` itself.
+    if let Some(&pkg) = ctx.symtab.packages.get(&(modle, fullname)) {
+        ctx.complete(pkg);
+        if (ctx.syms[pkg].flags & flags::EXISTS) != 0 {
+            return Some(pkg);
         }
     }
-    // 3. Probe classpath.
+    // 3. Probe classpath using visibility-aware `visible_package` (excludes non-exported
+    //    JDK/module packages and resource-only packages).
     let pkg_slash = convert::internalize(ctx.names.as_str(fullname));
-    if ctx.classpath.is_package(&pkg_slash).unwrap_or(false) {
+    if !pkg_slash.is_empty() && ctx.classpath.visible_package(&pkg_slash).unwrap_or(false) {
         let pkg = ctx.symtab.enter_package(
             modle,
             fullname,
@@ -903,6 +997,8 @@ fn resolve_parts_as_class(
     parts: &[NameId],
     modle: SymId,
 ) -> Option<SymId> {
+    let cur_is_unnamed = matches!(&ctx.syms[modle].detail, SymKind::Module(m) if m.is_unnamed);
+
     // Try every split `parts[..split]` (package) + `parts[split..]` (Outer$Inner$...).
     for split in (0..parts.len()).rev() {
         let pkg_name = join_parts(ctx, &parts[..split], '.');
@@ -913,12 +1009,37 @@ fn resolve_parts_as_class(
             ctx.names.append_sep(pkg_name, '.', class_part)
         };
 
-        // 1. Check source/compiled/entered classes first across active/visible modules.
+        // 1. Check source-compiled classes first.
         if let Some(&csym) = ctx.compiled.get(&flatname) {
             return Some(csym);
         }
-        for cand_mod in [modle, ctx.symtab.java_base, ctx.symtab.unnamed_module] {
-            if let Some(&csym) = ctx.symtab.classes.get(&(cand_mod, flatname)) {
+
+        // 2. Check class in the exporting module recorded in `modle.visible_packages`.
+        let visible_mod = match &ctx.syms[modle].detail {
+            SymKind::Module(m) => m.visible_packages.get(&pkg_name).and_then(|&psym| {
+                match &ctx.syms[psym].detail {
+                    SymKind::Package(p) => p.modle,
+                    _ => None,
+                }
+            }),
+            _ => None,
+        };
+        if let Some(vmod) = visible_mod
+            && let Some(&csym) = ctx.symtab.classes.get(&(vmod, flatname))
+        {
+            ctx.complete(csym);
+            if (ctx.syms[csym].flags & (flags::CLASS_SEEN | flags::SOURCE_SEEN | flags::EXISTS))
+                != 0
+            {
+                return Some(csym);
+            }
+        }
+
+        // 3. Check already-entered class under `modle` itself (for source classes, or
+        //    classpath classes in unnamed compilations).
+        if let Some(&csym) = ctx.symtab.classes.get(&(modle, flatname)) {
+            let allow = cur_is_unnamed || (ctx.syms[csym].flags & flags::SOURCE_SEEN) != 0;
+            if allow {
                 ctx.complete(csym);
                 if (ctx.syms[csym].flags & (flags::CLASS_SEEN | flags::SOURCE_SEEN | flags::EXISTS))
                     != 0
@@ -928,7 +1049,7 @@ fn resolve_parts_as_class(
             }
         }
 
-        // 2. Try loading binary class from classpath by flatname.
+        // 4. Try loading binary class from classpath by flatname (visibility-checked).
         let flat_str = ctx.names.as_str(flatname).to_owned();
         if let Some(csym) = class_reader::load_class_by_flatname(ctx, &flat_str) {
             return Some(csym);

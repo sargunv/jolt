@@ -2097,8 +2097,54 @@ impl TransTypes {
         if ctx.syms[c].kind != Kind::Typ {
             return true;
         }
+        if let Some(c_owner) = ctx.syms[c].owner
+            && ctx.syms[c_owner].kind == Kind::Typ
+            && !Self::is_owner_accessible(ctx, c_owner, cur)
+        {
+            return false;
+        }
         match ctx.syms[c].flags & flags::ACCESS_FLAGS {
-            flags::PUBLIC => true,
+            flags::PUBLIC => {
+                // Check JPMS package export accessibility (matching `Resolve.isAccessible` /
+                // `Resolve.isPackageAccessible`): a `public` class in an unexported package
+                // of another named module is inaccessible to `cur` and must be bridged.
+                if let Some(pkg) = packge_of(ctx, c)
+                    && let SymKind::Package(pd) = &ctx.syms[pkg].detail
+                    && let Some(pkg_mod) = pd.modle
+                {
+                    let cur_mod = packge_of(ctx, cur)
+                        .and_then(|p| match &ctx.syms[p].detail {
+                            SymKind::Package(cpd) => cpd.modle,
+                            _ => None,
+                        })
+                        .unwrap_or(ctx.current_module);
+                    if pkg_mod != cur_mod
+                        && pkg_mod != ctx.symtab.unnamed_module
+                        && pkg_mod != ctx.symtab.no_module
+                        && let SymKind::Module(m) = &ctx.syms[pkg_mod].detail
+                        && !m.is_unnamed
+                        && !m.exports.is_empty()
+                    {
+                        let pkg_name = pd.fullname;
+                        let exported = m.exports.iter().any(|exp| {
+                            let same_pkg = exp.package == pkg
+                                || matches!(
+                                    &ctx.syms[exp.package].detail,
+                                    SymKind::Package(epd) if epd.fullname == pkg_name
+                                );
+                            same_pkg
+                                && match &exp.modules {
+                                    None => true,
+                                    Some(targets) => targets.contains(&cur_mod),
+                                }
+                        });
+                        if !exported {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
             flags::PRIVATE => {
                 let outermost = |ctx: &CompilerContext<'_>, mut s: SymId| {
                     let mut last = s;

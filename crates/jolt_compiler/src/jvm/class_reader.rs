@@ -76,6 +76,17 @@ pub(crate) fn complete_symbol(ctx: &mut CompilerContext<'_>, sym: SymId) {
 pub(crate) fn load_class_by_flatname(ctx: &mut CompilerContext<'_>, flatname: &str) -> Option<SymId> {
     let flat_id = ctx.names.from_str(flatname);
     let pkg_id = ctx.names.package_part(flat_id);
+    let pkg_slash = convert::internalize(ctx.names.as_str(pkg_id));
+
+    // Enforce module/platform package visibility for source-initiated class lookups.
+    let pkg_visible = if pkg_slash.is_empty() {
+        matches!(&ctx.syms[ctx.current_module].detail, SymKind::Module(m) if m.is_unnamed)
+    } else {
+        ctx.classpath.visible_package(&pkg_slash).unwrap_or(false)
+    };
+    if !pkg_visible {
+        return None;
+    }
 
     // Determine the owning module of `pkg_id`:
     // 1. Check `current_module`'s `visible_packages` (maps each exported package to its true owner).
@@ -182,15 +193,25 @@ fn complete_package(ctx: &mut CompilerContext<'_>, pkg_sym: SymId) {
     let fullname_str = ctx.names.as_str(fullname).to_owned();
     let pkg_slash = convert::internalize(&fullname_str);
 
+    // In a named module, the current source module's own packages come exclusively
+    // from source files (never from other modules on `--module-path`).
+    let is_named_cur = msym == ctx.current_module
+        && !matches!(&ctx.syms[msym].detail, SymKind::Module(m) if m.is_unnamed);
+    let visible_in_cp = if pkg_slash.is_empty() {
+        matches!(&ctx.syms[ctx.current_module].detail, SymKind::Module(m) if m.is_unnamed)
+    } else {
+        ctx.classpath.visible_package(&pkg_slash).unwrap_or(false)
+    };
+    if is_named_cur || !visible_in_cp {
+        return;
+    }
+
     let listed = ctx
         .classpath
         .list_package_classes(&pkg_slash)
         .unwrap_or_default();
 
-    let mut exists = !listed.is_empty();
-    if !exists && !pkg_slash.is_empty() {
-        exists = ctx.classpath.is_package(&pkg_slash).unwrap_or(false);
-    }
+    let exists = !listed.is_empty() || (!pkg_slash.is_empty() && visible_in_cp);
 
     if exists {
         mark_package_exists(ctx, pkg_sym);
@@ -3753,11 +3774,10 @@ fn enter_class_for_reader(
     current_module: SymId,
     flatname: NameId,
 ) -> SymId {
-    if let Some(&existing) = ctx.symtab.classes.get(&(current_module, flatname)) {
-        return existing;
-    }
-
     let pkg_name = ctx.names.package_part(flatname);
+
+    // 1. If `current_module` reads another module that exports `pkg_name`,
+    //    always enter/reuse the class under that canonical exporting module.
     if let SymKind::Module(m) = &ctx.syms[current_module].detail
         && let Some(&pkg_sym) = m.visible_packages.get(&pkg_name)
         && let SymKind::Package(p) = &ctx.syms[pkg_sym].detail
@@ -3773,15 +3793,50 @@ fn enter_class_for_reader(
         );
     }
 
+    // 2. Reuse existing class already entered under `current_module`.
+    if let Some(&existing) = ctx.symtab.classes.get(&(current_module, flatname)) {
+        return existing;
+    }
+
+    // 3. Fallback to `ctx.current_module.visible_packages` (e.g. for modules loaded
+    //    lazily during unnamed compilations via `import module`).
+    if current_module != ctx.current_module
+        && let SymKind::Module(m) = &ctx.syms[ctx.current_module].detail
+        && let Some(&pkg_sym) = m.visible_packages.get(&pkg_name)
+        && let SymKind::Package(p) = &ctx.syms[pkg_sym].detail
+        && let Some(owner_mod) = p.modle
+    {
+        return ctx.symtab.enter_class(
+            owner_mod,
+            flatname,
+            &mut ctx.names,
+            &mut ctx.types,
+            &mut ctx.syms,
+            &mut ctx.scopes,
+        );
+    }
+
+    // 4. Reuse existing `java.base` class or enter under `java.base` if `pkg_name`
+    //    is an exported `java.base` package.
     if let Some(&existing) = ctx.symtab.classes.get(&(ctx.symtab.java_base, flatname)) {
         return existing;
     }
 
-    let target_module = if ctx
-        .symtab
-        .packages
-        .contains_key(&(ctx.symtab.java_base, pkg_name))
-    {
+    let in_java_base_exports = match &ctx.syms[ctx.symtab.java_base].detail {
+        SymKind::Module(m) => {
+            if m.exports.is_empty() {
+                ctx.symtab
+                    .packages
+                    .contains_key(&(ctx.symtab.java_base, pkg_name))
+            } else {
+                m.exports.iter().any(|exp| {
+                    matches!(&ctx.syms[exp.package].detail, SymKind::Package(p) if p.fullname == pkg_name)
+                })
+            }
+        }
+        _ => false,
+    };
+    let target_module = if in_java_base_exports {
         ctx.symtab.java_base
     } else {
         current_module

@@ -1503,11 +1503,13 @@ impl Gen {
 
         if has_try_or_sync(&ctx.trees, tree) {
             while self.code_ref().state.stacksize > 0 {
-                let top_ty = self
-                    .code_ref()
-                    .state
-                    .peek()
-                    .map_or(ctx.symtab.object_type, |vt| vtype_to_type(ctx, vt));
+                let state = &self.code_ref().state;
+                let top_vt = state.peek().or_else(|| {
+                    (state.stacksize >= 2)
+                        .then(|| state.stack[state.stacksize - 2])
+                        .flatten()
+                });
+                let top_ty = top_vt.map_or(ctx.symtab.object_type, |vt| vtype_to_type(ctx, vt));
                 let temp = self.make_temp(ctx, top_ty);
                 temp.store(ctx, self.code.as_mut().unwrap(), &mut self.pool);
                 self.stack_before_switch_expr.insert(0, temp);

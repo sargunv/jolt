@@ -51,6 +51,15 @@ pub(crate) fn translate_toplevel_class(
     tree: TreeId,
     _env: EnvId,
 ) -> Vec<TreeId> {
+    // Local/anonymous classes are lowered as part of their enclosing top-level class;
+    // skip if `desugar_env` visited a local class dependency early so it is never lowered twice.
+    if let TreeKind::ClassDecl { sym: Some(csym), .. } = ctx.trees[tree].kind
+        && ctx.syms[csym]
+            .owner
+            .is_some_and(|o| matches!(ctx.syms[o].kind, Kind::Mth | Kind::Var))
+    {
+        return Vec::new();
+    }
     let mut lower = Lower::new();
     lower.translate_top_level(ctx, tree)
 }
@@ -1143,6 +1152,18 @@ impl Lower {
         if in_static_context && ctx.syms[csym].name == ctx.names.empty {
             return None;
         }
+        // Respect `outer_field` computed by `Enter` / `Attr` (which skips enclosing classes
+        // in early construction contexts `is_self_call` / `is_ctor_prologue`, JEP 513).
+        let outer_ty = types::enclosing_type(ctx, ctx.syms[csym].ty);
+        if ctx.types[outer_ty].tag == TypeTag::Class
+            && let Some(encl_sym) = ctx.types[outer_ty].tsym
+        {
+            return if ctx.syms[encl_sym].is_interface() {
+                None
+            } else {
+                Some(encl_sym)
+            };
+        }
         let owner = ctx.syms[csym].owner?;
         match ctx.syms[owner].kind {
             Kind::Typ => {
@@ -1170,15 +1191,92 @@ impl Lower {
         }
     }
 
+    fn is_inside_class(ctx: &CompilerContext<'_>, sym: SymId, class_sym: SymId) -> bool {
+        let mut cur = ctx.syms[sym].owner;
+        for _ in 0..32 {
+            let Some(c) = cur else { break };
+            if c == class_sym {
+                return true;
+            }
+            cur = ctx.syms[c].owner;
+        }
+        false
+    }
+
+    fn collect_transitive_captures(
+        ctx: &CompilerContext<'_>,
+        target_cls: SymId,
+        class_sym: SymId,
+        class_captures: &HashMap<SymId, ClassCaptureInfo>,
+        declared: &HashSet<SymId>,
+        free_vars: &mut Vec<SymId>,
+        seen: &mut HashSet<SymId>,
+    ) {
+        let mut cur_opt = Some(target_cls);
+        for _ in 0..16 {
+            let Some(cur) = cur_opt else { break };
+            if let Some(cap) = class_captures.get(&cur) {
+                for &(orig, _) in &cap.captured_fields {
+                    if !Self::is_inside_class(ctx, orig, class_sym)
+                        && !declared.contains(&orig)
+                        && seen.insert(orig)
+                    {
+                        free_vars.push(orig);
+                    }
+                }
+            }
+            let sup_opt = match &ctx.types[ctx.syms[cur].ty].kind {
+                TypeKind::Class(ct) => ct.supertype_field,
+                _ => None,
+            };
+            if let Some(sup) = sup_opt
+                && ctx.types[sup].tag == TypeTag::Class
+            {
+                cur_opt = ctx.types[sup].tsym;
+            } else {
+                break;
+            }
+        }
+    }
+
     fn collect_free_vars(
         ctx: &CompilerContext<'_>,
         class_tree: TreeId,
         class_sym: SymId,
+        class_captures: &HashMap<SymId, ClassCaptureInfo>,
     ) -> Vec<SymId> {
         let mut declared: HashSet<SymId> = HashSet::new();
         let mut free_vars: Vec<SymId> = Vec::new();
         let mut seen: HashSet<SymId> = HashSet::new();
-        Self::scan_free_vars(ctx, class_tree, class_sym, &mut declared, &mut free_vars, &mut seen);
+        Self::scan_free_vars(
+            ctx,
+            class_tree,
+            class_sym,
+            class_captures,
+            &mut declared,
+            &mut free_vars,
+            &mut seen,
+        );
+        // Also transitively include any captured locals required by `class_sym`'s superclass chain
+        // (e.g. an anonymous subclass of a local class that captures outer variables).
+        let sup_opt = match &ctx.types[ctx.syms[class_sym].ty].kind {
+            TypeKind::Class(ct) => ct.supertype_field,
+            _ => None,
+        };
+        if let Some(sup) = sup_opt
+            && ctx.types[sup].tag == TypeTag::Class
+            && let Some(sup_sym) = ctx.types[sup].tsym
+        {
+            Self::collect_transitive_captures(
+                ctx,
+                sup_sym,
+                class_sym,
+                class_captures,
+                &declared,
+                &mut free_vars,
+                &mut seen,
+            );
+        }
         free_vars
     }
 
@@ -1186,6 +1284,7 @@ impl Lower {
         ctx: &CompilerContext<'_>,
         tree: TreeId,
         class_sym: SymId,
+        class_captures: &HashMap<SymId, ClassCaptureInfo>,
         declared: &mut HashSet<SymId>,
         free_vars: &mut Vec<SymId>,
         seen: &mut HashSet<SymId>,
@@ -1193,7 +1292,7 @@ impl Lower {
         match ctx.trees[tree].kind.clone() {
             TreeKind::ClassDecl { defs, .. } => {
                 for d in defs {
-                    Self::scan_free_vars(ctx, d, class_sym, declared, free_vars, seen);
+                    Self::scan_free_vars(ctx, d, class_sym, class_captures, declared, free_vars, seen);
                 }
             }
             TreeKind::MethodDecl { params, body, .. } => {
@@ -1203,7 +1302,7 @@ impl Lower {
                     }
                 }
                 if let Some(b) = body {
-                    Self::scan_free_vars(ctx, b, class_sym, declared, free_vars, seen);
+                    Self::scan_free_vars(ctx, b, class_sym, class_captures, declared, free_vars, seen);
                 }
             }
             TreeKind::VarDecl { init, sym, .. } => {
@@ -1211,7 +1310,7 @@ impl Lower {
                     declared.insert(s);
                 }
                 if let Some(e) = init {
-                    Self::scan_free_vars(ctx, e, class_sym, declared, free_vars, seen);
+                    Self::scan_free_vars(ctx, e, class_sym, class_captures, declared, free_vars, seen);
                 }
             }
             TreeKind::Ident { sym: Some(s), .. } => {
@@ -1245,16 +1344,16 @@ impl Lower {
             }
             TreeKind::Block { stats, .. } => {
                 for s in stats {
-                    Self::scan_free_vars(ctx, s, class_sym, declared, free_vars, seen);
+                    Self::scan_free_vars(ctx, s, class_sym, class_captures, declared, free_vars, seen);
                 }
             }
             TreeKind::DoWhileLoop { body, cond } => {
-                Self::scan_free_vars(ctx, body, class_sym, declared, free_vars, seen);
-                Self::scan_free_vars(ctx, cond, class_sym, declared, free_vars, seen);
+                Self::scan_free_vars(ctx, body, class_sym, class_captures, declared, free_vars, seen);
+                Self::scan_free_vars(ctx, cond, class_sym, class_captures, declared, free_vars, seen);
             }
             TreeKind::WhileLoop { cond, body } => {
-                Self::scan_free_vars(ctx, cond, class_sym, declared, free_vars, seen);
-                Self::scan_free_vars(ctx, body, class_sym, declared, free_vars, seen);
+                Self::scan_free_vars(ctx, cond, class_sym, class_captures, declared, free_vars, seen);
+                Self::scan_free_vars(ctx, body, class_sym, class_captures, declared, free_vars, seen);
             }
             TreeKind::ForLoop {
                 init,
@@ -1263,22 +1362,22 @@ impl Lower {
                 body,
             } => {
                 for i in init {
-                    Self::scan_free_vars(ctx, i, class_sym, declared, free_vars, seen);
+                    Self::scan_free_vars(ctx, i, class_sym, class_captures, declared, free_vars, seen);
                 }
                 if let Some(c) = cond {
-                    Self::scan_free_vars(ctx, c, class_sym, declared, free_vars, seen);
+                    Self::scan_free_vars(ctx, c, class_sym, class_captures, declared, free_vars, seen);
                 }
                 for s in step {
-                    Self::scan_free_vars(ctx, s, class_sym, declared, free_vars, seen);
+                    Self::scan_free_vars(ctx, s, class_sym, class_captures, declared, free_vars, seen);
                 }
-                Self::scan_free_vars(ctx, body, class_sym, declared, free_vars, seen);
+                Self::scan_free_vars(ctx, body, class_sym, class_captures, declared, free_vars, seen);
             }
             TreeKind::EnhancedForLoop { var, expr, body } => {
                 if let TreeKind::VarDecl { sym: Some(s), .. } = ctx.trees[var].kind {
                     declared.insert(s);
                 }
-                Self::scan_free_vars(ctx, expr, class_sym, declared, free_vars, seen);
-                Self::scan_free_vars(ctx, body, class_sym, declared, free_vars, seen);
+                Self::scan_free_vars(ctx, expr, class_sym, class_captures, declared, free_vars, seen);
+                Self::scan_free_vars(ctx, body, class_sym, class_captures, declared, free_vars, seen);
             }
             TreeKind::LabeledStatement { body, .. }
             | TreeKind::Exec { expr: body }
@@ -1289,11 +1388,11 @@ impl Lower {
             | TreeKind::TypeCast { expr: body, .. }
             | TreeKind::InstanceOf { expr: body, .. }
             | TreeKind::Select { selected: body, .. } => {
-                Self::scan_free_vars(ctx, body, class_sym, declared, free_vars, seen);
+                Self::scan_free_vars(ctx, body, class_sym, class_captures, declared, free_vars, seen);
             }
             TreeKind::Return { expr } => {
                 if let Some(e) = expr {
-                    Self::scan_free_vars(ctx, e, class_sym, declared, free_vars, seen);
+                    Self::scan_free_vars(ctx, e, class_sym, class_captures, declared, free_vars, seen);
                 }
             }
             TreeKind::If {
@@ -1301,10 +1400,10 @@ impl Lower {
                 thenpart,
                 elsepart,
             } => {
-                Self::scan_free_vars(ctx, cond, class_sym, declared, free_vars, seen);
-                Self::scan_free_vars(ctx, thenpart, class_sym, declared, free_vars, seen);
+                Self::scan_free_vars(ctx, cond, class_sym, class_captures, declared, free_vars, seen);
+                Self::scan_free_vars(ctx, thenpart, class_sym, class_captures, declared, free_vars, seen);
                 if let Some(el) = elsepart {
-                    Self::scan_free_vars(ctx, el, class_sym, declared, free_vars, seen);
+                    Self::scan_free_vars(ctx, el, class_sym, class_captures, declared, free_vars, seen);
                 }
             }
             TreeKind::Conditional {
@@ -1313,9 +1412,9 @@ impl Lower {
                 falsepart,
                 ..
             } => {
-                Self::scan_free_vars(ctx, cond, class_sym, declared, free_vars, seen);
-                Self::scan_free_vars(ctx, truepart, class_sym, declared, free_vars, seen);
-                Self::scan_free_vars(ctx, falsepart, class_sym, declared, free_vars, seen);
+                Self::scan_free_vars(ctx, cond, class_sym, class_captures, declared, free_vars, seen);
+                Self::scan_free_vars(ctx, truepart, class_sym, class_captures, declared, free_vars, seen);
+                Self::scan_free_vars(ctx, falsepart, class_sym, class_captures, declared, free_vars, seen);
             }
             TreeKind::Assign { lhs, rhs }
             | TreeKind::AssignOp { lhs, rhs, .. }
@@ -1328,41 +1427,58 @@ impl Lower {
                 lock: lhs,
                 body: rhs,
             } => {
-                Self::scan_free_vars(ctx, lhs, class_sym, declared, free_vars, seen);
-                Self::scan_free_vars(ctx, rhs, class_sym, declared, free_vars, seen);
+                Self::scan_free_vars(ctx, lhs, class_sym, class_captures, declared, free_vars, seen);
+                Self::scan_free_vars(ctx, rhs, class_sym, class_captures, declared, free_vars, seen);
             }
             TreeKind::Assert { cond, detail } => {
-                Self::scan_free_vars(ctx, cond, class_sym, declared, free_vars, seen);
+                Self::scan_free_vars(ctx, cond, class_sym, class_captures, declared, free_vars, seen);
                 if let Some(d) = detail {
-                    Self::scan_free_vars(ctx, d, class_sym, declared, free_vars, seen);
+                    Self::scan_free_vars(ctx, d, class_sym, class_captures, declared, free_vars, seen);
                 }
             }
             TreeKind::Apply { meth, args, .. } => {
-                Self::scan_free_vars(ctx, meth, class_sym, declared, free_vars, seen);
+                Self::scan_free_vars(ctx, meth, class_sym, class_captures, declared, free_vars, seen);
                 for a in args {
-                    Self::scan_free_vars(ctx, a, class_sym, declared, free_vars, seen);
+                    Self::scan_free_vars(ctx, a, class_sym, class_captures, declared, free_vars, seen);
                 }
             }
             TreeKind::NewClass {
-                encl, args, def, ..
+                encl,
+                args,
+                def,
+                constructor,
+                ..
             } => {
                 if let Some(e) = encl {
-                    Self::scan_free_vars(ctx, e, class_sym, declared, free_vars, seen);
+                    Self::scan_free_vars(ctx, e, class_sym, class_captures, declared, free_vars, seen);
                 }
                 for a in args {
-                    Self::scan_free_vars(ctx, a, class_sym, declared, free_vars, seen);
+                    Self::scan_free_vars(ctx, a, class_sym, class_captures, declared, free_vars, seen);
                 }
                 if let Some(d) = def {
-                    Self::scan_free_vars(ctx, d, class_sym, declared, free_vars, seen);
+                    Self::scan_free_vars(ctx, d, class_sym, class_captures, declared, free_vars, seen);
+                }
+                if let Some(ctor) = constructor
+                    && let Some(owner) = ctx.syms[ctor].owner
+                {
+                    Self::collect_transitive_captures(
+                        ctx,
+                        owner,
+                        class_sym,
+                        class_captures,
+                        declared,
+                        free_vars,
+                        seen,
+                    );
                 }
             }
             TreeKind::NewArray { dims, elems, .. } => {
                 for d in dims {
-                    Self::scan_free_vars(ctx, d, class_sym, declared, free_vars, seen);
+                    Self::scan_free_vars(ctx, d, class_sym, class_captures, declared, free_vars, seen);
                 }
                 if let Some(el) = elems {
                     for e in el {
-                        Self::scan_free_vars(ctx, e, class_sym, declared, free_vars, seen);
+                        Self::scan_free_vars(ctx, e, class_sym, class_captures, declared, free_vars, seen);
                     }
                 }
             }
@@ -1372,7 +1488,7 @@ impl Lower {
             | TreeKind::SwitchExpression {
                 selector, cases, ..
             } => {
-                Self::scan_free_vars(ctx, selector, class_sym, declared, free_vars, seen);
+                Self::scan_free_vars(ctx, selector, class_sym, class_captures, declared, free_vars, seen);
                 for c in cases {
                     if let TreeKind::Case {
                         labels,
@@ -1383,14 +1499,14 @@ impl Lower {
                     {
                         for l in labels {
                             if let TreeKind::ConstantCaseLabel { expr } = ctx.trees[l].kind {
-                                Self::scan_free_vars(ctx, expr, class_sym, declared, free_vars, seen);
+                                Self::scan_free_vars(ctx, expr, class_sym, class_captures, declared, free_vars, seen);
                             }
                         }
                         if let Some(g) = guard {
-                            Self::scan_free_vars(ctx, g, class_sym, declared, free_vars, seen);
+                            Self::scan_free_vars(ctx, g, class_sym, class_captures, declared, free_vars, seen);
                         }
                         for s in stats {
-                            Self::scan_free_vars(ctx, s, class_sym, declared, free_vars, seen);
+                            Self::scan_free_vars(ctx, s, class_sym, class_captures, declared, free_vars, seen);
                         }
                     }
                 }
@@ -1403,26 +1519,26 @@ impl Lower {
                 ..
             } => {
                 for r in resources {
-                    Self::scan_free_vars(ctx, r, class_sym, declared, free_vars, seen);
+                    Self::scan_free_vars(ctx, r, class_sym, class_captures, declared, free_vars, seen);
                 }
-                Self::scan_free_vars(ctx, body, class_sym, declared, free_vars, seen);
+                Self::scan_free_vars(ctx, body, class_sym, class_captures, declared, free_vars, seen);
                 for c in catchers {
                     if let TreeKind::Catch { param, body: cb } = ctx.trees[c].kind {
                         if let TreeKind::VarDecl { sym: Some(s), .. } = ctx.trees[param].kind {
                             declared.insert(s);
                         }
-                        Self::scan_free_vars(ctx, cb, class_sym, declared, free_vars, seen);
+                        Self::scan_free_vars(ctx, cb, class_sym, class_captures, declared, free_vars, seen);
                     }
                 }
                 if let Some(f) = finalizer {
-                    Self::scan_free_vars(ctx, f, class_sym, declared, free_vars, seen);
+                    Self::scan_free_vars(ctx, f, class_sym, class_captures, declared, free_vars, seen);
                 }
             }
             TreeKind::LetExpr { defs, expr } => {
                 for d in defs {
-                    Self::scan_free_vars(ctx, d, class_sym, declared, free_vars, seen);
+                    Self::scan_free_vars(ctx, d, class_sym, class_captures, declared, free_vars, seen);
                 }
-                Self::scan_free_vars(ctx, expr, class_sym, declared, free_vars, seen);
+                Self::scan_free_vars(ctx, expr, class_sym, class_captures, declared, free_vars, seen);
             }
             _ => {}
         }
@@ -1500,7 +1616,8 @@ impl Lower {
             .owner
             .is_some_and(|o| matches!(ctx.syms[o].kind, Kind::Mth | Kind::Var));
         if is_local_or_anon {
-            let free_vars = Self::collect_free_vars(ctx, class_tree, class_sym);
+            let free_vars =
+                Self::collect_free_vars(ctx, class_tree, class_sym, &self.class_captures);
             for orig in free_vars {
                 let vty = types::erasure(ctx, ctx.syms[orig].ty);
                 let orig_name = ctx.names.as_str(ctx.syms[orig].name).to_owned();
@@ -1617,6 +1734,7 @@ impl Lower {
         ctx: &mut CompilerContext<'_>,
         pos: Pos,
         target_class: SymId,
+        exact_match: bool,
     ) -> TreeId {
         let Some(cur_state) = self.class_stack.last() else {
             return Self::make_this(ctx, pos, target_class);
@@ -1627,7 +1745,8 @@ impl Lower {
         let mut first_hop = true;
         for _ in 0..32 {
             if !first_hop
-                && (cur_cls == target_class || types::is_subclass(ctx, cur_cls, target_class))
+                && (cur_cls == target_class
+                    || (!exact_match && types::is_subclass(ctx, cur_cls, target_class)))
             {
                 return expr;
             }
@@ -4594,6 +4713,32 @@ impl Lower {
                 (cr1, cr2, w)
             }
             TreeKind::Ident { .. } => {
+                if let Some((acc_owner, target_sym, ref_super, base)) =
+                    self.check_member_access(ctx, inner, 0)
+                    && ctx.syms[target_sym].kind == Kind::Var
+                    && let Some(accessor1) =
+                        self.make_access_method(ctx, acc_owner, target_sym, 0, ref_super)
+                {
+                    let r1 = self.build_access_call(
+                        ctx,
+                        pos,
+                        acc_owner,
+                        target_sym,
+                        base,
+                        accessor1,
+                        Vec::new(),
+                    );
+                    let r2 = if let Some((ao2, ts2, rs2, b2)) =
+                        self.check_member_access(ctx, inner, 0)
+                        && let Some(accessor2) =
+                            self.make_access_method(ctx, ao2, ts2, 0, rs2)
+                    {
+                        self.build_access_call(ctx, pos, ao2, ts2, b2, accessor2, Vec::new())
+                    } else {
+                        self.clone_tree(ctx, r1)
+                    };
+                    return (r1, r2, inner);
+                }
                 let t1 = self.translate(ctx, inner, None);
                 let t2 = self.clone_tree(ctx, t1);
                 let t3 = self.clone_tree(ctx, t1);
@@ -4604,9 +4749,17 @@ impl Lower {
                 name,
                 sym,
             } => {
+                let sel_is_qual_super = matches!(
+                    ctx.trees[selected].kind,
+                    TreeKind::Select { name: sn, .. } if sn == ctx.names._super
+                );
                 let sel_is_type = tree_info::symbol(&ctx.trees, selected)
                     .is_some_and(|s| ctx.syms[s].kind == Kind::Typ);
-                let (sel_r1, sel_r2, sel_w) = if sel_is_type {
+                let (sel_r1, sel_r2, sel_w) = if sel_is_qual_super {
+                    let s2 = self.clone_tree(ctx, selected);
+                    let s3 = self.clone_tree(ctx, selected);
+                    (selected, s2, s3)
+                } else if sel_is_type {
                     let s1 = self.translate(ctx, selected, None);
                     let s2 = self.clone_tree(ctx, s1);
                     let s3 = self.clone_tree(ctx, s1);
@@ -4627,9 +4780,39 @@ impl Lower {
                         },
                     })
                 };
-                let r1 = make_sel(ctx, sel_r1);
-                let r2 = make_sel(ctx, sel_r2);
+                let mut r1 = make_sel(ctx, sel_r1);
+                let mut r2 = make_sel(ctx, sel_r2);
                 let w = make_sel(ctx, sel_w);
+                if let Some((acc_owner, target_sym, ref_super, base)) =
+                    self.check_member_access(ctx, r1, 0)
+                    && ctx.syms[target_sym].kind == Kind::Var
+                    && let Some(accessor1) =
+                        self.make_access_method(ctx, acc_owner, target_sym, 0, ref_super)
+                {
+                    r1 = self.build_access_call(
+                        ctx,
+                        pos,
+                        acc_owner,
+                        target_sym,
+                        base,
+                        accessor1,
+                        Vec::new(),
+                    );
+                    if let Some((ao2, ts2, rs2, b2)) = self.check_member_access(ctx, r2, 0)
+                        && let Some(accessor2) =
+                            self.make_access_method(ctx, ao2, ts2, 0, rs2)
+                    {
+                        r2 = self.build_access_call(
+                            ctx,
+                            pos,
+                            ao2,
+                            ts2,
+                            b2,
+                            accessor2,
+                            Vec::new(),
+                        );
+                    }
+                }
                 (r1, r2, w)
             }
             TreeKind::Indexed { indexed, index } => {
@@ -4657,6 +4840,40 @@ impl Lower {
                 (t1, t2, t3)
             }
         }
+    }
+
+    fn make_boxed_assign(
+        &mut self,
+        ctx: &mut CompilerContext<'_>,
+        pos: Pos,
+        lhs_write: TreeId,
+        rhs_val: TreeId,
+        ty: TypeId,
+    ) -> TreeId {
+        if let Some((acc_owner, target_sym, ref_super, base)) =
+            self.check_member_access(ctx, lhs_write, 2)
+            && let Some(accessor) =
+                self.make_access_method(ctx, acc_owner, target_sym, 2, ref_super)
+        {
+            return self.build_access_call(
+                ctx,
+                pos,
+                acc_owner,
+                target_sym,
+                base,
+                accessor,
+                vec![rhs_val],
+            );
+        }
+        ctx.trees.alloc(TreeNode {
+            pos,
+            end_pos: pos,
+            ty: Some(ty),
+            kind: TreeKind::Assign {
+                lhs: lhs_write,
+                rhs: rhs_val,
+            },
+        })
     }
 
     fn lower_boxed_assign_op(
@@ -4693,15 +4910,7 @@ impl Lower {
             computed
         };
         let boxed = self.box_or_unbox(ctx, narrowed, Some(lhs_ty));
-        let assign = ctx.trees.alloc(TreeNode {
-            pos,
-            end_pos: pos,
-            ty: Some(lhs_ty),
-            kind: TreeKind::Assign {
-                lhs: lhs_write,
-                rhs: boxed,
-            },
-        });
+        let assign = self.make_boxed_assign(ctx, pos, lhs_write, boxed, lhs_ty);
         if temps.is_empty() {
             assign
         } else {
@@ -4746,15 +4955,7 @@ impl Lower {
             let next_val = Self::make_binary(ctx, pos, bin_op, unboxed, one);
             let narrowed = Self::make_cast(ctx, pos, next_val, unboxed_ty);
             let boxed = self.box_expr(ctx, narrowed, arg_ty);
-            let assign = ctx.trees.alloc(TreeNode {
-                pos,
-                end_pos: pos,
-                ty: Some(arg_ty),
-                kind: TreeKind::Assign {
-                    lhs: lhs_write,
-                    rhs: boxed,
-                },
-            });
+            let assign = self.make_boxed_assign(ctx, pos, lhs_write, boxed, arg_ty);
             temps.push(ctx.trees.alloc(TreeNode::new(pos, TreeKind::Exec { expr: assign })));
             let old_id_2 = Self::make_ident(ctx, pos, old_sym);
             ctx.trees.alloc(TreeNode {
@@ -4772,15 +4973,7 @@ impl Lower {
             let next_val = Self::make_binary(ctx, pos, bin_op, unboxed, one);
             let narrowed = Self::make_cast(ctx, pos, next_val, unboxed_ty);
             let boxed = self.box_expr(ctx, narrowed, arg_ty);
-            let assign = ctx.trees.alloc(TreeNode {
-                pos,
-                end_pos: pos,
-                ty: Some(arg_ty),
-                kind: TreeKind::Assign {
-                    lhs: lhs_write,
-                    rhs: boxed,
-                },
-            });
+            let assign = self.make_boxed_assign(ctx, pos, lhs_write, boxed, arg_ty);
             if temps.is_empty() {
                 assign
             } else {
@@ -6044,7 +6237,11 @@ impl Lower {
                             None
                         };
                         if let Some(encl_cls) = super_encl {
-                            let this_arg = self.make_outer_this_for_super(ctx, pos, encl_cls);
+                            let exact = ctx.syms[super_cls]
+                                .owner
+                                .is_some_and(|o| matches!(ctx.syms[o].kind, Kind::Mth | Kind::Var));
+                            let this_arg =
+                                self.make_outer_this_for_super(ctx, pos, encl_cls, exact);
                             packed.insert(0, this_arg);
                         }
                         if let Some(c) = cap {
@@ -6270,7 +6467,14 @@ impl Lower {
                                     })
                                 }
                             } else if let Some(encl_cls) = c.encl_class {
-                                self.make_outer_this(ctx, pos, encl_cls)
+                                let exact = ctx.syms[tcls].owner.is_some_and(|o| {
+                                    matches!(ctx.syms[o].kind, Kind::Mth | Kind::Var)
+                                });
+                                if exact {
+                                    self.make_outer_this_exact(ctx, pos, encl_cls)
+                                } else {
+                                    self.make_outer_this(ctx, pos, encl_cls)
+                                }
                             } else {
                                 Self::make_this(ctx, pos, self.current_class_sym(ctx))
                             };
@@ -6335,7 +6539,14 @@ impl Lower {
                     } else if !anon_super_encl
                         && let Some(encl_cls) = Self::needs_outer_this(ctx, tcls, false)
                     {
-                        let outer_arg = self.make_outer_this(ctx, pos, encl_cls);
+                        let exact = ctx.syms[tcls]
+                            .owner
+                            .is_some_and(|o| matches!(ctx.syms[o].kind, Kind::Mth | Kind::Var));
+                        let outer_arg = if exact {
+                            self.make_outer_this_exact(ctx, pos, encl_cls)
+                        } else {
+                            self.make_outer_this(ctx, pos, encl_cls)
+                        };
                         lowered_args.insert(0, outer_arg);
                     }
                 }

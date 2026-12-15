@@ -32,6 +32,8 @@ pub(crate) const REQUIRES_MANDATED: u16 = 0x8000;
 thread_local! {
     /// Maps source `ModuleSymbol` -> its `TreeKind::ModuleDecl` `TreeId` for lazy completion.
     static MODULE_DECLS: RefCell<HashMap<SymId, (TreeId, usize)>> = RefCell::new(HashMap::new());
+    /// Tracks binary `ModuleSymbol`s that have been populated from `ctx.classpath`.
+    static POPULATED_BINARY: RefCell<HashSet<SymId>> = RefCell::new(HashSet::new());
     /// Tracks whether `init_modules` has already completed for this compilation.
     static MODULES_INITIALIZED: RefCell<bool> = const { RefCell::new(false) };
 }
@@ -39,6 +41,7 @@ thread_local! {
 /// Reset per-thread module state at the start of a new compilation.
 fn reset_state() {
     MODULE_DECLS.with(|m| m.borrow_mut().clear());
+    POPULATED_BINARY.with(|s| s.borrow_mut().clear());
     MODULES_INITIALIZED.with(|f| *f.borrow_mut() = false);
 }
 
@@ -170,8 +173,6 @@ pub(crate) fn complete_module(ctx: &mut CompilerContext<'_>, sym: SymId) {
     let mut requires: Vec<RequiresDirective> = Vec::new();
     let mut exports: Vec<ExportsDirective> = Vec::new();
     let mut opens: Vec<OpensDirective> = Vec::new();
-    let mut uses: Vec<SymId> = Vec::new();
-    let mut provides: Vec<ProvidesDirective> = Vec::new();
 
     let mut seen_requires: HashSet<NameId> = HashSet::new();
     let mut seen_exports: HashSet<NameId> = HashSet::new();
@@ -366,30 +367,9 @@ pub(crate) fn complete_module(ctx: &mut CompilerContext<'_>, sym: SymId) {
                     flags: 0,
                 });
             }
-            TreeKind::Uses { qualid } => {
-                let svc_name = tree_info::full_name(&ctx.trees, qualid, &mut ctx.names);
-                if svc_name != ctx.names.empty {
-                    let csym = enter_module_class_ref(ctx, sym, svc_name);
-                    uses.push(csym);
-                }
-            }
-            TreeKind::Provides {
-                service_name,
-                impl_names,
-            } => {
-                let svc_name = tree_info::full_name(&ctx.trees, service_name, &mut ctx.names);
-                if svc_name == ctx.names.empty {
-                    continue;
-                }
-                let service = enter_module_class_ref(ctx, sym, svc_name);
-                let mut impls = Vec::with_capacity(impl_names.len());
-                for imp in impl_names {
-                    let iname = tree_info::full_name(&ctx.trees, imp, &mut ctx.names);
-                    if iname != ctx.names.empty {
-                        impls.push(enter_module_class_ref(ctx, sym, iname));
-                    }
-                }
-                provides.push(ProvidesDirective { service, impls });
+            TreeKind::Uses { .. } | TreeKind::Provides { .. } => {
+                // Resolved after `setup_named_module_graph` populates `visible_packages`
+                // so service types from required modules are entered under their true owner.
             }
             _ => {}
         }
@@ -416,8 +396,6 @@ pub(crate) fn complete_module(ctx: &mut CompilerContext<'_>, sym: SymId) {
         mdata.requires = requires;
         mdata.exports = exports;
         mdata.opens = opens;
-        mdata.uses = uses;
-        mdata.provides = provides;
     }
 
     ctx.log.use_source(prev_src);
@@ -431,16 +409,13 @@ pub(crate) fn load_module(
     target_module_name: &str,
 ) -> Option<SymId> {
     if let Some(&existing) = ctx.symtab.modules.get(&mod_name) {
-        // Ensure binary module exports/requires are populated.
-        if !is_source_module(existing) {
-            let needs_fill = match &ctx.syms[existing].detail {
-                SymKind::Module(m) => m.exports.is_empty() && m.requires.is_empty(),
-                _ => false,
-            };
-            if needs_fill {
-                populate_binary_module(ctx, existing, target_module_name);
-            }
+        if is_source_module(existing) || is_binary_populated(existing) {
+            return Some(existing);
         }
+        let name_str = ctx.names.as_str(mod_name).to_owned();
+        let bin = ctx.classpath.module(&name_str, target_module_name).ok()??;
+        apply_binary_module(ctx, existing, &bin, target_module_name);
+        mark_binary_populated(existing);
         return Some(existing);
     }
 
@@ -449,11 +424,60 @@ pub(crate) fn load_module(
     let msym = alloc_module_symbol(ctx, mod_name, false, false, Completer::None);
     ctx.symtab.modules.insert(mod_name, msym);
     apply_binary_module(ctx, msym, &bin, target_module_name);
+    mark_binary_populated(msym);
+    Some(msym)
+}
+
+/// Load a system module readable by default from the unnamed module (JEP 261),
+/// registering its unqualified exports into `unnamed_module.visible_packages`.
+pub(crate) fn load_default_module(ctx: &mut CompilerContext<'_>, mod_name: NameId) -> Option<SymId> {
+    let name_str = ctx.names.as_str(mod_name).to_owned();
+    let bin = ctx.classpath.default_module(&name_str).ok()??;
+    let msym = if let Some(&existing) = ctx.symtab.modules.get(&mod_name) {
+        existing
+    } else {
+        let sym = alloc_module_symbol(ctx, mod_name, false, false, Completer::None);
+        ctx.symtab.modules.insert(mod_name, sym);
+        sym
+    };
+    if !is_source_module(msym) && !is_binary_populated(msym) {
+        apply_binary_module(ctx, msym, &bin, "");
+        mark_binary_populated(msym);
+    }
+    let unnamed = ctx.symtab.unnamed_module;
+    let m_exports = match &ctx.syms[msym].detail {
+        SymKind::Module(m) => m.exports.clone(),
+        _ => Vec::new(),
+    };
+    let mut new_pkgs: Vec<(NameId, SymId)> = Vec::new();
+    for exp in m_exports {
+        if exp.modules.is_none()
+            && let SymKind::Package(p) = &ctx.syms[exp.package].detail
+        {
+            new_pkgs.push((p.fullname, exp.package));
+        }
+    }
+    if let SymKind::Module(u) = &mut ctx.syms[unnamed].detail {
+        if !u.read_modules.contains(&msym) {
+            u.read_modules.push(msym);
+        }
+        for (pname, psym) in new_pkgs {
+            u.visible_packages.entry(pname).or_insert(psym);
+        }
+    }
     Some(msym)
 }
 
 fn is_source_module(sym: SymId) -> bool {
     MODULE_DECLS.with(|m| m.borrow().contains_key(&sym))
+}
+
+fn is_binary_populated(sym: SymId) -> bool {
+    POPULATED_BINARY.with(|s| s.borrow().contains(&sym))
+}
+
+fn mark_binary_populated(sym: SymId) {
+    POPULATED_BINARY.with(|s| s.borrow_mut().insert(sym));
 }
 
 fn enter_source_module(
@@ -565,14 +589,27 @@ fn get_or_create_module_symbol(ctx: &mut CompilerContext<'_>, name: NameId) -> S
 }
 
 fn populate_binary_module(ctx: &mut CompilerContext<'_>, msym: SymId, target_module_name: &str) {
+    let _ = populate_binary_module_checked(ctx, msym, target_module_name);
+}
+
+fn populate_binary_module_checked(
+    ctx: &mut CompilerContext<'_>,
+    msym: SymId,
+    target_module_name: &str,
+) -> bool {
+    if is_binary_populated(msym) {
+        return true;
+    }
     let mod_name_str = ctx.names.as_str(ctx.syms[msym].name).to_owned();
     if mod_name_str.is_empty() {
-        return;
+        return false;
     }
     let Ok(Some(bin)) = ctx.classpath.module(&mod_name_str, target_module_name) else {
-        return;
+        return false;
     };
     apply_binary_module(ctx, msym, &bin, target_module_name);
+    mark_binary_populated(msym);
+    true
 }
 
 fn apply_binary_module(
@@ -632,78 +669,133 @@ fn apply_binary_module(
     let _ = target_module_name;
 }
 
-/// Compute transitive readability, automatic module closure, visible packages, and
-/// switch `ctx.classpath` to the named module view (`Modules.computeTransitiveClosure`).
+/// Compute transitive readability, linkage closure, automatic module closure,
+/// per-module visible packages, and switch `ctx.classpath` to the named module view
+/// (`Modules.computeTransitiveClosure` / `Modules.setupAllModules`).
 fn setup_named_module_graph(ctx: &mut CompilerContext<'_>, root_mod: SymId) {
     let target_name = ctx.names.as_str(ctx.syms[root_mod].name).to_owned();
+    let decl_info = MODULE_DECLS.with(|m| m.borrow().get(&root_mod).copied());
+    let decl_pos = decl_info.map_or(crate::util::NOPOS, |(t, _)| ctx.trees[t].pos);
+    let src_idx = decl_info.map(|(_, s)| s);
 
-    // BFS over direct requires, then transitive requires of dependencies.
-    let mut read_modules: Vec<SymId> = Vec::new();
-    let mut seen: HashSet<SymId> = HashSet::new();
-    let mut queue: VecDeque<SymId> = VecDeque::new();
-    let mut reads_automatic = false;
-
-    // A module always reads itself.
-    seen.insert(root_mod);
-    read_modules.push(root_mod);
-
-    let direct_reqs = match &ctx.syms[root_mod].detail {
-        SymKind::Module(m) => m.requires.clone(),
-        _ => Vec::new(),
-    };
-
-    for req in direct_reqs {
-        if seen.insert(req.module) {
-            read_modules.push(req.module);
-            queue.push_back(req.module);
-            if (ctx.syms[req.module].flags & flags::AUTOMATIC_MODULE) != 0 {
-                reads_automatic = true;
-            }
-        }
-    }
-
-    while let Some(dep) = queue.pop_front() {
-        // Ensure transitive dependencies are loaded from classpath.
-        if !is_source_module(dep) {
-            let needs_fill = match &ctx.syms[dep].detail {
-                SymKind::Module(m) => m.exports.is_empty() && m.requires.is_empty(),
-                _ => false,
-            };
-            if needs_fill {
-                populate_binary_module(ctx, dep, &target_name);
-            }
-        }
-        let dep_reqs = match &ctx.syms[dep].detail {
-            SymKind::Module(m) => m.requires.clone(),
-            _ => Vec::new(),
-        };
-        for req in dep_reqs {
-            if (req.flags & REQUIRES_TRANSITIVE) != 0 && seen.insert(req.module) {
-                read_modules.push(req.module);
-                queue.push_back(req.module);
-                if (ctx.syms[req.module].flags & flags::AUTOMATIC_MODULE) != 0 {
-                    reads_automatic = true;
+    // Map each direct `requires` target module to its AST position for cycle/missing diagnostics.
+    let mut req_positions: HashMap<SymId, crate::util::Pos> = HashMap::new();
+    if let Some((mdecl, _)) = decl_info
+        && let TreeKind::ModuleDecl { ref directives, .. } = ctx.trees[mdecl].kind
+    {
+        let directives = directives.clone();
+        for dir in directives {
+            if let TreeKind::Requires { module_name, .. } = ctx.trees[dir].kind {
+                let rname = tree_info::full_name(&ctx.trees, module_name, &mut ctx.names);
+                if let Some(&rsym) = ctx.symtab.modules.get(&rname) {
+                    req_positions.entry(rsym).or_insert(ctx.trees[dir].pos);
                 }
             }
         }
     }
 
-    // JPMS rule: if a named module reads any automatic module, it reads ALL automatic modules.
-    if reads_automatic {
-        let auto_names: Vec<String> = ctx.classpath.automatic_modules().to_vec();
-        for auto_name in auto_names {
-            let nid = ctx.names.from_str(&auto_name);
-            if let Some(asym) = load_module(ctx, nid, &target_name)
-                && seen.insert(asym)
-            {
-                read_modules.push(asym);
+    // Two-queue BFS (matching javac & JPMS): drain `visible` (readable) before `linkage`.
+    // Both queues share `seen`, and neither pre-inserts `root_mod` so indirect cycles
+    // back to `root_mod` are always detected and reported at the direct `requires` site.
+    let mut visible_q: VecDeque<(SymId, crate::util::Pos, bool)> = VecDeque::new();
+    let mut linkage_q: VecDeque<(SymId, crate::util::Pos, bool)> = VecDeque::new();
+    let mut seen: HashSet<SymId> = HashSet::new();
+    let mut read_modules: Vec<SymId> = vec![root_mod];
+    let mut resolved_modules: Vec<SymId> = Vec::new();
+    let mut added_automatic = false;
+
+    let direct_reqs = match &ctx.syms[root_mod].detail {
+        SymKind::Module(m) => m.requires.clone(),
+        _ => Vec::new(),
+    };
+    for req in direct_reqs {
+        let site_pos = req_positions.get(&req.module).copied().unwrap_or(decl_pos);
+        let optional = (req.flags & REQUIRES_STATIC_PHASE) != 0;
+        visible_q.push_back((req.module, site_pos, optional));
+    }
+
+    let prev_src = ctx.log.use_source(src_idx);
+    while let Some((dep, site_pos, optional, readable)) = visible_q
+        .pop_front()
+        .map(|(m, p, opt)| (m, p, opt, true))
+        .or_else(|| linkage_q.pop_front().map(|(m, p, opt)| (m, p, opt, false)))
+    {
+        if dep == root_mod {
+            ctx.log.error(
+                site_pos,
+                "compiler.err.cyclic.requires",
+                vec![target_name.clone()],
+                format!("cyclic dependence involving {target_name}"),
+            );
+            continue;
+        }
+        if !seen.insert(dep) {
+            continue;
+        }
+        if !is_source_module(dep) && !populate_binary_module_checked(ctx, dep, &target_name) {
+            if readable && !optional {
+                let dstr = ctx.names.as_str(ctx.syms[dep].name).to_owned();
+                ctx.log.error(
+                    site_pos,
+                    "compiler.err.module.not.found",
+                    vec![dstr.clone()],
+                    format!("module not found: {dstr}"),
+                );
+            }
+            continue;
+        }
+
+        if readable {
+            read_modules.push(dep);
+        }
+        resolved_modules.push(dep);
+
+        let dep_reqs = match &ctx.syms[dep].detail {
+            SymKind::Module(m) => m.requires.clone(),
+            _ => Vec::new(),
+        };
+        for req in dep_reqs {
+            let req_opt = (req.flags & REQUIRES_STATIC_PHASE) != 0;
+            if req.module == root_mod {
+                ctx.log.error(
+                    site_pos,
+                    "compiler.err.cyclic.requires",
+                    vec![target_name.clone()],
+                    format!("cyclic dependence involving {target_name}"),
+                );
+                continue;
+            }
+            if readable && (req.flags & REQUIRES_TRANSITIVE) != 0 {
+                visible_q.push_back((req.module, site_pos, req_opt));
+            } else {
+                linkage_q.push_back((req.module, site_pos, req_opt));
+            }
+        }
+
+        // JPMS rule: reading any automatic module reads ALL automatic modules.
+        if (ctx.syms[dep].flags & flags::AUTOMATIC_MODULE) != 0 && !added_automatic {
+            added_automatic = true;
+            let auto_names: Vec<String> = ctx.classpath.automatic_modules().to_vec();
+            for auto_name in auto_names {
+                if auto_name == target_name {
+                    continue;
+                }
+                let nid = ctx.names.from_str(&auto_name);
+                if let Some(asym) = load_module(ctx, nid, &target_name) {
+                    if readable {
+                        visible_q.push_back((asym, site_pos, false));
+                    } else {
+                        linkage_q.push_back((asym, site_pos, false));
+                    }
+                }
             }
         }
     }
 
-    // Build visible_packages and classpath named-view routing table.
+    // Build `root_mod`'s `visible_packages` and classpath named-view `owners` table
+    // strictly from `read_modules` (readable closure), while `resolved_names` includes
+    // all resolved modules (readable + linkage) so binary supertypes/signatures can link.
     let mut visible_packages: HashMap<NameId, SymId> = HashMap::new();
-    let mut resolved_names: Vec<String> = Vec::new();
     let mut owners: StdHashMap<String, String> = StdHashMap::new();
 
     for &rmod in &read_modules {
@@ -711,10 +803,6 @@ fn setup_named_module_graph(ctx: &mut CompilerContext<'_>, root_mod: SymId) {
             continue;
         }
         let rmod_name = ctx.names.as_str(ctx.syms[rmod].name).to_owned();
-        if !rmod_name.is_empty() {
-            resolved_names.push(rmod_name.clone());
-        }
-
         let r_exports = match &ctx.syms[rmod].detail {
             SymKind::Module(m) => m.exports.clone(),
             _ => Vec::new(),
@@ -744,11 +832,6 @@ fn setup_named_module_graph(ctx: &mut CompilerContext<'_>, root_mod: SymId) {
                     _ => String::new(),
                 };
                 if prev_mod_name != rmod_name {
-                    let decl_pos = MODULE_DECLS
-                        .with(|m| m.borrow().get(&root_mod).map(|&(t, _)| ctx.trees[t].pos))
-                        .unwrap_or(crate::util::NOPOS);
-                    let src_idx = MODULE_DECLS.with(|m| m.borrow().get(&root_mod).map(|&(_, s)| s));
-                    let prev_src = ctx.log.use_source(src_idx);
                     ctx.log.error(
                         decl_pos,
                         "compiler.err.package.clash.from.requires",
@@ -762,7 +845,6 @@ fn setup_named_module_graph(ctx: &mut CompilerContext<'_>, root_mod: SymId) {
                             "module {target_name} reads package {pkg_dot} from both {prev_mod_name} and {rmod_name}"
                         ),
                     );
-                    ctx.log.use_source(prev_src);
                     continue;
                 }
             }
@@ -771,10 +853,28 @@ fn setup_named_module_graph(ctx: &mut CompilerContext<'_>, root_mod: SymId) {
             owners.insert(pkg_slash, rmod_name.clone());
         }
     }
+    ctx.log.use_source(prev_src);
 
     if let SymKind::Module(mdata) = &mut ctx.syms[root_mod].detail {
         mdata.read_modules = read_modules;
         mdata.visible_packages = visible_packages;
+    }
+
+    // Populate `visible_packages` on every resolved binary module so `ClassReader`
+    // enters cross-module references (e.g. `Bridge` -> `api.Greeting` or
+    // `ObjectMapper` -> `TypeReference`) under their canonical exporting module.
+    populate_resolved_binary_visible_packages(ctx, &resolved_modules);
+
+    // Resolve `uses` and `provides` directives now that `root_mod.visible_packages`
+    // is populated so service interfaces resolve to their exporting module.
+    resolve_module_services(ctx, root_mod);
+
+    let mut resolved_names: Vec<String> = Vec::with_capacity(resolved_modules.len());
+    for &rmod in &resolved_modules {
+        let name = ctx.names.as_str(ctx.syms[rmod].name).to_owned();
+        if !name.is_empty() {
+            resolved_names.push(name);
+        }
     }
 
     // Update `ctx.classpath` to the named module view when error-free.
@@ -785,10 +885,164 @@ fn setup_named_module_graph(ctx: &mut CompilerContext<'_>, root_mod: SymId) {
     }
 }
 
-/// Set up readability for the unnamed module (reads `java.base`, all automatic modules,
-/// and any observable platform modules).
+/// Populate `visible_packages` for each resolved binary module from its own readability
+/// graph (direct `requires`, `requires transitive` closure, and automatic-module rules).
+fn populate_resolved_binary_visible_packages(ctx: &mut CompilerContext<'_>, resolved: &[SymId]) {
+    let jb = ctx.symtab.java_base;
+    for &bmod in resolved {
+        if is_source_module(bmod) {
+            continue;
+        }
+        let bmod_name = ctx.names.as_str(ctx.syms[bmod].name).to_owned();
+        let bmod_is_auto = (ctx.syms[bmod].flags & flags::AUTOMATIC_MODULE) != 0;
+
+        let mut b_reads: Vec<SymId> = Vec::new();
+        let mut b_seen: HashSet<SymId> = HashSet::new();
+        let mut b_queue: VecDeque<SymId> = VecDeque::new();
+        b_seen.insert(bmod);
+
+        if bmod_is_auto {
+            // An automatic module reads every resolved module in the graph.
+            for &other in resolved {
+                if b_seen.insert(other) {
+                    b_reads.push(other);
+                }
+            }
+        } else {
+            if bmod != jb && b_seen.insert(jb) {
+                b_reads.push(jb);
+                b_queue.push_back(jb);
+            }
+            let direct = match &ctx.syms[bmod].detail {
+                SymKind::Module(m) => m.requires.clone(),
+                _ => Vec::new(),
+            };
+            let mut reads_auto = false;
+            for req in direct {
+                if b_seen.insert(req.module) {
+                    b_reads.push(req.module);
+                    b_queue.push_back(req.module);
+                    if (ctx.syms[req.module].flags & flags::AUTOMATIC_MODULE) != 0 {
+                        reads_auto = true;
+                    }
+                }
+            }
+            while let Some(dep) = b_queue.pop_front() {
+                let dep_reqs = match &ctx.syms[dep].detail {
+                    SymKind::Module(m) => m.requires.clone(),
+                    _ => Vec::new(),
+                };
+                for req in dep_reqs {
+                    if (req.flags & REQUIRES_TRANSITIVE) != 0 && b_seen.insert(req.module) {
+                        b_reads.push(req.module);
+                        b_queue.push_back(req.module);
+                        if (ctx.syms[req.module].flags & flags::AUTOMATIC_MODULE) != 0 {
+                            reads_auto = true;
+                        }
+                    }
+                }
+            }
+            if reads_auto {
+                for &other in resolved {
+                    if (ctx.syms[other].flags & flags::AUTOMATIC_MODULE) != 0
+                        && b_seen.insert(other)
+                    {
+                        b_reads.push(other);
+                    }
+                }
+            }
+        }
+
+        let mut vis: HashMap<NameId, SymId> = HashMap::new();
+        for dmod in b_reads {
+            if is_source_module(dmod) {
+                continue;
+            }
+            let dmod_name = ctx.names.as_str(ctx.syms[dmod].name).to_owned();
+            if dmod_name.is_empty() {
+                continue;
+            }
+            let Ok(Some(bin)) = ctx.classpath.module(&dmod_name, &bmod_name) else {
+                continue;
+            };
+            for pkg_slash in &bin.exports {
+                let pkg_dot = convert::externalize(pkg_slash);
+                let pkg_name = ctx.names.from_str(&pkg_dot);
+                let pkg_sym = ctx.symtab.enter_package(
+                    dmod,
+                    pkg_name,
+                    &mut ctx.names,
+                    &mut ctx.types,
+                    &mut ctx.syms,
+                    &mut ctx.scopes,
+                );
+                ctx.syms[pkg_sym].flags |= flags::EXISTS;
+                vis.entry(pkg_name).or_insert(pkg_sym);
+            }
+        }
+
+        if let SymKind::Module(mdata) = &mut ctx.syms[bmod].detail {
+            mdata.visible_packages = vis;
+        }
+    }
+}
+
+/// Resolve `uses` and `provides` directives on a source module using its computed
+/// `visible_packages` so classes from read modules are entered under their true owner.
+fn resolve_module_services(ctx: &mut CompilerContext<'_>, sym: SymId) {
+    let Some((mdecl, _)) = MODULE_DECLS.with(|m| m.borrow().get(&sym).copied()) else {
+        return;
+    };
+    let directives = match &ctx.trees[mdecl].kind {
+        TreeKind::ModuleDecl { directives, .. } => directives.clone(),
+        _ => return,
+    };
+
+    let mut uses: Vec<SymId> = Vec::new();
+    let mut provides: Vec<ProvidesDirective> = Vec::new();
+
+    for dir in directives {
+        match ctx.trees[dir].kind.clone() {
+            TreeKind::Uses { qualid } => {
+                let svc_name = tree_info::full_name(&ctx.trees, qualid, &mut ctx.names);
+                if svc_name != ctx.names.empty {
+                    let csym = enter_module_class_ref(ctx, sym, svc_name);
+                    uses.push(csym);
+                }
+            }
+            TreeKind::Provides {
+                service_name,
+                impl_names,
+            } => {
+                let svc_name = tree_info::full_name(&ctx.trees, service_name, &mut ctx.names);
+                if svc_name == ctx.names.empty {
+                    continue;
+                }
+                let service = enter_module_class_ref(ctx, sym, svc_name);
+                let mut impls = Vec::with_capacity(impl_names.len());
+                for imp in impl_names {
+                    let iname = tree_info::full_name(&ctx.trees, imp, &mut ctx.names);
+                    if iname != ctx.names.empty {
+                        impls.push(enter_module_class_ref(ctx, sym, iname));
+                    }
+                }
+                provides.push(ProvidesDirective { service, impls });
+            }
+            _ => {}
+        }
+    }
+
+    if let SymKind::Module(mdata) = &mut ctx.syms[sym].detail {
+        mdata.uses = uses;
+        mdata.provides = provides;
+    }
+}
+
+/// Set up readability for the unnamed module (reads `java.base` and default platform
+/// modules on demand via `ClassPath::default_module`; application `--module-path`
+/// entries are excluded unless explicitly added).
 fn setup_unnamed_module_graph(ctx: &mut CompilerContext<'_>, unnamed: SymId) {
-    let mut read_modules = vec![unnamed, ctx.symtab.java_base];
+    let read_modules = vec![unnamed, ctx.symtab.java_base];
     let mut visible_packages: HashMap<NameId, SymId> = HashMap::new();
 
     // Populate java.base exported packages into visible_packages.
@@ -805,42 +1059,35 @@ fn setup_unnamed_module_graph(ctx: &mut CompilerContext<'_>, unnamed: SymId) {
         }
     }
 
-    // Also include automatic modules on module path if any.
-    let auto_names: Vec<String> = ctx.classpath.automatic_modules().to_vec();
-    for auto_name in auto_names {
-        let nid = ctx.names.from_str(&auto_name);
-        if let Some(asym) = load_module(ctx, nid, "") {
-            read_modules.push(asym);
-            let a_exports = match &ctx.syms[asym].detail {
-                SymKind::Module(m) => m.exports.clone(),
-                _ => Vec::new(),
-            };
-            for exp in a_exports {
-                if exp.modules.is_none()
-                    && let SymKind::Package(p) = &ctx.syms[exp.package].detail
-                {
-                    visible_packages.entry(p.fullname).or_insert(exp.package);
-                }
-            }
-        }
-    }
-
     if let SymKind::Module(mdata) = &mut ctx.syms[unnamed].detail {
         mdata.read_modules = read_modules;
         mdata.visible_packages = visible_packages;
     }
 }
 
-/// Enter or look up a class symbol referenced by a `uses` / `provides` directive.
+/// Enter or look up a class symbol referenced by a `uses` / `provides` directive,
+/// routing packages exported by readable modules to their true exporting module.
 fn enter_module_class_ref(ctx: &mut CompilerContext<'_>, msym: SymId, fullname: NameId) -> SymId {
-    if let Some(&existing) = ctx.symtab.classes.get(&(msym, fullname)) {
+    let pkg_name = ctx.names.package_part(fullname);
+    let owner_mod = match &ctx.syms[msym].detail {
+        SymKind::Module(m) => m.visible_packages.get(&pkg_name).and_then(|&psym| {
+            match &ctx.syms[psym].detail {
+                SymKind::Package(p) => p.modle,
+                _ => None,
+            }
+        }),
+        _ => None,
+    }
+    .unwrap_or(msym);
+
+    if let Some(&existing) = ctx.symtab.classes.get(&(owner_mod, fullname)) {
         return existing;
     }
     if let Some(&existing) = ctx.symtab.classes.get(&(ctx.symtab.java_base, fullname)) {
         return existing;
     }
     ctx.symtab.enter_class(
-        msym,
+        owner_mod,
         fullname,
         &mut ctx.names,
         &mut ctx.types,

@@ -1631,12 +1631,26 @@ fn attrib_stat_inner(
         }
 
         TreeKind::ClassDecl { .. } => {
-            // Local class declaration: Enter -> complete -> attribClass
+            // Local class declaration: Enter -> fixup outer type -> complete -> attribClass
             if let Some(ty) = enter::class_enter(ctx, tree, Some(env))
                 && let Some(csym) = ctx.types[ty].tsym
             {
+                fixup_local_or_anon_outer_type(ctx, csym, env);
                 ctx.complete(csym);
                 attrib_class(ctx, pos, csym);
+                if ctx.envs[env].info.is_speculative {
+                    let flat = types::flat_name(ctx, csym);
+                    ctx.compiled.remove(&flat);
+                    if let Some(owner) = ctx.syms[csym].owner {
+                        let encl = check::encl_class(ctx, owner).unwrap_or(owner);
+                        let key = (encl, ctx.syms[csym].name);
+                        if let Some(cnt) = ctx.local_class_counts.get_mut(&key)
+                            && *cnt > 1
+                        {
+                            *cnt -= 1;
+                        }
+                    }
+                }
             }
         }
 
@@ -3770,8 +3784,27 @@ fn attrib_new_class(
 
     let is_diamond = deferred_attr::is_diamond(ctx, clazz);
 
-    // 3. Attribute class type (handling qualified `encl.new Inner` member lookup)
-    let mut clazz_ty = if let Some(ety) = encl_ty {
+    let is_enum_const_init = match ctx.trees[ctx.envs[env].tree].kind {
+        TreeKind::VarDecl { mods, init, .. } => {
+            (tree_info::flags(&ctx.trees, mods) & flags::ENUM) != 0 && init == Some(tree)
+        }
+        _ => false,
+    };
+
+    // 3. Attribute class type (handling qualified `encl.new Inner` member lookup,
+    //    and `Attr.attribIdentAsEnumType` for enum constant initializers).
+    let mut clazz_ty = if is_enum_const_init
+        && let TreeKind::ClassDecl {
+            sym: Some(csym), ..
+        } = ctx.trees[ctx.envs[env].encl_class].kind
+    {
+        let cty = ctx.syms[csym].ty;
+        ctx.trees[clazz].ty = Some(cty);
+        if let TreeKind::Ident { ref mut sym, .. } = ctx.trees[clazz].kind {
+            *sym = Some(csym);
+        }
+        cty
+    } else if let Some(ety) = encl_ty {
         attrib_qualified_inner_type(ctx, clazz, ety, env, is_diamond)
     } else {
         attrib_type_inner(ctx, clazz, env, is_diamond)
@@ -3785,21 +3818,14 @@ fn attrib_new_class(
     // JLS §8.9 / `Attr.visitNewClass`: enum types may not be explicitly instantiated.
     if let Some(csym) = ctx.types[clazz_ty].tsym
         && (ctx.syms[csym].flags & flags::ENUM) != 0
+        && !is_enum_const_init
     {
-        let is_enum_const_init = match ctx.trees[ctx.envs[env].tree].kind {
-            TreeKind::VarDecl { mods, init, .. } => {
-                (tree_info::flags(&ctx.trees, mods) & flags::ENUM) != 0 && init == Some(tree)
-            }
-            _ => false,
-        };
-        if !is_enum_const_init {
-            ctx.log.error(
-                pos,
-                "compiler.err.enum.cant.be.instantiated",
-                Vec::new(),
-                "enum classes may not be instantiated".to_owned(),
-            );
-        }
+        ctx.log.error(
+            pos,
+            "compiler.err.enum.cant.be.instantiated",
+            Vec::new(),
+            "enum classes may not be instantiated".to_owned(),
+        );
     }
 
     // Check implicit enclosing instance for unqualified `new Inner(...)` (`Attr.checkNewInnerClass`).
@@ -4019,6 +4045,7 @@ fn attrib_new_class(
         if let Some(anon_ty) = enter::class_enter(ctx, anon_def, Some(nc_env))
             && let Some(anon_sym) = ctx.types[anon_ty].tsym
         {
+            fixup_local_or_anon_outer_type(ctx, anon_sym, env);
             ctx.complete(anon_sym);
             attrib_class(ctx, pos, anon_sym);
             anon_ty
@@ -4030,6 +4057,73 @@ fn attrib_new_class(
     };
 
     final_ty
+}
+
+/// Adjust a local or anonymous class's `outer_field` and `NOOUTERTHIS` flag for static contexts
+/// and early construction contexts (`is_self_call` / `is_ctor_prologue`, JEP 513 / OpenJDK
+/// `Enter.visitClassDef`).
+fn fixup_local_or_anon_outer_type(
+    ctx: &mut CompilerContext<'_>,
+    csym: SymId,
+    env: EnvId,
+) {
+    if (ctx.syms[csym].flags
+        & (flags::STATIC | flags::INTERFACE | flags::ENUM | flags::RECORD))
+        != 0
+    {
+        return;
+    }
+    let mut cur_env = Some(env);
+    let mut static_only = false;
+    let mut early_classes: Vec<SymId> = Vec::new();
+    let mut chosen_outer: Option<SymId> = None;
+
+    while let Some(e) = cur_env {
+        if ctx.envs[e].outer.is_none() {
+            break;
+        }
+        if resolve::is_static_env(ctx, e) {
+            static_only = true;
+        }
+        let ec = match ctx.trees[ctx.envs[e].encl_class].kind {
+            TreeKind::ClassDecl { sym: Some(s), .. } => Some(s),
+            _ => None,
+        };
+        if let Some(ec_sym) = ec {
+            if (ctx.envs[e].info.is_self_call || ctx.envs[e].info.is_ctor_prologue)
+                && !early_classes.contains(&ec_sym)
+            {
+                early_classes.push(ec_sym);
+            }
+            if !early_classes.contains(&ec_sym) {
+                if !static_only && !ctx.syms[ec_sym].is_interface() {
+                    chosen_outer = Some(ec_sym);
+                }
+                break;
+            }
+            if ctx.syms[ec_sym].is_static()
+                || (ctx.syms[ec_sym].flags & flags::NOOUTERTHIS) != 0
+                || ctx.syms[ec_sym].is_interface()
+            {
+                static_only = true;
+            }
+        }
+        cur_env = ctx.envs[e].outer;
+    }
+
+    let cty = ctx.syms[csym].ty;
+    if let Some(outer_sym) = chosen_outer {
+        let outer_ty = ctx.syms[outer_sym].ty;
+        if let TypeKind::Class(ct) = &mut ctx.types[cty].kind {
+            ct.outer_field = outer_ty;
+        }
+    } else {
+        ctx.syms[csym].flags |= flags::NOOUTERTHIS;
+        let no_ty = ctx.symtab.no_type;
+        if let TypeKind::Class(ct) = &mut ctx.types[cty].kind {
+            ct.outer_field = no_ty;
+        }
+    }
 }
 
 /// Attribute `clazz` in a qualified inner-class instantiation `encl.new Inner<T>(...)`.

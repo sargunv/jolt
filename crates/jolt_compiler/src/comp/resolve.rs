@@ -2812,8 +2812,34 @@ fn is_more_specific_functional_arg(
         return false;
     }
 
-    let p1 = types::param_types(ctx, d1);
-    let p2 = types::param_types(ctx, d2);
+    let (tvars1, m1_ty) = match ctx.types[d1].kind.clone() {
+        TypeKind::ForAll { tvars, qtype } => (tvars, qtype),
+        _ => (Vec::new(), d1),
+    };
+    let (tvars2, m2_ty) = match ctx.types[d2].kind.clone() {
+        TypeKind::ForAll { tvars, qtype } => (tvars, qtype),
+        _ => (Vec::new(), d2),
+    };
+    if tvars1.len() != tvars2.len() {
+        return false;
+    }
+    let m2_adapted = if !tvars1.is_empty() {
+        // JLS §15.12.2.5: adapt d2's type parameters to d1's and verify identical bounds.
+        for (&tv1, &tv2) in tvars1.iter().zip(tvars2.iter()) {
+            let b1 = types::upper_bound(ctx, tv1);
+            let b2 = types::subst(ctx, types::upper_bound(ctx, tv2), &tvars2, &tvars1);
+            let b2_u = inf_ctx.as_undet_var(ctx, b2);
+            if !types::is_same_type(ctx, b1, b2_u) {
+                return false;
+            }
+        }
+        types::subst(ctx, m2_ty, &tvars2, &tvars1)
+    } else {
+        m2_ty
+    };
+
+    let p1 = types::param_types(ctx, m1_ty);
+    let p2 = types::param_types(ctx, m2_adapted);
     if p1.len() != p2.len() {
         return false;
     }
@@ -2825,8 +2851,8 @@ fn is_more_specific_functional_arg(
         }
     }
 
-    let r1 = types::return_type(ctx, d1);
-    let r2 = types::return_type(ctx, d2);
+    let r1 = types::return_type(ctx, m1_ty);
+    let r2 = types::return_type(ctx, m2_adapted);
 
     // Value-returning beats void-returning
     if ctx.types[r2].tag == TypeTag::Void {

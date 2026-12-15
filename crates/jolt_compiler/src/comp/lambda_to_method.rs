@@ -51,6 +51,15 @@ pub(crate) fn translate_toplevel_class(
     tree: TreeId,
     _env: EnvId,
 ) -> TreeId {
+    // Local/anonymous classes are translated as part of their enclosing top-level class;
+    // avoid prematurely desugaring them if `desugar_env` visited a local class dependency early.
+    if let TreeKind::ClassDecl { sym: Some(csym), .. } = ctx.trees[tree].kind
+        && ctx.syms[csym]
+            .owner
+            .is_some_and(|o| matches!(ctx.syms[o].kind, Kind::Mth | Kind::Var))
+    {
+        return tree;
+    }
     let mut l2m = LambdaToMethod::new();
     l2m.translate(ctx, tree)
 }
@@ -667,17 +676,26 @@ impl LambdaToMethod {
             }
             TreeKind::ClassDecl { defs, sym, .. } => {
                 if let Some(csym) = sym {
-                    // A non-static local/anonymous class directly inside a lambda in an instance
-                    // context has an enclosing instance (`this$0`) of `current_class`, so the
-                    // lambda must capture `this`.
+                    // A non-static local/anonymous class directly inside a lambda captures the
+                    // enclosing instance indicated by its `outer_field` (`current_class` -> `own_this`,
+                    // outer enclosing class in early construction context -> `encl_this`).
                     if !encl_is_static
                         && seen_classes.is_empty()
-                        && (ctx.syms[csym].flags & flags::STATIC) == 0
+                        && (ctx.syms[csym].flags & (flags::STATIC | flags::NOOUTERTHIS)) == 0
                         && !ctx.syms[csym].is_interface()
                         && !ctx.syms[csym].is_enum()
                         && !ctx.syms[csym].is_record()
                     {
-                        captures_this.own_this = true;
+                        let outer_ty = types::enclosing_type(ctx, ctx.syms[csym].ty);
+                        if ctx.types[outer_ty].tag == TypeTag::Class
+                            && let Some(outer_sym) = ctx.types[outer_ty].tsym
+                        {
+                            if outer_sym == current_class {
+                                captures_this.own_this = true;
+                            } else if Self::is_enclosing_class(ctx, current_class, outer_sym) {
+                                captures_this.encl_this = true;
+                            }
+                        }
                     }
                     seen_classes.insert(csym);
                 }
@@ -1079,13 +1097,21 @@ impl LambdaToMethod {
                 } else if let Some(ctor) = constructor
                     && let Some(owner) = ctx.syms[ctor].owner
                     && (ctx.syms[owner].flags & flags::STATIC) == 0
-                    && let Some(owner_encl) = ctx.syms[owner].owner
-                    && ctx.syms[owner_encl].kind == Kind::Typ
                 {
-                    if owner_encl == current_class {
-                        captures_this.own_this = true;
-                    } else if Self::is_enclosing_class(ctx, current_class, owner_encl) {
-                        captures_this.encl_this = true;
+                    let outer_ty = types::enclosing_type(ctx, ctx.syms[owner].ty);
+                    let owner_encl = if ctx.types[outer_ty].tag == TypeTag::Class {
+                        ctx.types[outer_ty].tsym
+                    } else {
+                        ctx.syms[owner]
+                            .owner
+                            .filter(|&o| ctx.syms[o].kind == Kind::Typ)
+                    };
+                    if let Some(owner_encl) = owner_encl {
+                        if owner_encl == current_class {
+                            captures_this.own_this = true;
+                        } else if Self::is_enclosing_class(ctx, current_class, owner_encl) {
+                            captures_this.encl_this = true;
+                        }
                     }
                 }
                 for a in args {
@@ -1114,28 +1140,46 @@ impl LambdaToMethod {
                         seen_captured,
                     );
                 }
-                // Transitively capture free variables of a local class instantiated inside this
-                // lambda (matching `Lower` running before `LambdaToMethod` in javac).
+                // Transitively capture free variables of a local class (or superclass of an
+                // anonymous class) instantiated inside this lambda (matching `Lower` running
+                // before `LambdaToMethod` in javac).
                 if let Some(ctor) = constructor
                     && let Some(owner) = ctx.syms[ctor].owner
-                    && !seen_classes.contains(&owner)
-                    && let Some(&local_cdef) = captures_this.local_class_defs.get(&owner)
-                    && let TreeKind::ClassDecl { ref defs, .. } = ctx.trees[local_cdef].kind
                 {
-                    let local_defs = defs.clone();
-                    seen_classes.insert(owner);
-                    for ld in local_defs {
-                        Self::scan_captures(
-                            ctx,
-                            ld,
-                            current_class,
-                            encl_is_static,
-                            declared,
-                            seen_classes,
-                            captures_this,
-                            captured_locals,
-                            seen_captured,
-                        );
+                    let mut cur_opt = Some(owner);
+                    for _ in 0..16 {
+                        let Some(cur) = cur_opt else { break };
+                        if !seen_classes.contains(&cur)
+                            && let Some(&local_cdef) = captures_this.local_class_defs.get(&cur)
+                            && let TreeKind::ClassDecl { ref defs, .. } = ctx.trees[local_cdef].kind
+                        {
+                            let local_defs = defs.clone();
+                            seen_classes.insert(cur);
+                            for ld in local_defs {
+                                Self::scan_captures(
+                                    ctx,
+                                    ld,
+                                    current_class,
+                                    encl_is_static,
+                                    declared,
+                                    seen_classes,
+                                    captures_this,
+                                    captured_locals,
+                                    seen_captured,
+                                );
+                            }
+                        }
+                        let sup_opt = match &ctx.types[ctx.syms[cur].ty].kind {
+                            TypeKind::Class(ct) => ct.supertype_field,
+                            _ => None,
+                        };
+                        if let Some(sup) = sup_opt
+                            && ctx.types[sup].tag == TypeTag::Class
+                        {
+                            cur_opt = ctx.types[sup].tsym;
+                        } else {
+                            break;
+                        }
                     }
                 }
             }
