@@ -588,6 +588,17 @@ pub(crate) fn attrib_class(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId)
     };
     let prev_source = ctx.log.use_source(src_idx);
 
+    // Synthetic `module-info` and `package-info` class symbols carry only module directives /
+    // declaration annotations (already attributed by `Modules` and `Annotate`); skip class
+    // hierarchy / member attribution.
+    if (ctx.syms[csym].flags & flags::MODULE) != 0
+        || (ctx.syms[csym].name == ctx.names.package_info
+            && (ctx.syms[csym].flags & flags::SYNTHETIC) != 0)
+    {
+        ctx.log.use_source(prev_source);
+        return;
+    }
+
     // 1. Attribute superclass & superinterfaces first (matching javac `Attr.attribClass`)
     let ctype = ctx.syms[csym].ty;
     let st = types::supertype(ctx, ctype);
@@ -2034,8 +2045,10 @@ fn attrib_stat_inner(
         }
 
         TreeKind::Throw { expr } => {
+            // JLS §14.18: `throw` is neither an assignment nor an invocation context, so `expr`
+            // is attributed as a standalone expression (`pt = no_type`) before checking `Throwable`.
             let throwable = ctx.symtab.throwable_type;
-            let ty = attrib_expr_inner(ctx, expr, env, throwable, state);
+            let ty = attrib_expr_inner(ctx, expr, env, ctx.symtab.no_type, state);
             check_assignable(ctx, ctx.trees[expr].pos, ty, throwable, env);
         }
 
@@ -3840,15 +3853,86 @@ fn attrib_new_class(
             .is_some_and(|s| ctx.syms[s].is_interface());
     let res = if is_anon_intf {
         // Anonymous class implementing an interface calls `Object()` constructor; if diamond `<>`
-        // (e.g. `new Supplier<>() { ... }`), infer interface type arguments from target `pt`.
+        // (e.g. `new Supplier<>() { ... }` or `new BeanObjectProvider<>() { ... }` assigned to
+        // superinterface `ObjectProvider<T>`), infer interface type arguments from target `pt`.
         if is_diamond
             && let Some(tpt) = target_pt
             && let Some(intf_sym) = ctx.types[clazz_ty].tsym
-            && let Some(sup) = types::as_super(ctx, tpt, intf_sym)
-            && !types::is_raw(ctx, sup)
         {
-            clazz_ty = sup;
-            ctx.trees[clazz].ty = Some(clazz_ty);
+            if let Some(sup) = types::as_super(ctx, tpt, intf_sym)
+                && !types::is_raw(ctx, sup)
+            {
+                clazz_ty = sup;
+                ctx.trees[clazz].ty = Some(clazz_ty);
+            } else {
+                ctx.complete(intf_sym);
+                let decl_ty = ctx.syms[intf_sym].ty;
+                let intf_tvars = types::type_args(ctx, decl_ty);
+                if !intf_tvars.is_empty() {
+                    let fresh_tvars: Vec<TypeId> = intf_tvars
+                        .iter()
+                        .map(|&tv| {
+                            let name = ctx.types[tv]
+                                .tsym
+                                .map_or(ctx.names.empty, |s| ctx.syms[s].name);
+                            let tsym = ctx.syms.alloc(SymData {
+                                kind: Kind::Typ,
+                                flags: 0,
+                                name,
+                                owner: Some(intf_sym),
+                                ty: ctx.symtab.no_type,
+                                erasure_field: None,
+                                completer: Completer::None,
+                                metadata: Default::default(),
+                                detail: SymKind::TypeVariable,
+                            });
+                            let ftv = ctx.types.alloc(crate::code::TypeData {
+                                tag: TypeTag::TypeVar,
+                                tsym: Some(tsym),
+                                metadata: Default::default(),
+                                kind: TypeKind::TypeVar {
+                                    bound: Some(ctx.symtab.object_type),
+                                    lower: ctx.symtab.bot_type,
+                                },
+                            });
+                            ctx.syms[tsym].ty = ftv;
+                            ftv
+                        })
+                        .collect();
+                    for (&old_tv, &new_tv) in intf_tvars.iter().zip(fresh_tvars.iter()) {
+                        let ub = types::upper_bound(ctx, old_tv);
+                        let new_ub = types::subst(ctx, ub, &intf_tvars, &fresh_tvars);
+                        if let TypeKind::TypeVar { ref mut bound, .. } = ctx.types[new_tv].kind {
+                            *bound = Some(new_ub);
+                        }
+                    }
+                    let fresh_decl_ty = types::subst(ctx, decl_ty, &intf_tvars, &fresh_tvars);
+                    let synth_base = ctx.types.alloc_method(
+                        Vec::new(),
+                        fresh_decl_ty,
+                        Vec::new(),
+                        ctx.symtab.method_class,
+                    );
+                    let synth_forall = ctx.types.alloc_forall(fresh_tvars, synth_base);
+                    if let Ok((inst_mt, _)) = infer::instantiate_method(
+                        ctx,
+                        synth_forall,
+                        &[],
+                        &[],
+                        Some(tpt),
+                        false,
+                        false,
+                        None,
+                        None,
+                    ) {
+                        let inferred = types::return_type(ctx, inst_mt);
+                        if !types::is_erroneous(ctx, inferred) {
+                            clazz_ty = inferred;
+                            ctx.trees[clazz].ty = Some(clazz_ty);
+                        }
+                    }
+                }
+            }
         }
         resolve::resolve_constructor_full(
             ctx,

@@ -297,6 +297,7 @@ fn visit_top_level(ctx: &mut CompilerContext<'_>, unit_tree: TreeId) {
         let _ = class_enter_list(ctx, &defs, Some(top_env));
     } else {
         let mut add_pkg_env = false;
+        let mut pkg_annotations: Vec<TreeId> = Vec::new();
         let pkg_sym = if let Some(pd) = pkg_decl {
             let (pid, annotations) = match &ctx.trees[pd].kind {
                 TreeKind::PackageDecl {
@@ -321,6 +322,7 @@ fn visit_top_level(ctx: &mut CompilerContext<'_>, unit_tree: TreeId) {
             if !annotations.is_empty() {
                 if is_pkg_info {
                     add_pkg_env = true;
+                    pkg_annotations = annotations;
                 } else {
                     let apos = ctx.trees[annotations[0]].pos;
                     ctx.log.error(
@@ -347,12 +349,6 @@ fn visit_top_level(ctx: &mut CompilerContext<'_>, unit_tree: TreeId) {
         let mut package_env: Option<EnvId> = None;
 
         if is_pkg_info {
-            let penv_tree = pkg_decl.unwrap_or(unit_tree);
-            let penv_info = ctx.envs[top_env].info.clone();
-            let penv = ctx.envs.dup(top_env, penv_tree, penv_info);
-            ctx.type_envs.insert(pkg_sym, penv);
-            package_env = Some(penv);
-
             mark_package_exists(ctx, pkg_sym);
 
             // Create synthetic `package-info` ClassSymbol (`Enter.visitTopLevel`).
@@ -367,13 +363,14 @@ fn visit_top_level(ctx: &mut CompilerContext<'_>, unit_tree: TreeId) {
                 ctx.names.append_sep(pkg_full, '.', pi_name)
             };
             let sourcefile = source_file_name(ctx, src_idx);
+            let pi_flags = flags::ABSTRACT
+                | flags::INTERFACE
+                | flags::SYNTHETIC
+                | flags::FROM_SOURCE
+                | flags::SOURCE_SEEN;
             let pi_sym = ctx.syms.alloc(SymData {
                 kind: Kind::Typ,
-                flags: flags::ABSTRACT
-                    | flags::INTERFACE
-                    | flags::SYNTHETIC
-                    | flags::FROM_SOURCE
-                    | flags::SOURCE_SEEN,
+                flags: pi_flags,
                 name: pi_name,
                 owner: Some(pkg_sym),
                 ty: ctx.symtab.no_type,
@@ -398,6 +395,10 @@ fn visit_top_level(ctx: &mut CompilerContext<'_>, unit_tree: TreeId) {
             let pi_ty = ctx
                 .types
                 .alloc_class(ctx.symtab.no_type, Vec::new(), pi_sym);
+            if let TypeKind::Class(ref mut ct) = ctx.types[pi_ty].kind {
+                ct.supertype_field = Some(ctx.symtab.object_type);
+                ct.interfaces_field = Some(Vec::new());
+            }
             ctx.syms[pi_sym].ty = pi_ty;
             let pi_scope = ctx.scopes.create_writeable(pi_sym, None);
             if let SymKind::Class(c) = &mut ctx.syms[pi_sym].detail {
@@ -407,6 +408,42 @@ fn visit_top_level(ctx: &mut CompilerContext<'_>, unit_tree: TreeId) {
                 p.package_info = Some(pi_sym);
             }
             ctx.symtab.classes.insert((modle, pi_flat), pi_sym);
+
+            // Build synthetic `ClassDecl` for `package-info` so `JavaCompiler` BY_TODO
+            // emits `package-info.class` when the package declaration is annotated.
+            let pi_pos = pkg_decl.map_or(ctx.trees[unit_tree].pos, |pd| ctx.trees[pd].pos);
+            ctx.make.at(pi_pos);
+            let pi_mods = ctx.make.modifiers(
+                &mut ctx.trees,
+                flags::ABSTRACT | flags::INTERFACE | flags::SYNTHETIC,
+                pkg_annotations.clone(),
+            );
+            let pi_decl = ctx.make.make(
+                &mut ctx.trees,
+                TreeKind::ClassDecl {
+                    mods: pi_mods,
+                    name: pi_name,
+                    typarams: Vec::new(),
+                    extending: None,
+                    implementing: Vec::new(),
+                    permitting: Vec::new(),
+                    defs: Vec::new(),
+                    sym: Some(pi_sym),
+                },
+            );
+            ctx.trees[pi_decl].ty = Some(pi_ty);
+
+            let penv_info = ctx.envs[top_env].info.clone();
+            let penv = ctx.envs.dup(top_env, pi_decl, penv_info);
+            ctx.envs[penv].encl_class = pi_decl;
+            ctx.type_envs.insert(pkg_sym, penv);
+            ctx.type_envs.insert(pi_sym, penv);
+            ctx.class_defs.insert(pi_sym, pi_decl);
+            package_env = Some(penv);
+
+            if !pkg_annotations.is_empty() {
+                annotate::annotate_later(ctx, &pkg_annotations, penv, pkg_sym);
+            }
         }
 
         let _ = class_enter_list(ctx, &defs, Some(top_env));
@@ -722,11 +759,57 @@ fn visit_type_parameter(ctx: &mut CompilerContext<'_>, tree: TreeId, env: EnvId)
 
 fn visit_module_def(ctx: &mut CompilerContext<'_>, tree: TreeId, env: EnvId) {
     let menv = module_env(ctx, tree, env);
-    if let TreeKind::ModuleDecl {
-        sym: Some(msym), ..
+    let TreeKind::ModuleDecl {
+        mods,
+        sym: Some(msym),
+        ..
     } = ctx.trees[tree].kind
-    {
-        ctx.type_envs.insert(msym, menv);
+    else {
+        return;
+    };
+    ctx.type_envs.insert(msym, menv);
+
+    let annotations = match &ctx.trees[mods].kind {
+        TreeKind::Modifiers { annotations, .. } => annotations.clone(),
+        _ => Vec::new(),
+    };
+    if !annotations.is_empty() {
+        annotate::annotate_later(ctx, &annotations, menv, msym);
+    }
+
+    let mi_sym = match &ctx.syms[msym].detail {
+        SymKind::Module(m) => m.module_info,
+        _ => None,
+    };
+    if let Some(mi_sym) = mi_sym {
+        let mi_name = ctx.names.module_info;
+        let mi_ty = ctx.syms[mi_sym].ty;
+        ctx.make.at(ctx.trees[tree].pos);
+        let mi_mods = ctx
+            .make
+            .modifiers(&mut ctx.trees, flags::MODULE, annotations);
+        let mi_decl = ctx.make.make(
+            &mut ctx.trees,
+            TreeKind::ClassDecl {
+                mods: mi_mods,
+                name: mi_name,
+                typarams: Vec::new(),
+                extending: None,
+                implementing: Vec::new(),
+                permitting: Vec::new(),
+                defs: Vec::new(),
+                sym: Some(mi_sym),
+            },
+        );
+        ctx.trees[mi_decl].ty = Some(mi_ty);
+        let mi_env = ctx
+            .envs
+            .dup(menv, mi_decl, ctx.envs[menv].info.clone());
+        ctx.envs[mi_env].encl_class = mi_decl;
+        ctx.type_envs.insert(mi_sym, mi_env);
+        ctx.class_defs.insert(mi_sym, mi_decl);
+        ctx.todo.append(mi_env);
+    } else {
         ctx.todo.append(menv);
     }
 }

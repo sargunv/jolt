@@ -72,10 +72,14 @@ struct AnnotateState {
     normal_queue: VecDeque<AnnotateTask>,
     /// Validation queue run after all annotations and defaults are attributed.
     validate_queue: VecDeque<ValidateTask>,
+    /// Deduplication set for `(sym, annotations)` pairs so identical declaration
+    /// annotation lists queued by both `enter` and `type_enter` (e.g. `package-info`
+    /// and `module-info`) are only attributed once.
+    queued_decls: hashbrown::HashSet<(SymId, Vec<TreeId>)>,
 }
 
 impl AnnotateState {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             enter_count: 0,
             flushing: false,
@@ -83,12 +87,13 @@ impl AnnotateState {
             default_queue: VecDeque::new(),
             normal_queue: VecDeque::new(),
             validate_queue: VecDeque::new(),
+            queued_decls: hashbrown::HashSet::new(),
         }
     }
 }
 
 thread_local! {
-    static STATE: RefCell<AnnotateState> = const { RefCell::new(AnnotateState::new()) };
+    static STATE: RefCell<AnnotateState> = RefCell::new(AnnotateState::new());
     static SIG_ORGANIZED_CLASSES: RefCell<hashbrown::HashSet<SymId>> =
         RefCell::new(hashbrown::HashSet::new());
 }
@@ -103,6 +108,7 @@ pub(crate) fn reset() {
         st.default_queue.clear();
         st.normal_queue.clear();
         st.validate_queue.clear();
+        st.queued_decls.clear();
     });
     SIG_ORGANIZED_CLASSES.with(|s| s.borrow_mut().clear());
     PREPROCESSED_TYPE_TREES.with(|s| s.borrow_mut().clear());
@@ -139,13 +145,17 @@ pub(crate) fn annotate_later(
         return;
     }
     let is_ann_type = (ctx.syms[sym].flags & flags::ANNOTATION) != 0;
-    let task = AnnotateTask::DeclAnnotations {
-        annotations: annotations.to_vec(),
-        env,
-        sym,
-    };
+    let anns_vec = annotations.to_vec();
     STATE.with(|s| {
         let mut st = s.borrow_mut();
+        if !st.queued_decls.insert((sym, anns_vec.clone())) {
+            return;
+        }
+        let task = AnnotateTask::DeclAnnotations {
+            annotations: anns_vec,
+            env,
+            sym,
+        };
         if is_ann_type {
             st.meta_queue.push_back(task);
         } else {
@@ -229,6 +239,12 @@ pub(crate) fn flush(ctx: &mut CompilerContext<'_>) {
             continue;
         }
 
+        // Organize signature type annotations (matching javac `typesQ`/`afterTypesQ`)
+        // before running `validate_queue` (`Annotate.flush`, lines 194-205), so
+        // `separate_annotations_kinds` moves `TYPE_USE` annotations off declaration
+        // metadata before `Check.validateAnnotation` trims generated record members.
+        organize_pending_sig_classes(ctx);
+
         let next_val = STATE.with(|s| s.borrow_mut().validate_queue.pop_front());
         let Some(vtask) = next_val else {
             break;
@@ -264,9 +280,18 @@ pub(crate) fn flush(ctx: &mut CompilerContext<'_>) {
         }
     }
 
-    // Organize and validate signature type annotations on all completed entered classes
-    // during `Annotate.flush` (before `BY_TODO` code generation runs), matching javac
-    // `TypeAnnotations.organizeTypeAnnotationsSignatures`.
+    // Flush deferred lint warnings (e.g. `strictfp`) now that all `@SuppressWarnings`
+    // annotations on declarations have been attributed.
+    check::flush_deferred_lint(ctx);
+
+    STATE.with(|s| {
+        s.borrow_mut().flushing = false;
+    });
+}
+
+/// Organize and validate signature type annotations on all completed entered classes
+/// (`TypeAnnotations.organizeTypeAnnotationsSignatures`).
+fn organize_pending_sig_classes(ctx: &mut CompilerContext<'_>) {
     let mut sig_classes: Vec<(usize, Pos, TreeId, EnvId, SymId)> = Vec::new();
     for (&csym, &cenv) in &ctx.type_envs {
         if csym == ctx.symtab.predef_class
@@ -305,14 +330,6 @@ pub(crate) fn flush(ctx: &mut CompilerContext<'_>) {
         org.scan_class_root(cdef);
         ctx.log.use_source(prev);
     }
-
-    // Flush deferred lint warnings (e.g. `strictfp`) now that all `@SuppressWarnings`
-    // annotations on declarations have been attributed.
-    check::flush_deferred_lint(ctx);
-
-    STATE.with(|s| {
-        s.borrow_mut().flushing = false;
-    });
 }
 
 fn env_source_index(ctx: &CompilerContext<'_>, env: EnvId) -> Option<usize> {
@@ -371,6 +388,38 @@ fn enter_annotations_inner(
     let final_compounds = group_and_process_annotations(ctx, attributed, env, Some(sym), false, false);
 
     ctx.syms[sym].metadata.attributes.extend(final_compounds);
+
+    // Keep synthetic `package-info` / `module-info` class symbols synchronized with their
+    // owning `PackageSymbol` / `ModuleSymbol` (`Lower.visitPackageDef` / `visitModuleDef`,
+    // `c.setAttributes(tree.packge)` / `c.setAttributes(msym)`), without copying `DEPRECATED`
+    // flags onto the synthetic class symbol.
+    match &ctx.syms[sym].detail {
+        SymKind::Package(p) => {
+            if let Some(pi_sym) = p.package_info {
+                let attrs = ctx.syms[sym].metadata.attributes.clone();
+                ctx.syms[pi_sym].metadata.attributes = attrs;
+            }
+        }
+        SymKind::Module(m) => {
+            if let Some(mi_sym) = m.module_info {
+                let attrs = ctx.syms[sym].metadata.attributes.clone();
+                ctx.syms[mi_sym].metadata.attributes = attrs;
+            }
+        }
+        SymKind::Class(_) => {
+            let sname = ctx.syms[sym].name;
+            let sflags = ctx.syms[sym].flags;
+            if let Some(owner) = ctx.syms[sym].owner
+                && ((sname == ctx.names.package_info && ctx.syms[owner].kind == Kind::Pck)
+                    || ((sname == ctx.names.module_info || (sflags & flags::MODULE) != 0)
+                        && ctx.syms[owner].kind == Kind::Mdl))
+            {
+                let attrs = ctx.syms[sym].metadata.attributes.clone();
+                ctx.syms[owner].metadata.attributes = attrs;
+            }
+        }
+        _ => {}
+    }
 
     // If `sym` is an annotation interface, ensure `annotation_type_metadata` is populated.
     if (ctx.syms[sym].flags & flags::ANNOTATION) != 0 {
@@ -845,7 +894,16 @@ fn apply_special_annotation_effects(
                 .owner
                 .is_some_and(|o| ctx.syms[o].kind == Kind::Mth);
         if !is_local_or_param {
-            ctx.syms[sym].flags |= flags::DEPRECATED | flags::DEPRECATED_ANNOTATION;
+            let target_sym = if ctx.syms[sym].kind == Kind::Typ
+                && (ctx.syms[sym].name == ctx.names.package_info
+                    || ctx.syms[sym].name == ctx.names.module_info
+                    || (ctx.syms[sym].flags & flags::MODULE) != 0)
+            {
+                ctx.syms[sym].owner.unwrap_or(sym)
+            } else {
+                sym
+            };
+            ctx.syms[target_sym].flags |= flags::DEPRECATED | flags::DEPRECATED_ANNOTATION;
             for &(msym, ref val) in &compound.values {
                 if ctx.syms[msym].name == ctx.names.for_removal
                     && let Attribute::Constant {
@@ -854,7 +912,7 @@ fn apply_special_annotation_effects(
                     } = val
                     && *v != 0
                 {
-                    ctx.syms[sym].flags |= flags::DEPRECATED_REMOVAL;
+                    ctx.syms[target_sym].flags |= flags::DEPRECATED_REMOVAL;
                 }
             }
         }
@@ -1580,16 +1638,22 @@ fn annotation_target_kind(
 
     let skind = ctx.syms[sym].kind;
     let sflags = ctx.syms[sym].flags;
+    let sname = ctx.syms[sym].name;
     let sty = ctx.syms[sym].ty;
     let sowner_kind = ctx.syms[sym]
         .owner
         .map_or(Kind::Nil, |o| ctx.syms[o].kind);
-    let is_ctor = skind == Kind::Mth && ctx.syms[sym].name == ctx.names.init;
+    let is_ctor = skind == Kind::Mth && sname == ctx.names.init;
+    let is_pkg_info = skind == Kind::Pck || (skind == Kind::Typ && sname == ctx.names.package_info);
+    let is_mod_info = skind == Kind::Mdl
+        || (skind == Kind::Typ
+            && (sname == ctx.names.module_info || (sflags & flags::MODULE) != 0));
+    let is_normal_type = skind == Kind::Typ && !is_pkg_info && !is_mod_info;
 
     let mut acc = AnnotationTargetKind::None;
     for t in targets {
         let piece = if t == ctx.names.elem_type {
-            if skind == Kind::Typ {
+            if is_normal_type {
                 AnnotationTargetKind::Declaration
             } else {
                 AnnotationTargetKind::None
@@ -1625,13 +1689,13 @@ fn annotation_target_kind(
                 AnnotationTargetKind::None
             }
         } else if t == ctx.names.elem_annotation_type {
-            if skind == Kind::Typ && (sflags & flags::ANNOTATION) != 0 {
+            if is_normal_type && (sflags & flags::ANNOTATION) != 0 {
                 AnnotationTargetKind::Declaration
             } else {
                 AnnotationTargetKind::None
             }
         } else if t == ctx.names.elem_package {
-            if skind == Kind::Pck {
+            if is_pkg_info {
                 AnnotationTargetKind::Declaration
             } else {
                 AnnotationTargetKind::None
@@ -1640,7 +1704,7 @@ fn annotation_target_kind(
             let ret_non_void = skind == Kind::Mth
                 && !is_ctor
                 && ctx.types[types::return_type(ctx, sty)].tag != TypeTag::Void;
-            if skind == Kind::Typ || skind == Kind::Var || ret_non_void || is_ctor {
+            if is_normal_type || skind == Kind::Var || ret_non_void || is_ctor {
                 AnnotationTargetKind::Type
             } else {
                 AnnotationTargetKind::None
@@ -1648,7 +1712,7 @@ fn annotation_target_kind(
         } else if t == ctx.names.elem_type_parameter {
             AnnotationTargetKind::None
         } else if t == ctx.names.elem_module {
-            if skind == Kind::Mdl {
+            if is_mod_info {
                 AnnotationTargetKind::Declaration
             } else {
                 AnnotationTargetKind::None
@@ -1854,6 +1918,7 @@ impl TypeAnnotationOrganizer<'_, '_> {
                     self.scan(def);
                 }
             }
+            self.propagate_record_component_type_annotations();
         } else {
             // Pre-validate anonymous class supertype annotations inside field initializers
             // at the start of body organization (during `BY_TODO` attribution of this class,
@@ -1873,6 +1938,71 @@ impl TypeAnnotationOrganizer<'_, '_> {
             }
         }
         self.frames.pop();
+    }
+
+    /// Propagate record component type annotations to compiler-generated record accessors
+    /// (`METHOD_RETURN`) and canonical constructor parameters (`METHOD_FORMAL_PARAMETER`).
+    fn propagate_record_component_type_annotations(&mut self) {
+        if (self.ctx.syms[self.class_sym].flags & flags::RECORD) == 0 {
+            return;
+        }
+        let (record_components, members_scope) = match &self.ctx.syms[self.class_sym].detail {
+            SymKind::Class(cd) => (cd.record_components.clone(), cd.members_field),
+            _ => return,
+        };
+        if record_components.is_empty() {
+            return;
+        }
+        let gen_ctor = members_scope.and_then(|scope| {
+            let init_name = self.ctx.names.init;
+            self.ctx
+                .scopes
+                .get_symbols_by_name(scope, init_name)
+                .into_iter()
+                .find(|&s| {
+                    (self.ctx.syms[s].flags & (flags::GENERATEDCONSTR | flags::RECORD))
+                        == (flags::GENERATEDCONSTR | flags::RECORD)
+                })
+        });
+        for (rc_idx, rc_sym) in record_components.into_iter().enumerate() {
+            let tas = self.ctx.syms[rc_sym].metadata.type_attributes.clone();
+            if tas.is_empty() {
+                continue;
+            }
+            if let SymKind::Var(ref vd) = self.ctx.syms[rc_sym].detail
+                && let Some(acc_sym) = vd.accessor
+                && (self.ctx.syms[acc_sym].flags & flags::GENERATED_MEMBER) != 0
+            {
+                for tc in &tas {
+                    let mut acc_tc = tc.clone();
+                    acc_tc.position.target_type = TargetType::MethodReturn;
+                    append_unique_type_attribute(self.ctx, acc_sym, acc_tc);
+                }
+            }
+            if let Some(ctor_sym) = gen_ctor {
+                for tc in &tas {
+                    let mut p_tc = tc.clone();
+                    p_tc.position.target_type = TargetType::MethodFormalParameter;
+                    p_tc.position.parameter_index = rc_idx as i32;
+                    let dup = self.ctx.syms[ctor_sym]
+                        .metadata
+                        .type_attributes
+                        .iter()
+                        .any(|existing| {
+                            existing.compound.ty == p_tc.compound.ty
+                                && existing.position.target_type == p_tc.position.target_type
+                                && existing.position.location == p_tc.position.location
+                                && existing.position.type_index == p_tc.position.type_index
+                                && existing.position.parameter_index
+                                    == p_tc.position.parameter_index
+                                && existing.position.bound_index == p_tc.position.bound_index
+                        });
+                    if !dup {
+                        self.ctx.syms[ctor_sym].metadata.type_attributes.push(p_tc);
+                    }
+                }
+            }
+        }
     }
 
     fn prevalidate_anon_extends(&mut self, expr: TreeId) {

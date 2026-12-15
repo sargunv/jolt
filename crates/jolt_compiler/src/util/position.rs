@@ -85,10 +85,18 @@ impl LineMap {
         while safe_col > 0 && !line_slice.is_char_boundary(safe_col) {
             safe_col -= 1;
         }
-        let utf16_col: usize = line_slice[..safe_col].chars().map(char::len_utf16).sum();
+        // 1:1 with OpenJDK `Position.LineTabMapImpl.getColumnNumber` (`TabInc = 8`).
+        let mut col: usize = 0;
+        for ch in line_slice[..safe_col].chars() {
+            if ch == '\t' {
+                col = (col / 8 + 1) * 8;
+            } else {
+                col += ch.len_utf16();
+            }
+        }
         (
             line,
-            u32::try_from(utf16_col + 1).unwrap_or(u32::MAX),
+            u32::try_from(col + 1).unwrap_or(u32::MAX),
             safe_col,
             line_slice,
         )

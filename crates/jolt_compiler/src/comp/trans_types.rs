@@ -1220,23 +1220,28 @@ impl TransTypes {
                 falsepart,
                 ..
             } => {
-                let cond_is_const = ctx.trees[cond]
+                let branch_erased = ctx.trees[tree]
                     .ty
-                    .is_some_and(|t| ctx.types[t].metadata.const_value.is_some());
+                    .map(|t| {
+                        let e = types::erasure(ctx, t);
+                        base_type(ctx, e)
+                    })
+                    .unwrap_or(ctx.symtab.object_type);
+                let new_cond = self.translate(ctx, cond, Some(ctx.symtab.boolean_type));
+                let new_true = self.translate(ctx, truepart, Some(branch_erased));
+                let new_false = self.translate(ctx, falsepart, Some(branch_erased));
+                let all_const = [new_cond, new_true, new_false].iter().all(|&sub| {
+                    ctx.trees[sub]
+                        .ty
+                        .is_some_and(|t| ctx.types[t].metadata.const_value.is_some())
+                });
                 let cond_erased = ctx.trees[tree]
                     .ty
                     .map(|t| {
                         let e = types::erasure(ctx, t);
-                        if cond_is_const {
-                            e
-                        } else {
-                            base_type(ctx, e)
-                        }
+                        if all_const { e } else { base_type(ctx, e) }
                     })
                     .unwrap_or(ctx.symtab.object_type);
-                let new_cond = self.translate(ctx, cond, Some(ctx.symtab.boolean_type));
-                let new_true = self.translate(ctx, truepart, Some(cond_erased));
-                let new_false = self.translate(ctx, falsepart, Some(cond_erased));
                 if let TreeKind::Conditional {
                     cond: ref mut c,
                     truepart: ref mut tp,
@@ -1336,12 +1341,31 @@ impl TransTypes {
             } => {
                 let new_meth = self.translate(ctx, meth, None);
                 let meth_sym = tree_info::symbol(&ctx.trees, new_meth);
-                let mt = meth_sym
-                    .map(|s| sym_erasure(ctx, s))
-                    .or_else(|| ctx.trees[new_meth].ty.map(|t| types::erasure(ctx, t)))
-                    .unwrap_or(ctx.symtab.no_type);
-
                 let is_sig_poly = meth_sym.is_some_and(|s| types::is_signature_polymorphic(ctx, s));
+                let mt = if is_sig_poly
+                    && let Some(msym) = meth_sym
+                    && let Some(poly_ty) = ctx.trees[new_meth].ty
+                {
+                    let poly_mt = types::erasure(ctx, poly_ty);
+                    let mut cloned = ctx.syms[msym].clone();
+                    cloned.ty = poly_mt;
+                    cloned.erasure_field = Some(poly_mt);
+                    let poly_sym = ctx.syms.alloc(cloned);
+                    match ctx.trees[new_meth].kind {
+                        TreeKind::Select { ref mut sym, .. }
+                        | TreeKind::Ident { ref mut sym, .. } => {
+                            *sym = Some(poly_sym);
+                        }
+                        _ => {}
+                    }
+                    poly_mt
+                } else {
+                    meth_sym
+                        .map(|s| sym_erasure(ctx, s))
+                        .or_else(|| ctx.trees[new_meth].ty.map(|t| types::erasure(ctx, t)))
+                        .unwrap_or(ctx.symtab.no_type)
+                };
+
                 let mut argtypes = if !is_sig_poly {
                     ctx.trees[new_meth]
                         .ty
@@ -1360,7 +1384,11 @@ impl TransTypes {
                     argtypes = argtypes[2..].to_vec();
                 }
 
-                let new_ve = varargs_element.map(|v| types::erasure(ctx, v));
+                let new_ve = if is_sig_poly {
+                    None
+                } else {
+                    varargs_element.map(|v| types::erasure(ctx, v))
+                };
                 let new_args = self.translate_args(ctx, args, &argtypes, new_ve);
 
                 if let TreeKind::Apply {
@@ -1679,6 +1707,14 @@ impl TransTypes {
                 {
                     *a = new_arg;
                 }
+                if let Some(ty) = ctx.trees[tree].ty
+                    && ctx.types[ty].metadata.const_value.is_some()
+                    && !ctx.trees[new_arg]
+                        .ty
+                        .is_some_and(|t| ctx.types[t].metadata.const_value.is_some())
+                {
+                    ctx.trees[tree].ty = Some(base_type(ctx, ty));
+                }
                 tree
             }
             TreeKind::Binary {
@@ -1697,6 +1733,18 @@ impl TransTypes {
                 {
                     *l = new_lhs;
                     *r = new_rhs;
+                }
+                if let Some(ty) = ctx.trees[tree].ty
+                    && ctx.types[ty].metadata.const_value.is_some()
+                {
+                    let both_const = [new_lhs, new_rhs].iter().all(|&sub| {
+                        ctx.trees[sub]
+                            .ty
+                            .is_some_and(|t| ctx.types[t].metadata.const_value.is_some())
+                    });
+                    if !both_const {
+                        ctx.trees[tree].ty = Some(base_type(ctx, ty));
+                    }
                 }
                 tree
             }
@@ -1734,7 +1782,18 @@ impl TransTypes {
                     *cl = new_clazz;
                     *ex = new_expr;
                 }
-                self.retype(ctx, tree, erased_target, pt)
+                let final_target = if ctx.types[erased_target].metadata.const_value.is_some()
+                    && !ctx.trees[new_expr]
+                        .ty
+                        .is_some_and(|t| ctx.types[t].metadata.const_value.is_some())
+                {
+                    let stripped = base_type(ctx, erased_target);
+                    ctx.trees[tree].ty = Some(stripped);
+                    stripped
+                } else {
+                    erased_target
+                };
+                self.retype(ctx, tree, final_target, pt)
             }
             TreeKind::InstanceOf { expr, pattern } => {
                 let new_pat = self.translate(ctx, pattern, None);

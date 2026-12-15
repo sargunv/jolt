@@ -181,6 +181,35 @@ impl DeferredAttrContext {
         has_target_pt: bool,
         outer_undets: &[TypeId],
     ) -> Result<(), InferenceException> {
+        // JLS §18.2.1.2 / §18.5.1: Extract parameter equality constraints from all explicitly-typed
+        // lambdas up front (before attributing any deferred argument bodies) so e.g.
+        // `Collector.of(LinkedHashMultiset::create, ..., (Multiset<E> m) -> ...)` constrains
+        // `A = Multiset<E>` before the supplier argument is inferred!
+        if !inf_ctx.is_empty() {
+            for i in 0..self.nodes.len() {
+                if !self.nodes[i].resolved {
+                    let tree = self.nodes[i].tree;
+                    let env = self.nodes[i].env;
+                    let formal_type = self.nodes[i].formal_type;
+                    constrain_explicit_lambda_params(
+                        ctx,
+                        tree,
+                        env,
+                        formal_type,
+                        inf_ctx,
+                        outer_undets,
+                    )?;
+                }
+            }
+        }
+
+        // OpenJDK `DeferredAttr.DeferredAttrContext.insideOverloadPhase()`:
+        // true when attributing nested poly calls inside an enclosing `Speculative` overload check.
+        let in_speculative_env = self
+            .nodes
+            .iter()
+            .any(|n| ctx.envs[n.env].info.is_speculative);
+
         // Maximum iterations scales with nodes (including any propagated inner nodes).
         let mut steps = 0usize;
         while steps < self.nodes.len() * 4 + 16 {
@@ -233,8 +262,10 @@ impl DeferredAttrContext {
 
                 // Inside an outer poly call/lambda (`DeferredAttr.java:782-799`), if this stuck
                 // node's inputs depend on an unsolved outer `UndetVar` that has no proper bounds
-                // yet, propagate the deferred node up to the enclosing context (works in BOTH
-                // Check and Speculative modes so outer speculative attribution succeeds too!).
+                // yet, propagate the deferred node up to the enclosing context (or, when inside
+                // an enclosing speculative overload check where the outer target type is not yet
+                // available, perform structural congruence checking instead of force-solving
+                // ungrounded input variables to `Object` / unsolved outer type variables).
                 if !outer_undets.is_empty() && !inputs.is_empty() {
                     let closure = inf_ctx.dependency_closure(ctx, &inputs);
                     let blocking_outer: Vec<TypeId> = outer_undets
@@ -261,6 +292,11 @@ impl DeferredAttrContext {
                             resolved_type: None,
                         };
                         if try_propagate_to_parent(&blocking_outer, propagated).is_none() {
+                            self.nodes[idx].resolved = true;
+                            continue;
+                        }
+                        if in_speculative_env {
+                            check_structural_stuck(ctx, tree, formal_type, inf_ctx)?;
                             self.nodes[idx].resolved = true;
                             continue;
                         }
@@ -1039,6 +1075,7 @@ fn incorporate_deferred_result(
         TreeKind::MemberReference {
             mode,
             expr,
+            sym,
             referent_type,
             kind: ref_kind,
             ..
@@ -1062,7 +1099,13 @@ fn incorporate_deferred_result(
                                 if let TypeKind::UndetVar(ref mut d) = ctx.types[f_ret_u].kind {
                                     d.lower.retain(|&l| l != recv_ty);
                                 }
-                                instantiate_raw_ctor_ref_type(ctx, csym, inf_ctx)
+                                instantiate_raw_ctor_ref_type(
+                                    ctx,
+                                    csym,
+                                    sym,
+                                    formal_desc,
+                                    inf_ctx,
+                                )
                             } else {
                                 recv_ty
                             };
@@ -1231,13 +1274,16 @@ fn constrain_return_expr(
     Ok(())
 }
 
-/// For a raw generic constructor reference like `LinkedHashSet::new` or `LinkedHashMap::new`,
-/// allocate fresh inference variables in `inf_ctx` for `csym`'s class type parameters and return
-/// `C<UndetVar(fresh_1), ...>` so `C<fresh> <: M` infers the diamond type arguments from `M`'s
-/// upper bounds (JLS §18.2.1.3)!
+/// For a raw generic constructor reference like `LinkedHashSet::new` or `TemporaryPair::new`,
+/// allocate fresh inference variables in `inf_ctx` for `csym`'s class type parameters, constrain
+/// them from the constructor's formal parameters against `formal_desc`'s parameter types, and
+/// return `C<UndetVar(fresh_1), ...>` so `C<fresh> <: R` infers the diamond type arguments from
+/// both parameter types and `R`'s upper bounds (JLS §18.2.1.3)!
 fn instantiate_raw_ctor_ref_type(
     ctx: &mut CompilerContext<'_>,
     csym: SymId,
+    ctor_sym: Option<SymId>,
+    formal_desc: TypeId,
     inf_ctx: &mut InferenceContext,
 ) -> TypeId {
     ctx.complete(csym);
@@ -1286,6 +1332,65 @@ fn instantiate_raw_ctor_ref_type(
     for &ftv in &fresh_tvars {
         fresh_undets.push(inf_ctx.add_var(ctx, ftv));
     }
+
+    // Constrain `fresh_tvars` against the functional interface descriptor's parameter types via
+    // the resolved constructor's formal parameters (e.g. `TemporaryPair(A, B)` vs `(A, B) -> R`).
+    if let Some(ctor) = ctor_sym
+        && ctx.syms[ctor].kind == Kind::Mth
+    {
+        let raw_ctor_ty = ctx.syms[ctor].ty;
+        let (ctor_mt, extra_from, extra_to) = match ctx.types[raw_ctor_ty].kind.clone() {
+            TypeKind::ForAll { tvars, qtype } => {
+                let extra_tvars = types::new_instances(ctx, &tvars);
+                let mut extra_undets = Vec::with_capacity(extra_tvars.len());
+                for &etv in &extra_tvars {
+                    extra_undets.push(inf_ctx.add_var(ctx, etv));
+                }
+                (qtype, tvars, extra_undets)
+            }
+            _ => (raw_ctor_ty, Vec::new(), Vec::new()),
+        };
+        let mut ctor_params = types::subst_list(
+            ctx,
+            &types::param_types(ctx, ctor_mt),
+            &formals,
+            &fresh_undets,
+        );
+        if !extra_from.is_empty() {
+            ctor_params = types::subst_list(ctx, &ctor_params, &extra_from, &extra_to);
+        }
+        let desc_params = types::param_types(ctx, formal_desc);
+        let f_params: &[TypeId] = if desc_params.len() == ctor_params.len() + 1
+            && (ctx.syms[csym].flags & flags::STATIC) == 0
+            && types::enclosing_type(ctx, decl_ty) != ctx.symtab.no_type
+        {
+            &desc_params[1..]
+        } else {
+            &desc_params
+        };
+        let is_varargs = (ctx.syms[ctor].flags & flags::VARARGS) != 0 && !ctor_params.is_empty();
+        if f_params.len() == ctor_params.len() {
+            for (&fp, &cp) in f_params.iter().zip(ctor_params.iter()) {
+                let mut warn = false;
+                let _ = infer::check_structural_invocation_arg(ctx, fp, cp, true, inf_ctx, &mut warn);
+            }
+        } else if is_varargs && f_params.len() + 1 >= ctor_params.len() {
+            let fixed = ctor_params.len() - 1;
+            for (&fp, &cp) in f_params[..fixed].iter().zip(ctor_params[..fixed].iter()) {
+                let mut warn = false;
+                let _ = infer::check_structural_invocation_arg(ctx, fp, cp, true, inf_ctx, &mut warn);
+            }
+            if let Some(va_elem) = types::elemtype(ctx, ctor_params[fixed]) {
+                for &fp in &f_params[fixed..] {
+                    let mut warn = false;
+                    let _ = infer::check_structural_invocation_arg(
+                        ctx, fp, va_elem, true, inf_ctx, &mut warn,
+                    );
+                }
+            }
+        }
+    }
+
     let outer = types::enclosing_type(ctx, decl_ty);
     ctx.types.alloc_class(outer, fresh_undets, csym)
 }

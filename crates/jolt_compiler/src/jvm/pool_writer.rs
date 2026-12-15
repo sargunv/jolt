@@ -1148,6 +1148,12 @@ pub(crate) fn erasure(ctx: &CompilerContext<'_>, ty: TypeId) -> TypeId {
                 return ctx.symtab.object_type;
             }
             if c.is_union {
+                if let Some(tsym) = ctx.types[ty].tsym {
+                    let lub_ty = ctx.syms[tsym].ty;
+                    if lub_ty != ty {
+                        return erasure(ctx, lub_ty);
+                    }
+                }
                 if let Some(sup) = c.supertype_field {
                     return erasure(ctx, sup);
                 }

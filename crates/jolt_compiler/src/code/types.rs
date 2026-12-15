@@ -2587,6 +2587,11 @@ fn is_same_type_rec(ctx: &mut CompilerContext<'_>, t: TypeId, s: TypeId, depth: 
             let Some(se) = elemtype(ctx, s) else {
                 return false;
             };
+            if is_primitive(ctx, te) || is_primitive(ctx, se) {
+                return is_primitive(ctx, te)
+                    && is_primitive(ctx, se)
+                    && ctx.types[te].tag == ctx.types[se].tag;
+            }
             contains_type_equivalent_rec(ctx, te, se, depth + 1)
         }
         TypeKind::Method(m) => {
@@ -2994,8 +2999,10 @@ fn is_subtype_internal(
                 let Some(se) = elemtype(ctx, s) else {
                     return false;
                 };
-                if is_primitive(ctx, te) {
-                    is_same_type_rec(ctx, te, se, depth + 1)
+                if is_primitive(ctx, te) || is_primitive(ctx, se) {
+                    is_primitive(ctx, te)
+                        && is_primitive(ctx, se)
+                        && ctx.types[te].tag == ctx.types[se].tag
                 } else {
                     is_subtype_internal(ctx, te, se, false, cache, depth + 1)
                 }
@@ -3147,8 +3154,10 @@ fn is_subtype_unchecked_internal(
         let Some(se) = elemtype(ctx, s) else {
             return false;
         };
-        if is_primitive(ctx, te) {
-            is_same_type(ctx, te, se)
+        if is_primitive(ctx, te) || is_primitive(ctx, se) {
+            is_primitive(ctx, te)
+                && is_primitive(ctx, se)
+                && ctx.types[te].tag == ctx.types[se].tag
         } else {
             is_subtype_unchecked_internal(ctx, te, se, false, warn, depth + 1)
         }

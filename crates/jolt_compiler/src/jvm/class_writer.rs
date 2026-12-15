@@ -36,11 +36,25 @@ use crate::util::NameId;
 
 /// Entry point called by `JavaCompiler.generate` (`ClassWriter.writeClass`).
 pub(crate) fn write_class(ctx: &mut CompilerContext<'_>, cdef: TreeId) {
-    let TreeKind::ClassDecl {
-        sym: Some(csym), ..
-    } = ctx.trees[cdef].kind
-    else {
-        return;
+    let csym = match ctx.trees[cdef].kind {
+        TreeKind::ClassDecl { sym: Some(csym), .. } => csym,
+        TreeKind::ModuleDecl { sym: Some(msym), .. } => match &ctx.syms[msym].detail {
+            SymKind::Module(m) => {
+                let Some(mi) = m.module_info else { return };
+                mi
+            }
+            _ => return,
+        },
+        TreeKind::PackageDecl {
+            packge: Some(psym), ..
+        } => match &ctx.syms[psym].detail {
+            SymKind::Package(p) => {
+                let Some(pi) = p.package_info else { return };
+                pi
+            }
+            _ => return,
+        },
+        _ => return,
     };
     let generated = codegen::take_generated(csym).unwrap_or_else(|| GeneratedClass {
         pool: PoolWriter::new(),
@@ -83,9 +97,10 @@ pub(crate) fn write_class_symbol(
     writer.pool.write_pool(&mut bytes)?;
     bytes.extend_from_slice(&writer.databuf);
 
-    let is_module = ctx.syms[csym]
-        .owner
-        .is_some_and(|o| ctx.syms[o].kind == Kind::Mdl);
+    let is_module = (ctx.syms[csym].flags & flags::MODULE) != 0
+        || ctx.syms[csym]
+            .owner
+            .is_some_and(|o| ctx.syms[o].kind == Kind::Mdl);
     let name = if is_module {
         ctx.names.as_str(ctx.syms[csym].name).to_owned()
     } else {
@@ -154,7 +169,9 @@ impl ClassWriter {
 
     fn write_class_body(&mut self, ctx: &CompilerContext<'_>, csym: SymId) {
         let sym = &ctx.syms[csym];
-        let is_module = sym.owner.is_some_and(|o| ctx.syms[o].kind == Kind::Mdl);
+        let is_module = (sym.flags & flags::MODULE) != 0
+            || sym.owner.is_some_and(|o| ctx.syms[o].kind == Kind::Mdl);
+        let is_package_info = sym.name == ctx.names.package_info;
 
         let class_flags: u16 = if is_module {
             flags::ACC_MODULE as u16
@@ -188,11 +205,17 @@ impl ClassWriter {
             _ => (None, Vec::new()),
         };
 
-        let super_idx = if let Some(sup) = supertype
+        let super_idx = if is_module {
+            0
+        } else if let Some(sup) = supertype
             && ctx.types[sup].tag == TypeTag::Class
             && let Some(sup_sym) = ctx.types[sup].tsym
         {
             self.pool.put_class(ctx, sup_sym)
+        } else if is_package_info
+            && let Some(obj_sym) = ctx.types[ctx.symtab.object_type].tsym
+        {
+            self.pool.put_class(ctx, obj_sym)
         } else {
             0
         };
@@ -278,10 +301,25 @@ impl ClassWriter {
         }
 
         // 3. Deprecated (flag attrs)
-        acount += self.write_flag_attrs(ctx, ctx.syms[csym].flags);
+        // Package and module declarations attach annotations / `@Deprecated` to the owning
+        // `PackageSymbol` / `ModuleSymbol` (`TypeEnter`), so include the owner's flags/attributes.
+        let owner_attr_sym = if is_module || is_package_info {
+            ctx.syms[csym].owner
+        } else {
+            None
+        };
+        let eff_flags = ctx.syms[csym].flags | owner_attr_sym.map_or(0, |o| ctx.syms[o].flags);
+        acount += self.write_flag_attrs(ctx, eff_flags);
 
         // 4. RuntimeVisibleAnnotations / RuntimeInvisibleAnnotations
-        acount += self.write_java_annotations(ctx, &ctx.syms[csym].metadata.attributes);
+        let decl_attrs = if !ctx.syms[csym].metadata.attributes.is_empty() {
+            &ctx.syms[csym].metadata.attributes
+        } else if let Some(owner) = owner_attr_sym {
+            &ctx.syms[owner].metadata.attributes
+        } else {
+            &ctx.syms[csym].metadata.attributes
+        };
+        acount += self.write_java_annotations(ctx, decl_attrs);
 
         // 5. RuntimeVisibleTypeAnnotations / RuntimeInvisibleTypeAnnotations
         acount += self.write_type_annotations(ctx, &ctx.syms[csym].metadata.type_attributes, false);

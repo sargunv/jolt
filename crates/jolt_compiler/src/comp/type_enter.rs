@@ -170,7 +170,7 @@ pub(crate) fn refresh_class_imports(ctx: &mut CompilerContext<'_>, roots: &[Tree
             continue;
         };
         let prev = ctx.log.use_source(Some(src_idx));
-        for &def in &defs {
+        for &def in defs.iter().rev() {
             let TreeKind::Import {
                 qualid,
                 static_import,
@@ -692,6 +692,31 @@ fn import_named_static(
     named_scope: ScopeId,
     report_missing: bool,
 ) {
+    // During `ImportsPhase` (`!report_missing`), do NOT force-complete uncompleted `FROM_SOURCE`
+    // targets (e.g. `ImmutableList` importing `RegularImmutableList.EMPTY`), because doing so
+    // would complete the subclass before the importer's own `hierarchy_phase` sets its supertypes!
+    // Only check already-entered nested types here; `refresh_class_imports` populates static
+    // fields/methods once all source classes finish `MembersPhase` (matching javac's lazy
+    // `FilterImportScope`).
+    if !report_missing
+        && (ctx.syms[target].flags & flags::FROM_SOURCE) != 0
+        && !ctx.type_enter_done.contains(&target)
+    {
+        if let SymKind::Class(c) = &ctx.syms[target].detail
+            && let Some(mscope) = c.members_field
+        {
+            for s in ctx.scopes.get_symbols_by_name(mscope, name) {
+                if ctx.syms[s].kind == Kind::Typ
+                    && ctx.syms[s].is_static()
+                    && is_import_accessible(ctx, s, packge)
+                {
+                    enter_in_named_scope(ctx, named_scope, target, name, s);
+                }
+            }
+        }
+        return;
+    }
+
     ctx.complete(target);
     let target_ty = ctx.syms[target].ty;
     let closure = types::closure(ctx, target_ty);

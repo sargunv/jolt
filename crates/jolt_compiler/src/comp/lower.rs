@@ -327,6 +327,12 @@ impl Lower {
     }
 
     fn translate_top_level(&mut self, ctx: &mut CompilerContext<'_>, tree: TreeId) -> Vec<TreeId> {
+        if matches!(
+            ctx.trees[tree].kind,
+            TreeKind::PackageDecl { .. } | TreeKind::ModuleDecl { .. }
+        ) {
+            return vec![tree];
+        }
         if let TreeKind::ClassDecl { sym: Some(csym), .. } = ctx.trees[tree].kind {
             self.outermost_class = Some(csym);
         }
@@ -704,9 +710,20 @@ impl Lower {
         ty: TypeId,
         extra_flags: u64,
     ) -> SymId {
-        let owner = self
-            .current_method
-            .unwrap_or_else(|| self.current_class_sym(ctx));
+        let owner = self.current_method.unwrap_or_else(|| {
+            let cls = self.current_class_sym(ctx);
+            ctx.syms.alloc(SymData {
+                kind: Kind::Mth,
+                flags: flags::BLOCK,
+                name: ctx.names.empty,
+                owner: Some(cls),
+                ty: ctx.symtab.no_type,
+                erasure_field: None,
+                completer: Completer::None,
+                metadata: Default::default(),
+                detail: SymKind::Method(MethodSymData::default()),
+            })
+        });
         ctx.syms.alloc(SymData {
             kind: Kind::Var,
             flags: flags::SYNTHETIC | extra_flags,
@@ -1468,6 +1485,27 @@ impl Lower {
         pos: Pos,
         target_class: SymId,
     ) -> TreeId {
+        self.make_outer_this_inner(ctx, pos, target_class, false)
+    }
+
+    /// Build expression walking `this` -> `this.this$0`... to reach exact enclosing `target_class`
+    /// (`Lower.makeThis`, JLS §15.8.4 — qualified `Outer.this` never stops at a subclass).
+    fn make_outer_this_exact(
+        &mut self,
+        ctx: &mut CompilerContext<'_>,
+        pos: Pos,
+        target_class: SymId,
+    ) -> TreeId {
+        self.make_outer_this_inner(ctx, pos, target_class, true)
+    }
+
+    fn make_outer_this_inner(
+        &mut self,
+        ctx: &mut CompilerContext<'_>,
+        pos: Pos,
+        target_class: SymId,
+        exact_match: bool,
+    ) -> TreeId {
         let Some(cur_state) = self.class_stack.last() else {
             return Self::make_this(ctx, pos, target_class);
         };
@@ -1476,7 +1514,9 @@ impl Lower {
         let mut expr = Self::make_this(ctx, pos, cur_cls);
         let mut first_hop = true;
         for _ in 0..32 {
-            if cur_cls == target_class || types::is_subclass(ctx, cur_cls, target_class) {
+            if cur_cls == target_class
+                || (!exact_match && types::is_subclass(ctx, cur_cls, target_class))
+            {
                 return expr;
             }
             let cap = self
@@ -2656,6 +2696,32 @@ impl Lower {
             comp_fields.push((rc, field_sym));
         }
 
+        // Filter `RECORD_COMPONENT` declaration annotations on each record component (removing
+        // `TYPE_USE`-only annotations that belong solely in `RuntimeVisibleTypeAnnotations`).
+        let rc_target = ctx.names.elem_record_component;
+        for &(rc, _) in &comp_fields {
+            let attrs = ctx.syms[rc].metadata.attributes.clone();
+            if !attrs.is_empty() {
+                let mut kept = Vec::with_capacity(attrs.len());
+                for c in attrs {
+                    let applicable = match ctx.types[c.ty].tsym {
+                        Some(ann_sym) => {
+                            ctx.complete(ann_sym);
+                            match crate::comp::check::get_explicit_target_names(ctx, ann_sym) {
+                                None => true,
+                                Some(targets) => targets.contains(&rc_target),
+                            }
+                        }
+                        None => true,
+                    };
+                    if applicable {
+                        kept.push(c);
+                    }
+                }
+                ctx.syms[rc].metadata.attributes = kept;
+            }
+        }
+
         // Synthesize `MethodDecl` trees for `GENERATED_MEMBER` record methods (`toString`,
         // `hashCode`, `equals`, component accessors) that `TypeEnter` entered into `members_field`
         // without adding a `MethodDecl` to `ClassDecl.defs`.
@@ -2667,6 +2733,7 @@ impl Lower {
         }
         if let Some(sc) = member_scope {
             let scope_syms = ctx.scopes.local_symbols(sc);
+            let mth_target = ctx.names.elem_method;
             for msym in scope_syms {
                 if ctx.syms[msym].kind != Kind::Mth
                     || (ctx.syms[msym].flags & flags::GENERATED_MEMBER) == 0
@@ -2682,6 +2749,46 @@ impl Lower {
                     SymKind::Method(m) => m.params.clone(),
                     _ => Vec::new(),
                 };
+                // Separate `METHOD` vs `TYPE_USE` annotations on generated record accessors.
+                if mparams.is_empty()
+                    && let Some(&(_, field_sym)) =
+                        comp_fields.iter().find(|&&(rc, _)| ctx.syms[rc].name == mname)
+                {
+                    let attrs = ctx.syms[msym].metadata.attributes.clone();
+                    if !attrs.is_empty() {
+                        let mut kept = Vec::with_capacity(attrs.len());
+                        for c in attrs {
+                            let applicable = match ctx.types[c.ty].tsym {
+                                Some(ann_sym) => {
+                                    ctx.complete(ann_sym);
+                                    match crate::comp::check::get_explicit_target_names(ctx, ann_sym)
+                                    {
+                                        None => true,
+                                        Some(targets) => targets.contains(&mth_target),
+                                    }
+                                }
+                                None => true,
+                            };
+                            if applicable {
+                                kept.push(c);
+                            }
+                        }
+                        ctx.syms[msym].metadata.attributes = kept;
+                    }
+                    let field_tas = ctx.syms[field_sym].metadata.type_attributes.clone();
+                    for mut tc in field_tas {
+                        tc.position.target_type = crate::code::TargetType::MethodReturn;
+                        let dup = ctx.syms[msym].metadata.type_attributes.iter().any(|e| {
+                            e.compound.ty == tc.compound.ty
+                                && e.position.pos == tc.position.pos
+                                && e.position.target_type == tc.position.target_type
+                                && e.position.location == tc.position.location
+                        });
+                        if !dup {
+                            ctx.syms[msym].metadata.type_attributes.push(tc);
+                        }
+                    }
+                }
                 let param_decls: Vec<TreeId> = mparams
                     .iter()
                     .map(|&psym| Self::make_var_decl(ctx, pos, psym, None))
@@ -6517,7 +6624,7 @@ impl Lower {
                 if name == ctx.names._this
                     && let Some(outer_cls) = tree_info::symbol(&ctx.trees, selected)
                 {
-                    let outer_this = self.make_outer_this(ctx, pos, outer_cls);
+                    let outer_this = self.make_outer_this_exact(ctx, pos, outer_cls);
                     return self.box_or_unbox(ctx, outer_this, target);
                 }
 

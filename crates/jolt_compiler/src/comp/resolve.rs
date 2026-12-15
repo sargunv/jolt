@@ -2148,7 +2148,8 @@ pub(crate) fn raw_instantiate(
                 }
                 let raw_bound = types::upper_bound(ctx, tvar);
                 let bound = types::subst(ctx, raw_bound, tvars, typeargtypes);
-                if !types::is_subtype(ctx, actual_ta, bound) {
+                let mut warn = false;
+                if !types::is_subtype_unchecked(ctx, actual_ta, bound, &mut warn) {
                     return Err(format!(
                         "(compiler.misc.explicit.param.do.not.conform.to.bounds: {}, {})",
                         format_type_name(ctx, actual_ta),
@@ -2289,7 +2290,8 @@ pub(crate) fn raw_instantiate(
                 }
                 let raw_bound = types::upper_bound(ctx, tvar);
                 let bound = types::subst(ctx, raw_bound, tvars, typeargtypes);
-                if !types::is_subtype(ctx, actual_ta, bound) {
+                let mut warn = false;
+                if !types::is_subtype_unchecked(ctx, actual_ta, bound, &mut warn) {
                     return Err(format!(
                         "(compiler.misc.explicit.param.do.not.conform.to.bounds: {}, {})",
                         format_type_name(ctx, actual_ta),
@@ -2330,6 +2332,8 @@ pub(crate) fn raw_instantiate(
                 || e.message.starts_with("(compiler.misc.no.conforming.")
                 || e.message.starts_with("(compiler.misc.varargs.")
                 || e.message.starts_with("(compiler.misc.arg.length.")
+                || e.message.starts_with("(compiler.misc.incompatible.bounds:")
+                || e.message.starts_with("(compiler.misc.incompatible.eq.bounds:")
             {
                 e.message
             } else if e.message.starts_with("(compiler.misc.") {
@@ -2455,7 +2459,23 @@ pub(crate) fn raw_instantiate(
     }
 
     inf_ctx.unchecked |= warn;
-    Ok((mtype, inf_ctx, varargs_elem_raw))
+    // JLS §15.12.2.6 / OpenJDK `Attr.java:4973`: when unchecked conversion was necessary for
+    // applicability of a non-generic method, erase its return type and thrown types.
+    let final_mtype = if inf_ctx.unchecked
+        && let TypeKind::Method(m) = ctx.types[mtype].kind.clone()
+    {
+        let erased_ret = types::erasure(ctx, m.restype);
+        let erased_thrown = types::erasure_list(ctx, &m.thrown);
+        ctx.types.alloc_method(
+            m.argtypes,
+            erased_ret,
+            erased_thrown,
+            ctx.symtab.method_class,
+        )
+    } else {
+        mtype
+    };
+    Ok((final_mtype, inf_ctx, varargs_elem_raw))
 }
 
 /// Check a single candidate method `sym` for applicability and accessibility (`Resolve.selectBest`).
@@ -4107,6 +4127,13 @@ pub(crate) fn resolve_method_reference(
     typeargtypes: &[TypeId],
     desc_type: TypeId,
 ) -> MethodRefResolution {
+    // Capture wildcard receiver types for bound instance method references
+    // (`Resolve.getMemberReference:3090`, e.g. `Constructor<?> c; c::newInstance`).
+    let site = if !recv_is_type && ctx.types[site].tag == TypeTag::Class {
+        types::capture(ctx, site)
+    } else {
+        site
+    };
     let desc_params = types::param_types(ctx, desc_type);
     let desc_ret = types::return_type(ctx, desc_type);
     let pt = if ctx.types[desc_ret].tag == TypeTag::Void {

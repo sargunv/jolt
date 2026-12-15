@@ -10,12 +10,40 @@
  */
 // Rust port of OpenJDK javac 25.0.3 comp/Operators.java.
 
-use crate::code::{Completer, Kind, SymData, SymId, SymKind, TypeId, TypeTag};
+use crate::code::{Completer, Kind, SymData, SymId, SymKind, TypeId, TypeKind, TypeTag, types};
 use crate::comp::check;
 use crate::context::CompilerContext;
 use crate::jvm::bytecodes as bc;
 use crate::tree::{BinaryOp, UnaryOp};
 use crate::util::Pos;
+
+/// Unbox `ty` (following `TypeVar` / `Captured` / `Intersection` upper bounds) or return `ty`.
+fn unboxed_or_type(ctx: &CompilerContext<'_>, ty: TypeId) -> TypeId {
+    if let Some(prim) = ctx.symtab.unboxed_type(ty, &ctx.types) {
+        return prim;
+    }
+    let mut cur = ty;
+    for _ in 0..16 {
+        let next = match ctx.types[cur].kind {
+            TypeKind::TypeVar { .. } | TypeKind::Captured { .. } | TypeKind::Wildcard { .. } => {
+                types::upper_bound(ctx, cur)
+            }
+            TypeKind::Class(ref ct) if ct.is_intersection => match ct.supertype_field {
+                Some(sup) => sup,
+                None => break,
+            },
+            _ => break,
+        };
+        if next == cur {
+            break;
+        }
+        if let Some(prim) = ctx.symtab.unboxed_type(next, &ctx.types) {
+            return prim;
+        }
+        cur = next;
+    }
+    ty
+}
 
 /// Return the canonical non-constant primitive `TypeId` for a primitive `TypeTag`.
 fn base_primitive_type(ctx: &CompilerContext<'_>, ty: TypeId) -> TypeId {
@@ -34,7 +62,7 @@ fn base_primitive_type(ctx: &CompilerContext<'_>, ty: TypeId) -> TypeId {
 
 /// JLS §5.6.1 unary numeric promotion (`Operators.unaryPromotion`).
 pub(crate) fn unary_promotion(ctx: &CompilerContext<'_>, ty: TypeId) -> TypeId {
-    let unboxed = ctx.symtab.unboxed_type(ty, &ctx.types).unwrap_or(ty);
+    let unboxed = unboxed_or_type(ctx, ty);
     match ctx.types[unboxed].tag {
         TypeTag::Byte | TypeTag::Short | TypeTag::Char | TypeTag::Int => ctx.symtab.int_type,
         TypeTag::Long => ctx.symtab.long_type,
@@ -47,8 +75,8 @@ pub(crate) fn unary_promotion(ctx: &CompilerContext<'_>, ty: TypeId) -> TypeId {
 
 /// JLS §5.6.2 binary numeric promotion (`Operators.binaryPromotion`).
 pub(crate) fn binary_promotion(ctx: &CompilerContext<'_>, t1: TypeId, t2: TypeId) -> TypeId {
-    let u1 = ctx.symtab.unboxed_type(t1, &ctx.types).unwrap_or(t1);
-    let u2 = ctx.symtab.unboxed_type(t2, &ctx.types).unwrap_or(t2);
+    let u1 = unboxed_or_type(ctx, t1);
+    let u2 = unboxed_or_type(ctx, t2);
     let tag1 = ctx.types[u1].tag;
     let tag2 = ctx.types[u2].tag;
     if tag1.is_numeric() && tag2.is_numeric() {
@@ -105,7 +133,7 @@ pub(crate) fn resolve_unary(
     op: UnaryOp,
     arg: TypeId,
 ) -> SymId {
-    let unboxed = ctx.symtab.unboxed_type(arg, &ctx.types).unwrap_or(arg);
+    let unboxed = types::unboxed_type_or_type(ctx, arg);
     let utag = ctx.types[unboxed].tag;
     match op {
         UnaryOp::Pos => {
@@ -255,8 +283,8 @@ pub(crate) fn resolve_binary(
         return make_op(ctx, "+", vec![l_arg, r_arg], str_t, bc::STRING_ADD);
     }
 
-    let u1 = ctx.symtab.unboxed_type(lhs, &ctx.types).unwrap_or(lhs);
-    let u2 = ctx.symtab.unboxed_type(rhs, &ctx.types).unwrap_or(rhs);
+    let u1 = types::unboxed_type_or_type(ctx, lhs);
+    let u2 = types::unboxed_type_or_type(ctx, rhs);
     let t1 = ctx.types[u1].tag;
     let t2 = ctx.types[u2].tag;
     let bool_t = ctx.symtab.boolean_type;

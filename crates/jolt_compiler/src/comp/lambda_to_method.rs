@@ -185,6 +185,7 @@ fn java_hashmap_order<V>(entries: Vec<(String, V)>) -> Vec<(String, V)> {
 
 /// Active lambda translation scope for rewriting captured vars and lambda locals.
 struct LambdaScope {
+    owner_class: SymId,
     translated_sym: SymId,
     /// Map from original local/param `SymId` -> synthetic method parameter or remapped local `SymId`.
     var_map: HashMap<SymId, SymId>,
@@ -2071,9 +2072,26 @@ impl LambdaToMethod {
                         _ => None,
                     };
                     if let Some(owner_str) = init_owner {
-                        let saved = std::mem::replace(&mut self.encl_method_name, owner_str.to_owned());
+                        let saved =
+                            std::mem::replace(&mut self.encl_method_name, owner_str.to_owned());
                         let saved_sym = self.encl_method_sym.take();
-                        new_defs.push(self.translate(ctx, def));
+                        if let TreeKind::VarDecl { init, sym, .. } = ctx.trees[def].kind {
+                            // Field declarations are class members, not lambda-local variables;
+                            // translate only their initializer expression.
+                            let prev_pending = self.pending_var;
+                            self.pending_var = sym;
+                            let new_init = init.map(|e| self.translate(ctx, e));
+                            self.pending_var = prev_pending;
+                            if let TreeKind::VarDecl {
+                                init: ref mut ini, ..
+                            } = ctx.trees[def].kind
+                            {
+                                *ini = new_init;
+                            }
+                            new_defs.push(def);
+                        } else {
+                            new_defs.push(self.translate(ctx, def));
+                        }
                         self.encl_method_name = saved;
                         self.encl_method_sym = saved_sym;
                     } else {
@@ -2531,6 +2549,7 @@ impl LambdaToMethod {
                 // Match `LambdaToMethod.visitLambda`: preserve `pendingVar` across nested lambdas
                 // (it is only cleared across class boundaries in `visitClassDef`).
                 self.lambda_scopes.push(LambdaScope {
+                    owner_class: class_sym,
                     translated_sym: lambda_sym,
                     var_map,
                 });
@@ -2919,11 +2938,12 @@ impl LambdaToMethod {
             TreeKind::VarDecl { init, sym, .. } => {
                 // Re-own local variable declarations inside a lambda body to the synthetic lambda method!
                 if let Some(scope) = self.lambda_scopes.last_mut()
+                    && self
+                        .klass_stack
+                        .last()
+                        .is_some_and(|k| k.class_sym == scope.owner_class)
                     && let Some(orig_sym) = sym
                     && ctx.syms[orig_sym].kind == Kind::Var
-                    && ctx.syms[orig_sym]
-                        .owner
-                        .is_some_and(|o| matches!(ctx.syms[o].kind, Kind::Mth | Kind::Var))
                 {
                     ctx.syms[orig_sym].owner = Some(scope.translated_sym);
                 }

@@ -281,42 +281,254 @@ fn check_type_tree_referenced_imports(ctx: &mut CompilerContext<'_>, tree: TreeI
 
 /// Compute the active `Lint` suppression mask at source position `pos` inside the current class.
 fn lint_at_pos(ctx: &CompilerContext<'_>, pos: Pos) -> Lint {
-    let cur_csym = CURRENT_CLASS.with(|c| *c.borrow());
-    let Some(csym) = cur_csym else {
+    if pos < 0 {
+        return Lint::default();
+    }
+    let Some(mut csym) = CURRENT_CLASS.with(|c| *c.borrow()) else {
         return Lint::default();
     };
-    if let Some(&cenv) = ctx.type_envs.get(&csym) {
-        let cdef = ctx.envs[cenv].tree;
-        if let Some(member_sym) = find_innermost_member_sym(ctx, cdef, pos) {
-            return effective_lint(ctx, member_sym);
+    // If `CURRENT_CLASS` is a nested/anonymous class that already finished attributing
+    // and `pos` lies outside its AST span, walk up to the enclosing class containing `pos`.
+    for _ in 0..32 {
+        if let Some(&cenv) = ctx.type_envs.get(&csym) {
+            let cdef = ctx.envs[cenv].tree;
+            let node = &ctx.trees[cdef];
+            if node.pos >= 0 && node.end_pos >= node.pos && pos >= node.pos && pos <= node.end_pos {
+                if let Some(member_sym) = find_innermost_member_sym(ctx, cdef, pos) {
+                    return effective_lint(ctx, member_sym);
+                }
+                return effective_lint(ctx, csym);
+            }
         }
+        let Some(encl) = encl_class(ctx, csym) else {
+            return Lint::default();
+        };
+        csym = encl;
     }
-    effective_lint(ctx, csym)
+    Lint::default()
 }
 
-fn find_innermost_member_sym(ctx: &CompilerContext<'_>, cdef: TreeId, pos: Pos) -> Option<SymId> {
-    if pos < 0 {
+fn tree_contains_pos(ctx: &CompilerContext<'_>, tree: TreeId, pos: Pos) -> bool {
+    let node = &ctx.trees[tree];
+    node.pos >= 0 && node.end_pos >= node.pos && pos >= node.pos && pos <= node.end_pos
+}
+
+fn find_innermost_member_sym(ctx: &CompilerContext<'_>, tree: TreeId, pos: Pos) -> Option<SymId> {
+    if !tree_contains_pos(ctx, tree, pos) {
         return None;
     }
-    let TreeKind::ClassDecl { ref defs, sym, .. } = ctx.trees[cdef].kind else {
-        return None;
-    };
-    for &def in defs {
-        let node = &ctx.trees[def];
-        if node.pos >= 0 && node.end_pos >= node.pos && pos >= node.pos && pos <= node.end_pos {
-            match node.kind {
-                TreeKind::ClassDecl { .. } => {
-                    if let Some(inner) = find_innermost_member_sym(ctx, def, pos) {
+    match &ctx.trees[tree].kind {
+        TreeKind::ClassDecl { defs, sym, .. } => {
+            for &def in defs {
+                if let Some(inner) = find_innermost_member_sym(ctx, def, pos) {
+                    return Some(inner);
+                }
+            }
+            *sym
+        }
+        TreeKind::MethodDecl {
+            params, body, sym, ..
+        } => {
+            for &p in params {
+                if let Some(inner) = find_innermost_member_sym(ctx, p, pos) {
+                    return Some(inner);
+                }
+            }
+            if let Some(b) = *body
+                && let Some(inner) = find_innermost_member_sym(ctx, b, pos)
+            {
+                return Some(inner);
+            }
+            *sym
+        }
+        TreeKind::VarDecl { init, sym, .. } => {
+            if let Some(e) = *init
+                && let Some(inner) = find_innermost_member_sym(ctx, e, pos)
+            {
+                return Some(inner);
+            }
+            *sym
+        }
+        TreeKind::Block { stats, .. } => {
+            for &st in stats {
+                if let Some(inner) = find_innermost_member_sym(ctx, st, pos) {
+                    return Some(inner);
+                }
+            }
+            None
+        }
+        TreeKind::NewClass {
+            encl, args, def, ..
+        } => {
+            if let Some(e) = *encl
+                && let Some(inner) = find_innermost_member_sym(ctx, e, pos)
+            {
+                return Some(inner);
+            }
+            for &a in args {
+                if let Some(inner) = find_innermost_member_sym(ctx, a, pos) {
+                    return Some(inner);
+                }
+            }
+            if let Some(d) = *def
+                && let Some(inner) = find_innermost_member_sym(ctx, d, pos)
+            {
+                return Some(inner);
+            }
+            None
+        }
+        TreeKind::Exec { expr }
+        | TreeKind::Parens { expr }
+        | TreeKind::TypeCast { expr, .. }
+        | TreeKind::InstanceOf { expr, .. }
+        | TreeKind::Throw { expr }
+        | TreeKind::Yield { value: expr, .. }
+        | TreeKind::Synchronized { body: expr, .. }
+        | TreeKind::LabeledStatement { body: expr, .. }
+        | TreeKind::Unary { arg: expr, .. }
+        | TreeKind::Select { selected: expr, .. }
+        | TreeKind::MemberReference { expr, .. } => find_innermost_member_sym(ctx, *expr, pos),
+        TreeKind::Return { expr: Some(e) } => find_innermost_member_sym(ctx, *e, pos),
+        TreeKind::If {
+            cond,
+            thenpart,
+            elsepart,
+        } => find_innermost_member_sym(ctx, *cond, pos)
+            .or_else(|| find_innermost_member_sym(ctx, *thenpart, pos))
+            .or_else(|| elsepart.and_then(|e| find_innermost_member_sym(ctx, e, pos))),
+        TreeKind::Conditional {
+            cond,
+            truepart,
+            falsepart,
+            ..
+        } => find_innermost_member_sym(ctx, *cond, pos)
+            .or_else(|| find_innermost_member_sym(ctx, *truepart, pos))
+            .or_else(|| find_innermost_member_sym(ctx, *falsepart, pos)),
+        TreeKind::WhileLoop { cond, body } | TreeKind::DoWhileLoop { body, cond } => {
+            find_innermost_member_sym(ctx, *cond, pos)
+                .or_else(|| find_innermost_member_sym(ctx, *body, pos))
+        }
+        TreeKind::ForLoop {
+            init,
+            cond,
+            step,
+            body,
+        } => {
+            for &s in init {
+                if let Some(inner) = find_innermost_member_sym(ctx, s, pos) {
+                    return Some(inner);
+                }
+            }
+            if let Some(c) = *cond
+                && let Some(inner) = find_innermost_member_sym(ctx, c, pos)
+            {
+                return Some(inner);
+            }
+            for &s in step {
+                if let Some(inner) = find_innermost_member_sym(ctx, s, pos) {
+                    return Some(inner);
+                }
+            }
+            find_innermost_member_sym(ctx, *body, pos)
+        }
+        TreeKind::EnhancedForLoop { var, expr, body } => find_innermost_member_sym(ctx, *var, pos)
+            .or_else(|| find_innermost_member_sym(ctx, *expr, pos))
+            .or_else(|| find_innermost_member_sym(ctx, *body, pos)),
+        TreeKind::Try {
+            resources,
+            body,
+            catchers,
+            finalizer,
+            ..
+        } => {
+            for &r in resources {
+                if let Some(inner) = find_innermost_member_sym(ctx, r, pos) {
+                    return Some(inner);
+                }
+            }
+            if let Some(inner) = find_innermost_member_sym(ctx, *body, pos) {
+                return Some(inner);
+            }
+            for &c in catchers {
+                if let Some(inner) = find_innermost_member_sym(ctx, c, pos) {
+                    return Some(inner);
+                }
+            }
+            finalizer.and_then(|f| find_innermost_member_sym(ctx, f, pos))
+        }
+        TreeKind::Catch { param, body } => find_innermost_member_sym(ctx, *param, pos)
+            .or_else(|| find_innermost_member_sym(ctx, *body, pos)),
+        TreeKind::Switch {
+            selector, cases, ..
+        }
+        | TreeKind::SwitchExpression {
+            selector, cases, ..
+        } => {
+            if let Some(inner) = find_innermost_member_sym(ctx, *selector, pos) {
+                return Some(inner);
+            }
+            for &c in cases {
+                if let Some(inner) = find_innermost_member_sym(ctx, c, pos) {
+                    return Some(inner);
+                }
+            }
+            None
+        }
+        TreeKind::Case { guard, stats, .. } => {
+            if let Some(g) = *guard
+                && let Some(inner) = find_innermost_member_sym(ctx, g, pos)
+            {
+                return Some(inner);
+            }
+            for &s in stats {
+                if let Some(inner) = find_innermost_member_sym(ctx, s, pos) {
+                    return Some(inner);
+                }
+            }
+            None
+        }
+        TreeKind::Lambda { params, body, .. } => {
+            for &p in params {
+                if let Some(inner) = find_innermost_member_sym(ctx, p, pos) {
+                    return Some(inner);
+                }
+            }
+            find_innermost_member_sym(ctx, *body, pos)
+        }
+        TreeKind::Apply { meth, args, .. } => {
+            if let Some(inner) = find_innermost_member_sym(ctx, *meth, pos) {
+                return Some(inner);
+            }
+            for &a in args {
+                if let Some(inner) = find_innermost_member_sym(ctx, a, pos) {
+                    return Some(inner);
+                }
+            }
+            None
+        }
+        TreeKind::Assign { lhs, rhs }
+        | TreeKind::AssignOp { lhs, rhs, .. }
+        | TreeKind::Binary { lhs, rhs, .. } => find_innermost_member_sym(ctx, *lhs, pos)
+            .or_else(|| find_innermost_member_sym(ctx, *rhs, pos)),
+        TreeKind::Indexed { indexed, index } => find_innermost_member_sym(ctx, *indexed, pos)
+            .or_else(|| find_innermost_member_sym(ctx, *index, pos)),
+        TreeKind::NewArray { dims, elems, .. } => {
+            for &d in dims {
+                if let Some(inner) = find_innermost_member_sym(ctx, d, pos) {
+                    return Some(inner);
+                }
+            }
+            if let Some(es) = elems {
+                for &e in es {
+                    if let Some(inner) = find_innermost_member_sym(ctx, e, pos) {
                         return Some(inner);
                     }
                 }
-                TreeKind::MethodDecl { sym: Some(ms), .. } => return Some(ms),
-                TreeKind::VarDecl { sym: Some(vs), .. } => return Some(vs),
-                _ => {}
             }
+            None
         }
+        _ => None,
     }
-    sym
 }
 
 /// Compute the effective `Lint` suppression mask for `sym`, walking up its enclosing
@@ -4083,7 +4295,13 @@ pub(crate) fn warn_unchecked(
     message: String,
 ) {
     let before_len = ctx.log.diagnostics.messages.len();
-    if !lint.is_suppressed(LintCategory::Unchecked) {
+    let is_override_check = matches!(
+        key,
+        "compiler.warn.override.unchecked.ret" | "compiler.warn.override.unchecked.thrown"
+    );
+    let suppressed = lint.is_suppressed(LintCategory::Unchecked)
+        || (!is_override_check && lint_at_pos(ctx, pos).is_suppressed(LintCategory::Unchecked));
+    if !suppressed {
         ctx.log.report_unchecked_warning(pos, key, args, message);
     }
     reorder_member_body_diags(ctx, pos, before_len);
@@ -4460,16 +4678,40 @@ fn validate_annotation(
     }
 
     // Record component / generated record member target checks (`Check.java:3154-3302`).
+    let is_rc_sym = is_record_component_sym(ctx, sym);
+    if is_rc_sym {
+        // RecordComponent symbol (`ClassSymData.record_components`): applicability diagnostics
+        // are reported once on the backing record field (`Check.java:3156-3212`). Retain only
+        // declaration annotations whose `@Target` includes `ElementType.RECORD_COMPONENT`.
+        let elem_rc = ctx.names.elem_record_component;
+        let attrs = std::mem::take(&mut ctx.syms[sym].metadata.attributes);
+        let mut keep = Vec::with_capacity(attrs.len());
+        for attr in attrs {
+            let keep_attr = if let Some(tsym) = ctx.types[attr.ty].tsym {
+                ctx.complete(tsym);
+                get_target_names(ctx, tsym).contains(&elem_rc)
+            } else {
+                false
+            };
+            if keep_attr {
+                keep.push(attr);
+            }
+        }
+        ctx.syms[sym].metadata.attributes = keep;
+        return;
+    }
+
     let is_record_member = (ctx.syms[sym].flags & flags::RECORD) != 0
         || encl_class(ctx, sym).is_some_and(|c| (ctx.syms[c].flags & flags::RECORD) != 0);
-    let is_record_component = matches!(
-        ctx.syms[sym].detail,
-        SymKind::Var(ref v) if v.is_record_component
-    );
+    let is_record_field = (ctx.syms[sym].flags & flags::RECORD) != 0
+        && ctx.syms[sym].kind == Kind::Var
+        && ctx.syms[sym]
+            .owner
+            .is_some_and(|o| ctx.syms[o].kind == Kind::Typ);
     let is_comp_generated_record =
         is_record_member && (ctx.syms[sym].flags & flags::GENERATED_MEMBER) != 0;
 
-    if is_record_component {
+    if is_record_field {
         let targets = get_target_names(ctx, ann_tsym);
         let applies = targets.iter().any(|&t| {
             t == ctx.names.elem_field
@@ -4486,23 +4728,32 @@ fn validate_annotation(
                 "annotation interface not applicable to this kind of declaration".to_owned(),
             );
         }
-        return;
     }
 
-    if !is_comp_generated_record
-        && let Some(applicable) = get_applicable_targets(ctx, ann_tsym, sym, ann_pos)
-        && applicable.is_empty()
-    {
-        ctx.log.error(
-            ann_pos,
-            "compiler.err.annotation.type.not.applicable",
-            Vec::new(),
-            "annotation interface not applicable to this kind of declaration".to_owned(),
-        );
+    if let Some(applicable) = get_applicable_targets(ctx, ann_tsym, sym, ann_pos) {
+        let not_applicable_or_type_use_only = applicable.is_empty()
+            || (applicable.len() == 1 && applicable.contains(&ctx.names.elem_type_use));
+        let is_comp_record_non_applicable_decl =
+            is_comp_generated_record && not_applicable_or_type_use_only;
+        if applicable.is_empty() || is_comp_record_non_applicable_decl {
+            if is_comp_record_non_applicable_decl {
+                // Strip declaration annotations propagated from the record component header
+                // that are not applicable to this generated record member (`Check.java:3269-3290`).
+                remove_declaration_metadata(ctx, sym, ann_tsym);
+            } else {
+                ctx.log.error(
+                    ann_pos,
+                    "compiler.err.annotation.type.not.applicable",
+                    Vec::new(),
+                    "annotation interface not applicable to this kind of declaration".to_owned(),
+                );
+            }
+        }
     }
 
     // `@SafeVarargs` on a compiler-generated record accessor is always invalid (`Check.java:3298`).
     if is_comp_generated_record
+        && !is_record_field
         && ctx.syms[sym].kind == Kind::Mth
         && Some(ann_tsym) == ctx.types[ctx.symtab.safe_varargs_type].tsym
     {
@@ -4521,7 +4772,11 @@ fn validate_annotation(
 
     // `@FunctionalInterface` validation (`Check.java:3304-3310`).
     if Some(ann_tsym) == ctx.types[ctx.symtab.functional_interface_type].tsym {
-        if ctx.syms[sym].kind != Kind::Typ {
+        let is_synthetic_info = ctx.syms[sym].kind == Kind::Typ
+            && (ctx.syms[sym].name == ctx.names.package_info
+                || ctx.syms[sym].name == ctx.names.module_info
+                || (ctx.syms[sym].flags & flags::MODULE) != 0);
+        if ctx.syms[sym].kind != Kind::Typ || is_synthetic_info {
             ctx.log.error(
                 ann_pos,
                 "compiler.err.bad.functional.intf.anno",
@@ -4540,6 +4795,47 @@ fn validate_annotation(
             );
         }
     }
+}
+
+/// Return whether `sym` is a `RecordComponent` symbol in its owning record class's
+/// `record_components` list (distinct from the backing record field `VarSymbol`).
+fn is_record_component_sym(ctx: &CompilerContext<'_>, sym: SymId) -> bool {
+    ctx.syms[sym].owner.is_some_and(|owner| {
+        matches!(
+            ctx.syms[owner].detail,
+            SymKind::Class(ref cd) if cd.record_components.contains(&sym)
+        )
+    })
+}
+
+/// Remove declaration metadata for `ann_tsym` (including a synthesized `@Repeatable`
+/// container holding `ann_tsym`) from `sym` (`SymbolMetadata.removeDeclarationMetadata`).
+fn remove_declaration_metadata(ctx: &mut CompilerContext<'_>, sym: SymId, ann_tsym: SymId) {
+    let val_name = ctx.names.value;
+    let attrs = std::mem::take(&mut ctx.syms[sym].metadata.attributes);
+    let mut keep = Vec::with_capacity(attrs.len());
+    for attr in attrs {
+        if ctx.types[attr.ty].tsym == Some(ann_tsym) {
+            continue;
+        }
+        let is_container_for_ann = attr.synthesized
+            && attr.values.first().is_some_and(|&(msym, ref val)| {
+                ctx.syms[msym].name == val_name
+                    && matches!(
+                        val,
+                        Attribute::Array { values, .. }
+                            if matches!(
+                                values.first(),
+                                Some(Attribute::Compound(inner))
+                                    if ctx.types[inner.ty].tsym == Some(ann_tsym)
+                            )
+                    )
+            });
+        if !is_container_for_ann {
+            keep.push(attr);
+        }
+    }
+    ctx.syms[sym].metadata.attributes = keep;
 }
 
 /// Validate a type-use or type-parameter annotation (`Check.validateTypeAnnotation`).
@@ -5090,23 +5386,30 @@ fn get_applicable_targets(
     let mut applicable = HashSet::new();
     let skind = ctx.syms[sym].kind;
     let sflags = ctx.syms[sym].flags;
+    let sname = ctx.syms[sym].name;
     let sty = ctx.syms[sym].ty;
     let sowner_kind = ctx.syms[sym]
         .owner
         .map_or(Kind::Nil, |o| ctx.syms[o].kind);
-    let is_ctor = skind == Kind::Mth && ctx.syms[sym].name == ctx.names.init;
-    let is_record_comp = matches!(
-        ctx.syms[sym].detail,
-        SymKind::Var(ref v) if v.is_record_component
-    );
+    let is_ctor = skind == Kind::Mth && sname == ctx.names.init;
+    let is_record_comp = is_record_component_sym(ctx, sym);
+    let is_pkg_info = skind == Kind::Pck || (skind == Kind::Typ && sname == ctx.names.package_info);
+    let is_mod_info = skind == Kind::Mdl
+        || (skind == Kind::Typ
+            && (sname == ctx.names.module_info || (sflags & flags::MODULE) != 0));
+    let is_normal_type = skind == Kind::Typ && !is_pkg_info && !is_mod_info;
 
     for target in targets {
         if target == ctx.names.elem_type {
-            if skind == Kind::Typ {
+            if is_normal_type {
                 applicable.insert(target);
             }
         } else if target == ctx.names.elem_field {
-            if skind == Kind::Var && sowner_kind != Kind::Mth && (sflags & flags::PARAMETER) == 0 {
+            if skind == Kind::Var
+                && sowner_kind != Kind::Mth
+                && (sflags & flags::PARAMETER) == 0
+                && !is_record_comp
+            {
                 applicable.insert(target);
             }
         } else if target == ctx.names.elem_record_component {
@@ -5130,11 +5433,11 @@ fn get_applicable_targets(
                 applicable.insert(target);
             }
         } else if target == ctx.names.elem_annotation_type {
-            if skind == Kind::Typ && (sflags & flags::ANNOTATION) != 0 {
+            if is_normal_type && (sflags & flags::ANNOTATION) != 0 {
                 applicable.insert(target);
             }
         } else if target == ctx.names.elem_package {
-            if skind == Kind::Pck {
+            if is_pkg_info {
                 applicable.insert(target);
             }
         } else if target == ctx.names.elem_type_use {
@@ -5142,7 +5445,7 @@ fn get_applicable_targets(
             {
                 continue;
             }
-            if skind == Kind::Typ
+            if is_normal_type
                 || skind == Kind::Var
                 || (skind == Kind::Mth
                     && !is_ctor
@@ -5152,10 +5455,10 @@ fn get_applicable_targets(
                 applicable.insert(target);
             }
         } else if target == ctx.names.elem_type_parameter {
-            if skind == Kind::Typ && ctx.types[sty].tag == TypeTag::TypeVar {
+            if is_normal_type && ctx.types[sty].tag == TypeTag::TypeVar {
                 applicable.insert(target);
             }
-        } else if target == ctx.names.elem_module && skind == Kind::Mdl {
+        } else if target == ctx.names.elem_module && is_mod_info {
             applicable.insert(target);
         }
     }

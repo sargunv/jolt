@@ -147,6 +147,16 @@ pub(crate) struct Gen {
 
 /// Entry point called by `JavaCompiler.generate` (`Gen.genClass`).
 pub(crate) fn gen_class(ctx: &mut CompilerContext<'_>, env: EnvId, cdef: TreeId) -> bool {
+    match ctx.trees[cdef].kind {
+        TreeKind::ModuleDecl { .. } | TreeKind::PackageDecl { .. } => return true,
+        TreeKind::ClassDecl { sym: Some(csym), .. }
+            if (ctx.syms[csym].flags & flags::MODULE) != 0
+                || ctx.syms[csym].name == ctx.names.package_info =>
+        {
+            return true;
+        }
+        _ => {}
+    }
     let TreeKind::ClassDecl { sym: Some(csym), .. } = ctx.trees[cdef].kind else {
         return false;
     };
@@ -704,10 +714,28 @@ impl Gen {
             return;
         }
         if let Some(owner) = ctx.syms[msym].owner {
+            let mut matched_tas = Vec::new();
             for ta in &mut ctx.syms[owner].metadata.type_attributes {
                 if ta.position.pos != NOPOS && ta.position.pos == tree_pos {
-                    ta.position.offset = cp;
-                    ta.position.is_valid_offset = true;
+                    let mut filled = ta.clone();
+                    filled.position.offset = cp;
+                    filled.position.is_valid_offset = true;
+                    matched_tas.push(filled);
+                }
+            }
+            if !matched_tas.is_empty() {
+                let code = self.code_mut();
+                for filled in matched_tas {
+                    let dup = code.code_type_annotations.iter().any(|e| {
+                        e.compound.ty == filled.compound.ty
+                            && e.position.pos == filled.position.pos
+                            && e.position.target_type == filled.position.target_type
+                            && e.position.offset == filled.position.offset
+                            && e.position.location == filled.position.location
+                    });
+                    if !dup {
+                        code.code_type_annotations.push(filled);
+                    }
                 }
             }
         }
@@ -2600,7 +2628,10 @@ impl Gen {
                 .map(|t| crate::code::types::erasure(ctx, t))
                 .unwrap_or(ctx.symtab.object_type);
             let same = crate::code::types::is_same_type(ctx, expr_ty, target_ty);
+            let is_object_target = ctx.types[target_ty].tag == TypeTag::Class
+                && ctx.types[target_ty].tsym == ctx.types[ctx.symtab.object_type].tsym;
             let is_super = same
+                || is_object_target
                 || ctx.types[target_ty]
                     .tsym
                     .and_then(|tsym| crate::code::types::as_super(ctx, expr_ty, tsym))
@@ -2676,13 +2707,16 @@ impl Gen {
             return Item::make_dynamic(ctx, sym);
         }
         let owner_kind = ctx.syms[sym].owner.map(|o| ctx.syms[o].kind);
+        let has_local_adr =
+            matches!(&ctx.syms[sym].detail, SymKind::Var(v) if v.adr >= 0);
         if ctx.syms[sym].kind == Kind::Var
-            && matches!(owner_kind, Some(Kind::Mth | Kind::Var))
+            && (matches!(owner_kind, Some(Kind::Mth | Kind::Var)) || has_local_adr)
         {
             return Item::make_local(ctx, sym);
         }
         if ctx.syms[sym].is_static() {
             if !self.is_access_super(ctx)
+                && (ctx.syms[sym].flags & flags::PRIVATE) == 0
                 && ctx.syms[sym].owner.is_some_and(|o| {
                     is_member_of_class(ctx, o, self.encl_class_sym)
                         && !(ctx.syms[o].is_interface()

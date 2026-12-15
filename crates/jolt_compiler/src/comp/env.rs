@@ -123,11 +123,14 @@ impl IndexMut<EnvId> for EnvArena {
 #[derive(Debug, Default)]
 pub(crate) struct Todo {
     queue: VecDeque<EnvId>,
+    seen: hashbrown::HashSet<EnvId>,
 }
 
 impl Todo {
     pub(crate) fn append(&mut self, env: EnvId) {
-        self.queue.push_back(env);
+        if self.seen.insert(env) {
+            self.queue.push_back(env);
+        }
     }
 
     pub(crate) fn pop(&mut self) -> Option<EnvId> {

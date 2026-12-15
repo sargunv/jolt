@@ -1166,7 +1166,12 @@ impl InferenceContext {
             }
 
             let inst_lowers = self.as_inst_types(ctx, &lowers);
-            let proper_lowers: Vec<TypeId> = inst_lowers
+            let grounded_lowers = if outer_eq_from.is_empty() {
+                inst_lowers
+            } else {
+                types::subst_list(ctx, &inst_lowers, &outer_eq_from, &outer_eq_to)
+            };
+            let proper_lowers: Vec<TypeId> = grounded_lowers
                 .into_iter()
                 .filter(|&t| {
                     ctx.types[t].tag != TypeTag::Bot && !types::contains_any(ctx, t, &rest_vars)
@@ -1187,10 +1192,15 @@ impl InferenceContext {
             }
 
             let inst_uppers = self.as_inst_types(ctx, &uppers);
-            let all_uppers_proper = inst_uppers
+            let grounded_uppers = if outer_eq_from.is_empty() {
+                inst_uppers
+            } else {
+                types::subst_list(ctx, &inst_uppers, &outer_eq_from, &outer_eq_to)
+            };
+            let all_uppers_proper = grounded_uppers
                 .iter()
                 .all(|&t| !types::contains_any(ctx, t, &rest_vars));
-            let proper_uppers: Vec<TypeId> = inst_uppers
+            let proper_uppers: Vec<TypeId> = grounded_uppers
                 .into_iter()
                 .filter(|&t| !types::contains_any(ctx, t, &rest_vars))
                 .collect();
@@ -1488,6 +1498,26 @@ pub(crate) fn check_structural_invocation_arg(
     }
     let formal_u = inf_ctx.as_undet_var(ctx, formal);
     let actual_u = inf_ctx.as_undet_var(ctx, actual);
+
+    // 1:1 with OpenJDK `Resolve.MethodResultInfo.check` / `U(found)`:
+    // unwrap captured type variables to their upper bound (unless `found == pt` or `found` is
+    // `pt`'s capture lower bound) and capture the resulting wildcard-parameterized type so
+    // `CAP#1 extends Class<? extends B>` matches `Class<T>` with `T = CAP#2 extends B`.
+    let lower_f = types::cvar_lower_bound(ctx, formal_u);
+    let keep_actual = actual_u == formal_u
+        || types::is_same_tvar(ctx, actual_u, formal_u)
+        || (lower_f != formal_u
+            && (actual_u == lower_f || types::is_same_tvar(ctx, actual_u, lower_f)));
+    let actual_u = if keep_actual {
+        actual_u
+    } else {
+        let u_res = types::cvar_upper_bound(ctx, actual_u);
+        if u_res != actual_u {
+            types::capture(ctx, u_res)
+        } else {
+            actual_u
+        }
+    };
 
     // Handle Bot (`null`) argument against UndetVar: valid (reference type), no non-null lower bound
     if ctx.types[actual_u].tag == TypeTag::Bot {
