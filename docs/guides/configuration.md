@@ -1,21 +1,17 @@
 # Configuration
 
 Jolt has three formatting options: line width, indent width, and tabs or spaces.
-Set them in `jolt.toml` for the CLI, or in `dprint.json` when running Jolt as a
-dprint plugin.
+Set them in `jolt.toml` for the CLI, or in `dprint.json` when running Jolt
+through dprint.
 
-## Create a Config
-
-Create `jolt.toml` in the project root:
+Create a `jolt.toml` with the defaults in your project root:
 
 ```sh
 jolt config init
 ```
 
-It writes every option at its default, with a `#:schema` directive for TOML
-language servers that support JSON Schema, such as Taplo and Tombi.
-
-## Example
+This writes a file with a `#:schema` directive for TOML editors such as Taplo
+and Tombi:
 
 ::: code-group
 
@@ -36,57 +32,56 @@ exclude = ["generated/**"]
 
 :::
 
-## Fields
+## Options
 
-- `root`: marks this directory as the project root when `true`.
-- `format.line-width`: preferred maximum line width. Default `80`.
-- `format.indent-width`: spaces per indentation level when not using tabs.
-  Default `2`.
-- `format.use-tabs`: indent with tabs instead of spaces. Default `false`.
-- `files.include`: globs of source files to format, relative to the config's
-  directory. Default `["**/*.java"]`. A nearer config's list replaces a farther
-  one's.
-- `files.exclude`: globs of source files to skip, relative to the config's
-  directory. Every config's list applies. `.gitignore` and `.ignore` files are
-  always respected too.
+- `root` stops config discovery from walking above this directory when set to
+  `true`. Default is `false`.
+- `format.line-width` sets the target maximum line width in columns. Default is
+  80.
+- `format.indent-width` sets the number of spaces per indentation level, and the
+  column width of a tab. Default is 2.
+- `format.use-tabs` indents with tabs instead of spaces when `true`. Default is
+  `false`.
+- `files.include` lists globs of files to discover in directories, relative to
+  the config's directory. Default is `["**/*.java"]`. A nearer config replaces a
+  farther one's list.
+- `files.exclude` lists globs of files to skip, relative to the config's
+  directory. Exclude lists from every config in scope apply, along with
+  `.gitignore` and `.ignore`.
 
-The globs select the files `jolt format` finds in the directories it is given. A
-file named on the command line is formatted even when no include glob matches
-it, but the exclude globs still apply. So a pre-commit hook that passes the
-changed files by name skips excluded files, such as generated sources.
+A file passed explicitly on the command line is formatted even when no
+`files.include` glob matches it, while `files.exclude` still skips it. A
+pre-commit hook passing staged files by name will still skip generated code.
 
-## Discovery
+## Config discovery
 
-A config file is any of these, in increasing precedence within one directory:
+Within one directory, Jolt looks for these files from lowest to highest
+precedence:
 
-- `.config/jolt/config.toml`
-- `.config/jolt.toml`
-- `jolt.toml`
+1. `.config/jolt/config.toml`
+2. `.config/jolt.toml`
+3. `jolt.toml`
 
-A file's settings come from every config between the project root and the file's
-directory, nearer ones taking precedence. The project root is the nearest
-ancestor with a VCS marker (`.git`, `.hg`, `.jj`, `.svn`) or a config with
-`root = true`, so a nested `root = true` stops inheritance from the directories
-above it. Without one, the project root is the directory `jolt` runs in when the
-file is under it (so `jolt format .`, `jolt format src/A.java` and
-`jolt format --stdin-filename src/A.java -` agree), and otherwise the file's own
-directory.
+For a given Java file, Jolt merges every config between the project root and the
+file's directory, with nearer configs taking precedence. The project root is the
+nearest ancestor containing a VCS directory (`.git`, `.hg`, `.jj`, `.svn`) or a
+config with `root = true`. Without either, the root is the working directory
+when the file sits under it, and the file's own directory otherwise.
 
-## Command-line Overrides
+## Command-line overrides
 
-Options given to `jolt format` override every config:
+Flags on `jolt fmt` override all config files:
 
 ```sh
-jolt format --line-width 100 --indent-width 4 --use-tabs=false .
+jolt fmt --line-width 100 --indent-width 4 --use-tabs=false .
 ```
 
-`--use-tabs` alone means `--use-tabs=true`.
+Passing `--use-tabs` without a value means `--use-tabs=true`. `--include`
+replaces `files.include` and `--exclude` adds to `files.exclude`, both relative
+to the working directory. `--config <path>` loads only that file, and
+`--no-config` ignores all config files; they cannot be combined.
 
-`--include` replaces the include globs and `--exclude` adds exclude globs, both
-relative to the working directory. `--config <path>` loads only that file, and
-`--no-config` loads none; they can't be combined.
-
-## Inspect Configs
+## Inspecting config
 
 List the config files that apply to a directory or file, lowest precedence
 first:
@@ -95,9 +90,8 @@ first:
 jolt config list [path]
 ```
 
-Print the effective config, and for a file path (existing or not) whether the
-include and exclude globs select it. Each glob is relative to the directory of
-the config file that sets it, so a comment after each glob names that file:
+Print the merged effective config, along with comments showing which config set
+each glob and whether a target file is selected:
 
 ```sh
 jolt config resolve [path]
@@ -105,17 +99,17 @@ jolt config resolve [path]
 
 ## dprint
 
-Put options under the `jolt` key of `dprint.json`, in camelCase. dprint's own
-`lineWidth`, `indentWidth`, and `useTabs` apply when the `jolt` key leaves them
-unset.
+Put Jolt options under the `jolt` key in `dprint.json` using camelCase names.
+Any option left unset falls back to dprint's top-level `lineWidth`,
+`indentWidth`, and `useTabs`:
 
 ```json
 { "lineWidth": 100, "jolt": { "indentWidth": 4 } }
 ```
 
-## Schemas
+## JSON schemas
 
-The docs publish the [Jolt config schema](/schemas/jolt-schema.json) and the
-[dprint config schema](/schemas/dprint-schema.json), and each release attaches
-both. `jolt config schema` prints the first, and `jolt config schema --dprint`
-the second.
+Both schemas are published on this site and attached to each GitHub release:
+[jolt-schema.json](/schemas/jolt-schema.json) (`jolt config schema`) and
+[dprint-schema.json](/schemas/dprint-schema.json)
+(`jolt config schema --dprint`).

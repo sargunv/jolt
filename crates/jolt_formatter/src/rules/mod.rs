@@ -1,5 +1,5 @@
 //! The layout rules, one module per area of the language (see
-//! `docs/internals/formatter.md`).
+//! `docs/maintainers/how-it-works.md`).
 
 pub(crate) mod declarations;
 pub(crate) mod expressions;

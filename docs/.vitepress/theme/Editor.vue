@@ -100,13 +100,15 @@ onBeforeUnmount(() => editor.value?.destroy());
 
 <template>
   <div class="editor">
-    <Ruler
-      v-if="editor && width !== undefined"
-      :view="editor"
-      @capacity="emit('capacity', $event)"
-      :model-value="width"
-      @update:model-value="emit('update:width', $event)"
-    />
+    <div v-if="width !== undefined" class="ruler-slot">
+      <Ruler
+        v-if="editor"
+        :view="editor"
+        @capacity="emit('capacity', $event)"
+        :model-value="width"
+        @update:model-value="emit('update:width', $event)"
+      />
+    </div>
     <div ref="container" class="surface" />
   </div>
 </template>

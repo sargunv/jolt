@@ -11,9 +11,12 @@ Fast, opinionated Java formatter.
 - `tools/`: corpus import (`import/import.py`), the baseline outputs
   (`baseline.sh`), the profile-guided release build (`pgo.py`), the optimized
   plugin build (`wasm.sh`), and the benchmark (`bench.py`).
-- `docs/internals/formatter.md`: the formatter design (crates, contracts,
-  comment model, verification). Signatures and per-item contracts live in
-  rustdoc, which `mise run check` builds with warnings denied.
+- `docs/maintainers/how-it-works.md`: high-level formatter architecture (crates,
+  pipeline, comment hooks H1–H5, normalizations N1–N10, hang/hug).
+  `docs/maintainers/testing.md` covers verification and corpus tools;
+  `docs/maintainers/development.md` covers local setup and releases. Signatures
+  and per-item contracts live in rustdoc, which `mise run check` builds with
+  warnings denied.
 - `docs/guides/style.md`: the Java output, rule by rule. A test formats its
   examples (`jolt_formatter/tests/style_guide.rs`).
 
@@ -90,8 +93,8 @@ the reviewer who knows the old behavior reads them.
   than adding a special case to the formatter. Compare with other formatters
   only under "Compared with google-java-format", and check those claims by
   running google-java-format.
-- `docs/internals/formatter.md` explains the design to contributors: the crates,
-  their contracts, and why each mechanism exists.
+- `docs/maintainers/how-it-works.md` narrates how the formatter works for
+  contributors: the crates, pipeline, and why each mechanism exists.
 - Many readers know Java but not formatter internals, and read English as a
   second language, so say what the formatter does in literal terms.
 
@@ -130,8 +133,8 @@ the reviewer who knows the old behavior reads them.
   once, before layout, by `jolt_formatter`'s placement pass, and rules ask it
   (`leading_comments_break` and the other queries) instead of reading trivia.
   Debug builds assert every comment is emitted exactly once.
-- Normalizations are the closed list N1–N10 in `docs/internals/formatter.md`,
-  applied only to recovery-free nodes.
+- Normalizations are the closed list N1–N10 in
+  `docs/maintainers/how-it-works.md`, applied only to recovery-free nodes.
 - Formatter rules must not parse by inspecting token streams. Syntax crates own
   tree shape, recovery accessors, and token ownership; formatter crates consume
   those accessors for layout only.

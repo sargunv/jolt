@@ -903,8 +903,8 @@ impl<S: Sink + ?Sized> Printer<'_, '_, S> {
     }
 }
 
-/// The state of a hung probe (see the printer's section in
-/// `docs/internals/formatter.md`). The value is measured with its outermost
+/// The state of a hung probe (see the printer section in
+/// `docs/maintainers/how-it-works.md`). The value is measured with its outermost
 /// groups and hangs, its breakable parts, flat, noting where each could
 /// break. The probe fits when the value's first line breaks at a required
 /// line break, or at the first line break of the last breakable part before

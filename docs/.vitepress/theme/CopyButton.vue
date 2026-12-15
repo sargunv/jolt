@@ -27,8 +27,11 @@ onBeforeUnmount(() => clearTimeout(timer));
     aria-live="polite"
     :title="share ? 'Copy a link containing your source and settings' : 'Copy to clipboard'"
   >
-    <Icon :name="status === 'Copied' ? 'check' : share ? 'share' : 'copy'" />{{
-      status || label || "Copy"
-    }}
+    <Icon :name="status === 'Copied' ? 'check' : share ? 'share' : 'copy'" /><span
+      class="copy-label"
+      ><span aria-hidden="true">{{ label || "Copy" }}</span
+      ><span aria-hidden="true">Copied</span
+      ><span class="current">{{ status || label || "Copy" }}</span></span
+    >
   </button>
 </template>
