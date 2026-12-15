@@ -1327,6 +1327,10 @@ fn get_annotation_primitive_value(
 ) -> Attribute {
     let res = attr::attrib_expr_with_pt(ctx, tree, env, expected);
     if !types::is_erroneous(ctx, res) {
+        let checked = check::check_type(ctx, ctx.trees[tree].pos, res, expected);
+        if types::is_erroneous(ctx, checked) {
+            return Attribute::Error { ty: expected };
+        }
         let coerced = const_fold::coerce(ctx, res, expected);
         if let Some(cv) = ctx.types[coerced].metadata.const_value.clone() {
             return Attribute::Constant {
@@ -1402,6 +1406,9 @@ fn get_annotation_class_value(
     }
 
     let res = attr::attrib_expr_with_pt(ctx, inner, env, expected);
+    if !types::is_erroneous(ctx, res) {
+        let _ = check::check_type(ctx, pos, res, expected);
+    }
     let class_ty = ctx.trees[selected]
         .ty
         .unwrap_or_else(|| attr::attrib_type(ctx, selected, env));
@@ -2184,9 +2191,20 @@ impl TypeAnnotationOrganizer<'_, '_> {
                             } else {
                                 self.ctx.symtab.no_type
                             };
+                            let is_lambda_param = self.current_lambda.is_some_and(|lam| {
+                                matches!(
+                                    &self.ctx.trees[lam].kind,
+                                    TreeKind::Lambda { params, .. } if params.contains(&tree)
+                                )
+                            });
+                            let alloc_flags = if is_lambda_param {
+                                mod_flags | flags::PARAMETER
+                            } else {
+                                mod_flags
+                            };
                             let alloc = self.ctx.syms.alloc(SymData {
                                 kind: Kind::Var,
-                                flags: mod_flags,
+                                flags: alloc_flags,
                                 name,
                                 owner: Some(self.owner_sym),
                                 ty: placeholder_ty,

@@ -160,9 +160,124 @@ fn flush_deferred_strictfp_for_sym(ctx: &mut CompilerContext<'_>, sym: SymId) {
     }
 }
 
-/// Flush any remaining deferred lint warnings (retained as cross-module hook; per-member
-/// `strictfp` warnings are flushed in declaration order during `check_class_decl_members`).
-pub(crate) fn flush_deferred_lint(_ctx: &mut CompilerContext<'_>) {}
+/// Flush any remaining deferred lint warnings and check compilation-unit imports in
+/// `TypeEnter`/`MemberEnter` completion order (before `Attr` runs on class bodies).
+pub(crate) fn flush_deferred_lint(ctx: &mut CompilerContext<'_>) {
+    let mut units: Vec<(usize, TreeId)> = Vec::new();
+    let mut seen: HashSet<TreeId> = HashSet::new();
+    for &cenv in ctx.type_envs.values() {
+        let tl = ctx.envs[cenv].toplevel;
+        if seen.insert(tl)
+            && let TreeKind::CompilationUnit { source_index, .. } = ctx.trees[tl].kind
+        {
+            units.push((source_index, tl));
+        }
+    }
+    units.sort_by_key(|&(src_idx, _)| src_idx);
+    for (_, tl) in units {
+        check_compilation_unit_imports(ctx, tl);
+        check_unit_referenced_imports(ctx, tl);
+    }
+}
+
+/// Trigger import checking on source compilation units referenced by member signatures of `tl`
+/// (matching javac `MemberEnter` on-demand `TypeEnter.ImportsPhase` ordering).
+fn check_unit_referenced_imports(ctx: &mut CompilerContext<'_>, tl: TreeId) {
+    let defs = match &ctx.trees[tl].kind {
+        TreeKind::CompilationUnit { defs, .. } => defs.clone(),
+        _ => return,
+    };
+    for def in defs {
+        check_class_referenced_imports(ctx, def);
+    }
+}
+
+fn check_class_referenced_imports(ctx: &mut CompilerContext<'_>, tree: TreeId) {
+    let TreeKind::ClassDecl {
+        extending,
+        implementing,
+        defs,
+        ..
+    } = ctx.trees[tree].kind.clone()
+    else {
+        return;
+    };
+    if let Some(ext) = extending {
+        check_type_tree_referenced_imports(ctx, ext);
+    }
+    for itf in implementing {
+        check_type_tree_referenced_imports(ctx, itf);
+    }
+    for def in defs {
+        match ctx.trees[def].kind.clone() {
+            TreeKind::ClassDecl { .. } => check_class_referenced_imports(ctx, def),
+            TreeKind::VarDecl {
+                vartype: Some(vt), ..
+            } => check_type_tree_referenced_imports(ctx, vt),
+            TreeKind::MethodDecl {
+                restype,
+                params,
+                thrown,
+                ..
+            } => {
+                if let Some(rt) = restype {
+                    check_type_tree_referenced_imports(ctx, rt);
+                }
+                for p in params {
+                    if let TreeKind::VarDecl {
+                        vartype: Some(vt), ..
+                    } = ctx.trees[p].kind
+                    {
+                        check_type_tree_referenced_imports(ctx, vt);
+                    }
+                }
+                for th in thrown {
+                    check_type_tree_referenced_imports(ctx, th);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn check_type_tree_referenced_imports(ctx: &mut CompilerContext<'_>, tree: TreeId) {
+    let sym_opt = match ctx.trees[tree].kind.clone() {
+        TreeKind::Ident { sym, .. } => sym.or_else(|| ctx.trees[tree].ty.and_then(|t| ctx.types[t].tsym)),
+        TreeKind::Select { selected, sym, .. } => {
+            check_type_tree_referenced_imports(ctx, selected);
+            sym.or_else(|| ctx.trees[tree].ty.and_then(|t| ctx.types[t].tsym))
+        }
+        TreeKind::TypeApply { clazz, arguments } => {
+            check_type_tree_referenced_imports(ctx, clazz);
+            for a in arguments {
+                check_type_tree_referenced_imports(ctx, a);
+            }
+            None
+        }
+        TreeKind::TypeArray { elemtype } => {
+            check_type_tree_referenced_imports(ctx, elemtype);
+            None
+        }
+        TreeKind::AnnotatedType {
+            underlying_type, ..
+        } => {
+            check_type_tree_referenced_imports(ctx, underlying_type);
+            None
+        }
+        TreeKind::Wildcard { inner: Some(i), .. } => {
+            check_type_tree_referenced_imports(ctx, i);
+            None
+        }
+        _ => None,
+    };
+    if let Some(s) = sym_opt
+        && ctx.syms[s].kind == Kind::Typ
+        && let Some(&tenv) = ctx.type_envs.get(&s)
+    {
+        let ref_tl = ctx.envs[tenv].toplevel;
+        check_compilation_unit_imports(ctx, ref_tl);
+    }
+}
 
 /// Compute the active `Lint` suppression mask at source position `pos` inside the current class.
 fn lint_at_pos(ctx: &CompilerContext<'_>, pos: Pos) -> Lint {
@@ -1510,25 +1625,74 @@ pub(crate) fn check_class(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId) 
     }
 
     // 2. Check sealed hierarchy rules (JLS §8.1.1.2, §9.1.1.4).
-    check_sealed_class(ctx, pos, csym);
+    check_sealed_class(ctx, pos, csym, cdef_opt);
+
+    // 2b. Check generic class cannot extend `java.lang.Throwable` (`Attr.java:5652`, JLS §8.1.2).
+    if !types::all_params(ctx, cty).is_empty()
+        && types::is_subtype(ctx, cty, ctx.symtab.throwable_type)
+    {
+        let err_pos = cdef_opt
+            .and_then(|cdef| match ctx.trees[cdef].kind {
+                TreeKind::ClassDecl { extending, .. } => extending.map(|e| ctx.trees[e].pos),
+                _ => None,
+            })
+            .unwrap_or(pos);
+        ctx.log.error(
+            err_pos,
+            "compiler.err.generic.throwable",
+            Vec::new(),
+            "a generic class may not extend java.lang.Throwable".to_owned(),
+        );
+    }
+
+    // 2c. Check class bounds: cannot inherit the same parameterized interface with different args
+    //     (`Check.checkClassBounds`).
+    check_class_bounds(ctx, pos, cty);
+
+    // 2d. Check compatible supertypes and default method clashes (`Check.checkCompatibleSupertypes`
+    //     / `Check.checkDefaultMethodClashes`).
+    if (cflags & flags::ANNOTATION) == 0 {
+        check_compatible_supertypes(ctx, pos, cty);
+        check_default_method_clashes(ctx, pos, cty);
+    }
 
     // Collect method declaration positions and run AST-level class checks when `cdef` is available.
     let mut method_positions: HashMap<SymId, Pos> = HashMap::new();
+    let mut method_trees: HashMap<SymId, TreeId> = HashMap::new();
     if let Some(cdef) = cdef_opt
         && let TreeKind::ClassDecl { ref defs, .. } = ctx.trees[cdef].kind
     {
         for &def in defs {
             if let TreeKind::MethodDecl { sym: Some(msym), .. } = ctx.trees[def].kind {
                 method_positions.insert(msym, ctx.trees[def].pos);
+                method_trees.insert(msym, def);
             }
         }
     }
 
     // 3. Check all concrete methods overriding supertype methods (final, static/instance,
     //    return type, access, unchecked return/throws, deprecated override, override clashes).
-    check_member_overrides(ctx, pos, csym, &method_positions);
+    check_member_overrides(ctx, pos, csym, &method_positions, &method_trees);
 
-    // 4. Check that a non-abstract class implements all abstract methods.
+    // 3b. Check inherited implementations against abstract superinterface methods
+    //     (`Check.checkImplementations`).
+    check_implementations(ctx, pos, csym);
+
+    // 4. Mark enums with specialized constants and unimplemented abstract methods as implicitly
+    //    `ABSTRACT` (`Symbol.ClassSymbol.markAbstractIfNeeded`, `Attr.java:5604`), then check that
+    //    non-abstract classes implement all abstract methods (`Check.checkAllDefined`).
+    if cenv_opt.is_some()
+        && (cflags & flags::ENUM) != 0
+        && (cflags & (flags::FINAL | flags::ABSTRACT)) == 0
+    {
+        let st = types::supertype(ctx, cty);
+        if ctx.types[st].tsym == ctx.types[ctx.symtab.enum_type].tsym
+            && types::first_unimplemented_abstract(ctx, csym).is_some()
+        {
+            ctx.syms[csym].flags |= flags::ABSTRACT;
+        }
+    }
+    let cflags = ctx.syms[csym].flags;
     if (cflags & (flags::ABSTRACT | flags::INTERFACE)) == 0
         && let Some(unimpl) = types::first_unimplemented_abstract(ctx, csym)
     {
@@ -1545,6 +1709,9 @@ pub(crate) fn check_class(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId) 
         );
     }
 
+    // 4b. Check `@FunctionalInterface` validity (`Check.checkFunctionalInterface`).
+    check_functional_interface(ctx, pos, csym, cdef_opt);
+
     // 5. Check inherited method erasure clashes across closure.
     check_inherited_clashes(ctx, pos, csym, &method_positions);
 
@@ -1559,9 +1726,33 @@ pub(crate) fn check_class(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId) 
     }
 }
 
-fn check_sealed_class(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId) {
+fn check_sealed_class(
+    ctx: &mut CompilerContext<'_>,
+    pos: Pos,
+    csym: SymId,
+    cdef_opt: Option<TreeId>,
+) {
     let cflags = ctx.syms[csym].flags;
     let cty = ctx.syms[csym].ty;
+
+    // A non-sealed class/interface must not declare a `permits` clause (`Attr.java:5445`).
+    if (cflags & flags::SEALED) == 0 {
+        let has_permits = cdef_opt.is_some_and(|cdef| {
+            matches!(
+                &ctx.trees[cdef].kind,
+                TreeKind::ClassDecl { permitting, .. } if !permitting.is_empty()
+            )
+        });
+        if has_permits {
+            let cname = sym_display_name(ctx, csym);
+            ctx.log.error(
+                pos,
+                "compiler.err.invalid.permits.clause",
+                vec![format!("(compiler.misc.must.be.sealed: {cname})")],
+                format!("invalid permits clause: {cname} must be sealed"),
+            );
+        }
+    }
 
     // Check if any direct supertype is sealed.
     let direct_supers = types::direct_supertypes(ctx, cty);
@@ -1618,7 +1809,8 @@ fn check_sealed_class(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId) {
     }
 
     // If csym itself is sealed, it must have at least one permitted subclass and every
-    // permitted subclass must directly extend/implement csym.
+    // permitted subclass must directly extend/implement csym (and be in the same package
+    // when in the unnamed module, JLS §8.1.6).
     if (cflags & flags::SEALED) != 0 {
         let permitted = match &ctx.syms[csym].detail {
             SymKind::Class(cd) => cd.permitted.clone(),
@@ -1632,6 +1824,14 @@ fn check_sealed_class(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId) {
                 "sealed class must have subclasses".to_owned(),
             );
         }
+        let c_pkg = packge(ctx, csym);
+        let in_unnamed_module = c_pkg.is_some_and(|p| {
+            matches!(
+                &ctx.syms[p].detail,
+                SymKind::Package(pd)
+                    if pd.modle.is_none() || pd.modle == Some(ctx.symtab.unnamed_module)
+            )
+        });
         let mut seen_perm = HashSet::new();
         for psub in permitted {
             if !seen_perm.insert(psub) {
@@ -1647,6 +1847,19 @@ fn check_sealed_class(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId) {
             ctx.complete(psub);
             let pty = ctx.syms[psub].ty;
             if types::is_erroneous(ctx, pty) {
+                continue;
+            }
+            if in_unnamed_module && packge(ctx, psub) != c_pkg {
+                let pname = sym_display_name(ctx, psub);
+                let cname = sym_display_name(ctx, csym);
+                ctx.log.error(
+                    pos,
+                    "compiler.err.class.in.unnamed.module.cant.extend.sealed.in.diff.package",
+                    vec![pname.clone(), cname.clone()],
+                    format!(
+                        "class {pname} in unnamed module cannot extend sealed class {cname} in a different package"
+                    ),
+                );
                 continue;
             }
             let p_supers = types::direct_supertypes(ctx, pty);
@@ -1665,11 +1878,488 @@ fn check_sealed_class(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId) {
     }
 }
 
+/// Check that `ty` does not inherit the same parameterized interface with different type arguments
+/// (`Check.checkClassBounds`).
+fn check_class_bounds(ctx: &mut CompilerContext<'_>, pos: Pos, ty: TypeId) {
+    let mut seen: HashMap<SymId, TypeId> = HashMap::new();
+    let mut visited: HashSet<SymId> = HashSet::new();
+    check_class_bounds_rec(ctx, pos, ty, &mut seen, &mut visited, 0);
+}
+
+fn check_class_bounds_rec(
+    ctx: &mut CompilerContext<'_>,
+    pos: Pos,
+    ty: TypeId,
+    seen: &mut HashMap<SymId, TypeId>,
+    visited: &mut HashSet<SymId>,
+    depth: usize,
+) {
+    if depth >= 64 || types::is_erroneous(ctx, ty) {
+        return;
+    }
+    if let Some(tsym) = ctx.types[ty].tsym
+        && !visited.insert(tsym)
+    {
+        return;
+    }
+    let ty_is_class = ctx.types[ty].tag == TypeTag::Class;
+    for it in types::interfaces(ctx, ty) {
+        if ty_is_class && ctx.types[it].tag != TypeTag::Class {
+            continue;
+        }
+        let Some(isym) = ctx.types[it].tsym else {
+            continue;
+        };
+        if let Some(oldit) = seen.insert(isym, it) {
+            let oldparams = types::all_params(ctx, oldit);
+            let newparams = types::all_params(ctx, it);
+            let equiv = oldparams.len() == newparams.len()
+                && types::contains_type_equivalents(ctx, &oldparams, &newparams);
+            if !equiv {
+                let iname = sym_display_name(ctx, isym);
+                let old_s = oldparams
+                    .iter()
+                    .map(|&t| type_display_name(ctx, t))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let new_s = newparams
+                    .iter()
+                    .map(|&t| type_display_name(ctx, t))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                ctx.log.error(
+                    pos,
+                    "compiler.err.cant.inherit.diff.arg",
+                    vec![iname.clone(), old_s.clone(), new_s.clone()],
+                    format!(
+                        "{iname} cannot be inherited with different arguments: <{old_s}> and <{new_s}>"
+                    ),
+                );
+            }
+        } else {
+            check_class_bounds_rec(ctx, pos, it, seen, visited, depth + 1);
+        }
+    }
+    let st = types::supertype(ctx, ty);
+    if ty_is_class && ctx.types[st].tag != TypeTag::Class {
+        return;
+    }
+    if st != ctx.symtab.no_type && st != ty {
+        check_class_bounds_rec(ctx, pos, st, seen, visited, depth + 1);
+    }
+}
+
+/// Check that all abstract methods inherited from supertypes have mutually compatible return types
+/// (`Check.checkCompatibleSupertypes` / `firstIncompatibility`).
+fn check_compatible_supertypes(ctx: &mut CompilerContext<'_>, pos: Pos, site: TypeId) {
+    let Some(site_sym) = ctx.types[site].tsym else {
+        return;
+    };
+    let mut supertypes = types::interfaces(ctx, site);
+    let st = types::supertype(ctx, site);
+    if ctx.types[st].tag == TypeTag::Class
+        && ctx.types[st]
+            .tsym
+            .is_some_and(|s| (ctx.syms[s].flags & flags::ABSTRACT) != 0)
+    {
+        supertypes.insert(0, st);
+    }
+    for i in 0..supertypes.len() {
+        for j in 0..i {
+            if !check_compatible_abstracts(ctx, pos, supertypes[i], supertypes[j], site, site_sym) {
+                return;
+            }
+        }
+    }
+}
+
+fn collect_supertype_map(
+    ctx: &mut CompilerContext<'_>,
+    ty: TypeId,
+    skip: Option<&HashMap<SymId, TypeId>>,
+    out: &mut HashMap<SymId, TypeId>,
+    depth: usize,
+) {
+    if depth >= 64 || ctx.types[ty].tag != TypeTag::Class {
+        return;
+    }
+    let Some(tsym) = ctx.types[ty].tsym else {
+        return;
+    };
+    if skip.is_some_and(|sk| sk.contains_key(&tsym)) || out.contains_key(&tsym) {
+        return;
+    }
+    out.insert(tsym, ty);
+    let st = types::supertype(ctx, ty);
+    if st != ctx.symtab.no_type && st != ty {
+        collect_supertype_map(ctx, st, skip, out, depth + 1);
+    }
+    for itf in types::interfaces(ctx, ty) {
+        collect_supertype_map(ctx, itf, skip, out, depth + 1);
+    }
+}
+
+fn check_compatible_abstracts(
+    ctx: &mut CompilerContext<'_>,
+    pos: Pos,
+    t1: TypeId,
+    t2: TypeId,
+    site: TypeId,
+    site_sym: SymId,
+) -> bool {
+    let mut map1: HashMap<SymId, TypeId> = HashMap::new();
+    collect_supertype_map(ctx, t1, None, &mut map1, 0);
+    let mut map2: HashMap<SymId, TypeId> = HashMap::new();
+    collect_supertype_map(ctx, t2, Some(&map1), &mut map2, 0);
+
+    for (&sym3, &t3) in &map1 {
+        ctx.complete(sym3);
+        let scope3 = match &ctx.syms[sym3].detail {
+            SymKind::Class(c) => c.members_field,
+            _ => None,
+        };
+        let Some(sc3) = scope3 else { continue };
+        let members3 = ctx.scopes.local_symbols(sc3);
+        for s1 in members3 {
+            if ctx.syms[s1].kind != Kind::Mth
+                || ctx.syms[s1].name == ctx.names.init
+                || ctx.syms[s1].name == ctx.names.clinit
+                || (ctx.syms[s1].flags & (flags::SYNTHETIC | flags::BRIDGE | flags::PRIVATE | flags::STATIC)) != 0
+                || !types::is_inherited_in(ctx, s1, site_sym)
+            {
+                continue;
+            }
+            if let Some(impl_m) = types::implementation(ctx, s1, site_sym, false)
+                && (ctx.syms[impl_m].flags & flags::ABSTRACT) == 0
+            {
+                continue;
+            }
+            let s1_name = ctx.syms[s1].name;
+            let mut st1_opt: Option<TypeId> = None;
+            for (&sym4, &t4) in &map2 {
+                ctx.complete(sym4);
+                let scope4 = match &ctx.syms[sym4].detail {
+                    SymKind::Class(c) => c.members_field,
+                    _ => None,
+                };
+                let Some(sc4) = scope4 else { continue };
+                for s2 in ctx.scopes.get_symbols_by_name(sc4, s1_name) {
+                    if s1 == s2
+                        || ctx.syms[s2].kind != Kind::Mth
+                        || (ctx.syms[s2].flags & (flags::SYNTHETIC | flags::BRIDGE | flags::PRIVATE | flags::STATIC)) != 0
+                        || !types::is_inherited_in(ctx, s2, site_sym)
+                    {
+                        continue;
+                    }
+                    let st1 = *st1_opt.get_or_insert_with(|| types::member_type(ctx, t3, s1));
+                    let st2 = types::member_type(ctx, t4, s2);
+                    if types::override_equivalent(ctx, st1, st2) {
+                        let tv1 = types::type_args(ctx, st1);
+                        let tv2 = types::type_args(ctx, st2);
+                        let rt1 = types::return_type(ctx, st1);
+                        let rt2 = if tv1.len() == tv2.len() && !tv1.is_empty() {
+                            types::subst(ctx, types::return_type(ctx, st2), &tv2, &tv1)
+                        } else {
+                            types::return_type(ctx, st2)
+                        };
+                        let mut ignored1 = false;
+                        let mut ignored2 = false;
+                        let compat = types::is_same_type(ctx, rt1, rt2)
+                            || (!types::is_primitive_or_void(ctx, rt1)
+                                && !types::is_primitive_or_void(ctx, rt2)
+                                && (types::covariant_return_type(ctx, rt1, rt2, &mut ignored1)
+                                    || types::covariant_return_type(ctx, rt2, rt1, &mut ignored2)))
+                            || has_common_overrider_in(ctx, s1, s2, site);
+                        if !compat {
+                            let t3_s = type_display_name(ctx, t3);
+                            let t4_s = type_display_name(ctx, t4);
+                            let mname = ctx.names.as_str(s1_name).to_owned();
+                            let params_s = types::param_types(ctx, st2)
+                                .into_iter()
+                                .map(|p| type_display_name(ctx, p))
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            ctx.log.error(
+                                pos,
+                                "compiler.err.types.incompatible",
+                                vec![
+                                    t3_s.clone(),
+                                    t4_s.clone(),
+                                    format!(
+                                        "(compiler.misc.incompatible.diff.ret: {mname}, {params_s})"
+                                    ),
+                                ],
+                                format!(
+                                    "types {t3_s} and {t4_s} are incompatible; both define {mname}({params_s}), but with unrelated return types"
+                                ),
+                            );
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn has_common_overrider_in(
+    ctx: &mut CompilerContext<'_>,
+    s1: SymId,
+    s2: SymId,
+    site: TypeId,
+) -> bool {
+    let st1 = types::member_type(ctx, site, s1);
+    let st2 = types::member_type(ctx, site, s2);
+    let name = ctx.syms[s1].name;
+    let mut sups: HashMap<SymId, TypeId> = HashMap::new();
+    collect_supertype_map(ctx, site, None, &mut sups, 0);
+    for &sup_sym in sups.keys() {
+        let scope = match &ctx.syms[sup_sym].detail {
+            SymKind::Class(c) => c.members_field,
+            _ => None,
+        };
+        let Some(sc) = scope else { continue };
+        for s3 in ctx.scopes.get_symbols_by_name(sc, name) {
+            if s3 == s1
+                || s3 == s2
+                || ctx.syms[s3].kind != Kind::Mth
+                || (ctx.syms[s3].flags & (flags::BRIDGE | flags::SYNTHETIC)) != 0
+            {
+                continue;
+            }
+            let st3 = types::member_type(ctx, site, s3);
+            let mut w1 = false;
+            let mut w2 = false;
+            if types::override_equivalent(ctx, st3, st1)
+                && types::override_equivalent(ctx, st3, st2)
+                && types::return_type_substitutable(ctx, st3, st1, &mut w1)
+                && types::return_type_substitutable(ctx, st3, st2, &mut w2)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Check for unrelated default/abstract interface method clashes (`Check.checkDefaultMethodClashes`).
+fn check_default_method_clashes(ctx: &mut CompilerContext<'_>, pos: Pos, site: TypeId) {
+    let Some(site_sym) = ctx.types[site].tsym else {
+        return;
+    };
+    let all_syms = types::members_closure_symbols(ctx, site, false);
+    let mut reported_names: HashSet<NameId> = HashSet::new();
+    for m in all_syms {
+        if ctx.syms[m].kind != Kind::Mth
+            || (ctx.syms[m].flags & flags::DEFAULT) == 0
+            || ctx.syms[m].name == ctx.names.init
+            || !types::is_inherited_in(ctx, m, site_sym)
+        {
+            continue;
+        }
+        let prov = types::interface_candidates(ctx, site, m);
+        if prov.len() > 1 {
+            let mut defaults = Vec::new();
+            let mut abstracts = Vec::new();
+            for p in prov {
+                let pf = ctx.syms[p].flags;
+                if (pf & flags::DEFAULT) != 0 {
+                    defaults.push(p);
+                } else if (pf & flags::ABSTRACT) != 0 {
+                    abstracts.push(p);
+                }
+            }
+            if !defaults.is_empty() && defaults.len() + abstracts.len() >= 2 {
+                let mname_id = ctx.syms[m].name;
+                if !reported_names.insert(mname_id) {
+                    continue;
+                }
+                let s1 = defaults[0];
+                let s2 = if defaults.len() > 1 {
+                    defaults[1]
+                } else {
+                    abstracts[0]
+                };
+                let loc1 = sym_location_name(ctx, s1);
+                let loc2 = sym_location_name(ctx, s2);
+                let mname = ctx.names.as_str(mname_id).to_owned();
+                let m_member_ty = types::member_type(ctx, site, m);
+                let params_s = types::param_types(ctx, m_member_ty)
+                    .into_iter()
+                    .map(|p| type_display_name(ctx, p))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let frag_key = if defaults.len() > 1 {
+                    "compiler.misc.incompatible.unrelated.defaults"
+                } else {
+                    "compiler.misc.incompatible.abstract.default"
+                };
+                ctx.log.error(
+                    pos,
+                    "compiler.err.types.incompatible",
+                    vec![
+                        loc1.clone(),
+                        loc2.clone(),
+                        format!(
+                            "({frag_key}: {}, {}, {mname}, {params_s}, {loc1}, {loc2})",
+                            kind_name(ctx, site_sym),
+                            type_display_name(ctx, site)
+                        ),
+                    ],
+                    format!(
+                        "{} inherits unrelated defaults for {mname}({params_s}) from types {loc1} and {loc2}",
+                        sym_display_name(ctx, site_sym)
+                    ),
+                );
+            }
+        }
+    }
+}
+
+/// Check that inherited methods implementing abstract superinterface methods conform to them
+/// (`Check.checkImplementations`).
+fn check_implementations(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId) {
+    let cty = ctx.syms[csym].ty;
+    let c_is_intf = (ctx.syms[csym].flags & flags::INTERFACE) != 0;
+    let closure = types::closure(ctx, cty);
+    for sup_ty in closure {
+        let Some(lc) = ctx.types[sup_ty].tsym else {
+            continue;
+        };
+        if (ctx.syms[lc].flags & flags::ABSTRACT) == 0 {
+            continue;
+        }
+        ctx.complete(lc);
+        let scope = match &ctx.syms[lc].detail {
+            SymKind::Class(c) => c.members_field,
+            _ => None,
+        };
+        let Some(sc) = scope else { continue };
+        for sym in ctx.scopes.local_symbols(sc) {
+            if ctx.syms[sym].kind != Kind::Mth
+                || (ctx.syms[sym].flags & (flags::STATIC | flags::ABSTRACT)) != flags::ABSTRACT
+            {
+                continue;
+            }
+            let Some(impl_m) = types::implementation(ctx, sym, csym, false) else {
+                continue;
+            };
+            if impl_m == sym || ctx.syms[impl_m].owner == Some(csym) {
+                continue;
+            }
+            let impl_owner_is_intf = ctx.syms[impl_m]
+                .owner
+                .is_some_and(|o| (ctx.syms[o].flags & flags::INTERFACE) != 0);
+            if impl_owner_is_intf != c_is_intf {
+                continue;
+            }
+            let m_flags = ctx.syms[impl_m].flags;
+            let o_flags = ctx.syms[sym].flags;
+            if (m_flags & (flags::SYNTHETIC | flags::BRIDGE)) != 0
+                || (o_flags & flags::SYNTHETIC) != 0
+            {
+                continue;
+            }
+            if (m_flags & flags::STATIC) != 0 && (o_flags & flags::STATIC) == 0 {
+                let frag = cannot_override_frag(ctx, impl_m, sym);
+                ctx.log.error(
+                    pos,
+                    "compiler.err.override.static",
+                    vec![frag],
+                    format!(
+                        "static method {} cannot hide instance method from {}",
+                        ctx.names.as_str(ctx.syms[impl_m].name),
+                        sym_display_name(ctx, lc)
+                    ),
+                );
+                continue;
+            }
+            if access_rank(m_flags) < access_rank(o_flags) {
+                let frag = cannot_override_frag(ctx, impl_m, sym);
+                let req_acc = if (o_flags & flags::ACCESS_FLAGS) == 0 {
+                    "package".to_owned()
+                } else {
+                    format_flags(o_flags & flags::ACCESS_FLAGS)
+                };
+                ctx.log.error(
+                    pos,
+                    "compiler.err.override.weaker.access",
+                    vec![frag, req_acc],
+                    format!(
+                        "{} cannot implement {} in {}: attempting to assign weaker access privileges",
+                        ctx.names.as_str(ctx.syms[impl_m].name),
+                        ctx.names.as_str(ctx.syms[sym].name),
+                        sym_display_name(ctx, lc)
+                    ),
+                );
+            }
+        }
+    }
+}
+
+/// Check `@FunctionalInterface` annotated interfaces have a valid single abstract method and are
+/// not `sealed` (`Check.checkFunctionalInterface`).
+fn check_functional_interface(
+    ctx: &mut CompilerContext<'_>,
+    pos: Pos,
+    csym: SymId,
+    cdef_opt: Option<TreeId>,
+) {
+    let fi_tsym = ctx.types[ctx.symtab.functional_interface_type].tsym;
+    if fi_tsym.is_none() {
+        return;
+    }
+    let has_fi = ctx.syms[csym]
+        .metadata
+        .attributes
+        .iter()
+        .any(|c| ctx.types[c.ty].tsym == fi_tsym);
+    if !has_fi {
+        return;
+    }
+    let cflags = ctx.syms[csym].flags;
+    if (cflags & flags::INTERFACE) == 0 || (cflags & flags::ANNOTATION) != 0 {
+        return;
+    }
+    let is_sealed = (cflags & flags::SEALED) != 0;
+    let has_sam = !is_sealed && types::find_descriptor_symbol(ctx, csym).is_some();
+    if !has_sam {
+        let ann_pos = cdef_opt
+            .and_then(|cdef| {
+                let TreeKind::ClassDecl { mods, .. } = ctx.trees[cdef].kind else {
+                    return None;
+                };
+                let TreeKind::Modifiers { ref annotations, .. } = ctx.trees[mods].kind else {
+                    return None;
+                };
+                annotations.iter().find_map(|&a| {
+                    ctx.trees[a]
+                        .ty
+                        .and_then(|t| ctx.types[t].tsym)
+                        .filter(|&s| Some(s) == fi_tsym)
+                        .map(|_| ctx.trees[a].pos)
+                })
+            })
+            .unwrap_or(pos);
+        let cname = sym_display_name(ctx, csym);
+        ctx.log.error(
+            ann_pos,
+            "compiler.err.bad.functional.intf.anno.1",
+            vec![format!("(compiler.misc.not.a.functional.intf: {cname})")],
+            format!(
+                "Unexpected @FunctionalInterface annotation: {cname} is not a functional interface"
+            ),
+        );
+    }
+}
+
 fn check_member_overrides(
     ctx: &mut CompilerContext<'_>,
     class_pos: Pos,
     csym: SymId,
     method_positions: &HashMap<SymId, Pos>,
+    method_trees: &HashMap<SymId, TreeId>,
 ) {
     let members_scope = match &ctx.syms[csym].detail {
         SymKind::Class(c) => c.members_field,
@@ -1694,14 +2384,51 @@ fn check_member_overrides(
 
     let class_lint = effective_lint(ctx, csym);
     let closure = types::closure(ctx, cty);
+    let override_tsym = ctx.types[ctx.symtab.override_type].tsym;
+    let has_erroneous_super = closure.iter().any(|&st| types::is_erroneous(ctx, st));
+    let record_accessors: HashSet<SymId> = if (ctx.syms[csym].flags & flags::RECORD) != 0 {
+        match &ctx.syms[csym].detail {
+            SymKind::Class(cd) => cd
+                .record_components
+                .iter()
+                .filter_map(|&rc| match &ctx.syms[rc].detail {
+                    SymKind::Var(vd) => vd.accessor,
+                    _ => None,
+                })
+                .collect(),
+            _ => HashSet::new(),
+        }
+    } else {
+        HashSet::new()
+    };
+
     for m in methods {
         let m_flags = ctx.syms[m].flags;
         let m_name = ctx.syms[m].name;
-        if (m_flags & flags::PRIVATE) != 0 {
+        let pos = method_positions.get(&m).copied().unwrap_or(class_pos);
+        let explicit_override = override_tsym.is_some()
+            && ctx.syms[m]
+                .metadata
+                .attributes
+                .iter()
+                .any(|c| ctx.types[c.ty].tsym == override_tsym);
+
+        if (m_flags & flags::PRIVATE) != 0 && (m_flags & flags::STATIC) != 0 {
+            if explicit_override && !has_erroneous_super {
+                let err_pos =
+                    override_annotation_pos(ctx, method_trees.get(&m).copied(), override_tsym)
+                        .unwrap_or(pos);
+                ctx.log.error(
+                    err_pos,
+                    "compiler.err.static.methods.cannot.be.annotated.with.override",
+                    Vec::new(),
+                    "static methods cannot be annotated with @Override".to_owned(),
+                );
+            }
             continue;
         }
-        let pos = method_positions.get(&m).copied().unwrap_or(class_pos);
         let m_lint = effective_lint(ctx, m);
+        let mut overrode_any = false;
 
         for &sup_ty in &closure {
             let Some(sup_sym) = ctx.types[sup_ty].tsym else {
@@ -1719,12 +2446,15 @@ fn check_member_overrides(
                 continue;
             };
             let sup_methods = ctx.scopes.get_symbols_by_name(sup_scope, m_name);
+            let sup_is_intf = (ctx.syms[sup_sym].flags & flags::INTERFACE) != 0;
             for other in sup_methods {
                 if ctx.syms[other].kind != Kind::Mth {
                     continue;
                 }
                 let other_flags = ctx.syms[other].flags;
-                if (other_flags & flags::PRIVATE) != 0 {
+                if (other_flags & flags::PRIVATE) != 0
+                    || (sup_is_intf && (other_flags & flags::STATIC) != 0)
+                {
                     continue;
                 }
                 let m_ty = types::member_type(ctx, cty, m);
@@ -1802,9 +2532,10 @@ fn check_member_overrides(
                 if m_static {
                     continue;
                 }
-                if !types::overrides(ctx, m, other, csym) {
+                if !types::overrides_ex(ctx, m, other, csym, false, true) {
                     continue;
                 }
+                overrode_any = true;
                 // Check final override
                 if (other_flags & flags::FINAL) != 0 {
                     let mname = ctx.names.as_str(m_name).to_owned();
@@ -1878,7 +2609,59 @@ fn check_member_overrides(
                 }
             }
         }
+
+        // Validate `@Override` annotation (`Check.java:2146-2163`).
+        if explicit_override
+            && !overrode_any
+            && !has_erroneous_super
+            && !record_accessors.contains(&m)
+            && !types::overrides_object_method(ctx, csym, m)
+        {
+            let err_pos =
+                override_annotation_pos(ctx, method_trees.get(&m).copied(), override_tsym)
+                    .unwrap_or(pos);
+            if (m_flags & flags::STATIC) != 0 {
+                ctx.log.error(
+                    err_pos,
+                    "compiler.err.static.methods.cannot.be.annotated.with.override",
+                    Vec::new(),
+                    "static methods cannot be annotated with @Override".to_owned(),
+                );
+            } else {
+                ctx.log.error(
+                    err_pos,
+                    "compiler.err.method.does.not.override.superclass",
+                    Vec::new(),
+                    "method does not override or implement a method from a supertype".to_owned(),
+                );
+            }
+        }
     }
+}
+
+fn override_annotation_pos(
+    ctx: &CompilerContext<'_>,
+    mtree: Option<TreeId>,
+    override_tsym: Option<SymId>,
+) -> Option<Pos> {
+    let mtree = mtree?;
+    let override_tsym = override_tsym?;
+    let TreeKind::MethodDecl { mods, .. } = ctx.trees[mtree].kind else {
+        return None;
+    };
+    let TreeKind::Modifiers {
+        ref annotations, ..
+    } = ctx.trees[mods].kind
+    else {
+        return None;
+    };
+    annotations.iter().find_map(|&a| {
+        ctx.trees[a]
+            .ty
+            .and_then(|t| ctx.types[t].tsym)
+            .filter(|&s| s == override_tsym)
+            .map(|_| ctx.trees[a].pos)
+    })
 }
 
 /// Check throws compatibility / unchecked throws warning on method overrides
@@ -2096,10 +2879,16 @@ fn check_inherited_clashes(
     let all_syms = types::members_closure_symbols(ctx, cty, false);
     let mut by_name: HashMap<NameId, Vec<SymId>> = HashMap::new();
     for s in all_syms {
+        let sflags = ctx.syms[s].flags;
+        let is_intf_static = (sflags & flags::STATIC) != 0
+            && ctx.syms[s]
+                .owner
+                .is_some_and(|o| o != csym && (ctx.syms[o].flags & flags::INTERFACE) != 0);
         if ctx.syms[s].kind == Kind::Mth
             && ctx.syms[s].name != ctx.names.init
             && ctx.syms[s].name != ctx.names.clinit
-            && (ctx.syms[s].flags & (flags::PRIVATE | flags::SYNTHETIC | flags::BRIDGE)) == 0
+            && (sflags & (flags::PRIVATE | flags::SYNTHETIC | flags::BRIDGE)) == 0
+            && !is_intf_static
         {
             by_name.entry(ctx.syms[s].name).or_default().push(s);
         }
@@ -2203,7 +2992,16 @@ fn check_class_decl_members(
     let cflags = ctx.syms[csym].flags;
     let is_intf = (cflags & flags::INTERFACE) != 0;
     let is_annot = (cflags & flags::ANNOTATION) != 0;
+    let is_record = (cflags & flags::RECORD) != 0;
     let class_lint = effective_lint(ctx, csym);
+    let record_components: Vec<SymId> = if is_record {
+        match &ctx.syms[csym].detail {
+            SymKind::Class(cd) => cd.record_components.clone(),
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
 
     let prev_in_check = IN_CHECK_CLASS_MEMBERS.with(|f| f.replace(true));
     let member_ranges: Vec<(Pos, Pos)> = defs
@@ -2222,6 +3020,21 @@ fn check_class_decl_members(
         check_deprecated_type_tree(ctx, ext, csym, class_lint);
     }
     for itf in implementing {
+        if let Some(itf_ty) = ctx.trees[itf].ty
+            && !types::is_erroneous(ctx, itf_ty)
+            && ctx.types[itf_ty].tag == TypeTag::Class
+            && let Some(isym) = ctx.types[itf_ty].tsym
+        {
+            ctx.complete(isym);
+            if (ctx.syms[isym].flags & flags::INTERFACE) == 0 {
+                ctx.log.error(
+                    ctx.trees[itf].pos,
+                    "compiler.err.intf.expected.here",
+                    Vec::new(),
+                    "interface expected here".to_owned(),
+                );
+            }
+        }
         validate_type_tree_bounds(ctx, itf);
         check_deprecated_type_tree(ctx, itf, csym, class_lint);
     }
@@ -2240,6 +3053,7 @@ fn check_class_decl_members(
                 check_class_decl_members(ctx, def, nested_env, nested_sym);
             }
             TreeKind::MethodDecl {
+                typarams,
                 restype,
                 params,
                 thrown,
@@ -2251,8 +3065,10 @@ fn check_class_decl_members(
                 let mpos = ctx.trees[def].pos;
                 let mflags = ctx.syms[msym].flags;
                 let mlint = effective_lint(ctx, msym);
+                let is_ctor = ctx.syms[msym].name == ctx.names.init;
 
-                // Method body checks (`modifiers-interface-methods`, `modifiers-annotation-method`).
+                // Method body checks (`modifiers-interface-methods`, `modifiers-annotation-method`,
+                // `Attr.java:1188-1199`).
                 if is_intf {
                     if let Some(b) = body
                         && (is_annot
@@ -2265,7 +3081,8 @@ fn check_class_decl_members(
                             "interface abstract methods cannot have body".to_owned(),
                         );
                     } else if body.is_none()
-                        && (mflags & (flags::ABSTRACT | flags::NATIVE)) == 0
+                        && ((mflags & flags::DEFAULT) != 0
+                            || (mflags & (flags::ABSTRACT | flags::NATIVE)) == 0)
                     {
                         ctx.log.error(
                             mpos,
@@ -2276,13 +3093,75 @@ fn check_class_decl_members(
                     }
                 } else if body.is_none()
                     && (mflags & (flags::ABSTRACT | flags::NATIVE | flags::GENERATED_MEMBER)) == 0
-                    && ctx.syms[msym].name != ctx.names.init
+                    && !is_ctor
                 {
                     ctx.log.error(
                         mpos,
                         "compiler.err.missing.meth.body.or.decl.abstract",
                         Vec::new(),
                         "missing method body, or declare abstract".to_owned(),
+                    );
+                } else if body.is_some() {
+                    if (mflags & (flags::ABSTRACT | flags::DEFAULT | flags::PRIVATE))
+                        == flags::ABSTRACT
+                    {
+                        ctx.log.error(
+                            mpos,
+                            "compiler.err.abstract.meth.cant.have.body",
+                            Vec::new(),
+                            "abstract methods cannot have a body".to_owned(),
+                        );
+                    } else if (mflags & flags::NATIVE) != 0 {
+                        ctx.log.error(
+                            mpos,
+                            "compiler.err.native.meth.cant.have.body",
+                            Vec::new(),
+                            "native methods cannot have a body".to_owned(),
+                        );
+                    }
+                }
+
+                // Default interface method cannot override a member of `java.lang.Object`
+                // (`Attr.java:1022-1024`).
+                if (mflags & flags::DEFAULT) != 0
+                    && types::overrides_object_method(ctx, csym, msym)
+                {
+                    let mname = ctx.names.as_str(ctx.syms[msym].name).to_owned();
+                    let loc = sym_display_name(ctx, csym);
+                    let kname = kind_name(ctx, csym);
+                    ctx.log.error(
+                        mpos,
+                        "compiler.err.default.overrides.object.member",
+                        vec![mname.clone(), kname.to_owned(), loc.clone()],
+                        format!("default method {mname} in {loc} overrides a member of java.lang.Object"),
+                    );
+                }
+
+                // Record explicit accessor and constructor validation (`Attr.java:1068-1156`).
+                if is_record && (mflags & flags::GENERATED_MEMBER) == 0 {
+                    check_record_method(
+                        ctx,
+                        csym,
+                        def,
+                        msym,
+                        &typarams,
+                        &params,
+                        &thrown,
+                        body,
+                        &record_components,
+                    );
+                }
+
+                // Annotation interface member validation (`Attr.java:1159-1174`, `Check.java:3100-3131`).
+                if is_annot && !is_ctor {
+                    check_annotation_interface_method(
+                        ctx,
+                        mpos,
+                        msym,
+                        &typarams,
+                        restype,
+                        &params,
+                        &thrown,
                     );
                 }
 
@@ -2316,6 +3195,9 @@ fn check_class_decl_members(
                     }
                 }
                 for th in thrown {
+                    if let Some(th_ty) = ctx.trees[th].ty {
+                        let _ = check_type(ctx, ctx.trees[th].pos, th_ty, ctx.symtab.throwable_type);
+                    }
                     validate_type_tree_bounds(ctx, th);
                     check_deprecated_type_tree(ctx, th, msym, mlint);
                 }
@@ -2330,6 +3212,17 @@ fn check_class_decl_members(
                 let fpos = ctx.trees[def].pos;
                 let vflags = ctx.syms[vsym].flags;
                 let vlint = effective_lint(ctx, vsym);
+                if is_record
+                    && (vflags & (flags::STATIC | flags::RECORD | flags::SYNTHETIC | flags::GENERATED_MEMBER))
+                        == 0
+                {
+                    ctx.log.error(
+                        fpos,
+                        "compiler.err.record.cannot.declare.instance.fields",
+                        Vec::new(),
+                        "field declaration must be static\n(consider replacing field with record component)".to_owned(),
+                    );
+                }
                 if !anon_prechecked && (vflags & (flags::GENERATED_MEMBER | flags::SYNTHETIC)) == 0 {
                     check_deprecated_annotation(ctx, fpos, vsym, vlint);
                 }
@@ -2376,6 +3269,333 @@ fn check_class_decl_members(
         });
     }
     IN_CHECK_CLASS_MEMBERS.with(|f| f.set(prev_in_check));
+}
+
+/// Validate explicit record component accessors and canonical/non-canonical record constructors
+/// (`Attr.java:1068-1156`, JLS §8.10.3 & §8.10.4).
+#[expect(clippy::too_many_arguments, reason = "matches Attr.visitMethodDef record checks")]
+fn check_record_method(
+    ctx: &mut CompilerContext<'_>,
+    csym: SymId,
+    mtree: TreeId,
+    msym: SymId,
+    typarams: &[TreeId],
+    params: &[TreeId],
+    thrown: &[TreeId],
+    body: Option<TreeId>,
+    record_components: &[SymId],
+) {
+    let mpos = ctx.trees[mtree].pos;
+    let mflags = ctx.syms[msym].flags;
+    let cname = sym_display_name(ctx, csym);
+    let simple_cname = ctx.names.as_str(ctx.syms[csym].name).to_owned();
+
+    // 1. Check explicit record component accessor method (`Attr.java:1069-1093`).
+    let matched_rc = record_components.iter().copied().find(|&rc| {
+        if let SymKind::Var(ref vd) = ctx.syms[rc].detail
+            && vd.accessor == Some(msym)
+        {
+            return true;
+        }
+        ctx.syms[msym].name == ctx.syms[rc].name && params.is_empty()
+    });
+    if let Some(rc_sym) = matched_rc {
+        if (mflags & flags::PUBLIC) == 0 {
+            ctx.log.error(
+                mpos,
+                "compiler.err.invalid.accessor.method.in.record",
+                vec![cname.clone(), "(compiler.misc.method.must.be.public)".to_owned()],
+                format!("invalid accessor method in record {cname}: accessor method must be public"),
+            );
+        }
+        let m_ret = types::return_type(ctx, ctx.syms[msym].ty);
+        let rc_ty = ctx.syms[rc_sym].ty;
+        if !types::is_erroneous(ctx, m_ret)
+            && !types::is_erroneous(ctx, rc_ty)
+            && !types::is_same_type(ctx, m_ret, rc_ty)
+        {
+            let m_disp = method_display_name(ctx, msym);
+            let rc_name = ctx.names.as_str(ctx.syms[rc_sym].name).to_owned();
+            ctx.log.error(
+                mpos,
+                "compiler.err.invalid.accessor.method.in.record",
+                vec![
+                    cname.clone(),
+                    format!("(compiler.misc.accessor.return.type.doesnt.match: {m_disp}, {rc_name})"),
+                ],
+                format!("invalid accessor method in record {cname}: return type of {m_disp} must match type of record component {rc_name}"),
+            );
+        }
+        if !thrown.is_empty() {
+            ctx.log.error(
+                mpos,
+                "compiler.err.invalid.accessor.method.in.record",
+                vec![
+                    cname.clone(),
+                    "(compiler.misc.accessor.method.cant.throw.exception)".to_owned(),
+                ],
+                format!("invalid accessor method in record {cname}: accessor method cannot have a throws clause"),
+            );
+        }
+        if !typarams.is_empty() {
+            ctx.log.error(
+                mpos,
+                "compiler.err.invalid.accessor.method.in.record",
+                vec![
+                    cname.clone(),
+                    "(compiler.misc.accessor.method.must.not.be.generic)".to_owned(),
+                ],
+                format!("invalid accessor method in record {cname}: accessor method cannot be generic"),
+            );
+        }
+        if (mflags & flags::STATIC) != 0 {
+            ctx.log.error(
+                mpos,
+                "compiler.err.invalid.accessor.method.in.record",
+                vec![
+                    cname.clone(),
+                    "(compiler.misc.accessor.method.must.not.be.static)".to_owned(),
+                ],
+                format!("invalid accessor method in record {cname}: accessor method cannot be static"),
+            );
+        }
+    }
+
+    // 2. Check user-defined record constructors (`Attr.java:1095-1155`).
+    if ctx.syms[msym].name == ctx.names.init && (mflags & flags::GENERATEDCONSTR) == 0 {
+        let is_canonical = (mflags & flags::RECORD) != 0;
+        let is_compact = (mflags & flags::COMPACT_RECORD_CONSTRUCTOR) != 0;
+        let first_stat = body.and_then(|b| match &ctx.trees[b].kind {
+            TreeKind::Block { stats, .. } => stats.first().copied(),
+            _ => None,
+        });
+        let has_this_call = first_stat
+            .is_some_and(|st| tree_info::is_self_call(&ctx.trees, st, &ctx.names));
+        let has_any_ctor_call = first_stat.is_some_and(|st| {
+            tree_info::is_self_call(&ctx.trees, st, &ctx.names)
+                || tree_info::is_super_call(&ctx.trees, st, &ctx.names)
+        });
+
+        if !is_canonical {
+            if !has_this_call {
+                ctx.log.error(
+                    mpos,
+                    "compiler.err.non.canonical.constructor.invoke.another.constructor",
+                    vec![cname],
+                    format!("constructor is not canonical, so its first statement must invoke another constructor of class {simple_cname}"),
+                );
+            }
+        } else {
+            let cflags = ctx.syms[csym].flags;
+            if access_rank(mflags) < access_rank(cflags) {
+                ctx.log.error(
+                    mpos,
+                    "compiler.err.invalid.canonical.constructor.in.record",
+                    vec![
+                        "(compiler.misc.canonical)".to_owned(),
+                        simple_cname.clone(),
+                        "(compiler.misc.canonical.must.not.have.stronger.access)".to_owned(),
+                    ],
+                    format!("invalid canonical constructor in record {simple_cname}: attempting to assign weaker access privileges"),
+                );
+            }
+            if has_any_ctor_call {
+                ctx.log.error(
+                    mpos,
+                    "compiler.err.invalid.canonical.constructor.in.record",
+                    vec![
+                        "(compiler.misc.canonical)".to_owned(),
+                        simple_cname.clone(),
+                        "(compiler.misc.canonical.must.not.contain.explicit.constructor.invocation)".to_owned(),
+                    ],
+                    format!("invalid canonical constructor in record {simple_cname}: canonical constructor cannot contain explicit constructor invocation"),
+                );
+            }
+            if !typarams.is_empty() {
+                let tp_pos = ctx.trees[typarams[0]].pos;
+                ctx.log.error(
+                    tp_pos,
+                    "compiler.err.invalid.canonical.constructor.in.record",
+                    vec![
+                        "(compiler.misc.canonical)".to_owned(),
+                        simple_cname.clone(),
+                        "(compiler.misc.canonical.must.not.declare.type.variables)".to_owned(),
+                    ],
+                    format!("invalid canonical constructor in record {simple_cname}: canonical constructor cannot declare type variables"),
+                );
+            }
+            if !thrown.is_empty() {
+                ctx.log.error(
+                    mpos,
+                    "compiler.err.invalid.canonical.constructor.in.record",
+                    vec![
+                        "(compiler.misc.canonical)".to_owned(),
+                        simple_cname.clone(),
+                        "(compiler.misc.canonical.cant.have.throws.clause)".to_owned(),
+                    ],
+                    format!("invalid canonical constructor in record {simple_cname}: canonical constructor cannot have a throws clause"),
+                );
+            }
+            if !is_compact && params.len() == record_components.len() {
+                for (&p_tree, &rc_sym) in params.iter().zip(record_components.iter()) {
+                    let TreeKind::VarDecl {
+                        name: pname,
+                        sym: Some(psym),
+                        ..
+                    } = ctx.trees[p_tree].kind
+                    else {
+                        continue;
+                    };
+                    let ppos = ctx.trees[p_tree].pos;
+                    let rc_name = ctx.syms[rc_sym].name;
+                    if pname != rc_name {
+                        ctx.log.error(
+                            mpos,
+                            "compiler.err.invalid.canonical.constructor.in.record",
+                            vec![
+                                "(compiler.misc.canonical)".to_owned(),
+                                simple_cname.clone(),
+                                "(compiler.misc.invalid.parameter.names)".to_owned(),
+                            ],
+                            format!("invalid canonical constructor in record {simple_cname}: invalid parameter names"),
+                        );
+                        break;
+                    }
+                    let pty = ctx.syms[psym].ty;
+                    let rty = ctx.syms[rc_sym].ty;
+                    let p_varargs = (ctx.syms[psym].flags & flags::VARARGS) != 0;
+                    let r_varargs = (ctx.syms[rc_sym].flags & flags::VARARGS) != 0;
+                    if (!types::is_erroneous(ctx, pty)
+                        && !types::is_erroneous(ctx, rty)
+                        && !types::is_same_type(ctx, pty, rty))
+                        || p_varargs != r_varargs
+                    {
+                        ctx.log.error(
+                            ppos,
+                            "compiler.err.invalid.canonical.constructor.in.record",
+                            vec![
+                                "(compiler.misc.canonical)".to_owned(),
+                                simple_cname.clone(),
+                                "(compiler.misc.type.must.be.identical.to.corresponding.record.component.type)".to_owned(),
+                            ],
+                            format!("invalid canonical constructor in record {simple_cname}: parameter type must be identical to corresponding record component type"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Validate annotation interface method constraints (`Attr.java:1159-1174`, `Check.java:3100-3131`).
+fn check_annotation_interface_method(
+    ctx: &mut CompilerContext<'_>,
+    mpos: Pos,
+    msym: SymId,
+    typarams: &[TreeId],
+    restype: Option<TreeId>,
+    params: &[TreeId],
+    thrown: &[TreeId],
+) {
+    if !params.is_empty() {
+        ctx.log.error(
+            ctx.trees[params[0]].pos,
+            "compiler.err.intf.annotation.members.cant.have.params",
+            Vec::new(),
+            "@interface members may not have parameters".to_owned(),
+        );
+    }
+    if !thrown.is_empty() {
+        ctx.log.error(
+            ctx.trees[thrown[0]].pos,
+            "compiler.err.throws.not.allowed.in.intf.annotation",
+            Vec::new(),
+            "throws clause not allowed in @interface members".to_owned(),
+        );
+    }
+    if !typarams.is_empty() {
+        ctx.log.error(
+            ctx.trees[typarams[0]].pos,
+            "compiler.err.intf.annotation.members.cant.have.type.params",
+            Vec::new(),
+            "@interface members may not have type parameters".to_owned(),
+        );
+    }
+    if let Some(rt) = restype {
+        let rty = ctx.trees[rt]
+            .ty
+            .unwrap_or_else(|| types::return_type(ctx, ctx.syms[msym].ty));
+        if !types::is_erroneous(ctx, rty) && !is_valid_annotation_member_type(ctx, rty) {
+            ctx.log.error(
+                ctx.trees[rt].pos,
+                "compiler.err.invalid.annotation.member.type",
+                Vec::new(),
+                "invalid type for annotation member".to_owned(),
+            );
+        }
+    }
+    // Check clash with `public`/`protected` methods of `java.lang.annotation.Annotation` or `java.lang.Object`.
+    let mname = ctx.syms[msym].name;
+    let mty = ctx.syms[msym].ty;
+    let mut sup = ctx.symtab.annotation_type;
+    for _ in 0..8 {
+        if ctx.types[sup].tag != TypeTag::Class {
+            break;
+        }
+        let Some(sup_sym) = ctx.types[sup].tsym else {
+            break;
+        };
+        ctx.complete(sup_sym);
+        if let SymKind::Class(ref cd) = ctx.syms[sup_sym].detail
+            && let Some(sc) = cd.members_field
+        {
+            for other in ctx.scopes.get_symbols_by_name(sc, mname) {
+                if ctx.syms[other].kind == Kind::Mth
+                    && (ctx.syms[other].flags & (flags::PUBLIC | flags::PROTECTED)) != 0
+                    && types::override_equivalent(ctx, mty, ctx.syms[other].ty)
+                {
+                    let odisp = method_display_name(ctx, other);
+                    let sup_s = type_display_name(ctx, sup);
+                    ctx.log.error(
+                        mpos,
+                        "compiler.err.intf.annotation.member.clash",
+                        vec![odisp.clone(), sup_s.clone()],
+                        format!("@interface member clashes with '{odisp}' in {sup_s}"),
+                    );
+                }
+            }
+        }
+        let next = types::supertype(ctx, sup);
+        if next == sup || next == ctx.symtab.no_type {
+            break;
+        }
+        sup = next;
+    }
+}
+
+fn is_valid_annotation_member_type(ctx: &mut CompilerContext<'_>, ty: TypeId) -> bool {
+    if types::is_primitive(ctx, ty) {
+        return true;
+    }
+    if types::is_same_type(ctx, ty, ctx.symtab.string_type) {
+        return true;
+    }
+    if let Some(tsym) = ctx.types[ty].tsym {
+        ctx.complete(tsym);
+        if (ctx.syms[tsym].flags & (flags::ENUM | flags::ANNOTATION)) != 0 {
+            return true;
+        }
+        if Some(tsym) == ctx.types[ctx.symtab.class_type].tsym {
+            return true;
+        }
+    }
+    if ctx.types[ty].tag == TypeTag::Array
+        && let Some(elem) = types::elemtype(ctx, ty)
+        && ctx.types[elem].tag != TypeTag::Array
+    {
+        return is_valid_annotation_member_type(ctx, elem);
+    }
+    false
 }
 
 /// Validate type arguments in a type expression against declared type parameter bounds
@@ -3281,6 +4501,24 @@ fn validate_annotation(
         );
     }
 
+    // `@SafeVarargs` on a compiler-generated record accessor is always invalid (`Check.java:3298`).
+    if is_comp_generated_record
+        && ctx.syms[sym].kind == Kind::Mth
+        && Some(ann_tsym) == ctx.types[ctx.symtab.safe_varargs_type].tsym
+    {
+        let ann_name = sym_display_name(ctx, ann_tsym);
+        let m_disp = method_display_name(ctx, sym);
+        ctx.log.error(
+            ann_pos,
+            "compiler.err.varargs.invalid.trustme.anno",
+            vec![
+                ann_name,
+                format!("(compiler.misc.varargs.trustme.on.non.varargs.accessor: {m_disp})"),
+            ],
+            format!("Invalid SafeVarargs annotation. Method {m_disp} is not a varargs method."),
+        );
+    }
+
     // `@FunctionalInterface` validation (`Check.java:3304-3310`).
     if Some(ann_tsym) == ctx.types[ctx.symtab.functional_interface_type].tsym {
         if ctx.syms[sym].kind != Kind::Typ {
@@ -3868,7 +5106,7 @@ fn get_applicable_targets(
                 applicable.insert(target);
             }
         } else if target == ctx.names.elem_field {
-            if skind == Kind::Var && sowner_kind != Kind::Mth {
+            if skind == Kind::Var && sowner_kind != Kind::Mth && (sflags & flags::PARAMETER) == 0 {
                 applicable.insert(target);
             }
         } else if target == ctx.names.elem_record_component {
@@ -3880,7 +5118,7 @@ fn get_applicable_targets(
                 applicable.insert(target);
             }
         } else if target == ctx.names.elem_parameter {
-            if skind == Kind::Var && sowner_kind == Kind::Mth && (sflags & flags::PARAMETER) != 0 {
+            if skind == Kind::Var && (sflags & flags::PARAMETER) != 0 {
                 applicable.insert(target);
             }
         } else if target == ctx.names.elem_constructor {

@@ -1356,6 +1356,39 @@ impl Lower {
         }
     }
 
+    /// Compute the synthetic outer-`this` field/parameter name (`Lower.outerThisName`).
+    ///
+    /// Counts enclosing `CLASS` types of `encl_cls`'s type to pick `this$0`, `this$1`, ...
+    /// and disambiguates with trailing `$` suffixes if `owner` is a class whose member scope
+    /// already defines that name.
+    fn outer_this_name(ctx: &mut CompilerContext<'_>, encl_cls: SymId, owner: SymId) -> NameId {
+        let mut nesting_level = 0usize;
+        let mut t = types::enclosing_type(ctx, ctx.syms[encl_cls].ty);
+        for _ in 0..64 {
+            if ctx.types[t].tag != TypeTag::Class {
+                break;
+            }
+            let next = types::enclosing_type(ctx, t);
+            nesting_level += 1;
+            if next == t {
+                break;
+            }
+            t = next;
+        }
+        let mut name_str = format!("this${nesting_level}");
+        let mut result = ctx.names.from_str(&name_str);
+        if ctx.syms[owner].kind == Kind::Typ
+            && let SymKind::Class(ref cdata) = ctx.syms[owner].detail
+            && let Some(sc) = cdata.members_field
+        {
+            while !ctx.scopes.get_symbols_by_name(sc, result).is_empty() {
+                name_str.push('$');
+                result = ctx.names.from_str(&name_str);
+            }
+        }
+        result
+    }
+
     fn prepare_class_capture(
         &mut self,
         ctx: &mut CompilerContext<'_>,
@@ -1370,7 +1403,7 @@ impl Lower {
 
         if let Some(encl_cls) = Self::needs_outer_this(ctx, class_sym, self.in_static_context) {
             let encl_ty = types::erasure(ctx, ctx.syms[encl_cls].ty);
-            let fname = ctx.names.from_str("this$0");
+            let fname = Self::outer_this_name(ctx, encl_cls, class_sym);
             let fsym = ctx.syms.alloc(SymData {
                 kind: Kind::Var,
                 flags: flags::FINAL | flags::SYNTHETIC,
@@ -2362,13 +2395,18 @@ impl Lower {
                     }
                     values_decl = Some(def);
                     continue;
-                } else if name == ctx.names.value_of && params.len() == 1 {
+                } else if name == ctx.names.value_of
+                    && params.len() == 1
+                    && let TreeKind::VarDecl {
+                        sym: Some(psym), ..
+                    } = ctx.trees[params[0]].kind
+                    && {
+                        let pty = types::erasure(ctx, ctx.syms[psym].ty);
+                        types::is_same_type(ctx, pty, ctx.symtab.string_type)
+                    }
+                {
                     has_value_of_body = true;
-                    if body.is_none()
-                        && let TreeKind::VarDecl {
-                            sym: Some(psym), ..
-                        } = ctx.trees[params[0]].kind
-                    {
+                    if body.is_none() {
                         let blk = Self::make_enum_value_of_body(ctx, pos, enum_ty, psym);
                         if let TreeKind::MethodDecl {
                             body: ref mut bd, ..
@@ -2453,8 +2491,15 @@ impl Lower {
                 .get_symbols_by_name(sc, ctx.names.value_of)
                 .into_iter()
                 .find(|&s| {
-                    ctx.syms[s].kind == Kind::Mth
-                        && types::param_types(ctx, ctx.syms[s].ty).len() == 1
+                    if ctx.syms[s].kind != Kind::Mth {
+                        return false;
+                    }
+                    let pts = types::param_types(ctx, ctx.syms[s].ty);
+                    if pts.len() != 1 {
+                        return false;
+                    }
+                    let pty = types::erasure(ctx, pts[0]);
+                    types::is_same_type(ctx, pty, ctx.symtab.string_type)
                 })
         {
             let pname = ctx.names._name;
@@ -4950,7 +4995,11 @@ impl Lower {
 
             if let Some(tf) = capture.this_field {
                 let fty = types::erasure(ctx, ctx.syms[tf].ty);
-                let pname = ctx.names.from_str("this$0");
+                let pname = if let Some(encl_cls) = capture.encl_class {
+                    Self::outer_this_name(ctx, encl_cls, msym)
+                } else {
+                    ctx.syms[tf].name
+                };
                 let is_mandated = (ctx.syms[csym].flags & (flags::PRIVATE | flags::STATIC)) == 0;
                 let outer_flag = if is_mandated {
                     flags::MANDATED
@@ -5062,7 +5111,7 @@ impl Lower {
             && let TreeKind::VarDecl {
                 sym: Some(psym), ..
             } = ctx.trees[first_pt].kind
-            && ctx.names.as_str(ctx.syms[psym].name) == "this$0"
+            && ctx.names.as_str(ctx.syms[psym].name).starts_with("this$")
         {
             let p_erased = types::erasure(ctx, ctx.syms[psym].ty);
             let e_erased = types::erasure(ctx, ctx.syms[encl_cls].ty);
@@ -5106,6 +5155,24 @@ impl Lower {
                     .first()
                     .is_some_and(|&s| tree_info::is_super_call(&ctx.trees, s, &ctx.names));
 
+                // Match `Attr.visitMethodDef`: an implicit `super();` synthesized by `Attr`
+                // belongs at `tree.body.pos` (the `{` token), not the constructor header's pos.
+                if let Some(&first_stmt) = new_stats.first()
+                    && is_super_call
+                    && ctx.trees[first_stmt].pos == pos
+                    && ctx.trees[b].pos != pos
+                    && let TreeKind::Exec { expr: call_id } = ctx.trees[first_stmt].kind
+                    && let TreeKind::Apply {
+                        meth, ref args, ..
+                    } = ctx.trees[call_id].kind
+                    && args.is_empty()
+                {
+                    let bpos = ctx.trees[b].pos;
+                    ctx.trees[first_stmt].pos = bpos;
+                    ctx.trees[call_id].pos = bpos;
+                    ctx.trees[meth].pos = bpos;
+                }
+
                 // Forward synthetic params to `this(...)` or `super(...)` call, or synthesize
                 // `super($enum$name, $enum$ordinal)` for enum constructors lacking an explicit call.
                 if let Some(&first_stmt) = new_stats.first()
@@ -5140,6 +5207,7 @@ impl Lower {
                         cargs.extend(suffix_fwd);
                     }
                 } else if let Some((nsym, osym)) = enum_params {
+                    let bpos = ctx.trees[b].pos;
                     let enum_ctor = Self::lookup_method(
                         ctx,
                         ctx.symtab.enum_type,
@@ -5149,19 +5217,19 @@ impl Lower {
                         false,
                     );
                     let super_ident = ctx.trees.alloc(TreeNode {
-                        pos,
-                        end_pos: pos,
+                        pos: bpos,
+                        end_pos: bpos,
                         ty: Some(ctx.syms[enum_ctor].ty),
                         kind: TreeKind::Ident {
                             name: ctx.names._super,
                             sym: Some(enum_ctor),
                         },
                     });
-                    let name_arg = Self::make_ident(ctx, pos, nsym);
-                    let ord_arg = Self::make_ident(ctx, pos, osym);
+                    let name_arg = Self::make_ident(ctx, bpos, nsym);
+                    let ord_arg = Self::make_ident(ctx, bpos, osym);
                     let super_call = ctx.trees.alloc(TreeNode {
-                        pos,
-                        end_pos: pos,
+                        pos: bpos,
+                        end_pos: bpos,
                         ty: Some(ctx.symtab.void_type),
                         kind: TreeKind::Apply {
                             typeargs: Vec::new(),
@@ -5173,7 +5241,7 @@ impl Lower {
                     });
                     let super_stmt = ctx
                         .trees
-                        .alloc(TreeNode::new(pos, TreeKind::Exec { expr: super_call }));
+                        .alloc(TreeNode::new(bpos, TreeKind::Exec { expr: super_call }));
                     new_stats.insert(0, super_stmt);
                 }
 
@@ -6086,6 +6154,11 @@ impl Lower {
                             })
                         };
                         lowered_args.insert(0, checked);
+                    } else if !anon_super_encl
+                        && let Some(encl_cls) = Self::needs_outer_this(ctx, tcls, false)
+                    {
+                        let outer_arg = self.make_outer_this(ctx, pos, encl_cls);
+                        lowered_args.insert(0, outer_arg);
                     }
                 }
 

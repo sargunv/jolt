@@ -10,6 +10,7 @@
  */
 //! Rust port of OpenJDK javac 25.0.3 `comp/TypeEnter.java`.
 
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 
 use hashbrown::HashSet;
@@ -27,9 +28,24 @@ use crate::util::{NameId, Pos, convert};
 
 const FIRSTPOS: Pos = 0;
 
+thread_local! {
+    /// Nesting depth of active `hierarchy_phase` calls. While `> 0`, re-entrant `complete_class`
+    /// calls on supertypes stop after `hierarchy_phase` (deferring `header_phase`/`members_phase`)
+    /// so no class enters `members_phase` while an ancestor's `supertype_field` is still `None`.
+    static HIERARCHY_DEPTH: Cell<usize> = const { Cell::new(0) };
+    /// Classes that have already finished `imports_phase` + `hierarchy_phase` while deferred.
+    static HIERARCHY_DONE: RefCell<HashSet<SymId>> = RefCell::new(HashSet::new());
+}
+
 // =========================================================================
 // Entry points (`TypeEnter.complete`, `TypeEnter.ensureImportsChecked`)
 // =========================================================================
+
+/// Reset per-compilation hierarchy tracking state at the start of `enter::complete`.
+pub(crate) fn reset_hierarchy_state() {
+    HIERARCHY_DEPTH.with(|d| d.set(0));
+    HIERARCHY_DONE.with(|s| s.borrow_mut().clear());
+}
 
 /// Complete entering a source class through the 4 `TypeEnter` phases:
 /// `ImportsPhase` -> `HierarchyPhase` -> `HeaderPhase` -> `RecordPhase` + `MembersPhase`
@@ -39,7 +55,19 @@ pub(crate) fn complete_class(ctx: &mut CompilerContext<'_>, sym: SymId) {
         ctx.syms[sym].completer = Completer::TypeEnter;
         return;
     }
-    if ctx.type_enter_done.contains(&sym) || !ctx.type_enter_active.insert(sym) {
+    if ctx.type_enter_done.contains(&sym) {
+        return;
+    }
+    let hierarchy_only = HIERARCHY_DEPTH.with(Cell::get) > 0;
+    let already_hier = HIERARCHY_DONE.with(|s| s.borrow().contains(&sym));
+    if hierarchy_only && already_hier {
+        ctx.syms[sym].completer = Completer::TypeEnter;
+        return;
+    }
+    if !ctx.type_enter_active.insert(sym) {
+        if !ctx.type_enter_done.contains(&sym) {
+            ctx.syms[sym].completer = Completer::TypeEnter;
+        }
         return;
     }
 
@@ -56,13 +84,27 @@ pub(crate) fn complete_class(ctx: &mut CompilerContext<'_>, sym: SymId) {
     let prev_src = ctx.log.use_source(src_idx);
     annotate::block_annotations();
 
-    ctx.syms[sym].flags |= flags::UNATTRIBUTED;
+    if !already_hier {
+        ctx.syms[sym].flags |= flags::UNATTRIBUTED;
 
-    // Phase 1: ImportsPhase
-    imports_phase(ctx, sym, env);
+        // Phase 1: ImportsPhase
+        imports_phase(ctx, sym, env);
 
-    // Phase 2: HierarchyPhase
-    hierarchy_phase(ctx, sym, env);
+        // Phase 2: HierarchyPhase (prevent nested completions from jumping to MembersPhase
+        // before `sym`'s own `supertype_field` / `interfaces_field` are populated).
+        HIERARCHY_DEPTH.with(|d| d.set(d.get() + 1));
+        hierarchy_phase(ctx, sym, env);
+        HIERARCHY_DEPTH.with(|d| d.set(d.get() - 1));
+        HIERARCHY_DONE.with(|s| s.borrow_mut().insert(sym));
+    }
+
+    if hierarchy_only {
+        ctx.type_enter_active.remove(&sym);
+        ctx.syms[sym].completer = Completer::TypeEnter;
+        annotate::unblock_annotations(ctx);
+        ctx.log.use_source(prev_src);
+        return;
+    }
 
     // Phase 3: HeaderPhase
     header_phase(ctx, sym, env);
@@ -75,6 +117,7 @@ pub(crate) fn complete_class(ctx: &mut CompilerContext<'_>, sym: SymId) {
 
     ctx.type_enter_active.remove(&sym);
     ctx.type_enter_done.insert(sym);
+    HIERARCHY_DONE.with(|s| s.borrow_mut().remove(&sym));
 
     annotate::unblock_annotations(ctx);
     ctx.log.use_source(prev_src);
@@ -900,8 +943,9 @@ fn base_env(ctx: &mut CompilerContext<'_>, tree: TreeId, env: EnvId) -> EnvId {
     let outer = ctx.envs[env].outer.unwrap_or(env);
     let mut info = ctx.envs[outer].info.clone();
     info.scope = base_scope;
+    // Matches javac `TypeEnter.baseEnv`: base clause inherits `outer.enclClass` so it
+    // cannot see nested member types declared inside `tree` itself (JLS §6.5.5).
     let local_env = ctx.envs.dup(outer, tree, info);
-    ctx.envs[local_env].encl_class = tree;
     ctx.envs[local_env].base_clause = true;
     ctx.envs[local_env].outer = Some(outer);
     local_env
@@ -1816,11 +1860,25 @@ fn build_record_canonical_constructor(
         let fty = fsym_opt.map_or(ctx.symtab.err_type, |s| ctx.syms[s].ty);
         let is_varargs =
             idx == last_idx && (tree_info::flags(&ctx.trees, fmods) & flags::VARARGS) != 0;
+        let orig_anns = match &ctx.trees[fmods].kind {
+            TreeKind::Modifiers { annotations, .. } => annotations.clone(),
+            _ => Vec::new(),
+        };
         let pflags = flags::GENERATED_MEMBER
             | flags::PARAMETER
             | flags::RECORD
             | if is_varargs { flags::VARARGS } else { 0 };
-        param_trees.push(make_synthetic_param(ctx, pos, pflags, fname, fty));
+        let param_tree = make_synthetic_param(ctx, pos, pflags, fname, fty);
+        if !orig_anns.is_empty()
+            && let TreeKind::VarDecl { mods: pmods, .. } = ctx.trees[param_tree].kind
+            && let TreeKind::Modifiers {
+                ref mut annotations,
+                ..
+            } = ctx.trees[pmods].kind
+        {
+            *annotations = orig_anns;
+        }
+        param_trees.push(param_tree);
         field_assigns.push(fname);
     }
 

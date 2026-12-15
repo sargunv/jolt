@@ -568,6 +568,12 @@ impl LambdaToMethod {
                     return;
                 }
                 let Some(s) = sym else { return };
+                // Lambda parameters and locals declared inside this lambda body never capture
+                // `this` or outer locals (even in field initializers where a lambda parameter's
+                // owner may be the enclosing class symbol rather than a method symbol).
+                if declared.contains(&s) {
+                    return;
+                }
                 // Compile-time constant vars are inlined by Gen and do not need capture.
                 if ctx.syms[s].kind == Kind::Var
                     && let SymKind::Var(ref v) = ctx.syms[s].detail
@@ -2207,7 +2213,29 @@ impl LambdaToMethod {
                     .map(|d| types::thrown_types(ctx, d))
                     .unwrap_or_default();
 
-                let encl_name = if self.encl_method_name.is_empty() {
+                // A method reference bridged to a lambda by `TransTypes.MemberReferenceToLambda`
+                // retains the field symbol as its owner (rather than the synthetic `BLOCK` init
+                // method created by `Attr.lambdaEnv`), so `LambdaToMethod.syntheticMethodNameComponent`
+                // names it `lambda$<field>$N` instead of `lambda$static$N` / `lambda$new$N`.
+                let was_method_reference = if let Some(&first_p) = params.first() {
+                    matches!(
+                        ctx.trees[first_p].kind,
+                        TreeKind::VarDecl { sym: Some(ps), .. }
+                            if (ctx.syms[ps].flags & flags::SYNTHETIC) != 0
+                    )
+                } else {
+                    !matches!(ctx.trees[body].kind, TreeKind::Block { .. })
+                        && ctx.trees[body].pos == pos
+                };
+                let encl_name = if was_method_reference
+                    && self.encl_method_sym.is_none()
+                    && let Some(pv) = self.pending_var
+                    && ctx.syms[pv]
+                        .owner
+                        .is_some_and(|o| ctx.syms[o].kind == Kind::Typ)
+                {
+                    ctx.names.as_str(ctx.syms[pv].name).to_owned()
+                } else if self.encl_method_name.is_empty() {
                     "static".to_owned()
                 } else {
                     self.encl_method_name.clone()
@@ -2326,7 +2354,13 @@ impl LambdaToMethod {
 
                 if let Some(ec) = captures_outer_this {
                     let ety = types::erasure(ctx, ctx.syms[ec].ty);
-                    let ename = ctx.names.from_str("this$0");
+                    let mut nesting_level = 0usize;
+                    let mut t = types::enclosing_type(ctx, ctx.syms[ec].ty);
+                    while ctx.types[t].tag == TypeTag::Class {
+                        t = types::enclosing_type(ctx, t);
+                        nesting_level += 1;
+                    }
+                    let ename = ctx.names.from_str(&format!("this${nesting_level}"));
                     let psym = ctx.syms.alloc(SymData {
                         kind: Kind::Var,
                         flags: flags::FINAL | flags::SYNTHETIC | flags::PARAMETER,
@@ -2624,6 +2658,9 @@ impl LambdaToMethod {
                     let elem_ty = types::elemtype(ctx, arr_ty).unwrap_or(ctx.symtab.object_type);
                     let encl_name = if self.encl_method_sym.is_none()
                         && let Some(pv) = self.pending_var
+                        && ctx.syms[pv]
+                            .owner
+                            .is_some_and(|o| ctx.syms[o].kind == Kind::Typ)
                     {
                         ctx.names.as_str(ctx.syms[pv].name).to_owned()
                     } else if self.encl_method_name.is_empty() {

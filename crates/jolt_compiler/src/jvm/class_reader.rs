@@ -77,12 +77,47 @@ pub(crate) fn load_class_by_flatname(ctx: &mut CompilerContext<'_>, flatname: &s
     let flat_id = ctx.names.from_str(flatname);
     let pkg_id = ctx.names.package_part(flat_id);
 
+    // Determine the owning module of `pkg_id`:
+    // 1. Check `current_module`'s `visible_packages` (maps each exported package to its true owner).
+    // 2. Otherwise check if `java.base` exports `pkg_id` (only exported packages belong to `java.base`,
+    //    never arbitrary subpackages like `java.util.logging` or `java.sql`).
+    // 3. Otherwise default to `unnamed_module`.
+    let visible_owner_mod = match &ctx.syms[ctx.current_module].detail {
+        SymKind::Module(m) => m.visible_packages.get(&pkg_id).and_then(|&psym| {
+            match &ctx.syms[psym].detail {
+                SymKind::Package(p) => p.modle,
+                _ => None,
+            }
+        }),
+        _ => None,
+    };
+    let in_java_base_exports = match &ctx.syms[ctx.symtab.java_base].detail {
+        SymKind::Module(m) => {
+            if m.exports.is_empty() {
+                ctx.symtab.packages.contains_key(&(ctx.symtab.java_base, pkg_id))
+            } else {
+                m.exports.iter().any(|exp| {
+                    matches!(&ctx.syms[exp.package].detail, SymKind::Package(p) if p.fullname == pkg_id)
+                })
+            }
+        }
+        _ => false,
+    };
+    let msym = visible_owner_mod.unwrap_or_else(|| {
+        if in_java_base_exports {
+            ctx.symtab.java_base
+        } else {
+            ctx.symtab.unnamed_module
+        }
+    });
+
     // Check existing entries across known modules first so builtin Symtab classes
-    // (entered under `java_base`) are always reused.
+    // (entered under `java_base`) and visible module classes are always reused.
     let existing = ctx
         .symtab
         .classes
-        .get(&(ctx.symtab.java_base, flat_id))
+        .get(&(msym, flat_id))
+        .or_else(|| ctx.symtab.classes.get(&(ctx.symtab.java_base, flat_id)))
         .or_else(|| ctx.symtab.classes.get(&(ctx.symtab.unnamed_module, flat_id)))
         .copied();
 
@@ -90,14 +125,6 @@ pub(crate) fn load_class_by_flatname(ctx: &mut CompilerContext<'_>, flatname: &s
         ctx.complete(csym);
         return class_loaded(ctx, csym).then_some(csym);
     }
-
-    // Choose the module that owns the package (defaulting to `java_base` if the package
-    // was already entered under `java_base`, otherwise `unnamed_module`).
-    let msym = if ctx.symtab.packages.contains_key(&(ctx.symtab.java_base, pkg_id)) {
-        ctx.symtab.java_base
-    } else {
-        ctx.symtab.unnamed_module
-    };
 
     let csym = ctx.symtab.enter_class(
         msym,

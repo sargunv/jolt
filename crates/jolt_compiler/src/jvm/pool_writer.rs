@@ -869,10 +869,52 @@ pub(crate) fn class_flat_name(ctx: &CompilerContext<'_>, csym: SymId) -> NameId 
     }
 }
 
-/// Return JVM internal name (`/`-separated) for a class symbol.
+/// Return JVM internal name (`/`-separated) for a class symbol (or erased array descriptor for
+/// array-qualified synthetic class symbols created by `Gen.binaryQualifier`).
 pub(crate) fn class_internal_name(ctx: &CompilerContext<'_>, csym: SymId) -> String {
+    let ty = erasure(ctx, ctx.syms[csym].ty);
+    if ctx.types[ty].tag == TypeTag::Array {
+        let mut desc = String::new();
+        assemble_erased_sig(ctx, ty, &mut desc, &mut Vec::new());
+        return desc;
+    }
     let flat = class_flat_name(ctx, csym);
     internalize(ctx.names.as_str(flat))
+}
+
+/// If `sym` is a constructor of a non-static member inner class whose erased type does not yet
+/// include the synthetic enclosing instance parameter (either because the owning class is in
+/// another compilation unit not yet lowered, or because `ClassReader` stripped it on load),
+/// return the erased enclosing class type (`Symbol.externalType`).
+pub(crate) fn ctor_implicit_outer_this(ctx: &CompilerContext<'_>, sym: SymId) -> Option<TypeId> {
+    let data = &ctx.syms[sym];
+    if data.kind != Kind::Mth || data.name != ctx.names.init {
+        return None;
+    }
+    if let SymKind::Method(ref m) = data.detail
+        && !m.extra_params.is_empty()
+    {
+        return None;
+    }
+    let owner = data.owner?;
+    let owner_data = &ctx.syms[owner];
+    if owner_data.name == ctx.names.empty
+        || (owner_data.flags
+            & (crate::code::flags::STATIC
+                | crate::code::flags::INTERFACE
+                | crate::code::flags::ENUM
+                | crate::code::flags::RECORD
+                | crate::code::flags::NOOUTERTHIS))
+            != 0
+    {
+        return None;
+    }
+    let encl = owner_data.owner?;
+    if ctx.syms[encl].kind == Kind::Typ && matches!(ctx.syms[encl].detail, SymKind::Class(_)) {
+        Some(erasure(ctx, ctx.syms[encl].ty))
+    } else {
+        None
+    }
 }
 
 /// Compute the JVM `REF_*` kind for a method/field symbol handle (`MethodSymbol.asHandle`).
@@ -1156,6 +1198,9 @@ pub(crate) fn symbol_descriptor(
         }
         let mut out = String::new();
         out.push('(');
+        if let Some(outer_ty) = ctor_implicit_outer_this(ctx, sym) {
+            assemble_erased_sig(ctx, outer_ty, &mut out, inner_refs);
+        }
         if let TypeKind::Method(ref mt) = ctx.types[ty].kind {
             for &arg in &mt.argtypes {
                 assemble_erased_sig(ctx, arg, &mut out, inner_refs);

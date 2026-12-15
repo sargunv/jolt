@@ -104,6 +104,22 @@ fn is_field_of(ctx: &CompilerContext<'_>, sym: SymId, class_sym: SymId) -> bool 
     ctx.syms[sym].kind == Kind::Var && ctx.syms[sym].owner == Some(class_sym)
 }
 
+/// Returns true if `inner` is `outer` or is directly/indirectly enclosed by `outer`
+/// (`ClassSymbol.isEnclosedBy`).
+fn is_enclosed_by(ctx: &CompilerContext<'_>, inner: SymId, outer: SymId) -> bool {
+    let mut cur = Some(inner);
+    for _ in 0..64 {
+        let Some(sym) = cur else {
+            return false;
+        };
+        if sym == outer {
+            return true;
+        }
+        cur = ctx.syms[sym].owner;
+    }
+    false
+}
+
 /// Returns true if `tree` (after stripping parentheses) is `this` or `T.this` (`TreeInfo.isThisQualifier`).
 fn is_this_qualifier(ctx: &CompilerContext<'_>, tree: TreeId) -> bool {
     let t = tree_info::skip_parens(&ctx.trees, tree);
@@ -297,6 +313,9 @@ struct AliveAnalyzer {
     pending_exits: Vec<AliveExit>,
     /// Stack of enclosing `(labeled_stmt, labeled_body)` for `MATCH_BINDING_TO_OUTER` preservation.
     enclosing_labels: Vec<(TreeId, TreeId)>,
+    /// Stack of enclosing `SwitchExpression` scopes; each set records statement targets declared
+    /// inside that switch expression so `break`/`continue`/`return` attempting to escape are caught.
+    switch_expr_targets: Vec<HashSet<TreeId>>,
 }
 
 impl AliveAnalyzer {
@@ -305,6 +324,7 @@ impl AliveAnalyzer {
             alive: Liveness::Alive,
             pending_exits: Vec::new(),
             enclosing_labels: Vec::new(),
+            switch_expr_targets: Vec::new(),
         }
     }
 
@@ -375,6 +395,7 @@ impl AliveAnalyzer {
             TreeKind::ClassDecl { defs, .. } => {
                 let prev_alive = self.alive;
                 let prev_exits = std::mem::take(&mut self.pending_exits);
+                let prev_switch_targets = std::mem::take(&mut self.switch_expr_targets);
                 for def in defs {
                     self.alive = Liveness::Alive;
                     self.pending_exits.clear();
@@ -401,6 +422,7 @@ impl AliveAnalyzer {
                 }
                 self.alive = prev_alive;
                 self.pending_exits = prev_exits;
+                self.switch_expr_targets = prev_switch_targets;
             }
             TreeKind::MethodDecl {
                 name, body, sym, ..
@@ -471,6 +493,9 @@ impl AliveAnalyzer {
                 self.scan_stats(ctx, &stats);
             }
             TreeKind::DoWhileLoop { body, cond } => {
+                if let Some(top) = self.switch_expr_targets.last_mut() {
+                    top.insert(tree);
+                }
                 self.scan_stat(ctx, body);
                 self.resolve_jumps(tree, JumpKind::Continue);
                 self.scan_expr(ctx, cond);
@@ -491,6 +516,9 @@ impl AliveAnalyzer {
                 self.resolve_jumps(tree, JumpKind::Break);
             }
             TreeKind::WhileLoop { cond, body } => {
+                if let Some(top) = self.switch_expr_targets.last_mut() {
+                    top.insert(tree);
+                }
                 self.scan_expr(ctx, cond);
                 self.alive = if is_const_bool(ctx, cond, false) {
                     Liveness::Dead
@@ -521,6 +549,9 @@ impl AliveAnalyzer {
                 step,
                 body,
             } => {
+                if let Some(top) = self.switch_expr_targets.last_mut() {
+                    top.insert(tree);
+                }
                 self.scan_stats(ctx, &init);
                 if let Some(c) = cond {
                     self.scan_expr(ctx, c);
@@ -561,6 +592,9 @@ impl AliveAnalyzer {
                 self.resolve_jumps(tree, JumpKind::Break);
             }
             TreeKind::EnhancedForLoop { expr, body, .. } => {
+                if let Some(top) = self.switch_expr_targets.last_mut() {
+                    top.insert(tree);
+                }
                 self.scan_expr(ctx, expr);
                 self.scan_stat(ctx, body);
                 self.resolve_jumps(tree, JumpKind::Continue);
@@ -568,6 +602,9 @@ impl AliveAnalyzer {
                 self.resolve_jumps(tree, JumpKind::Break);
             }
             TreeKind::LabeledStatement { body, .. } => {
+                if let Some(top) = self.switch_expr_targets.last_mut() {
+                    top.insert(tree);
+                }
                 self.enclosing_labels.push((tree, body));
                 self.scan_stat(ctx, body);
                 self.enclosing_labels.pop();
@@ -579,6 +616,9 @@ impl AliveAnalyzer {
                 has_total_pattern,
                 ..
             } => {
+                if let Some(top) = self.switch_expr_targets.last_mut() {
+                    top.insert(tree);
+                }
                 self.scan_expr(ctx, selector);
                 let mut has_default = has_total_pattern;
                 let mut any_rule_completes = false;
@@ -725,13 +765,47 @@ impl AliveAnalyzer {
                 };
             }
             TreeKind::Exec { expr } => self.scan_expr(ctx, expr),
-            TreeKind::Break { target, .. } => self.record_exit(JumpKind::Break, target),
-            TreeKind::Continue { target, .. } => self.record_exit(JumpKind::Continue, target),
+            TreeKind::Break { target, .. } => {
+                if let Some(top) = self.switch_expr_targets.last()
+                    && let Some(t) = target
+                    && !top.contains(&t)
+                {
+                    ctx.log.error(
+                        ctx.trees[tree].pos,
+                        "compiler.err.break.outside.switch.expression",
+                        Vec::new(),
+                        "break outside of enclosing switch expression".to_owned(),
+                    );
+                }
+                self.record_exit(JumpKind::Break, target);
+            }
+            TreeKind::Continue { target, .. } => {
+                if let Some(top) = self.switch_expr_targets.last()
+                    && let Some(t) = target
+                    && !top.contains(&t)
+                {
+                    ctx.log.error(
+                        ctx.trees[tree].pos,
+                        "compiler.err.continue.outside.switch.expression",
+                        Vec::new(),
+                        "continue outside of enclosing switch expression".to_owned(),
+                    );
+                }
+                self.record_exit(JumpKind::Continue, target);
+            }
             TreeKind::Yield { value, target } => {
                 self.scan_expr(ctx, value);
                 self.record_exit(JumpKind::Yield, target);
             }
             TreeKind::Return { expr } => {
+                if !self.switch_expr_targets.is_empty() {
+                    ctx.log.error(
+                        ctx.trees[tree].pos,
+                        "compiler.err.return.outside.switch.expression",
+                        Vec::new(),
+                        "return outside of enclosing switch expression".to_owned(),
+                    );
+                }
                 if let Some(e) = expr {
                     self.scan_expr(ctx, e);
                 }
@@ -756,6 +830,7 @@ impl AliveAnalyzer {
             TreeKind::Lambda { body, targets, .. } => {
                 let prev_alive = self.alive;
                 let prev_exits = std::mem::take(&mut self.pending_exits);
+                let prev_switch_targets = std::mem::take(&mut self.switch_expr_targets);
                 self.alive = Liveness::Alive;
 
                 let is_block = matches!(ctx.trees[body].kind, TreeKind::Block { .. });
@@ -798,6 +873,7 @@ impl AliveAnalyzer {
 
                 self.alive = prev_alive;
                 self.pending_exits = prev_exits;
+                self.switch_expr_targets = prev_switch_targets;
             }
             TreeKind::SwitchExpression {
                 selector, cases, ..
@@ -805,6 +881,7 @@ impl AliveAnalyzer {
                 self.scan_expr(ctx, selector);
                 let prev_alive = self.alive;
                 let prev_exits = std::mem::take(&mut self.pending_exits);
+                self.switch_expr_targets.push(HashSet::new());
 
                 let mut last_case_kind = CaseKind::Statement;
                 let mut last_case_alive = Liveness::Dead;
@@ -862,6 +939,7 @@ impl AliveAnalyzer {
                     );
                 }
 
+                self.switch_expr_targets.pop();
                 let yielded = self.resolve_jumps(tree, JumpKind::Yield);
                 let remaining = std::mem::take(&mut self.pending_exits);
                 self.pending_exits = prev_exits;
@@ -976,6 +1054,7 @@ struct AssignAnalyzer {
     current_class: Option<SymId>,
     current_class_tree: Option<TreeId>,
     is_constructor: bool,
+    is_compact_record_ctor: bool,
     /// Enclosing capture boundary stack (class, lambda, or switch guard) for `CaptureAnalyzer`.
     capture_boundaries: Vec<CaptureBoundary>,
     /// Variables declared inside the current switch `case ... when <guard>` expression (`CaptureAnalyzer.declaredInsideGuard`).
@@ -1020,6 +1099,7 @@ impl AssignAnalyzer {
             current_class: None,
             current_class_tree: None,
             is_constructor: false,
+            is_compact_record_ctor: false,
             capture_boundaries: Vec::new(),
             declared_inside_guard: None,
             reported_capture: HashSet::new(),
@@ -1030,8 +1110,37 @@ impl AssignAnalyzer {
         self.scan_def(ctx, tree);
     }
 
+    fn truncate_vars(&mut self, saved_nextadr: usize) {
+        for adr in saved_nextadr..self.nextadr {
+            if let Some(&(sym, _)) = self.vardecls.get(adr)
+                && self.var_to_adr.get(&sym) == Some(&adr)
+            {
+                self.var_to_adr.remove(&sym);
+            }
+        }
+        self.nextadr = saved_nextadr;
+    }
+
+    /// Return the active DA/DU slot for `sym` if it is trackable in the current class
+    /// (`Flow.AssignAnalyzer.trackable` + `isFinalUninitializedField`).
+    fn trackable_adr(&self, ctx: &CompilerContext<'_>, sym: SymId) -> Option<usize> {
+        let &adr = self.var_to_adr.get(&sym)?;
+        if adr >= self.nextadr || self.vardecls.get(adr).is_none_or(|&(s, _)| s != sym) {
+            return None;
+        }
+        if let Some(owner) = ctx.syms[sym].owner
+            && ctx.syms[owner].kind == Kind::Typ
+            && !self
+                .current_class
+                .is_some_and(|cur| is_enclosed_by(ctx, cur, owner))
+        {
+            return None;
+        }
+        Some(adr)
+    }
+
     fn new_var(&mut self, ctx: &mut CompilerContext<'_>, sym: SymId, pos: Pos) -> usize {
-        if let Some(&existing) = self.var_to_adr.get(&sym) {
+        if let Some(existing) = self.trackable_adr(ctx, sym) {
             return existing;
         }
         let adr = self.nextadr;
@@ -1118,7 +1227,7 @@ impl AssignAnalyzer {
     }
 
     fn let_init(&mut self, ctx: &mut CompilerContext<'_>, pos: Pos, sym: SymId) {
-        if let Some(&adr) = self.var_to_adr.get(&sym)
+        if let Some(adr) = self.trackable_adr(ctx, sym)
             && adr >= self.firstadr
         {
             self.let_init_adr(ctx, pos, adr);
@@ -1156,13 +1265,65 @@ impl AssignAnalyzer {
     /// `Flow.AssignAnalyzer.letInit(JCTree tree)`.
     fn let_init_tree(&mut self, ctx: &mut CompilerContext<'_>, tree: TreeId) {
         let inner = tree_info::skip_parens(&ctx.trees, tree);
-        if matches!(
-            ctx.trees[inner].kind,
-            TreeKind::Ident { .. } | TreeKind::Select { .. }
-        ) && let Some(sym) = tree_info::symbol(&ctx.trees, inner)
-            && ctx.syms[sym].kind == Kind::Var
-        {
-            self.let_init(ctx, ctx.trees[inner].pos, sym);
+        let pos = ctx.trees[inner].pos;
+        match ctx.trees[inner].kind {
+            TreeKind::Ident { .. } => {
+                if let Some(sym) = tree_info::symbol(&ctx.trees, inner)
+                    && ctx.syms[sym].kind == Kind::Var
+                {
+                    if !self.capture_mode
+                        && self.is_compact_record_ctor
+                        && (ctx.syms[sym].flags & flags::RECORD) != 0
+                        && self
+                            .current_class
+                            .is_some_and(|c| is_field_of(ctx, sym, c))
+                    {
+                        let name = format_sym_name(ctx, sym);
+                        ctx.log.error(
+                            pos,
+                            "compiler.err.cant.assign.val.to.var",
+                            vec!["final".to_owned(), name.clone()],
+                            format!("cannot assign a value to final variable {name}"),
+                        );
+                        return;
+                    }
+                    self.let_init(ctx, pos, sym);
+                }
+            }
+            TreeKind::Select { selected, .. } => {
+                if let Some(sym) = tree_info::symbol(&ctx.trees, inner)
+                    && ctx.syms[sym].kind == Kind::Var
+                {
+                    if !self.capture_mode {
+                        let sflags = ctx.syms[sym].flags;
+                        let is_compact_rec_field = self.is_compact_record_ctor
+                            && (sflags & flags::RECORD) != 0
+                            && self
+                                .current_class
+                                .is_some_and(|c| is_field_of(ctx, sym, c));
+                        if is_compact_rec_field
+                            || ((sflags & flags::FINAL) != 0
+                                && !is_this_qualifier(ctx, selected))
+                        {
+                            let name = format_sym_name(ctx, sym);
+                            let mods = if (sflags & flags::STATIC) != 0 {
+                                "static final"
+                            } else {
+                                "final"
+                            };
+                            ctx.log.error(
+                                pos,
+                                "compiler.err.cant.assign.val.to.var",
+                                vec![mods.to_owned(), name.clone()],
+                                format!("cannot assign a value to {mods} variable {name}"),
+                            );
+                            return;
+                        }
+                    }
+                    self.let_init(ctx, pos, sym);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1185,7 +1346,7 @@ impl AssignAnalyzer {
         key: &'static str,
         msg: String,
     ) {
-        let Some(&adr) = self.var_to_adr.get(&sym) else {
+        let Some(adr) = self.trackable_adr(ctx, sym) else {
             return;
         };
         let is_field = ctx.syms[sym]
@@ -1503,7 +1664,7 @@ impl AssignAnalyzer {
                                     }
                                 }
                                 self.scan_stat(ctx, body_tree);
-                                self.nextadr = saved_nextadr;
+                                self.truncate_vars(saved_nextadr);
                             }
                             TreeKind::ClassDecl { .. } => {
                                 self.scan_def(ctx, def);
@@ -1587,14 +1748,19 @@ impl AssignAnalyzer {
                             continue;
                         }
                         let is_ctor = mname == ctx.names.init;
+                        let mflags = msym.map_or(0, |s| ctx.syms[s].flags);
                         let saved_inits = self.inits.clone();
                         let saved_uninits = self.uninits.clone();
                         let saved_uninits_try = self.uninits_try.clone();
                         let saved_nextadr = self.nextadr;
                         let saved_firstadr = self.firstadr;
                         let saved_is_ctor = self.is_constructor;
+                        let saved_is_compact_record_ctor = self.is_compact_record_ctor;
                         self.pending_exits.clear();
                         self.is_constructor = is_ctor;
+                        self.is_compact_record_ctor = is_ctor
+                            && is_record
+                            && (mflags & flags::COMPACT_RECORD_CONSTRUCTOR) != 0;
 
                         if !is_ctor {
                             self.firstadr = self.nextadr;
@@ -1665,9 +1831,10 @@ impl AssignAnalyzer {
                         self.inits = saved_inits;
                         self.uninits = saved_uninits;
                         self.uninits_try = saved_uninits_try;
-                        self.nextadr = saved_nextadr;
+                        self.truncate_vars(saved_nextadr);
                         self.firstadr = saved_firstadr;
                         self.is_constructor = saved_is_ctor;
+                        self.is_compact_record_ctor = saved_is_compact_record_ctor;
                     }
 
                     // 6. Process all nested classes.
@@ -1685,7 +1852,7 @@ impl AssignAnalyzer {
                 self.current_class = prev_class;
                 self.current_class_tree = prev_class_tree;
                 self.firstadr = prev_firstadr;
-                self.nextadr = prev_nextadr;
+                self.truncate_vars(prev_nextadr);
                 self.inits = prev_inits;
                 self.uninits = prev_uninits;
                 self.uninits_try = prev_uninits_try;
@@ -1723,7 +1890,7 @@ impl AssignAnalyzer {
             TreeKind::Block { stats, .. } => {
                 let saved_nextadr = self.nextadr;
                 self.scan_stats(ctx, &stats);
-                self.nextadr = saved_nextadr;
+                self.truncate_vars(saved_nextadr);
             }
             TreeKind::If {
                 cond,
@@ -1890,7 +2057,7 @@ impl AssignAnalyzer {
                 self.pending_exits = prev_exits;
                 self.pending_exits.extend(remaining);
                 self.flow_kind = prev_flow;
-                self.nextadr = saved_nextadr;
+                self.truncate_vars(saved_nextadr);
             }
             TreeKind::EnhancedForLoop { var, expr, body } => {
                 let saved_nextadr = self.nextadr;
@@ -1937,7 +2104,7 @@ impl AssignAnalyzer {
                 self.pending_exits = prev_exits;
                 self.pending_exits.extend(remaining);
                 self.flow_kind = prev_flow;
-                self.nextadr = saved_nextadr;
+                self.truncate_vars(saved_nextadr);
             }
             TreeKind::LabeledStatement { body, .. } => {
                 self.scan_stat(ctx, body);
@@ -1972,7 +2139,7 @@ impl AssignAnalyzer {
                             self.merge();
                             if self.capture_mode
                                 && let Some(vsym) = tree_info::symbol(&ctx.trees, *r)
-                                && is_local_var(ctx, vsym)
+                                && ctx.syms[vsym].kind == Kind::Var
                             {
                                 let f = ctx.syms[vsym].flags;
                                 if (f & (flags::FINAL | flags::EFFECTIVELY_FINAL)) == 0 {
@@ -2017,7 +2184,7 @@ impl AssignAnalyzer {
                         inits_end.and_set(&self.inits);
                         uninits_end.and_set(&self.uninits);
                         uninits_all_try_catch.and_set(&self.uninits_try);
-                        self.nextadr = catch_nextadr;
+                        self.truncate_vars(catch_nextadr);
                     }
                 }
 
@@ -2069,7 +2236,7 @@ impl AssignAnalyzer {
 
                 self.uninits_try = prev_uninits_try;
                 self.uninits_try.and_set(&self.uninits);
-                self.nextadr = saved_nextadr;
+                self.truncate_vars(saved_nextadr);
             }
             TreeKind::Exec { expr } => {
                 self.scan_expr(ctx, expr);
@@ -2241,7 +2408,7 @@ impl AssignAnalyzer {
         } else {
             self.resolve_jumps(tree, JumpKind::Break);
         }
-        self.nextadr = saved_nextadr;
+        self.truncate_vars(saved_nextadr);
     }
 
     fn scan_expr(&mut self, ctx: &mut CompilerContext<'_>, tree: TreeId) {
@@ -2431,7 +2598,7 @@ impl AssignAnalyzer {
                 }
 
                 self.capture_boundaries.pop();
-                self.nextadr = saved_nextadr;
+                self.truncate_vars(saved_nextadr);
                 self.inits = saved_inits;
                 self.uninits = saved_uninits;
                 self.uninits_try = saved_uninits_try;

@@ -999,6 +999,9 @@ fn incorporate_deferred_result(
                             {
                                 continue;
                             }
+                            if already_captured_into_formal_undets(ctx, a_ret, f_ret_u) {
+                                continue;
+                            }
                             constrain_return_expr(ctx, a_ret, f_ret_u, inf_ctx)?;
                         }
                     }
@@ -1164,6 +1167,41 @@ fn incorporate_deferred_result(
 
     inf_ctx.do_incorporation(ctx)?;
     Ok(())
+}
+
+/// Return true if `a_ret` is a wildcard-parameterized type whose wildcards were already captured
+/// into `Eq` bounds on `UndetVar`s inside parameterized `f_ret_u` during `attr::attrib_lambda`
+/// (preventing a second capture `#CAP2 != #CAP1` of the exact same lambda return expression).
+fn already_captured_into_formal_undets(
+    ctx: &CompilerContext<'_>,
+    a_ret: TypeId,
+    f_ret_u: TypeId,
+) -> bool {
+    if ctx.types[a_ret].tag != TypeTag::Class || ctx.types[f_ret_u].tag != TypeTag::Class {
+        return false;
+    }
+    let a_args = types::type_args(ctx, a_ret);
+    let wildcards: Vec<TypeId> = a_args
+        .into_iter()
+        .filter(|&a| ctx.types[a].tag == TypeTag::Wildcard)
+        .collect();
+    if wildcards.is_empty() {
+        return false;
+    }
+    let mut f_undets = Vec::new();
+    types::collect_undet_vars(ctx, f_ret_u, &mut f_undets);
+    if f_undets.is_empty() {
+        return false;
+    }
+    wildcards.iter().all(|&w| {
+        f_undets.iter().any(|&u| {
+            if let TypeKind::UndetVar(d) = &ctx.types[u].kind {
+                d.eq.iter().any(|&eb| types::is_capture_of(ctx, eb, w))
+            } else {
+                false
+            }
+        })
+    })
 }
 
 /// Constrain a lambda or method-reference return expression type `actual_ret` against the
@@ -1917,16 +1955,15 @@ fn push_unique(out: &mut Vec<TypeId>, v: TypeId) {
 // ============================================================================
 
 /// Return true if `tree` is a potentially poly expression (JLS §15.2).
+///
+/// Note: `attr.rs` handles `TreeKind::Apply` explicitly for poly conditionals (via
+/// `is_poly_apply_speculative`), while cast expressions (`JLS §15.16` / `Attr.visitTypeCast`) must
+/// NOT propagate the cast type as a target type into method invocations like `(T) foo(x)`.
 pub(crate) fn is_poly_expression(ctx: &CompilerContext<'_>, tree: TreeId) -> bool {
     let inner = tree_info::skip_parens(&ctx.trees, tree);
     match &ctx.trees[inner].kind {
         TreeKind::Lambda { .. } | TreeKind::MemberReference { .. } => true,
         TreeKind::NewClass { clazz, .. } => is_diamond(ctx, *clazz),
-        TreeKind::Apply { typeargs, .. } => {
-            // A method call without explicit typeargs may be a poly expression if it invokes
-            // a generic method whose return type mentions a type parameter.
-            typeargs.is_empty()
-        }
         TreeKind::Conditional {
             truepart,
             falsepart,

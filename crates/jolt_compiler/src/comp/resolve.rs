@@ -710,15 +710,7 @@ pub(crate) fn is_accessible(
         if access == flags::PUBLIC {
             return is_package_accessible(ctx, env, owner);
         }
-        let cur_pkg = if cur_class == ctx.symtab.predef_class {
-            match ctx.trees[ctx.envs[env].toplevel].kind {
-                TreeKind::CompilationUnit { packge, .. } => packge,
-                _ => None,
-            }
-        } else {
-            packge_of(ctx, cur_class)
-        };
-        return cur_pkg == Some(owner);
+        return env_package(ctx, env, cur_class) == Some(owner);
     }
 
     // Class member (field, method, constructor, nested class)
@@ -761,11 +753,19 @@ pub(crate) fn is_accessible(
         }
         flags::PROTECTED => {
             // Same package?
-            if packge_of(ctx, cur_class) == packge_of(ctx, owner) {
+            if env_package(ctx, env, cur_class) == packge_of(ctx, owner) {
                 return true;
             }
             // Same nest?
             if outermost_class(ctx, cur_class) == outermost_class(ctx, owner) {
+                return true;
+            }
+            // JLS §6.6.2.2 / `Resolve.isAccessible` (`env.info.selectSuper && (sym.flags() & STATIC) == 0 && sym.kind != TYP`):
+            // `super` member access and anonymous-subclass superclass constructor invocation (`new Super() {}`).
+            if ctx.envs[env].info.select_super
+                && (f & flags::STATIC) == 0
+                && ctx.syms[sym].kind != Kind::Typ
+            {
                 return true;
             }
             // Subclass check (JLS §6.6.2): walk enclosing classes of `env`
@@ -779,10 +779,6 @@ pub(crate) fn is_accessible(
                         return true;
                     }
                     // For instance field/method, qualifier type `site` must be a subtype of `c`
-                    // (or `super` access)
-                    if ctx.envs[env].info.select_super {
-                        return true;
-                    }
                     let site_base = types::skip_type_vars(ctx, site, false);
                     if let Some(site_sym) = ctx.types[site_base].tsym
                         && types::is_subclass(ctx, site_sym, c)
@@ -798,8 +794,21 @@ pub(crate) fn is_accessible(
         }
         _ => {
             // Package-private (default access)
-            packge_of(ctx, cur_class) == packge_of(ctx, owner)
+            env_package(ctx, env, cur_class) == packge_of(ctx, owner)
         }
+    }
+}
+
+/// Package of `cur_class`, falling back to `env.toplevel.packge` when `cur_class` is `predef_class`
+/// (e.g. in top-level `extends`/`implements` `base_clause` environments).
+fn env_package(ctx: &CompilerContext<'_>, env: EnvId, cur_class: SymId) -> Option<SymId> {
+    if cur_class == ctx.symtab.predef_class {
+        match ctx.trees[ctx.envs[env].toplevel].kind {
+            TreeKind::CompilationUnit { packge, .. } => packge,
+            _ => None,
+        }
+    } else {
+        packge_of(ctx, cur_class)
     }
 }
 
@@ -820,7 +829,7 @@ fn is_type_accessible(ctx: &mut CompilerContext<'_>, env: EnvId, csym: SymId) ->
         if access == flags::PUBLIC {
             return is_package_accessible(ctx, env, owner);
         }
-        return packge_of(ctx, cur_class) == Some(owner);
+        return env_package(ctx, env, cur_class) == Some(owner);
     }
     if matches!(ctx.syms[owner].detail, SymKind::Class(_)) {
         if !is_type_accessible(ctx, env, owner) {
@@ -830,10 +839,25 @@ fn is_type_accessible(ctx: &mut CompilerContext<'_>, env: EnvId, csym: SymId) ->
             flags::PUBLIC => true,
             flags::PRIVATE => outermost_class(ctx, cur_class) == outermost_class(ctx, owner),
             flags::PROTECTED => {
-                packge_of(ctx, cur_class) == packge_of(ctx, owner)
-                    || types::is_subclass(ctx, cur_class, owner)
+                if env_package(ctx, env, cur_class) == packge_of(ctx, owner)
+                    || outermost_class(ctx, cur_class) == outermost_class(ctx, owner)
+                {
+                    return true;
+                }
+                // Walk enclosing classes of `cur_class` (JLS §6.6.2): an inner class of a
+                // subclass of `owner` may access `owner`'s protected member types.
+                let mut cur = Some(cur_class);
+                while let Some(c) = cur {
+                    if types::is_subclass(ctx, c, owner) {
+                        return true;
+                    }
+                    cur = ctx.syms[c]
+                        .owner
+                        .filter(|&o| matches!(ctx.syms[o].detail, SymKind::Class(_)));
+                }
+                false
             }
-            _ => packge_of(ctx, cur_class) == packge_of(ctx, owner),
+            _ => env_package(ctx, env, cur_class) == packge_of(ctx, owner),
         };
     }
     true
@@ -888,12 +912,23 @@ pub(crate) fn load_class(ctx: &mut CompilerContext<'_>, env: EnvId, name: NameId
         return csym;
     }
 
-    // 2. Check existing classes in current module, java.base, and unnamed module
+    // 2. Check existing classes in visible package's module, current module, java.base, and unnamed module
     let cur_mod = match ctx.trees[ctx.envs[env].toplevel].kind {
         TreeKind::CompilationUnit { modle, .. } => modle.unwrap_or(ctx.current_module),
         _ => ctx.current_module,
     };
-    for m in [cur_mod, ctx.symtab.java_base, ctx.symtab.unnamed_module] {
+    let pkg_id = ctx.names.package_part(name);
+    let visible_mod = match &ctx.syms[cur_mod].detail {
+        SymKind::Module(m) => m
+            .visible_packages
+            .get(&pkg_id)
+            .and_then(|&p| module_of_pkg(ctx, p)),
+        _ => None,
+    };
+    for m in visible_mod
+        .into_iter()
+        .chain([cur_mod, ctx.symtab.java_base, ctx.symtab.unnamed_module])
+    {
         if let Some(&csym) = ctx.symtab.classes.get(&(m, name)) {
             ctx.complete(csym);
             return csym;
@@ -1015,6 +1050,16 @@ pub(crate) fn find_ident_in_package(
             TreeKind::CompilationUnit { modle, .. } => modle.unwrap_or(ctx.current_module),
             _ => ctx.current_module,
         };
+        // Check visible packages exported by any read module first so packages like
+        // `java.util.logging` or `java.sql` retain their true owning module.
+        let visible_pkg = match &ctx.syms[cur_mod].detail {
+            SymKind::Module(m) => m.visible_packages.get(&fullname).copied(),
+            _ => None,
+        };
+        if let Some(vpkg) = visible_pkg {
+            ctx.complete(vpkg);
+            return vpkg;
+        }
         // Check existing packages across modules
         for m in [cur_mod, ctx.symtab.java_base, ctx.symtab.unnamed_module] {
             if let Some(&existing) = ctx.symtab.packages.get(&(m, fullname)) {
@@ -1037,10 +1082,11 @@ pub(crate) fn find_ident_in_package(
         }
         // Enter and return subpackage (matches `Resolve.findIdentInPackage`: intermediate
         // package prefixes like `org.apache` in `org.apache.log4j.Level` need not contain
-        // direct `.class` files themselves).
-        let msym = module_of_pkg(ctx, pck).unwrap_or(ctx.symtab.unnamed_module);
+        // direct `.class` files themselves). Never inherit `java.base` from a parent prefix
+        // like `java` or `java.util`, because subpackages such as `java.sql` or
+        // `java.util.logging` belong to other platform modules, not `java.base`.
         let subpkg = ctx.symtab.enter_package(
-            msym,
+            cur_mod,
             fullname,
             &mut ctx.names,
             &mut ctx.types,
@@ -3185,9 +3231,11 @@ pub(crate) fn find_fun(
 
         if let Some(csym) = encl_class_sym(ctx, e) {
             let site = ctx.syms[csym].ty;
+            // Pass the call-site `env` (not outer class `e`) so deferred arguments are
+            // attributed in the inner method's lexical scope (seeing locals/params/bindings).
             let sym = find_method(
                 ctx,
-                e,
+                env,
                 site,
                 name,
                 argtypes,
@@ -3820,6 +3868,47 @@ pub(crate) fn find_diamond(
         return (raw_site, res);
     }
 
+    // Alpha-rename `class_tvars` to fresh TypeVars so diamond inference variables never collide
+    // with rigid enclosing class type parameters when `new C<>(...)` is written inside `C<T>`.
+    let fresh_class_tvars: Vec<TypeId> = class_tvars
+        .iter()
+        .map(|&tv| {
+            let name = ctx.types[tv]
+                .tsym
+                .map_or(ctx.names.empty, |s| ctx.syms[s].name);
+            let tsym = ctx.syms.alloc(SymData {
+                kind: Kind::Typ,
+                flags: 0,
+                name,
+                owner: Some(csym),
+                ty: ctx.symtab.no_type,
+                erasure_field: None,
+                completer: Completer::None,
+                metadata: Default::default(),
+                detail: SymKind::TypeVariable,
+            });
+            let ftv = ctx.types.alloc(crate::code::TypeData {
+                tag: TypeTag::TypeVar,
+                tsym: Some(tsym),
+                metadata: Default::default(),
+                kind: TypeKind::TypeVar {
+                    bound: Some(ctx.symtab.object_type),
+                    lower: ctx.symtab.bot_type,
+                },
+            });
+            ctx.syms[tsym].ty = ftv;
+            ftv
+        })
+        .collect();
+    for (&old_tv, &new_tv) in class_tvars.iter().zip(fresh_class_tvars.iter()) {
+        let ub = types::upper_bound(ctx, old_tv);
+        let new_ub = types::subst(ctx, ub, &class_tvars, &fresh_class_tvars);
+        if let TypeKind::TypeVar { ref mut bound, .. } = ctx.types[new_tv].kind {
+            *bound = Some(new_ub);
+        }
+    }
+    let fresh_decl_ty = types::subst(ctx, decl_ty, &class_tvars, &fresh_class_tvars);
+
     // Collect accessible constructors of `csym`
     let ctors: Vec<SymId> = class_members_scope(ctx, csym)
         .map(|scope| {
@@ -3856,22 +3945,28 @@ pub(crate) fn find_diamond(
                 continue;
             }
 
-            // Build synthetic diamond constructor type: `<ClassTVars, CtorTVars>(params) -> DeclClass<ClassTVars>`
-            let synth_params = types::param_types(ctx, base_mt);
-            let synth_thrown = types::thrown_types(ctx, base_mt);
+            // Build synthetic diamond constructor type: `<FreshClassTVars, CtorTVars>(params) -> DeclClass<FreshClassTVars>`
+            let synth_params: Vec<TypeId> = types::param_types(ctx, base_mt)
+                .into_iter()
+                .map(|p| types::subst(ctx, p, &class_tvars, &fresh_class_tvars))
+                .collect();
+            let synth_thrown: Vec<TypeId> = types::thrown_types(ctx, base_mt)
+                .into_iter()
+                .map(|t| types::subst(ctx, t, &class_tvars, &fresh_class_tvars))
+                .collect();
             let synth_base = ctx.types.alloc_method(
                 synth_params.clone(),
-                decl_ty,
+                fresh_decl_ty,
                 synth_thrown,
                 ctx.symtab.method_class,
             );
 
-            // If explicit constructor typeargs were given, substitute them first so only class_tvars are inferred
+            // If explicit constructor typeargs were given, substitute them first so only fresh_class_tvars are inferred
             let (infer_tvars, synth_qtype) = if !typeargtypes.is_empty() {
                 let sub = types::subst(ctx, synth_base, &ctor_tvars, typeargtypes);
-                (class_tvars.clone(), sub)
+                (fresh_class_tvars.clone(), sub)
             } else {
-                let mut all_tvars = class_tvars.clone();
+                let mut all_tvars = fresh_class_tvars.clone();
                 all_tvars.extend_from_slice(&ctor_tvars);
                 (all_tvars, synth_base)
             };

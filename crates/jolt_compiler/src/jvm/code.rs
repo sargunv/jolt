@@ -1222,7 +1222,10 @@ impl Code {
         member: SymId,
         mtype: TypeId,
     ) {
-        let (argsize, restype) = method_arg_ret(ctx, mtype);
+        let (mut argsize, restype) = method_arg_ret(ctx, mtype);
+        if crate::jvm::pool_writer::ctor_implicit_outer_this(ctx, member).is_some() {
+            argsize += 1;
+        }
         self.emitop(ctx, INVOKESPECIAL);
         if !self.alive {
             return;

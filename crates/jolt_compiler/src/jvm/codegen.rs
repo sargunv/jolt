@@ -2935,11 +2935,15 @@ fn method_param_types(ctx: &CompilerContext<'_>, msym: SymId) -> Vec<TypeId> {
     let e = ctx.syms[msym]
         .erasure_field
         .unwrap_or_else(|| erasure(ctx, ctx.syms[msym].ty));
-    if let TypeKind::Method(ref mt) = ctx.types[e].kind {
+    let mut params = if let TypeKind::Method(ref mt) = ctx.types[e].kind {
         mt.argtypes.clone()
     } else {
         Vec::new()
+    };
+    if let Some(outer_ty) = crate::jvm::pool_writer::ctor_implicit_outer_this(ctx, msym) {
+        params.insert(0, outer_ty);
     }
+    params
 }
 
 fn operator_param_type(

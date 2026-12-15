@@ -32,6 +32,7 @@ thread_local! {
 /// drain `ctx.uncompleted`, verify imports, and flush annotations (`Enter.complete`).
 pub(crate) fn complete(ctx: &mut CompilerContext<'_>, roots: &[TreeId]) {
     annotate::reset();
+    type_enter::reset_hierarchy_state();
     annotate::block_annotations();
 
     ensure_predef_class_def(ctx);

@@ -83,9 +83,41 @@ fn packge(ctx: &CompilerContext<'_>, mut sym: SymId) -> Option<SymId> {
 }
 
 /// Return whether `ty` has erased supertypes (`ClassType.hasErasedSupertypes`).
+///
+/// Note: `class_reader` currently stores `is_erased: true` on `ClassSymbol.erasure_field`, even for
+/// non-generic classes/interfaces like `javax.json.JsonArray extends List<JsonValue>` or
+/// `java.lang.String implements Comparable<String>`. Per JLS §4.8, only genuinely raw types (and
+/// transitive supertypes produced by `erasure_recursive`, which allocates a distinct `TypeId` not
+/// equal to `csym.erasure_field`) have erased supertypes.
 fn has_erased_supertypes(ctx: &CompilerContext<'_>, ty: TypeId) -> bool {
     match &ctx.types[ty].kind {
-        TypeKind::Class(c) => c.is_erased || is_raw(ctx, ty),
+        TypeKind::Class(c) => {
+            is_raw(ctx, ty)
+                || (c.is_erased
+                    && ctx.types[ty]
+                        .tsym
+                        .is_none_or(|s| ctx.syms[s].erasure_field != Some(ty)))
+        }
+        _ => false,
+    }
+}
+
+/// Return whether `a` and `b` represent the same type variable or captured type ignoring type-use
+/// metadata (`Type.equalsIgnoreMetadata` for `TypeVar`/`Captured`).
+///
+/// Annotated uses of the same type variable (e.g. `@Nullable T` vs `T`) allocate a new `TypeId`
+/// carrying `metadata.annotations` while sharing the same `TypeVariableSymbol` (`tsym`). Genuinely
+/// distinct type variables (including `new_instances`, `subst_bounds`, and `capture`) each own a
+/// distinct `SymId`.
+pub(crate) fn is_same_tvar(ctx: &CompilerContext<'_>, a: TypeId, b: TypeId) -> bool {
+    if a == b {
+        return true;
+    }
+    match (&ctx.types[a].kind, &ctx.types[b].kind) {
+        (TypeKind::TypeVar { .. }, TypeKind::TypeVar { .. })
+        | (TypeKind::Captured { .. }, TypeKind::Captured { .. }) => {
+            ctx.types[a].tsym.is_some() && ctx.types[a].tsym == ctx.types[b].tsym
+        }
         _ => false,
     }
 }
@@ -244,7 +276,7 @@ pub(crate) fn contains(ctx: &CompilerContext<'_>, ty: TypeId, elem: TypeId) -> b
 }
 
 fn contains_rec(ctx: &CompilerContext<'_>, ty: TypeId, elem: TypeId, depth: usize) -> bool {
-    if ty == elem {
+    if ty == elem || is_same_tvar(ctx, ty, elem) {
         return true;
     }
     if depth >= MAX_RECURSION_DEPTH {
@@ -306,7 +338,12 @@ pub(crate) fn list_contains_any(
     tys.iter().any(|&t| contains_any(ctx, t, elems))
 }
 
-/// Check if `(t, s)` is already present in `pairs` using `is_same_type`.
+/// Check if `(t, s)` is already present in `pairs` using strict (non-mutating) `is_same_type`.
+///
+/// Mirrors OpenJDK `Types.TypePair.equals` (`isSameTypeStrict`): never mutate `UndetVar` bounds
+/// while probing the cycle-detection cache, otherwise comparing nested generic types like
+/// `Iterator<? extends Iterator<? extends ?T>>` against `Iterator<? extends ?T>` would add
+/// a corrupt cyclic `Eq` bound `?T = Iterator<? extends ?T>`!
 fn pairs_contains(
     ctx: &mut CompilerContext<'_>,
     pairs: &[(TypeId, TypeId)],
@@ -314,8 +351,30 @@ fn pairs_contains(
     s: TypeId,
     depth: usize,
 ) -> bool {
+    let t_pure = if contains_undet_var(ctx, t) {
+        map_undet_to_typevar(ctx, t, 0)
+    } else {
+        t
+    };
+    let s_pure = if contains_undet_var(ctx, s) {
+        map_undet_to_typevar(ctx, s, 0)
+    } else {
+        s
+    };
     for &(p1, p2) in pairs {
-        if is_same_type_rec(ctx, p1, t, depth + 1) && is_same_type_rec(ctx, p2, s, depth + 1) {
+        let p1_pure = if contains_undet_var(ctx, p1) {
+            map_undet_to_typevar(ctx, p1, 0)
+        } else {
+            p1
+        };
+        let p2_pure = if contains_undet_var(ctx, p2) {
+            map_undet_to_typevar(ctx, p2, 0)
+        } else {
+            p2
+        };
+        if is_same_type_rec(ctx, p1_pure, t_pure, depth + 1)
+            && is_same_type_rec(ctx, p2_pure, s_pure, depth + 1)
+        {
             return true;
         }
     }
@@ -334,6 +393,7 @@ fn add_undet_bound(
         _ => return,
     };
     if bound == qtype
+        || is_same_tvar(ctx, bound, qtype)
         || bound == undet_id
         || ctx.types[bound].tag == TypeTag::Error
         || (ctx.types[bound].tag == TypeTag::Bot && ib != InferenceBound::Eq)
@@ -1802,7 +1862,7 @@ fn subst_rec(
     match ctx.types[ty].kind.clone() {
         TypeKind::TypeVar { .. } | TypeKind::Captured { .. } => {
             for (&f, &t) in from.iter().zip(to.iter()) {
-                if ty == f {
+                if is_same_tvar(ctx, ty, f) {
                     return with_type_var(ctx, t, ty);
                 }
             }
@@ -1973,17 +2033,18 @@ pub(crate) fn subst_bounds(
     }
     let mut new_tvars = Vec::with_capacity(tvars.len());
     for &tv in tvars {
-        let tsym = ctx.types[tv].tsym;
+        let orig_tsym = ctx.types[tv].tsym;
         let meta = ctx.types[tv].metadata.clone();
         let fresh = ctx.types.alloc(TypeData {
             tag: TypeTag::TypeVar,
-            tsym,
+            tsym: None,
             metadata: meta,
             kind: TypeKind::TypeVar {
                 bound: None,
                 lower: ctx.symtab.bot_type,
             },
         });
+        ctx.types[fresh].tsym = clone_tvar_sym(ctx, orig_tsym, fresh);
         new_tvars.push(fresh);
     }
     for (new_tv, nb) in new_tvars.iter().copied().zip(new_bounds) {
@@ -1993,6 +2054,20 @@ pub(crate) fn subst_bounds(
         }
     }
     new_tvars
+}
+
+/// Allocate a fresh cloned `TypeVariableSymbol` pointing to `fresh_ty` so alpha-renamed type
+/// variables remain distinct under `is_same_tvar` while preserving their source name and owner.
+fn clone_tvar_sym(
+    ctx: &mut CompilerContext<'_>,
+    orig_tsym: Option<SymId>,
+    fresh_ty: TypeId,
+) -> Option<SymId> {
+    let orig = orig_tsym?;
+    let mut sym_data = ctx.syms[orig].clone();
+    sym_data.ty = fresh_ty;
+    sym_data.erasure_field = None;
+    Some(ctx.syms.alloc(sym_data))
 }
 
 /// Substitute `from` -> `to` in the upper bound of a single type variable (`Types.substBound`).
@@ -2007,17 +2082,18 @@ pub(crate) fn subst_bound(
     if bound1 == old_b {
         return tvar;
     }
-    let tsym = ctx.types[tvar].tsym;
+    let orig_tsym = ctx.types[tvar].tsym;
     let meta = ctx.types[tvar].metadata.clone();
     let fresh = ctx.types.alloc(TypeData {
         tag: TypeTag::TypeVar,
-        tsym,
+        tsym: None,
         metadata: meta,
         kind: TypeKind::TypeVar {
             bound: None,
             lower: ctx.symtab.bot_type,
         },
     });
+    ctx.types[fresh].tsym = clone_tvar_sym(ctx, orig_tsym, fresh);
     let updated = subst(ctx, bound1, &[tvar], &[fresh]);
     if let TypeKind::TypeVar { bound, .. } = &mut ctx.types[fresh].kind {
         *bound = Some(updated);
@@ -2029,8 +2105,12 @@ pub(crate) fn subst_bound(
 pub(crate) fn new_instances(ctx: &mut CompilerContext<'_>, tvars: &[TypeId]) -> Vec<TypeId> {
     let mut fresh = Vec::with_capacity(tvars.len());
     for &tv in tvars {
-        let data = ctx.types[tv].clone();
-        fresh.push(ctx.types.alloc(data));
+        let orig_tsym = ctx.types[tv].tsym;
+        let mut data = ctx.types[tv].clone();
+        data.tsym = None;
+        let fresh_ty = ctx.types.alloc(data);
+        ctx.types[fresh_ty].tsym = clone_tvar_sym(ctx, orig_tsym, fresh_ty);
+        fresh.push(fresh_ty);
     }
     for &new_tv in &fresh {
         let ub = upper_bound(ctx, new_tv);
@@ -2400,7 +2480,7 @@ pub(crate) fn is_same_types(ctx: &mut CompilerContext<'_>, ts: &[TypeId], ss: &[
     reason = "1:1 port of javac Types.isSameTypeVisitor across all TypeKind variants"
 )]
 fn is_same_type_rec(ctx: &mut CompilerContext<'_>, t: TypeId, s: TypeId, depth: usize) -> bool {
-    if t == s {
+    if t == s || is_same_tvar(ctx, t, s) {
         return true;
     }
     if depth >= MAX_RECURSION_DEPTH {
@@ -2419,7 +2499,7 @@ fn is_same_type_rec(ctx: &mut CompilerContext<'_>, t: TypeId, s: TypeId, depth: 
             if s_tag == TypeTag::Wildcard {
                 return false;
             }
-            if t == s || u.qtype == s || s_tag == TypeTag::Error {
+            if t == s || is_same_tvar(ctx, u.qtype, s) || s_tag == TypeTag::Error {
                 return true;
             }
             if let TypeKind::UndetVar(su) = &ctx.types[s].kind
@@ -2536,7 +2616,7 @@ fn is_same_type_rec(ctx: &mut CompilerContext<'_>, t: TypeId, s: TypeId, depth: 
                 return is_same_type_rec(ctx, s, t, depth + 1);
             }
             if s_tag == TypeTag::TypeVar {
-                t == s
+                is_same_tvar(ctx, t, s)
             } else {
                 is_super_bound(ctx, s)
                     && !is_extends_bound(ctx, s)
@@ -2704,7 +2784,7 @@ pub(crate) fn is_same_wildcard(ctx: &CompilerContext<'_>, t: TypeId, s: TypeId) 
                 kind: s_kind,
                 ..
             },
-        ) => t_kind == s_kind && t_ty == s_ty,
+        ) => t_kind == s_kind && (t_ty == s_ty || is_same_tvar(ctx, t_ty, s_ty)),
         _ => false,
     }
 }
@@ -2791,7 +2871,10 @@ pub(crate) fn is_super_type(ctx: &mut CompilerContext<'_>, t: TypeId, s: TypeId)
             if let Some(inst) = u.inst {
                 return is_subtype(ctx, s, inst);
             }
-            if t == s || u.qtype == s || matches!(ctx.types[s].tag, TypeTag::Error | TypeTag::Bot) {
+            if t == s
+                || is_same_tvar(ctx, u.qtype, s)
+                || matches!(ctx.types[s].tag, TypeTag::Error | TypeTag::Bot)
+            {
                 return true;
             }
             if let TypeKind::UndetVar(su) = &ctx.types[s].kind
@@ -2818,7 +2901,7 @@ fn is_subtype_internal(
     cache: &mut Vec<(TypeId, TypeId)>,
     depth: usize,
 ) -> bool {
-    if t == s {
+    if t == s || is_same_tvar(ctx, t, s) {
         return true;
     }
     if depth >= MAX_RECURSION_DEPTH {
@@ -2851,7 +2934,7 @@ fn is_subtype_internal(
     }
 
     let t = if do_capture { capture(ctx, t) } else { t };
-    if t == s {
+    if t == s || is_same_tvar(ctx, t, s) {
         return true;
     }
     let t_tag = ctx.types[t].tag;
@@ -2933,7 +3016,7 @@ fn is_subtype_internal(
             if let Some(inst) = u.inst {
                 return is_subtype_internal(ctx, inst, s, false, cache, depth + 1);
             }
-            if t == s || u.qtype == s || s_tag == TypeTag::Error {
+            if t == s || is_same_tvar(ctx, u.qtype, s) || s_tag == TypeTag::Error {
                 return true;
             }
             if s_tag == TypeTag::Bot {
@@ -3183,7 +3266,7 @@ fn is_castable_rec(
     warn: &mut bool,
     depth: usize,
 ) -> bool {
-    if t == s {
+    if t == s || is_same_tvar(ctx, t, s) {
         return true;
     }
     if depth >= MAX_RECURSION_DEPTH {

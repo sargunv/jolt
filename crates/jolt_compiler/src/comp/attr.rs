@@ -797,7 +797,7 @@ fn check_cyclic_constructors(ctx: &mut CompilerContext<'_>, defs: &[TreeId]) {
         {
             for &stat in stats {
                 if let TreeKind::Exec { expr } = ctx.trees[stat].kind
-                    && let TreeKind::Apply { meth, .. } = ctx.trees[expr].kind
+                    && let TreeKind::Apply { meth, ref args, .. } = ctx.trees[expr].kind
                     && let TreeKind::Ident {
                         name: call_name,
                         sym: Some(target_sym),
@@ -805,7 +805,14 @@ fn check_cyclic_constructors(ctx: &mut CompilerContext<'_>, defs: &[TreeId]) {
                     && call_name == ctx.names._this
                     && ctx.syms[target_sym].kind == Kind::Mth
                 {
-                    delegated_to = Some((target_sym, ctx.trees[meth].pos));
+                    let has_err_arg = args.iter().any(|&a| {
+                        ctx.trees[a]
+                            .ty
+                            .is_some_and(|t| types::is_erroneous(ctx, t))
+                    });
+                    if !has_err_arg {
+                        delegated_to = Some((target_sym, ctx.trees[meth].pos));
+                    }
                     break;
                 }
             }
@@ -1509,8 +1516,12 @@ fn attrib_type_or_package(ctx: &mut CompilerContext<'_>, tree: TreeId, env: EnvI
             if let TreeKind::Ident { sym: ref mut s, .. } = ctx.trees[tree].kind {
                 *s = Some(sym);
             }
-            if ctx.syms[sym].kind == Kind::Pck || ctx.syms[sym].kind == Kind::Typ {
+            if ctx.syms[sym].kind == Kind::Pck {
                 ctx.syms[sym].ty
+            } else if ctx.syms[sym].kind == Kind::Typ {
+                let site = resolve::encl_class_sym(ctx, env)
+                    .map_or(ctx.symtab.no_type, |c| ctx.syms[c].ty);
+                resolve_class_type_for_site(ctx, sym, site, false)
             } else {
                 ctx.symtab.err_type
             }
@@ -1547,8 +1558,10 @@ fn attrib_type_or_package(ctx: &mut CompilerContext<'_>, tree: TreeId, env: EnvI
             if let TreeKind::Select { sym: ref mut s, .. } = ctx.trees[tree].kind {
                 *s = Some(sym);
             }
-            if matches!(ctx.syms[sym].kind, Kind::Pck | Kind::Typ) {
+            if ctx.syms[sym].kind == Kind::Pck {
                 ctx.syms[sym].ty
+            } else if ctx.syms[sym].kind == Kind::Typ {
+                resolve_class_type_for_site(ctx, sym, sel_ty, false)
             } else {
                 ctx.symtab.err_type
             }
@@ -1751,6 +1764,16 @@ fn attrib_stat_inner(
         }
 
         TreeKind::LabeledStatement { label, body } => {
+            // JLS §14.7 / `Attr.visitLabelled`: reject duplicate label in an enclosing statement.
+            if state.targets.iter().any(|t| t.label == Some(label)) {
+                let lname = ctx.names.as_str(label).to_owned();
+                ctx.log.error(
+                    pos,
+                    "compiler.err.label.already.in.use",
+                    vec![lname.clone()],
+                    format!("label {lname} already in use"),
+                );
+            }
             let body_is_loop = matches!(
                 ctx.trees[body].kind,
                 TreeKind::WhileLoop { .. }
@@ -2406,7 +2429,13 @@ fn attrib_switch_cases(
         } else {
             switch_env
         };
-        let body_env = enter_bindings_env(ctx, base_body_env, case_id, &body_bindings.bindings_when_true);
+        let body_env = if case_kind == CaseKind::Statement
+            && body_bindings.bindings_when_true.is_empty()
+        {
+            switch_env
+        } else {
+            enter_bindings_env(ctx, base_body_env, case_id, &body_bindings.bindings_when_true)
+        };
 
         attrib_stats(ctx, &stats, body_env, state);
         ctx.trees[case_id].ty = Some(ctx.symtab.no_type);
@@ -2760,7 +2789,7 @@ fn attrib_expr_inner(
                 }
             }
             if !reported_assign_err {
-                check_var_assignable(ctx, ctx.trees[lhs].pos, lhs_inner);
+                check_var_assignable(ctx, ctx.trees[lhs].pos, lhs_inner, env);
             }
             let rhs_ty = attrib_expr_inner(ctx, rhs, env, lhs_ty, state);
             check_assignable(ctx, ctx.trees[rhs].pos, rhs_ty, lhs_ty, env);
@@ -2770,7 +2799,7 @@ fn attrib_expr_inner(
         TreeKind::AssignOp { op, lhs, rhs, .. } => {
             let lhs_inner = tree_info::skip_parens(&ctx.trees, lhs);
             let lhs_ty = attrib_expr_inner(ctx, lhs, env, ctx.symtab.no_type, state);
-            check_var_assignable(ctx, ctx.trees[lhs].pos, lhs_inner);
+            check_var_assignable(ctx, ctx.trees[lhs].pos, lhs_inner, env);
             let rhs_ty = attrib_expr_inner(ctx, rhs, env, ctx.symtab.no_type, state);
             let op_sym = operators::resolve_binary(ctx, pos, op.no_assign_op(), lhs_ty, rhs_ty);
             if let TreeKind::AssignOp {
@@ -2778,6 +2807,27 @@ fn attrib_expr_inner(
             } = ctx.trees[tree].kind
             {
                 *operator = Some(op_sym);
+            }
+            // JLS §15.26.2 / `Attr.visitAssignop`: verify result of `lhs op rhs` is castable
+            // to `lhs`'s type (e.g. rejects `Byte b; b += 1;` since `int` is not castable to `Byte`).
+            if op_sym != ctx.symtab.err_symbol
+                && ctx.syms[op_sym].kind != Kind::Err
+                && !types::is_erroneous(ctx, lhs_ty)
+                && !types::is_erroneous(ctx, rhs_ty)
+            {
+                let op_ret = types::return_type(ctx, ctx.syms[op_sym].ty);
+                if !types::is_erroneous(ctx, op_ret) && ctx.types[op_ret].tag != TypeTag::None {
+                    let mut warn = false;
+                    if !types::is_castable(ctx, op_ret, lhs_ty, &mut warn) {
+                        let frag = resolve::format_inconvertible_fragment(ctx, op_ret, lhs_ty);
+                        ctx.log.error(
+                            ctx.trees[rhs].pos,
+                            "compiler.err.prob.found.req",
+                            vec![frag],
+                            "incompatible types in compound assignment".to_owned(),
+                        );
+                    }
+                }
             }
             strip_const(ctx, lhs_ty)
         }
@@ -2789,7 +2839,7 @@ fn attrib_expr_inner(
                 UnaryOp::PreInc | UnaryOp::PreDec | UnaryOp::PostInc | UnaryOp::PostDec
             ) {
                 let arg_inner = tree_info::skip_parens(&ctx.trees, arg);
-                check_var_assignable(ctx, ctx.trees[arg].pos, arg_inner);
+                check_var_assignable(ctx, ctx.trees[arg].pos, arg_inner, env);
             }
             let arg_bindings = std::mem::take(&mut state.last_bindings);
 
@@ -2876,7 +2926,13 @@ fn attrib_expr_inner(
         TreeKind::TypeCast { clazz, expr } => {
             let target_ty = attrib_type(ctx, clazz, env);
             check_body_type_tree(ctx, clazz, env);
-            let expr_pt = if deferred_attr::is_poly_expression(ctx, expr) {
+            // JLS §15.16 / `Attr.visitTypeCast`: a casting context only supplies a target type
+            // to lambda and method-reference expressions (not diamond `new Foo<>()` or generic calls).
+            let expr_inner = tree_info::skip_parens(&ctx.trees, expr);
+            let expr_pt = if matches!(
+                ctx.trees[expr_inner].kind,
+                TreeKind::Lambda { .. } | TreeKind::MemberReference { .. }
+            ) {
                 target_ty
             } else {
                 ctx.symtab.no_type
@@ -3079,7 +3135,32 @@ fn attrib_ident(
             }
         }
     }
-    sym_expr_type(ctx, sym, None, true)
+    // For an unqualified non-static field, substitute type parameters using the enclosing class
+    // (or enclosing subclass) that inherits `sym` (matches javac `Attr.visitIdent`: `site = env1.enclClass.sym.type`).
+    let field_site = if ctx.syms[sym].kind == Kind::Var
+        && !ctx.syms[sym].is_static()
+        && let Some(owner) = ctx.syms[sym].owner
+        && ctx.syms[owner].kind == Kind::Typ
+    {
+        let mut found_site = None;
+        let mut cur_env = Some(env);
+        while let Some(e) = cur_env {
+            if ctx.envs[e].outer.is_none() {
+                break;
+            }
+            if let Some(csym) = resolve::encl_class_sym(ctx, e)
+                && types::is_subclass(ctx, csym, owner)
+            {
+                found_site = Some(ctx.syms[csym].ty);
+                break;
+            }
+            cur_env = ctx.envs[e].outer;
+        }
+        found_site
+    } else {
+        None
+    };
+    sym_expr_type(ctx, sym, field_site, true)
 }
 
 /// Attribute a qualifier expression (`selected` in `selected.name`, `selected.m()`, or `expr::m`)
@@ -3688,6 +3769,26 @@ fn attrib_new_class(
         return ctx.symtab.err_type;
     }
 
+    // JLS §8.9 / `Attr.visitNewClass`: enum types may not be explicitly instantiated.
+    if let Some(csym) = ctx.types[clazz_ty].tsym
+        && (ctx.syms[csym].flags & flags::ENUM) != 0
+    {
+        let is_enum_const_init = match ctx.trees[ctx.envs[env].tree].kind {
+            TreeKind::VarDecl { mods, init, .. } => {
+                (tree_info::flags(&ctx.trees, mods) & flags::ENUM) != 0 && init == Some(tree)
+            }
+            _ => false,
+        };
+        if !is_enum_const_init {
+            ctx.log.error(
+                pos,
+                "compiler.err.enum.cant.be.instantiated",
+                Vec::new(),
+                "enum classes may not be instantiated".to_owned(),
+            );
+        }
+    }
+
     // Check implicit enclosing instance for unqualified `new Inner(...)` (`Attr.checkNewInnerClass`).
     if encl.is_none() {
         let outer_ty = types::enclosing_type(ctx, clazz_ty);
@@ -3723,7 +3824,16 @@ fn attrib_new_class(
         None
     };
 
-    // 5. Resolve constructor (with diamond inference if `<>`)
+    // 5. Resolve constructor (with diamond inference if `<>`).
+    // Per JLS §6.6.2.2 / `Attr.visitNewClass`, an anonymous subclass (`def.is_some()`) invokes its
+    // superclass constructor with `select_super = true` so `protected` superclass constructors are accessible.
+    let rs_env = if def.is_some() {
+        let mut rs_info = ctx.envs[env].info.clone();
+        rs_info.select_super = true;
+        ctx.envs.dup(env, tree, rs_info)
+    } else {
+        env
+    };
     let is_anon_intf = def.is_some()
         && ctx.types[clazz_ty]
             .tsym
@@ -3743,7 +3853,7 @@ fn attrib_new_class(
         resolve::resolve_constructor_full(
             ctx,
             pos,
-            env,
+            rs_env,
             ctx.symtab.object_type,
             &arg_types,
             &typearg_types,
@@ -3753,7 +3863,7 @@ fn attrib_new_class(
         let (inferred_ty, res) = resolve::find_diamond(
             ctx,
             pos,
-            env,
+            rs_env,
             clazz_ty,
             &arg_types,
             &typearg_types,
@@ -3766,7 +3876,7 @@ fn attrib_new_class(
         resolve::resolve_constructor_full(
             ctx,
             pos,
-            env,
+            rs_env,
             clazz_ty,
             &arg_types,
             &typearg_types,
@@ -3796,8 +3906,12 @@ fn attrib_new_class(
         };
     }
 
-    // 6. Anonymous class body (`new Foo(...) { ... }`): Enter -> complete -> attribClass
-    let final_ty = if let Some(anon_def) = def {
+    // 6. Anonymous class body (`new Foo(...) { ... }`): Enter -> complete -> attribClass.
+    // Never enter an anonymous class during speculative attribution (avoids permanently
+    // consuming anonymous class numbers like `$2` -> `$3`, matching javac `Attr.visitNewClass`).
+    let final_ty = if let Some(anon_def) = def
+        && !ctx.envs[env].info.is_speculative
+    {
         // Attach superclass/superinterface AST to anonymous class decl if not already set
         let super_is_intf = ctx.types[clazz_ty]
             .tsym
@@ -4112,18 +4226,26 @@ fn cond_type(
     let tag1 = ctx.types[t1].tag;
     let tag2 = ctx.types[t2].tag;
 
-    // 1. Same type (primitive or reference)
+    // 1. Same primitive type
     if tag1 == tag2 && tag1.is_primitive() {
         return ctx.symtab.primitive_type(tag1).unwrap_or(t1);
     }
-    // 2. Boolean conditional (primitive + boxed Boolean)
+    // 2. Boolean conditional (primitive + boxed Boolean; `Boolean : Boolean` is a reference
+    //    conditional per JLS §15.25.1 / `Attr.condType`, NOT unboxed `boolean`)
     let u1 = types::unboxed_type_or_type(ctx, t1);
     let u2 = types::unboxed_type_or_type(ctx, t2);
-    if ctx.types[u1].tag == TypeTag::Boolean && ctx.types[u2].tag == TypeTag::Boolean {
+    if (tag1.is_primitive() || tag2.is_primitive())
+        && ctx.types[u1].tag == TypeTag::Boolean
+        && ctx.types[u2].tag == TypeTag::Boolean
+    {
         return ctx.symtab.boolean_type;
     }
-    // 3. Numeric conditional (JLS §15.25.2)
-    if ctx.types[u1].tag.is_numeric() && ctx.types[u2].tag.is_numeric() {
+    // 3. Numeric conditional (JLS §15.25.2; same boxed numeric type like `Integer : Integer`
+    //    stays a reference conditional per JLS §15.25.1)
+    if (tag1.is_primitive() || tag2.is_primitive() || !types::is_same_type(ctx, t1, t2))
+        && ctx.types[u1].tag.is_numeric()
+        && ctx.types[u2].tag.is_numeric()
+    {
         let ut1 = ctx.types[u1].tag;
         let ut2 = ctx.types[u2].tag;
         if (ut1 == TypeTag::Byte && ut2 == TypeTag::Short)
@@ -4675,6 +4797,13 @@ fn refine_fi_return(
     } else {
         types::lub(ctx, &valid_rets)
     };
+    // Do not replace a rigid TypeVar `V` with a more specific subtype like `capture#1 of ? extends V`
+    // when `actual_ret` is already assignable to `V` (preserves invariant functional interface type).
+    if ctx.types[desc_ret].tag == TypeTag::TypeVar
+        && types::is_assignable(ctx, actual_ret, desc_ret, &mut false)
+    {
+        return grounded_fi;
+    }
     types::subst(ctx, grounded_fi, &[desc_ret], &[actual_ret])
 }
 
@@ -4843,10 +4972,20 @@ fn attrib_member_reference(
         let ref_thrown = types::thrown_types(ctx, res.mtype);
         let desc_thrown = types::thrown_types(ctx, desc_ty);
         let has_incompatible_thrown = ref_thrown.iter().any(|&ex| {
-            !is_unchecked_exception(ctx, ex)
-                && !desc_thrown
-                    .iter()
-                    .any(|&dt| types::is_subtype(ctx, ex, dt))
+            let ex_ub = if ctx.types[ex].tag == TypeTag::Wildcard {
+                types::upper_bound(ctx, ex)
+            } else {
+                ex
+            };
+            !is_unchecked_exception(ctx, ex_ub)
+                && !desc_thrown.iter().any(|&dt| {
+                    let dt_ub = if ctx.types[dt].tag == TypeTag::Wildcard {
+                        types::upper_bound(ctx, dt)
+                    } else {
+                        dt
+                    };
+                    types::is_subtype(ctx, ex_ub, dt_ub)
+                })
         });
         if has_incompatible_thrown {
             let thrown_list = ref_thrown
@@ -5473,16 +5612,69 @@ fn check_lambda_return_assignable(
     found
 }
 
-/// Check that a variable LHS is assignable (`Attr.checkAssignable`).
-fn check_var_assignable(ctx: &mut CompilerContext<'_>, pos: Pos, lhs_inner: TreeId) {
+/// Check that an assignment/increment LHS is a variable and is assignable (`Attr.checkAssignable`).
+fn check_var_assignable(
+    ctx: &mut CompilerContext<'_>,
+    pos: Pos,
+    lhs_inner: TreeId,
+    env: EnvId,
+) {
+    // Array element access (`a[i]`) is always a mutable variable.
+    if matches!(ctx.trees[lhs_inner].kind, TreeKind::Indexed { .. }) {
+        return;
+    }
+
+    let is_var_tree = match ctx.trees[lhs_inner].kind {
+        TreeKind::Ident { name, sym: Some(s) } => {
+            name != ctx.names._this
+                && name != ctx.names._super
+                && ctx.syms[s].kind == Kind::Var
+        }
+        TreeKind::Select {
+            name, sym: Some(s), ..
+        } => {
+            name != ctx.names._this
+                && name != ctx.names._super
+                && name != ctx.names._class
+                && ctx.syms[s].kind == Kind::Var
+        }
+        _ => false,
+    };
+
+    if !is_var_tree {
+        // Avoid cascading errors if the LHS already failed attribution.
+        if ctx.trees[lhs_inner]
+            .ty
+            .is_some_and(|t| types::is_erroneous(ctx, t))
+        {
+            return;
+        }
+        ctx.log.error(
+            pos,
+            "compiler.err.unexpected.type",
+            vec!["kindname.variable".to_owned(), "kindname.value".to_owned()],
+            "unexpected type: required variable, found value".to_owned(),
+        );
+        return;
+    }
+
     let Some(vsym) = tree_info::symbol_for(&ctx.trees, lhs_inner) else {
         return;
     };
-    if ctx.syms[vsym].kind != Kind::Var {
-        return;
-    }
     let vflags = ctx.syms[vsym].flags;
-    if (vflags & (flags::FINAL | flags::HASINIT)) == (flags::FINAL | flags::HASINIT) {
+    let is_record_comp_in_compact_ctor = match &ctx.syms[vsym].detail {
+        SymKind::Var(vd) if vd.is_record_component => ctx.envs[env]
+            .encl_method
+            .and_then(|mtree| match ctx.trees[mtree].kind {
+                TreeKind::MethodDecl { sym: Some(msym), .. } => Some(msym),
+                _ => None,
+            })
+            .is_some_and(|msym| (ctx.syms[msym].flags & flags::COMPACT_RECORD_CONSTRUCTOR) != 0),
+        _ => false,
+    };
+    if (vflags & (flags::FINAL | flags::HASINIT)) == (flags::FINAL | flags::HASINIT)
+        || is_record_comp_in_compact_ctor
+    {
         let vname = ctx.names.as_str(ctx.syms[vsym].name).to_owned();
         let mod_str = if (vflags & flags::STATIC) != 0 {
             "static final"

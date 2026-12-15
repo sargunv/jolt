@@ -2702,7 +2702,12 @@ impl TransPatterns {
                     .unwrap_or(ctx.symtab.object_type);
 
                 let expr_local_sym = tree_info::symbol(&ctx.trees, translated_expr).filter(|&s| {
+                    let is_const_var = matches!(
+                        &ctx.syms[s].detail,
+                        SymKind::Var(v) if v.const_value.is_some()
+                    );
                     ctx.syms[s].kind == Kind::Var
+                        && !is_const_var
                         && ctx.syms[s]
                             .owner
                             .is_some_and(|o| matches!(ctx.syms[o].kind, Kind::Mth | Kind::Var))

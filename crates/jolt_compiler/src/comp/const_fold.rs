@@ -81,6 +81,59 @@ fn string_val(ty_tag: TypeTag, cv: &ConstValue) -> String {
     }
 }
 
+/// Format a finite, non-zero shortest-round-trip scientific string from Rust's `{:E}`
+/// (e.g. `"3.25E0"`, `"1E-4"`, `"1E7"`, `"4.9E-324"`) according to Java's
+/// `Double.toString` / `Float.toString` specification:
+/// - Plain decimal when `1e-3 <= |v| < 1e7` (exponent `-3..=6`), always with a decimal point
+///   and at least one digit before and after `.`.
+/// - Scientific notation `d.dddEexp` otherwise (no `+` on positive exponents, and `.0` if
+///   there is only one significant digit).
+fn format_java_decimal(neg: bool, sci: &str) -> String {
+    let (mantissa, exp_str) = sci.split_once('E').unwrap_or((sci, "0"));
+    let exp: i32 = exp_str.parse().unwrap_or(0);
+    let digits: String = mantissa.chars().filter(|&c| c != '.').collect();
+    let mut out = String::with_capacity(digits.len() + 12);
+    if neg {
+        out.push('-');
+    }
+    if (-3..7).contains(&exp) {
+        let len = digits.len() as i32;
+        if exp < 0 {
+            out.push_str("0.");
+            for _ in 0..(-exp - 1) {
+                out.push('0');
+            }
+            out.push_str(&digits);
+        } else if exp + 1 >= len {
+            out.push_str(&digits);
+            for _ in 0..(exp + 1 - len) {
+                out.push('0');
+            }
+            out.push_str(".0");
+        } else {
+            let split = (exp + 1) as usize;
+            out.push_str(&digits[..split]);
+            out.push('.');
+            out.push_str(&digits[split..]);
+        }
+    } else {
+        let mut chars = digits.chars();
+        if let Some(first) = chars.next() {
+            out.push(first);
+        }
+        out.push('.');
+        let rest: &str = &digits[1..];
+        if rest.is_empty() {
+            out.push('0');
+        } else {
+            out.push_str(rest);
+        }
+        out.push('E');
+        out.push_str(&exp.to_string());
+    }
+    out
+}
+
 fn java_float_string(v: f32) -> String {
     if v.is_nan() {
         return "NaN".into();
@@ -99,12 +152,15 @@ fn java_float_string(v: f32) -> String {
             "0.0".into()
         };
     }
-    let s = format!("{v}");
-    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
-        format!("{s}.0")
-    } else {
-        s
+    let abs = v.abs();
+    let mut sci = format!("{abs:E}");
+    if abs.is_subnormal()
+        && let Some((mantissa, _)) = sci.split_once('E')
+        && !mantissa.contains('.')
+    {
+        sci = format!("{abs:.1E}");
     }
+    format_java_decimal(v.is_sign_negative(), &sci)
 }
 
 fn java_double_string(v: f64) -> String {
@@ -125,12 +181,15 @@ fn java_double_string(v: f64) -> String {
             "0.0".into()
         };
     }
-    let s = format!("{v}");
-    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
-        format!("{s}.0")
-    } else {
-        s
+    let abs = v.abs();
+    let mut sci = format!("{abs:E}");
+    if abs.is_subnormal()
+        && let Some((mantissa, _)) = sci.split_once('E')
+        && !mantissa.contains('.')
+    {
+        sci = format!("{abs:.1E}");
     }
+    format_java_decimal(v.is_sign_negative(), &sci)
 }
 
 /// Fold unary operation (`ConstFold.fold1`).

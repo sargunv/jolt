@@ -1917,11 +1917,17 @@ impl TransTypes {
         if ctx.syms[msym].owner == Some(ctx.symtab.array_class) {
             return true;
         }
-        if let Some(cur) = self.current_class
-            && (ctx.syms[msym].flags & flags::PROTECTED) != 0
-            && packge_of(ctx, msym) != packge_of(ctx, cur)
-        {
-            return true;
+        if let Some(cur) = self.current_class {
+            if (ctx.syms[msym].flags & flags::PROTECTED) != 0
+                && packge_of(ctx, msym) != packge_of(ctx, cur)
+            {
+                return true;
+            }
+            if let Some(owner) = ctx.syms[msym].owner
+                && !Self::is_owner_accessible(ctx, owner, cur)
+            {
+                return true;
+            }
         }
         if mode == RefMode::New
             && kind != Some(ReferenceKind::ArrayCtor)
@@ -1941,6 +1947,67 @@ impl TransTypes {
             }
         }
         false
+    }
+
+    /// Mirror `Attr.visitReference` (`that.ownerAccessible = rs.isAccessible(localEnv, that.sym.enclClass())`)
+    /// and `TransTypes.receiverAccessible`: when a method reference's declaring class is not
+    /// accessible from `cur` (e.g. a `public` method inherited from a package-private superclass
+    /// in another package), the reference must be bridged through a synthetic lambda method so
+    /// `LambdaMetafactory` does not emit a `CONSTANT_MethodHandle` naming the inaccessible owner.
+    fn is_owner_accessible(ctx: &mut CompilerContext<'_>, owner: SymId, cur: SymId) -> bool {
+        let mut c = owner;
+        for _ in 0..64 {
+            if ctx.syms[c].kind == Kind::Typ && matches!(ctx.syms[c].detail, SymKind::Class(_)) {
+                break;
+            }
+            match ctx.syms[c].owner {
+                Some(o) => c = o,
+                None => return true,
+            }
+        }
+        if ctx.syms[c].kind != Kind::Typ {
+            return true;
+        }
+        match ctx.syms[c].flags & flags::ACCESS_FLAGS {
+            flags::PUBLIC => true,
+            flags::PRIVATE => {
+                let outermost = |ctx: &CompilerContext<'_>, mut s: SymId| {
+                    let mut last = s;
+                    for _ in 0..64 {
+                        if ctx.syms[s].kind == Kind::Typ {
+                            last = s;
+                        }
+                        match ctx.syms[s].owner {
+                            Some(o) if ctx.syms[o].kind != Kind::Pck => s = o,
+                            _ => break,
+                        }
+                    }
+                    last
+                };
+                outermost(ctx, cur) == outermost(ctx, c)
+            }
+            flags::PROTECTED => {
+                if packge_of(ctx, cur) == packge_of(ctx, c) {
+                    return true;
+                }
+                let Some(c_owner) = ctx.syms[c].owner else {
+                    return false;
+                };
+                let mut walk = cur;
+                for _ in 0..64 {
+                    if types::is_subclass(ctx, walk, c_owner) {
+                        return true;
+                    }
+                    match ctx.syms[walk].owner {
+                        Some(o) if ctx.syms[o].kind == Kind::Typ => walk = o,
+                        _ => break,
+                    }
+                }
+                false
+            }
+            0 => packge_of(ctx, cur) == packge_of(ctx, c),
+            _ => true,
+        }
     }
 
     fn is_intersection_or_union(ctx: &CompilerContext<'_>, ty: TypeId) -> bool {
