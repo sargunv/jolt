@@ -12,7 +12,7 @@
 
 #![expect(dead_code, reason = "complete 1:1 javac Code.java API")]
 
-use crate::code::{SymId, SymKind, TypeCompound, TypeId, TypeKind, TypeTag, flags};
+use crate::code::{SymId, SymKind, TargetType, TypeCompound, TypeId, TypeKind, TypeTag, flags};
 use crate::context::CompilerContext;
 use crate::jvm::bytecodes::*;
 use crate::jvm::class_file::{MAX_CODE, MAX_LOCALS, MAX_STACK};
@@ -158,6 +158,23 @@ fn is_erased_subtype(ctx: &CompilerContext<'_>, sub: TypeId, sup: TypeId) -> boo
     if ctx.types[e_sub].tag == TypeTag::Bot {
         return true;
     }
+    if ctx.types[e_sub].tag == TypeTag::Array {
+        if ctx.types[e_sup].tag == TypeTag::Array {
+            if let (
+                TypeKind::Array { elemtype: a1 },
+                TypeKind::Array { elemtype: a2 },
+            ) = (&ctx.types[e_sub].kind, &ctx.types[e_sup].kind)
+            {
+                if ctx.types[*a1].tag.is_primitive() || ctx.types[*a2].tag.is_primitive() {
+                    return same_erased_type(ctx, *a1, *a2);
+                }
+                return is_erased_subtype(ctx, *a1, *a2);
+            }
+            return false;
+        }
+        return same_erased_type(ctx, e_sup, ctx.symtab.cloneable_type)
+            || same_erased_type(ctx, e_sup, ctx.symtab.serializable_type);
+    }
     if ctx.types[e_sub].tag == TypeTag::Class && ctx.types[e_sup].tag == TypeTag::Class {
         let mut cur = e_sub;
         let mut depth = 0;
@@ -187,6 +204,145 @@ fn is_erased_subtype(ctx: &CompilerContext<'_>, sub: TypeId, sup: TypeId) -> boo
     false
 }
 
+fn erased_class_rank(ctx: &CompilerContext<'_>, ty: TypeId, depth: usize) -> i32 {
+    if depth >= 64 || same_erased_type(ctx, ty, ctx.symtab.object_type) {
+        return 0;
+    }
+    let e = erasure(ctx, ty);
+    let TypeKind::Class(ref ct) = ctx.types[e].kind else {
+        return 0;
+    };
+    let mut best = 0;
+    if let Some(sup) = ct.supertype_field
+        && ctx.types[sup].tag == TypeTag::Class
+        && !same_erased_type(ctx, sup, e)
+    {
+        best = best.max(erased_class_rank(ctx, sup, depth + 1));
+    }
+    if let Some(ref ifaces) = ct.interfaces_field {
+        for &iface in ifaces {
+            if !same_erased_type(ctx, iface, e) {
+                best = best.max(erased_class_rank(ctx, iface, depth + 1));
+            }
+        }
+    }
+    best + 1
+}
+
+fn erased_qualified_name<'a>(ctx: &'a CompilerContext<'_>, ty: TypeId) -> &'a str {
+    let e = erasure(ctx, ty);
+    let Some(sym) = ctx.types[e].tsym else {
+        return "";
+    };
+    match &ctx.syms[sym].detail {
+        SymKind::Class(c) => ctx.names.as_str(c.fullname),
+        _ => ctx.names.as_str(ctx.syms[sym].name),
+    }
+}
+
+fn collect_erased_supertypes(
+    ctx: &CompilerContext<'_>,
+    ty: TypeId,
+    out: &mut Vec<TypeId>,
+    depth: usize,
+) {
+    if depth >= 64 {
+        return;
+    }
+    let e = erasure(ctx, ty);
+    if ctx.types[e].tag == TypeTag::Array {
+        for sup in [
+            ctx.symtab.serializable_type,
+            ctx.symtab.cloneable_type,
+            ctx.symtab.object_type,
+        ] {
+            if !out.iter().any(|&x| same_erased_type(ctx, x, sup)) {
+                out.push(sup);
+            }
+        }
+        return;
+    }
+    if ctx.types[e].tag != TypeTag::Class {
+        return;
+    }
+    if out.iter().any(|&x| same_erased_type(ctx, x, e)) {
+        return;
+    }
+    out.push(e);
+    if same_erased_type(ctx, e, ctx.symtab.object_type) {
+        return;
+    }
+    let TypeKind::Class(ref ct) = ctx.types[e].kind else {
+        return;
+    };
+    if let Some(sup) = ct.supertype_field
+        && ctx.types[sup].tag == TypeTag::Class
+    {
+        collect_erased_supertypes(ctx, sup, out, depth + 1);
+    } else if !out
+        .iter()
+        .any(|&x| same_erased_type(ctx, x, ctx.symtab.object_type))
+    {
+        out.push(ctx.symtab.object_type);
+    }
+    if let Some(ref ifaces) = ct.interfaces_field {
+        for &iface in ifaces {
+            collect_erased_supertypes(ctx, iface, out, depth + 1);
+        }
+    }
+}
+
+fn erased_lub_class(ctx: &CompilerContext<'_>, t1: TypeId, t2: TypeId) -> TypeId {
+    let mut cl1 = Vec::new();
+    let mut cl2 = Vec::new();
+    collect_erased_supertypes(ctx, t1, &mut cl1, 0);
+    collect_erased_supertypes(ctx, t2, &mut cl2, 0);
+
+    // Intersect supertype closures and order by `TypeSymbol.precedes` (rank desc, qname asc).
+    let mut common: Vec<TypeId> = cl1
+        .into_iter()
+        .filter(|&a| cl2.iter().any(|&b| same_erased_type(ctx, a, b)))
+        .collect();
+    if common.is_empty() {
+        return ctx.symtab.object_type;
+    }
+    common.sort_by(|&a, &b| {
+        let ra = erased_class_rank(ctx, a, 0);
+        let rb = erased_class_rank(ctx, b, 0);
+        rb.cmp(&ra)
+            .then_with(|| erased_qualified_name(ctx, a).cmp(erased_qualified_name(ctx, b)))
+    });
+
+    // Minimal erased candidate set (`Types.closureMin`): non-interface classes precede interfaces.
+    let mut classes = Vec::new();
+    let mut intfs = Vec::new();
+    let mut skipped = vec![false; common.len()];
+    for i in 0..common.len() {
+        if skipped[i] {
+            continue;
+        }
+        let cur = common[i];
+        let is_iface = ctx.types[cur]
+            .tsym
+            .is_some_and(|s| (ctx.syms[s].flags & flags::INTERFACE) != 0);
+        if is_iface {
+            intfs.push(cur);
+        } else {
+            classes.push(cur);
+        }
+        for j in (i + 1)..common.len() {
+            if !skipped[j] && is_erased_subtype(ctx, cur, common[j]) {
+                skipped[j] = true;
+            }
+        }
+    }
+    classes.extend(intfs);
+    classes
+        .first()
+        .copied()
+        .unwrap_or(ctx.symtab.object_type)
+}
+
 fn common_super_vtype(
     ctx: &CompilerContext<'_>,
     v1: VerificationType,
@@ -205,25 +361,7 @@ fn common_super_vtype(
             if is_erased_subtype(ctx, t2, t1) {
                 return VerificationType::Object(t1);
             }
-            // Walk superclasses of t1 until finding one that is a supertype of t2
-            let mut cur = erasure(ctx, t1);
-            let mut depth = 0;
-            while depth < 64 {
-                depth += 1;
-                if is_erased_subtype(ctx, t2, cur) {
-                    return VerificationType::Object(cur);
-                }
-                let TypeKind::Class(ref ct) = ctx.types[cur].kind else {
-                    break;
-                };
-                match ct.supertype_field {
-                    Some(next) if ctx.types[next].tag == TypeTag::Class && next != cur => {
-                        cur = erasure(ctx, next);
-                    }
-                    _ => break,
-                }
-            }
-            VerificationType::Object(ctx.symtab.object_type)
+            VerificationType::Object(erased_lub_class(ctx, t1, t2))
         }
         _ => VerificationType::Top,
     }
@@ -637,6 +775,7 @@ pub(crate) struct MethodCode {
     pub(crate) line_number_table: Vec<LineEntry>,
     pub(crate) stack_map_table: Vec<StackMapTableFrame>,
     pub(crate) local_var_table: Vec<LocalVar>,
+    pub(crate) var_debug_info: bool,
     pub(crate) code_type_annotations: Vec<TypeCompound>,
 }
 
@@ -714,8 +853,9 @@ impl Code {
         self.cp > MAX_CODE || self.max_locals > MAX_LOCALS || self.max_stack > MAX_STACK
     }
 
-    pub(crate) fn into_method_code(mut self) -> MethodCode {
+    pub(crate) fn into_method_code(mut self, ctx: &CompilerContext<'_>) -> MethodCode {
         self.compress_catch_table();
+        self.fill_exception_parameter_positions(ctx);
         MethodCode {
             max_stack: self.max_stack as u16,
             max_locals: self.max_locals as u16,
@@ -724,6 +864,7 @@ impl Code {
             line_number_table: self.line_info,
             stack_map_table: self.stack_map_table,
             local_var_table: self.var_buffer,
+            var_debug_info: self.var_debug_info,
             code_type_annotations: self.code_type_annotations,
         }
     }
@@ -2055,6 +2196,7 @@ impl Code {
             if len < usize::from(u16::MAX) {
                 self.lvar[adr] = Some(v.dup());
                 v.close_range(len as u16);
+                self.fill_local_var_position(ctx, &v);
                 self.put_var(ctx, v);
             } else {
                 v.alive_ranges.pop();
@@ -2075,6 +2217,7 @@ impl Code {
                     let len = cur.saturating_sub(usize::from(start));
                     if len < usize::from(u16::MAX) {
                         v.close_range(len as u16);
+                        self.fill_local_var_position(ctx, &v);
                         self.put_var(ctx, v);
                     }
                 }
@@ -2085,11 +2228,97 @@ impl Code {
         self.state.excl_defined(adr);
     }
 
-    fn put_var(&mut self, ctx: &CompilerContext<'_>, var: LocalVar) {
-        if !self.var_debug_info {
+    fn fill_local_var_position(&mut self, ctx: &CompilerContext<'_>, lv: &LocalVar) {
+        let sym = &ctx.syms[lv.sym];
+        if sym.metadata.type_attributes.is_empty() {
             return;
         }
+        let valid_ranges: Vec<LocalVarRange> = lv
+            .alive_ranges
+            .iter()
+            .copied()
+            .filter(|r| r.closed() && r.length > 0)
+            .collect();
+        if valid_ranges.is_empty() {
+            return;
+        }
+        for ta in &sym.metadata.type_attributes {
+            if !matches!(
+                ta.position.target_type,
+                TargetType::LocalVariable | TargetType::ResourceVariable
+            ) {
+                continue;
+            }
+            let mut filled = ta.clone();
+            for r in &valid_ranges {
+                filled.position.lvar_offset.push(i32::from(r.start_pc));
+                filled.position.lvar_length.push(i32::from(r.length));
+                filled.position.lvar_index.push(i32::from(lv.reg));
+            }
+            filled.position.is_valid_offset = true;
+            if let Some(existing) = self.code_type_annotations.iter_mut().find(|e| {
+                e.position.pos == filled.position.pos
+                    && e.position.target_type == filled.position.target_type
+                    && e.position.location == filled.position.location
+                    && e.compound.ty == filled.compound.ty
+            }) {
+                existing
+                    .position
+                    .lvar_offset
+                    .extend_from_slice(&filled.position.lvar_offset);
+                existing
+                    .position
+                    .lvar_length
+                    .extend_from_slice(&filled.position.lvar_length);
+                existing
+                    .position
+                    .lvar_index
+                    .extend_from_slice(&filled.position.lvar_index);
+                existing.position.is_valid_offset = true;
+            } else {
+                self.code_type_annotations.push(filled);
+            }
+        }
+    }
+
+    pub(crate) fn fill_exception_parameter_positions(&mut self, ctx: &CompilerContext<'_>) {
+        let vars = self.var_buffer.clone();
+        for lv in &vars {
+            let sym = &ctx.syms[lv.sym];
+            if sym.metadata.type_attributes.is_empty() {
+                continue;
+            }
+            for ta in &sym.metadata.type_attributes {
+                if ta.position.target_type != TargetType::ExceptionParameter {
+                    continue;
+                }
+                let mut filled = ta.clone();
+                if filled.position.type_index >= 0 {
+                    let catch_type = filled.position.type_index as u16;
+                    let start_pos = filled.position.offset;
+                    if let Some(idx) = self
+                        .catch_info
+                        .iter()
+                        .position(|c| c.catch_type == catch_type && i32::from(c.start_pc) == start_pos)
+                    {
+                        filled.position.exception_index = idx as i32;
+                        self.code_type_annotations.push(filled);
+                    }
+                }
+            }
+        }
+    }
+
+    fn put_var(&mut self, ctx: &CompilerContext<'_>, var: LocalVar) {
         let sym = &ctx.syms[var.sym];
+        let keep_for_exc_ta = sym
+            .metadata
+            .type_attributes
+            .iter()
+            .any(|ta| ta.position.target_type == TargetType::ExceptionParameter);
+        if !self.var_debug_info && !keep_for_exc_ta {
+            return;
+        }
         let is_synth = (sym.flags & flags::SYNTHETIC) != 0;
         let is_lambda_param = (sym.flags & flags::PARAMETER) != 0
             && sym

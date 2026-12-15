@@ -25,10 +25,10 @@ use crate::tree::{BinaryOp, TreeArena, TreeId, TreeKind, tree_info};
 const MAX_INDY_CONCAT_ARG_SLOTS: usize = 200;
 
 /// Recipe placeholder for a dynamic argument (`TAG_ARG`).
-const TAG_ARG: char = '\u{0001}';
+const TAG_ARG: u16 = 0x0001;
 
 /// Recipe placeholder for a detached constant (`TAG_CONST`).
-const TAG_CONST: char = '\u{0002}';
+const TAG_CONST: u16 = 0x0002;
 
 /// Emit `invokedynamic` string concatenation for a binary `lhs + rhs` expression (`Indy.makeConcat(JCBinary)`).
 pub(crate) fn make_concat_binary(
@@ -159,27 +159,29 @@ fn emit(
     let mut first = true;
 
     for chunk in &splits {
-        let mut recipe = String::with_capacity(chunk.len());
+        let mut recipe: Vec<u16> = Vec::with_capacity(chunk.len());
         let mut dynamic_args: Vec<TypeId> = Vec::new();
         let mut static_args: Vec<BootstrapStaticArg> = Vec::new();
 
         for &arg in chunk {
             let arg_ty = ctx.trees[arg].ty.unwrap_or(ctx.symtab.object_type);
             let const_val = ctx.types[arg_ty].metadata.const_value.clone();
-            if matches!(const_val, Some(ConstValue::String(ref s)) if s.is_empty()) {
+            if matches!(const_val, Some(ConstValue::String(ref s)) if s.is_empty())
+                || matches!(const_val, Some(ConstValue::Utf16(ref u)) if u.is_empty())
+            {
                 continue;
             }
             if ctx.types[arg_ty].tag == TypeTag::Bot
                 && matches!(ctx.trees[arg].kind, TreeKind::Literal { .. })
             {
-                recipe.push_str("null");
+                recipe.extend("null".encode_utf16());
             } else if let Some(cv) = const_val {
-                let s = const_value_to_string(&cv, ctx.types[arg_ty].tag);
-                if s.contains(TAG_CONST) || s.contains(TAG_ARG) {
+                let units = const_value_to_utf16(&cv, ctx.types[arg_ty].tag);
+                if units.contains(&TAG_CONST) || units.contains(&TAG_ARG) {
                     recipe.push(TAG_CONST);
-                    static_args.push(BootstrapStaticArg::Const(ConstValue::String(s)));
+                    static_args.push(BootstrapStaticArg::Const(utf16_to_const_value(units)));
                 } else {
-                    recipe.push_str(&s);
+                    recipe.extend_from_slice(&units);
                 }
             } else {
                 recipe.push(TAG_ARG);
@@ -202,7 +204,7 @@ fn emit(
 
     if splits.len() > 1 {
         let arg_types = vec![ctx.symtab.string_type; splits.len()];
-        let recipe: String = std::iter::repeat_n(TAG_ARG, splits.len()).collect();
+        let recipe: Vec<u16> = vec![TAG_ARG; splits.len()];
         do_call(g, ctx, result_type, recipe, Vec::new(), arg_types);
     }
 }
@@ -211,7 +213,7 @@ fn do_call(
     g: &mut Gen,
     ctx: &mut CompilerContext<'_>,
     result_type: TypeId,
-    recipe: String,
+    recipe: Vec<u16>,
     detached_constants: Vec<BootstrapStaticArg>,
     dynamic_arg_types: Vec<TypeId>,
 ) {
@@ -224,7 +226,7 @@ fn do_call(
 
     let bsm_sym = make_concat_with_constants_bsm(ctx);
     let mut bsm_static_args = Vec::with_capacity(1 + detached_constants.len());
-    bsm_static_args.push(BootstrapStaticArg::Const(ConstValue::String(recipe)));
+    bsm_static_args.push(BootstrapStaticArg::Const(utf16_to_const_value(recipe)));
     bsm_static_args.extend(detached_constants);
 
     let dyn_sym = ctx.syms.alloc(SymData {
@@ -285,17 +287,25 @@ fn make_concat_with_constants_bsm(ctx: &mut CompilerContext<'_>) -> SymId {
     })
 }
 
-fn const_value_to_string(cv: &ConstValue, tag: TypeTag) -> String {
+fn utf16_to_const_value(units: Vec<u16>) -> ConstValue {
+    match String::from_utf16(&units) {
+        Ok(s) => ConstValue::String(s),
+        Err(_) => ConstValue::Utf16(units),
+    }
+}
+
+fn const_value_to_utf16(cv: &ConstValue, tag: TypeTag) -> Vec<u16> {
     match cv {
         ConstValue::Int(v) => match tag {
-            TypeTag::Boolean => if *v != 0 { "true" } else { "false" }.to_owned(),
-            TypeTag::Char => char::from_u32(*v as u16 as u32)
-                .map_or_else(|| format!("\\u{:04x}", *v as u16), |c| c.to_string()),
-            _ => v.to_string(),
+            TypeTag::Boolean => if *v != 0 { "true" } else { "false" }
+                .encode_utf16()
+                .collect(),
+            TypeTag::Char => vec![*v as u16],
+            _ => v.to_string().encode_utf16().collect(),
         },
-        ConstValue::Long(v) => v.to_string(),
+        ConstValue::Long(v) => v.to_string().encode_utf16().collect(),
         ConstValue::Float(v) => {
-            if v.is_nan() {
+            let s = if v.is_nan() {
                 "NaN".to_owned()
             } else if v.is_infinite() {
                 if v.is_sign_positive() {
@@ -316,10 +326,11 @@ fn const_value_to_string(cv: &ConstValue, tag: TypeTag) -> String {
                 } else {
                     format!("{s}.0")
                 }
-            }
+            };
+            s.encode_utf16().collect()
         }
         ConstValue::Double(v) => {
-            if v.is_nan() {
+            let s = if v.is_nan() {
                 "NaN".to_owned()
             } else if v.is_infinite() {
                 if v.is_sign_positive() {
@@ -340,9 +351,10 @@ fn const_value_to_string(cv: &ConstValue, tag: TypeTag) -> String {
                 } else {
                     format!("{s}.0")
                 }
-            }
+            };
+            s.encode_utf16().collect()
         }
-        ConstValue::String(s) => s.clone(),
-        ConstValue::Utf16(u) => String::from_utf16_lossy(u),
+        ConstValue::String(s) => s.encode_utf16().collect(),
+        ConstValue::Utf16(u) => u.clone(),
     }
 }

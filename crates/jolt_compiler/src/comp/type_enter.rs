@@ -99,6 +99,110 @@ pub(crate) fn ensure_imports_checked(ctx: &mut CompilerContext<'_>, roots: &[Tre
     }
 }
 
+/// Refresh class-based on-demand and static imports after all source classes in `roots`
+/// have completed `MembersPhase` (so `import static SameFileClass.*;` and inherited
+/// static imports see all source members, matching javac's live `FilterImportScope`).
+pub(crate) fn refresh_class_imports(ctx: &mut CompilerContext<'_>, roots: &[TreeId]) {
+    for &unit in roots {
+        let (src_idx, defs, packge, modle, named_scope, star_scope) = match &ctx.trees[unit].kind {
+            TreeKind::CompilationUnit {
+                source_index,
+                defs,
+                packge,
+                modle,
+                named_import_scope,
+                star_import_scope,
+                ..
+            } => (
+                *source_index,
+                defs.clone(),
+                packge.unwrap_or(ctx.symtab.unnamed_package),
+                modle.unwrap_or(ctx.current_module),
+                *named_import_scope,
+                *star_import_scope,
+            ),
+            _ => continue,
+        };
+        let (Some(named_scope), Some(star_scope)) = (named_scope, star_scope) else {
+            continue;
+        };
+        let prev = ctx.log.use_source(Some(src_idx));
+        for &def in &defs {
+            let TreeKind::Import {
+                qualid,
+                static_import,
+                is_module: false,
+            } = ctx.trees[def].kind
+            else {
+                continue;
+            };
+            let TreeKind::Select { selected, name, .. } = ctx.trees[qualid].kind else {
+                continue;
+            };
+            let pos = ctx.trees[def].pos;
+            if name == ctx.names.asterisk {
+                let Some(target) = resolve_import_qualifier(ctx, selected, modle) else {
+                    continue;
+                };
+                if ctx.syms[target].kind != Kind::Typ {
+                    continue;
+                }
+                let sub_scopes: Vec<ScopeId> = match &ctx.scopes[star_scope].kind {
+                    ScopeKind::Compound { sub_scopes } => sub_scopes
+                        .iter()
+                        .copied()
+                        .filter(|&s| ctx.scopes[s].owner == target)
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                if sub_scopes.is_empty() {
+                    if static_import {
+                        import_static_all(ctx, target, packge, star_scope);
+                    } else {
+                        import_all_types(ctx, target, star_scope);
+                    }
+                } else {
+                    let target_ty = ctx.syms[target].ty;
+                    let closure = types::closure(ctx, target_ty);
+                    for sup_ty in closure {
+                        let Some(ssym) = ctx.types[sup_ty].tsym else {
+                            continue;
+                        };
+                        ctx.complete(ssym);
+                        let members = match &ctx.syms[ssym].detail {
+                            SymKind::Class(c) => c.members_field,
+                            _ => None,
+                        };
+                        let Some(mscope) = members else { continue };
+                        for s in ctx.scopes.local_symbols(mscope) {
+                            let include = if static_import {
+                                ctx.syms[s].is_static() && is_import_accessible(ctx, s, packge)
+                            } else {
+                                ctx.syms[s].kind == Kind::Typ
+                                    && (ctx.syms[s].flags & flags::PRIVATE) == 0
+                            };
+                            if include {
+                                let sname = ctx.syms[s].name;
+                                for &sub in &sub_scopes {
+                                    ctx.scopes.enter_if_absent(sub, sname, s);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if static_import {
+                let Some(target) = resolve_import_qualifier(ctx, selected, modle) else {
+                    continue;
+                };
+                if ctx.syms[target].kind == Kind::Typ && (ctx.syms[target].flags & flags::FROM_SOURCE) != 0 {
+                    import_named_static(ctx, pos, target, name, packge, named_scope, true);
+                }
+            }
+        }
+        ctx.log.use_source(prev);
+    }
+}
+
 fn is_star_import_filled(ctx: &CompilerContext<'_>, unit: TreeId) -> bool {
     let TreeKind::CompilationUnit {
         star_import_scope: Some(sis),
@@ -429,7 +533,8 @@ fn do_import(
             );
             return;
         }
-        import_named_static(ctx, pos, target, name, packge, named_scope);
+        let report_missing = (ctx.syms[target].flags & flags::FROM_SOURCE) == 0;
+        import_named_static(ctx, pos, target, name, packge, named_scope, report_missing);
     } else {
         // Single-type import (`import pkg.Foo;` or `import pkg.Outer.Inner;`).
         let Some(csym) = resolve_import_type(ctx, qualid, modle) else {
@@ -535,6 +640,7 @@ fn import_named_static(
     name: NameId,
     packge: SymId,
     named_scope: ScopeId,
+    report_missing: bool,
 ) {
     ctx.complete(target);
     let target_ty = ctx.syms[target].ty;
@@ -557,7 +663,7 @@ fn import_named_static(
             }
         }
     }
-    if !found_any {
+    if !found_any && report_missing {
         let nstr = ctx.names.as_str(name).to_owned();
         ctx.log.error(
             pos,

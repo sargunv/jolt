@@ -101,13 +101,19 @@ struct Lower {
     switch_expr_types: Vec<TypeId>,
 }
 
+struct SwitchMapEntry {
+    enum_sym: SymId,
+    map_field: SymId,
+    pos: Pos,
+    next_idx: i32,
+    values: Vec<(SymId, i32)>,
+}
+
 struct SwitchMapClass {
     class_sym: SymId,
     class_tree: TreeId,
-    /// Map from enum `ClassSymbol` -> `static final int[] $SwitchMap$...` field symbol.
-    maps: HashMap<SymId, SymId>,
-    field_decls: Vec<TreeId>,
-    init_stats: Vec<TreeId>,
+    /// Per-enum switch mapping entries in insertion order (`Lower.enumSwitchMap`).
+    entries: Vec<SwitchMapEntry>,
 }
 
 impl Lower {
@@ -133,21 +139,150 @@ impl Lower {
         let _ = self.lower_class_decl(ctx, tree);
 
         // Finalize synthetic `$SwitchMap$` helper class if any external enum switches needed it.
+        // Matches `Lower.RuntimeEnumMapping.translate()`: each enum's `(VarDef, static Block)` is
+        // prepended to `owner.defs` in insertion order, so the final order is reverse insertion
+        // order with each field immediately followed by its static initializer block, all at `entry.pos`.
         if let Some(smc) = self.switch_map_class.take() {
-            let pos = ctx.trees[smc.class_tree].pos;
-            let mut defs = smc.field_decls;
-            if !smc.init_stats.is_empty() {
-                let sblock = ctx.trees.alloc(TreeNode {
+            let sm_cls_sym = smc.class_sym;
+            let int_ty = ctx.symtab.int_type;
+            let int_arr = types::make_array_type(ctx, int_ty);
+            let mut defs: Vec<TreeId> = Vec::new();
+            for entry in smc.entries.into_iter().rev() {
+                let pos = entry.pos;
+                let enum_ty = types::erasure(ctx, ctx.syms[entry.enum_sym].ty);
+                let enum_arr = types::make_array_type(ctx, enum_ty);
+                let values_sym =
+                    Self::lookup_method(ctx, enum_ty, ctx.names.values, &[], enum_arr, true);
+                let enum_t = Self::make_type_tree(ctx, pos, enum_ty);
+                let values_call = Self::make_call(ctx, pos, enum_t, values_sym, Vec::new());
+                let len_sel = ctx.trees.alloc(TreeNode {
                     pos,
                     end_pos: pos,
-                    ty: None,
-                    kind: TreeKind::Block {
-                        flags: flags::STATIC,
-                        stats: smc.init_stats,
-                        endpos: pos,
+                    ty: Some(int_ty),
+                    kind: TreeKind::Select {
+                        selected: values_call,
+                        name: ctx.names.length,
+                        sym: Some(ctx.symtab.length_var),
                     },
                 });
-                defs.push(sblock);
+                let int_t = Self::make_type_tree(ctx, pos, int_ty);
+                let new_int_arr = ctx.trees.alloc(TreeNode {
+                    pos,
+                    end_pos: pos,
+                    ty: Some(int_arr),
+                    kind: TreeKind::NewArray {
+                        elemtype: Some(int_t),
+                        dims: vec![len_sel],
+                        annotations: Vec::new(),
+                        dim_annotations: Vec::new(),
+                        elems: None,
+                    },
+                });
+                let fdecl = Self::make_var_decl(ctx, pos, entry.map_field, Some(new_int_arr));
+                defs.push(fdecl);
+
+                if !entry.values.is_empty() {
+                    let ord_sym =
+                        Self::lookup_method(ctx, enum_ty, ctx.names.ordinal, &[], int_ty, false);
+                    let mut stmts: Vec<TreeId> = Vec::with_capacity(entry.values.len());
+                    for (const_sym, val) in entry.values {
+                        let enum_t = Self::make_type_tree(ctx, pos, enum_ty);
+                        let const_sel = ctx.trees.alloc(TreeNode {
+                            pos,
+                            end_pos: pos,
+                            ty: Some(enum_ty),
+                            kind: TreeKind::Select {
+                                selected: enum_t,
+                                name: ctx.syms[const_sym].name,
+                                sym: Some(const_sym),
+                            },
+                        });
+                        let c_ord = Self::make_call(ctx, pos, const_sel, ord_sym, Vec::new());
+                        let arr_ref = Self::make_ident(ctx, pos, entry.map_field);
+                        let lhs = ctx.trees.alloc(TreeNode {
+                            pos,
+                            end_pos: pos,
+                            ty: Some(int_ty),
+                            kind: TreeKind::Indexed {
+                                indexed: arr_ref,
+                                index: c_ord,
+                            },
+                        });
+                        let val_lit = Self::make_int_lit(ctx, pos, val);
+                        let asg = ctx.trees.alloc(TreeNode {
+                            pos,
+                            end_pos: pos,
+                            ty: Some(int_ty),
+                            kind: TreeKind::Assign { lhs, rhs: val_lit },
+                        });
+                        let exec_asg =
+                            ctx.trees.alloc(TreeNode::new(pos, TreeKind::Exec { expr: asg }));
+                        let try_body = ctx.trees.alloc(TreeNode {
+                            pos,
+                            end_pos: pos,
+                            ty: None,
+                            kind: TreeKind::Block {
+                                flags: 0,
+                                stats: vec![exec_asg],
+                                endpos: pos,
+                            },
+                        });
+                        let ex_sym = ctx.syms.alloc(SymData {
+                            kind: Kind::Var,
+                            flags: flags::PARAMETER,
+                            name: ctx.names.ex,
+                            owner: Some(sm_cls_sym),
+                            ty: ctx.symtab.no_such_field_error_type,
+                            erasure_field: Some(ctx.symtab.no_such_field_error_type),
+                            completer: Completer::None,
+                            metadata: Default::default(),
+                            detail: SymKind::Var(VarSymData {
+                                pos,
+                                ..Default::default()
+                            }),
+                        });
+                        let ex_param = Self::make_var_decl(ctx, pos, ex_sym, None);
+                        let catch_body = ctx.trees.alloc(TreeNode {
+                            pos,
+                            end_pos: pos,
+                            ty: None,
+                            kind: TreeKind::Block {
+                                flags: 0,
+                                stats: Vec::new(),
+                                endpos: pos,
+                            },
+                        });
+                        let catcher = ctx.trees.alloc(TreeNode::new(
+                            pos,
+                            TreeKind::Catch {
+                                param: ex_param,
+                                body: catch_body,
+                            },
+                        ));
+                        let try_stmt = ctx.trees.alloc(TreeNode::new(
+                            pos,
+                            TreeKind::Try {
+                                resources: Vec::new(),
+                                body: try_body,
+                                catchers: vec![catcher],
+                                finalizer: None,
+                                finally_can_complete_normally: false,
+                            },
+                        ));
+                        stmts.push(try_stmt);
+                    }
+                    let sblock = ctx.trees.alloc(TreeNode {
+                        pos,
+                        end_pos: pos,
+                        ty: None,
+                        kind: TreeKind::Block {
+                            flags: flags::STATIC,
+                            stats: stmts,
+                            endpos: pos,
+                        },
+                    });
+                    defs.push(sblock);
+                }
             }
             if let TreeKind::ClassDecl {
                 defs: ref mut ds, ..
@@ -244,13 +379,27 @@ impl Lower {
 
     fn make_this(ctx: &mut CompilerContext<'_>, pos: Pos, class_sym: SymId) -> TreeId {
         let ty = types::erasure(ctx, ctx.syms[class_sym].ty);
+        let this_sym = ctx.syms.alloc(SymData {
+            kind: Kind::Var,
+            flags: flags::FINAL | flags::HASINIT,
+            name: ctx.names._this,
+            owner: Some(class_sym),
+            ty,
+            erasure_field: Some(ty),
+            completer: Completer::None,
+            metadata: Default::default(),
+            detail: SymKind::Var(VarSymData {
+                pos,
+                ..Default::default()
+            }),
+        });
         ctx.trees.alloc(TreeNode {
             pos,
             end_pos: pos,
             ty: Some(ty),
             kind: TreeKind::Ident {
                 name: ctx.names._this,
-                sym: Some(class_sym),
+                sym: Some(this_sym),
             },
         })
     }
@@ -1198,6 +1347,24 @@ impl Lower {
     // Enum synthesis (`$VALUES`, `$values()`, `values()`, `valueOf`, ctors)
     // ========================================================================
 
+    fn synthetic_enum_name(ctx: &mut CompilerContext<'_>, csym: SymId, base: &str) -> NameId {
+        let mut s = format!("${base}");
+        loop {
+            let candidate = ctx.names.from_str(&s);
+            let clash = if let SymKind::Class(ref cdata) = ctx.syms[csym].detail
+                && let Some(sc) = cdata.members_field
+            {
+                !ctx.scopes.get_symbols_by_name(sc, candidate).is_empty()
+            } else {
+                false
+            };
+            if !clash {
+                return candidate;
+            }
+            s.push('$');
+        }
+    }
+
     fn synthesize_enum_members(
         &mut self,
         ctx: &mut CompilerContext<'_>,
@@ -1208,8 +1375,11 @@ impl Lower {
         let enum_ty = types::erasure(ctx, ctx.syms[csym].ty);
         let arr_ty = types::make_array_type(ctx, enum_ty);
 
-        // Collect all enum constant fields in declaration order & inject `(name, ordinal)` into their NewClass inits.
+        // Partition `defs` into enum constant declarations and other declarations (`Lower.visitEnumDef`),
+        // injecting `(name, ordinal)` into each constant's `NewClass` initializer.
         let mut const_syms: Vec<SymId> = Vec::new();
+        let mut enum_defs: Vec<TreeId> = Vec::new();
+        let mut other_defs: Vec<TreeId> = Vec::new();
         for &def in defs.iter() {
             if let TreeKind::VarDecl {
                 init,
@@ -1253,11 +1423,32 @@ impl Lower {
                         }
                     }
                 }
+                enum_defs.push(def);
+            } else {
+                other_defs.push(def);
             }
         }
 
-        // 1. Synthesize `private static E[] $values() { return new E[] { C1, C2, ... }; }`
-        let values_helper_name = ctx.names.from_str("$values");
+        // 1. Synthesize `private static final E[] $VALUES` and `private static E[] $values()`
+        //    with clash-free names matching `Lower.visitEnumDef`.
+        let values_field_name = Self::synthetic_enum_name(ctx, csym, "VALUES");
+        let values_field_flags = flags::PRIVATE | flags::STATIC | flags::FINAL | flags::SYNTHETIC;
+        let values_field_sym = ctx.syms.alloc(SymData {
+            kind: Kind::Var,
+            flags: values_field_flags,
+            name: values_field_name,
+            owner: Some(csym),
+            ty: arr_ty,
+            erasure_field: Some(arr_ty),
+            completer: Completer::None,
+            metadata: Default::default(),
+            detail: SymKind::Var(VarSymData {
+                pos,
+                ..Default::default()
+            }),
+        });
+
+        let values_helper_name = Self::synthetic_enum_name(ctx, csym, "values");
         let values_helper_mtype = ctx.types.alloc_method(
             Vec::new(),
             arr_ty,
@@ -1280,6 +1471,7 @@ impl Lower {
             && let Some(sc) = cdata.members_field
         {
             ctx.scopes.enter(sc, values_helper_name, values_helper_sym);
+            ctx.scopes.enter(sc, values_field_name, values_field_sym);
         }
         let elem_trees: Vec<TreeId> = const_syms
             .iter()
@@ -1340,41 +1532,26 @@ impl Lower {
             },
         });
 
-        // 2. Synthesize `private static final E[] $VALUES = $values();`
-        let values_field_name = ctx.names.from_str("$VALUES");
-        let values_field_flags = flags::PRIVATE | flags::STATIC | flags::FINAL | flags::SYNTHETIC;
-        let values_field_sym = ctx.syms.alloc(SymData {
-            kind: Kind::Var,
-            flags: values_field_flags,
-            name: values_field_name,
-            owner: Some(csym),
-            ty: arr_ty,
-            erasure_field: Some(arr_ty),
-            completer: Completer::None,
-            metadata: Default::default(),
-            detail: SymKind::Var(VarSymData {
-                pos,
-                ..Default::default()
-            }),
-        });
-        if let SymKind::Class(ref cdata) = ctx.syms[csym].detail
-            && let Some(sc) = cdata.members_field
-        {
-            ctx.scopes.enter(sc, values_field_name, values_field_sym);
-        }
         let enum_type_tree = Self::make_type_tree(ctx, pos, enum_ty);
         let vh_call = Self::make_call(ctx, pos, enum_type_tree, values_helper_sym, Vec::new());
         let values_field_decl = Self::make_var_decl(ctx, pos, values_field_sym, Some(vh_call));
 
-        // 3. Ensure `values()` and `valueOf(String)` have bodies.
+        // Append `$values()` and `$VALUES` right after enum constants (before static initializers).
+        enum_defs.push(vh_decl);
+        enum_defs.push(values_field_decl);
+
+        // 2. Ensure `values()` and `valueOf(String)` have bodies (and appear right after `$VALUES`).
         let mut has_values_body = false;
         let mut has_value_of_body = false;
-        for &def in defs.iter() {
+        let mut values_decl: Option<TreeId> = None;
+        let mut value_of_decl: Option<TreeId> = None;
+        let mut filtered_other: Vec<TreeId> = Vec::with_capacity(other_defs.len());
+        for def in other_defs {
             if let TreeKind::MethodDecl {
                 name,
                 params,
                 body,
-                sym: Some(msym),
+                sym: Some(_msym),
                 ..
             } = ctx.trees[def].kind.clone()
             {
@@ -1408,6 +1585,8 @@ impl Lower {
                             *bd = Some(blk);
                         }
                     }
+                    values_decl = Some(def);
+                    continue;
                 } else if name == ctx.names.value_of && params.len() == 1 {
                     has_value_of_body = true;
                     if body.is_none()
@@ -1423,9 +1602,11 @@ impl Lower {
                             *bd = Some(blk);
                         }
                     }
-                    let _ = msym;
+                    value_of_decl = Some(def);
+                    continue;
                 }
             }
+            filtered_other.push(def);
         }
 
         // If `MemberEnter` added `values()` / `valueOf(String)` only to scope (not AST), synthesize their `MethodDecl`s.
@@ -1486,7 +1667,7 @@ impl Lower {
                     sym: Some(vsym),
                 },
             });
-            defs.push(md);
+            values_decl = Some(md);
         }
 
         if !has_value_of_body
@@ -1553,11 +1734,17 @@ impl Lower {
                     sym: Some(vosym),
                 },
             });
-            defs.push(md);
+            value_of_decl = Some(md);
         }
 
-        defs.push(values_field_decl);
-        defs.push(vh_decl);
+        if let Some(vd) = values_decl {
+            enum_defs.push(vd);
+        }
+        if let Some(vod) = value_of_decl {
+            enum_defs.push(vod);
+        }
+        enum_defs.extend(filtered_other);
+        *defs = enum_defs;
     }
 
     fn make_enum_value_of_body(
@@ -2331,7 +2518,7 @@ impl Lower {
         ctx: &mut CompilerContext<'_>,
         pos: Pos,
         enum_sym: SymId,
-    ) -> SymId {
+    ) -> (SymId, usize) {
         let host = self
             .outermost_class
             .unwrap_or_else(|| self.current_class_sym(ctx));
@@ -2340,7 +2527,8 @@ impl Lower {
             let sm_flat = ctx.names.from_str(&format!("{host_flat}$1"));
             let sm_sym = ctx.syms.alloc(SymData {
                 kind: Kind::Typ,
-                flags: flags::STATIC | flags::SYNTHETIC | flags::FINAL,
+                // Matches `Lower.makeEmptyClass(STATIC | SYNTHETIC, owner)`.
+                flags: flags::STATIC | flags::SYNTHETIC,
                 name: ctx.names.empty,
                 owner: Some(host),
                 ty: ctx.symtab.no_type,
@@ -2378,7 +2566,7 @@ impl Lower {
             let mods = ctx.trees.alloc(TreeNode::new(
                 pos,
                 TreeKind::Modifiers {
-                    flags: flags::STATIC | flags::SYNTHETIC | flags::FINAL,
+                    flags: flags::STATIC | flags::SYNTHETIC,
                     annotations: Vec::new(),
                 },
             ));
@@ -2400,15 +2588,18 @@ impl Lower {
             self.switch_map_class = Some(SwitchMapClass {
                 class_sym: sm_sym,
                 class_tree: cdecl,
-                maps: HashMap::new(),
-                field_decls: Vec::new(),
-                init_stats: Vec::new(),
+                entries: Vec::new(),
             });
         }
 
         let smc = self.switch_map_class.as_mut().unwrap();
-        if let Some(&existing) = smc.maps.get(&enum_sym) {
-            return existing;
+        if let Some((idx, entry)) = smc
+            .entries
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e.enum_sym == enum_sym)
+        {
+            return (entry.map_field, idx);
         }
         let enum_flat = ctx
             .names
@@ -2436,39 +2627,15 @@ impl Lower {
             ctx.scopes.enter(sc, fname, fsym);
         }
 
-        // `static final int[] $SwitchMap$E = new int[E.values().length];`
-        let enum_ty = types::erasure(ctx, ctx.syms[enum_sym].ty);
-        let enum_arr = types::make_array_type(ctx, enum_ty);
-        let values_sym = Self::lookup_method(ctx, enum_ty, ctx.names.values, &[], enum_arr, true);
-        let enum_t = Self::make_type_tree(ctx, pos, enum_ty);
-        let values_call = Self::make_call(ctx, pos, enum_t, values_sym, Vec::new());
-        let len_sel = ctx.trees.alloc(TreeNode {
+        let idx = smc.entries.len();
+        smc.entries.push(SwitchMapEntry {
+            enum_sym,
+            map_field: fsym,
             pos,
-            end_pos: pos,
-            ty: Some(ctx.symtab.int_type),
-            kind: TreeKind::Select {
-                selected: values_call,
-                name: ctx.names.length,
-                sym: Some(ctx.symtab.length_var),
-            },
+            next_idx: 1,
+            values: Vec::new(),
         });
-        let int_t = Self::make_type_tree(ctx, pos, ctx.symtab.int_type);
-        let new_int_arr = ctx.trees.alloc(TreeNode {
-            pos,
-            end_pos: pos,
-            ty: Some(int_arr),
-            kind: TreeKind::NewArray {
-                elemtype: Some(int_t),
-                dims: vec![len_sel],
-                annotations: Vec::new(),
-                dim_annotations: Vec::new(),
-                elems: None,
-            },
-        });
-        let fdecl = Self::make_var_decl(ctx, pos, fsym, Some(new_int_arr));
-        smc.field_decls.push(fdecl);
-        smc.maps.insert(enum_sym, fsym);
-        fsym
+        (fsym, idx)
     }
 
     fn lower_enum_switch(
@@ -2486,7 +2653,7 @@ impl Lower {
         let ord_sym = Self::lookup_method(ctx, enum_ty, ctx.names.ordinal, &[], int_ty, false);
         let ord_call = Self::make_call(ctx, pos, selector, ord_sym, Vec::new());
 
-        let map_field = self.get_or_make_switch_map_field(ctx, pos, enum_sym);
+        let (map_field, entry_idx) = self.get_or_make_switch_map_field(ctx, pos, enum_sym);
         let sm_cls_sym = self.switch_map_class.as_ref().unwrap().class_sym;
         let sm_cls_tree = Self::make_type_tree(ctx, pos, ctx.syms[sm_cls_sym].ty);
         let map_sel = ctx.trees.alloc(TreeNode {
@@ -2509,9 +2676,7 @@ impl Lower {
             },
         });
 
-        let mut next_idx: i32 = 1;
         let mut new_cases: Vec<TreeId> = Vec::new();
-        let mut init_stmts: Vec<TreeId> = Vec::new();
 
         for case_tree in cases {
             let cpos = ctx.trees[case_tree].pos;
@@ -2543,93 +2708,18 @@ impl Lower {
                     TreeKind::DefaultCaseLabel => mapped_labels.push(lbl),
                     TreeKind::ConstantCaseLabel { expr } => {
                         if let Some(const_sym) = tree_info::symbol(&ctx.trees, expr) {
-                            let val = next_idx;
-                            next_idx += 1;
-                            // Add `try { $SwitchMap$E[E.CONST.ordinal()] = val; } catch (NoSuchFieldError ex) {}`
-                            let enum_t = Self::make_type_tree(ctx, cpos, enum_ty);
-                            let const_sel = ctx.trees.alloc(TreeNode {
-                                pos: cpos,
-                                end_pos: cpos,
-                                ty: Some(enum_ty),
-                                kind: TreeKind::Select {
-                                    selected: enum_t,
-                                    name: ctx.syms[const_sym].name,
-                                    sym: Some(const_sym),
-                                },
-                            });
-                            let c_ord = Self::make_call(ctx, cpos, const_sel, ord_sym, Vec::new());
-                            let arr_ref = Self::make_ident(ctx, cpos, map_field);
-                            let lhs = ctx.trees.alloc(TreeNode {
-                                pos: cpos,
-                                end_pos: cpos,
-                                ty: Some(int_ty),
-                                kind: TreeKind::Indexed {
-                                    indexed: arr_ref,
-                                    index: c_ord,
-                                },
-                            });
-                            let val_lit = Self::make_int_lit(ctx, cpos, val);
-                            let asg = ctx.trees.alloc(TreeNode {
-                                pos: cpos,
-                                end_pos: cpos,
-                                ty: Some(int_ty),
-                                kind: TreeKind::Assign { lhs, rhs: val_lit },
-                            });
-                            let exec_asg =
-                                ctx.trees.alloc(TreeNode::new(cpos, TreeKind::Exec { expr: asg }));
-                            let try_body = ctx.trees.alloc(TreeNode {
-                                pos: cpos,
-                                end_pos: cpos,
-                                ty: None,
-                                kind: TreeKind::Block {
-                                    flags: 0,
-                                    stats: vec![exec_asg],
-                                    endpos: cpos,
-                                },
-                            });
-                            let ex_sym = ctx.syms.alloc(SymData {
-                                kind: Kind::Var,
-                                flags: flags::SYNTHETIC,
-                                name: ctx.names.ex,
-                                owner: Some(sm_cls_sym),
-                                ty: ctx.symtab.no_such_field_error_type,
-                                erasure_field: Some(ctx.symtab.no_such_field_error_type),
-                                completer: Completer::None,
-                                metadata: Default::default(),
-                                detail: SymKind::Var(VarSymData {
-                                    pos: cpos,
-                                    ..Default::default()
-                                }),
-                            });
-                            let ex_param = Self::make_var_decl(ctx, cpos, ex_sym, None);
-                            let catch_body = ctx.trees.alloc(TreeNode {
-                                pos: cpos,
-                                end_pos: cpos,
-                                ty: None,
-                                kind: TreeKind::Block {
-                                    flags: 0,
-                                    stats: Vec::new(),
-                                    endpos: cpos,
-                                },
-                            });
-                            let catcher = ctx.trees.alloc(TreeNode::new(
-                                cpos,
-                                TreeKind::Catch {
-                                    param: ex_param,
-                                    body: catch_body,
-                                },
-                            ));
-                            let try_stmt = ctx.trees.alloc(TreeNode::new(
-                                cpos,
-                                TreeKind::Try {
-                                    resources: Vec::new(),
-                                    body: try_body,
-                                    catchers: vec![catcher],
-                                    finalizer: None,
-                                    finally_can_complete_normally: false,
-                                },
-                            ));
-                            init_stmts.push(try_stmt);
+                            // Share mapped index per enum constant (`Lower.RuntimeEnumMapping.caseValue`).
+                            let entry = &mut self.switch_map_class.as_mut().unwrap().entries[entry_idx];
+                            let val = if let Some(&(_, existing_val)) =
+                                entry.values.iter().find(|&&(s, _)| s == const_sym)
+                            {
+                                existing_val
+                            } else {
+                                let v = entry.next_idx;
+                                entry.next_idx += 1;
+                                entry.values.push((const_sym, v));
+                                v
+                            };
 
                             let lit = Self::make_int_lit(ctx, cpos, val);
                             mapped_labels.push(ctx.trees.alloc(TreeNode::new(
@@ -2660,10 +2750,6 @@ impl Lower {
                     },
                 )));
             }
-        }
-
-        if let Some(ref mut smc) = self.switch_map_class {
-            smc.init_stats.extend(init_stmts);
         }
 
         match &mut ctx.trees[tree].kind {
@@ -3517,9 +3603,15 @@ impl Lower {
             if let Some(tf) = capture.this_field {
                 let fty = types::erasure(ctx, ctx.syms[tf].ty);
                 let pname = ctx.names.from_str("this$0");
+                let is_mandated = (ctx.syms[csym].flags & (flags::PRIVATE | flags::STATIC)) == 0;
+                let outer_flag = if is_mandated {
+                    flags::MANDATED
+                } else {
+                    flags::SYNTHETIC
+                };
                 let psym = ctx.syms.alloc(SymData {
                     kind: Kind::Var,
-                    flags: flags::FINAL | flags::PARAMETER | flags::MANDATED | flags::SYNTHETIC,
+                    flags: flags::FINAL | flags::PARAMETER | outer_flag,
                     name: pname,
                     owner: Some(msym),
                     ty: fty,
@@ -3562,23 +3654,25 @@ impl Lower {
                 let mut new_param_trees = Vec::with_capacity(
                     prefix_params.len() + params.len() + suffix_params.len(),
                 );
-                let mut new_param_syms = Vec::new();
+                let mut extra_param_syms = Vec::with_capacity(prefix_params.len());
+                let mut user_param_syms = Vec::with_capacity(params.len());
+                let mut captured_param_syms = Vec::with_capacity(suffix_params.len());
                 let mut new_arg_types = Vec::new();
 
                 for (ps, pt) in prefix_params {
-                    new_param_syms.push(ps);
+                    extra_param_syms.push(ps);
                     new_arg_types.push(ctx.syms[ps].ty);
                     new_param_trees.push(pt);
                 }
                 for pt in params {
                     if let TreeKind::VarDecl { sym: Some(ps), .. } = ctx.trees[pt].kind {
-                        new_param_syms.push(ps);
+                        user_param_syms.push(ps);
                         new_arg_types.push(types::erasure(ctx, ctx.syms[ps].ty));
                     }
                     new_param_trees.push(pt);
                 }
                 for (ps, pt) in suffix_params {
-                    new_param_syms.push(ps);
+                    captured_param_syms.push(ps);
                     new_arg_types.push(ctx.syms[ps].ty);
                     new_param_trees.push(pt);
                 }
@@ -3595,7 +3689,9 @@ impl Lower {
                 ctx.syms[msym].erasure_field = Some(new_mtype);
                 ctx.trees[tree].ty = Some(new_mtype);
                 if let SymKind::Method(ref mut m) = ctx.syms[msym].detail {
-                    m.params = new_param_syms;
+                    m.extra_params = extra_param_syms;
+                    m.params = user_param_syms;
+                    m.captured_locals = captured_param_syms;
                 }
             }
         }
@@ -3618,7 +3714,8 @@ impl Lower {
                     .first()
                     .is_some_and(|&s| tree_info::is_super_call(&ctx.trees, s, &ctx.names));
 
-                // Forward synthetic params to `this(...)` or `super(...)` call!
+                // Forward synthetic params to `this(...)` or `super(...)` call, or synthesize
+                // `super($enum$name, $enum$ordinal)` for enum constructors lacking an explicit call.
                 if let Some(&first_stmt) = new_stats.first()
                     && (is_self_call || is_super_call)
                     && let TreeKind::Exec { expr: call_id } = ctx.trees[first_stmt].kind
@@ -3650,6 +3747,42 @@ impl Lower {
                         }
                         cargs.extend(suffix_fwd);
                     }
+                } else if let Some((nsym, osym)) = enum_params {
+                    let enum_ctor = Self::lookup_method(
+                        ctx,
+                        ctx.symtab.enum_type,
+                        ctx.names.init,
+                        &[ctx.symtab.string_type, ctx.symtab.int_type],
+                        ctx.symtab.void_type,
+                        false,
+                    );
+                    let super_ident = ctx.trees.alloc(TreeNode {
+                        pos,
+                        end_pos: pos,
+                        ty: Some(ctx.syms[enum_ctor].ty),
+                        kind: TreeKind::Ident {
+                            name: ctx.names._super,
+                            sym: Some(enum_ctor),
+                        },
+                    });
+                    let name_arg = Self::make_ident(ctx, pos, nsym);
+                    let ord_arg = Self::make_ident(ctx, pos, osym);
+                    let super_call = ctx.trees.alloc(TreeNode {
+                        pos,
+                        end_pos: pos,
+                        ty: Some(ctx.symtab.void_type),
+                        kind: TreeKind::Apply {
+                            typeargs: Vec::new(),
+                            meth: super_ident,
+                            args: vec![name_arg, ord_arg],
+                            varargs_element: None,
+                            poly_kind: PolyKind::Standalone,
+                        },
+                    });
+                    let super_stmt = ctx
+                        .trees
+                        .alloc(TreeNode::new(pos, TreeKind::Exec { expr: super_call }));
+                    new_stats.insert(0, super_stmt);
                 }
 
                 // Initialize `this.this$0 = this$0; this.val$x = val$x;` BEFORE `super(...)` (when not `this(...)`).
@@ -4190,12 +4323,24 @@ impl Lower {
                     }
                     let _ = self.lower_class_decl(ctx, d);
                 }
-                let ptypes = constructor
+                let mut ptypes = constructor
                     .map(|s| {
                         let e = types::erasure(ctx, ctx.syms[s].ty);
                         types::param_types(ctx, e)
                     })
                     .unwrap_or_default();
+                // Enum constant `NewClass` already has `($enum$name, $enum$ordinal)` prepended by
+                // `synthesize_enum_members`, while the enum constructor symbol may not yet have been
+                // lowered when enum constant fields are visited first.
+                if let Some(ctor_sym) = constructor
+                    && let Some(owner) = ctx.syms[ctor_sym].owner
+                    && ctx.syms[owner].is_enum()
+                    && let SymKind::Method(ref m) = ctx.syms[ctor_sym].detail
+                    && m.extra_params.is_empty()
+                {
+                    ptypes.insert(0, ctx.symtab.int_type);
+                    ptypes.insert(0, ctx.symtab.string_type);
+                }
                 let mut lowered_args = self.pack_varargs(ctx, pos, args, &ptypes, varargs_element);
 
                 // Inject enclosing instance (`this$0`) and captured locals (`val$x`) into `NewClass` args!

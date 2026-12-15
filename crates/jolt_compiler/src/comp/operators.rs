@@ -18,11 +18,30 @@ use crate::jvm::bytecodes as bc;
 use crate::tree::{BinaryOp, UnaryOp};
 use crate::util::Pos;
 
+/// Return the canonical non-constant primitive `TypeId` for a primitive `TypeTag`.
+fn base_primitive_type(ctx: &CompilerContext<'_>, ty: TypeId) -> TypeId {
+    match ctx.types[ty].tag {
+        TypeTag::Byte => ctx.symtab.byte_type,
+        TypeTag::Char => ctx.symtab.char_type,
+        TypeTag::Short => ctx.symtab.short_type,
+        TypeTag::Int => ctx.symtab.int_type,
+        TypeTag::Long => ctx.symtab.long_type,
+        TypeTag::Float => ctx.symtab.float_type,
+        TypeTag::Double => ctx.symtab.double_type,
+        TypeTag::Boolean => ctx.symtab.boolean_type,
+        _ => ty,
+    }
+}
+
 /// JLS §5.6.1 unary numeric promotion (`Operators.unaryPromotion`).
 pub(crate) fn unary_promotion(ctx: &CompilerContext<'_>, ty: TypeId) -> TypeId {
     let unboxed = ctx.symtab.unboxed_type(ty, &ctx.types).unwrap_or(ty);
     match ctx.types[unboxed].tag {
-        TypeTag::Byte | TypeTag::Short | TypeTag::Char => ctx.symtab.int_type,
+        TypeTag::Byte | TypeTag::Short | TypeTag::Char | TypeTag::Int => ctx.symtab.int_type,
+        TypeTag::Long => ctx.symtab.long_type,
+        TypeTag::Float => ctx.symtab.float_type,
+        TypeTag::Double => ctx.symtab.double_type,
+        TypeTag::Boolean => ctx.symtab.boolean_type,
         _ => unboxed,
     }
 }
@@ -43,8 +62,10 @@ pub(crate) fn binary_promotion(ctx: &CompilerContext<'_>, t1: TypeId, t2: TypeId
         } else {
             ctx.symtab.int_type
         }
+    } else if tag1 == TypeTag::Boolean && tag2 == TypeTag::Boolean {
+        ctx.symtab.boolean_type
     } else if u1 == u2 {
-        u1
+        base_primitive_type(ctx, u1)
     } else {
         ctx.symtab.object_type
     }
@@ -143,7 +164,8 @@ pub(crate) fn resolve_unary(
                     }
                     _ => bc::NOP,
                 };
-                return make_op(ctx, name, vec![unboxed], unboxed, i32::from(code));
+                let base = base_primitive_type(ctx, unboxed);
+                return make_op(ctx, name, vec![base], base, i32::from(code));
             }
         }
         UnaryOp::NullChk => {
@@ -180,14 +202,14 @@ pub(crate) fn resolve_binary(
         let str_t = ctx.symtab.string_type;
         let obj_t = ctx.symtab.object_type;
         let l_arg = if ctx.types[lhs].tag.is_primitive() {
-            lhs
+            base_primitive_type(ctx, lhs)
         } else if is_lhs_string {
             str_t
         } else {
             obj_t
         };
         let r_arg = if ctx.types[rhs].tag.is_primitive() {
-            rhs
+            base_primitive_type(ctx, rhs)
         } else if is_rhs_string {
             str_t
         } else {

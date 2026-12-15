@@ -328,8 +328,8 @@ impl AliveAnalyzer {
                     .unwrap_or(ctx.symtab.void_type);
 
                 if self.alive == Liveness::Alive && !is_ctor && !is_void_or_error(ctx, ret_ty) {
-                    let pos = if ctx.trees[body_tree].end_pos >= 0 {
-                        ctx.trees[body_tree].end_pos
+                    let pos = if ctx.trees[body_tree].end_pos > 0 {
+                        ctx.trees[body_tree].end_pos - 1
                     } else {
                         ctx.trees[body_tree].pos
                     };
@@ -365,7 +365,10 @@ impl AliveAnalyzer {
             );
             self.alive = Liveness::Recovery;
         }
+        self.scan_stat_no_reach(ctx, tree);
+    }
 
+    fn scan_stat_no_reach(&mut self, ctx: &mut CompilerContext<'_>, tree: TreeId) {
         match ctx.trees[tree].kind.clone() {
             TreeKind::Skip => {}
             TreeKind::ClassDecl { .. } => self.scan_def(ctx, tree),
@@ -423,7 +426,10 @@ impl AliveAnalyzer {
                 }
                 self.scan_stat(ctx, body);
                 self.resolve_jumps(tree, JumpKind::Continue);
-                self.scan_stats(ctx, &step);
+                // Matches `Flow.AliveAnalyzer.visitForLoop`: `scan(tree.step)` does not check reachability.
+                for &s in &step {
+                    self.scan_stat_no_reach(ctx, s);
+                }
                 self.alive = if let Some(c) = cond {
                     if is_const_bool(ctx, c, true) {
                         Liveness::Dead
@@ -647,8 +653,8 @@ impl AliveAnalyzer {
                     {
                         let ret = types::return_type(ctx, desc);
                         if !is_void_or_error(ctx, ret) {
-                            let pos = if ctx.trees[body].end_pos >= 0 {
-                                ctx.trees[body].end_pos
+                            let pos = if ctx.trees[body].end_pos > 0 {
+                                ctx.trees[body].end_pos - 1
                             } else {
                                 ctx.trees[body].pos
                             };
@@ -816,6 +822,9 @@ struct AssignExit {
     target: Option<TreeId>,
     inits: Bits,
     uninits: Bits,
+    /// For `Yield` targeting a boolean `SwitchExpression` (`Flow.AssignAnalyzer.visitYield`):
+    /// `(inits_when_true, inits_when_false, uninits_when_true, uninits_when_false)`.
+    bool_split: Option<(Bits, Bits, Bits, Bits)>,
 }
 
 struct AssignAnalyzer {
@@ -892,7 +901,7 @@ impl AssignAnalyzer {
         self.var_to_adr.insert(sym, adr);
         self.inits.excl(adr);
         self.uninits.incl(adr);
-        if self.capture_mode && is_local_var(ctx, sym) && (ctx.syms[sym].flags & flags::FINAL) == 0 {
+        if is_local_var(ctx, sym) && (ctx.syms[sym].flags & flags::FINAL) == 0 {
             ctx.syms[sym].flags |= flags::EFFECTIVELY_FINAL;
         }
         adr
@@ -903,11 +912,10 @@ impl AssignAnalyzer {
         let is_final = (ctx.syms[sym].flags & flags::FINAL) != 0;
         let is_uninit = self.uninits.is_member(adr);
 
-        if self.capture_mode {
-            if !is_uninit && is_local_var(ctx, sym) {
-                ctx.syms[sym].flags &= !flags::EFFECTIVELY_FINAL;
-            }
-        } else if is_final && !is_uninit {
+        if !is_uninit && is_local_var(ctx, sym) {
+            ctx.syms[sym].flags &= !flags::EFFECTIVELY_FINAL;
+        }
+        if !self.capture_mode && is_final && !is_uninit {
             let name = format_sym_name(ctx, sym);
             let (key, msg) = match self.flow_kind {
                 FlowKind::Normal => (
@@ -1037,10 +1045,64 @@ impl AssignAnalyzer {
             target,
             inits: self.inits.clone(),
             uninits: self.uninits.clone(),
+            bool_split: None,
         });
         // After an abrupt completion, all vars are vacuously DA and DU.
         self.inits.incl_range(self.firstadr, self.nextadr);
         self.uninits.incl_range(self.firstadr, self.nextadr);
+    }
+
+    fn record_bool_yield_exit(&mut self, target: Option<TreeId>) {
+        let split = (
+            self.inits_when_true.clone(),
+            self.inits_when_false.clone(),
+            self.uninits_when_true.clone(),
+            self.uninits_when_false.clone(),
+        );
+        self.merge();
+        self.pending_exits.push(AssignExit {
+            kind: JumpKind::Yield,
+            target,
+            inits: self.inits.clone(),
+            uninits: self.uninits.clone(),
+            bool_split: Some(split),
+        });
+        self.inits.incl_range(self.firstadr, self.nextadr);
+        self.uninits.incl_range(self.firstadr, self.nextadr);
+    }
+
+    fn resolve_bool_yields(&mut self, target: TreeId) {
+        self.inits_when_true.clear();
+        self.inits_when_false.clear();
+        self.uninits_when_true.clear();
+        self.uninits_when_false.clear();
+        self.inits_when_true.incl_range(self.firstadr, self.nextadr);
+        self.inits_when_false.incl_range(self.firstadr, self.nextadr);
+        self.uninits_when_true
+            .incl_range(self.firstadr, self.nextadr);
+        self.uninits_when_false
+            .incl_range(self.firstadr, self.nextadr);
+
+        let mut remaining = Vec::with_capacity(self.pending_exits.len());
+        for exit in self.pending_exits.drain(..) {
+            if exit.kind == JumpKind::Yield && exit.target == Some(target) {
+                if let Some((it, if_, ut, uf)) = exit.bool_split {
+                    self.inits_when_true.and_set(&it);
+                    self.inits_when_false.and_set(&if_);
+                    self.uninits_when_true.and_set(&ut);
+                    self.uninits_when_false.and_set(&uf);
+                } else {
+                    self.inits_when_true.and_set(&exit.inits);
+                    self.inits_when_false.and_set(&exit.inits);
+                    self.uninits_when_true.and_set(&exit.uninits);
+                    self.uninits_when_false.and_set(&exit.uninits);
+                }
+            } else {
+                remaining.push(exit);
+            }
+        }
+        self.pending_exits = remaining;
+        self.is_cond = true;
     }
 
     fn resolve_jumps(&mut self, target: TreeId, kind: JumpKind) -> bool {
@@ -1219,8 +1281,8 @@ impl AssignAnalyzer {
                                         (ctx.syms[s].flags & flags::COMPACT_RECORD_CONSTRUCTOR) != 0
                                     });
                                 if !is_compact_record {
-                                    let ctor_pos = if ctx.trees[body_tree].end_pos >= 0 {
-                                        ctx.trees[body_tree].end_pos
+                                    let ctor_pos = if ctx.trees[body_tree].end_pos > 0 {
+                                        ctx.trees[body_tree].end_pos - 1
                                     } else {
                                         ctx.trees[def].pos
                                     };
@@ -1606,6 +1668,14 @@ impl AssignAnalyzer {
                         for exit in &mut try_exits {
                             exit.inits.or_set(&fin_inits);
                             exit.uninits.and_set(&fin_uninits);
+                            if let Some((ref mut it, ref mut if_, ref mut ut, ref mut uf)) =
+                                exit.bool_split
+                            {
+                                it.or_set(&fin_inits);
+                                if_.or_set(&fin_inits);
+                                ut.and_set(&fin_uninits);
+                                uf.and_set(&fin_uninits);
+                            }
                         }
                         let fin_exits = std::mem::take(&mut self.pending_exits);
                         self.pending_exits = prev_exits;
@@ -1639,8 +1709,16 @@ impl AssignAnalyzer {
             TreeKind::Break { target, .. } => self.record_exit(JumpKind::Break, target),
             TreeKind::Continue { target, .. } => self.record_exit(JumpKind::Continue, target),
             TreeKind::Yield { value, target } => {
-                self.scan_expr(ctx, value);
-                self.record_exit(JumpKind::Yield, target);
+                let is_bool_switch = target
+                    .and_then(|t| ctx.trees[t].ty)
+                    .is_some_and(|ty| ctx.types[ty].tag == TypeTag::Boolean);
+                if is_bool_switch {
+                    self.scan_cond(ctx, value);
+                    self.record_bool_yield_exit(target);
+                } else {
+                    self.scan_expr(ctx, value);
+                    self.record_exit(JumpKind::Yield, target);
+                }
             }
             TreeKind::Return { expr } => {
                 if let Some(e) = expr {
@@ -1764,7 +1842,16 @@ impl AssignAnalyzer {
             self.uninits.and_set(&uninits_switch);
         }
         if is_expr {
-            self.resolve_jumps(tree, JumpKind::Yield);
+            let is_bool_switch = ctx.trees[tree]
+                .ty
+                .is_some_and(|ty| ctx.types[ty].tag == TypeTag::Boolean);
+            self.inits.incl_range(self.firstadr, self.nextadr);
+            self.uninits.incl_range(self.firstadr, self.nextadr);
+            if is_bool_switch {
+                self.resolve_bool_yields(tree);
+            } else {
+                self.resolve_jumps(tree, JumpKind::Yield);
+            }
         } else {
             self.resolve_jumps(tree, JumpKind::Break);
         }
@@ -2400,9 +2487,7 @@ impl FlowAnalyzer {
                         seen_caught.push(alt);
                     }
 
-                    if let Some(sym) = psym
-                        && !precise_types.is_empty()
-                    {
+                    if let Some(sym) = psym {
                         self.precise_rethrow.insert(sym, precise_types);
                     }
 
@@ -2414,6 +2499,10 @@ impl FlowAnalyzer {
                             Self::add_thrown(ctx, &mut catch_thrown, t);
                         }
                         catch_exits.extend(self.pending_exits.drain(..));
+                    }
+
+                    if let Some(sym) = psym {
+                        self.precise_rethrow.remove(&sym);
                     }
                 }
 
@@ -2481,8 +2570,9 @@ impl FlowAnalyzer {
                 self.scan_expr(ctx, expr);
                 let pos = ctx.trees[tree].pos;
                 let inner = tree_info::skip_parens(&ctx.trees, expr);
-                // Check for precise rethrow of effectively final catch parameter.
+                // Check for precise rethrow of final or effectively final catch parameter (`Flow.FlowAnalyzer.visitThrow`).
                 if let TreeKind::Ident { sym: Some(s), .. } = ctx.trees[inner].kind
+                    && (ctx.syms[s].flags & (flags::FINAL | flags::EFFECTIVELY_FINAL)) != 0
                     && let Some(precise) = self.precise_rethrow.get(&s).cloned()
                 {
                     for exc in precise {

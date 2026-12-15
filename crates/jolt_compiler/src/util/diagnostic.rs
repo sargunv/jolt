@@ -130,18 +130,37 @@ impl Diagnostics {
             .iter()
             .filter(|d| d.kind == DiagnosticKind::Warning)
             .count();
-        let err_count = self.total_errors.max(displayed_errors);
-        let warn_count = self.total_warnings.max(displayed_warnings);
-        if err_count > 100 {
-            let _ = writeln!(out, "only showing the first 100 errors, of {err_count} total; use -Xmaxerrs if you would like to see more");
+        let total_errors = self.total_errors.max(displayed_errors);
+        let total_warnings = self.total_warnings.max(displayed_warnings);
+        let shown_errors = if displayed_errors > 0 {
+            displayed_errors
+        } else {
+            total_errors.min(100)
+        };
+        let shown_warnings = if displayed_warnings > 0 {
+            displayed_warnings
+        } else {
+            total_warnings.min(100)
+        };
+        if shown_errors > 0 {
+            let plural = if shown_errors == 1 { "" } else { "s" };
+            let _ = writeln!(out, "{shown_errors} error{plural}");
         }
-        if err_count > 0 {
-            let plural = if err_count == 1 { "" } else { "s" };
-            let _ = writeln!(out, "{err_count} error{plural}");
+        if shown_warnings > 0 {
+            let plural = if shown_warnings == 1 { "" } else { "s" };
+            let _ = writeln!(out, "{shown_warnings} warning{plural}");
         }
-        if warn_count > 0 {
-            let plural = if warn_count == 1 { "" } else { "s" };
-            let _ = writeln!(out, "{warn_count} warning{plural}");
+        if total_errors > shown_errors {
+            let _ = writeln!(
+                out,
+                "only showing the first {shown_errors} errors, of {total_errors} total; use -Xmaxerrs if you would like to see more"
+            );
+        }
+        if total_warnings > shown_warnings {
+            let _ = writeln!(
+                out,
+                "only showing the first {shown_warnings} warnings, of {total_warnings} total; use -Xmaxwarns if you would like to see more"
+            );
         }
         out
     }

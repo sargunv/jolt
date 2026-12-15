@@ -184,13 +184,27 @@ impl LambdaToMethod {
 
     fn make_this(ctx: &mut CompilerContext<'_>, pos: Pos, class_sym: SymId) -> TreeId {
         let cty = types::erasure(ctx, ctx.syms[class_sym].ty);
+        let this_sym = ctx.syms.alloc(SymData {
+            kind: Kind::Var,
+            flags: flags::FINAL | flags::HASINIT,
+            name: ctx.names._this,
+            owner: Some(class_sym),
+            ty: cty,
+            erasure_field: Some(cty),
+            completer: Completer::None,
+            metadata: Default::default(),
+            detail: SymKind::Var(VarSymData {
+                pos,
+                ..Default::default()
+            }),
+        });
         ctx.trees.alloc(TreeNode {
             pos,
             end_pos: pos,
             ty: Some(cty),
             kind: TreeKind::Ident {
                 name: ctx.names._this,
-                sym: Some(class_sym),
+                sym: Some(this_sym),
             },
         })
     }
@@ -1653,7 +1667,35 @@ impl LambdaToMethod {
                 let prev_encl_sym = self.encl_method_sym.take();
                 self.klass_stack.push(KlassInfo::new(csym));
 
-                let mut new_defs = self.translate_list(ctx, defs);
+                let mut new_defs = Vec::with_capacity(defs.len());
+                for def in defs {
+                    // Class-level fields and initializer blocks belong to `"static"` or `"new"`
+                    // (`LambdaToMethod.syntheticMethodNameComponent`).
+                    let init_owner = match &ctx.trees[def].kind {
+                        TreeKind::VarDecl { sym: Some(vsym), .. } => {
+                            if ctx.syms[*vsym].is_static() {
+                                Some("static")
+                            } else {
+                                Some("new")
+                            }
+                        }
+                        TreeKind::Block { flags: bf, .. } => {
+                            if (*bf & flags::STATIC) != 0 {
+                                Some("static")
+                            } else {
+                                Some("new")
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(owner_str) = init_owner {
+                        let saved = std::mem::replace(&mut self.encl_method_name, owner_str.to_owned());
+                        new_defs.push(self.translate(ctx, def));
+                        self.encl_method_name = saved;
+                    } else {
+                        new_defs.push(self.translate(ctx, def));
+                    }
+                }
 
                 let kinfo = self.klass_stack.pop().unwrap();
                 if !kinfo.deserialize_cases.is_empty() {
@@ -1672,7 +1714,9 @@ impl LambdaToMethod {
                     new_defs.push(deser_decl);
                 }
 
-                for mdecl in kinfo.appended_methods {
+                // Match `LambdaToMethod.KlassInfo.addMethod`: `appendedMethodList.prepend(decl)`
+                // emits synthesized lambda methods in reverse completion order.
+                for mdecl in kinfo.appended_methods.into_iter().rev() {
                     if let TreeKind::MethodDecl { sym: Some(msym), .. } = ctx.trees[mdecl].kind
                         && let SymKind::Class(ref cdata) = ctx.syms[csym].detail
                         && let Some(scope) = cdata.members_field
@@ -1925,12 +1969,9 @@ impl LambdaToMethod {
                     translated_sym: lambda_sym,
                     var_map,
                 });
-                let prev_encl_name = std::mem::replace(
-                    &mut self.encl_method_name,
-                    ctx.names.as_str(lambda_name).to_owned(),
-                );
+                // Nested lambdas keep the enclosing source method/initializer owner name (`lambda$<encl>$<n>`),
+                // matching `LambdaToMethod.java`.
                 let translated_body = self.translate(ctx, body);
-                self.encl_method_name = prev_encl_name;
                 self.lambda_scopes.pop();
 
                 let body_block = if matches!(ctx.trees[translated_body].kind, TreeKind::Block { .. })

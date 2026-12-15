@@ -413,6 +413,10 @@ impl TransTypes {
                 .map_or(0, |&ip| ctx.syms[ip].flags)
                 | flags::SYNTHETIC
                 | flags::PARAMETER;
+            let pmeta = impl_params
+                .get(i)
+                .map(|&ip| ctx.syms[ip].metadata.clone())
+                .unwrap_or_default();
             let psym = ctx.syms.alloc(SymData {
                 kind: Kind::Var,
                 flags: pflags,
@@ -421,7 +425,7 @@ impl TransTypes {
                 ty: arg_ty,
                 erasure_field: Some(arg_ty),
                 completer: Completer::None,
-                metadata: Default::default(),
+                metadata: pmeta,
                 detail: SymKind::Var(VarSymData {
                     pos,
                     is_param: true,
@@ -475,28 +479,58 @@ impl TransTypes {
         }
 
         // Receiver: `this` if `impl` is declared on `origin`, else `super` (which causes `invokespecial`).
+        // Matches `TreeMaker.This(t)` / `TreeMaker.Super(t, owner)` using a `VarSymbol` (not a
+        // `ClassSymbol`, which `Gen.visitSelect` treats as a `super` dispatch!).
         let receiver = if ctx.syms[impl_sym].owner == Some(origin) {
             let origin_erased = sym_erasure(ctx, origin);
+            let this_sym = ctx.syms.alloc(SymData {
+                kind: Kind::Var,
+                flags: flags::FINAL | flags::HASINIT,
+                name: ctx.names._this,
+                owner: Some(origin),
+                ty: origin_erased,
+                erasure_field: Some(origin_erased),
+                completer: Completer::None,
+                metadata: Default::default(),
+                detail: SymKind::Var(VarSymData {
+                    pos,
+                    ..Default::default()
+                }),
+            });
             ctx.trees.alloc(TreeNode {
                 pos,
                 end_pos: pos,
                 ty: Some(origin_erased),
                 kind: TreeKind::Ident {
                     name: ctx.names._this,
-                    sym: Some(origin),
+                    sym: Some(this_sym),
                 },
             })
         } else {
             let st = types::supertype(ctx, ctx.syms[origin].ty);
             let st_sym = ctx.types[st].tsym.unwrap_or(origin);
             let st_erased = sym_erasure(ctx, st_sym);
+            let super_sym = ctx.syms.alloc(SymData {
+                kind: Kind::Var,
+                flags: flags::FINAL | flags::HASINIT,
+                name: ctx.names._super,
+                owner: Some(origin),
+                ty: st_erased,
+                erasure_field: Some(st_erased),
+                completer: Completer::None,
+                metadata: Default::default(),
+                detail: SymKind::Var(VarSymData {
+                    pos,
+                    ..Default::default()
+                }),
+            });
             ctx.trees.alloc(TreeNode {
                 pos,
                 end_pos: pos,
                 ty: Some(st_erased),
                 kind: TreeKind::Ident {
                     name: ctx.names._super,
-                    sym: Some(st_sym),
+                    sym: Some(super_sym),
                 },
             })
         };
@@ -652,7 +686,8 @@ impl TransTypes {
                 .unwrap_or_default(),
             _ => Vec::new(),
         };
-        for sym in members {
+        // Match javac's `Scope.getSymbols(NON_RECURSIVE)` order (reverse insertion order).
+        for sym in members.into_iter().rev() {
             self.add_bridge_if_needed(ctx, pos, sym, origin, bridges);
         }
         let i_ty = ctx.syms[i_sym].ty;
@@ -726,19 +761,29 @@ impl TransTypes {
         self.pt = None;
         self.return_type = None;
 
-        let (extending, implementing, defs, pos) = match ctx.trees[class_tree].kind.clone() {
+        let (mods, extending, implementing, defs, pos) = match ctx.trees[class_tree].kind.clone() {
             TreeKind::ClassDecl {
+                mods,
                 extending,
                 implementing,
                 defs,
                 ..
-            } => (extending, implementing, defs, ctx.trees[class_tree].pos),
+            } => (mods, extending, implementing, defs, ctx.trees[class_tree].pos),
             _ => {
                 self.current_class = prev_class;
                 self.pt = prev_pt;
                 self.return_type = prev_ret;
                 return;
             }
+        };
+
+        let bridge_pos = match &ctx.trees[mods].kind {
+            TreeKind::Modifiers { flags, annotations }
+                if (*flags != 0 || !annotations.is_empty()) && ctx.trees[mods].pos >= 0 =>
+            {
+                ctx.trees[mods].pos
+            }
+            _ => pos,
         };
 
         let new_extending = extending.map(|e| self.translate(ctx, e, None));
@@ -752,7 +797,7 @@ impl TransTypes {
             .collect();
 
         let mut bridges = Vec::new();
-        self.add_bridges(ctx, pos, csym, &mut bridges);
+        self.add_bridges(ctx, bridge_pos, csym, &mut bridges);
         new_defs.extend(bridges);
 
         let erased_cty = types::erasure(ctx, cty);

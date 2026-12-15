@@ -10,8 +10,6 @@
  */
 //! Rust port of OpenJDK javac 25.0.3 `comp/Enter.java`.
 
-#![expect(dead_code, reason = "cross-module contract signatures")]
-
 use std::cell::RefCell;
 
 use crate::code::{
@@ -59,6 +57,7 @@ pub(crate) fn complete(ctx: &mut CompilerContext<'_>, roots: &[TreeId]) {
             ctx.complete(csym);
         }
         type_enter::ensure_imports_checked(ctx, roots);
+        type_enter::refresh_class_imports(ctx, roots);
     }
 
     // Flush deferred declaration annotations & default values.
@@ -532,7 +531,7 @@ fn visit_class_def(ctx: &mut CompilerContext<'_>, tree: TreeId, env: EnvId) -> O
         if name != ctx.names.empty && !check::check_unique_class_name(ctx, pos, name, encl_scope) {
             return None;
         }
-        if owner_kind == Kind::Typ {
+        if owner_kind == Kind::Typ && name != ctx.names.empty {
             // Member class (`Outer$Inner`).
             let (owner_full, owner_flat) = match &ctx.syms[owner].detail {
                 SymKind::Class(c) => (c.fullname, c.flatname),

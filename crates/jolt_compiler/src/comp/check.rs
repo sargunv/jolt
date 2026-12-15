@@ -12,12 +12,153 @@
 
 #![expect(dead_code, reason = "cross-module contract signatures")]
 
-use hashbrown::HashSet;
+use std::cell::RefCell;
 
-use crate::code::{Kind, ScopeId, SymId, SymKind, TypeId, TypeKind, TypeTag, flags, types};
+use hashbrown::{HashMap, HashSet};
+
+use crate::code::{
+    Attribute, BoundKind, Compound, ConstValue, Kind, Lint, LintCategory, RetentionPolicy, ScopeId,
+    SymId, SymKind, TypeId, TypeKind, TypeTag, flags, types,
+};
+use crate::comp::annotate;
+use crate::comp::env::EnvId;
 use crate::context::CompilerContext;
-use crate::tree::{TreeId, TreeKind};
+use crate::tree::{TreeId, TreeKind, tree_info};
 use crate::util::{NameId, Pos};
+
+// =========================================================================
+// Deferred lint handler (`DeferredLintHandler` for `strictfp`, etc.)
+// =========================================================================
+
+struct DeferredStrictfp {
+    source_index: Option<usize>,
+    pos: Pos,
+    sym: SymId,
+}
+
+thread_local! {
+    static DEFERRED_STRICTFP: RefCell<Vec<DeferredStrictfp>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Clear any queued deferred lint items at the start of a compilation.
+pub(crate) fn reset_deferred_lint() {
+    DEFERRED_STRICTFP.with(|q| q.borrow_mut().clear());
+}
+
+fn queue_deferred_strictfp(ctx: &CompilerContext<'_>, pos: Pos, sym: SymId) {
+    let source_index = ctx.log.current_source;
+    DEFERRED_STRICTFP.with(|q| {
+        q.borrow_mut().push(DeferredStrictfp {
+            source_index,
+            pos,
+            sym,
+        });
+    });
+}
+
+/// Flush deferred lint warnings once `@SuppressWarnings` annotations have been attributed.
+pub(crate) fn flush_deferred_lint(ctx: &mut CompilerContext<'_>) {
+    let items: Vec<DeferredStrictfp> =
+        DEFERRED_STRICTFP.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    for item in items {
+        let lint = effective_lint(ctx, item.sym);
+        if !lint.is_suppressed(LintCategory::Strictfp) {
+            let prev = ctx.log.use_source(item.source_index);
+            ctx.log.warning(
+                item.pos,
+                "compiler.warn.strictfp",
+                Vec::new(),
+                "as of release 17, all floating-point expressions are evaluated strictly and 'strictfp' is not required".to_owned(),
+            );
+            ctx.log.use_source(prev);
+        }
+    }
+}
+
+/// Compute the effective `Lint` suppression mask for `sym`, walking up its enclosing
+/// symbol chain and inspecting `@SuppressWarnings` and `@Deprecated` annotations
+/// (`Lint.augment(Symbol)`).
+pub(crate) fn effective_lint(ctx: &CompilerContext<'_>, mut sym: SymId) -> Lint {
+    let mut lint = Lint::default();
+    let sw_tsym = ctx.types[ctx.symtab.suppress_warnings_type].tsym;
+
+    for _ in 0..64 {
+        // Apply `@SuppressWarnings` on `sym`.
+        for compound in &ctx.syms[sym].metadata.attributes {
+            if sw_tsym.is_some() && ctx.types[compound.ty].tsym == sw_tsym {
+                for &(msym, ref val) in &compound.values {
+                    if ctx.syms[msym].name == ctx.names.value {
+                        apply_suppress_lint(val, &mut lint);
+                    }
+                }
+            }
+        }
+        // Deprecated entity implicitly suppresses `deprecation` (but NOT `removal`).
+        if (ctx.syms[sym].flags & flags::DEPRECATED) != 0 && is_deprecatable_via_annotation(ctx, sym)
+        {
+            lint.suppress(LintCategory::Deprecation);
+        }
+        let Some(owner) = ctx.syms[sym].owner else {
+            break;
+        };
+        if matches!(ctx.syms[owner].kind, Kind::Pck | Kind::Nil) {
+            break;
+        }
+        sym = owner;
+    }
+    lint
+}
+
+fn apply_suppress_lint(val: &Attribute, lint: &mut Lint) {
+    match val {
+        Attribute::Constant {
+            value: ConstValue::String(s),
+            ..
+        } => {
+            if s == "all" {
+                lint.suppress_all();
+            } else if let Some(cat) = LintCategory::from_option(s) {
+                lint.suppress(cat);
+            }
+        }
+        Attribute::Array { values, .. } => {
+            for item in values {
+                apply_suppress_lint(item, lint);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Return whether `sym` can be deprecated via `@Deprecated` (`Symbol.isDeprecatableViaAnnotation`).
+fn is_deprecatable_via_annotation(ctx: &CompilerContext<'_>, sym: SymId) -> bool {
+    match ctx.syms[sym].kind {
+        Kind::Typ => !is_anonymous(ctx, sym) && ctx.types[ctx.syms[sym].ty].tag != TypeTag::TypeVar,
+        Kind::Mth | Kind::Mdl => true,
+        Kind::Var => ctx.syms[sym]
+            .owner
+            .is_some_and(|o| ctx.syms[o].kind == Kind::Typ),
+        _ => false,
+    }
+}
+
+/// Return the outermost enclosing `ClassSymbol` of `sym` (`Symbol.outermostClass`).
+fn outermost_class(ctx: &CompilerContext<'_>, mut sym: SymId) -> Option<SymId> {
+    let mut last_class = None;
+    for _ in 0..64 {
+        if matches!(ctx.syms[sym].detail, SymKind::Class(_)) {
+            last_class = Some(sym);
+        }
+        let Some(owner) = ctx.syms[sym].owner else {
+            break;
+        };
+        if ctx.syms[owner].kind == Kind::Pck || ctx.syms[owner].kind == Kind::Mdl {
+            break;
+        }
+        sym = owner;
+    }
+    last_class
+}
 
 // =========================================================================
 // Symbol & scope helpers
@@ -68,21 +209,23 @@ pub(crate) fn is_anonymous(ctx: &CompilerContext<'_>, sym: SymId) -> bool {
     ctx.syms[sym].kind == Kind::Typ && ctx.syms[sym].name == ctx.names.empty
 }
 
-/// Format a modifier flag bitmask into a space-separated Java modifier string.
+/// Format a modifier flag bitmask in javac `Flags.Flag` order joined with `,`
+/// (matching `Flags.asFlagSet` under `-XDrawDiagnostics`).
 pub(crate) fn format_flags(f: u64) -> String {
     const NAMES: &[(u64, &str)] = &[
         (flags::PUBLIC, "public"),
-        (flags::PROTECTED, "protected"),
         (flags::PRIVATE, "private"),
-        (flags::ABSTRACT, "abstract"),
+        (flags::PROTECTED, "protected"),
         (flags::STATIC, "static"),
         (flags::FINAL, "final"),
-        (flags::TRANSIENT, "transient"),
-        (flags::VOLATILE, "volatile"),
         (flags::SYNCHRONIZED, "synchronized"),
+        (flags::VOLATILE, "volatile"),
+        (flags::TRANSIENT, "transient"),
         (flags::NATIVE, "native"),
-        (flags::STRICTFP, "strictfp"),
+        (flags::INTERFACE, "interface"),
+        (flags::ABSTRACT, "abstract"),
         (flags::DEFAULT, "default"),
+        (flags::STRICTFP, "strictfp"),
         (flags::SEALED, "sealed"),
         (flags::NON_SEALED, "non-sealed"),
     ];
@@ -92,20 +235,36 @@ pub(crate) fn format_flags(f: u64) -> String {
             parts.push(name);
         }
     }
-    parts.join(", ")
+    parts.join(",")
+}
+
+/// Lowest set modifier flag bit (`TreeInfo.firstFlag`).
+fn first_flag(f: u64) -> u64 {
+    if f == 0 {
+        0
+    } else {
+        1u64 << f.trailing_zeros()
+    }
 }
 
 /// Format a symbol's display name for diagnostics.
-fn sym_display_name(ctx: &CompilerContext<'_>, sym: SymId) -> String {
+pub(crate) fn sym_display_name(ctx: &CompilerContext<'_>, sym: SymId) -> String {
     match &ctx.syms[sym].detail {
         SymKind::Class(c) => ctx.names.as_str(c.fullname).to_owned(),
-        SymKind::Package(p) => ctx.names.as_str(p.fullname).to_owned(),
+        SymKind::Package(p) => {
+            let s = ctx.names.as_str(p.fullname);
+            if s.is_empty() {
+                "compiler.misc.unnamed.package".to_owned()
+            } else {
+                s.to_owned()
+            }
+        }
         _ => ctx.names.as_str(ctx.syms[sym].name).to_owned(),
     }
 }
 
-/// Format a type's display name for diagnostics.
-fn type_display_name(ctx: &CompilerContext<'_>, ty: TypeId) -> String {
+/// Format a type's display name for diagnostics (matching javac `Type.toString()`).
+pub(crate) fn type_display_name(ctx: &CompilerContext<'_>, ty: TypeId) -> String {
     match ctx.types[ty].tag {
         TypeTag::Byte => "byte".to_owned(),
         TypeTag::Char => "char".to_owned(),
@@ -124,9 +283,159 @@ fn type_display_name(ctx: &CompilerContext<'_>, ty: TypeId) -> String {
                 "[]".to_owned()
             }
         }
+        TypeTag::Wildcard => match &ctx.types[ty].kind {
+            TypeKind::Wildcard {
+                ty: wty,
+                kind,
+                bound: _,
+            } => match kind {
+                BoundKind::Unbound => "?".to_owned(),
+                BoundKind::Extends => format!("? extends {}", type_display_name(ctx, *wty)),
+                BoundKind::Super => format!("? super {}", type_display_name(ctx, *wty)),
+            },
+            _ => "?".to_owned(),
+        },
+        TypeTag::TypeVar => ctx.types[ty]
+            .tsym
+            .map_or_else(|| "<tvar>".to_owned(), |s| ctx.names.as_str(ctx.syms[s].name).to_owned()),
+        TypeTag::Class => {
+            let base = ctx.types[ty]
+                .tsym
+                .map_or_else(|| "<none>".to_owned(), |s| sym_display_name(ctx, s));
+            let args = match &ctx.types[ty].kind {
+                TypeKind::Class(c) => &c.typarams_field,
+                _ => return base,
+            };
+            if args.is_empty() {
+                base
+            } else {
+                let formatted: Vec<String> =
+                    args.iter().map(|&a| type_display_name(ctx, a)).collect();
+                format!("{base}<{}>", formatted.join(","))
+            }
+        }
         _ => ctx.types[ty]
             .tsym
             .map_or_else(|| "<none>".to_owned(), |s| sym_display_name(ctx, s)),
+    }
+}
+
+/// Format a method or constructor signature (`MethodSymbol.toString()`): e.g.
+/// `read()`, `<T>g(T)`, `p.Entry(int,java.lang.Object)`, `test(java.lang.String...)`.
+pub(crate) fn method_display_name(ctx: &CompilerContext<'_>, msym: SymId) -> String {
+    let mty = ctx.syms[msym].ty;
+    let is_varargs = (ctx.syms[msym].flags & flags::VARARGS) != 0;
+    let mut out = String::new();
+
+    if let TypeKind::ForAll { tvars, .. } = &ctx.types[mty].kind
+        && !tvars.is_empty()
+    {
+        let tv_names: Vec<String> = tvars.iter().map(|&tv| type_display_name(ctx, tv)).collect();
+        out.push('<');
+        out.push_str(&tv_names.join(","));
+        out.push('>');
+    }
+
+    if ctx.syms[msym].name == ctx.names.init {
+        if let Some(owner) = ctx.syms[msym].owner {
+            out.push_str(&sym_display_name(ctx, owner));
+        } else {
+            out.push_str("<init>");
+        }
+    } else {
+        out.push_str(ctx.names.as_str(ctx.syms[msym].name));
+    }
+
+    let params = types::param_types(ctx, mty);
+    out.push('(');
+    for (idx, &pty) in params.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        if is_varargs
+            && idx + 1 == params.len()
+            && ctx.types[pty].tag == TypeTag::Array
+            && let Some(elem) = types::elemtype(ctx, pty)
+        {
+            out.push_str(&type_display_name(ctx, elem));
+            out.push_str("...");
+        } else {
+            out.push_str(&type_display_name(ctx, pty));
+        }
+    }
+    out.push(')');
+    out
+}
+
+/// Javac `Kinds.kindName(Symbol)` diagnostic fragment key.
+fn kind_name(ctx: &CompilerContext<'_>, sym: SymId) -> &'static str {
+    match ctx.syms[sym].kind {
+        Kind::Var => {
+            if matches!(
+                ctx.syms[sym].detail,
+                SymKind::Var(ref v) if v.is_record_component
+            ) {
+                "kindname.record.component"
+            } else {
+                "kindname.variable"
+            }
+        }
+        Kind::Mth => {
+            if ctx.syms[sym].name == ctx.names.init {
+                "kindname.constructor"
+            } else {
+                "kindname.method"
+            }
+        }
+        Kind::Typ => {
+            if ctx.types[ctx.syms[sym].ty].tag == TypeTag::TypeVar {
+                "kindname.type.variable"
+            } else if (ctx.syms[sym].flags & flags::ENUM) != 0 {
+                "kindname.enum"
+            } else if (ctx.syms[sym].flags & flags::RECORD) != 0 {
+                "kindname.record"
+            } else if (ctx.syms[sym].flags & flags::INTERFACE) != 0 {
+                "kindname.interface"
+            } else {
+                "kindname.class"
+            }
+        }
+        Kind::Pck => "kindname.package",
+        Kind::Mdl => "kindname.module",
+        _ => "kindname.class",
+    }
+}
+
+/// Format a symbol's location (`Symbol.location()`).
+fn sym_location_name(ctx: &CompilerContext<'_>, sym: SymId) -> String {
+    let Some(owner) = ctx.syms[sym].owner else {
+        return String::new();
+    };
+    owner_display_name(ctx, owner)
+}
+
+fn owner_display_name(ctx: &CompilerContext<'_>, owner: SymId) -> String {
+    match ctx.syms[owner].kind {
+        Kind::Mth => {
+            if ctx.syms[owner].name == ctx.names.init {
+                ctx.syms[owner]
+                    .owner
+                    .map_or_else(|| "<init>".to_owned(), |c| sym_display_name(ctx, c))
+            } else if ctx.syms[owner].ty == ctx.symtab.no_type {
+                ctx.names.as_str(ctx.syms[owner].name).to_owned()
+            } else {
+                method_display_name(ctx, owner)
+            }
+        }
+        _ => sym_display_name(ctx, owner),
+    }
+}
+
+fn sym_member_display_name(ctx: &CompilerContext<'_>, sym: SymId) -> String {
+    if ctx.syms[sym].kind == Kind::Mth {
+        method_display_name(ctx, sym)
+    } else {
+        sym_display_name(ctx, sym)
     }
 }
 
@@ -173,8 +482,8 @@ fn implicit_enum_final_flag(ctx: &CompilerContext<'_>, tree: TreeId) -> u64 {
 /// Check that two flag sets are not both present (`Check.checkDisjoint`).
 fn check_disjoint(ctx: &mut CompilerContext<'_>, pos: Pos, f: u64, set1: u64, set2: u64) -> bool {
     if (f & set1) != 0 && (f & set2) != 0 {
-        let m1 = format_flags(f & set1);
-        let m2 = format_flags(f & set2);
+        let m1 = format_flags(first_flag(f & set1));
+        let m2 = format_flags(first_flag(f & set2));
         ctx.log.error(
             pos,
             "compiler.err.illegal.combination.of.modifiers",
@@ -257,6 +566,9 @@ pub(crate) fn check_flags(
             } else {
                 mask = flags::METHOD_FLAGS;
             }
+            if (f & flags::STRICTFP) != 0 {
+                queue_deferred_strictfp(ctx, pos, sym);
+            }
             if ((f | implicit) & flags::ABSTRACT) == 0 || (f & flags::DEFAULT) != 0 {
                 implicit |= owner_flags & flags::STRICTFP;
             }
@@ -312,6 +624,9 @@ pub(crate) fn check_flags(
                 implicit |= flags::FINAL;
             }
 
+            if (f & flags::STRICTFP) != 0 {
+                queue_deferred_strictfp(ctx, pos, sym);
+            }
             implicit |= owner_flags & flags::STRICTFP;
         }
         _ => return f,
@@ -455,24 +770,27 @@ pub(crate) fn check_unique(
 
         if (sym_flags & flags::VARARGS) != (other_flags & flags::VARARGS) {
             ctx.syms[sym].flags |= flags::CLASH;
-            let sname = sym_display_name(ctx, sym);
+            let sname = method_display_name(ctx, sym);
+            let oname = method_display_name(ctx, other);
+            let loc = sym_location_name(ctx, sym);
             ctx.log.error(
                 pos,
-                "compiler.err.already.defined.varargs",
-                vec![sname.clone()],
-                format!("cannot declare both {sname} with varargs and array parameter"),
+                "compiler.err.array.and.varargs",
+                vec![sname.clone(), oname.clone(), loc.clone()],
+                format!("cannot declare both {sname} and {oname} in {loc}"),
             );
             return true;
         } else if sym_kind == Kind::Mth
             && !types::has_same_args_strict(ctx, sym_ty, other_ty, false)
         {
             if !types::is_erroneous(ctx, sym_ty) && !types::is_erroneous(ctx, other_ty) {
-                let sname = sym_display_name(ctx, sym);
+                let sname = method_display_name(ctx, sym);
+                let oname = method_display_name(ctx, other);
                 ctx.log.error(
                     pos,
                     "compiler.err.name.clash.same.erasure",
-                    vec![sname.clone()],
-                    format!("name clash: {sname} has the same erasure as another method"),
+                    vec![sname.clone(), oname.clone()],
+                    format!("name clash: {sname} and {oname} have the same erasure"),
                 );
             }
             ctx.syms[sym].flags |= flags::CLASH;
@@ -517,19 +835,30 @@ fn local_symbols_by_name(ctx: &CompilerContext<'_>, scope: ScopeId, name: NameId
 }
 
 fn report_duplicate(ctx: &mut CompilerContext<'_>, pos: Pos, sym: SymId) {
-    let name = sym_display_name(ctx, sym);
-    let kind_str = match ctx.syms[sym].kind {
-        Kind::Typ => "class",
-        Kind::Mth => "method",
-        Kind::Var => "variable",
-        _ => "symbol",
-    };
-    ctx.log.error(
-        pos,
-        "compiler.err.already.defined",
-        vec![kind_str.to_owned(), name.clone()],
-        format!("{kind_str} {name} is already defined"),
-    );
+    let kind_str = kind_name(ctx, sym);
+    let name = sym_member_display_name(ctx, sym);
+    if let Some(owner) = ctx.syms[sym].owner {
+        let okind = kind_name(ctx, owner);
+        let oname = owner_display_name(ctx, owner);
+        ctx.log.error(
+            pos,
+            "compiler.err.already.defined",
+            vec![
+                kind_str.to_owned(),
+                name.clone(),
+                okind.to_owned(),
+                oname.clone(),
+            ],
+            format!("{kind_str} {name} is already defined in {okind} {oname}"),
+        );
+    } else {
+        ctx.log.error(
+            pos,
+            "compiler.err.already.defined",
+            vec![kind_str.to_owned(), name.clone()],
+            format!("{kind_str} {name} is already defined"),
+        );
+    }
 }
 
 /// Check that a nested or local class name does not conflict with another class
@@ -978,7 +1307,8 @@ pub(crate) fn check_castable(
 // =========================================================================
 
 /// Perform post-attribution class checks (`Check.checkClass` / `checkImplementations`
-/// / `checkOverride` / `checkSealed` / erasure clashes).
+/// / `checkOverride` / `checkSealed` / erasure clashes / `@SafeVarargs` /
+/// annotation cycles / Javadoc `@deprecated` / type annotations).
 pub(crate) fn check_class(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId) {
     ctx.complete(csym);
     let cty = ctx.syms[csym].ty;
@@ -1008,29 +1338,53 @@ pub(crate) fn check_class(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId) 
     // 2. Check sealed hierarchy rules (JLS §8.1.1.2, §9.1.1.4).
     check_sealed_class(ctx, pos, csym);
 
-    // 3. Check all concrete methods overriding supertype methods (final, static/instance,
-    //    return type, access).
-    check_member_overrides(ctx, pos, csym);
-
-    // 4. Check that a non-abstract class implements all abstract methods.
-    if (cflags & (flags::ABSTRACT | flags::INTERFACE)) == 0 {
-        if let Some(unimpl) = types::first_unimplemented_abstract(ctx, csym) {
-            let cname = sym_display_name(ctx, csym);
-            let mname = ctx.names.as_str(ctx.syms[unimpl].name).to_owned();
-            let oname = ctx.syms[unimpl]
-                .owner
-                .map_or_else(String::new, |o| sym_display_name(ctx, o));
-            ctx.log.error(
-                pos,
-                "compiler.err.does.not.override.abstract",
-                vec![cname.clone(), mname.clone(), oname.clone()],
-                format!("{cname} is not abstract and does not override abstract method {mname} in {oname}"),
-            );
+    // Collect method declaration positions and run AST-level class checks when `cdef` is available.
+    let cenv_opt = ctx.type_envs.get(&csym).copied();
+    let cdef_opt = cenv_opt.map(|e| ctx.envs[e].tree);
+    let mut method_positions: HashMap<SymId, Pos> = HashMap::new();
+    if let Some(cdef) = cdef_opt
+        && let TreeKind::ClassDecl { ref defs, .. } = ctx.trees[cdef].kind
+    {
+        for &def in defs {
+            if let TreeKind::MethodDecl { sym: Some(msym), .. } = ctx.trees[def].kind {
+                method_positions.insert(msym, ctx.trees[def].pos);
+            }
         }
     }
 
+    // 3. Check all concrete methods overriding supertype methods (final, static/instance,
+    //    return type, access, unchecked return/throws, deprecated override, override clashes).
+    check_member_overrides(ctx, pos, csym, &method_positions);
+
+    // 4. Check that a non-abstract class implements all abstract methods.
+    if (cflags & (flags::ABSTRACT | flags::INTERFACE)) == 0
+        && let Some(unimpl) = types::first_unimplemented_abstract(ctx, csym)
+    {
+        let cname = sym_display_name(ctx, csym);
+        let mname = method_display_name(ctx, unimpl);
+        let oname = ctx.syms[unimpl]
+            .owner
+            .map_or_else(String::new, |o| sym_display_name(ctx, o));
+        ctx.log.error(
+            pos,
+            "compiler.err.does.not.override.abstract",
+            vec![cname.clone(), mname.clone(), oname.clone()],
+            format!("{cname} is not abstract and does not override abstract method {mname} in {oname}"),
+        );
+    }
+
     // 5. Check inherited method erasure clashes across closure.
-    check_inherited_clashes(ctx, pos, csym);
+    check_inherited_clashes(ctx, pos, csym, &method_positions);
+
+    // 6. AST-based class checks: cyclic annotation elements, method bodies, `@SafeVarargs`,
+    //    Javadoc `@deprecated`, deprecated type references, and type annotations.
+    if let (Some(cenv), Some(cdef)) = (cenv_opt, cdef_opt) {
+        if (cflags & flags::ANNOTATION) != 0 {
+            check_non_cyclic_elements(ctx, cdef, csym);
+        }
+        check_class_decl_members(ctx, cdef, cenv, csym);
+        validate_class_type_annotations(ctx, cdef, cenv);
+    }
 }
 
 fn check_sealed_class(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId) {
@@ -1139,7 +1493,12 @@ fn check_sealed_class(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId) {
     }
 }
 
-fn check_member_overrides(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId) {
+fn check_member_overrides(
+    ctx: &mut CompilerContext<'_>,
+    class_pos: Pos,
+    csym: SymId,
+    method_positions: &HashMap<SymId, Pos>,
+) {
     let members_scope = match &ctx.syms[csym].detail {
         SymKind::Class(c) => c.members_field,
         _ => None,
@@ -1168,6 +1527,9 @@ fn check_member_overrides(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId) 
         if (m_flags & flags::PRIVATE) != 0 {
             continue;
         }
+        let pos = method_positions.get(&m).copied().unwrap_or(class_pos);
+        let m_lint = effective_lint(ctx, m);
+
         for &sup_ty in &closure {
             let Some(sup_sym) = ctx.types[sup_ty].tsym else {
                 continue;
@@ -1195,6 +1557,46 @@ fn check_member_overrides(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId) 
                 let m_ty = types::member_type(ctx, cty, m);
                 let o_ty = types::member_type(ctx, cty, other);
                 if !types::is_subsignature(ctx, m_ty, o_ty) {
+                    // Check override erasure clash (`Check.checkOverrideClashes`, JLS §8.4.8.3):
+                    // `m` does not override `other`, yet both have the same erased parameter types!
+                    if (other_flags & (flags::SYNTHETIC | flags::BRIDGE)) == 0
+                        && types::is_inherited_in(ctx, other, csym)
+                        && (ctx.syms[m].flags & flags::CLASH) == 0
+                    {
+                        let e_m = types::erasure(ctx, m_ty);
+                        let e_o = types::erasure(ctx, o_ty);
+                        if types::has_same_args(ctx, e_m, e_o) {
+                            ctx.syms[m].flags |= flags::CLASH;
+                            let m_params: Vec<String> = types::param_types(ctx, m_ty)
+                                .into_iter()
+                                .map(|p| type_display_name(ctx, p))
+                                .collect();
+                            let o_params: Vec<String> = types::param_types(ctx, o_ty)
+                                .into_iter()
+                                .map(|p| type_display_name(ctx, p))
+                                .collect();
+                            let mname = ctx.names.as_str(m_name).to_owned();
+                            let m_loc = sym_location_name(ctx, m);
+                            let o_loc = sym_location_name(ctx, other);
+                            let m_params_str = m_params.join(",");
+                            let o_params_str = o_params.join(",");
+                            ctx.log.error(
+                                pos,
+                                "compiler.err.name.clash.same.erasure.no.override",
+                                vec![
+                                    mname.clone(),
+                                    m_params_str.clone(),
+                                    m_loc.clone(),
+                                    mname.clone(),
+                                    o_params_str.clone(),
+                                    o_loc.clone(),
+                                ],
+                                format!(
+                                    "name clash: {mname}({m_params_str}) in {m_loc} and {mname}({o_params_str}) in {o_loc} have the same erasure, yet neither overrides the other"
+                                ),
+                            );
+                        }
+                    }
                     continue;
                 }
                 // Check static vs instance mismatch
@@ -1227,8 +1629,11 @@ fn check_member_overrides(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId) 
                 if m_static {
                     continue;
                 }
+                if !types::overrides(ctx, m, other, csym) {
+                    continue;
+                }
                 // Check final override
-                if (other_flags & flags::FINAL) != 0 && types::overrides(ctx, m, other, csym) {
+                if (other_flags & flags::FINAL) != 0 {
                     let mname = ctx.names.as_str(m_name).to_owned();
                     let oname = sym_display_name(ctx, sup_sym);
                     ctx.log.error(
@@ -1237,11 +1642,10 @@ fn check_member_overrides(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId) 
                         vec![mname.clone(), oname.clone()],
                         format!("{mname} cannot override final method in {oname}"),
                     );
+                    continue;
                 }
                 // Check weaker access privileges
-                if types::overrides(ctx, m, other, csym)
-                    && access_rank(m_flags) < access_rank(other_flags)
-                {
+                if access_rank(m_flags) < access_rank(other_flags) {
                     let mname = ctx.names.as_str(m_name).to_owned();
                     let oname = sym_display_name(ctx, sup_sym);
                     ctx.log.error(
@@ -1253,12 +1657,11 @@ fn check_member_overrides(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId) 
                             sym_display_name(ctx, csym)
                         ),
                     );
+                    continue;
                 }
-                // Check return type substitutability
+                // Check return type substitutability (including unchecked return type warning)
                 let mut warn_ret = false;
-                if types::overrides(ctx, m, other, csym)
-                    && !types::return_type_substitutable(ctx, m_ty, o_ty, &mut warn_ret)
-                {
+                if !types::return_type_substitutable(ctx, m_ty, o_ty, &mut warn_ret) {
                     let mname = ctx.names.as_str(m_name).to_owned();
                     let oname = sym_display_name(ctx, sup_sym);
                     ctx.log.error(
@@ -1267,10 +1670,164 @@ fn check_member_overrides(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId) 
                         vec![mname.clone(), oname.clone()],
                         format!("incompatible return type when overriding {mname} in {oname}"),
                     );
+                    continue;
+                }
+                if warn_ret {
+                    let mtres = type_display_name(ctx, types::return_type(ctx, m_ty));
+                    let otres = type_display_name(ctx, types::return_type(ctx, o_ty));
+                    warn_unchecked(
+                        ctx,
+                        pos,
+                        m_lint,
+                        "compiler.warn.override.unchecked.ret",
+                        vec![method_display_name(ctx, m), mtres.clone(), otres.clone()],
+                        format!("return type requires unchecked conversion from {mtres} to {otres}"),
+                    );
+                }
+
+                // Check unchecked throws conversion when overriding generic method (`Check.java:1850-1863`).
+                check_override_throws(ctx, pos, m, other, m_ty, o_ty, m_lint);
+
+                // Warn if a deprecated method is overridden by a non-deprecated one (`Check.java:1880-1887`).
+                if !is_deprecated_override_ignorable(ctx, other, csym) {
+                    check_deprecated(ctx, pos, m, other, m_lint);
                 }
             }
         }
     }
+}
+
+/// Check throws compatibility / unchecked throws warning on method overrides
+/// (`Check.checkOverride` lines 1850-1863).
+fn check_override_throws(
+    ctx: &mut CompilerContext<'_>,
+    pos: Pos,
+    m: SymId,
+    other: SymId,
+    m_ty: TypeId,
+    o_ty: TypeId,
+    lint: Lint,
+) {
+    let o_thrown = types::thrown_types(ctx, o_ty);
+    let m_thrown = types::thrown_types(ctx, m_ty);
+    if m_thrown.is_empty() && o_thrown.is_empty() {
+        return;
+    }
+
+    // Substitute `other`'s type variables with `m`'s type variables when both are generic.
+    let m_tvars = match &ctx.types[m_ty].kind {
+        TypeKind::ForAll { tvars, .. } => tvars.clone(),
+        _ => Vec::new(),
+    };
+    let o_tvars = match &ctx.types[o_ty].kind {
+        TypeKind::ForAll { tvars, .. } => tvars.clone(),
+        _ => Vec::new(),
+    };
+    let subst_o_thrown: Vec<TypeId> = if !o_tvars.is_empty() && o_tvars.len() == m_tvars.len() {
+        o_thrown
+            .iter()
+            .map(|&t| types::subst(ctx, t, &o_tvars, &m_tvars))
+            .collect()
+    } else {
+        o_thrown.clone()
+    };
+
+    // Unchecked throws when overriding a generic method with a non-generic raw-like signature
+    // whose overridden throws clause contains a type variable from `other`.
+    if m_tvars.is_empty() && !o_tvars.is_empty() {
+        let has_tvar_throw = o_thrown.iter().any(|&t| ctx.types[t].tag == TypeTag::TypeVar);
+        if has_tvar_throw && m_thrown.is_empty() {
+            // Check return type or throws unchecked (e.g. `abstract <T extends Exception> T make() throws T;`
+            // overridden by `RuntimeException make()`).
+            let m_ret = types::return_type(ctx, m_ty);
+            let o_ret = types::return_type(ctx, o_ty);
+            if ctx.types[o_ret].tag == TypeTag::TypeVar
+                && !types::is_same_type(ctx, m_ret, o_ret)
+            {
+                let m_ret_s = type_display_name(ctx, m_ret);
+                let o_ret_s = type_display_name(ctx, o_ret);
+                warn_unchecked(
+                    ctx,
+                    pos,
+                    lint,
+                    "compiler.warn.override.unchecked.ret",
+                    vec![method_display_name(ctx, m), m_ret_s, o_ret_s],
+                    "return type requires unchecked conversion".to_owned(),
+                );
+            }
+        }
+    }
+
+    // Check if any checked exception in `m_thrown` is unhandled by `subst_o_thrown` (unerased)
+    // while handled by `erasure(subst_o_thrown)`.
+    let erased_o: Vec<TypeId> = subst_o_thrown
+        .iter()
+        .map(|&t| types::erasure(ctx, t))
+        .collect();
+    for &exc in &m_thrown {
+        if is_unchecked_exception(ctx, exc) {
+            continue;
+        }
+        let handled_unerased = subst_o_thrown
+            .iter()
+            .any(|&ot| types::is_subtype(ctx, exc, ot));
+        if !handled_unerased {
+            let handled_erased = erased_o.iter().any(|&ot| types::is_subtype(ctx, exc, ot));
+            if handled_erased {
+                let exc_s = type_display_name(ctx, exc);
+                warn_unchecked(
+                    ctx,
+                    pos,
+                    lint,
+                    "compiler.warn.override.unchecked.thrown",
+                    vec![method_display_name(ctx, m), method_display_name(ctx, other), exc_s.clone()],
+                    format!("overridden method does not throw {exc_s}"),
+                );
+                return;
+            }
+        }
+    }
+}
+
+fn is_unchecked_exception(ctx: &mut CompilerContext<'_>, exc: TypeId) -> bool {
+    let rt = ctx.symtab.runtime_exception_type;
+    let err = ctx.symtab.error_type;
+    types::is_subtype(ctx, exc, rt) || types::is_subtype(ctx, exc, err)
+}
+
+/// Port of `Check.isDeprecatedOverrideIgnorable` (lines 1908-1928).
+fn is_deprecated_override_ignorable(
+    ctx: &mut CompilerContext<'_>,
+    other: SymId,
+    origin: SymId,
+) -> bool {
+    let Some(mc) = other_encl_class(ctx, other) else {
+        return true;
+    };
+    let origin_ty = ctx.syms[origin].ty;
+    let st = types::supertype(ctx, origin_ty);
+    if ctx.types[st].tag != TypeTag::Class {
+        return true;
+    }
+    let Some(st_sym) = ctx.types[st].tsym else {
+        return true;
+    };
+    let stimpl = types::implementation(ctx, other, st_sym, false);
+    if (ctx.syms[mc].flags & flags::INTERFACE) != 0 {
+        let intfs = types::interfaces(ctx, origin_ty);
+        let direct_intf = intfs.iter().any(|&it| ctx.types[it].tsym == Some(mc));
+        if direct_intf {
+            false
+        } else {
+            stimpl.is_some()
+        }
+    } else {
+        stimpl != Some(other)
+    }
+}
+
+fn other_encl_class(ctx: &CompilerContext<'_>, sym: SymId) -> Option<SymId> {
+    encl_class(ctx, sym)
 }
 
 fn access_rank(f: u64) -> u8 {
@@ -1285,10 +1842,15 @@ fn access_rank(f: u64) -> u8 {
     }
 }
 
-fn check_inherited_clashes(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId) {
+fn check_inherited_clashes(
+    ctx: &mut CompilerContext<'_>,
+    pos: Pos,
+    csym: SymId,
+    method_positions: &HashMap<SymId, Pos>,
+) {
     let cty = ctx.syms[csym].ty;
     let all_syms = types::members_closure_symbols(ctx, cty, false);
-    let mut by_name: hashbrown::HashMap<NameId, Vec<SymId>> = hashbrown::HashMap::new();
+    let mut by_name: HashMap<NameId, Vec<SymId>> = HashMap::new();
     for s in all_syms {
         if ctx.syms[s].kind == Kind::Mth
             && ctx.syms[s].name != ctx.names.init
@@ -1309,6 +1871,11 @@ fn check_inherited_clashes(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId)
                 if m1 == m2 || ctx.syms[m1].owner == ctx.syms[m2].owner {
                     continue;
                 }
+                if (ctx.syms[m1].flags & flags::CLASH) != 0
+                    || (ctx.syms[m2].flags & flags::CLASH) != 0
+                {
+                    continue;
+                }
                 let t1 = types::member_type(ctx, cty, m1);
                 let t2 = types::member_type(ctx, cty, m2);
                 if types::is_subsignature(ctx, t1, t2) || types::is_subsignature(ctx, t2, t1) {
@@ -1317,17 +1884,1654 @@ fn check_inherited_clashes(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId)
                 let e1 = types::erasure(ctx, t1);
                 let e2 = types::erasure(ctx, t2);
                 if types::has_same_args(ctx, e1, e2) {
+                    let err_pos = method_positions
+                        .get(&m1)
+                        .or_else(|| method_positions.get(&m2))
+                        .copied()
+                        .unwrap_or(pos);
                     let mname = ctx.names.as_str(name).to_owned();
+                    let p1: String = types::param_types(ctx, t1)
+                        .into_iter()
+                        .map(|p| type_display_name(ctx, p))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let p2: String = types::param_types(ctx, t2)
+                        .into_iter()
+                        .map(|p| type_display_name(ctx, p))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let l1 = sym_location_name(ctx, m1);
+                    let l2 = sym_location_name(ctx, m2);
                     ctx.log.error(
-                        pos,
+                        err_pos,
                         "compiler.err.name.clash.same.erasure.no.override",
-                        vec![mname.clone()],
-                        format!("name clash: {mname} has the same erasure as another inherited method, yet neither overrides the other"),
+                        vec![
+                            mname.clone(),
+                            p1.clone(),
+                            l1.clone(),
+                            mname.clone(),
+                            p2.clone(),
+                            l2.clone(),
+                        ],
+                        format!(
+                            "name clash: {mname}({p1}) in {l1} and {mname}({p2}) in {l2} have the same erasure, yet neither overrides the other"
+                        ),
                     );
                     break;
                 }
             }
         }
+    }
+}
+
+// =========================================================================
+// Class member declaration checks (method bodies, `@SafeVarargs`, Javadoc
+// `@deprecated`, deprecated type references, cyclic annotation elements)
+// =========================================================================
+
+fn check_class_decl_members(
+    ctx: &mut CompilerContext<'_>,
+    cdef: TreeId,
+    _cenv: EnvId,
+    csym: SymId,
+) {
+    let (cdef_pos, extending, implementing, defs) = match &ctx.trees[cdef].kind {
+        TreeKind::ClassDecl {
+            extending,
+            implementing,
+            defs,
+            ..
+        } => (
+            ctx.trees[cdef].pos,
+            *extending,
+            implementing.clone(),
+            defs.clone(),
+        ),
+        _ => return,
+    };
+
+    let cflags = ctx.syms[csym].flags;
+    let is_intf = (cflags & flags::INTERFACE) != 0;
+    let class_lint = effective_lint(ctx, csym);
+
+    // Check deprecated supertypes.
+    if let Some(ext) = extending {
+        check_deprecated_type_tree(ctx, ext, csym, class_lint);
+    }
+    for itf in implementing {
+        check_deprecated_type_tree(ctx, itf, csym, class_lint);
+    }
+
+    for def in defs {
+        match ctx.trees[def].kind.clone() {
+            TreeKind::MethodDecl {
+                restype,
+                params,
+                thrown,
+                body,
+                sym: Some(msym),
+                ..
+            } => {
+                let mpos = ctx.trees[def].pos;
+                let mflags = ctx.syms[msym].flags;
+                let mlint = effective_lint(ctx, msym);
+
+                // Method body checks (`modifiers-interface-methods`, `modifiers-annotation-method`).
+                if is_intf {
+                    if let Some(b) = body
+                        && (mflags & (flags::DEFAULT | flags::STATIC | flags::PRIVATE)) == 0
+                    {
+                        ctx.log.error(
+                            ctx.trees[b].pos,
+                            "compiler.err.intf.meth.cant.have.body",
+                            Vec::new(),
+                            "interface abstract methods cannot have body".to_owned(),
+                        );
+                    } else if body.is_none()
+                        && (mflags & (flags::ABSTRACT | flags::NATIVE)) == 0
+                    {
+                        ctx.log.error(
+                            mpos,
+                            "compiler.err.missing.meth.body.or.decl.abstract",
+                            Vec::new(),
+                            "missing method body, or declare abstract".to_owned(),
+                        );
+                    }
+                } else if body.is_none()
+                    && (mflags & (flags::ABSTRACT | flags::NATIVE | flags::GENERATED_MEMBER)) == 0
+                    && ctx.syms[msym].name != ctx.names.init
+                {
+                    ctx.log.error(
+                        mpos,
+                        "compiler.err.missing.meth.body.or.decl.abstract",
+                        Vec::new(),
+                        "missing method body, or declare abstract".to_owned(),
+                    );
+                }
+
+                // `@SafeVarargs` & non-reifiable varargs checks (`Check.checkVarargsMethodDecl`).
+                check_varargs_method_decl(ctx, mpos, msym, &params, mlint);
+
+                // Javadoc `@deprecated` without `@Deprecated` (`Check.checkDeprecatedAnnotation`).
+                if (mflags & (flags::GENERATEDCONSTR | flags::GENERATED_MEMBER | flags::SYNTHETIC))
+                    == 0
+                {
+                    check_deprecated_annotation(ctx, mpos, msym, mlint);
+                }
+
+                // Deprecated type references in signature.
+                if let Some(rt) = restype {
+                    check_deprecated_type_tree(ctx, rt, msym, mlint);
+                }
+                for p in params {
+                    if let TreeKind::VarDecl {
+                        vartype: Some(vt), ..
+                    } = ctx.trees[p].kind
+                    {
+                        check_deprecated_type_tree(ctx, vt, msym, mlint);
+                    }
+                }
+                for th in thrown {
+                    check_deprecated_type_tree(ctx, th, msym, mlint);
+                }
+            }
+            TreeKind::VarDecl {
+                vartype,
+                sym: Some(vsym),
+                ..
+            } => {
+                let fpos = ctx.trees[def].pos;
+                let vflags = ctx.syms[vsym].flags;
+                let vlint = effective_lint(ctx, vsym);
+                if (vflags & (flags::GENERATED_MEMBER | flags::SYNTHETIC)) == 0 {
+                    check_deprecated_annotation(ctx, fpos, vsym, vlint);
+                }
+                if let Some(vt) = vartype
+                    && (vflags & flags::ENUM) == 0
+                {
+                    check_deprecated_type_tree(ctx, vt, vsym, vlint);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Check Javadoc `@deprecated` on the class itself (after members, matching javac order).
+    if (cflags & (flags::SYNTHETIC | flags::IMPLICIT_CLASS)) == 0 {
+        check_deprecated_annotation(ctx, cdef_pos, csym, class_lint);
+    }
+}
+
+/// Check `@SafeVarargs` validity and unchecked non-reifiable varargs parameters
+/// (`Check.checkVarargsMethodDecl`, lines 932-969).
+fn check_varargs_method_decl(
+    ctx: &mut CompilerContext<'_>,
+    pos: Pos,
+    msym: SymId,
+    params: &[TreeId],
+    lint: Lint,
+) {
+    let safe_varargs_tsym = ctx.types[ctx.symtab.safe_varargs_type].tsym;
+    let has_trust_me = safe_varargs_tsym.is_some()
+        && ctx.syms[msym]
+            .metadata
+            .attributes
+            .iter()
+            .any(|c| ctx.types[c.ty].tsym == safe_varargs_tsym);
+
+    let mflags = ctx.syms[msym].flags;
+    let is_varargs = (mflags & flags::VARARGS) != 0;
+    let is_ctor = ctx.syms[msym].name == ctx.names.init;
+    let is_allowed = is_varargs
+        && (is_ctor || (mflags & (flags::STATIC | flags::FINAL | flags::PRIVATE)) != 0);
+
+    let vararg_elem_ty = if is_varargs {
+        let ptypes = types::param_types(ctx, ctx.syms[msym].ty);
+        ptypes
+            .last()
+            .and_then(|&last_ty| types::elemtype(ctx, last_ty))
+    } else {
+        None
+    };
+
+    if has_trust_me && !is_allowed {
+        let m_disp = method_display_name(ctx, msym);
+        let ann_name = safe_varargs_tsym
+            .map_or_else(|| "java.lang.SafeVarargs".to_owned(), |s| sym_display_name(ctx, s));
+        if vararg_elem_ty.is_some() {
+            ctx.log.error(
+                pos,
+                "compiler.err.varargs.invalid.trustme.anno",
+                vec![
+                    ann_name,
+                    format!("(compiler.misc.varargs.trustme.on.virtual.varargs: {m_disp})"),
+                ],
+                format!("Invalid SafeVarargs annotation. Instance method {m_disp} is neither final nor private."),
+            );
+        } else {
+            ctx.log.error(
+                pos,
+                "compiler.err.varargs.invalid.trustme.anno",
+                vec![
+                    ann_name,
+                    format!("(compiler.misc.varargs.trustme.on.non.varargs.meth: {m_disp})"),
+                ],
+                format!("Invalid SafeVarargs annotation. Method {m_disp} is not a varargs method."),
+            );
+        }
+    } else if !has_trust_me
+        && let Some(elem_ty) = vararg_elem_ty
+        && !types::is_erroneous(ctx, elem_ty)
+        && !types::is_reifiable(ctx, elem_ty)
+    {
+        let warn_pos = params
+            .first()
+            .map_or(pos, |&p| ctx.trees[p].pos);
+        let elem_s = type_display_name(ctx, elem_ty);
+        warn_unchecked(
+            ctx,
+            warn_pos,
+            lint,
+            "compiler.warn.unchecked.varargs.non.reifiable.type",
+            vec![elem_s.clone()],
+            format!("Possible heap pollution from parameterized vararg type {elem_s}"),
+        );
+    }
+}
+
+/// Check for cycles in annotation element return types (`Check.checkNonCyclicElements`).
+pub(crate) fn check_non_cyclic_elements(
+    ctx: &mut CompilerContext<'_>,
+    cdef: TreeId,
+    csym: SymId,
+) {
+    if (ctx.syms[csym].flags & flags::ANNOTATION) == 0 {
+        return;
+    }
+    if (ctx.syms[csym].flags & flags::ACYCLIC_ANN) != 0 {
+        return;
+    }
+    let defs = match &ctx.trees[cdef].kind {
+        TreeKind::ClassDecl { defs, .. } => defs.clone(),
+        _ => return,
+    };
+    ctx.syms[csym].flags |= flags::LOCKED;
+    for def in defs {
+        if let TreeKind::MethodDecl {
+            restype: Some(rt),
+            sym,
+            ..
+        } = ctx.trees[def].kind
+        {
+            let mpos = ctx.trees[def].pos;
+            let rty = ctx.trees[rt]
+                .ty
+                .or_else(|| sym.map(|s| types::return_type(ctx, ctx.syms[s].ty)));
+            if let Some(ty) = rty {
+                check_annotation_res_type(ctx, mpos, ty);
+            }
+        }
+    }
+    ctx.syms[csym].flags &= !flags::LOCKED;
+    ctx.syms[csym].flags |= flags::ACYCLIC_ANN;
+}
+
+fn check_non_cyclic_elements_internal(ctx: &mut CompilerContext<'_>, pos: Pos, tsym: SymId) {
+    if (ctx.syms[tsym].flags & flags::ACYCLIC_ANN) != 0 {
+        return;
+    }
+    if (ctx.syms[tsym].flags & flags::LOCKED) != 0 {
+        let name = sym_display_name(ctx, tsym);
+        ctx.log.error(
+            pos,
+            "compiler.err.cyclic.annotation.element",
+            vec![name.clone()],
+            format!("cyclic annotation element type {name}"),
+        );
+        return;
+    }
+    ctx.complete(tsym);
+    ctx.syms[tsym].flags |= flags::LOCKED;
+    let scope = match &ctx.syms[tsym].detail {
+        SymKind::Class(c) => c.members_field,
+        _ => None,
+    };
+    if let Some(sc) = scope {
+        let syms = ctx.scopes.local_symbols(sc);
+        for s in syms {
+            if ctx.syms[s].kind == Kind::Mth {
+                let rty = types::return_type(ctx, ctx.syms[s].ty);
+                check_annotation_res_type(ctx, pos, rty);
+            }
+        }
+    }
+    ctx.syms[tsym].flags &= !flags::LOCKED;
+    ctx.syms[tsym].flags |= flags::ACYCLIC_ANN;
+}
+
+fn check_annotation_res_type(ctx: &mut CompilerContext<'_>, pos: Pos, ty: TypeId) {
+    match ctx.types[ty].tag {
+        TypeTag::Class => {
+            if let Some(tsym) = ctx.types[ty].tsym
+                && (ctx.syms[tsym].flags & flags::ANNOTATION) != 0
+            {
+                check_non_cyclic_elements_internal(ctx, pos, tsym);
+            }
+        }
+        TypeTag::Array => {
+            if let Some(elem) = types::elemtype(ctx, ty) {
+                check_annotation_res_type(ctx, pos, elem);
+            }
+        }
+        _ => {}
+    }
+}
+
+// =========================================================================
+// Deprecation & Unchecked warnings (`Check.checkDeprecated*`, `warnUnchecked`)
+// =========================================================================
+
+/// Warn when a declaration has Javadoc `@deprecated` without `@Deprecated`
+/// (`Check.checkDeprecatedAnnotation`).
+pub(crate) fn check_deprecated_annotation(
+    ctx: &mut CompilerContext<'_>,
+    pos: Pos,
+    sym: SymId,
+    lint: Lint,
+) {
+    if !lint.is_suppressed(LintCategory::DepAnn)
+        && is_deprecatable_via_annotation(ctx, sym)
+        && (ctx.syms[sym].flags & flags::DEPRECATED) != 0
+        && (ctx.syms[sym].flags & flags::DEPRECATED_ANNOTATION) == 0
+    {
+        ctx.log.warning(
+            pos,
+            "compiler.warn.missing.deprecated.annotation",
+            Vec::new(),
+            "deprecated item is not annotated with @Deprecated".to_owned(),
+        );
+    }
+}
+
+/// Check whether a reference to `target` from inside `site_sym` should produce a
+/// deprecation or removal warning (`Check.checkDeprecated`).
+pub(crate) fn check_deprecated(
+    ctx: &mut CompilerContext<'_>,
+    pos: Pos,
+    site_sym: SymId,
+    target: SymId,
+    lint: Lint,
+) {
+    let target_flags = ctx.syms[target].flags;
+    let is_removal = (target_flags & flags::DEPRECATED_REMOVAL) != 0;
+    let is_deprecated = (target_flags & flags::DEPRECATED) != 0;
+    let site_deprecated = (ctx.syms[site_sym].flags & flags::DEPRECATED) != 0;
+    if !(is_removal || (is_deprecated && !site_deprecated)) {
+        return;
+    }
+    if ctx.syms[target].kind == Kind::Pck {
+        return;
+    }
+    let t_outer = outermost_class(ctx, target);
+    let s_outer = outermost_class(ctx, site_sym);
+    if t_outer.is_some() && t_outer == s_outer {
+        return;
+    }
+    warn_deprecated(ctx, pos, target, lint);
+}
+
+/// Emit a deprecation or deprecation-for-removal warning respecting `lint`
+/// (`Check.warnDeprecated`).
+pub(crate) fn warn_deprecated(
+    ctx: &mut CompilerContext<'_>,
+    pos: Pos,
+    sym: SymId,
+    lint: Lint,
+) {
+    let is_removal = (ctx.syms[sym].flags & flags::DEPRECATED_REMOVAL) != 0;
+    let sname = sym_member_display_name(ctx, sym);
+    let loc = sym_location_name(ctx, sym);
+    if is_removal {
+        if !lint.is_suppressed(LintCategory::Removal) {
+            if ctx.syms[sym].kind == Kind::Mdl {
+                ctx.log.report_removal_warning(
+                    pos,
+                    "compiler.warn.has.been.deprecated.for.removal.module",
+                    vec![sname.clone()],
+                    format!("module {sname} has been deprecated and marked for removal"),
+                );
+            } else {
+                ctx.log.report_removal_warning(
+                    pos,
+                    "compiler.warn.has.been.deprecated.for.removal",
+                    vec![sname.clone(), loc.clone()],
+                    format!("{sname} in {loc} has been deprecated and marked for removal"),
+                );
+            }
+        }
+    } else if !lint.is_suppressed(LintCategory::Deprecation) {
+        if ctx.syms[sym].kind == Kind::Mdl {
+            ctx.log.report_deprecation_warning(
+                pos,
+                "compiler.warn.has.been.deprecated.module",
+                vec![sname.clone()],
+                format!("module {sname} has been deprecated"),
+            );
+        } else {
+            ctx.log.report_deprecation_warning(
+                pos,
+                "compiler.warn.has.been.deprecated",
+                vec![sname.clone(), loc.clone()],
+                format!("{sname} in {loc} has been deprecated"),
+            );
+        }
+    }
+}
+
+/// Emit an unchecked warning respecting `lint` (`Check.warnUnchecked`).
+pub(crate) fn warn_unchecked(
+    ctx: &mut CompilerContext<'_>,
+    pos: Pos,
+    lint: Lint,
+    key: &str,
+    args: Vec<String>,
+    message: String,
+) {
+    if !lint.is_suppressed(LintCategory::Unchecked) {
+        ctx.log.report_unchecked_warning(pos, key, args, message);
+    }
+}
+
+/// Inspect a type AST tree for references to deprecated / deprecated-for-removal classes.
+fn check_deprecated_type_tree(
+    ctx: &mut CompilerContext<'_>,
+    tree: TreeId,
+    site_sym: SymId,
+    lint: Lint,
+) {
+    let pos = ctx.trees[tree].pos;
+    match ctx.trees[tree].kind.clone() {
+        TreeKind::Ident { sym: Some(s), .. } => {
+            if ctx.syms[s].kind == Kind::Typ {
+                check_deprecated(ctx, pos, site_sym, s, lint);
+            }
+        }
+        TreeKind::Select {
+            selected,
+            sym: Some(s),
+            ..
+        } => {
+            check_deprecated_type_tree(ctx, selected, site_sym, lint);
+            if ctx.syms[s].kind == Kind::Typ {
+                check_deprecated(ctx, pos, site_sym, s, lint);
+            }
+        }
+        TreeKind::Select { selected, .. } => {
+            check_deprecated_type_tree(ctx, selected, site_sym, lint);
+            if let Some(ty) = ctx.trees[tree].ty
+                && let Some(tsym) = ctx.types[ty].tsym
+            {
+                check_deprecated(ctx, pos, site_sym, tsym, lint);
+            }
+        }
+        TreeKind::Ident { sym: None, .. } => {
+            if let Some(ty) = ctx.trees[tree].ty
+                && let Some(tsym) = ctx.types[ty].tsym
+            {
+                check_deprecated(ctx, pos, site_sym, tsym, lint);
+            }
+        }
+        TreeKind::TypeApply { clazz, arguments } => {
+            check_deprecated_type_tree(ctx, clazz, site_sym, lint);
+            for a in arguments {
+                check_deprecated_type_tree(ctx, a, site_sym, lint);
+            }
+        }
+        TreeKind::TypeArray { elemtype } => {
+            check_deprecated_type_tree(ctx, elemtype, site_sym, lint);
+        }
+        TreeKind::AnnotatedType {
+            underlying_type, ..
+        } => {
+            check_deprecated_type_tree(ctx, underlying_type, site_sym, lint);
+        }
+        TreeKind::Wildcard { inner: Some(i), .. } => {
+            check_deprecated_type_tree(ctx, i, site_sym, lint);
+        }
+        _ => {}
+    }
+}
+
+// =========================================================================
+// Annotation validation (`Check.validateAnnotation*`, `validateRepeatable`)
+// =========================================================================
+
+/// Validate all declaration annotations on `sym` (`Check.validateAnnotations`).
+pub(crate) fn validate_annotations(
+    ctx: &mut CompilerContext<'_>,
+    annotations: &[TreeId],
+    env: EnvId,
+    sym: SymId,
+) {
+    for &ann in annotations {
+        validate_annotation(ctx, ann, env, sym);
+    }
+}
+
+/// Recursively validate nested annotation trees (`Check.validateAnnotationTree`).
+pub(crate) fn validate_annotation_tree(ctx: &mut CompilerContext<'_>, tree: TreeId) {
+    match ctx.trees[tree].kind.clone() {
+        TreeKind::Annotation { args, .. } => {
+            let Some(ty) = ctx.trees[tree].ty else {
+                return;
+            };
+            if !types::is_erroneous(ctx, ty)
+                && ctx.types[ty]
+                    .tsym
+                    .is_some_and(|s| (ctx.syms[s].flags & flags::ANNOTATION) != 0)
+            {
+                for arg in args {
+                    validate_annotation_tree(ctx, arg);
+                }
+                let _ = validate_annotation_members(ctx, tree);
+            }
+        }
+        TreeKind::Assign { rhs, .. } => validate_annotation_tree(ctx, rhs),
+        TreeKind::NewArray {
+            elems: Some(elems), ..
+        } => {
+            for e in elems {
+                validate_annotation_tree(ctx, e);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_receiver_param_sym(ctx: &CompilerContext<'_>, env: EnvId, sym: SymId) -> bool {
+    if ctx.syms[sym].kind != Kind::Var || (ctx.syms[sym].flags & flags::PARAMETER) == 0 {
+        return false;
+    }
+    if ctx.syms[sym].name == ctx.names._this {
+        return true;
+    }
+    if let TreeKind::MethodDecl {
+        recvparam: Some(rp),
+        ..
+    } = ctx.trees[ctx.envs[env].tree].kind
+        && let TreeKind::VarDecl { sym: Some(rs), .. } = ctx.trees[rp].kind
+    {
+        return rs == sym;
+    }
+    false
+}
+
+/// Validate one declaration annotation against its target symbol (`Check.validateAnnotation`).
+fn validate_annotation(
+    ctx: &mut CompilerContext<'_>,
+    ann_tree: TreeId,
+    env: EnvId,
+    sym: SymId,
+) {
+    validate_annotation_tree(ctx, ann_tree);
+
+    let Some(ann_ty) = ctx.trees[ann_tree].ty else {
+        return;
+    };
+    if types::is_erroneous(ctx, ann_ty) {
+        return;
+    }
+    let Some(ann_tsym) = ctx.types[ann_ty].tsym else {
+        return;
+    };
+    ctx.complete(ann_tsym);
+    if (ctx.syms[ann_tsym].flags & flags::ANNOTATION) == 0 {
+        return;
+    }
+
+    let ann_pos = ctx.trees[ann_tree].pos;
+
+    // Receiver parameter annotations: must be applicable as `TYPE_USE`.
+    // Matches `Check.validateAnnotation` + `Attr.checkForDeclarationAnnotations`:
+    // - If not applicable to `PARAMETER` or `TYPE_USE` -> `annotation.type.not.applicable`
+    // - If applicable only as declaration (`PARAMETER`, not `TYPE_USE`) -> `annotation.type.not.applicable.to.type`
+    if is_receiver_param_sym(ctx, env, sym) {
+        if let Some(applicable) = get_applicable_targets(ctx, ann_tsym, sym, ann_pos) {
+            if applicable.is_empty() {
+                ctx.log.error(
+                    ann_pos,
+                    "compiler.err.annotation.type.not.applicable",
+                    Vec::new(),
+                    "annotation interface not applicable to this kind of declaration".to_owned(),
+                );
+            } else if !applicable.contains(&ctx.names.elem_type_use) {
+                let name = type_display_name(ctx, ann_ty);
+                ctx.log.error(
+                    ann_pos,
+                    "compiler.err.annotation.type.not.applicable.to.type",
+                    vec![name.clone()],
+                    format!("annotation @{name} not applicable in this type context"),
+                );
+            }
+        }
+        return;
+    }
+
+    // Record component / generated record member target checks (`Check.java:3154-3302`).
+    let is_record_member = (ctx.syms[sym].flags & flags::RECORD) != 0
+        || encl_class(ctx, sym).is_some_and(|c| (ctx.syms[c].flags & flags::RECORD) != 0);
+    let is_record_component = matches!(
+        ctx.syms[sym].detail,
+        SymKind::Var(ref v) if v.is_record_component
+    );
+    let is_comp_generated_record =
+        is_record_member && (ctx.syms[sym].flags & flags::GENERATED_MEMBER) != 0;
+
+    if is_record_component {
+        let targets = get_target_names(ctx, ann_tsym);
+        let applies = targets.iter().any(|&t| {
+            t == ctx.names.elem_field
+                || t == ctx.names.elem_parameter
+                || t == ctx.names.elem_method
+                || t == ctx.names.elem_type_use
+                || t == ctx.names.elem_record_component
+        });
+        if !applies {
+            ctx.log.error(
+                ann_pos,
+                "compiler.err.annotation.type.not.applicable",
+                Vec::new(),
+                "annotation interface not applicable to this kind of declaration".to_owned(),
+            );
+        }
+        return;
+    }
+
+    if !is_comp_generated_record
+        && let Some(applicable) = get_applicable_targets(ctx, ann_tsym, sym, ann_pos)
+        && applicable.is_empty()
+    {
+        ctx.log.error(
+            ann_pos,
+            "compiler.err.annotation.type.not.applicable",
+            Vec::new(),
+            "annotation interface not applicable to this kind of declaration".to_owned(),
+        );
+    }
+
+    // `@FunctionalInterface` validation (`Check.java:3304-3310`).
+    if Some(ann_tsym) == ctx.types[ctx.symtab.functional_interface_type].tsym {
+        if ctx.syms[sym].kind != Kind::Typ {
+            ctx.log.error(
+                ann_pos,
+                "compiler.err.bad.functional.intf.anno",
+                Vec::new(),
+                "Unexpected @FunctionalInterface annotation".to_owned(),
+            );
+        } else if (ctx.syms[sym].flags & flags::INTERFACE) == 0
+            || (ctx.syms[sym].flags & flags::ANNOTATION) != 0
+        {
+            let name = sym_display_name(ctx, sym);
+            ctx.log.error(
+                ann_pos,
+                "compiler.err.bad.functional.intf.anno.1",
+                vec![format!("(compiler.misc.not.a.functional.intf: {name})")],
+                format!("Unexpected @FunctionalInterface annotation: {name} is not a functional interface"),
+            );
+        }
+    }
+}
+
+/// Validate a type-use or type-parameter annotation (`Check.validateTypeAnnotation`).
+pub(crate) fn validate_type_annotation(
+    ctx: &mut CompilerContext<'_>,
+    ann_tree: TreeId,
+    sym: Option<SymId>,
+    is_type_param: bool,
+) {
+    validate_annotation_tree(ctx, ann_tree);
+
+    let Some(ann_ty) = ctx.trees[ann_tree].ty else {
+        return;
+    };
+    if types::is_erroneous(ctx, ann_ty) {
+        return;
+    }
+    let Some(ann_tsym) = ctx.types[ann_ty].tsym else {
+        return;
+    };
+    ctx.complete(ann_tsym);
+    if (ctx.syms[ann_tsym].flags & flags::ANNOTATION) == 0 {
+        return;
+    }
+
+    let ann_pos = ctx.trees[ann_tree].pos;
+    if let Some(s) = sym {
+        let _ = get_applicable_targets(ctx, ann_tsym, s, ann_pos);
+    }
+
+    if !is_type_annotation_sym(ctx, ann_tsym, is_type_param) {
+        let name = type_display_name(ctx, ann_ty);
+        ctx.log.error(
+            ann_pos,
+            "compiler.err.annotation.type.not.applicable.to.type",
+            vec![name.clone()],
+            format!("annotation @{name} not applicable in this type context"),
+        );
+    }
+}
+
+/// Validate duplicate member values, missing non-default elements, and `@Target` duplicates
+/// on a single `JCAnnotation` (`Check.validateAnnotation(JCAnnotation)` lines 3699-3765).
+fn validate_annotation_members(ctx: &mut CompilerContext<'_>, ann_tree: TreeId) -> bool {
+    let (ann_pos, args) = match &ctx.trees[ann_tree].kind {
+        TreeKind::Annotation { args, .. } => (ctx.trees[ann_tree].pos, args.clone()),
+        _ => return true,
+    };
+    let Some(ann_ty) = ctx.trees[ann_tree].ty else {
+        return true;
+    };
+    if types::is_erroneous(ctx, ann_ty) {
+        return true;
+    }
+    let Some(ann_tsym) = ctx.types[ann_ty].tsym else {
+        return true;
+    };
+    ctx.complete(ann_tsym);
+
+    // Collect annotation elements in declaration order.
+    let scope = match &ctx.syms[ann_tsym].detail {
+        SymKind::Class(c) => c.members_field,
+        _ => None,
+    };
+    let mut elements_ordered: Vec<SymId> = Vec::new();
+    let mut remaining: HashSet<SymId> = HashSet::new();
+    if let Some(sc) = scope {
+        for s in ctx.scopes.local_symbols(sc) {
+            if ctx.syms[s].kind == Kind::Mth
+                && (ctx.syms[s].flags & flags::SYNTHETIC) == 0
+                && types::param_types(ctx, ctx.syms[s].ty).is_empty()
+            {
+                elements_ordered.push(s);
+                remaining.insert(s);
+            }
+        }
+    }
+
+    let mut is_valid = true;
+    let ann_disp = type_display_name(ctx, ann_ty);
+
+    for arg in &args {
+        let TreeKind::Assign { lhs, .. } = ctx.trees[*arg].kind else {
+            continue;
+        };
+        let Some(msym) = tree_info::symbol(&ctx.trees, lhs) else {
+            continue;
+        };
+        if types::is_erroneous(ctx, ctx.syms[msym].ty) {
+            continue;
+        }
+        if !remaining.remove(&msym) {
+            is_valid = false;
+            let mname = ctx.names.as_str(ctx.syms[msym].name).to_owned();
+            ctx.log.error(
+                ctx.trees[lhs].pos,
+                "compiler.err.duplicate.annotation.member.value",
+                vec![mname.clone(), ann_disp.clone()],
+                format!("duplicate element '{mname}' in annotation @{ann_disp}"),
+            );
+        }
+    }
+
+    // Collect missing non-default elements in declaration order.
+    let mut missing: Vec<String> = Vec::new();
+    for m in elements_ordered {
+        if !remaining.contains(&m) || types::is_erroneous(ctx, ctx.syms[m].ty) {
+            continue;
+        }
+        let has_default = matches!(
+            ctx.syms[m].detail,
+            SymKind::Method(ref md) if md.default_value.is_some()
+        );
+        if !has_default {
+            missing.push(ctx.names.as_str(ctx.syms[m].name).to_owned());
+        }
+    }
+
+    if !missing.is_empty() {
+        is_valid = false;
+        let missing_joined = missing.join(",");
+        let key = if missing.len() > 1 {
+            "compiler.err.annotation.missing.default.value.1"
+        } else {
+            "compiler.err.annotation.missing.default.value"
+        };
+        ctx.log.error(
+            ann_pos,
+            key,
+            vec![ann_disp.clone(), missing_joined.clone()],
+            format!("annotation @{ann_disp} is missing default values for elements {missing_joined}"),
+        );
+    }
+
+    // Special case: `@Target({...})` must not have repeated `ElementType` values.
+    if Some(ann_tsym) == ctx.types[ctx.symtab.target_type].tsym
+        && let Some(&first_arg) = args.first()
+        && let TreeKind::Assign { lhs, rhs } = ctx.trees[first_arg].kind
+        && let Some(msym) = tree_info::symbol(&ctx.trees, lhs)
+        && ctx.syms[msym].name == ctx.names.value
+        && let TreeKind::NewArray {
+            elems: Some(ref elems),
+            ..
+        } = ctx.trees[rhs].kind
+    {
+        let elems_clone = elems.clone();
+        let mut seen_targets: HashSet<SymId> = HashSet::new();
+        for elem in elems_clone {
+            if let Some(esym) = tree_info::symbol(&ctx.trees, elem)
+                && !seen_targets.insert(esym)
+            {
+                is_valid = false;
+                ctx.log.error(
+                    ctx.trees[elem].pos,
+                    "compiler.err.repeated.annotation.target",
+                    Vec::new(),
+                    "repeated annotation target".to_owned(),
+                );
+            }
+        }
+    }
+
+    is_valid
+}
+
+/// Check whether a synthesized `@Container(value = { ... })` annotation would pass
+/// `validateAnnotationDeferErrors` (i.e. all elements other than `value` have defaults).
+pub(crate) fn validate_container_annotation_defer(
+    ctx: &mut CompilerContext<'_>,
+    container_sym: SymId,
+) -> bool {
+    ctx.complete(container_sym);
+    let scope = match &ctx.syms[container_sym].detail {
+        SymKind::Class(c) => c.members_field,
+        _ => return true,
+    };
+    let Some(sc) = scope else {
+        return true;
+    };
+    for s in ctx.scopes.local_symbols(sc) {
+        if ctx.syms[s].kind == Kind::Mth
+            && ctx.syms[s].name != ctx.names.value
+            && (ctx.syms[s].flags & flags::SYNTHETIC) == 0
+            && types::param_types(ctx, ctx.syms[s].ty).is_empty()
+            && !types::is_erroneous(ctx, ctx.syms[s].ty)
+        {
+            let has_default = matches!(
+                ctx.syms[s].detail,
+                SymKind::Method(ref md) if md.default_value.is_some()
+            );
+            if !has_default {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Validate `@Repeatable(Container.class)` on an annotation interface declaration
+/// (`Check.validateRepeatable`, lines 3335-3508).
+pub(crate) fn validate_repeatable(
+    ctx: &mut CompilerContext<'_>,
+    contained_sym: SymId,
+    repeatable: &Compound,
+    pos: Pos,
+) {
+    let container_ty = match repeatable.values.first() {
+        Some((msym, Attribute::Class { class_type, .. }))
+            if ctx.syms[*msym].name == ctx.names.value =>
+        {
+            *class_type
+        }
+        _ => return,
+    };
+    if types::is_erroneous(ctx, container_ty) {
+        return;
+    }
+    let Some(container_sym) = ctx.types[container_ty].tsym else {
+        return;
+    };
+    ctx.complete(container_sym);
+    ctx.complete(contained_sym);
+
+    validate_repeatable_value(ctx, container_sym, contained_sym, pos);
+    validate_repeatable_retention(ctx, container_sym, contained_sym, pos);
+    validate_repeatable_documented(ctx, container_sym, contained_sym, pos);
+    validate_repeatable_inherited(ctx, container_sym, contained_sym, pos);
+    validate_repeatable_target(ctx, container_sym, contained_sym, pos);
+    validate_repeatable_default(ctx, container_sym, pos);
+}
+
+fn validate_repeatable_value(
+    ctx: &mut CompilerContext<'_>,
+    container: SymId,
+    contained: SymId,
+    pos: Pos,
+) {
+    let container_name = sym_display_name(ctx, container);
+    let scope = match &ctx.syms[container].detail {
+        SymKind::Class(c) => c.members_field,
+        _ => None,
+    };
+    let val_sym = scope.and_then(|sc| {
+        ctx.scopes
+            .get_symbols_by_name(sc, ctx.names.value)
+            .into_iter()
+            .find(|&s| ctx.syms[s].kind == Kind::Mth)
+    });
+    if let Some(m) = val_sym {
+        let ret = types::return_type(ctx, ctx.syms[m].ty);
+        let contained_ty = ctx.syms[contained].ty;
+        let expected = types::make_array_type(ctx, contained_ty);
+        let ok = ctx.types[ret].tag == TypeTag::Array
+            && types::elemtype(ctx, ret).is_some_and(|e| types::is_same_type(ctx, e, contained_ty));
+        if !ok {
+            let ret_s = type_display_name(ctx, ret);
+            let exp_s = type_display_name(ctx, expected);
+            ctx.log.error(
+                pos,
+                "compiler.err.invalid.repeatable.annotation.value.return",
+                vec![container_name.clone(), ret_s.clone(), exp_s.clone()],
+                format!(
+                    "containing annotation interface ({container_name}) must declare an element named 'value' of type {exp_s}, found {ret_s}"
+                ),
+            );
+        }
+    } else {
+        ctx.log.error(
+            pos,
+            "compiler.err.invalid.repeatable.annotation.no.value",
+            vec![container_name.clone()],
+            format!("{container_name} is not a valid Repeatable: no value element declared"),
+        );
+    }
+}
+
+fn get_retention_policy(ctx: &CompilerContext<'_>, sym: SymId) -> RetentionPolicy {
+    if let SymKind::Class(c) = &ctx.syms[sym].detail
+        && let Some(ref meta) = c.annotation_type_metadata
+        && let Some(ret) = meta.retention
+    {
+        return ret;
+    }
+    RetentionPolicy::Class
+}
+
+fn retention_name(r: RetentionPolicy) -> &'static str {
+    match r {
+        RetentionPolicy::Source => "SOURCE",
+        RetentionPolicy::Class => "CLASS",
+        RetentionPolicy::Runtime => "RUNTIME",
+    }
+}
+
+fn validate_repeatable_retention(
+    ctx: &mut CompilerContext<'_>,
+    container: SymId,
+    contained: SymId,
+    pos: Pos,
+) {
+    let c_ret = get_retention_policy(ctx, container);
+    let e_ret = get_retention_policy(ctx, contained);
+    let bad = match e_ret {
+        RetentionPolicy::Runtime => c_ret != RetentionPolicy::Runtime,
+        RetentionPolicy::Class => c_ret == RetentionPolicy::Source,
+        RetentionPolicy::Source => false,
+    };
+    if bad {
+        let cname = sym_display_name(ctx, container);
+        let ename = sym_display_name(ctx, contained);
+        ctx.log.error(
+            pos,
+            "compiler.err.invalid.repeatable.annotation.retention",
+            vec![
+                cname.clone(),
+                retention_name(c_ret).to_owned(),
+                ename.clone(),
+                retention_name(e_ret).to_owned(),
+            ],
+            format!(
+                "retention of containing annotation interface ({cname}) is shorter than the retention of repeatable annotation interface ({ename})"
+            ),
+        );
+    }
+}
+
+fn has_meta_annotation(ctx: &CompilerContext<'_>, sym: SymId, meta_ty: TypeId) -> bool {
+    let Some(meta_tsym) = ctx.types[meta_ty].tsym else {
+        return false;
+    };
+    ctx.syms[sym]
+        .metadata
+        .attributes
+        .iter()
+        .any(|c| ctx.types[c.ty].tsym == Some(meta_tsym))
+}
+
+fn validate_repeatable_documented(
+    ctx: &mut CompilerContext<'_>,
+    container: SymId,
+    contained: SymId,
+    pos: Pos,
+) {
+    if has_meta_annotation(ctx, contained, ctx.symtab.documented_type)
+        && !has_meta_annotation(ctx, container, ctx.symtab.documented_type)
+    {
+        let cname = sym_display_name(ctx, container);
+        let ename = sym_display_name(ctx, contained);
+        ctx.log.error(
+            pos,
+            "compiler.err.invalid.repeatable.annotation.not.documented",
+            vec![cname.clone(), ename.clone()],
+            format!(
+                "repeatable annotation interface ({ename}) is @Documented while containing annotation interface ({cname}) is not"
+            ),
+        );
+    }
+}
+
+fn validate_repeatable_inherited(
+    ctx: &mut CompilerContext<'_>,
+    container: SymId,
+    contained: SymId,
+    pos: Pos,
+) {
+    if has_meta_annotation(ctx, contained, ctx.symtab.inherited_type)
+        && !has_meta_annotation(ctx, container, ctx.symtab.inherited_type)
+    {
+        let cname = sym_display_name(ctx, container);
+        let ename = sym_display_name(ctx, contained);
+        ctx.log.error(
+            pos,
+            "compiler.err.invalid.repeatable.annotation.not.inherited",
+            vec![cname.clone(), ename.clone()],
+            format!(
+                "repeatable annotation interface ({ename}) is @Inherited while containing annotation interface ({cname}) is not"
+            ),
+        );
+    }
+}
+
+fn validate_repeatable_target(
+    ctx: &mut CompilerContext<'_>,
+    container: SymId,
+    contained: SymId,
+    pos: Pos,
+) {
+    let container_targets: HashSet<NameId> = get_target_names(ctx, container).into_iter().collect();
+    let contained_targets: HashSet<NameId> = get_target_names(ctx, contained).into_iter().collect();
+
+    if !is_target_subset_of(ctx, &container_targets, &contained_targets) {
+        let cname = sym_display_name(ctx, container);
+        let ename = sym_display_name(ctx, contained);
+        ctx.log.error(
+            pos,
+            "compiler.err.invalid.repeatable.annotation.incompatible.target",
+            vec![cname.clone(), ename.clone()],
+            format!(
+                "target of containing annotation interface ({cname}) is not a subset of target of repeatable annotation interface ({ename})"
+            ),
+        );
+    }
+}
+
+fn is_target_subset_of(
+    ctx: &CompilerContext<'_>,
+    s: &HashSet<NameId>,
+    t: &HashSet<NameId>,
+) -> bool {
+    for &n2 in s {
+        let mut ok = false;
+        for &n1 in t {
+            if n1 == n2
+                || (n1 == ctx.names.elem_type && n2 == ctx.names.elem_annotation_type)
+                || (n1 == ctx.names.elem_type_use
+                    && (n2 == ctx.names.elem_type
+                        || n2 == ctx.names.elem_annotation_type
+                        || n2 == ctx.names.elem_type_parameter))
+            {
+                ok = true;
+                break;
+            }
+        }
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_repeatable_default(
+    ctx: &mut CompilerContext<'_>,
+    container: SymId,
+    pos: Pos,
+) {
+    let scope = match &ctx.syms[container].detail {
+        SymKind::Class(c) => c.members_field,
+        _ => return,
+    };
+    let Some(sc) = scope else {
+        return;
+    };
+    let cname = sym_display_name(ctx, container);
+    let syms = ctx.scopes.local_symbols(sc);
+    for elm in syms {
+        if ctx.syms[elm].kind == Kind::Mth
+            && ctx.syms[elm].name != ctx.names.value
+            && matches!(ctx.syms[elm].detail, SymKind::Method(ref md) if md.default_value.is_none())
+        {
+            let ename = method_display_name(ctx, elm);
+            ctx.log.error(
+                pos,
+                "compiler.err.invalid.repeatable.annotation.elem.nondefault",
+                vec![cname.clone(), ename.clone()],
+                format!(
+                    "containing annotation interface ({cname}) does not have a default value for element {ename}"
+                ),
+            );
+        }
+    }
+}
+
+/// Extract explicit `@Target` element names, or `None` if `@Target` is absent on `ann_sym`.
+fn get_explicit_target_names(ctx: &CompilerContext<'_>, ann_sym: SymId) -> Option<Vec<NameId>> {
+    let target_tsym = ctx.types[ctx.symtab.target_type].tsym?;
+    let compound = ctx.syms[ann_sym]
+        .metadata
+        .attributes
+        .iter()
+        .find(|c| ctx.types[c.ty].tsym == Some(target_tsym))?;
+    let mut out = Vec::new();
+    for &(msym, ref val) in &compound.values {
+        if ctx.syms[msym].name == ctx.names.value {
+            collect_enum_names(ctx, val, &mut out);
+        }
+    }
+    Some(out)
+}
+
+fn collect_enum_names(ctx: &CompilerContext<'_>, val: &Attribute, out: &mut Vec<NameId>) {
+    match val {
+        Attribute::Enum { value, .. } => out.push(ctx.syms[*value].name),
+        Attribute::Array { values, .. } => {
+            for item in values {
+                collect_enum_names(ctx, item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn default_target_names(ctx: &CompilerContext<'_>) -> Vec<NameId> {
+    vec![
+        ctx.names.elem_package,
+        ctx.names.elem_type,
+        ctx.names.elem_field,
+        ctx.names.elem_method,
+        ctx.names.elem_constructor,
+        ctx.names.elem_annotation_type,
+        ctx.names.elem_local_variable,
+        ctx.names.elem_parameter,
+        ctx.names.elem_record_component,
+        ctx.names.elem_module,
+    ]
+}
+
+fn get_target_names(ctx: &CompilerContext<'_>, ann_sym: SymId) -> Vec<NameId> {
+    get_explicit_target_names(ctx, ann_sym).unwrap_or_else(|| default_target_names(ctx))
+}
+
+/// Return whether `ann_sym` is applicable as a type annotation (`Check.isTypeAnnotation`).
+pub(crate) fn is_type_annotation_sym(
+    ctx: &mut CompilerContext<'_>,
+    ann_sym: SymId,
+    is_type_param: bool,
+) -> bool {
+    ctx.complete(ann_sym);
+    match get_explicit_target_names(ctx, ann_sym) {
+        None => is_type_param,
+        Some(targets) => targets.iter().any(|&t| {
+            t == ctx.names.elem_type_use || (is_type_param && t == ctx.names.elem_type_parameter)
+        }),
+    }
+}
+
+/// Return whether `ann_sym` is applicable to declaration symbol `sym` (`Check.annotationApplicable`).
+pub(crate) fn is_annotation_applicable_to_sym(
+    ctx: &mut CompilerContext<'_>,
+    ann_sym: SymId,
+    sym: SymId,
+) -> bool {
+    ctx.complete(ann_sym);
+    match get_applicable_targets(ctx, ann_sym, sym, crate::util::NOPOS) {
+        None => true,
+        Some(set) => !set.is_empty(),
+    }
+}
+
+/// Compute the subset of `ann_sym`'s `@Target` values applicable to `sym`
+/// (`Check.getApplicableTargets`, lines 3576-3651).
+fn get_applicable_targets(
+    ctx: &mut CompilerContext<'_>,
+    ann_sym: SymId,
+    sym: SymId,
+    _pos: Pos,
+) -> Option<HashSet<NameId>> {
+    let targets = get_target_names(ctx, ann_sym);
+    let mut applicable = HashSet::new();
+    let skind = ctx.syms[sym].kind;
+    let sflags = ctx.syms[sym].flags;
+    let sty = ctx.syms[sym].ty;
+    let sowner_kind = ctx.syms[sym]
+        .owner
+        .map_or(Kind::Nil, |o| ctx.syms[o].kind);
+    let is_ctor = skind == Kind::Mth && ctx.syms[sym].name == ctx.names.init;
+    let is_record_comp = matches!(
+        ctx.syms[sym].detail,
+        SymKind::Var(ref v) if v.is_record_component
+    );
+
+    for target in targets {
+        if target == ctx.names.elem_type {
+            if skind == Kind::Typ {
+                applicable.insert(target);
+            }
+        } else if target == ctx.names.elem_field {
+            if skind == Kind::Var && sowner_kind != Kind::Mth {
+                applicable.insert(target);
+            }
+        } else if target == ctx.names.elem_record_component {
+            if is_record_comp {
+                applicable.insert(target);
+            }
+        } else if target == ctx.names.elem_method {
+            if skind == Kind::Mth && !is_ctor {
+                applicable.insert(target);
+            }
+        } else if target == ctx.names.elem_parameter {
+            if skind == Kind::Var && sowner_kind == Kind::Mth && (sflags & flags::PARAMETER) != 0 {
+                applicable.insert(target);
+            }
+        } else if target == ctx.names.elem_constructor {
+            if is_ctor {
+                applicable.insert(target);
+            }
+        } else if target == ctx.names.elem_local_variable {
+            if skind == Kind::Var && sowner_kind == Kind::Mth && (sflags & flags::PARAMETER) == 0 {
+                applicable.insert(target);
+            }
+        } else if target == ctx.names.elem_annotation_type {
+            if skind == Kind::Typ && (sflags & flags::ANNOTATION) != 0 {
+                applicable.insert(target);
+            }
+        } else if target == ctx.names.elem_package {
+            if skind == Kind::Pck {
+                applicable.insert(target);
+            }
+        } else if target == ctx.names.elem_type_use {
+            if skind == Kind::Var && sowner_kind == Kind::Mth && ctx.types[sty].tag == TypeTag::None
+            {
+                continue;
+            }
+            if skind == Kind::Typ
+                || skind == Kind::Var
+                || (skind == Kind::Mth
+                    && !is_ctor
+                    && ctx.types[types::return_type(ctx, sty)].tag != TypeTag::Void)
+                || is_ctor
+            {
+                applicable.insert(target);
+            }
+        } else if target == ctx.names.elem_type_parameter {
+            if skind == Kind::Typ && ctx.types[sty].tag == TypeTag::TypeVar {
+                applicable.insert(target);
+            }
+        } else if target == ctx.names.elem_module && skind == Kind::Mdl {
+            applicable.insert(target);
+        }
+    }
+
+    Some(applicable)
+}
+
+// =========================================================================
+// Type annotation AST walker for a class body
+// =========================================================================
+
+fn validate_class_type_annotations(
+    ctx: &mut CompilerContext<'_>,
+    cdef: TreeId,
+    cenv: EnvId,
+) {
+    let (typarams, extending, implementing, defs) = match &ctx.trees[cdef].kind {
+        TreeKind::ClassDecl {
+            typarams,
+            extending,
+            implementing,
+            defs,
+            ..
+        } => (
+            typarams.clone(),
+            *extending,
+            implementing.clone(),
+            defs.clone(),
+        ),
+        _ => return,
+    };
+
+    for tp in typarams {
+        scan_type_annotations(ctx, tp, cenv, false);
+    }
+    if let Some(ext) = extending {
+        scan_type_annotations(ctx, ext, cenv, false);
+    }
+    for itf in implementing {
+        scan_type_annotations(ctx, itf, cenv, false);
+    }
+    for def in defs {
+        // Do not descend into named nested classes (each gets its own `check_class`).
+        if matches!(ctx.trees[def].kind, TreeKind::ClassDecl { .. }) {
+            continue;
+        }
+        scan_type_annotations(ctx, def, cenv, false);
+    }
+}
+
+fn scan_type_annotations(
+    ctx: &mut CompilerContext<'_>,
+    tree: TreeId,
+    env: EnvId,
+    inside_body: bool,
+) {
+    match ctx.trees[tree].kind.clone() {
+        TreeKind::AnnotatedType {
+            annotations,
+            underlying_type,
+        } => {
+            annotate::enter_type_annotations(ctx, &annotations, env, None, false);
+            scan_type_annotations(ctx, underlying_type, env, inside_body);
+        }
+        TreeKind::TypeParameter {
+            annotations,
+            bounds,
+            ..
+        } => {
+            if !annotations.is_empty() {
+                annotate::enter_type_annotations(ctx, &annotations, env, None, true);
+            }
+            for b in bounds {
+                scan_type_annotations(ctx, b, env, inside_body);
+            }
+        }
+        TreeKind::TypeArray { elemtype } => {
+            scan_type_annotations(ctx, elemtype, env, inside_body);
+        }
+        TreeKind::TypeApply { clazz, arguments } => {
+            scan_type_annotations(ctx, clazz, env, inside_body);
+            for a in arguments {
+                scan_type_annotations(ctx, a, env, inside_body);
+            }
+        }
+        TreeKind::Wildcard { inner: Some(i), .. } => {
+            scan_type_annotations(ctx, i, env, inside_body);
+        }
+        TreeKind::TypeIntersection { bounds } => {
+            for b in bounds {
+                scan_type_annotations(ctx, b, env, inside_body);
+            }
+        }
+        TreeKind::TypeUnion { alternatives } => {
+            for a in alternatives {
+                scan_type_annotations(ctx, a, env, inside_body);
+            }
+        }
+        TreeKind::VarDecl {
+            mods,
+            vartype,
+            init,
+            sym,
+            ..
+        } => {
+            // For local variables inside bodies (not fields/params already processed by MemberEnter),
+            // validate their declaration annotations if any.
+            if inside_body
+                && let TreeKind::Modifiers {
+                    ref annotations, ..
+                } = ctx.trees[mods].kind
+                && !annotations.is_empty()
+                && let Some(vsym) = sym
+            {
+                let anns = annotations.clone();
+                annotate::enter_annotations(ctx, &anns, env, vsym);
+            }
+            if let Some(vt) = vartype {
+                scan_type_annotations(ctx, vt, env, inside_body);
+            }
+            if let Some(init_e) = init {
+                scan_type_annotations(ctx, init_e, env, true);
+            }
+        }
+        TreeKind::MethodDecl {
+            typarams,
+            restype,
+            recvparam,
+            params,
+            thrown,
+            body,
+            ..
+        } => {
+            for tp in typarams {
+                scan_type_annotations(ctx, tp, env, false);
+            }
+            if let Some(rt) = restype {
+                scan_type_annotations(ctx, rt, env, false);
+            }
+            if let Some(rp) = recvparam {
+                scan_type_annotations(ctx, rp, env, false);
+            }
+            for p in params {
+                scan_type_annotations(ctx, p, env, false);
+            }
+            for th in thrown {
+                scan_type_annotations(ctx, th, env, false);
+            }
+            if let Some(b) = body {
+                scan_type_annotations(ctx, b, env, true);
+            }
+        }
+        TreeKind::Block { stats, .. } => {
+            for st in stats {
+                scan_type_annotations(ctx, st, env, true);
+            }
+        }
+        TreeKind::NewArray {
+            elemtype,
+            dims,
+            annotations,
+            dim_annotations,
+            elems,
+        } => {
+            if !annotations.is_empty() {
+                annotate::enter_type_annotations(ctx, &annotations, env, None, false);
+            }
+            for da in dim_annotations {
+                if !da.is_empty() {
+                    annotate::enter_type_annotations(ctx, &da, env, None, false);
+                }
+            }
+            if let Some(et) = elemtype {
+                scan_type_annotations(ctx, et, env, inside_body);
+            }
+            for d in dims {
+                scan_type_annotations(ctx, d, env, inside_body);
+            }
+            if let Some(el) = elems {
+                for e in el {
+                    scan_type_annotations(ctx, e, env, inside_body);
+                }
+            }
+        }
+        TreeKind::NewClass {
+            encl,
+            typeargs,
+            clazz,
+            args,
+            ..
+        } => {
+            if let Some(e) = encl {
+                scan_type_annotations(ctx, e, env, inside_body);
+            }
+            for ta in typeargs {
+                scan_type_annotations(ctx, ta, env, inside_body);
+            }
+            scan_type_annotations(ctx, clazz, env, inside_body);
+            for a in args {
+                scan_type_annotations(ctx, a, env, inside_body);
+            }
+        }
+        TreeKind::TypeCast { clazz, expr } => {
+            scan_type_annotations(ctx, clazz, env, inside_body);
+            scan_type_annotations(ctx, expr, env, inside_body);
+        }
+        TreeKind::InstanceOf { expr, pattern } => {
+            scan_type_annotations(ctx, expr, env, inside_body);
+            scan_type_annotations(ctx, pattern, env, inside_body);
+        }
+        TreeKind::Exec { expr } | TreeKind::Throw { expr } | TreeKind::Parens { expr } => {
+            scan_type_annotations(ctx, expr, env, inside_body);
+        }
+        TreeKind::Return { expr: Some(e) } => {
+            scan_type_annotations(ctx, e, env, inside_body);
+        }
+        TreeKind::If {
+            cond,
+            thenpart,
+            elsepart,
+        } => {
+            scan_type_annotations(ctx, cond, env, inside_body);
+            scan_type_annotations(ctx, thenpart, env, inside_body);
+            if let Some(el) = elsepart {
+                scan_type_annotations(ctx, el, env, inside_body);
+            }
+        }
+        TreeKind::WhileLoop { cond, body } | TreeKind::DoWhileLoop { body, cond } => {
+            scan_type_annotations(ctx, cond, env, inside_body);
+            scan_type_annotations(ctx, body, env, inside_body);
+        }
+        TreeKind::ForLoop {
+            init,
+            cond,
+            step,
+            body,
+        } => {
+            for s in init {
+                scan_type_annotations(ctx, s, env, inside_body);
+            }
+            if let Some(c) = cond {
+                scan_type_annotations(ctx, c, env, inside_body);
+            }
+            for s in step {
+                scan_type_annotations(ctx, s, env, inside_body);
+            }
+            scan_type_annotations(ctx, body, env, inside_body);
+        }
+        TreeKind::EnhancedForLoop { var, expr, body } => {
+            scan_type_annotations(ctx, var, env, inside_body);
+            scan_type_annotations(ctx, expr, env, inside_body);
+            scan_type_annotations(ctx, body, env, inside_body);
+        }
+        TreeKind::Try {
+            resources,
+            body,
+            catchers,
+            finalizer,
+            ..
+        } => {
+            for r in resources {
+                scan_type_annotations(ctx, r, env, inside_body);
+            }
+            scan_type_annotations(ctx, body, env, inside_body);
+            for c in catchers {
+                scan_type_annotations(ctx, c, env, inside_body);
+            }
+            if let Some(f) = finalizer {
+                scan_type_annotations(ctx, f, env, inside_body);
+            }
+        }
+        TreeKind::Catch { param, body } => {
+            scan_type_annotations(ctx, param, env, inside_body);
+            scan_type_annotations(ctx, body, env, inside_body);
+        }
+        TreeKind::Apply {
+            typeargs,
+            meth,
+            args,
+            ..
+        } => {
+            for ta in typeargs {
+                scan_type_annotations(ctx, ta, env, inside_body);
+            }
+            scan_type_annotations(ctx, meth, env, inside_body);
+            for a in args {
+                scan_type_annotations(ctx, a, env, inside_body);
+            }
+        }
+        TreeKind::Assign { lhs, rhs } | TreeKind::AssignOp { lhs, rhs, .. } => {
+            scan_type_annotations(ctx, lhs, env, inside_body);
+            scan_type_annotations(ctx, rhs, env, inside_body);
+        }
+        TreeKind::Binary { lhs, rhs, .. } => {
+            scan_type_annotations(ctx, lhs, env, inside_body);
+            scan_type_annotations(ctx, rhs, env, inside_body);
+        }
+        TreeKind::Unary { arg, .. } => {
+            scan_type_annotations(ctx, arg, env, inside_body);
+        }
+        TreeKind::Conditional {
+            cond,
+            truepart,
+            falsepart,
+            ..
+        } => {
+            scan_type_annotations(ctx, cond, env, inside_body);
+            scan_type_annotations(ctx, truepart, env, inside_body);
+            scan_type_annotations(ctx, falsepart, env, inside_body);
+        }
+        TreeKind::Lambda { params, body, .. } => {
+            for p in params {
+                scan_type_annotations(ctx, p, env, inside_body);
+            }
+            scan_type_annotations(ctx, body, env, inside_body);
+        }
+        TreeKind::MemberReference {
+            expr,
+            typeargs,
+            ..
+        } => {
+            scan_type_annotations(ctx, expr, env, inside_body);
+            if let Some(tas) = typeargs {
+                for ta in tas {
+                    scan_type_annotations(ctx, ta, env, inside_body);
+                }
+            }
+        }
+        TreeKind::Select { selected, .. } => {
+            scan_type_annotations(ctx, selected, env, inside_body);
+        }
+        TreeKind::Indexed { indexed, index } => {
+            scan_type_annotations(ctx, indexed, env, inside_body);
+            scan_type_annotations(ctx, index, env, inside_body);
+        }
+        _ => {}
     }
 }
 

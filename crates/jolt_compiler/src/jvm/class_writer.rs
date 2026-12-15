@@ -200,12 +200,14 @@ impl ClassWriter {
             self.put_u2(idx);
         }
 
-        // Collect members from scope in declaration order
+        // Collect members from scope: fields/methods in declaration order,
+        // inner classes entered in reverse declaration order (matching javac Scope.getSymbols).
         let mut fields = Vec::new();
         let mut methods = Vec::new();
         if let SymKind::Class(ref cdata) = ctx.syms[csym].detail {
             if let Some(scope) = cdata.members_field {
-                for msym in ctx.scopes.local_symbols(scope) {
+                let syms = ctx.scopes.local_symbols(scope);
+                for &msym in &syms {
                     match ctx.syms[msym].kind {
                         Kind::Var => fields.push(msym),
                         Kind::Mth => {
@@ -213,10 +215,12 @@ impl ClassWriter {
                                 methods.push(msym);
                             }
                         }
-                        Kind::Typ => {
-                            self.pool.enter_inner(ctx, msym);
-                        }
                         _ => {}
+                    }
+                }
+                for &msym in syms.iter().rev() {
+                    if ctx.syms[msym].kind == Kind::Typ {
+                        self.pool.enter_inner(ctx, msym);
                     }
                 }
             }
@@ -445,7 +449,7 @@ impl ClassWriter {
             .iter()
             .map(|lv| lv.alive_ranges.len())
             .sum();
-        if lvt_count > 0 {
+        if code.var_debug_info && lvt_count > 0 {
             let mut n_generic = 0usize;
             let alen = self.write_attr(ctx, ctx.names.local_variable_table);
             self.put_u2(lvt_count as u16);
@@ -1327,7 +1331,7 @@ fn list_nested(ctx: &CompilerContext<'_>, sym: SymId, seen: &mut IndexSet<SymId>
     }
     if let SymKind::Class(ref cdata) = ctx.syms[sym].detail {
         if let Some(scope) = cdata.members_field {
-            for m in ctx.scopes.local_symbols(scope) {
+            for m in ctx.scopes.local_symbols(scope).into_iter().rev() {
                 list_nested(ctx, m, seen);
             }
         }

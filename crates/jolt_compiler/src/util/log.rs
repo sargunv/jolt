@@ -30,11 +30,160 @@ impl SourceFile {
     }
 }
 
+/// Deferred diagnostic aggregation kind (`MandatoryWarningHandler.DeferredDiagnosticKind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeferredDiagnosticKind {
+    InFile,
+    AdditionalInFile,
+    InFiles,
+    AdditionalInFiles,
+}
+
+impl DeferredDiagnosticKind {
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::InFile => ".filename",
+            Self::AdditionalInFile => ".filename.additional",
+            Self::InFiles => ".plural",
+            Self::AdditionalInFiles => ".plural.additional",
+        }
+    }
+}
+
+/// Rust port of OpenJDK javac `util/MandatoryWarningHandler.java`.
+#[derive(Debug)]
+struct MandatoryWarningHandler {
+    prefix: &'static str,
+    verbose: bool,
+    sources_with_reported: HashSet<usize>,
+    deferred_kind: Option<DeferredDiagnosticKind>,
+    deferred_source: Option<usize>,
+}
+
+impl MandatoryWarningHandler {
+    fn new(prefix: &'static str, verbose: bool) -> Self {
+        Self {
+            prefix,
+            verbose,
+            sources_with_reported: HashSet::new(),
+            deferred_kind: None,
+            deferred_source: None,
+        }
+    }
+
+    /// Record a mandatory warning; returns `true` if the individual warning should be emitted now.
+    fn record(
+        &mut self,
+        current_source: Option<usize>,
+        nwarnings: usize,
+        max_warnings: usize,
+    ) -> bool {
+        if self.verbose {
+            if nwarnings < max_warnings {
+                if let Some(src) = current_source {
+                    self.sources_with_reported.insert(src);
+                }
+                return true;
+            }
+            if self.deferred_kind.is_none() {
+                let already =
+                    current_source.is_some_and(|s| self.sources_with_reported.contains(&s));
+                self.deferred_kind = Some(if already {
+                    DeferredDiagnosticKind::AdditionalInFile
+                } else {
+                    DeferredDiagnosticKind::InFile
+                });
+                self.deferred_source = current_source;
+            } else if matches!(
+                self.deferred_kind,
+                Some(DeferredDiagnosticKind::InFile | DeferredDiagnosticKind::AdditionalInFile)
+            ) && self.deferred_source != current_source
+            {
+                self.deferred_kind = Some(DeferredDiagnosticKind::AdditionalInFiles);
+                self.deferred_source = None;
+            }
+            false
+        } else {
+            if self.deferred_kind.is_none() {
+                self.deferred_kind = Some(DeferredDiagnosticKind::InFile);
+                self.deferred_source = current_source;
+            } else if self.deferred_kind == Some(DeferredDiagnosticKind::InFile)
+                && self.deferred_source != current_source
+            {
+                self.deferred_kind = Some(DeferredDiagnosticKind::InFiles);
+                self.deferred_source = None;
+            }
+            false
+        }
+    }
+
+    fn build_notes(&self, sources: &[SourceFile], out: &mut Vec<Diagnostic>) {
+        let Some(kind) = self.deferred_kind else {
+            return;
+        };
+        let key = format!("compiler.note.{}{}", self.prefix, kind.suffix());
+        let (path, raw_args, message) = match kind {
+            DeferredDiagnosticKind::InFile | DeferredDiagnosticKind::AdditionalInFile => {
+                let (p, short) = self
+                    .deferred_source
+                    .and_then(|idx| sources.get(idx))
+                    .map(|sf| {
+                        let short = sf
+                            .path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map_or_else(|| sf.path.display().to_string(), ToOwned::to_owned);
+                        (sf.path.clone(), short)
+                    })
+                    .unwrap_or_default();
+                let msg = format!("{short} uses {} operations.", self.prefix);
+                let args = if short.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![short]
+                };
+                (p, args, msg)
+            }
+            DeferredDiagnosticKind::InFiles | DeferredDiagnosticKind::AdditionalInFiles => (
+                PathBuf::new(),
+                Vec::new(),
+                format!("Some input files use {} operations.", self.prefix),
+            ),
+        };
+        out.push(Diagnostic {
+            path: path.clone(),
+            line: 0,
+            column: 0,
+            byte_column: 0,
+            line_text: String::new(),
+            kind: DiagnosticKind::Note,
+            message,
+            key: Some(key),
+            raw_args,
+        });
+        if !self.verbose {
+            let recompile_key = format!("compiler.note.{}.recompile", self.prefix);
+            out.push(Diagnostic {
+                path,
+                line: 0,
+                column: 0,
+                byte_column: 0,
+                line_text: String::new(),
+                kind: DiagnosticKind::Note,
+                message: format!("Recompile with -Xlint:{} for details.", self.prefix),
+                key: Some(recompile_key),
+                raw_args: Vec::new(),
+            });
+        }
+    }
+}
+
 /// Compiler diagnostic log matching `util/Log.java`.
 ///
 /// Tracks `nerrors`, `nwarnings`, `maxErrors` (100), `maxWarnings` (100),
-/// duplicate-position suppression (`recorded`), and deferred speculative
-/// diagnostic capture (`DeferredDiagnosticHandler`).
+/// duplicate-position suppression (`recorded`), deferred speculative
+/// diagnostic capture (`DeferredDiagnosticHandler`), and mandatory warning
+/// handlers (`MandatoryWarningHandler`) for `deprecated`, `removal`, and `unchecked`.
 #[derive(Debug)]
 pub(crate) struct Log {
     pub(crate) sources: Vec<SourceFile>,
@@ -45,6 +194,10 @@ pub(crate) struct Log {
     recorded: HashSet<(usize, Pos)>,
     /// Stack of deferred diagnostic buffers for speculative attribution (`DeferredDiagnosticHandler`).
     deferred: Vec<Vec<Diagnostic>>,
+    explicit_notes: Vec<Diagnostic>,
+    deprecation_handler: MandatoryWarningHandler,
+    removal_handler: MandatoryWarningHandler,
+    unchecked_handler: MandatoryWarningHandler,
 }
 
 impl Default for Log {
@@ -57,6 +210,10 @@ impl Default for Log {
             max_warnings: 100,
             recorded: HashSet::new(),
             deferred: Vec::new(),
+            explicit_notes: Vec::new(),
+            deprecation_handler: MandatoryWarningHandler::new("deprecated", false),
+            removal_handler: MandatoryWarningHandler::new("removal", true),
+            unchecked_handler: MandatoryWarningHandler::new("unchecked", false),
         }
     }
 }
@@ -105,6 +262,105 @@ impl Log {
             message,
         );
         self.emit(d, None);
+    }
+
+    pub(crate) fn note(&mut self, key: &str, args: Vec<String>, message: String) {
+        let d = Diagnostic {
+            path: self
+                .current_source
+                .and_then(|idx| self.sources.get(idx))
+                .map(|s| s.path.clone())
+                .unwrap_or_default(),
+            line: 0,
+            column: 0,
+            byte_column: 0,
+            line_text: String::new(),
+            kind: DiagnosticKind::Note,
+            message,
+            key: Some(key.to_owned()),
+            raw_args: args,
+        };
+        if let Some(buf) = self.deferred.last_mut() {
+            buf.push(d);
+            return;
+        }
+        self.explicit_notes.push(d);
+        self.report_deferred_diagnostics();
+    }
+
+    pub(crate) fn report_deprecation_warning(
+        &mut self,
+        pos: Pos,
+        key: &str,
+        args: Vec<String>,
+        message: String,
+    ) {
+        if !self.deferred.is_empty() {
+            return;
+        }
+        let emit_now = self.deprecation_handler.record(
+            self.current_source,
+            self.diagnostics.total_warnings,
+            self.max_warnings,
+        );
+        if emit_now {
+            self.warning(pos, key, args, message);
+        }
+        self.report_deferred_diagnostics();
+    }
+
+    pub(crate) fn report_removal_warning(
+        &mut self,
+        pos: Pos,
+        key: &str,
+        args: Vec<String>,
+        message: String,
+    ) {
+        if !self.deferred.is_empty() {
+            return;
+        }
+        let emit_now = self.removal_handler.record(
+            self.current_source,
+            self.diagnostics.total_warnings,
+            self.max_warnings,
+        );
+        if emit_now {
+            self.warning(pos, key, args, message);
+        }
+        self.report_deferred_diagnostics();
+    }
+
+    pub(crate) fn report_unchecked_warning(
+        &mut self,
+        pos: Pos,
+        key: &str,
+        args: Vec<String>,
+        message: String,
+    ) {
+        if !self.deferred.is_empty() {
+            return;
+        }
+        let emit_now = self.unchecked_handler.record(
+            self.current_source,
+            self.diagnostics.total_warnings,
+            self.max_warnings,
+        );
+        if emit_now {
+            self.warning(pos, key, args, message);
+        }
+        self.report_deferred_diagnostics();
+    }
+
+    /// Synchronize deferred mandatory-warning notes into `diagnostics.notes` in javac's
+    /// canonical order (`deprecated`, `removal`, `unchecked`).
+    pub(crate) fn report_deferred_diagnostics(&mut self) {
+        let mut notes = self.explicit_notes.clone();
+        self.deprecation_handler
+            .build_notes(&self.sources, &mut notes);
+        self.removal_handler.build_notes(&self.sources, &mut notes);
+        self.unchecked_handler
+            .build_notes(&self.sources, &mut notes);
+        self.diagnostics.notes = notes;
     }
 
     pub(crate) fn unsupported(&mut self, pos: Pos, message: impl Into<String>) {
@@ -174,7 +430,8 @@ impl Log {
                 }
             }
             DiagnosticKind::Note => {
-                self.diagnostics.notes.push(diag);
+                self.explicit_notes.push(diag);
+                self.report_deferred_diagnostics();
             }
         }
     }

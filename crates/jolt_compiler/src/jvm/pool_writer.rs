@@ -19,7 +19,6 @@ use indexmap::IndexSet;
 
 use crate::code::{
     BootstrapStaticArg, BoundKind, ConstValue, Kind, SymId, SymKind, TypeId, TypeKind, TypeTag,
-    flags,
 };
 use crate::context::CompilerContext;
 use crate::jvm::class_file::{
@@ -27,8 +26,8 @@ use crate::jvm::class_file::{
     CONSTANT_INTEGER, CONSTANT_INTERFACEMETHODREF, CONSTANT_INVOKEDYNAMIC, CONSTANT_LONG,
     CONSTANT_METHODHANDLE, CONSTANT_METHODREF, CONSTANT_METHODTYPE, CONSTANT_MODULE,
     CONSTANT_NAMEANDTYPE, CONSTANT_PACKAGE, CONSTANT_STRING, CONSTANT_UTF8, MAX_POOL,
-    REF_GETFIELD, REF_GETSTATIC, REF_INVOKEINTERFACE, REF_INVOKESPECIAL, REF_INVOKESTATIC,
-    REF_INVOKEVIRTUAL, REF_NEWINVOKESPECIAL, REF_PUTFIELD, REF_PUTSTATIC,
+    REF_GETFIELD, REF_GETSTATIC, REF_INVOKEINTERFACE, REF_INVOKESTATIC, REF_INVOKEVIRTUAL,
+    REF_NEWINVOKESPECIAL, REF_PUTFIELD, REF_PUTSTATIC,
 };
 use crate::util::NameId;
 use crate::util::convert::{internalize, string_to_mutf8, utf16_to_mutf8};
@@ -829,8 +828,6 @@ pub(crate) fn method_handle_kind(ctx: &CompilerContext<'_>, sym: SymId) -> u8 {
         REF_INVOKESTATIC
     } else if data.is_constructor(ctx.names.init) {
         REF_NEWINVOKESPECIAL
-    } else if (data.flags & flags::PRIVATE) != 0 {
-        REF_INVOKESPECIAL
     } else if let Some(owner) = data.owner
         && ctx.syms[owner].is_interface()
     {

@@ -582,7 +582,7 @@ impl Item {
                         .load(ctx, code, pool);
                     code.emitop0(ctx, IADD);
                 } else {
-                    Self::make_immediate(ctx, ctx.symtab.int_type, ConstValue::Int(-x))
+                    Self::make_immediate(ctx, ctx.symtab.int_type, ConstValue::Int(x.wrapping_neg()))
                         .load(ctx, code, pool);
                     code.emitop0(ctx, ISUB);
                 }

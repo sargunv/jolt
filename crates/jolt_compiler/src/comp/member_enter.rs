@@ -66,7 +66,7 @@ pub(crate) fn method_env(ctx: &mut CompilerContext<'_>, tree: TreeId, env: EnvId
         if ctx.types[mty].tag != TypeTag::None {
             info.return_result = Some(types::return_type(ctx, mty));
         }
-        let mflags = tree_info::flags(&ctx.trees, mods);
+        let mflags = ctx.syms[ms].flags | tree_info::flags(&ctx.trees, mods);
         if (mflags & flags::STATIC) != 0 {
             info.static_level += 1;
         }

@@ -25,6 +25,7 @@ use crate::comp::env::EnvId;
 use crate::comp::{attr, check, const_fold, resolve};
 use crate::context::CompilerContext;
 use crate::tree::{TreeId, TreeKind, tree_info};
+use crate::util::Pos;
 
 /// Queued annotation work item flushed once declaration entry completes.
 enum AnnotateTask {
@@ -40,14 +41,38 @@ enum AnnotateTask {
     },
 }
 
+/// Queued annotation validation item run after attribution (`Annotate.validateQ`).
+enum ValidateTask {
+    DeclAnnotations {
+        annotations: Vec<TreeId>,
+        env: EnvId,
+        sym: SymId,
+    },
+    DefaultValue {
+        expr: TreeId,
+        env: EnvId,
+    },
+    Repeatable {
+        ann_sym: SymId,
+        repeatable: Compound,
+        pos: Pos,
+        env: EnvId,
+    },
+}
+
 struct AnnotateState {
     enter_count: u32,
     flushing: bool,
     /// Priority queue for `@Retention`/`@Target`/`@Repeatable`/`@Documented`/`@Inherited`
     /// on annotation type declarations so metadata is ready before uses are validated.
     meta_queue: VecDeque<AnnotateTask>,
-    /// Normal declaration annotation & default-value queue.
+    /// Queue for annotation element `default` values so defaults are ready before
+    /// repeating-annotation container synthesis checks them.
+    default_queue: VecDeque<AnnotateTask>,
+    /// Normal declaration annotation queue.
     normal_queue: VecDeque<AnnotateTask>,
+    /// Validation queue run after all annotations and defaults are attributed.
+    validate_queue: VecDeque<ValidateTask>,
 }
 
 impl AnnotateState {
@@ -56,7 +81,9 @@ impl AnnotateState {
             enter_count: 0,
             flushing: false,
             meta_queue: VecDeque::new(),
+            default_queue: VecDeque::new(),
             normal_queue: VecDeque::new(),
+            validate_queue: VecDeque::new(),
         }
     }
 }
@@ -72,8 +99,11 @@ pub(crate) fn reset() {
         st.enter_count = 0;
         st.flushing = false;
         st.meta_queue.clear();
+        st.default_queue.clear();
         st.normal_queue.clear();
+        st.validate_queue.clear();
     });
+    check::reset_deferred_lint();
 }
 
 /// Defer annotation flushing while entering declarations (`Annotate.blockAnnotations`).
@@ -131,12 +161,18 @@ pub(crate) fn annotate_default_value_later(
 ) {
     STATE.with(|s| {
         s.borrow_mut()
-            .normal_queue
+            .default_queue
             .push_back(AnnotateTask::DefaultValue {
                 expr: default_expr,
                 env,
                 msym,
             });
+    });
+}
+
+fn queue_validate(task: ValidateTask) {
+    STATE.with(|s| {
+        s.borrow_mut().validate_queue.push_back(task);
     });
 }
 
@@ -160,35 +196,74 @@ pub(crate) fn flush(ctx: &mut CompilerContext<'_>) {
             let mut st = s.borrow_mut();
             st.meta_queue
                 .pop_front()
+                .or_else(|| st.default_queue.pop_front())
                 .or_else(|| st.normal_queue.pop_front())
         });
-        let Some(task) = next else {
+        if let Some(task) = next {
+            match task {
+                AnnotateTask::DeclAnnotations {
+                    annotations,
+                    env,
+                    sym,
+                } => {
+                    let src_idx = env_source_index(ctx, env);
+                    let prev = ctx.log.use_source(src_idx);
+                    enter_annotations_inner(ctx, &annotations, env, sym, true);
+                    ctx.log.use_source(prev);
+                }
+                AnnotateTask::DefaultValue { expr, env, msym } => {
+                    let src_idx = env_source_index(ctx, env);
+                    let prev = ctx.log.use_source(src_idx);
+                    let expected = types::return_type(ctx, ctx.syms[msym].ty);
+                    let val = attribute_annotation_value(ctx, expected, expr, env);
+                    if let SymKind::Method(ref mut mdata) = ctx.syms[msym].detail {
+                        mdata.default_value = Some(val);
+                    }
+                    queue_validate(ValidateTask::DefaultValue { expr, env });
+                    ctx.log.use_source(prev);
+                }
+            }
+            continue;
+        }
+
+        let next_val = STATE.with(|s| s.borrow_mut().validate_queue.pop_front());
+        let Some(vtask) = next_val else {
             break;
         };
-
-        match task {
-            AnnotateTask::DeclAnnotations {
+        match vtask {
+            ValidateTask::DeclAnnotations {
                 annotations,
                 env,
                 sym,
             } => {
                 let src_idx = env_source_index(ctx, env);
                 let prev = ctx.log.use_source(src_idx);
-                enter_annotations(ctx, &annotations, env, sym);
+                check::validate_annotations(ctx, &annotations, env, sym);
                 ctx.log.use_source(prev);
             }
-            AnnotateTask::DefaultValue { expr, env, msym } => {
+            ValidateTask::DefaultValue { expr, env } => {
                 let src_idx = env_source_index(ctx, env);
                 let prev = ctx.log.use_source(src_idx);
-                let expected = types::return_type(ctx, ctx.syms[msym].ty);
-                let val = attribute_annotation_value(ctx, expected, expr, env);
-                if let SymKind::Method(ref mut mdata) = ctx.syms[msym].detail {
-                    mdata.default_value = Some(val);
-                }
+                check::validate_annotation_tree(ctx, expr);
+                ctx.log.use_source(prev);
+            }
+            ValidateTask::Repeatable {
+                ann_sym,
+                repeatable,
+                pos,
+                env,
+            } => {
+                let src_idx = env_source_index(ctx, env);
+                let prev = ctx.log.use_source(src_idx);
+                check::validate_repeatable(ctx, ann_sym, &repeatable, pos);
                 ctx.log.use_source(prev);
             }
         }
     }
+
+    // Flush deferred lint warnings (e.g. `strictfp`) now that all `@SuppressWarnings`
+    // annotations on declarations have been attributed.
+    check::flush_deferred_lint(ctx);
 
     STATE.with(|s| {
         s.borrow_mut().flushing = false;
@@ -217,34 +292,136 @@ pub(crate) fn enter_annotations(
     env: EnvId,
     sym: SymId,
 ) {
+    enter_annotations_inner(ctx, annotations, env, sym, false);
+}
+
+fn enter_annotations_inner(
+    ctx: &mut CompilerContext<'_>,
+    annotations: &[TreeId],
+    env: EnvId,
+    sym: SymId,
+    defer_validation: bool,
+) {
     if annotations.is_empty() {
         return;
     }
 
     let annotation_super = ctx.symtab.annotation_type;
     let mut attributed: Vec<(TreeId, Compound)> = Vec::with_capacity(annotations.len());
+    let repeatable_tsym = ctx.types[ctx.symtab.repeatable_type].tsym;
+    let mut repeatable_to_validate: Option<(Compound, Pos)> = None;
 
+    for &ann_tree in annotations {
+        let compound = attribute_annotation(ctx, ann_tree, annotation_super, env);
+        if (ctx.syms[sym].flags & flags::ANNOTATION) != 0
+            && ctx.types[compound.ty].tsym == repeatable_tsym
+            && repeatable_tsym.is_some()
+            && !types::is_erroneous(ctx, compound.ty)
+        {
+            repeatable_to_validate = Some((compound.clone(), ctx.trees[ann_tree].pos));
+        }
+        attributed.push((ann_tree, compound));
+    }
+
+    let final_compounds = group_and_process_annotations(ctx, attributed, env, Some(sym), false, false);
+
+    ctx.syms[sym].metadata.attributes.extend(final_compounds);
+
+    // If `sym` is an annotation interface, ensure `annotation_type_metadata` is populated.
+    if (ctx.syms[sym].flags & flags::ANNOTATION) != 0 {
+        populate_annotation_type_metadata(ctx, sym);
+        if let Some((rep_compound, rep_pos)) = repeatable_to_validate {
+            if defer_validation {
+                queue_validate(ValidateTask::Repeatable {
+                    ann_sym: sym,
+                    repeatable: rep_compound,
+                    pos: rep_pos,
+                    env,
+                });
+            } else {
+                check::validate_repeatable(ctx, sym, &rep_compound, rep_pos);
+            }
+        }
+    }
+
+    if defer_validation {
+        queue_validate(ValidateTask::DeclAnnotations {
+            annotations: annotations.to_vec(),
+            env,
+            sym,
+        });
+    } else {
+        check::validate_annotations(ctx, annotations, env, sym);
+    }
+}
+
+/// Attribute and validate type-use / type-parameter annotations (`Annotate.enterTypeAnnotations`).
+pub(crate) fn enter_type_annotations(
+    ctx: &mut CompilerContext<'_>,
+    annotations: &[TreeId],
+    env: EnvId,
+    sym: Option<SymId>,
+    is_type_param: bool,
+) {
+    if annotations.is_empty() {
+        return;
+    }
+
+    let annotation_super = ctx.symtab.annotation_type;
+    let mut attributed: Vec<(TreeId, Compound)> = Vec::with_capacity(annotations.len());
     for &ann_tree in annotations {
         let compound = attribute_annotation(ctx, ann_tree, annotation_super, env);
         attributed.push((ann_tree, compound));
     }
 
-    // Group annotations by their annotation type symbol to detect duplicates / repeating annotations.
+    let _ = group_and_process_annotations(ctx, attributed, env, sym, true, is_type_param);
+
+    for &ann_tree in annotations {
+        check::validate_type_annotation(ctx, ann_tree, sym, is_type_param);
+    }
+}
+
+/// Group attributed annotations by type symbol and synthesize container annotations
+/// for repeated annotations (`Annotate.annotateNow` / `makeContainerAnnotation` /
+/// `processRepeatedAnnotations`).
+fn group_and_process_annotations(
+    ctx: &mut CompilerContext<'_>,
+    attributed: Vec<(TreeId, Compound)>,
+    env: EnvId,
+    sym: Option<SymId>,
+    is_type_ann: bool,
+    is_type_param: bool,
+) -> Vec<Compound> {
     let mut groups: Vec<(Option<SymId>, Vec<(TreeId, Compound)>)> = Vec::new();
     let mut group_index: HashMap<SymId, usize> = HashMap::new();
 
     for (ann_tree, compound) in attributed {
         let tsym = ctx.types[compound.ty].tsym;
         if let Some(ts) = tsym {
-            if let Some(&idx) = group_index.get(&ts) {
-                groups[idx].1.push((ann_tree, compound));
+            let is_ann_or_err = types::is_erroneous(ctx, compound.ty)
+                || (ctx.syms[ts].flags & flags::ANNOTATION) != 0;
+            if is_ann_or_err {
+                if let Some(&idx) = group_index.get(&ts) {
+                    groups[idx].1.push((ann_tree, compound));
+                } else {
+                    let idx = groups.len();
+                    group_index.insert(ts, idx);
+                    groups.push((Some(ts), vec![(ann_tree, compound)]));
+                }
             } else {
-                let idx = groups.len();
-                group_index.insert(ts, idx);
-                groups.push((Some(ts), vec![(ann_tree, compound)]));
+                groups.push((None, vec![(ann_tree, compound)]));
             }
         } else {
             groups.push((None, vec![(ann_tree, compound)]));
+        }
+    }
+
+    // Record first tree position for every explicitly present annotation type symbol
+    // (needed to detect repeated annotation alongside its explicit container).
+    let mut first_tree_by_sym: HashMap<SymId, TreeId> = HashMap::new();
+    for (tsym_opt, items) in &groups {
+        if let (Some(ts), Some(&(first_tree, _))) = (*tsym_opt, items.first()) {
+            first_tree_by_sym.insert(ts, first_tree);
         }
     }
 
@@ -253,64 +430,22 @@ pub(crate) fn enter_annotations(
     for (tsym_opt, items) in groups {
         if items.len() == 1 {
             let (_, compound) = items.into_iter().next().unwrap();
-            apply_special_annotation_effects(ctx, &compound, env, sym);
+            if let Some(s) = sym {
+                apply_special_annotation_effects(ctx, &compound, env, s);
+            }
             final_compounds.push(compound);
         } else if let Some(tsym) = tsym_opt {
-            ctx.complete(tsym);
-            let container = match &ctx.syms[tsym].detail {
-                SymKind::Class(c) => c
-                    .annotation_type_metadata
-                    .as_ref()
-                    .and_then(|m| m.repeatable_container),
-                _ => None,
-            };
-            if let Some(container_sym) = container {
-                // Synthesize container annotation wrapping the repeated annotations.
-                ctx.complete(container_sym);
-                let container_ty = ctx.syms[container_sym].ty;
-                let value_name = ctx.names.value;
-                let value_meth = find_annotation_element(ctx, container_sym, value_name);
-                let ann_elem_ty = ctx.syms[tsym].ty;
-                let arr_ty = types::make_array_type(ctx, ann_elem_ty);
-                let arr_values: Vec<Attribute> = items
-                    .into_iter()
-                    .map(|(_, c)| {
-                        apply_special_annotation_effects(ctx, &c, env, sym);
-                        Attribute::Compound(c)
-                    })
-                    .collect();
-                let mut container_vals = Vec::new();
-                if let Some(vm) = value_meth {
-                    container_vals.push((
-                        vm,
-                        Attribute::Array {
-                            ty: arr_ty,
-                            values: arr_values,
-                        },
-                    ));
-                }
-                final_compounds.push(Compound {
-                    ty: container_ty,
-                    values: container_vals,
-                    synthesized: true,
-                });
-            } else {
-                // Not repeatable: keep the first and report duplicate error on subsequent ones.
-                let mut iter = items.into_iter();
-                if let Some((_, first)) = iter.next() {
-                    apply_special_annotation_effects(ctx, &first, env, sym);
-                    final_compounds.push(first);
-                }
-                for (dup_tree, _) in iter {
-                    let pos = ctx.trees[dup_tree].pos;
-                    let name = ctx.names.as_str(ctx.syms[tsym].name).to_owned();
-                    ctx.log.error(
-                        pos,
-                        "compiler.err.duplicate.annotation.invalid.repeated",
-                        vec![name.clone()],
-                        format!("{name} is not a repeatable annotation interface"),
-                    );
-                }
+            if let Some(container_compound) = process_repeated_annotations(
+                ctx,
+                tsym,
+                items,
+                &first_tree_by_sym,
+                env,
+                sym,
+                is_type_ann,
+                is_type_param,
+            ) {
+                final_compounds.push(container_compound);
             }
         } else {
             for (_, c) in items {
@@ -319,12 +454,270 @@ pub(crate) fn enter_annotations(
         }
     }
 
-    ctx.syms[sym].metadata.attributes.extend(final_compounds);
+    final_compounds
+}
 
-    // If `sym` is an annotation interface, ensure `annotation_type_metadata` is populated.
-    if (ctx.syms[sym].flags & flags::ANNOTATION) != 0 {
-        populate_annotation_type_metadata(ctx, sym);
+#[expect(
+    clippy::too_many_arguments,
+    reason = "1:1 port of javac Annotate.processRepeatedAnnotations"
+)]
+fn process_repeated_annotations(
+    ctx: &mut CompilerContext<'_>,
+    orig_sym: SymId,
+    items: Vec<(TreeId, Compound)>,
+    first_tree_by_sym: &HashMap<SymId, TreeId>,
+    env: EnvId,
+    sym: Option<SymId>,
+    is_type_ann: bool,
+    is_type_param: bool,
+) -> Option<Compound> {
+    ctx.complete(orig_sym);
+    let first_tree = items[0].0;
+    let first_pos = ctx.trees[first_tree].pos;
+    let orig_ty = items[0].1.ty;
+    let arr_ty = types::make_array_type(ctx, orig_ty);
+
+    let mut target_container_sym: Option<SymId> = None;
+    let mut container_value_sym: Option<SymId> = None;
+    let mut repeated: Vec<Attribute> = Vec::new();
+
+    for (idx, (ann_tree, compound)) in items.into_iter().enumerate() {
+        if let Some(s) = sym {
+            apply_special_annotation_effects(ctx, &compound, env, s);
+        }
+        let report_error = idx > 0;
+        let ann_pos = ctx.trees[ann_tree].pos;
+
+        let Some(container_sym) = get_containing_type(ctx, orig_sym, orig_ty, ann_pos, report_error)
+        else {
+            continue;
+        };
+        target_container_sym = Some(container_sym);
+
+        let Some(val_meth) = validate_container(ctx, container_sym, orig_ty, ann_pos) else {
+            continue;
+        };
+        container_value_sym = Some(val_meth);
+        repeated.push(Attribute::Compound(compound));
     }
+
+    if !repeated.is_empty() && target_container_sym.is_none() {
+        let orig_name = check::type_display_name(ctx, orig_ty);
+        ctx.log.error(
+            first_pos,
+            "compiler.err.duplicate.annotation.invalid.repeated",
+            vec![orig_name.clone()],
+            format!("{orig_name} is not a repeatable annotation interface"),
+        );
+        return None;
+    }
+
+    let (Some(container_sym), Some(val_meth)) = (target_container_sym, container_value_sym) else {
+        return None;
+    };
+    if repeated.is_empty() {
+        return None;
+    }
+
+    // Check if synthesized container annotation has any non-default elements (`validateAnnotationDeferErrors`).
+    if !check::validate_container_annotation_defer(ctx, container_sym) {
+        let orig_name = check::type_display_name(ctx, orig_ty);
+        ctx.log.error(
+            first_pos,
+            "compiler.err.duplicate.annotation.invalid.repeated",
+            vec![orig_name.clone()],
+            format!("{orig_name} is not a repeatable annotation interface"),
+        );
+    }
+
+    // Check target applicability of the synthesized container annotation.
+    let container_name = check::sym_display_name(ctx, container_sym);
+    if is_type_ann {
+        if !check::is_type_annotation_sym(ctx, container_sym, is_type_param) {
+            if is_type_param {
+                let on_name = sym
+                    .map(|s| check::sym_display_name(ctx, s))
+                    .unwrap_or_default();
+                ctx.log.error(
+                    first_pos,
+                    "compiler.err.invalid.repeatable.annotation.not.applicable",
+                    vec![container_name.clone(), on_name],
+                    format!("container {container_name} is not applicable to target"),
+                );
+            } else {
+                ctx.log.error(
+                    first_pos,
+                    "compiler.err.invalid.repeatable.annotation.not.applicable.in.context",
+                    vec![container_name.clone()],
+                    format!("container {container_name} is not applicable in this type context"),
+                );
+            }
+        }
+    } else if let Some(s) = sym {
+        let is_record_generated = ((ctx.syms[s].flags & flags::RECORD) != 0
+            || check::encl_class(ctx, s).is_some_and(|c| (ctx.syms[c].flags & flags::RECORD) != 0))
+            && (ctx.syms[s].flags & flags::GENERATED_MEMBER) != 0;
+        if !is_record_generated && !check::is_annotation_applicable_to_sym(ctx, container_sym, s) {
+            let on_name = check::sym_display_name(ctx, s);
+            ctx.log.error(
+                first_pos,
+                "compiler.err.invalid.repeatable.annotation.not.applicable",
+                vec![container_name.clone(), on_name],
+                format!("container {container_name} is not applicable to target"),
+            );
+        }
+    }
+
+    // Check that the container isn't manually present alongside repeated instances
+    // (`Annotate.makeContainerAnnotation`).
+    if let Some(&manual_tree) = first_tree_by_sym.get(&container_sym) {
+        let manual_pos = ctx.trees[manual_tree].pos;
+        ctx.log.error(
+            manual_pos,
+            "compiler.err.invalid.repeatable.annotation.repeated.and.container.present",
+            vec![container_name.clone()],
+            format!("container {container_name} must not be present at the same time as the element it contains"),
+        );
+    }
+
+    let container_ty = ctx.syms[container_sym].ty;
+    Some(Compound {
+        ty: container_ty,
+        values: vec![(
+            val_meth,
+            Attribute::Array {
+                ty: arr_ty,
+                values: repeated,
+            },
+        )],
+        synthesized: true,
+    })
+}
+
+/// Fetch the containing annotation symbol for a repeated annotation (`Annotate.getContainingType`).
+fn get_containing_type(
+    ctx: &mut CompilerContext<'_>,
+    orig_sym: SymId,
+    orig_ty: TypeId,
+    pos: Pos,
+    report_error: bool,
+) -> Option<SymId> {
+    ctx.complete(orig_sym);
+    let repeatable_tsym = ctx.types[ctx.symtab.repeatable_type].tsym;
+    let rep_attr = ctx.syms[orig_sym]
+        .metadata
+        .attributes
+        .iter()
+        .find(|c| ctx.types[c.ty].tsym == repeatable_tsym && repeatable_tsym.is_some())
+        .cloned();
+
+    let Some(ca) = rep_attr else {
+        if report_error {
+            let name = check::type_display_name(ctx, orig_ty);
+            ctx.log.error(
+                pos,
+                "compiler.err.duplicate.annotation.missing.container",
+                vec![name.clone()],
+                format!("{name} is not a repeatable annotation interface"),
+            );
+        }
+        return None;
+    };
+
+    // Extract container class from `@Repeatable(Container.class)`.
+    let container_ty = match ca.values.first() {
+        Some((msym, Attribute::Class { class_type, .. }))
+            if ctx.syms[*msym].name == ctx.names.value =>
+        {
+            *class_type
+        }
+        _ => {
+            let name = check::sym_display_name(ctx, orig_sym);
+            ctx.log.error(
+                pos,
+                "compiler.err.invalid.repeatable.annotation",
+                vec![name.clone()],
+                format!("duplicate annotation: {name} is annotated with an invalid @Repeatable annotation"),
+            );
+            return None;
+        }
+    };
+
+    // `filterSame`: if container is the same type as the repeated annotation, return None
+    // (cycle is diagnosed by `check_non_cyclic_elements`).
+    if types::is_same_type(ctx, container_ty, orig_ty) {
+        return None;
+    }
+
+    ctx.types[container_ty].tsym
+}
+
+/// Validate that `container_sym` has a single `value()` method returning `orig_ty[]`
+/// (`Annotate.validateContainer`).
+fn validate_container(
+    ctx: &mut CompilerContext<'_>,
+    container_sym: SymId,
+    orig_ty: TypeId,
+    pos: Pos,
+) -> Option<SymId> {
+    ctx.complete(container_sym);
+    let scope = match &ctx.syms[container_sym].detail {
+        SymKind::Class(c) => c.members_field,
+        _ => None,
+    };
+    let container_name = check::sym_display_name(ctx, container_sym);
+
+    let mut nr_value_elems = 0usize;
+    let mut container_value_sym: Option<SymId> = None;
+    let mut multiple_or_non_method = false;
+
+    if let Some(sc) = scope {
+        for elm in ctx.scopes.get_symbols_by_name(sc, ctx.names.value) {
+            nr_value_elems += 1;
+            if nr_value_elems == 1 && ctx.syms[elm].kind == Kind::Mth {
+                container_value_sym = Some(elm);
+            } else {
+                multiple_or_non_method = true;
+            }
+        }
+    }
+
+    if multiple_or_non_method {
+        ctx.log.error(
+            pos,
+            "compiler.err.invalid.repeatable.annotation.multiple.values",
+            vec![container_name.clone(), nr_value_elems.to_string()],
+            format!("{container_name} is not a valid Repeatable, {nr_value_elems} element methods named 'value' declared"),
+        );
+        return None;
+    }
+    if nr_value_elems == 0 {
+        ctx.log.error(
+            pos,
+            "compiler.err.invalid.repeatable.annotation.no.value",
+            vec![container_name.clone()],
+            format!("{container_name} is not a valid Repeatable: no value element declared"),
+        );
+        return None;
+    }
+
+    let val_meth = container_value_sym?;
+    let val_ret = types::return_type(ctx, ctx.syms[val_meth].ty);
+    let expected_ty = types::make_array_type(ctx, orig_ty);
+    if !(ctx.types[val_ret].tag == TypeTag::Array && types::is_same_type(ctx, expected_ty, val_ret))
+    {
+        let ret_str = check::type_display_name(ctx, val_ret);
+        let exp_str = check::type_display_name(ctx, expected_ty);
+        ctx.log.error(
+            pos,
+            "compiler.err.invalid.repeatable.annotation.value.return",
+            vec![container_name.clone(), ret_str.clone(), exp_str.clone()],
+            format!("containing annotation interface ({container_name}) must declare an element named 'value' of type {exp_str}, found {ret_str}"),
+        );
+        return None;
+    }
+
+    Some(val_meth)
 }
 
 /// Early scan of annotations for `@Deprecated` during `TypeEnter` (`TypeEnter.markDeprecated`).
@@ -385,28 +778,41 @@ fn apply_special_annotation_effects(
         return;
     };
 
-    // @Deprecated
+    // @Deprecated (has no effect on local variables and parameters; Annotate.java:360)
     if Some(ann_sym) == ctx.types[ctx.symtab.deprecated_type].tsym {
-        ctx.syms[sym].flags |= flags::DEPRECATED | flags::DEPRECATED_ANNOTATION;
-        for &(msym, ref val) in &compound.values {
-            if ctx.syms[msym].name == ctx.names.for_removal
-                && let Attribute::Constant {
-                    value: ConstValue::Int(v),
-                    ..
-                } = val
-                && *v != 0
-            {
-                ctx.syms[sym].flags |= flags::DEPRECATED_REMOVAL;
+        let is_local_or_param = ctx.syms[sym].kind != Kind::Mdl
+            && ctx.syms[sym]
+                .owner
+                .is_some_and(|o| ctx.syms[o].kind == Kind::Mth);
+        if !is_local_or_param {
+            ctx.syms[sym].flags |= flags::DEPRECATED | flags::DEPRECATED_ANNOTATION;
+            for &(msym, ref val) in &compound.values {
+                if ctx.syms[msym].name == ctx.names.for_removal
+                    && let Attribute::Constant {
+                        value: ConstValue::Int(v),
+                        ..
+                    } = val
+                    && *v != 0
+                {
+                    ctx.syms[sym].flags |= flags::DEPRECATED_REMOVAL;
+                }
             }
         }
         return;
     }
 
-    // @SuppressWarnings
+    // @SuppressWarnings (only propagate to env when env belongs to this symbol, not shared class env)
     if Some(ann_sym) == ctx.types[ctx.symtab.suppress_warnings_type].tsym {
-        for &(msym, ref val) in &compound.values {
-            if ctx.syms[msym].name == ctx.names.value {
-                apply_suppress_warnings_value(ctx, val, env);
+        let is_non_static_field_in_shared_env = ctx.syms[sym].kind == Kind::Var
+            && ctx.syms[sym]
+                .owner
+                .is_some_and(|o| ctx.syms[o].kind == Kind::Typ)
+            && !ctx.syms[sym].is_static();
+        if !is_non_static_field_in_shared_env {
+            for &(msym, ref val) in &compound.values {
+                if ctx.syms[msym].name == ctx.names.value {
+                    apply_suppress_warnings_value(ctx, val, env);
+                }
             }
         }
     }
