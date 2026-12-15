@@ -10,8 +10,6 @@
  */
 //! Rust port of OpenJDK javac 25.0.3 `jvm/ClassWriter.java`.
 
-#![expect(dead_code, reason = "complete 1:1 javac ClassWriter.java serializer")]
-
 use std::path::Path;
 
 use indexmap::{IndexMap, IndexSet};
@@ -48,6 +46,15 @@ pub(crate) fn write_class(ctx: &mut CompilerContext<'_>, cdef: TreeId) {
         pool: PoolWriter::new(),
         methods: hashbrown::HashMap::new(),
     });
+    // Ensure binary inner classes already in the pool (and `MethodHandles$Lookup`
+    // referenced by BootstrapMethods) are completed so their InnerClasses flags are loaded.
+    if let Some(lookup_sym) = ctx.types[ctx.symtab.method_handles_lookup_type].tsym {
+        ctx.complete(lookup_sym);
+    }
+    let inners: Vec<SymId> = generated.pool.inner_classes.iter().copied().collect();
+    for inner in inners {
+        ctx.complete(inner);
+    }
     if let Ok(cf) = write_class_symbol(ctx, csym, generated) {
         ctx.outputs.push(cf);
     }
@@ -622,9 +629,20 @@ impl ClassWriter {
             acount += self.write_flag_attrs(ctx, sym.flags);
         }
         let sflags = sym.flags;
+        let ctor_has_erased_diff = sym.kind == Kind::Mth
+            && sym.is_constructor(ctx.names.init)
+            && match &sym.detail {
+                SymKind::Method(mdata) => {
+                    !mdata.captured_locals.is_empty()
+                        || sym
+                            .owner
+                            .is_some_and(|o| (ctx.syms[o].flags & flags::ENUM) != 0)
+                }
+                _ => false,
+            };
         if (sflags & (flags::SYNTHETIC | flags::BRIDGE)) != flags::SYNTHETIC
             && (sflags & flags::ANONCONSTR) == 0
-            && has_generic_signature(ctx, sym.ty)
+            && (has_generic_signature(ctx, sym.ty) || ctor_has_erased_diff)
         {
             let alen = self.write_attr(ctx, ctx.names.signature);
             let sig_idx = self.pool.put_signature(ctx, sym_id);

@@ -136,7 +136,13 @@ impl MandatoryWarningHandler {
                         (sf.path.clone(), short)
                     })
                     .unwrap_or_default();
-                let msg = format!("{short} uses {} operations.", self.prefix);
+                let msg = match self.prefix {
+                    "deprecated" => format!("{short} uses or overrides a deprecated API."),
+                    "removal" => format!(
+                        "{short} uses or overrides a deprecated API that is marked for removal."
+                    ),
+                    _ => format!("{short} uses unchecked or unsafe operations."),
+                };
                 let args = if short.is_empty() {
                     Vec::new()
                 } else {
@@ -144,11 +150,17 @@ impl MandatoryWarningHandler {
                 };
                 (p, args, msg)
             }
-            DeferredDiagnosticKind::InFiles | DeferredDiagnosticKind::AdditionalInFiles => (
-                PathBuf::new(),
-                Vec::new(),
-                format!("Some input files use {} operations.", self.prefix),
-            ),
+            DeferredDiagnosticKind::InFiles | DeferredDiagnosticKind::AdditionalInFiles => {
+                let msg = match self.prefix {
+                    "deprecated" => "Some input files use or override a deprecated API.".to_owned(),
+                    "removal" => {
+                        "Some input files use or override a deprecated API that is marked for removal."
+                            .to_owned()
+                    }
+                    _ => "Some input files use unchecked or unsafe operations.".to_owned(),
+                };
+                (PathBuf::new(), Vec::new(), msg)
+            }
         };
         out.push(Diagnostic {
             path: path.clone(),
@@ -163,6 +175,11 @@ impl MandatoryWarningHandler {
         });
         if !self.verbose {
             let recompile_key = format!("compiler.note.{}.recompile", self.prefix);
+            let lint_opt = if self.prefix == "deprecated" {
+                "deprecation"
+            } else {
+                self.prefix
+            };
             out.push(Diagnostic {
                 path,
                 line: 0,
@@ -170,7 +187,7 @@ impl MandatoryWarningHandler {
                 byte_column: 0,
                 line_text: String::new(),
                 kind: DiagnosticKind::Note,
-                message: format!("Recompile with -Xlint:{} for details.", self.prefix),
+                message: format!("Recompile with -Xlint:{lint_opt} for details."),
                 key: Some(recompile_key),
                 raw_args: Vec::new(),
             });
@@ -264,6 +281,7 @@ impl Log {
         self.emit(d, None);
     }
 
+    #[expect(dead_code, reason = "cross-module Log contract")]
     pub(crate) fn note(&mut self, key: &str, args: Vec<String>, message: String) {
         let d = Diagnostic {
             path: self
@@ -363,6 +381,7 @@ impl Log {
         self.diagnostics.notes = notes;
     }
 
+    #[expect(dead_code, reason = "cross-module Log contract")]
     pub(crate) fn unsupported(&mut self, pos: Pos, message: impl Into<String>) {
         let d = self.make_diag(pos, DiagnosticKind::Unsupported, None, Vec::new(), message.into());
         self.emit(d, None);

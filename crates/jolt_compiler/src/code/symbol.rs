@@ -16,6 +16,8 @@ use std::fmt;
 use std::ops::{Index, IndexMut};
 
 use crate::code::{Attribute, Compound, ConstValue, Kind, ScopeId, TypeCompound, TypeId};
+use crate::comp::env::EnvId;
+use crate::tree::TreeId;
 use crate::util::{NameId, NOPOS, Pos};
 
 /// Handle into `SymArena` (1:1 with a `com.sun.tools.javac.code.Symbol` reference).
@@ -244,10 +246,24 @@ pub(crate) struct ResolveErrorData {
     pub(crate) message: String,
 }
 
+/// Deferred constant initializer metadata stored for `final` fields (`VarSymbol.setLazyConstValue`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LazyConstInit {
+    pub(crate) init_env: EnvId,
+    pub(crate) decl_tree: TreeId,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LazyConstState {
+    Pending(LazyConstInit),
+    Evaluated,
+}
+
 /// Flat arena storing all `SymData` values.
 #[derive(Debug, Default)]
 pub(crate) struct SymArena {
     items: Vec<SymData>,
+    lazy_consts: hashbrown::HashMap<SymId, LazyConstState>,
 }
 
 impl SymArena {
@@ -259,6 +275,25 @@ impl SymArena {
 
     pub(crate) fn len(&self) -> usize {
         self.items.len()
+    }
+
+    pub(crate) fn set_lazy_const(&mut self, sym: SymId, init: LazyConstInit) {
+        self.lazy_consts.insert(sym, LazyConstState::Pending(init));
+    }
+
+    pub(crate) fn take_lazy_const(&mut self, sym: SymId) -> Option<LazyConstInit> {
+        let state = self.lazy_consts.get_mut(&sym)?;
+        match *state {
+            LazyConstState::Pending(init) => {
+                *state = LazyConstState::Evaluated;
+                Some(init)
+            }
+            LazyConstState::Evaluated => None,
+        }
+    }
+
+    pub(crate) fn is_lazy_const(&self, sym: SymId) -> bool {
+        self.lazy_consts.contains_key(&sym)
     }
 }
 

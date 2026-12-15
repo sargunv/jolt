@@ -10,21 +10,20 @@
  */
 //! Rust port of OpenJDK javac 25.0.3 `comp/Annotate.java`.
 
-#![expect(dead_code, reason = "cross-module contract signatures")]
-
 use std::cell::RefCell;
 use std::collections::VecDeque;
 
 use hashbrown::HashMap;
 
 use crate::code::{
-    Attribute, Compound, ConstValue, Kind, LintCategory, RetentionPolicy, SymId, SymKind, TypeId,
-    TypeTag, flags, types,
+    Attribute, Completer, Compound, ConstValue, Kind, LintCategory, RetentionPolicy, SymData,
+    SymId, SymKind, SymbolMetadata, TargetType, TypeAnnotationPosition, TypeCompound, TypeId,
+    TypePathEntry, TypeTag, VarSymData, flags, types,
 };
 use crate::comp::env::EnvId;
 use crate::comp::{attr, check, const_fold, resolve};
 use crate::context::CompilerContext;
-use crate::tree::{TreeId, TreeKind, tree_info};
+use crate::tree::{RefMode, TreeId, TreeKind, tree_info};
 use crate::util::Pos;
 
 /// Queued annotation work item flushed once declaration entry completes.
@@ -103,6 +102,7 @@ pub(crate) fn reset() {
         st.normal_queue.clear();
         st.validate_queue.clear();
     });
+    PREPROCESSED_TYPE_TREES.with(|s| s.borrow_mut().clear());
     check::reset_deferred_lint();
 }
 
@@ -363,8 +363,20 @@ pub(crate) fn enter_type_annotations(
     sym: Option<SymId>,
     is_type_param: bool,
 ) {
+    let _ = enter_type_annotations_compounds(ctx, annotations, env, sym, is_type_param);
+}
+
+/// Attribute, group (for `@Repeatable`), and validate type-use / type-parameter annotations,
+/// returning the resulting `Compound` annotations.
+fn enter_type_annotations_compounds(
+    ctx: &mut CompilerContext<'_>,
+    annotations: &[TreeId],
+    env: EnvId,
+    sym: Option<SymId>,
+    is_type_param: bool,
+) -> Vec<Compound> {
     if annotations.is_empty() {
-        return;
+        return Vec::new();
     }
 
     let annotation_super = ctx.symtab.annotation_type;
@@ -374,11 +386,14 @@ pub(crate) fn enter_type_annotations(
         attributed.push((ann_tree, compound));
     }
 
-    let _ = group_and_process_annotations(ctx, attributed, env, sym, true, is_type_param);
+    let final_compounds =
+        group_and_process_annotations(ctx, attributed, env, sym, true, is_type_param);
 
     for &ann_tree in annotations {
         check::validate_type_annotation(ctx, ann_tree, sym, is_type_param);
     }
+
+    final_compounds
 }
 
 /// Group attributed annotations by type symbol and synthesize container annotations
@@ -1413,4 +1428,1628 @@ fn get_annotation_enum_value(
         );
     }
     Attribute::Error { ty: expected }
+}
+
+// =========================================================================
+// Type Annotations Organization (`code/TypeAnnotations.java`)
+// =========================================================================
+
+const TYPE_PATH_ARRAY: TypePathEntry = TypePathEntry { kind: 0, arg: 0 };
+const TYPE_PATH_INNER_TYPE: TypePathEntry = TypePathEntry { kind: 1, arg: 0 };
+const TYPE_PATH_WILDCARD: TypePathEntry = TypePathEntry { kind: 2, arg: 0 };
+
+fn type_path_type_arg(idx: usize) -> TypePathEntry {
+    TypePathEntry {
+        kind: 3,
+        arg: idx as u8,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnnotationTargetKind {
+    Declaration,
+    Type,
+    Both,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalVarContext {
+    Local,
+    Resource,
+    Exception,
+}
+
+thread_local! {
+    /// Track `AnnotatedType` / `ClassDecl` trees already processed so nested / anonymous
+    /// class supertypes validated in Pass 1 are never validated or attached twice.
+    static PREPROCESSED_TYPE_TREES: RefCell<hashbrown::HashSet<TreeId>> =
+        RefCell::new(hashbrown::HashSet::new());
+}
+
+/// Organize and validate all type annotations in `cdef` (`TypeAnnotations.organizeTypeAnnotationsSignatures`
+/// followed by `TypeAnnotations.organizeTypeAnnotationsBodies`), attaching resulting `TypeCompound`s
+/// with exact `TypeAnnotationPosition`s onto the owning class/field/method/variable symbols.
+pub(crate) fn organize_type_annotations_class(
+    ctx: &mut CompilerContext<'_>,
+    cdef: TreeId,
+    cenv: EnvId,
+    csym: SymId,
+) {
+    // Pass 1: signatures (class typeparams, extends, implements, field types, method signatures,
+    // plus anonymous-class supertype validation matching javac TypeEnter/Annotate ordering).
+    {
+        let mut org = TypeAnnotationOrganizer {
+            ctx,
+            class_sym: csym,
+            owner_sym: csym,
+            env: cenv,
+            sig_only: true,
+            current_lambda: None,
+            frames: Vec::new(),
+            local_var_ctx: LocalVarContext::Local,
+        };
+        org.scan_class_root(cdef);
+    }
+
+    // Pass 2: bodies (field initializers, initializer blocks, method bodies, default values).
+    {
+        let mut org = TypeAnnotationOrganizer {
+            ctx,
+            class_sym: csym,
+            owner_sym: csym,
+            env: cenv,
+            sig_only: false,
+            current_lambda: None,
+            frames: Vec::new(),
+            local_var_ctx: LocalVarContext::Local,
+        };
+        org.scan_class_root(cdef);
+    }
+}
+
+/// Classify whether `compound` on `sym` is a declaration annotation, type annotation, both, or none
+/// (`TypeAnnotations.annotationTargetType`, lines 186-264).
+fn annotation_target_kind(
+    ctx: &mut CompilerContext<'_>,
+    compound: &Compound,
+    sym: SymId,
+) -> AnnotationTargetKind {
+    let Some(ann_sym) = ctx.types[compound.ty].tsym else {
+        return AnnotationTargetKind::None;
+    };
+    ctx.complete(ann_sym);
+    if (ctx.syms[ann_sym].flags & flags::ANNOTATION) == 0 {
+        return AnnotationTargetKind::None;
+    }
+    let Some(targets) = check::get_explicit_target_names(ctx, ann_sym) else {
+        // No explicit `@Target`: applicable to all declaration targets (NOT `TYPE_USE`).
+        return AnnotationTargetKind::Declaration;
+    };
+
+    let skind = ctx.syms[sym].kind;
+    let sflags = ctx.syms[sym].flags;
+    let sty = ctx.syms[sym].ty;
+    let sowner_kind = ctx.syms[sym]
+        .owner
+        .map_or(Kind::Nil, |o| ctx.syms[o].kind);
+    let is_ctor = skind == Kind::Mth && ctx.syms[sym].name == ctx.names.init;
+
+    let mut acc = AnnotationTargetKind::None;
+    for t in targets {
+        let piece = if t == ctx.names.elem_type {
+            if skind == Kind::Typ {
+                AnnotationTargetKind::Declaration
+            } else {
+                AnnotationTargetKind::None
+            }
+        } else if t == ctx.names.elem_field || t == ctx.names.elem_record_component {
+            if skind == Kind::Var && sowner_kind != Kind::Mth {
+                AnnotationTargetKind::Declaration
+            } else {
+                AnnotationTargetKind::None
+            }
+        } else if t == ctx.names.elem_method {
+            if skind == Kind::Mth && !is_ctor {
+                AnnotationTargetKind::Declaration
+            } else {
+                AnnotationTargetKind::None
+            }
+        } else if t == ctx.names.elem_parameter {
+            if skind == Kind::Var && sowner_kind == Kind::Mth && (sflags & flags::PARAMETER) != 0 {
+                AnnotationTargetKind::Declaration
+            } else {
+                AnnotationTargetKind::None
+            }
+        } else if t == ctx.names.elem_constructor {
+            if is_ctor {
+                AnnotationTargetKind::Declaration
+            } else {
+                AnnotationTargetKind::None
+            }
+        } else if t == ctx.names.elem_local_variable {
+            if skind == Kind::Var && sowner_kind == Kind::Mth && (sflags & flags::PARAMETER) == 0 {
+                AnnotationTargetKind::Declaration
+            } else {
+                AnnotationTargetKind::None
+            }
+        } else if t == ctx.names.elem_annotation_type {
+            if skind == Kind::Typ && (sflags & flags::ANNOTATION) != 0 {
+                AnnotationTargetKind::Declaration
+            } else {
+                AnnotationTargetKind::None
+            }
+        } else if t == ctx.names.elem_package {
+            if skind == Kind::Pck {
+                AnnotationTargetKind::Declaration
+            } else {
+                AnnotationTargetKind::None
+            }
+        } else if t == ctx.names.elem_type_use {
+            let ret_non_void = skind == Kind::Mth
+                && !is_ctor
+                && ctx.types[types::return_type(ctx, sty)].tag != TypeTag::Void;
+            if skind == Kind::Typ || skind == Kind::Var || ret_non_void || is_ctor {
+                AnnotationTargetKind::Type
+            } else {
+                AnnotationTargetKind::None
+            }
+        } else if t == ctx.names.elem_type_parameter {
+            AnnotationTargetKind::None
+        } else if t == ctx.names.elem_module {
+            if skind == Kind::Mdl {
+                AnnotationTargetKind::Declaration
+            } else {
+                AnnotationTargetKind::None
+            }
+        } else {
+            AnnotationTargetKind::Declaration
+        };
+
+        acc = match (acc, piece) {
+            (AnnotationTargetKind::None, x) | (x, AnnotationTargetKind::None) => x,
+            (a, b) if a == b => a,
+            _ => AnnotationTargetKind::Both,
+        };
+    }
+    acc
+}
+
+fn append_unique_type_attribute(
+    ctx: &mut CompilerContext<'_>,
+    sym: SymId,
+    tc: TypeCompound,
+) {
+    let dup = ctx.syms[sym].metadata.type_attributes.iter().any(|existing| {
+        existing.compound.ty == tc.compound.ty
+            && existing.position.target_type == tc.position.target_type
+            && existing.position.pos == tc.position.pos
+            && existing.position.location == tc.position.location
+            && existing.position.type_index == tc.position.type_index
+            && existing.position.parameter_index == tc.position.parameter_index
+            && existing.position.bound_index == tc.position.bound_index
+    });
+    if !dup {
+        ctx.syms[sym].metadata.type_attributes.push(tc);
+    }
+}
+
+/// Compute `location` path entries for a type annotation written in a declaration modifier
+/// position (e.g. `@A String[]` -> `[ARRAY]`, `@A Outer.Inner` -> `[INNER_TYPE]` if `Outer` is nested).
+fn location_for_decl_type_annotation(
+    ctx: &CompilerContext<'_>,
+    typetree: Option<TreeId>,
+    sym_ty: Option<TypeId>,
+) -> Vec<TypePathEntry> {
+    let mut loc = Vec::new();
+    let Some(mut cur_tree) = typetree else {
+        return loc;
+    };
+
+    // 1. Peel array dimensions from the type AST (`TypeAnnotations.rewriteArrayType`).
+    loop {
+        match ctx.trees[cur_tree].kind {
+            TreeKind::AnnotatedType {
+                underlying_type, ..
+            } => {
+                cur_tree = underlying_type;
+            }
+            TreeKind::TypeArray { elemtype } => {
+                loc.push(TYPE_PATH_ARRAY);
+                cur_tree = elemtype;
+            }
+            _ => break,
+        }
+    }
+
+    // 2. For nested class types (`TypeAnnotations.java:467-543`), count enclosing types
+    //    above the leftmost written type segment.
+    let mut cur_ty = ctx.trees[cur_tree].ty.or_else(|| {
+        let mut t = sym_ty?;
+        while ctx.types[t].tag == TypeTag::Array {
+            t = types::elemtype(ctx, t)?;
+        }
+        Some(t)
+    });
+    if let Some(mut encl_ty) = cur_ty {
+        let mut encl_tr = cur_tree;
+        while !types::is_erroneous(ctx, encl_ty) && ctx.types[encl_ty].tag == TypeTag::Class {
+            match ctx.trees[encl_tr].kind {
+                TreeKind::Select { selected, .. } => {
+                    let next = types::enclosing_type(ctx, encl_ty);
+                    if next == ctx.symtab.no_type {
+                        break;
+                    }
+                    encl_ty = next;
+                    encl_tr = selected;
+                }
+                TreeKind::TypeApply { clazz, .. } => {
+                    encl_tr = clazz;
+                }
+                TreeKind::AnnotatedType {
+                    underlying_type, ..
+                } => {
+                    encl_tr = underlying_type;
+                }
+                _ => break,
+            }
+        }
+        let mut top_ty = encl_ty;
+        while ctx.types[top_ty].tag == TypeTag::Class {
+            let next = types::enclosing_type(ctx, top_ty);
+            if next == ctx.symtab.no_type || types::is_erroneous(ctx, next) {
+                break;
+            }
+            loc.push(TYPE_PATH_INNER_TYPE);
+            top_ty = next;
+        }
+    }
+    let _ = cur_ty.take();
+    loc
+}
+
+/// Prepend `INNER_TYPE` entries for each enclosing class type of `ty`
+/// (`TypeAnnotations.locateNestedTypes`, lines 1071-1082).
+fn locate_nested_types(
+    ctx: &CompilerContext<'_>,
+    ty: TypeId,
+    location: &mut Vec<TypePathEntry>,
+) {
+    if ctx.types[ty].tag != TypeTag::Class {
+        return;
+    }
+    let mut depth = 0usize;
+    let mut cur = types::enclosing_type(ctx, ty);
+    while cur != ctx.symtab.no_type && !types::is_erroneous(ctx, cur) {
+        depth += 1;
+        cur = types::enclosing_type(ctx, cur);
+    }
+    if depth > 0 {
+        let mut prefix = vec![TYPE_PATH_INNER_TYPE; depth];
+        prefix.append(location);
+        *location = prefix;
+    }
+}
+
+/// Check if a type tree contains any `AnnotatedType` node (used to decide whether to
+/// pre-allocate a local `VarSymbol` before `Attr` runs).
+fn type_tree_has_annotations(ctx: &CompilerContext<'_>, tree: TreeId) -> bool {
+    match &ctx.trees[tree].kind {
+        TreeKind::AnnotatedType {
+            annotations,
+            underlying_type,
+        } => !annotations.is_empty() || type_tree_has_annotations(ctx, *underlying_type),
+        TreeKind::TypeArray { elemtype } => type_tree_has_annotations(ctx, *elemtype),
+        TreeKind::TypeApply { clazz, arguments } => {
+            type_tree_has_annotations(ctx, *clazz)
+                || arguments.iter().any(|&a| type_tree_has_annotations(ctx, a))
+        }
+        TreeKind::Wildcard { inner: Some(i), .. } => type_tree_has_annotations(ctx, *i),
+        TreeKind::TypeIntersection { bounds } => {
+            bounds.iter().any(|&b| type_tree_has_annotations(ctx, b))
+        }
+        TreeKind::TypeUnion { alternatives } => {
+            alternatives.iter().any(|&a| type_tree_has_annotations(ctx, a))
+        }
+        TreeKind::Select { selected, .. } => type_tree_has_annotations(ctx, *selected),
+        _ => false,
+    }
+}
+
+struct TypeAnnotationOrganizer<'a, 'cp> {
+    ctx: &'a mut CompilerContext<'cp>,
+    class_sym: SymId,
+    owner_sym: SymId,
+    env: EnvId,
+    sig_only: bool,
+    current_lambda: Option<TreeId>,
+    frames: Vec<TreeId>,
+    local_var_ctx: LocalVarContext,
+}
+
+impl TypeAnnotationOrganizer<'_, '_> {
+    fn scan_class_root(&mut self, cdef: TreeId) {
+        let (typarams, extending, implementing, defs) = match &self.ctx.trees[cdef].kind {
+            TreeKind::ClassDecl {
+                typarams,
+                extending,
+                implementing,
+                defs,
+                ..
+            } => (
+                typarams.clone(),
+                *extending,
+                implementing.clone(),
+                defs.clone(),
+            ),
+            _ => return,
+        };
+
+        self.frames.push(cdef);
+        if self.sig_only {
+            for tp in typarams {
+                self.scan(tp);
+            }
+            if let Some(ext) = extending {
+                self.scan(ext);
+            }
+            for itf in implementing {
+                self.scan(itf);
+            }
+            for &def in &defs {
+                if !matches!(self.ctx.trees[def].kind, TreeKind::ClassDecl { .. }) {
+                    self.scan(def);
+                }
+            }
+            // Pre-validate anonymous class supertype annotations inside field initializers
+            // (matches javac TypeEnter/Annotate validation ordering before body expressions).
+            for &def in &defs {
+                if let TreeKind::VarDecl {
+                    init: Some(init_e), ..
+                } = self.ctx.trees[def].kind
+                {
+                    self.prevalidate_anon_extends(init_e);
+                }
+            }
+        } else {
+            for def in defs {
+                if !matches!(self.ctx.trees[def].kind, TreeKind::ClassDecl { .. }) {
+                    self.scan(def);
+                }
+            }
+        }
+        self.frames.pop();
+    }
+
+    fn prevalidate_anon_extends(&mut self, expr: TreeId) {
+        match self.ctx.trees[expr].kind.clone() {
+            TreeKind::NewClass {
+                def: Some(_),
+                clazz,
+                args,
+                ..
+            } => {
+                self.prevalidate_type_tree(clazz);
+                for a in args {
+                    self.prevalidate_anon_extends(a);
+                }
+            }
+            TreeKind::Parens { expr: inner } | TreeKind::TypeCast { expr: inner, .. } => {
+                self.prevalidate_anon_extends(inner);
+            }
+            _ => {}
+        }
+    }
+
+    fn prevalidate_type_tree(&mut self, tree: TreeId) {
+        match self.ctx.trees[tree].kind.clone() {
+            TreeKind::AnnotatedType {
+                annotations,
+                underlying_type,
+            } => {
+                let first = PREPROCESSED_TYPE_TREES.with(|s| s.borrow_mut().insert(tree));
+                if first {
+                    let _ = enter_type_annotations_compounds(
+                        self.ctx,
+                        &annotations,
+                        self.env,
+                        None,
+                        false,
+                    );
+                }
+                self.prevalidate_type_tree(underlying_type);
+            }
+            TreeKind::TypeApply { clazz, arguments } => {
+                self.prevalidate_type_tree(clazz);
+                for a in arguments {
+                    self.prevalidate_type_tree(a);
+                }
+            }
+            TreeKind::TypeArray { elemtype } => self.prevalidate_type_tree(elemtype),
+            TreeKind::Wildcard { inner: Some(i), .. } => self.prevalidate_type_tree(i),
+            _ => {}
+        }
+    }
+
+    /// Separate `DECLARATION` vs `TYPE` annotations on `sym` (`TypeAnnotations.separateAnnotationsKinds`).
+    fn separate_annotations_kinds(
+        &mut self,
+        sym: SymId,
+        vartype: Option<TreeId>,
+        mut base_pos: TypeAnnotationPosition,
+        propagate_to_owner: Option<SymId>,
+    ) {
+        let all_attrs = self.ctx.syms[sym].metadata.attributes.clone();
+        if all_attrs.is_empty() {
+            return;
+        }
+        let mut decl_attrs = Vec::with_capacity(all_attrs.len());
+        let mut type_compounds = Vec::new();
+
+        for compound in all_attrs {
+            match annotation_target_kind(self.ctx, &compound, sym) {
+                AnnotationTargetKind::Declaration => {
+                    decl_attrs.push(compound);
+                }
+                AnnotationTargetKind::Both => {
+                    decl_attrs.push(compound.clone());
+                    type_compounds.push(compound);
+                }
+                AnnotationTargetKind::Type => {
+                    type_compounds.push(compound);
+                }
+                AnnotationTargetKind::None => {}
+            }
+        }
+
+        if type_compounds.is_empty() {
+            return;
+        }
+
+        self.ctx.syms[sym].metadata.attributes = decl_attrs;
+
+        let loc = location_for_decl_type_annotation(self.ctx, vartype, Some(self.ctx.syms[sym].ty));
+        base_pos.location = loc;
+
+        for compound in type_compounds {
+            let tc = TypeCompound {
+                compound,
+                position: base_pos.clone(),
+            };
+            append_unique_type_attribute(self.ctx, sym, tc.clone());
+            if let Some(owner) = propagate_to_owner {
+                append_unique_type_attribute(self.ctx, owner, tc);
+            }
+        }
+    }
+
+    fn scan(&mut self, tree: TreeId) {
+        self.frames.push(tree);
+        self.visit(tree);
+        self.frames.pop();
+    }
+
+    #[expect(clippy::too_many_lines, reason = "exhaustive AST traversal for TypeAnnotations")]
+    fn visit(&mut self, tree: TreeId) {
+        match self.ctx.trees[tree].kind.clone() {
+            TreeKind::ClassDecl { .. } => {
+                // Nested classes get their own `organize_type_annotations_class` call.
+            }
+            TreeKind::MethodDecl {
+                mods,
+                typarams,
+                restype,
+                recvparam,
+                params,
+                thrown,
+                body,
+                default_value,
+                sym,
+                ..
+            } => {
+                let Some(msym) = sym else {
+                    return;
+                };
+                let prev_owner = self.owner_sym;
+                self.owner_sym = msym;
+
+                if self.sig_only {
+                    let is_ctor = self.ctx.syms[msym].name == self.ctx.names.init;
+                    let has_mod_anns = matches!(
+                        &self.ctx.trees[mods].kind,
+                        TreeKind::Modifiers { annotations, .. } if !annotations.is_empty()
+                    );
+                    if has_mod_anns {
+                        let pos = TypeAnnotationPosition {
+                            target_type: TargetType::MethodReturn,
+                            pos: restype.map_or(self.ctx.trees[tree].pos, |rt| self.ctx.trees[rt].pos),
+                            ..TypeAnnotationPosition::default()
+                        };
+                        self.separate_annotations_kinds(
+                            msym,
+                            if is_ctor { None } else { restype },
+                            pos,
+                            None,
+                        );
+                    }
+                    if let Some(rp) = recvparam
+                        && let TreeKind::VarDecl {
+                            mods: rp_mods,
+                            vartype: rp_vt,
+                            sym: Some(rp_sym),
+                            ..
+                        } = self.ctx.trees[rp].kind
+                        && matches!(
+                            &self.ctx.trees[rp_mods].kind,
+                            TreeKind::Modifiers { annotations, .. } if !annotations.is_empty()
+                        )
+                    {
+                        let pos = TypeAnnotationPosition {
+                            target_type: TargetType::MethodReceiver,
+                            pos: rp_vt.map_or(self.ctx.trees[rp].pos, |t| self.ctx.trees[t].pos),
+                            ..TypeAnnotationPosition::default()
+                        };
+                        self.separate_annotations_kinds(rp_sym, rp_vt, pos, Some(msym));
+                    }
+                    for (idx, &p) in params.iter().enumerate() {
+                        if let TreeKind::VarDecl {
+                            mods: p_mods,
+                            vartype: p_vt,
+                            sym: Some(p_sym),
+                            ..
+                        } = self.ctx.trees[p].kind
+                            && matches!(
+                                &self.ctx.trees[p_mods].kind,
+                                TreeKind::Modifiers { annotations, .. } if !annotations.is_empty()
+                            )
+                        {
+                            let pos = TypeAnnotationPosition {
+                                target_type: TargetType::MethodFormalParameter,
+                                parameter_index: idx as i32,
+                                pos: p_vt.map_or(self.ctx.trees[p].pos, |t| self.ctx.trees[t].pos),
+                                ..TypeAnnotationPosition::default()
+                            };
+                            self.separate_annotations_kinds(p_sym, p_vt, pos, Some(msym));
+                        }
+                    }
+
+                    if let Some(rt) = restype {
+                        self.scan(rt);
+                    }
+                    for tp in typarams {
+                        self.scan(tp);
+                    }
+                    if let Some(rp) = recvparam {
+                        self.scan(rp);
+                    }
+                    for p in params {
+                        self.scan(p);
+                    }
+                    for th in thrown {
+                        self.scan(th);
+                    }
+                } else {
+                    if let Some(dv) = default_value {
+                        self.scan(dv);
+                    }
+                    if let Some(b) = body {
+                        self.scan(b);
+                    }
+                }
+
+                self.owner_sym = prev_owner;
+            }
+            TreeKind::VarDecl {
+                mods,
+                name,
+                vartype,
+                init,
+                sym,
+                ..
+            } => {
+                if self.sig_only {
+                    if let Some(vsym) = sym {
+                        let is_field = self.ctx.syms[vsym].kind == Kind::Var
+                            && self.ctx.syms[vsym]
+                                .owner
+                                .is_some_and(|o| self.ctx.syms[o].kind == Kind::Typ)
+                            && (self.ctx.syms[vsym].flags & flags::ENUM) == 0;
+                        if is_field {
+                            let has_mod_anns = matches!(
+                                &self.ctx.trees[mods].kind,
+                                TreeKind::Modifiers { annotations, .. } if !annotations.is_empty()
+                            );
+                            if has_mod_anns {
+                                let pos = TypeAnnotationPosition {
+                                    target_type: TargetType::Field,
+                                    pos: self.ctx.trees[tree].pos,
+                                    ..TypeAnnotationPosition::default()
+                                };
+                                self.separate_annotations_kinds(vsym, vartype, pos, None);
+                            }
+                        }
+                        if let Some(vt) = vartype {
+                            self.scan(vt);
+                        }
+                        // Copy field type annotations to matching RecordComponent if this is a record.
+                        if is_field && (self.ctx.syms[vsym].flags & flags::RECORD) != 0 {
+                            let tas = self.ctx.syms[vsym].metadata.type_attributes.clone();
+                            if !tas.is_empty()
+                                && let SymKind::Class(ref cdata) =
+                                    self.ctx.syms[self.class_sym].detail
+                            {
+                                let rc_opt = cdata
+                                    .record_components
+                                    .iter()
+                                    .copied()
+                                    .find(|&rc| self.ctx.syms[rc].name == self.ctx.syms[vsym].name);
+                                if let Some(rc_sym) = rc_opt {
+                                    for tc in tas {
+                                        append_unique_type_attribute(self.ctx, rc_sym, tc);
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(vt) = vartype {
+                        self.scan(vt);
+                    }
+                } else {
+                    // Body phase: distinguish field initializer vs local/resource/catch variable.
+                    let is_field = sym.is_some_and(|s| {
+                        self.ctx.syms[s].kind == Kind::Var
+                            && self.ctx.syms[s]
+                                .owner
+                                .is_some_and(|o| self.ctx.syms[o].kind == Kind::Typ)
+                    });
+                    if is_field {
+                        if let Some(init_e) = init {
+                            let prev_owner = self.owner_sym;
+                            self.owner_sym = self.class_sym;
+                            self.scan(init_e);
+                            self.owner_sym = prev_owner;
+                        }
+                    } else {
+                        // Local variable, resource variable, catch parameter, or binding variable.
+                        let (mod_flags, mod_anns) = match &self.ctx.trees[mods].kind {
+                            TreeKind::Modifiers { flags, annotations } => {
+                                (*flags, annotations.clone())
+                            }
+                            _ => (0, Vec::new()),
+                        };
+                        let has_type_anns = vartype
+                            .is_some_and(|vt| type_tree_has_annotations(self.ctx, vt));
+                        let vsym_opt = if let Some(existing) = sym {
+                            Some(existing)
+                        } else if !mod_anns.is_empty() || has_type_anns {
+                            // Pre-allocate local VarSymbol so `Attr.enter_local_var_sym` reuses it
+                            // and `Code.fill_local_var_position` sees its `type_attributes`.
+                            let placeholder_ty = if let Some(vt) = vartype {
+                                self.ctx.trees[vt].ty.unwrap_or(self.ctx.symtab.object_type)
+                            } else {
+                                self.ctx.symtab.no_type
+                            };
+                            let alloc = self.ctx.syms.alloc(SymData {
+                                kind: Kind::Var,
+                                flags: mod_flags,
+                                name,
+                                owner: Some(self.owner_sym),
+                                ty: placeholder_ty,
+                                erasure_field: None,
+                                completer: Completer::None,
+                                metadata: SymbolMetadata::default(),
+                                detail: SymKind::Var(VarSymData {
+                                    pos: self.ctx.trees[tree].pos,
+                                    ..Default::default()
+                                }),
+                            });
+                            if let TreeKind::VarDecl {
+                                sym: ref mut slot, ..
+                            } = self.ctx.trees[tree].kind
+                            {
+                                *slot = Some(alloc);
+                            }
+                            Some(alloc)
+                        } else {
+                            None
+                        };
+
+                        if let Some(vsym) = vsym_opt
+                            && !mod_anns.is_empty()
+                        {
+                            enter_annotations(self.ctx, &mod_anns, self.env, vsym);
+                            // `var`-inferred locals do not take type annotations.
+                            if vartype.is_some() {
+                                let target_type = match self.local_var_ctx {
+                                    LocalVarContext::Local => TargetType::LocalVariable,
+                                    LocalVarContext::Resource => TargetType::ResourceVariable,
+                                    LocalVarContext::Exception => TargetType::ExceptionParameter,
+                                };
+                                let pos = TypeAnnotationPosition {
+                                    target_type,
+                                    pos: self.ctx.trees[tree].pos,
+                                    on_lambda: self.current_lambda,
+                                    ..TypeAnnotationPosition::default()
+                                };
+                                self.separate_annotations_kinds(vsym, vartype, pos, None);
+                            }
+                        }
+                        if let Some(vt) = vartype {
+                            self.scan(vt);
+                        }
+                        if let Some(init_e) = init {
+                            self.scan(init_e);
+                        }
+                    }
+                }
+            }
+            TreeKind::AnnotatedType {
+                annotations,
+                underlying_type,
+            } => {
+                let already = PREPROCESSED_TYPE_TREES.with(|s| s.borrow().contains(&tree));
+                if !already {
+                    let compounds = enter_type_annotations_compounds(
+                        self.ctx,
+                        &annotations,
+                        self.env,
+                        None,
+                        false,
+                    );
+                    if let Some((target_sym, position)) = self.resolve_current_position(tree) {
+                        for compound in compounds {
+                            let tc = TypeCompound {
+                                compound,
+                                position: position.clone(),
+                            };
+                            append_unique_type_attribute(self.ctx, target_sym, tc);
+                        }
+                    }
+                }
+                self.scan(underlying_type);
+            }
+            TreeKind::TypeParameter {
+                annotations,
+                bounds,
+                ..
+            } => {
+                if !annotations.is_empty() {
+                    let compounds = enter_type_annotations_compounds(
+                        self.ctx,
+                        &annotations,
+                        self.env,
+                        None,
+                        true,
+                    );
+                    if let Some((target_sym, position)) = self.resolve_type_param_position(tree) {
+                        for compound in compounds {
+                            let tc = TypeCompound {
+                                compound,
+                                position: position.clone(),
+                            };
+                            append_unique_type_attribute(self.ctx, target_sym, tc);
+                        }
+                    }
+                }
+                for b in bounds {
+                    self.scan(b);
+                }
+            }
+            TreeKind::TypeArray { elemtype } => self.scan(elemtype),
+            TreeKind::TypeApply { clazz, arguments } => {
+                self.scan(clazz);
+                for a in arguments {
+                    self.scan(a);
+                }
+            }
+            TreeKind::Wildcard { inner: Some(i), .. } => self.scan(i),
+            TreeKind::TypeIntersection { bounds } => {
+                for b in bounds {
+                    self.scan(b);
+                }
+            }
+            TreeKind::TypeUnion { alternatives } => {
+                for a in alternatives {
+                    self.scan(a);
+                }
+            }
+            TreeKind::Block { stats, .. } => {
+                if !self.sig_only {
+                    for st in stats {
+                        self.scan(st);
+                    }
+                }
+            }
+            TreeKind::NewArray {
+                elemtype,
+                dims,
+                annotations,
+                dim_annotations,
+                elems,
+            } => {
+                let tree_pos = self.ctx.trees[tree].pos;
+                if !annotations.is_empty() {
+                    let compounds = enter_type_annotations_compounds(
+                        self.ctx,
+                        &annotations,
+                        self.env,
+                        None,
+                        false,
+                    );
+                    let position = TypeAnnotationPosition {
+                        target_type: TargetType::New,
+                        pos: tree_pos,
+                        on_lambda: self.current_lambda,
+                        ..TypeAnnotationPosition::default()
+                    };
+                    for compound in compounds {
+                        append_unique_type_attribute(
+                            self.ctx,
+                            self.owner_sym,
+                            TypeCompound {
+                                compound,
+                                position: position.clone(),
+                            },
+                        );
+                    }
+                }
+
+                let mut depth = Vec::new();
+                for (i, da) in dim_annotations.iter().enumerate() {
+                    if i > 0 {
+                        depth.push(TYPE_PATH_ARRAY);
+                    }
+                    if !da.is_empty() {
+                        let compounds = enter_type_annotations_compounds(
+                            self.ctx,
+                            da,
+                            self.env,
+                            None,
+                            false,
+                        );
+                        let position = TypeAnnotationPosition {
+                            target_type: TargetType::New,
+                            location: depth.clone(),
+                            pos: tree_pos,
+                            on_lambda: self.current_lambda,
+                            ..TypeAnnotationPosition::default()
+                        };
+                        for compound in compounds {
+                            append_unique_type_attribute(
+                                self.ctx,
+                                self.owner_sym,
+                                TypeCompound {
+                                    compound,
+                                    position: position.clone(),
+                                },
+                            );
+                        }
+                    }
+                }
+
+                // Element type annotations (`new @A int[1]` -> location `[ARRAY, ...]`).
+                depth.push(TYPE_PATH_ARRAY);
+                let mut cur_elem = elemtype;
+                while let Some(et) = cur_elem {
+                    match self.ctx.trees[et].kind.clone() {
+                        TreeKind::AnnotatedType {
+                            annotations: et_anns,
+                            underlying_type,
+                        } => {
+                            let compounds = enter_type_annotations_compounds(
+                                self.ctx,
+                                &et_anns,
+                                self.env,
+                                None,
+                                false,
+                            );
+                            let mut loc = depth.clone();
+                            if let Some(uty) = self.ctx.trees[underlying_type].ty {
+                                let mut nested = Vec::new();
+                                locate_nested_types(self.ctx, uty, &mut nested);
+                                loc.extend(nested);
+                            }
+                            let position = TypeAnnotationPosition {
+                                target_type: TargetType::New,
+                                location: loc,
+                                pos: tree_pos,
+                                on_lambda: self.current_lambda,
+                                ..TypeAnnotationPosition::default()
+                            };
+                            for compound in compounds {
+                                append_unique_type_attribute(
+                                    self.ctx,
+                                    self.owner_sym,
+                                    TypeCompound {
+                                        compound,
+                                        position: position.clone(),
+                                    },
+                                );
+                            }
+                            cur_elem = Some(underlying_type);
+                        }
+                        TreeKind::TypeArray { elemtype: inner } => {
+                            depth.push(TYPE_PATH_ARRAY);
+                            cur_elem = Some(inner);
+                        }
+                        TreeKind::Select { selected, .. } => {
+                            cur_elem = Some(selected);
+                        }
+                        _ => break,
+                    }
+                }
+
+                for d in dims {
+                    self.scan(d);
+                }
+                if let Some(el) = elems {
+                    for e in el {
+                        self.scan(e);
+                    }
+                }
+            }
+            TreeKind::NewClass {
+                encl,
+                typeargs,
+                clazz,
+                args,
+                def,
+                ..
+            } => {
+                if let Some(e) = encl {
+                    self.scan(e);
+                }
+                for ta in typeargs {
+                    self.scan(ta);
+                }
+                if def.is_none() {
+                    self.scan(clazz);
+                }
+                for a in args {
+                    self.scan(a);
+                }
+            }
+            TreeKind::TypeCast { clazz, expr } => {
+                self.scan(clazz);
+                self.scan(expr);
+            }
+            TreeKind::InstanceOf { expr, pattern } => {
+                self.scan(expr);
+                self.scan(pattern);
+            }
+            TreeKind::BindingPattern { var } => {
+                self.scan(var);
+            }
+            TreeKind::RecordPattern { nested, .. } => {
+                for n in nested {
+                    self.scan(n);
+                }
+            }
+            TreeKind::Exec { expr }
+            | TreeKind::Throw { expr }
+            | TreeKind::Parens { expr }
+            | TreeKind::Yield { value: expr, .. } => {
+                self.scan(expr);
+            }
+            TreeKind::Return { expr: Some(e) } => self.scan(e),
+            TreeKind::Assert { cond, detail } => {
+                self.scan(cond);
+                if let Some(d) = detail {
+                    self.scan(d);
+                }
+            }
+            TreeKind::Synchronized { lock, body } => {
+                self.scan(lock);
+                self.scan(body);
+            }
+            TreeKind::LabeledStatement { body, .. } => self.scan(body),
+            TreeKind::If {
+                cond,
+                thenpart,
+                elsepart,
+            } => {
+                self.scan(cond);
+                self.scan(thenpart);
+                if let Some(el) = elsepart {
+                    self.scan(el);
+                }
+            }
+            TreeKind::WhileLoop { cond, body } | TreeKind::DoWhileLoop { body, cond } => {
+                self.scan(cond);
+                self.scan(body);
+            }
+            TreeKind::ForLoop {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                for s in init {
+                    self.scan(s);
+                }
+                if let Some(c) = cond {
+                    self.scan(c);
+                }
+                for s in step {
+                    self.scan(s);
+                }
+                self.scan(body);
+            }
+            TreeKind::EnhancedForLoop { var, expr, body } => {
+                self.scan(var);
+                self.scan(expr);
+                self.scan(body);
+            }
+            TreeKind::Try {
+                resources,
+                body,
+                catchers,
+                finalizer,
+                ..
+            } => {
+                let prev_ctx = self.local_var_ctx;
+                self.local_var_ctx = LocalVarContext::Resource;
+                for r in resources {
+                    self.scan(r);
+                }
+                self.local_var_ctx = prev_ctx;
+                self.scan(body);
+                for c in catchers {
+                    self.scan(c);
+                }
+                if let Some(f) = finalizer {
+                    self.scan(f);
+                }
+            }
+            TreeKind::Catch { param, body } => {
+                let prev_ctx = self.local_var_ctx;
+                self.local_var_ctx = LocalVarContext::Exception;
+                self.scan(param);
+                self.local_var_ctx = prev_ctx;
+                self.scan(body);
+            }
+            TreeKind::Switch {
+                selector, cases, ..
+            }
+            | TreeKind::SwitchExpression {
+                selector, cases, ..
+            } => {
+                self.scan(selector);
+                for c in cases {
+                    self.scan(c);
+                }
+            }
+            TreeKind::Case {
+                labels,
+                guard,
+                stats,
+                ..
+            } => {
+                for l in labels {
+                    self.scan(l);
+                }
+                if let Some(g) = guard {
+                    self.scan(g);
+                }
+                for s in stats {
+                    self.scan(s);
+                }
+            }
+            TreeKind::ConstantCaseLabel { expr } => self.scan(expr),
+            TreeKind::PatternCaseLabel { pat } => self.scan(pat),
+            TreeKind::Apply {
+                typeargs,
+                meth,
+                args,
+                ..
+            } => {
+                for ta in typeargs {
+                    self.scan(ta);
+                }
+                self.scan(meth);
+                for a in args {
+                    self.scan(a);
+                }
+            }
+            TreeKind::Assign { lhs, rhs } | TreeKind::AssignOp { lhs, rhs, .. } => {
+                self.scan(lhs);
+                self.scan(rhs);
+            }
+            TreeKind::Binary { lhs, rhs, .. } => {
+                self.scan(lhs);
+                self.scan(rhs);
+            }
+            TreeKind::Unary { arg, .. } => self.scan(arg),
+            TreeKind::Conditional {
+                cond,
+                truepart,
+                falsepart,
+                ..
+            } => {
+                self.scan(cond);
+                self.scan(truepart);
+                self.scan(falsepart);
+            }
+            TreeKind::Lambda { params, body, .. } => {
+                let prev_lambda = self.current_lambda;
+                self.current_lambda = Some(tree);
+                for p in params {
+                    self.scan(p);
+                }
+                self.scan(body);
+                self.current_lambda = prev_lambda;
+            }
+            TreeKind::MemberReference { expr, typeargs, .. } => {
+                self.scan(expr);
+                if let Some(tas) = typeargs {
+                    for ta in tas {
+                        self.scan(ta);
+                    }
+                }
+            }
+            TreeKind::Select { selected, .. } => self.scan(selected),
+            TreeKind::Indexed { indexed, index } => {
+                self.scan(indexed);
+                self.scan(index);
+            }
+            _ => {}
+        }
+    }
+
+    fn resolve_current_position(
+        &self,
+        ann_type_tree: TreeId,
+    ) -> Option<(SymId, TypeAnnotationPosition)> {
+        let idx = self.frames.len().checked_sub(1)?;
+        self.resolve_frame(ann_type_tree, idx, 0, Vec::new())
+    }
+
+    fn resolve_type_param_position(
+        &self,
+        tp_tree: TreeId,
+    ) -> Option<(SymId, TypeAnnotationPosition)> {
+        let parent_idx = self.frames.len().checked_sub(2)?;
+        self.resolve_frame(tp_tree, parent_idx, 0, Vec::new())
+    }
+
+    /// Port of `TypeAnnotations.TypeAnnotationPositions.resolveFrame` (lines 690-1069).
+    /// Walks up `self.frames[..=frame_idx]` to build the exact `TypeAnnotationPosition`
+    /// and determine the owning `SymId` where the `TypeCompound` should be attached.
+    fn resolve_frame(
+        &self,
+        tree: TreeId,
+        frame_idx: usize,
+        outer_type_index: i32,
+        mut location: Vec<TypePathEntry>,
+    ) -> Option<(SymId, TypeAnnotationPosition)> {
+        let frame = self.frames[frame_idx];
+        let frame_pos = self.ctx.trees[frame].pos;
+
+        match &self.ctx.trees[frame].kind {
+            TreeKind::TypeCast { .. } => Some((
+                self.owner_sym,
+                TypeAnnotationPosition {
+                    target_type: TargetType::Cast,
+                    location,
+                    pos: frame_pos,
+                    type_index: outer_type_index,
+                    on_lambda: self.current_lambda,
+                    ..TypeAnnotationPosition::default()
+                },
+            )),
+            TreeKind::InstanceOf { .. } => Some((
+                self.owner_sym,
+                TypeAnnotationPosition {
+                    target_type: TargetType::Instanceof,
+                    location,
+                    pos: frame_pos,
+                    on_lambda: self.current_lambda,
+                    ..TypeAnnotationPosition::default()
+                },
+            )),
+            TreeKind::NewClass {
+                def, typeargs, ..
+            } => {
+                if let Some(anon_cdef) = *def {
+                    let type_index = if let TreeKind::ClassDecl {
+                        ref implementing, ..
+                    } = self.ctx.trees[anon_cdef].kind
+                        && let Some(i) = implementing.iter().position(|&t| t == tree)
+                    {
+                        i as i32
+                    } else {
+                        -1
+                    };
+                    Some((
+                        self.owner_sym,
+                        TypeAnnotationPosition {
+                            target_type: TargetType::ClassExtends,
+                            location,
+                            pos: frame_pos,
+                            type_index,
+                            on_lambda: self.current_lambda,
+                            ..TypeAnnotationPosition::default()
+                        },
+                    ))
+                } else if let Some(i) = typeargs.iter().position(|&t| t == tree) {
+                    Some((
+                        self.owner_sym,
+                        TypeAnnotationPosition {
+                            target_type: TargetType::ConstructorInvocationTypeArgument,
+                            location,
+                            pos: frame_pos,
+                            type_index: i as i32,
+                            on_lambda: self.current_lambda,
+                            ..TypeAnnotationPosition::default()
+                        },
+                    ))
+                } else {
+                    Some((
+                        self.owner_sym,
+                        TypeAnnotationPosition {
+                            target_type: TargetType::New,
+                            location,
+                            pos: frame_pos,
+                            on_lambda: self.current_lambda,
+                            ..TypeAnnotationPosition::default()
+                        },
+                    ))
+                }
+            }
+            TreeKind::NewArray { .. } => Some((
+                self.owner_sym,
+                TypeAnnotationPosition {
+                    target_type: TargetType::New,
+                    location,
+                    pos: frame_pos,
+                    on_lambda: self.current_lambda,
+                    ..TypeAnnotationPosition::default()
+                },
+            )),
+            TreeKind::ClassDecl {
+                extending,
+                implementing,
+                typarams,
+                ..
+            } => {
+                if *extending == Some(tree) {
+                    Some((
+                        self.class_sym,
+                        TypeAnnotationPosition {
+                            target_type: TargetType::ClassExtends,
+                            location,
+                            pos: frame_pos,
+                            type_index: -1,
+                            on_lambda: self.current_lambda,
+                            ..TypeAnnotationPosition::default()
+                        },
+                    ))
+                } else if let Some(i) = implementing.iter().position(|&t| t == tree) {
+                    Some((
+                        self.class_sym,
+                        TypeAnnotationPosition {
+                            target_type: TargetType::ClassExtends,
+                            location,
+                            pos: frame_pos,
+                            type_index: i as i32,
+                            on_lambda: self.current_lambda,
+                            ..TypeAnnotationPosition::default()
+                        },
+                    ))
+                } else if let Some(i) = typarams.iter().position(|&t| t == tree) {
+                    Some((
+                        self.class_sym,
+                        TypeAnnotationPosition {
+                            target_type: TargetType::ClassTypeParameter,
+                            location,
+                            pos: frame_pos,
+                            parameter_index: i as i32,
+                            on_lambda: self.current_lambda,
+                            ..TypeAnnotationPosition::default()
+                        },
+                    ))
+                } else {
+                    None
+                }
+            }
+            TreeKind::MethodDecl {
+                thrown,
+                restype,
+                typarams,
+                sym,
+                ..
+            } => {
+                let msym = (*sym).unwrap_or(self.owner_sym);
+                if let Some(i) = thrown.iter().position(|&t| t == tree) {
+                    Some((
+                        msym,
+                        TypeAnnotationPosition {
+                            target_type: TargetType::Throws,
+                            location,
+                            pos: frame_pos,
+                            type_index: i as i32,
+                            on_lambda: self.current_lambda,
+                            ..TypeAnnotationPosition::default()
+                        },
+                    ))
+                } else if *restype == Some(tree) {
+                    Some((
+                        msym,
+                        TypeAnnotationPosition {
+                            target_type: TargetType::MethodReturn,
+                            location,
+                            pos: frame_pos,
+                            on_lambda: self.current_lambda,
+                            ..TypeAnnotationPosition::default()
+                        },
+                    ))
+                } else if let Some(i) = typarams.iter().position(|&t| t == tree) {
+                    Some((
+                        msym,
+                        TypeAnnotationPosition {
+                            target_type: TargetType::MethodTypeParameter,
+                            location,
+                            pos: frame_pos,
+                            parameter_index: i as i32,
+                            on_lambda: self.current_lambda,
+                            ..TypeAnnotationPosition::default()
+                        },
+                    ))
+                } else {
+                    None
+                }
+            }
+            TreeKind::TypeParameter { bounds, .. } => {
+                let parent_idx = frame_idx.checked_sub(1)?;
+                let parent = self.frames[parent_idx];
+                let first_is_iface = bounds
+                    .first()
+                    .and_then(|&b| self.ctx.trees[b].ty)
+                    .and_then(|ty| self.ctx.types[ty].tsym)
+                    .is_some_and(|s| (self.ctx.syms[s].flags & flags::INTERFACE) != 0);
+                let raw_idx = bounds.iter().position(|&b| b == tree)?;
+                let bound_index = if first_is_iface { raw_idx + 1 } else { raw_idx } as i32;
+                match &self.ctx.trees[parent].kind {
+                    TreeKind::ClassDecl { typarams, .. } => {
+                        let param_idx = typarams.iter().position(|&tp| tp == frame)? as i32;
+                        Some((
+                            self.class_sym,
+                            TypeAnnotationPosition {
+                                target_type: TargetType::ClassTypeParameterBound,
+                                location,
+                                pos: frame_pos,
+                                parameter_index: param_idx,
+                                bound_index,
+                                on_lambda: self.current_lambda,
+                                ..TypeAnnotationPosition::default()
+                            },
+                        ))
+                    }
+                    TreeKind::MethodDecl { typarams, sym, .. } => {
+                        let msym = (*sym).unwrap_or(self.owner_sym);
+                        let param_idx = typarams.iter().position(|&tp| tp == frame)? as i32;
+                        Some((
+                            msym,
+                            TypeAnnotationPosition {
+                                target_type: TargetType::MethodTypeParameterBound,
+                                location,
+                                pos: frame_pos,
+                                parameter_index: param_idx,
+                                bound_index,
+                                on_lambda: self.current_lambda,
+                                ..TypeAnnotationPosition::default()
+                            },
+                        ))
+                    }
+                    _ => None,
+                }
+            }
+            TreeKind::VarDecl { sym, name, .. } => {
+                let vsym = (*sym)?;
+                let is_field = self.ctx.syms[vsym]
+                    .owner
+                    .is_some_and(|o| self.ctx.syms[o].kind == Kind::Typ);
+                let is_param = (self.ctx.syms[vsym].flags & flags::PARAMETER) != 0;
+                if is_field {
+                    Some((
+                        vsym,
+                        TypeAnnotationPosition {
+                            target_type: TargetType::Field,
+                            location,
+                            pos: frame_pos,
+                            on_lambda: self.current_lambda,
+                            ..TypeAnnotationPosition::default()
+                        },
+                    ))
+                } else if is_param {
+                    let msym = self.ctx.syms[vsym].owner.unwrap_or(self.owner_sym);
+                    if *name == self.ctx.names._this {
+                        Some((
+                            msym,
+                            TypeAnnotationPosition {
+                                target_type: TargetType::MethodReceiver,
+                                location,
+                                pos: frame_pos,
+                                on_lambda: self.current_lambda,
+                                ..TypeAnnotationPosition::default()
+                            },
+                        ))
+                    } else {
+                        let param_index = self.find_method_param_index(frame_idx, frame)?;
+                        Some((
+                            msym,
+                            TypeAnnotationPosition {
+                                target_type: TargetType::MethodFormalParameter,
+                                location,
+                                pos: frame_pos,
+                                parameter_index: param_index as i32,
+                                on_lambda: self.current_lambda,
+                                ..TypeAnnotationPosition::default()
+                            },
+                        ))
+                    }
+                } else {
+                    let target_type = match self.local_var_ctx {
+                        LocalVarContext::Local => TargetType::LocalVariable,
+                        LocalVarContext::Resource => TargetType::ResourceVariable,
+                        LocalVarContext::Exception => TargetType::ExceptionParameter,
+                    };
+                    Some((
+                        vsym,
+                        TypeAnnotationPosition {
+                            target_type,
+                            location,
+                            pos: frame_pos,
+                            on_lambda: self.current_lambda,
+                            ..TypeAnnotationPosition::default()
+                        },
+                    ))
+                }
+            }
+            TreeKind::Apply { typeargs, meth, .. } => {
+                let type_index = typeargs.iter().position(|&t| t == tree)? as i32;
+                let is_ctor_call = match self.ctx.trees[*meth].kind {
+                    TreeKind::Ident { name, .. } => {
+                        name == self.ctx.names._this || name == self.ctx.names._super
+                    }
+                    TreeKind::Select { name, .. } => name == self.ctx.names._super,
+                    _ => false,
+                };
+                let target_type = if is_ctor_call {
+                    TargetType::ConstructorInvocationTypeArgument
+                } else {
+                    TargetType::MethodInvocationTypeArgument
+                };
+                Some((
+                    self.owner_sym,
+                    TypeAnnotationPosition {
+                        target_type,
+                        location,
+                        pos: frame_pos,
+                        type_index,
+                        on_lambda: self.current_lambda,
+                        ..TypeAnnotationPosition::default()
+                    },
+                ))
+            }
+            TreeKind::MemberReference {
+                mode,
+                expr,
+                typeargs,
+                ..
+            } => {
+                if *expr == tree {
+                    let target_type = match mode {
+                        RefMode::New => TargetType::ConstructorReference,
+                        RefMode::Invoke => TargetType::MethodReference,
+                    };
+                    Some((
+                        self.owner_sym,
+                        TypeAnnotationPosition {
+                            target_type,
+                            location,
+                            pos: frame_pos,
+                            on_lambda: self.current_lambda,
+                            ..TypeAnnotationPosition::default()
+                        },
+                    ))
+                } else if let Some(tas) = typeargs
+                    && let Some(i) = tas.iter().position(|&t| t == tree)
+                {
+                    let target_type = match mode {
+                        RefMode::New => TargetType::ConstructorReferenceTypeArgument,
+                        RefMode::Invoke => TargetType::MethodReferenceTypeArgument,
+                    };
+                    Some((
+                        self.owner_sym,
+                        TypeAnnotationPosition {
+                            target_type,
+                            location,
+                            pos: frame_pos,
+                            type_index: i as i32,
+                            on_lambda: self.current_lambda,
+                            ..TypeAnnotationPosition::default()
+                        },
+                    ))
+                } else {
+                    None
+                }
+            }
+            TreeKind::AnnotatedType {
+                underlying_type, ..
+            } => {
+                if frame == tree
+                    && let Some(utype) = self.ctx.trees[*underlying_type].ty
+                {
+                    let tag = self.ctx.types[utype].tag;
+                    if tag == TypeTag::Class {
+                        locate_nested_types(self.ctx, utype, &mut location);
+                    }
+                }
+                let parent_idx = frame_idx.checked_sub(1)?;
+                self.resolve_frame(frame, parent_idx, outer_type_index, location)
+            }
+            TreeKind::TypeArray { .. } => {
+                location.insert(0, TYPE_PATH_ARRAY);
+                let mut cur_idx = frame_idx;
+                while let Some(next_idx) = cur_idx.checked_sub(1) {
+                    let next_tree = self.frames[next_idx];
+                    match self.ctx.trees[next_tree].kind {
+                        TreeKind::TypeArray { .. } => {
+                            location.insert(0, TYPE_PATH_ARRAY);
+                            cur_idx = next_idx;
+                        }
+                        TreeKind::AnnotatedType { .. } => {
+                            cur_idx = next_idx;
+                        }
+                        _ => break,
+                    }
+                }
+                let parent_idx = cur_idx.checked_sub(1)?;
+                self.resolve_frame(self.frames[cur_idx], parent_idx, outer_type_index, location)
+            }
+            TreeKind::TypeApply {
+                clazz, arguments, ..
+            } => {
+                if *clazz != tree
+                    && let Some(arg_idx) = arguments.iter().position(|&a| a == tree)
+                {
+                    location.insert(0, type_path_type_arg(arg_idx));
+                    if let Some(ty) = self.ctx.trees[frame].ty {
+                        locate_nested_types(self.ctx, ty, &mut location);
+                    }
+                }
+                let parent_idx = frame_idx.checked_sub(1)?;
+                self.resolve_frame(frame, parent_idx, outer_type_index, location)
+            }
+            TreeKind::Wildcard { .. } => {
+                location.insert(0, TYPE_PATH_WILDCARD);
+                let parent_idx = frame_idx.checked_sub(1)?;
+                self.resolve_frame(frame, parent_idx, outer_type_index, location)
+            }
+            TreeKind::TypeIntersection { bounds } => {
+                let bidx = bounds.iter().position(|&b| b == tree).unwrap_or(0) as i32;
+                let parent_idx = frame_idx.checked_sub(1)?;
+                self.resolve_frame(frame, parent_idx, bidx, location)
+            }
+            TreeKind::TypeUnion { .. } | TreeKind::Select { .. } => {
+                let parent_idx = frame_idx.checked_sub(1)?;
+                self.resolve_frame(frame, parent_idx, outer_type_index, location)
+            }
+            _ => None,
+        }
+    }
+
+    fn find_method_param_index(&self, start_idx: usize, param: TreeId) -> Option<usize> {
+        let mut idx = start_idx;
+        while let Some(prev) = idx.checked_sub(1) {
+            idx = prev;
+            match &self.ctx.trees[self.frames[idx]].kind {
+                TreeKind::MethodDecl { params, .. } | TreeKind::Lambda { params, .. } => {
+                    return params.iter().position(|&p| p == param);
+                }
+                _ => {}
+            }
+        }
+        None
+    }
 }

@@ -441,7 +441,9 @@ impl Gen {
         {
             return sym;
         }
-        if sym_owner == ctx.types[ctx.symtab.object_type].tsym {
+        if sym_owner == ctx.types[ctx.symtab.object_type].tsym
+            && !site_tsym.is_some_and(|s| ctx.syms[s].is_interface())
+        {
             return sym;
         }
         if let Some(new_owner) = site_tsym {
@@ -1034,7 +1036,9 @@ impl Gen {
         let prev_method_tree = self.encl_method_tree.replace(tree);
         let prev_method_sym = self.encl_method_sym.replace(msym);
 
-        let erased_mtype = erasure(ctx, ctx.syms[msym].ty);
+        let erased_mtype = ctx.syms[msym]
+            .erasure_field
+            .unwrap_or_else(|| erasure(ctx, ctx.syms[msym].ty));
         let ret_ty = match &ctx.types[erased_mtype].kind {
             TypeKind::Method(mt) => mt.restype,
             _ => ctx.symtab.void_type,
@@ -1072,7 +1076,9 @@ impl Gen {
         if ctx.syms[msym].is_constructor(ctx.names.init) || (mflags & flags::STATIC) == 0 {
             extras += 1;
         }
-        let erased_mtype = erasure(ctx, ctx.syms[msym].ty);
+        let erased_mtype = ctx.syms[msym]
+            .erasure_field
+            .unwrap_or_else(|| erasure(ctx, ctx.syms[msym].ty));
         let param_width = match &ctx.types[erased_mtype].kind {
             TypeKind::Method(mt) => Code::width_of_types(ctx, &mt.argtypes),
             _ => 0,
@@ -2453,7 +2459,9 @@ impl Gen {
             let expr_ty = ctx.trees[expr].ty.unwrap_or(ctx.symtab.object_type);
             let e_expr = erasure(ctx, expr_ty);
             let e_target = erasure(ctx, target_ty);
-            if e_expr != e_target && !is_statically_assignable_ref(ctx, e_expr, e_target) {
+            if ctx.types[e_expr].tag == TypeTag::Bot
+                || (e_expr != e_target && !is_statically_assignable_ref(ctx, e_expr, e_target))
+            {
                 let ref_idx = self.make_ref(ctx, pos, target_ty);
                 self.code_mut()
                     .emitop2_type(ctx, CHECKCAST, ref_idx, target_ty);
@@ -2530,7 +2538,14 @@ impl Gen {
             return Item::make_local(ctx, sym);
         }
         if ctx.syms[sym].is_static() {
-            if !self.is_access_super(ctx) {
+            if !self.is_access_super(ctx)
+                && ctx.syms[sym].owner.is_some_and(|o| {
+                    is_member_of_class(ctx, o, self.encl_class_sym)
+                        && !(ctx.syms[o].is_interface()
+                            && o != self.encl_class_sym
+                            && ctx.syms[sym].kind == Kind::Mth)
+                })
+            {
                 let encl_ty = ctx.syms[self.encl_class_sym].ty;
                 sym = self.binary_qualifier(ctx, sym, encl_ty);
             }
@@ -2773,7 +2788,9 @@ fn array_elemtype(ctx: &CompilerContext<'_>, ty: TypeId) -> TypeId {
 }
 
 fn method_param_types(ctx: &CompilerContext<'_>, msym: SymId) -> Vec<TypeId> {
-    let e = erasure(ctx, ctx.syms[msym].ty);
+    let e = ctx.syms[msym]
+        .erasure_field
+        .unwrap_or_else(|| erasure(ctx, ctx.syms[msym].ty));
     if let TypeKind::Method(ref mt) = ctx.types[e].kind {
         mt.argtypes.clone()
     } else {

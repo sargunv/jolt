@@ -249,15 +249,190 @@ fn package_members_scope(ctx: &mut CompilerContext<'_>, psym: SymId) -> Option<S
     }
 }
 
-fn format_sym_name(ctx: &CompilerContext<'_>, sym: SymId) -> String {
+pub(crate) fn format_sym_name(ctx: &CompilerContext<'_>, sym: SymId) -> String {
     ctx.names.as_str(ctx.syms[sym].name).to_owned()
 }
 
-fn format_type_name(ctx: &CompilerContext<'_>, ty: TypeId) -> String {
+pub(crate) fn format_qualified_sym_name(ctx: &CompilerContext<'_>, sym: SymId) -> String {
+    match ctx.syms[sym].kind {
+        Kind::Typ => {
+            if matches!(ctx.syms[sym].detail, SymKind::TypeVariable) {
+                format_sym_name(ctx, sym)
+            } else {
+                ctx.names.as_str(types::qualified_name(ctx, sym)).to_owned()
+            }
+        }
+        Kind::Pck => match &ctx.syms[sym].detail {
+            SymKind::Package(p) => ctx.names.as_str(p.fullname).to_owned(),
+            _ => format_sym_name(ctx, sym),
+        },
+        _ => format_sym_name(ctx, sym),
+    }
+}
+
+pub(crate) fn format_method_sig(ctx: &CompilerContext<'_>, sym: SymId) -> String {
+    format_method_sig_with_tvars(ctx, sym, false)
+}
+
+pub(crate) fn format_method_sig_with_tvars(
+    ctx: &CompilerContext<'_>,
+    sym: SymId,
+    include_tvars: bool,
+) -> String {
+    let tvar_prefix = if include_tvars
+        && let TypeKind::ForAll { ref tvars, .. } = ctx.types[ctx.syms[sym].ty].kind
+        && !tvars.is_empty()
+    {
+        let ts: Vec<String> = tvars.iter().map(|&t| format_type_name(ctx, t)).collect();
+        format!("<{}>", ts.join(","))
+    } else {
+        String::new()
+    };
+    let name = if ctx.syms[sym].is_constructor(ctx.names.init) {
+        ctx.syms[sym].owner.map_or_else(
+            || "<init>".to_owned(),
+            |o| {
+                if include_tvars {
+                    format_qualified_sym_name(ctx, o)
+                } else {
+                    format_sym_name(ctx, o)
+                }
+            },
+        )
+    } else {
+        format_sym_name(ctx, sym)
+    };
+    let params = types::param_types(ctx, ctx.syms[sym].ty);
+    let is_varargs = (ctx.syms[sym].flags & flags::VARARGS) != 0;
+    let last_idx = params.len().saturating_sub(1);
+    let pstr: Vec<String> = params
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| {
+            if is_varargs && i == last_idx {
+                if let TypeKind::Array { elemtype } = ctx.types[p].kind {
+                    return format!("{}...", format_type_name(ctx, elemtype));
+                }
+            }
+            format_type_name(ctx, p)
+        })
+        .collect();
+    format!("{tvar_prefix}{name}({})", pstr.join(","))
+}
+
+pub(crate) fn format_owner_for_diag(ctx: &CompilerContext<'_>, owner: SymId) -> String {
+    if ctx.syms[owner].kind == Kind::Typ
+        && ctx.syms[owner].name == ctx.names.empty
+        && let SymKind::Class(ref c) = ctx.syms[owner].detail
+    {
+        return format!(
+            "compiler.misc.anonymous.class: {}",
+            ctx.names.as_str(c.flatname)
+        );
+    }
+    format_qualified_sym_name(ctx, owner)
+}
+
+pub(crate) fn format_access_modifier(flags: u64) -> &'static str {
+    match flags & flags::ACCESS_FLAGS {
+        flags::PRIVATE => "private",
+        flags::PROTECTED => "protected",
+        flags::PUBLIC => "public",
+        _ => "compiler.misc.not.def.public.cant.access",
+    }
+}
+
+pub(crate) fn format_inconvertible_fragment(
+    ctx: &CompilerContext<'_>,
+    found: TypeId,
+    req: TypeId,
+) -> String {
+    let f_str = format_type_name(ctx, found);
+    let r_str = format_type_name(ctx, req);
+    if ctx.types[found].tag.is_numeric() && ctx.types[req].tag.is_numeric() {
+        format!("(compiler.misc.possible.loss.of.precision: {f_str}, {r_str})")
+    } else {
+        format!("(compiler.misc.inconvertible.types: {f_str}, {r_str})")
+    }
+}
+
+/// Exact 1:1 port of `Kinds.kindName(Symbol)`.
+pub(crate) fn kind_name_key(ctx: &CompilerContext<'_>, sym: SymId) -> &'static str {
+    let s = &ctx.syms[sym];
+    match s.kind {
+        Kind::Pck => "kindname.package",
+        Kind::Mdl => "kindname.module",
+        Kind::Typ => {
+            if matches!(s.detail, SymKind::TypeVariable) {
+                "kindname.type.variable"
+            } else if (s.flags & flags::ENUM) != 0 {
+                "kindname.enum"
+            } else if (s.flags & flags::RECORD) != 0 {
+                "kindname.record"
+            } else if (s.flags & flags::ANNOTATION) != 0 {
+                "kindname.class"
+            } else if (s.flags & flags::INTERFACE) != 0 {
+                "kindname.interface"
+            } else {
+                "kindname.class"
+            }
+        }
+        Kind::Var => {
+            if (s.flags & flags::RECORD) != 0
+                && s.owner.is_some_and(|o| ctx.syms[o].kind == Kind::Typ)
+            {
+                "kindname.record.component"
+            } else {
+                "kindname.variable"
+            }
+        }
+        Kind::Mth => {
+            if (s.flags & flags::BLOCK) != 0 {
+                if (s.flags & flags::STATIC) != 0 {
+                    "kindname.static.init"
+                } else {
+                    "kindname.instance.init"
+                }
+            } else if s.name == ctx.names.init {
+                "kindname.constructor"
+            } else {
+                "kindname.method"
+            }
+        }
+        _ => "kindname.class",
+    }
+}
+
+/// Exact 1:1 port of `Kinds.typeKindName(Type)`.
+pub(crate) fn type_kind_name_key(ctx: &CompilerContext<'_>, ty: TypeId) -> &'static str {
+    match ctx.types[ty].tag {
+        TypeTag::TypeVar => "kindname.type.variable.bound",
+        TypeTag::Package => "kindname.package",
+        TypeTag::Class => {
+            if types::is_intersection(ctx, ty) {
+                "kindname.type.variable.bound"
+            } else if let Some(tsym) = ctx.types[ty].tsym {
+                let f = ctx.syms[tsym].flags;
+                if (f & flags::ANNOTATION) != 0 {
+                    "kindname.annotation"
+                } else if (f & flags::INTERFACE) != 0 {
+                    "kindname.interface"
+                } else {
+                    "kindname.class"
+                }
+            } else {
+                "kindname.class"
+            }
+        }
+        _ => "kindname.class",
+    }
+}
+
+pub(crate) fn format_type_name(ctx: &CompilerContext<'_>, ty: TypeId) -> String {
     match &ctx.types[ty].kind {
         TypeKind::Primitive => format!("{:?}", ctx.types[ty].tag).to_lowercase(),
         TypeKind::Void => "void".to_owned(),
-        TypeKind::Bottom => "<null>".to_owned(),
+        TypeKind::Bottom => "compiler.misc.type.null".to_owned(),
         TypeKind::Array { elemtype } => format!("{}[]", format_type_name(ctx, *elemtype)),
         TypeKind::Class(c) => {
             let base = ctx.types[ty]
@@ -282,6 +457,15 @@ fn format_type_name(ctx: &CompilerContext<'_>, ty: TypeId) -> String {
             crate::code::BoundKind::Extends => format!("? extends {}", format_type_name(ctx, *inner)),
             crate::code::BoundKind::Super => format!("? super {}", format_type_name(ctx, *inner)),
         },
+        TypeKind::Deferred { tree, .. } => {
+            if let Some(real_ty) = ctx.trees[*tree].ty
+                && ctx.types[real_ty].tag != TypeTag::Deferred
+            {
+                format_type_name(ctx, real_ty)
+            } else {
+                "<type>".to_owned()
+            }
+        }
         _ => "<type>".to_owned(),
     }
 }
@@ -1480,16 +1664,31 @@ pub(crate) fn raw_instantiate(
     // permitted and ignored.
 
     let formals = types::param_types(ctx, mtype);
+    let forall_tvars_str = || {
+        if let TypeKind::ForAll { ref tvars, .. } = ctx.types[mtype].kind {
+            tvars
+                .iter()
+                .map(|&t| format_type_name(ctx, t))
+                .collect::<Vec<_>>()
+                .join(",")
+        } else {
+            String::new()
+        }
+    };
     if !use_varargs {
         if formals.len() != argtypes.len() {
-            return Err(format!(
-                "actual and formal argument lists differ in length (expected {}, found {})",
-                formals.len(),
-                argtypes.len()
-            ));
+            return Err(if is_forall && typeargtypes.is_empty() {
+                format!("(compiler.misc.infer.arg.length.mismatch: {})", forall_tvars_str())
+            } else {
+                "(compiler.misc.arg.length.mismatch)".to_owned()
+            });
         }
     } else if formals.is_empty() || argtypes.len() + 1 < formals.len() {
-        return Err("too few arguments for varargs method".to_owned());
+        return Err(if is_forall && typeargtypes.is_empty() {
+            format!("(compiler.misc.infer.arg.length.mismatch: {})", forall_tvars_str())
+        } else {
+            "(compiler.misc.arg.length.mismatch)".to_owned()
+        });
     }
 
     // Build DeferredAttrContext for any `TypeKind::Deferred` poly arguments
@@ -1526,6 +1725,30 @@ pub(crate) fn raw_instantiate(
     }
 
     if is_forall {
+        if !typeargtypes.is_empty()
+            && let TypeKind::ForAll { ref tvars, .. } = ctx.types[mtype].kind.clone()
+        {
+            if typeargtypes.len() != tvars.len() {
+                return Err(format!(
+                    "(compiler.misc.wrong.number.type.args: {})",
+                    tvars.len()
+                ));
+            }
+            for (&actual_ta, &tvar) in typeargtypes.iter().zip(tvars.iter()) {
+                if ctx.types[actual_ta].tag == TypeTag::Error {
+                    continue;
+                }
+                let raw_bound = types::upper_bound(ctx, tvar);
+                let bound = types::subst(ctx, raw_bound, tvars, typeargtypes);
+                if !types::is_subtype(ctx, actual_ta, bound) {
+                    return Err(format!(
+                        "(compiler.misc.explicit.param.do.not.conform.to.bounds: {}, {})",
+                        format_type_name(ctx, actual_ta),
+                        format_type_name(ctx, bound)
+                    ));
+                }
+            }
+        }
         let dctx_opt = if deferred_ctx.is_empty() {
             None
         } else {
@@ -1542,7 +1765,47 @@ pub(crate) fn raw_instantiate(
             dctx_opt,
             None,
         )
-        .map_err(|e| e.message)?;
+        .map_err(|e| {
+            // Format structured javac inference mismatch when available
+            let forall_tvars = if let TypeKind::ForAll { ref tvars, .. } = ctx.types[mtype].kind {
+                tvars.clone()
+            } else {
+                Vec::new()
+            };
+            let tvars_str = forall_tvars
+                .iter()
+                .map(|&t| format_type_name(ctx, t))
+                .collect::<Vec<_>>()
+                .join(",");
+            if e.message.starts_with("(compiler.misc.") {
+                e.message
+            } else if !tvars_str.is_empty() && typeargtypes.is_empty() {
+                // Find first mismatched non-deferred argument to produce exact inconvertible fragment
+                for (i, &actual) in argtypes.iter().enumerate() {
+                    let formal = if i < fixed_len {
+                        formals[i]
+                    } else if let Some(ve) = varargs_elem_raw {
+                        ve
+                    } else {
+                        break;
+                    };
+                    if !matches!(ctx.types[actual].tag, TypeTag::Deferred | TypeTag::Error)
+                        && !forall_tvars
+                            .iter()
+                            .any(|&tv| types::contains_type(ctx, formal, tv))
+                        && !types::is_assignable(ctx, actual, formal, &mut false)
+                    {
+                        let frag = format_inconvertible_fragment(ctx, actual, formal);
+                        return format!(
+                            "(compiler.misc.infer.no.conforming.assignment.exists: {tvars_str}, {frag})"
+                        );
+                    }
+                }
+                e.message
+            } else {
+                e.message
+            }
+        })?;
         let ve = if use_varargs {
             types::param_types(ctx, inst_mt)
                 .last()
@@ -1557,12 +1820,13 @@ pub(crate) fn raw_instantiate(
     let mut inf_ctx = InferenceContext::empty();
     let mut warn = false;
     for (i, &actual) in argtypes.iter().enumerate() {
+        let is_va_arg = use_varargs && i >= fixed_len;
         let formal = if i < fixed_len {
             formals[i]
         } else if let Some(ve) = varargs_elem_raw {
             ve
         } else {
-            return Err("varargs parameter is not an array type".to_owned());
+            return Err("(compiler.misc.arg.length.mismatch)".to_owned());
         };
         if !infer::check_structural_invocation_arg(
             ctx,
@@ -1572,10 +1836,30 @@ pub(crate) fn raw_instantiate(
             &mut inf_ctx,
             &mut warn,
         ) {
+            if is_va_arg {
+                let frag = format_inconvertible_fragment(ctx, actual, formal);
+                return Err(format!("(compiler.misc.varargs.argument.mismatch: {frag})"));
+            }
+            if !use_varargs
+                && (ctx.syms[sym].flags & flags::VARARGS) != 0
+                && i + 1 == formals.len()
+                && !matches!(ctx.types[actual].tag, TypeTag::Array | TypeTag::Bot)
+                && let Some(va_elem) = types::elemtype(ctx, formal)
+                && !infer::check_structural_invocation_arg(
+                    ctx,
+                    actual,
+                    va_elem,
+                    true,
+                    &mut inf_ctx,
+                    &mut warn,
+                )
+            {
+                let frag = format_inconvertible_fragment(ctx, actual, va_elem);
+                return Err(format!("(compiler.misc.varargs.argument.mismatch: {frag})"));
+            }
+            let frag = format_inconvertible_fragment(ctx, actual, formal);
             return Err(format!(
-                "argument mismatch; {} cannot be converted to {}",
-                format_type_name(ctx, actual),
-                format_type_name(ctx, formal)
+                "(compiler.misc.no.conforming.assignment.exists: {frag})"
             ));
         }
     }
@@ -1590,7 +1874,10 @@ pub(crate) fn raw_instantiate(
     Ok((mtype, inf_ctx, varargs_elem_raw))
 }
 
-/// Check a single candidate method `sym` for accessibility and applicability (`Resolve.checkMethod`).
+/// Check a single candidate method `sym` for applicability and accessibility (`Resolve.selectBest`).
+/// Matches OpenJDK `Resolve.java:1608-1636`: argument applicability (`raw_instantiate`) is checked
+/// BEFORE accessibility (`is_accessible`) so an inaccessible overload with mismatched arguments
+/// reports inapplicable arguments rather than an access error.
 #[expect(
     clippy::too_many_arguments,
     reason = "matches javac Resolve.checkMethod"
@@ -1605,10 +1892,7 @@ pub(crate) fn check_method(
     allow_boxing: bool,
     use_varargs: bool,
 ) -> Result<(TypeId, InferenceContext, Option<TypeId>), SymId> {
-    if !is_accessible(ctx, env, site, sym) {
-        return Err(access_error(ctx, sym));
-    }
-    raw_instantiate(
+    let instantiated = raw_instantiate(
         ctx,
         env,
         site,
@@ -1620,7 +1904,11 @@ pub(crate) fn check_method(
         None,
         DeferredAttrMode::Speculative,
     )
-    .map_err(|msg| wrong_method_error(ctx, sym, msg))
+    .map_err(|msg| wrong_method_error(ctx, sym, msg))?;
+    if !is_accessible(ctx, env, site, sym) {
+        return Err(access_error(ctx, sym));
+    }
+    Ok(instantiated)
 }
 
 /// Compare two applicable candidate methods `m1` and `m2` and select the more specific one
@@ -1643,6 +1931,32 @@ pub(crate) fn most_specific(
 ) -> SymId {
     if m1 == m2 {
         return m1;
+    }
+
+    // 1:1 with `Resolve.mostSpecific` (`case AMBIGUOUS:`): compare `m1` against every
+    // existing ambiguous candidate in `m2` instead of letting a 3rd candidate overwrite ambiguity.
+    if ctx.syms[m2].kind == Kind::Ambiguous {
+        let amb_syms: Vec<SymId> = match &ctx.syms[m2].detail {
+            SymKind::ResolveError(d) => d.candidates.clone(),
+            _ => Vec::new(),
+        };
+        let mut m1_beats_all = !amb_syms.is_empty();
+        let mut all_beat_m1 = !amb_syms.is_empty();
+        for &s in &amb_syms {
+            let winner = most_specific(ctx, env, site, m1, s, argtypes, allow_boxing, use_varargs);
+            m1_beats_all &= winner == m1;
+            all_beat_m1 &= winner == s;
+        }
+        if m1_beats_all {
+            return m1;
+        }
+        if !all_beat_m1
+            && let SymKind::ResolveError(ref mut d) = ctx.syms[m2].detail
+            && !d.candidates.contains(&m1)
+        {
+            d.candidates.push(m1);
+        }
+        return m2;
     }
 
     // If one directly overrides the other on `site`, the overriding method wins (unless one is
@@ -1928,6 +2242,38 @@ fn is_more_specific_functional_arg(
     types::is_subtype(ctx, r1, r2_u)
 }
 
+/// Return true if `sym` is not overridden in `site` (`Resolve.notOverriddenIn`).
+/// Ensures an overridden superclass method (e.g. varargs overridden by array param) is not
+/// selected over the overriding subclass method.
+fn not_overridden_in(ctx: &mut CompilerContext<'_>, site: TypeId, sym: SymId) -> bool {
+    if ctx.syms[sym].kind != Kind::Mth
+        || ctx.syms[sym].is_constructor(ctx.names.init)
+        || ctx.syms[sym].is_static()
+    {
+        return true;
+    }
+    let skipped_site = types::skip_type_vars(ctx, site, false);
+    let Some(site_tsym) = ctx.types[skipped_site].tsym else {
+        return true;
+    };
+    let Some(s2) = types::implementation(ctx, sym, site_tsym, true) else {
+        return true;
+    };
+    if s2 == sym || ctx.syms[sym].owner == ctx.syms[s2].owner {
+        return true;
+    }
+    let sym_owner_is_intf = ctx.syms[sym]
+        .owner
+        .is_some_and(|o| ctx.syms[o].is_interface());
+    let s2_owner_is_object = ctx.syms[s2].owner == ctx.types[ctx.symtab.object_type].tsym;
+    if sym_owner_is_intf && s2_owner_is_object {
+        return true;
+    }
+    let mt_s2 = types::member_type(ctx, site, s2);
+    let mt_sym = types::member_type(ctx, site, sym);
+    !types::is_subsignature(ctx, mt_s2, mt_sym)
+}
+
 /// Update `best_so_far` with newly found candidate `sym` (`Resolve.selectBest`).
 #[expect(
     clippy::too_many_arguments,
@@ -1954,6 +2300,10 @@ pub(crate) fn select_best(
     if (ctx.syms[sym].flags & flags::BRIDGE) != 0 {
         return best_so_far;
     }
+    // Skip methods overridden in `site` (e.g. superclass varargs overridden by subclass array)
+    if !not_overridden_in(ctx, site, sym) {
+        return best_so_far;
+    }
 
     match check_method(
         ctx,
@@ -1966,7 +2316,7 @@ pub(crate) fn select_best(
         use_varargs,
     ) {
         Ok(_) => {
-            if !is_valid_sym(ctx, best_so_far) {
+            if !is_valid_sym(ctx, best_so_far) && ctx.syms[best_so_far].kind != Kind::Ambiguous {
                 sym
             } else {
                 most_specific(
@@ -1982,25 +2332,22 @@ pub(crate) fn select_best(
             }
         }
         Err(err_sym) => {
-            if is_valid_sym(ctx, best_so_far) {
+            if is_valid_sym(ctx, best_so_far) || ctx.syms[best_so_far].kind == Kind::Ambiguous {
                 best_so_far
-            } else if ctx.syms[best_so_far].kind == Kind::WrongMth
-                && ctx.syms[err_sym].kind == Kind::WrongMth
+            } else if matches!(
+                ctx.syms[best_so_far].kind,
+                Kind::WrongMth | Kind::Hidden
+            ) && matches!(ctx.syms[err_sym].kind, Kind::WrongMth | Kind::Hidden)
             {
-                let mut cands = Vec::new();
-                if let SymKind::ResolveError(d) = &ctx.syms[best_so_far].detail {
-                    cands.extend_from_slice(&d.candidates);
-                }
-                cands.push(sym);
-                wrong_methods_error(ctx, cands)
+                wrong_methods_error(ctx, vec![best_so_far, err_sym])
             } else if ctx.syms[best_so_far].kind == Kind::WrongMths
-                && ctx.syms[err_sym].kind == Kind::WrongMth
+                && matches!(ctx.syms[err_sym].kind, Kind::WrongMth | Kind::Hidden)
             {
                 let mut cands = Vec::new();
                 if let SymKind::ResolveError(d) = &ctx.syms[best_so_far].detail {
                     cands.extend_from_slice(&d.candidates);
                 }
-                cands.push(sym);
+                cands.push(err_sym);
                 wrong_methods_error(ctx, cands)
             } else {
                 pick_better(ctx, best_so_far, err_sym)
@@ -2530,6 +2877,21 @@ pub(crate) fn resolve_unqualified_method(
     }
 }
 
+/// Check whether the erased runtime array element type of a varargs call is accessible at `env`
+/// (`Resolve.varargsAccessible`).
+fn is_varargs_elem_accessible(ctx: &mut CompilerContext<'_>, env: EnvId, elem_ty: TypeId) -> bool {
+    let mut t = types::erasure(ctx, elem_ty);
+    while let Some(inner) = types::elemtype(ctx, t) {
+        t = inner;
+    }
+    if ctx.types[t].tag == TypeTag::Class
+        && let Some(tsym) = ctx.types[t].tsym
+    {
+        return is_type_accessible(ctx, env, tsym);
+    }
+    true
+}
+
 /// Run final `DeferredAttrMode::Check` instantiation on the winning method symbol `sym`,
 /// incorporating target type `pt` and attributing all deferred arguments for real!
 #[expect(clippy::too_many_arguments, reason = "finalizes winning overload with target pt")]
@@ -2556,14 +2918,80 @@ fn finalize_method_match(
         pt,
         DeferredAttrMode::Check,
     ) {
-        Ok((mtype, inf_ctx, varargs_element)) => MethodResolutionResult {
-            sym,
-            mtype,
-            phase,
-            varargs_element,
-            inf_ctx,
-            site,
-        },
+        Ok((mtype, inf_ctx, varargs_element)) => {
+            if phase.is_varargs_required()
+                && !ctx.envs[env].info.is_speculative
+                && let Some(ve) = varargs_element
+                && !is_varargs_elem_accessible(ctx, env, ve)
+            {
+                let loc = encl_class_sym(ctx, env).unwrap_or(ctx.symtab.no_symbol);
+                let frag = format!(
+                    "(compiler.misc.inaccessible.varargs.type: {}, {}, {})",
+                    format_type_name(ctx, ve),
+                    kind_name_key(ctx, loc),
+                    format_qualified_sym_name(ctx, loc)
+                );
+                let raw_mt = types::member_type(ctx, site, sym);
+                let is_inferred_generic = matches!(ctx.types[raw_mt].kind, TypeKind::ForAll { .. })
+                    && typeargtypes.is_empty();
+                let va_pos = ctx.trees[ctx.envs[env].tree].pos;
+                let diag_pos = if va_pos != 0 { va_pos } else { pos };
+                if is_inferred_generic {
+                    ctx.log.error(
+                        diag_pos,
+                        "compiler.err.prob.found.req",
+                        vec![frag.clone()],
+                        format!("varargs element type is inaccessible: {frag}"),
+                    );
+                } else {
+                    let formal_params = types::param_types(ctx, ctx.syms[sym].ty);
+                    let formals_str = if formal_params.is_empty() {
+                        "compiler.misc.no.args".to_owned()
+                    } else {
+                        formal_params
+                            .iter()
+                            .map(|&p| format_type_name(ctx, p))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    };
+                    let actuals_str = if argtypes.is_empty() {
+                        "compiler.misc.no.args".to_owned()
+                    } else {
+                        argtypes
+                            .iter()
+                            .map(|&a| format_type_name(ctx, a))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    };
+                    let owner = ctx.syms[sym].owner.unwrap_or(ctx.symtab.no_symbol);
+                    ctx.log.error(
+                        diag_pos,
+                        "compiler.err.cant.apply.symbol",
+                        vec![
+                            kind_name_key(ctx, sym).to_owned(),
+                            format_sym_name(ctx, sym),
+                            formals_str,
+                            actuals_str,
+                            kind_name_key(ctx, owner).to_owned(),
+                            format_qualified_sym_name(ctx, owner),
+                            frag.clone(),
+                        ],
+                        format!(
+                            "cannot apply method {}: varargs element type is inaccessible",
+                            format_sym_name(ctx, sym)
+                        ),
+                    );
+                }
+            }
+            MethodResolutionResult {
+                sym,
+                mtype,
+                phase,
+                varargs_element,
+                inf_ctx,
+                site,
+            }
+        }
         Err(msg) => {
             ctx.log.error(
                 pos,
@@ -3134,14 +3562,12 @@ pub(crate) fn resolve_self(
             && ec == csym
         {
             if static_only {
+                let nstr = ctx.names.as_str(name).to_owned();
                 ctx.log.error(
                     pos,
                     "compiler.err.non-static.cant.be.ref",
-                    vec![ctx.names.as_str(name).to_owned()],
-                    format!(
-                        "non-static variable {} cannot be referenced from a static context",
-                        ctx.names.as_str(name)
-                    ),
+                    vec!["kindname.variable".to_owned(), nstr.clone()],
+                    format!("non-static variable {nstr} cannot be referenced from a static context"),
                 );
                 return ctx.symtab.err_symbol;
             }
@@ -3267,86 +3693,281 @@ pub(crate) fn access_base(
 
     match kind {
         Kind::Hidden => {
-            let target_name = err_sym.map_or_else(|| name_str.clone(), |s| format_sym_name(ctx, s));
+            let target_name = err_sym.map_or_else(
+                || name_str.clone(),
+                |s| match ctx.syms[s].kind {
+                    Kind::Mth => format_method_sig_with_tvars(ctx, s, true),
+                    Kind::Typ => format_qualified_sym_name(ctx, s),
+                    _ => format_sym_name(ctx, s),
+                },
+            );
+            let access_str = err_sym.map_or("private", |s| format_access_modifier(ctx.syms[s].flags));
             let owner_name = err_sym
                 .and_then(|s| ctx.syms[s].owner)
-                .map_or_else(|| site_str.clone(), |o| format_sym_name(ctx, o));
+                .map_or_else(|| site_str.clone(), |o| format_owner_for_diag(ctx, o));
             ctx.log.error(
                 pos,
                 "compiler.err.report.access",
-                vec![target_name.clone(), owner_name.clone()],
-                format!("{target_name} has private/inaccessible access in {owner_name}"),
+                vec![target_name.clone(), access_str.to_owned(), owner_name.clone()],
+                format!("{target_name} has {access_str} access in {owner_name}"),
             );
         }
         Kind::StaticErr => {
             if msg.contains("before supertype constructor") {
+                let target_disp = err_sym.map_or_else(
+                    || name_str.clone(),
+                    |s| match ctx.syms[s].kind {
+                        Kind::Mth => format_method_sig(ctx, s),
+                        _ => format_sym_name(ctx, s),
+                    },
+                );
                 ctx.log.error(
                     pos,
                     "compiler.err.cant.ref.before.ctor.called",
-                    vec![name_str.clone()],
-                    format!("cannot reference {name_str} before supertype constructor has been called"),
+                    vec![target_disp.clone()],
+                    format!("cannot reference {target_disp} before supertype constructor has been called"),
                 );
             } else {
+                let (kname, sdisp) = err_sym.map_or_else(
+                    || ("kindname.variable", name_str.clone()),
+                    |s| {
+                        let d = match ctx.syms[s].kind {
+                            Kind::Mth => format_method_sig(ctx, s),
+                            Kind::Typ => format_qualified_sym_name(ctx, s),
+                            _ => format_sym_name(ctx, s),
+                        };
+                        (kind_name_key(ctx, s), d)
+                    },
+                );
                 ctx.log.error(
                     pos,
                     "compiler.err.non-static.cant.be.ref",
-                    vec![name_str.clone()],
-                    format!("non-static symbol {name_str} cannot be referenced from a static context"),
+                    vec![kname.to_owned(), sdisp.clone()],
+                    format!("non-static symbol {sdisp} cannot be referenced from a static context"),
                 );
             }
         }
         Kind::Ambiguous => {
-            ctx.log.error(
-                pos,
-                "compiler.err.ref.ambiguous",
-                vec![name_str.clone()],
-                format!("reference to {name_str} is ambiguous"),
-            );
+            let sym_for_diag = |s: SymId| -> (String, String, String) {
+                let k = kind_name_key(ctx, s).to_owned();
+                let sig = match ctx.syms[s].kind {
+                    Kind::Mth => format_method_sig_with_tvars(ctx, s, true),
+                    Kind::Typ => format_qualified_sym_name(ctx, s),
+                    _ => format_sym_name(ctx, s),
+                };
+                let owner = ctx.syms[s]
+                    .owner
+                    .map_or_else(|| site_str.clone(), |o| format_owner_for_diag(ctx, o));
+                (k, sig, owner)
+            };
+            if candidates.len() >= 2 {
+                let (k1, s1, o1) = sym_for_diag(candidates[0]);
+                let (k2, s2, o2) = sym_for_diag(candidates[1]);
+                let ref_name = if name == ctx.names.init {
+                    ctx.syms[candidates[0]]
+                        .owner
+                        .map_or_else(|| name_str.clone(), |o| format_sym_name(ctx, o))
+                } else {
+                    name_str.clone()
+                };
+                ctx.log.error(
+                    pos,
+                    "compiler.err.ref.ambiguous",
+                    vec![ref_name.clone(), k1, s1, o1, k2, s2, o2],
+                    format!("reference to {ref_name} is ambiguous"),
+                );
+            } else {
+                ctx.log.error(
+                    pos,
+                    "compiler.err.ref.ambiguous",
+                    vec![name_str.clone()],
+                    format!("reference to {name_str} is ambiguous"),
+                );
+            }
         }
         Kind::WrongMth => {
-            let arg_list = argtypes
-                .iter()
-                .map(|&a| format_type_name(ctx, a))
-                .collect::<Vec<_>>()
-                .join(",");
-            ctx.log.error(
-                pos,
-                "compiler.err.cant.apply.symbol",
-                vec![name_str.clone(), site_str.clone(), arg_list.clone(), msg.clone()],
-                format!(
-                    "method {name_str} in {site_str} cannot be applied to given types ({arg_list}): {msg}"
-                ),
-            );
+            let msym = err_sym.unwrap_or(ctx.symtab.no_symbol);
+            let m_kind = if msym != ctx.symtab.no_symbol {
+                kind_name_key(ctx, msym)
+            } else if name == ctx.names.init {
+                "kindname.constructor"
+            } else {
+                "kindname.method"
+            };
+            let m_name = if name == ctx.names.init {
+                ctx.syms[msym]
+                    .owner
+                    .map_or_else(|| name_str.clone(), |o| format_sym_name(ctx, o))
+            } else {
+                name_str.clone()
+            };
+            let owner_sym = ctx.syms[msym].owner;
+            let (owner_kind, owner_disp) = if let Some(o) = owner_sym {
+                let ot = ctx.syms[o].ty;
+                (kind_name_key(ctx, o).to_owned(), format_type_name(ctx, ot))
+            } else if site != ctx.symtab.no_type {
+                (type_kind_name_key(ctx, site).to_owned(), site_str.clone())
+            } else {
+                ("kindname.class".to_owned(), site_str.clone())
+            };
+            let is_noargs_key = msg.starts_with("(compiler.misc.wrong.number.type.args:")
+                || msg.starts_with("(compiler.misc.explicit.param.do.not.conform.to.bounds:");
+            if is_noargs_key {
+                ctx.log.error(
+                    pos,
+                    "compiler.err.cant.apply.symbol.noargs",
+                    vec![
+                        m_kind.to_owned(),
+                        m_name.clone(),
+                        owner_kind,
+                        owner_disp.clone(),
+                        msg.clone(),
+                    ],
+                    format!("method {m_name} in {owner_disp} cannot be applied: {msg}"),
+                );
+            } else {
+                let formal_params = if msym != ctx.symtab.no_symbol {
+                    types::param_types(ctx, ctx.syms[msym].ty)
+                } else {
+                    Vec::new()
+                };
+                let formals_str = if formal_params.is_empty() {
+                    "compiler.misc.no.args".to_owned()
+                } else {
+                    formal_params
+                        .iter()
+                        .map(|&p| format_type_name(ctx, p))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                let actuals_str = if argtypes.is_empty() {
+                    "compiler.misc.no.args".to_owned()
+                } else {
+                    argtypes
+                        .iter()
+                        .map(|&a| format_type_name(ctx, a))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                ctx.log.error(
+                    pos,
+                    "compiler.err.cant.apply.symbol",
+                    vec![
+                        m_kind.to_owned(),
+                        m_name.clone(),
+                        formals_str,
+                        actuals_str.clone(),
+                        owner_kind,
+                        owner_disp.clone(),
+                        msg.clone(),
+                    ],
+                    format!(
+                        "method {m_name} in {owner_disp} cannot be applied to given types ({actuals_str}): {msg}"
+                    ),
+                );
+            }
         }
         Kind::WrongMths => {
-            let arg_list = argtypes
-                .iter()
-                .map(|&a| format_type_name(ctx, a))
-                .collect::<Vec<_>>()
-                .join(",");
+            let is_ctor = name == ctx.names.init;
+            let m_kind = if is_ctor {
+                "kindname.constructor"
+            } else {
+                "kindname.method"
+            };
+            let m_name = if is_ctor {
+                ctx.types[site]
+                    .tsym
+                    .map_or_else(|| name_str.clone(), |o| format_sym_name(ctx, o))
+            } else {
+                name_str.clone()
+            };
+            let actuals_str = if argtypes.is_empty() {
+                "compiler.misc.no.args".to_owned()
+            } else {
+                argtypes
+                    .iter()
+                    .map(|&a| format_type_name(ctx, a))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            let mut details = Vec::new();
+            for &cand in candidates.iter().rev() {
+                let (ckind, csym_opt, cmsg) = match &ctx.syms[cand].detail {
+                    SymKind::ResolveError(d) => (ctx.syms[cand].kind, d.sym, d.message.clone()),
+                    _ => (Kind::Mth, Some(cand), String::new()),
+                };
+                let Some(csym) = csym_opt else { continue };
+                let ck = kind_name_key(ctx, csym);
+                let owner_disp = ctx.syms[csym]
+                    .owner
+                    .map_or_else(|| site_str.clone(), |o| format_owner_for_diag(ctx, o));
+                let sig = format_method_sig_with_tvars(ctx, csym, true);
+                let reason = if ckind == Kind::Hidden {
+                    let acc = format_access_modifier(ctx.syms[csym].flags);
+                    format!("(compiler.misc.report.access: {sig}, {acc}, {owner_disp})")
+                } else {
+                    cmsg
+                };
+                details.push(format!(
+                    "(compiler.misc.inapplicable.method: {ck}, {owner_disp}, {sig}, {reason})"
+                ));
+            }
             ctx.log.error(
                 pos,
                 "compiler.err.cant.apply.symbols",
-                vec![name_str.clone(), arg_list.clone(), candidates.len().to_string()],
+                vec![
+                    m_kind.to_owned(),
+                    m_name.clone(),
+                    format!("{actuals_str},{{{}}}", details.join(",")),
+                ],
                 format!(
-                    "no suitable method found for {name_str}({arg_list}) ({} candidates)",
+                    "no suitable method found for {m_name}({actuals_str}) ({} candidates)",
                     candidates.len()
                 ),
             );
         }
         Kind::AbsentVar | Kind::AbsentTyp | Kind::AbsentMth | Kind::Nil => {
-            if qualified || !site_str.is_empty() {
+            let absent_kind = match kind {
+                Kind::AbsentVar => "kindname.variable",
+                Kind::AbsentTyp => "kindname.class",
+                Kind::AbsentMth => "kindname.method",
+                _ => "kindname.variable",
+            };
+            let targs_str = _typeargtypes
+                .iter()
+                .map(|&t| format_type_name(ctx, t))
+                .collect::<Vec<_>>()
+                .join(",");
+            let args_str = argtypes
+                .iter()
+                .map(|&a| format_type_name(ctx, a))
+                .collect::<Vec<_>>()
+                .join(",");
+            if qualified || site != ctx.symtab.no_type {
+                let loc_kind = type_kind_name_key(ctx, site);
+                let loc = format!("(compiler.misc.location: {loc_kind}, {site_str}, null)");
                 ctx.log.error(
                     pos,
                     "compiler.err.cant.resolve.location",
-                    vec![name_str.clone(), site_str.clone()],
+                    vec![
+                        absent_kind.to_owned(),
+                        name_str.clone(),
+                        targs_str,
+                        args_str,
+                        loc,
+                    ],
                     format!("cannot find symbol: {name_str} in {site_str}"),
                 );
             } else {
                 ctx.log.error(
                     pos,
                     "compiler.err.cant.resolve",
-                    vec![name_str.clone()],
+                    vec![
+                        absent_kind.to_owned(),
+                        name_str.clone(),
+                        targs_str,
+                        args_str,
+                    ],
                     format!("cannot find symbol: {name_str}"),
                 );
             }
@@ -3355,7 +3976,12 @@ pub(crate) fn access_base(
             ctx.log.error(
                 pos,
                 "compiler.err.cant.resolve",
-                vec![name_str.clone()],
+                vec![
+                    "kindname.variable".to_owned(),
+                    name_str.clone(),
+                    String::new(),
+                    String::new(),
+                ],
                 format!("cannot resolve symbol: {name_str}"),
             );
         }

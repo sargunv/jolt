@@ -42,7 +42,7 @@ const MAX_RECURSION_DEPTH: usize = 64;
 // ============================================================================
 
 /// Complete `sym` and return its flags.
-fn flags_complete(ctx: &mut CompilerContext<'_>, sym: SymId) -> u64 {
+pub(crate) fn flags_complete(ctx: &mut CompilerContext<'_>, sym: SymId) -> u64 {
     ctx.complete(sym);
     ctx.syms[sym].flags
 }
@@ -267,9 +267,7 @@ fn contains_rec(ctx: &CompilerContext<'_>, ty: TypeId, elem: TypeId, depth: usiz
                     return true;
                 }
                 if let Some(ref intfs) = c.interfaces_field
-                    && intfs
-                        .iter()
-                        .any(|&i| contains_rec(ctx, i, elem, depth + 1))
+                    && intfs.iter().any(|&i| contains_rec(ctx, i, elem, depth + 1))
                 {
                     return true;
                 }
@@ -277,11 +275,9 @@ fn contains_rec(ctx: &CompilerContext<'_>, ty: TypeId, elem: TypeId, depth: usiz
             false
         }
         TypeKind::Array { elemtype } => contains_rec(ctx, *elemtype, elem, depth + 1),
-        TypeKind::Wildcard {
-            ty: wty,
-            kind,
-            ..
-        } => *kind != BoundKind::Unbound && contains_rec(ctx, *wty, elem, depth + 1),
+        TypeKind::Wildcard { ty: wty, kind, .. } => {
+            *kind != BoundKind::Unbound && contains_rec(ctx, *wty, elem, depth + 1)
+        }
         TypeKind::Method(m) => {
             m.argtypes
                 .iter()
@@ -337,10 +333,22 @@ fn add_undet_bound(
         TypeKind::UndetVar(u) => u.qtype,
         _ => return,
     };
-    if bound == qtype || bound == undet_id {
+    if bound == qtype
+        || bound == undet_id
+        || ctx.types[bound].tag == TypeTag::Error
+        || (ctx.types[bound].tag == TypeTag::Bot && ib != InferenceBound::Eq)
+    {
         return;
     }
-    let bound2 = map_undet_to_typevar(ctx, bound, 0);
+    let bound_ref = if is_primitive(ctx, bound) {
+        boxed_type_or_type(ctx, bound)
+    } else {
+        bound
+    };
+    let bound2 = map_undet_to_typevar(ctx, bound_ref, 0);
+    if bound2 == qtype || bound2 == undet_id || ctx.types[bound2].tag == TypeTag::Error {
+        return;
+    }
     let existing = match &ctx.types[undet_id].kind {
         TypeKind::UndetVar(u) => u.bounds(ib).to_vec(),
         _ => return,
@@ -356,7 +364,11 @@ fn add_undet_bound(
 }
 
 /// Replace `UndetVar`s with their `inst` or `qtype` (`UndetVar.toTypeVarMap`).
-fn map_undet_to_typevar(ctx: &mut CompilerContext<'_>, ty: TypeId, depth: usize) -> TypeId {
+pub(crate) fn map_undet_to_typevar(
+    ctx: &mut CompilerContext<'_>,
+    ty: TypeId,
+    depth: usize,
+) -> TypeId {
     if depth >= MAX_RECURSION_DEPTH {
         return ty;
     }
@@ -402,16 +414,86 @@ fn map_undet_to_typevar(ctx: &mut CompilerContext<'_>, ty: TypeId, depth: usize)
             if w1 == wty {
                 ty
             } else {
-                ctx.types.alloc_wildcard(w1, bk, ctx.symtab.bound_class, bound)
+                ctx.types
+                    .alloc_wildcard(w1, bk, ctx.symtab.bound_class, bound)
             }
         }
         _ => ty,
     }
 }
 
+/// Collect all distinct `TypeTag::UndetVar` `TypeId`s appearing anywhere inside `ty`.
+pub(crate) fn collect_undet_vars(ctx: &CompilerContext<'_>, ty: TypeId, out: &mut Vec<TypeId>) {
+    collect_undet_vars_rec(ctx, ty, out, 0);
+}
+
+fn collect_undet_vars_rec(
+    ctx: &CompilerContext<'_>,
+    ty: TypeId,
+    out: &mut Vec<TypeId>,
+    depth: usize,
+) {
+    if depth >= MAX_RECURSION_DEPTH {
+        return;
+    }
+    match &ctx.types[ty].kind {
+        TypeKind::UndetVar(_) => {
+            if !out.contains(&ty) {
+                out.push(ty);
+            }
+        }
+        TypeKind::Class(c) => {
+            if c.is_intersection {
+                if let Some(st) = c.supertype_field {
+                    collect_undet_vars_rec(ctx, st, out, depth + 1);
+                }
+                if let Some(intfs) = &c.interfaces_field {
+                    for &i in intfs {
+                        collect_undet_vars_rec(ctx, i, out, depth + 1);
+                    }
+                }
+            } else if c.is_union {
+                for &alt in &c.alternatives {
+                    collect_undet_vars_rec(ctx, alt, out, depth + 1);
+                }
+            } else {
+                if c.outer_field != ctx.symtab.no_type {
+                    collect_undet_vars_rec(ctx, c.outer_field, out, depth + 1);
+                }
+                for &p in &c.typarams_field {
+                    collect_undet_vars_rec(ctx, p, out, depth + 1);
+                }
+            }
+        }
+        TypeKind::Array { elemtype } => collect_undet_vars_rec(ctx, *elemtype, out, depth + 1),
+        TypeKind::Wildcard { ty: wty, .. } => collect_undet_vars_rec(ctx, *wty, out, depth + 1),
+        TypeKind::Method(m) => {
+            for &a in &m.argtypes {
+                collect_undet_vars_rec(ctx, a, out, depth + 1);
+            }
+            collect_undet_vars_rec(ctx, m.restype, out, depth + 1);
+            for &th in &m.thrown {
+                collect_undet_vars_rec(ctx, th, out, depth + 1);
+            }
+        }
+        TypeKind::ForAll { qtype, .. } => collect_undet_vars_rec(ctx, *qtype, out, depth + 1),
+        _ => {}
+    }
+}
+
+/// Return true if `ty` contains any `TypeTag::UndetVar`.
+pub(crate) fn contains_undet_var(ctx: &CompilerContext<'_>, ty: TypeId) -> bool {
+    let mut found = Vec::new();
+    collect_undet_vars(ctx, ty, &mut found);
+    !found.is_empty()
+}
+
 /// Return the explicit components of an `IntersectionClassType` (dropping implicit `Object` when
 /// all explicit bounds are interfaces).
-fn intersection_explicit_components(ctx: &CompilerContext<'_>, ty: TypeId) -> Vec<TypeId> {
+pub(crate) fn intersection_explicit_components(
+    ctx: &CompilerContext<'_>,
+    ty: TypeId,
+) -> Vec<TypeId> {
     if let TypeKind::Class(c) = &ctx.types[ty].kind
         && c.is_intersection
     {
@@ -453,9 +535,7 @@ fn is_raw_rec(ctx: &CompilerContext<'_>, ty: TypeId, depth: usize) -> bool {
                 return false;
             };
             let decl_ty = ctx.syms[tsym].ty;
-            ty != decl_ty
-                && !all_params(ctx, decl_ty).is_empty()
-                && all_params(ctx, ty).is_empty()
+            ty != decl_ty && !all_params(ctx, decl_ty).is_empty() && all_params(ctx, ty).is_empty()
         }
         TypeKind::Array { elemtype } => is_raw_rec(ctx, *elemtype, depth + 1),
         _ => false,
@@ -902,11 +982,7 @@ pub(crate) fn skip_type_vars(
         }
         site = next;
     }
-    if do_capture {
-        capture(ctx, site)
-    } else {
-        site
-    }
+    if do_capture { capture(ctx, site) } else { site }
 }
 
 /// Return the class symbol that boxes the given primitive type (`Types.boxedClass`).
@@ -1439,11 +1515,7 @@ pub(crate) fn closure_union(
 }
 
 /// Return the (most specific) supertype of `ty` whose symbol is `sym`, or `None` (`Types.asSuper`).
-pub(crate) fn as_super(
-    ctx: &mut CompilerContext<'_>,
-    ty: TypeId,
-    sym: SymId,
-) -> Option<TypeId> {
+pub(crate) fn as_super(ctx: &mut CompilerContext<'_>, ty: TypeId, sym: SymId) -> Option<TypeId> {
     if Some(sym) == ctx.types[ctx.symtab.object_type].tsym {
         return match ctx.types[ty].tag {
             TypeTag::Class | TypeTag::Array | TypeTag::TypeVar | TypeTag::Error => {
@@ -1604,11 +1676,7 @@ pub(crate) fn as_enclosing_super(
 }
 
 /// Return the least specific subtype of `ty` that starts with symbol `sym` (`Types.asSub`).
-pub(crate) fn as_sub(
-    ctx: &mut CompilerContext<'_>,
-    ty: TypeId,
-    sym: SymId,
-) -> Option<TypeId> {
+pub(crate) fn as_sub(ctx: &mut CompilerContext<'_>, ty: TypeId, sym: SymId) -> Option<TypeId> {
     match ctx.types[ty].kind {
         TypeKind::Class(_) => {
             let tsym = ctx.types[ty].tsym?;
@@ -1663,11 +1731,7 @@ pub(crate) fn as_sub(
 // ============================================================================
 
 /// Attach `tvar` as the formal type parameter bound of a wildcard (`Type.withTypeVar`).
-pub(crate) fn with_type_var(
-    ctx: &mut CompilerContext<'_>,
-    ty: TypeId,
-    tvar: TypeId,
-) -> TypeId {
+pub(crate) fn with_type_var(ctx: &mut CompilerContext<'_>, ty: TypeId, tvar: TypeId) -> TypeId {
     if let TypeKind::Wildcard {
         ty: wty,
         kind,
@@ -2026,10 +2090,7 @@ pub(crate) fn erasure_recursive(ctx: &mut CompilerContext<'_>, ty: TypeId) -> Ty
 }
 
 /// Recursive erasure over a slice of types (`Types.erasureRecursive(List)`).
-pub(crate) fn erasure_recursive_list(
-    ctx: &mut CompilerContext<'_>,
-    tys: &[TypeId],
-) -> Vec<TypeId> {
+pub(crate) fn erasure_recursive_list(ctx: &mut CompilerContext<'_>, tys: &[TypeId]) -> Vec<TypeId> {
     tys.iter().map(|&t| erasure_recursive(ctx, t)).collect()
 }
 
@@ -2043,12 +2104,7 @@ fn erase_not_needed(ctx: &CompilerContext<'_>, ty: TypeId) -> bool {
     clippy::too_many_lines,
     reason = "1:1 port of javac Types.erasure across all TypeKind variants"
 )]
-fn erasure_rec(
-    ctx: &mut CompilerContext<'_>,
-    ty: TypeId,
-    recurse: bool,
-    depth: usize,
-) -> TypeId {
+fn erasure_rec(ctx: &mut CompilerContext<'_>, ty: TypeId, recurse: bool, depth: usize) -> TypeId {
     if is_primitive(ctx, ty) || depth >= MAX_RECURSION_DEPTH {
         return ty;
     }
@@ -2194,6 +2250,19 @@ fn member_type_rec(
                 member_type_rec(ctx, ub, sym, depth + 1)
             }
         }
+        TypeKind::Array { .. } => {
+            // JLS §10.7: an array type's `clone()` returns the array type itself and throws no
+            // checked exceptions (`Types.memberType` / `Symtab.arrayCloneMethod`).
+            if ctx.syms[sym].kind == Kind::Mth
+                && ctx.syms[sym].name == ctx.names.clone
+                && param_types(ctx, ctx.syms[sym].ty).is_empty()
+            {
+                ctx.types
+                    .alloc_method(Vec::new(), site, Vec::new(), ctx.symtab.method_class)
+            } else {
+                ctx.syms[sym].ty
+            }
+        }
         TypeKind::Class(_) => {
             let Some(owner) = ctx.syms[sym].owner else {
                 return ctx.syms[sym].ty;
@@ -2236,9 +2305,9 @@ pub(crate) fn create_method_type_with_parameters(
 ) -> TypeId {
     match ctx.types[original].kind.clone() {
         TypeKind::Method(m) => {
-            let mt = ctx
-                .types
-                .alloc_method(new_params, m.restype, m.thrown, ctx.symtab.method_class);
+            let mt =
+                ctx.types
+                    .alloc_method(new_params, m.restype, m.thrown, ctx.symtab.method_class);
             if let TypeKind::Method(ref mut md) = ctx.types[mt].kind {
                 md.recvtype = m.recvtype;
             }
@@ -2318,11 +2387,7 @@ pub(crate) fn is_same_type(ctx: &mut CompilerContext<'_>, t: TypeId, s: TypeId) 
 }
 
 /// Are corresponding elements of `ts` and `ss` the same type (`Types.isSameTypes`)?
-pub(crate) fn is_same_types(
-    ctx: &mut CompilerContext<'_>,
-    ts: &[TypeId],
-    ss: &[TypeId],
-) -> bool {
+pub(crate) fn is_same_types(ctx: &mut CompilerContext<'_>, ts: &[TypeId], ss: &[TypeId]) -> bool {
     ts.len() == ss.len()
         && ts
             .iter()
@@ -2334,12 +2399,7 @@ pub(crate) fn is_same_types(
     clippy::too_many_lines,
     reason = "1:1 port of javac Types.isSameTypeVisitor across all TypeKind variants"
 )]
-fn is_same_type_rec(
-    ctx: &mut CompilerContext<'_>,
-    t: TypeId,
-    s: TypeId,
-    depth: usize,
-) -> bool {
+fn is_same_type_rec(ctx: &mut CompilerContext<'_>, t: TypeId, s: TypeId, depth: usize) -> bool {
     if t == s {
         return true;
     }
@@ -2353,11 +2413,19 @@ fn is_same_type_rec(
     }
     match ctx.types[t].kind.clone() {
         TypeKind::UndetVar(u) => {
+            if let Some(inst) = u.inst {
+                return is_same_type_rec(ctx, inst, s, depth + 1);
+            }
             if s_tag == TypeTag::Wildcard {
                 return false;
             }
             if t == s || u.qtype == s || s_tag == TypeTag::Error {
                 return true;
+            }
+            if let TypeKind::UndetVar(su) = &ctx.types[s].kind
+                && let Some(s_inst) = su.inst
+            {
+                return is_same_type_rec(ctx, t, s_inst, depth + 1);
             }
             add_undet_bound(ctx, t, InferenceBound::Eq, s);
             true
@@ -2494,12 +2562,7 @@ pub(crate) fn contained_by(ctx: &mut CompilerContext<'_>, t: TypeId, s: TypeId) 
     contained_by_rec(ctx, t, s, 0)
 }
 
-fn contained_by_rec(
-    ctx: &mut CompilerContext<'_>,
-    t: TypeId,
-    s: TypeId,
-    depth: usize,
-) -> bool {
+fn contained_by_rec(ctx: &mut CompilerContext<'_>, t: TypeId, s: TypeId, depth: usize) -> bool {
     if depth >= MAX_RECURSION_DEPTH {
         return false;
     }
@@ -2533,11 +2596,7 @@ pub(crate) fn contains_type(ctx: &mut CompilerContext<'_>, t: TypeId, s: TypeId)
 }
 
 /// Element-wise `contains_type` over two slices (`Types.containsType(List, List)`).
-pub(crate) fn contains_types(
-    ctx: &mut CompilerContext<'_>,
-    ts: &[TypeId],
-    ss: &[TypeId],
-) -> bool {
+pub(crate) fn contains_types(ctx: &mut CompilerContext<'_>, ts: &[TypeId], ss: &[TypeId]) -> bool {
     contains_types_rec(ctx, ts, ss, &mut Vec::new(), 0)
 }
 
@@ -2559,12 +2618,7 @@ fn contains_types_rec(
     true
 }
 
-fn contains_type_rec(
-    ctx: &mut CompilerContext<'_>,
-    t: TypeId,
-    s: TypeId,
-    depth: usize,
-) -> bool {
+fn contains_type_rec(ctx: &mut CompilerContext<'_>, t: TypeId, s: TypeId, depth: usize) -> bool {
     let mut cache = Vec::new();
     contains_type_with_cache(ctx, t, s, &mut cache, depth)
 }
@@ -2721,11 +2775,7 @@ pub(crate) fn is_subtype_with_capture(
 }
 
 /// Are corresponding elements of `ts` subtypes of `ss` (`Types.isSubtypes`)?
-pub(crate) fn is_subtypes(
-    ctx: &mut CompilerContext<'_>,
-    ts: &[TypeId],
-    ss: &[TypeId],
-) -> bool {
+pub(crate) fn is_subtypes(ctx: &mut CompilerContext<'_>, ts: &[TypeId], ss: &[TypeId]) -> bool {
     ts.len() == ss.len()
         && ts
             .iter()
@@ -2738,11 +2788,16 @@ pub(crate) fn is_super_type(ctx: &mut CompilerContext<'_>, t: TypeId, s: TypeId)
     match ctx.types[t].kind.clone() {
         TypeKind::Error { .. } => true,
         TypeKind::UndetVar(u) => {
-            if t == s
-                || u.qtype == s
-                || matches!(ctx.types[s].tag, TypeTag::Error | TypeTag::Bot)
-            {
+            if let Some(inst) = u.inst {
+                return is_subtype(ctx, s, inst);
+            }
+            if t == s || u.qtype == s || matches!(ctx.types[s].tag, TypeTag::Error | TypeTag::Bot) {
                 return true;
+            }
+            if let TypeKind::UndetVar(su) = &ctx.types[s].kind
+                && let Some(s_inst) = su.inst
+            {
+                return is_super_type(ctx, t, s_inst);
             }
             add_undet_bound(ctx, t, InferenceBound::Lower, s);
             true
@@ -2774,7 +2829,8 @@ fn is_subtype_internal(
     }
     if is_compound(ctx, s) {
         let st = supertype(ctx, s);
-        if st != ctx.symtab.no_type && !is_subtype_internal(ctx, t, st, do_capture, cache, depth + 1)
+        if st != ctx.symtab.no_type
+            && !is_subtype_internal(ctx, t, st, do_capture, cache, depth + 1)
         {
             return false;
         }
@@ -2874,6 +2930,9 @@ fn is_subtype_internal(
             }
         }
         TypeKind::UndetVar(u) => {
+            if let Some(inst) = u.inst {
+                return is_subtype_internal(ctx, inst, s, false, cache, depth + 1);
+            }
             if t == s || u.qtype == s || s_tag == TypeTag::Error {
                 return true;
             }
@@ -3358,7 +3417,9 @@ fn is_castable_visit(
                     let mut a_low = rewrite_quantifiers(ctx, a, false, false);
                     let mut b_high = rewrite_quantifiers(ctx, b, true, false);
                     let mut b_low = rewrite_quantifiers(ctx, b, false, false);
-                    let mut low_sub = ctx.types[a_low].tsym.and_then(|sym| as_sub(ctx, b_low, sym));
+                    let mut low_sub = ctx.types[a_low]
+                        .tsym
+                        .and_then(|sym| as_sub(ctx, b_low, sym));
                     let mut high_sub = low_sub.and_then(|_| {
                         ctx.types[a_high]
                             .tsym
@@ -3369,7 +3430,9 @@ fn is_castable_visit(
                         a_low = rewrite_quantifiers(ctx, a, false, true);
                         b_high = rewrite_quantifiers(ctx, b, true, true);
                         b_low = rewrite_quantifiers(ctx, b, false, true);
-                        low_sub = ctx.types[a_low].tsym.and_then(|sym| as_sub(ctx, b_low, sym));
+                        low_sub = ctx.types[a_low]
+                            .tsym
+                            .and_then(|sym| as_sub(ctx, b_low, sym));
                         high_sub = low_sub.and_then(|_| {
                             ctx.types[a_high]
                                 .tsym
@@ -3563,12 +3626,7 @@ fn give_cast_warning(ctx: &mut CompilerContext<'_>, from: TypeId, to: TypeId) ->
     false
 }
 
-fn super_closure(
-    ctx: &mut CompilerContext<'_>,
-    t: TypeId,
-    s: TypeId,
-    depth: usize,
-) -> Vec<TypeId> {
+fn super_closure(ctx: &mut CompilerContext<'_>, t: TypeId, s: TypeId, depth: usize) -> Vec<TypeId> {
     if depth >= MAX_RECURSION_DEPTH {
         return Vec::new();
     }
@@ -3725,7 +3783,16 @@ pub(crate) fn adapt(
     let mut to = Vec::new();
     let mut mapping: HashMap<SymId, TypeId> = HashMap::new();
     let mut cache = Vec::new();
-    adapt_visit(ctx, source, target, &mut from, &mut to, &mut mapping, &mut cache, 0)?;
+    adapt_visit(
+        ctx,
+        source,
+        target,
+        &mut from,
+        &mut to,
+        &mut mapping,
+        &mut cache,
+        0,
+    )?;
     for (f, t_slot) in from.iter().zip(to.iter_mut()) {
         if let Some(sym) = ctx.types[*f].tsym
             && let Some(&val) = mapping.get(&sym)
@@ -3792,15 +3859,21 @@ fn adapt_visit(
             };
             let val = if let Some(&existing) = mapping.get(&sym) {
                 if is_super_bound(ctx, existing) && is_super_bound(ctx, target) {
-                    if is_subtype(ctx, wild_lower_bound(ctx, existing), wild_lower_bound(ctx, target))
-                    {
+                    if is_subtype(
+                        ctx,
+                        wild_lower_bound(ctx, existing),
+                        wild_lower_bound(ctx, target),
+                    ) {
                         target
                     } else {
                         existing
                     }
                 } else if is_extends_bound(ctx, existing) && is_extends_bound(ctx, target) {
-                    if is_subtype(ctx, wild_upper_bound(ctx, existing), wild_upper_bound(ctx, target))
-                    {
+                    if is_subtype(
+                        ctx,
+                        wild_upper_bound(ctx, existing),
+                        wild_upper_bound(ctx, target),
+                    ) {
                         existing
                     } else {
                         target
@@ -3906,9 +3979,7 @@ fn rewrite_quantifiers_rec(
                 }
                 rewritten.push(bound);
             }
-            if changed
-                && let Some(tsym) = ctx.types[ty].tsym
-            {
+            if changed && let Some(tsym) = ctx.types[ty].tsym {
                 let decl = ctx.syms[tsym].ty;
                 let decl_params = all_params(ctx, decl);
                 return subst(ctx, decl, &decl_params, &rewritten);
@@ -4136,10 +4207,7 @@ pub(crate) fn capture_list(ctx: &mut CompilerContext<'_>, tys: &[TypeId]) -> Vec
 }
 
 /// JLS §5.1.10 capture conversion (`Types.capture`).
-#[expect(
-    clippy::too_many_lines,
-    reason = "1:1 port of javac Types.capture"
-)]
+#[expect(clippy::too_many_lines, reason = "1:1 port of javac Types.capture")]
 pub(crate) fn capture(ctx: &mut CompilerContext<'_>, mut ty: TypeId) -> TypeId {
     if ctx.types[ty].tag != TypeTag::Class {
         return ty;
@@ -4174,10 +4242,7 @@ pub(crate) fn capture(ctx: &mut CompilerContext<'_>, mut ty: TypeId) -> TypeId {
     let mut captured = false;
     let cap_name = ctx.names.from_str("capture");
     for &ti in &actual_t {
-        if let TypeKind::Wildcard {
-            ty: w_ty, kind, ..
-        } = ctx.types[ti].kind
-        {
+        if let TypeKind::Wildcard { ty: w_ty, kind, .. } = ctx.types[ti].kind {
             captured = true;
             let init_bound = if kind == BoundKind::Extends {
                 w_ty
@@ -4224,10 +4289,7 @@ pub(crate) fn capture(ctx: &mut CompilerContext<'_>, mut ty: TypeId) -> TypeId {
         let ti = actual_t[i];
         let ui = upper_bound(ctx, formal_a[i]);
         let si = fresh_s[i];
-        let TypeKind::Wildcard {
-            ty: w_ty, kind, ..
-        } = ctx.types[ti].kind
-        else {
+        let TypeKind::Wildcard { ty: w_ty, kind, .. } = ctx.types[ti].kind else {
             continue;
         };
         let (new_upper, new_lower) = match kind {
@@ -4410,7 +4472,16 @@ fn project_type(
                         .get(i)
                         .map_or(ctx.symtab.object_type, |&f| upper_bound(ctx, f));
                     let t2 = if contains_any(ctx, actual, vars) {
-                        project_type_arg(ctx, ty, declared_bound, actual, vars, pkind, seen, depth + 1)?
+                        project_type_arg(
+                            ctx,
+                            ty,
+                            declared_bound,
+                            actual,
+                            vars,
+                            pkind,
+                            seen,
+                            depth + 1,
+                        )?
                     } else {
                         actual
                     };
@@ -4487,26 +4558,27 @@ fn project_type_arg(
     seen: &mut HashSet<TypeId>,
     depth: usize,
 ) -> Option<TypeId> {
-    if let TypeKind::Wildcard {
-        ty: w_ty, kind, ..
-    } = ctx.types[arg].kind
-    {
+    if let TypeKind::Wildcard { ty: w_ty, kind, .. } = ctx.types[arg].kind {
         return match kind {
             BoundKind::Extends => {
                 let bound = project_type(ctx, w_ty, vars, pkind, seen, depth + 1)?;
-                Some(
-                    ctx.types
-                        .alloc_wildcard(bound, BoundKind::Extends, ctx.symtab.bound_class, None),
-                )
+                Some(ctx.types.alloc_wildcard(
+                    bound,
+                    BoundKind::Extends,
+                    ctx.symtab.bound_class,
+                    None,
+                ))
             }
             BoundKind::Super => {
                 if let Some(bound) =
                     project_type(ctx, w_ty, vars, pkind.complement(), seen, depth + 1)
                 {
-                    Some(
-                        ctx.types
-                            .alloc_wildcard(bound, BoundKind::Super, ctx.symtab.bound_class, None),
-                    )
+                    Some(ctx.types.alloc_wildcard(
+                        bound,
+                        BoundKind::Super,
+                        ctx.symtab.bound_class,
+                        None,
+                    ))
                 } else {
                     Some(ctx.types.alloc_wildcard(
                         ctx.symtab.object_type,
@@ -4548,10 +4620,7 @@ fn project_type_arg(
 }
 
 /// Make an intersection type from a list of bounds (`Types.makeIntersectionType`).
-pub(crate) fn make_intersection_type(
-    ctx: &mut CompilerContext<'_>,
-    bounds: Vec<TypeId>,
-) -> TypeId {
+pub(crate) fn make_intersection_type(ctx: &mut CompilerContext<'_>, bounds: Vec<TypeId>) -> TypeId {
     if bounds.is_empty() {
         return ctx.symtab.object_type;
     }
@@ -4574,7 +4643,11 @@ pub(crate) fn make_intersection_type_explicit(
     }
     let sym = ctx.syms.alloc(SymData {
         kind: Kind::Typ,
-        flags: flags::ABSTRACT | flags::PUBLIC | flags::SYNTHETIC | flags::COMPOUND | flags::ACYCLIC,
+        flags: flags::ABSTRACT
+            | flags::PUBLIC
+            | flags::SYNTHETIC
+            | flags::COMPOUND
+            | flags::ACYCLIC,
         name: ctx.names.empty,
         owner: Some(ctx.symtab.no_symbol),
         ty: ctx.symtab.no_type,
@@ -4644,10 +4717,7 @@ pub(crate) fn lub(ctx: &mut CompilerContext<'_>, ts: &[TypeId]) -> TypeId {
     lub_rec(ctx, ts, &mut merge_cache, 0)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "1:1 port of javac Types.lub"
-)]
+#[expect(clippy::too_many_lines, reason = "1:1 port of javac Types.lub")]
 fn lub_rec(
     ctx: &mut CompilerContext<'_>,
     ts: &[TypeId],
@@ -4864,7 +4934,8 @@ fn merge_parameterized(
         } else if contains_type(ctx, a2, a1) {
             merged.push(a2);
         } else {
-            let m = if depth < MAX_RECURSION_DEPTH && !pairs_contains(ctx, merge_cache, c1, c2, depth)
+            let m = if depth < MAX_RECURSION_DEPTH
+                && !pairs_contains(ctx, merge_cache, c1, c2, depth)
             {
                 merge_cache.push((c1, c2));
                 let ub1 = wild_upper_bound(ctx, a1);
@@ -4959,26 +5030,43 @@ fn glb_list_rec(ctx: &mut CompilerContext<'_>, ts: &[TypeId], depth: usize) -> T
     acc
 }
 
-fn glb_pair_rec(
-    ctx: &mut CompilerContext<'_>,
-    t: TypeId,
-    s: TypeId,
-    depth: usize,
-) -> TypeId {
+fn glb_pair_rec(ctx: &mut CompilerContext<'_>, t: TypeId, s: TypeId, depth: usize) -> TypeId {
     if depth >= MAX_RECURSION_DEPTH {
+        return t;
+    }
+    if t == s {
         return t;
     }
     if is_primitive(ctx, t) || is_primitive(ctx, s) {
         return ctx.symtab.err_type;
     }
-    if is_subtype_no_capture(ctx, t, s) {
-        return t;
-    }
-    if is_subtype_no_capture(ctx, s, t) {
+    // `Object` is the top reference type: `glb(Object, X) == X` without mutating any `UndetVar`!
+    let obj_sym = ctx.types[ctx.symtab.object_type].tsym;
+    if !is_compound(ctx, t) && ctx.types[t].tag == TypeTag::Class && ctx.types[t].tsym == obj_sym {
         return s;
     }
-    let cl_t = closure(ctx, t);
-    let cl_s = closure(ctx, s);
+    if !is_compound(ctx, s) && ctx.types[s].tag == TypeTag::Class && ctx.types[s].tsym == obj_sym {
+        return t;
+    }
+    // Pure subtyping check: never mutate `UndetVar` bounds while computing GLB!
+    let t_check = if contains_undet_var(ctx, t) {
+        map_undet_to_typevar(ctx, t, 0)
+    } else {
+        t
+    };
+    let s_check = if contains_undet_var(ctx, s) {
+        map_undet_to_typevar(ctx, s, 0)
+    } else {
+        s
+    };
+    if is_subtype_no_capture(ctx, t_check, s_check) {
+        return t;
+    }
+    if is_subtype_no_capture(ctx, s_check, t_check) {
+        return s;
+    }
+    let cl_t = closure(ctx, t_check);
+    let cl_s = closure(ctx, s_check);
     let u = closure_union(ctx, &cl_t, &cl_s);
     glb_flattened(ctx, &u, t, depth + 1)
 }
@@ -5011,10 +5099,8 @@ fn glb_flattened(
                 if lowers.is_empty() || depth >= MAX_RECURSION_DEPTH {
                     return create_error_type(ctx, Some(err_t));
                 }
-                let mut new_bounds: Vec<TypeId> = bounds
-                    .into_iter()
-                    .filter(|b| !cvars.contains(b))
-                    .collect();
+                let mut new_bounds: Vec<TypeId> =
+                    bounds.into_iter().filter(|b| !cvars.contains(b)).collect();
                 new_bounds.extend(lowers);
                 return glb_list_rec(ctx, &new_bounds, depth + 1);
             }
@@ -5128,9 +5214,9 @@ pub(crate) fn is_signature_polymorphic(ctx: &CompilerContext<'_>, msym: SymId) -
     }
     let mh_sym = ctx.types[ctx.symtab.method_handle_type].tsym;
     if data.owner != mh_sym {
-        let is_vh = data
-            .owner
-            .is_some_and(|o| ctx.names.as_str(qualified_name(ctx, o)) == "java.lang.invoke.VarHandle");
+        let is_vh = data.owner.is_some_and(|o| {
+            ctx.names.as_str(qualified_name(ctx, o)) == "java.lang.invoke.VarHandle"
+        });
         if !is_vh {
             return false;
         }
@@ -5138,8 +5224,7 @@ pub(crate) fn is_signature_polymorphic(ctx: &CompilerContext<'_>, msym: SymId) -
     let args = param_types(ctx, data.ty);
     args.len() == 1
         && ctx.types[args[0]].tag == TypeTag::Array
-        && elemtype(ctx, args[0])
-            .and_then(|e| ctx.types[e].tsym)
+        && elemtype(ctx, args[0]).and_then(|e| ctx.types[e].tsym)
             == ctx.types[ctx.symtab.object_type].tsym
 }
 
@@ -5666,9 +5751,7 @@ pub(crate) fn interface_candidates(
         if !override_equivalent(ctx, s_mt, ms_mt) {
             continue;
         }
-        let s_owner_is_intf = ctx.syms[s]
-            .owner
-            .is_some_and(|o| sym_is_interface(ctx, o));
+        let s_owner_is_intf = ctx.syms[s].owner.is_some_and(|o| sym_is_interface(ctx, o));
         if !site_is_intf && !s_owner_is_intf {
             return vec![s];
         }
@@ -5755,7 +5838,8 @@ fn first_unimplemented_abstract_rec(
         let st = supertype(ctx, c_ty);
         if ctx.types[st].tag == TypeTag::Class
             && let Some(st_sym) = ctx.types[st].tsym
-            && let Some(undef) = first_unimplemented_abstract_rec(ctx, impl_sym, st_sym, seen, depth + 1)
+            && let Some(undef) =
+                first_unimplemented_abstract_rec(ctx, impl_sym, st_sym, seen, depth + 1)
         {
             return Some(undef);
         }
@@ -5821,7 +5905,9 @@ pub(crate) fn merge_abstracts(
                     let r1 = return_type(ctx, mt);
                     let r2 = subst(ctx, return_type(ctx, mt2), &svars, &tvars);
                     is_same_type(ctx, r1, r2)
-                        || (!is_primitive(ctx, r1) && !is_primitive(ctx, r2) && is_subtype(ctx, r1, r2))
+                        || (!is_primitive(ctx, r1)
+                            && !is_primitive(ctx, r2)
+                            && is_subtype(ctx, r1, r2))
                 };
                 if !ret_ok {
                     continue 'outer;
@@ -5842,11 +5928,7 @@ pub(crate) fn merge_abstracts(
     None
 }
 
-fn intersect_thrown(
-    ctx: &mut CompilerContext<'_>,
-    ts1: &[TypeId],
-    ts2: &[TypeId],
-) -> Vec<TypeId> {
+fn intersect_thrown(ctx: &mut CompilerContext<'_>, ts1: &[TypeId], ts2: &[TypeId]) -> Vec<TypeId> {
     let mut out = Vec::new();
     for &t in ts1 {
         if thrown_subset(ctx, t, ts2) {
@@ -5890,13 +5972,37 @@ fn find_descriptor_info(
     origin: SymId,
 ) -> Option<FunctionDescriptorInfo> {
     let o_flags = flags_complete(ctx, origin);
-    if (o_flags & flags::INTERFACE) == 0
+    let origin_ty = ctx.syms[origin].ty;
+    if (o_flags & flags::COMPOUND) != 0 {
+        // Intersection functional interface (JLS §9.8 / javac Attr.targetChecker):
+        // supertype must be Object (or absent), and every interface component must be a
+        // non-annotation, non-sealed interface.
+        let sup = supertype(ctx, origin_ty);
+        if sup != ctx.symtab.no_type
+            && ctx.types[sup].tsym != ctx.types[ctx.symtab.object_type].tsym
+        {
+            return None;
+        }
+        let intfs = interfaces(ctx, origin_ty);
+        if intfs.is_empty() {
+            return None;
+        }
+        for intf in intfs {
+            let isym = ctx.types[intf].tsym?;
+            let iflags = flags_complete(ctx, isym);
+            if (iflags & flags::INTERFACE) == 0
+                || (iflags & flags::ANNOTATION) != 0
+                || (iflags & flags::SEALED) != 0
+            {
+                return None;
+            }
+        }
+    } else if (o_flags & flags::INTERFACE) == 0
         || (o_flags & flags::ANNOTATION) != 0
         || (o_flags & flags::SEALED) != 0
     {
         return None;
     }
-    let origin_ty = ctx.syms[origin].ty;
     let mut abstracts: Vec<SymId> = Vec::new();
     for sym in members_closure_symbols(ctx, origin_ty, false) {
         let sf = flags_complete(ctx, sym);
@@ -5918,13 +6024,14 @@ fn find_descriptor_info(
         } else {
             let first = abstracts[0];
             let first_mt = member_type(ctx, origin_ty, first);
-            if ctx.syms[sym].name == ctx.syms[first].name && override_equivalent(ctx, mtype, first_mt)
+            if ctx.syms[sym].name == ctx.syms[first].name
+                && override_equivalent(ctx, mtype, first_mt)
             {
                 let sym_encl = encl_class(ctx, sym);
                 let already_subsumed = abstracts.iter().copied().any(|msym| {
-                    let owner_sub = ctx.syms[msym].owner.is_some_and(|mo| {
-                        sym_encl.is_some_and(|se| is_subclass(ctx, mo, se))
-                    });
+                    let owner_sub = ctx.syms[msym]
+                        .owner
+                        .is_some_and(|mo| sym_encl.is_some_and(|se| is_subclass(ctx, mo, se)));
                     if !owner_sub {
                         return false;
                     }
@@ -6010,10 +6117,13 @@ fn check_valid_generic_type_bounds(ctx: &mut CompilerContext<'_>, ty: TypeId) ->
         return false;
     }
     for (&formal, &actual) in formals.iter().zip(actuals.iter()) {
-        if ctx.types[actual].tag == TypeTag::Error {
+        if ctx.types[actual].tag == TypeTag::Error || contains_undet_var(ctx, actual) {
             continue;
         }
         let bound = subst(ctx, upper_bound(ctx, formal), &formals, &actuals);
+        if contains_undet_var(ctx, bound) {
+            continue;
+        }
         let arg_upper = wild_upper_bound(ctx, actual);
         let mut ignored = false;
         if !is_subtype_unchecked(ctx, arg_upper, bound, &mut ignored) {
@@ -6025,6 +6135,32 @@ fn check_valid_generic_type_bounds(ctx: &mut CompilerContext<'_>, ty: TypeId) ->
 
 /// Compute non-wildcard parameterization of `site` (JLS §9.9, `Types.removeWildcards`).
 pub(crate) fn remove_wildcards(ctx: &mut CompilerContext<'_>, site: TypeId) -> TypeId {
+    if is_intersection(ctx, site) {
+        let comps = intersection_explicit_components(ctx, site);
+        if comps.is_empty() {
+            return site;
+        }
+        let mut new_comps = Vec::with_capacity(comps.len());
+        let mut changed = false;
+        for c in comps {
+            let c1 = remove_wildcards(ctx, c);
+            if c1 != c {
+                changed = true;
+            }
+            new_comps.push(c1);
+        }
+        if !changed {
+            return site;
+        }
+        let rebuilt = make_intersection_type(ctx, new_comps);
+        if let Some(old_sym) = ctx.types[site].tsym
+            && (ctx.syms[old_sym].flags & flags::INTERFACE) != 0
+            && let Some(new_sym) = ctx.types[rebuilt].tsym
+        {
+            ctx.syms[new_sym].flags |= flags::INTERFACE;
+        }
+        return rebuilt;
+    }
     let actuals = type_args(ctx, site);
     if !actuals
         .iter()
@@ -6044,10 +6180,7 @@ pub(crate) fn remove_wildcards(ctx: &mut CompilerContext<'_>, site: TypeId) -> T
     let mut targs = Vec::with_capacity(formals.len());
     for (&formal, &actual) in formals.iter().zip(actuals.iter()) {
         let bound = upper_bound(ctx, formal);
-        if let TypeKind::Wildcard {
-            ty: w_ty, kind, ..
-        } = ctx.types[actual].kind
-        {
+        if let TypeKind::Wildcard { ty: w_ty, kind, .. } = ctx.types[actual].kind {
             if contains_any(ctx, bound, &formals) {
                 targs.push(w_ty);
             } else {
@@ -6312,10 +6445,7 @@ fn assemble_sig_rec(ctx: &mut CompilerContext<'_>, ty: TypeId, out: &mut String,
             }
         }
         TypeTag::Wildcard => {
-            if let TypeKind::Wildcard {
-                ty: w_ty, kind, ..
-            } = ctx.types[ty].kind
-            {
+            if let TypeKind::Wildcard { ty: w_ty, kind, .. } = ctx.types[ty].kind {
                 match kind {
                     BoundKind::Super => {
                         out.push('-');
@@ -6385,7 +6515,11 @@ fn assemble_class_sig_rec(
             .owner
             .is_some_and(|o| ctx.syms[o].kind == Kind::Mth);
         let raw_outer = owner_is_mth || ctx.syms[c].name == ctx.names.empty;
-        let outer_to_emit = if raw_outer { erasure(ctx, outer) } else { outer };
+        let outer_to_emit = if raw_outer {
+            erasure(ctx, outer)
+        } else {
+            outer
+        };
         assemble_class_sig_rec(ctx, outer_to_emit, out, depth + 1);
         out.push(if raw_outer { '$' } else { '.' });
         if raw_outer {

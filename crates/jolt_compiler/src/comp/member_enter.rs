@@ -467,6 +467,24 @@ fn visit_var_def(ctx: &mut CompilerContext<'_>, tree: TreeId, env: EnvId) {
     }
     ctx.trees[tree].ty = Some(vty);
 
+    // Register lazy compile-time constant evaluation (`MemberEnter.visitVarDef`,
+    // `VarSymbol.setLazyConstValue`) so forward and cross-class references to `final`
+    // constant fields evaluate on demand before their enclosing class body is attributed.
+    if let Some(init) = init_tree
+        && (checked_flags & flags::FINAL) != 0
+        && needs_lazy_const_value(ctx, init)
+    {
+        let ienv = init_env(ctx, tree, env);
+        ctx.envs[ienv].info.encl_var = Some(vsym);
+        ctx.syms.set_lazy_const(
+            vsym,
+            crate::code::symbol::LazyConstInit {
+                init_env: ienv,
+                decl_tree: tree,
+            },
+        );
+    }
+
     // Unnamed variables (`_`) are not entered into scope.
     let is_unnamed = name == ctx.names.empty;
     if !is_unnamed {

@@ -717,7 +717,9 @@ fn numeric_convert(val: &ConstValue, targetcode: u8) -> Option<ConstValue> {
 }
 
 fn method_erased_type(ctx: &CompilerContext<'_>, member: SymId) -> TypeId {
-    erasure(ctx, ctx.syms[member].ty)
+    ctx.syms[member]
+        .erasure_field
+        .unwrap_or_else(|| erasure(ctx, ctx.syms[member].ty))
 }
 
 fn method_return_typecode(ctx: &CompilerContext<'_>, mtype: TypeId) -> u8 {

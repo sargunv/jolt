@@ -324,7 +324,8 @@ impl PoolWriter {
         match ctx.types[erased].tag {
             TypeTag::Array => {
                 let mut inner_refs = Vec::new();
-                let desc = type_sig(ctx, erased, &mut inner_refs);
+                let mut desc = String::new();
+                assemble_erased_sig(ctx, erased, &mut desc, &mut inner_refs);
                 for c in inner_refs {
                     self.enter_inner(ctx, c);
                 }
@@ -439,9 +440,9 @@ impl PoolWriter {
 
     /// Put a field or method descriptor for a `TypeId` (`PoolWriter.putDescriptor(Type)`).
     pub(crate) fn put_descriptor_type(&mut self, ctx: &CompilerContext<'_>, ty: TypeId) -> u16 {
-        let erased = erasure(ctx, ty);
         let mut inner_refs = Vec::new();
-        let desc = type_sig(ctx, erased, &mut inner_refs);
+        let mut desc = String::new();
+        assemble_erased_sig(ctx, ty, &mut desc, &mut inner_refs);
         for c in inner_refs {
             self.enter_inner(ctx, c);
         }
@@ -516,9 +517,9 @@ impl PoolWriter {
 
     /// Put a `CONSTANT_MethodType` entry (`PoolWriter.putConstant(MethodType)`).
     pub(crate) fn put_method_type(&mut self, ctx: &CompilerContext<'_>, ty: TypeId) -> u16 {
-        let erased = erasure(ctx, ty);
         let mut inner_refs = Vec::new();
-        let desc = type_sig(ctx, erased, &mut inner_refs);
+        let mut desc = String::new();
+        assemble_erased_sig(ctx, ty, &mut desc, &mut inner_refs);
         for c in inner_refs {
             self.enter_inner(ctx, c);
         }
@@ -898,7 +899,11 @@ fn bsm_arg_key(ctx: &CompilerContext<'_>, arg: &LoadableConstant) -> BsmArgKey {
         LoadableConstant::Class(ty) => {
             let erased = erasure(ctx, *ty);
             let name = match ctx.types[erased].tag {
-                TypeTag::Array => type_sig(ctx, erased, &mut Vec::new()),
+                TypeTag::Array => {
+                    let mut s = String::new();
+                    assemble_erased_sig(ctx, erased, &mut s, &mut Vec::new());
+                    s
+                }
                 _ => {
                     let csym = ctx.types[erased]
                         .tsym
@@ -909,8 +914,9 @@ fn bsm_arg_key(ctx: &CompilerContext<'_>, arg: &LoadableConstant) -> BsmArgKey {
             BsmArgKey::Class(name)
         }
         LoadableConstant::MethodType(ty) => {
-            let erased = erasure(ctx, *ty);
-            BsmArgKey::MethodType(type_sig(ctx, erased, &mut Vec::new()))
+            let mut s = String::new();
+            assemble_erased_sig(ctx, *ty, &mut s, &mut Vec::new());
+            BsmArgKey::MethodType(s)
         }
         LoadableConstant::MethodHandle { kind, sym } => {
             let (member_tag, _o, owner, name, desc, _) = member_ref_parts(ctx, *sym);
@@ -1007,7 +1013,7 @@ pub(crate) fn symbol_descriptor(
 ) -> String {
     let data = &ctx.syms[sym];
     if data.kind == Kind::Mth {
-        let mut ty = data.ty;
+        let mut ty = data.erasure_field.unwrap_or(data.ty);
         if let TypeKind::ForAll { qtype, .. } = ctx.types[ty].kind {
             ty = qtype;
         }

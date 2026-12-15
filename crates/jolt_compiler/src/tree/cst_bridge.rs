@@ -29,15 +29,208 @@ use crate::util::{NOPOS, NameId, Pos};
 /// the CST into `ctx.trees` as a `TreeKind::CompilationUnit`.
 pub(crate) fn parse_unit(ctx: &mut CompilerContext<'_>, source_index: usize, text: &str) -> TreeId {
     let parsed = parse_for_compiler(text);
+    let root_syn = parsed.syntax();
     for diag in parsed.diagnostics() {
-        let pos = to_pos(diag.range.start());
-        ctx.log
-            .error(pos, diag.code, Vec::new(), diag.message.clone());
+        let (pos, key, args, message) = map_syntax_diagnostic(root_syn, diag);
+        ctx.log.error(pos, key, args, message);
     }
 
     let root = parsed.root();
     let mut bridge = CstBridge { ctx, source_index };
     bridge.convert_compilation_unit(root)
+}
+
+/// Find the end offset of the last non-trivia token strictly preceding `offset`,
+/// matching OpenJDK `JavacParser.accept`'s `S.prevToken().endPos`.
+fn prev_token_end_pos(root: SyntaxNode<'_>, offset: TextSize) -> Pos {
+    let mut last_end = None;
+    for tok in root.tokens() {
+        let range = tok.text_range();
+        if range.start() >= offset {
+            break;
+        }
+        last_end = Some(range.end());
+    }
+    to_pos(last_end.unwrap_or(offset))
+}
+
+/// Check whether a declaration's first token has a Javadoc (`/** ... */`) or Markdown
+/// (`/// ...`) doc comment containing an `@deprecated` block tag.
+fn decl_has_deprecated_tag(first: SyntaxToken<'_>) -> bool {
+    if has_deprecated_tag(first) {
+        return true;
+    }
+    const SPACE: [char; 3] = [' ', '\t', '\x0c'];
+    first
+        .prev()
+        .into_iter()
+        .flat_map(SyntaxToken::trailing)
+        .chain(first.leading())
+        .any(|piece| {
+            piece.kind == jolt_syntax::TriviaKind::DocComment
+                && piece.text.strip_prefix("///").is_some_and(|rest| {
+                    rest.trim_start_matches(SPACE)
+                        .strip_prefix("@deprecated")
+                        .is_some_and(|after| {
+                            after.is_empty()
+                                || after.starts_with(SPACE)
+                                || after.starts_with(['\r', '\n'])
+                        })
+                })
+        })
+}
+
+/// Map `jolt_java_syntax` parser/lexer diagnostics to OpenJDK 25 `javac` diagnostic
+/// keys, raw arguments, and positions (`JavacParser.accept` / `JavacParser.illegal`).
+fn map_syntax_diagnostic(
+    root: SyntaxNode<'_>,
+    diag: &jolt_syntax::Diagnostic,
+) -> (Pos, &'static str, Vec<String>, String) {
+    let start = diag.range.start();
+    let pos = to_pos(start);
+    let msg = diag.message.as_str();
+
+    match diag.code {
+        "java.parse.expected_syntax" => {
+            if msg == "expected expression" || msg == "expected assignment left-hand side" {
+                return (
+                    pos,
+                    "compiler.err.illegal.start.of.expr",
+                    Vec::new(),
+                    "illegal start of expression".to_owned(),
+                );
+            }
+            if msg == "expected statement" {
+                return (
+                    pos,
+                    "compiler.err.illegal.start.of.stmt",
+                    Vec::new(),
+                    "illegal start of statement".to_owned(),
+                );
+            }
+            if matches!(
+                msg,
+                "expected type"
+                    | "expected reference type"
+                    | "expected class or interface type"
+                    | "expected array element type"
+                    | "expected class type in object creation"
+            ) {
+                return (
+                    pos,
+                    "compiler.err.illegal.start.of.type",
+                    Vec::new(),
+                    "illegal start of type".to_owned(),
+                );
+            }
+            if let Some(rest) = msg.strip_prefix("expected `")
+                && let Some(end_tick) = rest.find('`')
+            {
+                let tok = &rest[..end_tick];
+                let raw_tok = format!("'{tok}'");
+                let accept_pos = prev_token_end_pos(root, start);
+                return (
+                    accept_pos,
+                    "compiler.err.expected",
+                    vec![raw_tok],
+                    format!("'{tok}' expected"),
+                );
+            }
+            if matches!(
+                msg,
+                "expected identifier"
+                    | "expected variable name"
+                    | "expected name"
+                    | "expected type parameter name"
+                    | "expected lambda parameter name"
+            ) {
+                return (
+                    prev_token_end_pos(root, start),
+                    "compiler.err.expected",
+                    vec!["token.identifier".to_owned()],
+                    "<identifier> expected".to_owned(),
+                );
+            }
+            if msg == "expected top-level type declaration" {
+                return (
+                    pos,
+                    "compiler.err.expected4",
+                    vec![
+                        "class".to_owned(),
+                        "interface".to_owned(),
+                        "enum".to_owned(),
+                        "record".to_owned(),
+                    ],
+                    "class, interface, enum, or record expected".to_owned(),
+                );
+            }
+            (pos, diag.code, Vec::new(), diag.message.clone())
+        }
+        "java.parse.unexpected_syntax" => {
+            if msg == "unexpected token in expression" {
+                // `parse_until` emits this when a semicolon (or closing delimiter) is missing
+                // after an initializer/statement expression; javac reports `accept(SEMI)` at
+                // `S.prevToken().endPos`.
+                let accept_pos = prev_token_end_pos(root, start);
+                return (
+                    accept_pos,
+                    "compiler.err.expected",
+                    vec!["';'".to_owned()],
+                    "';' expected".to_owned(),
+                );
+            }
+            (pos, diag.code, Vec::new(), diag.message.clone())
+        }
+        "java.parse.invalid_statement_expression" => (
+            pos,
+            "compiler.err.not.stmt",
+            Vec::new(),
+            "not a statement".to_owned(),
+        ),
+        "java.lex.unterminated_block_comment" => (
+            pos,
+            "compiler.err.unclosed.comment",
+            Vec::new(),
+            "unclosed comment".to_owned(),
+        ),
+        "java.lex.unterminated_character_literal" => (
+            pos,
+            "compiler.err.unclosed.char.lit",
+            Vec::new(),
+            "unclosed character literal".to_owned(),
+        ),
+        "java.lex.unterminated_string_literal" => (
+            pos,
+            "compiler.err.unclosed.str.lit",
+            Vec::new(),
+            "unclosed string literal".to_owned(),
+        ),
+        "java.lex.unterminated_text_block" => (
+            pos,
+            "compiler.err.unclosed.text.block",
+            Vec::new(),
+            "unclosed text block".to_owned(),
+        ),
+        "java.lex.invalid_escape_sequence" => (
+            pos,
+            "compiler.err.illegal.esc.char",
+            Vec::new(),
+            "illegal escape character".to_owned(),
+        ),
+        "java.lex.malformed_unicode_escape" => (
+            pos,
+            "compiler.err.illegal.unicode.esc",
+            Vec::new(),
+            "illegal unicode escape".to_owned(),
+        ),
+        "java.lex.unknown_character" => (
+            pos,
+            "compiler.err.illegal.char",
+            Vec::new(),
+            diag.message.clone(),
+        ),
+        _ => (pos, diag.code, Vec::new(), diag.message.clone()),
+    }
 }
 
 struct CstBridge<'a, 'cp> {
@@ -317,7 +510,7 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
 
         let annotations = self.convert_annotation_list(module.annotations(), false);
         let mut mod_flags = 0u64;
-        if syn.first_token().is_some_and(has_deprecated_tag) {
+        if syn.first_token().is_some_and(decl_has_deprecated_tag) {
             mod_flags |= flags::DEPRECATED;
         }
         let mods_pos = annotations
@@ -515,7 +708,7 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
         let mut first_pos = NOPOS;
         let mut last_end = NOPOS;
 
-        if decl_node.first_token().is_some_and(has_deprecated_tag) {
+        if decl_node.first_token().is_some_and(decl_has_deprecated_tag) {
             mod_flags |= flags::DEPRECATED;
         }
 
@@ -533,8 +726,9 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
                     cst::ModifierElement::NonSealedModifier(ns) => {
                         let (p, e) = node_span(ns.syntax());
                         if (mod_flags & flags::NON_SEALED) != 0 {
+                            let rep_pos = ns.syntax().last_token().map_or(p, tok_pos);
                             self.ctx.log.error(
-                                p,
+                                rep_pos,
                                 "compiler.err.repeated.modifier",
                                 Vec::new(),
                                 "repeated modifier".to_owned(),
@@ -592,7 +786,7 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
         let mut first_pos = NOPOS;
         let mut last_end = NOPOS;
 
-        if decl_node.first_token().is_some_and(has_deprecated_tag) {
+        if decl_node.first_token().is_some_and(decl_has_deprecated_tag) {
             mod_flags |= flags::DEPRECATED;
         }
 
@@ -927,7 +1121,7 @@ impl<'a, 'cp> CstBridge<'a, 'cp> {
         let syn = constant.syntax();
         let (pos, end_pos) = node_span(syn);
         let mut const_flags = flags::PUBLIC | flags::STATIC | flags::FINAL | flags::ENUM;
-        if syn.first_token().is_some_and(has_deprecated_tag) {
+        if syn.first_token().is_some_and(decl_has_deprecated_tag) {
             const_flags |= flags::DEPRECATED;
         }
         let annotations = self.convert_annotation_list(constant.annotations(), false);

@@ -845,18 +845,27 @@ struct AssignAnalyzer {
     flow_kind: FlowKind,
     pending_exits: Vec<AssignExit>,
     current_class: Option<SymId>,
-    /// Enclosing capture boundary stack (class or lambda owner sym / tree) for `CaptureAnalyzer`.
+    /// Enclosing capture boundary stack (class, lambda, or switch guard) for `CaptureAnalyzer`.
     capture_boundaries: Vec<CaptureBoundary>,
+    /// Variables declared inside the current switch `case ... when <guard>` expression (`CaptureAnalyzer.declaredInsideGuard`).
+    declared_inside_guard: Option<HashSet<SymId>>,
     /// Variables already reported in capture errors to avoid duplicate noise.
     reported_capture: HashSet<(Pos, SymId)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureKind {
+    Lambda,
+    InnerClass,
+    Guard,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct CaptureBoundary {
     /// `firstadr` upon entering this boundary — any tracked local with `adr < firstadr` is captured.
     outer_limit: usize,
-    /// Diagnostic fragment (`"lambda expression"` or `"inner class"`).
-    is_lambda: bool,
+    /// Diagnostic fragment kind (`lambda`, `inner.class`, or `guard`).
+    kind: CaptureKind,
 }
 
 impl AssignAnalyzer {
@@ -879,6 +888,7 @@ impl AssignAnalyzer {
             pending_exits: Vec::new(),
             current_class: None,
             capture_boundaries: Vec::new(),
+            declared_inside_guard: None,
             reported_capture: HashSet::new(),
         }
     }
@@ -901,8 +911,11 @@ impl AssignAnalyzer {
         self.var_to_adr.insert(sym, adr);
         self.inits.excl(adr);
         self.uninits.incl(adr);
-        if is_local_var(ctx, sym) && (ctx.syms[sym].flags & flags::FINAL) == 0 {
+        if !self.capture_mode && is_local_var(ctx, sym) && (ctx.syms[sym].flags & flags::FINAL) == 0 {
             ctx.syms[sym].flags |= flags::EFFECTIVELY_FINAL;
+        }
+        if let Some(ref mut declared) = self.declared_inside_guard {
+            declared.insert(sym);
         }
         adr
     }
@@ -912,7 +925,7 @@ impl AssignAnalyzer {
         let is_final = (ctx.syms[sym].flags & flags::FINAL) != 0;
         let is_uninit = self.uninits.is_member(adr);
 
-        if !is_uninit && is_local_var(ctx, sym) {
+        if !self.capture_mode && !is_uninit && is_local_var(ctx, sym) {
             ctx.syms[sym].flags &= !flags::EFFECTIVELY_FINAL;
         }
         if !self.capture_mode && is_final && !is_uninit {
@@ -959,6 +972,33 @@ impl AssignAnalyzer {
         }
     }
 
+    fn check_guard_assign(&mut self, ctx: &mut CompilerContext<'_>, lhs_tree: TreeId) -> bool {
+        if !self.capture_mode {
+            return false;
+        }
+        let Some(ref declared) = self.declared_inside_guard else {
+            return false;
+        };
+        let inner = tree_info::skip_parens(&ctx.trees, lhs_tree);
+        if matches!(
+            ctx.trees[inner].kind,
+            TreeKind::Ident { .. } | TreeKind::Select { .. }
+        ) && let Some(sym) = tree_info::symbol(&ctx.trees, inner)
+        {
+            if !declared.contains(&sym) {
+                let name = format_sym_name(ctx, sym);
+                ctx.log.error(
+                    ctx.trees[inner].pos,
+                    "compiler.err.cannot.assign.not.declared.guard",
+                    vec![name.clone()],
+                    format!("variable {name} cannot be assigned inside a guard"),
+                );
+            }
+            return true;
+        }
+        false
+    }
+
     fn check_capture(&mut self, ctx: &mut CompilerContext<'_>, pos: Pos, sym: SymId) {
         if !self.capture_mode || !is_local_var(ctx, sym) {
             return;
@@ -974,17 +1014,17 @@ impl AssignAnalyzer {
                 && self.reported_capture.insert((pos, sym))
             {
                 let name = format_sym_name(ctx, sym);
-                let kind = if boundary.is_lambda {
-                    "lambda expression"
-                } else {
-                    "inner class"
+                let (frag, kind_str) = match boundary.kind {
+                    CaptureKind::Lambda => ("(compiler.misc.lambda)", "lambda expression"),
+                    CaptureKind::InnerClass => ("(compiler.misc.inner.class)", "inner class"),
+                    CaptureKind::Guard => ("(compiler.misc.guard)", "guard"),
                 };
                 ctx.log.error(
                     pos,
                     "compiler.err.cant.ref.non.effectively.final.var",
-                    vec![name.clone(), kind.to_owned()],
+                    vec![name.clone(), frag.to_owned()],
                     format!(
-                        "local variables referenced from a {kind} must be final or effectively final: {name}"
+                        "local variables referenced from a {kind_str} must be final or effectively final: {name}"
                     ),
                 );
             }
@@ -1139,7 +1179,7 @@ impl AssignAnalyzer {
                 if is_local_or_anon {
                     self.capture_boundaries.push(CaptureBoundary {
                         outer_limit: self.nextadr,
-                        is_lambda: false,
+                        kind: CaptureKind::InnerClass,
                     });
                 }
 
@@ -1821,7 +1861,19 @@ impl AssignAnalyzer {
                 self.uninits.excl(adr);
             }
             if let Some(g) = guard {
+                let prev_guard = self.declared_inside_guard.take();
+                if self.capture_mode {
+                    self.capture_boundaries.push(CaptureBoundary {
+                        outer_limit: self.nextadr,
+                        kind: CaptureKind::Guard,
+                    });
+                    self.declared_inside_guard = Some(HashSet::new());
+                }
                 self.scan_cond(ctx, g);
+                if self.capture_mode {
+                    self.capture_boundaries.pop();
+                    self.declared_inside_guard = prev_guard;
+                }
                 self.inits = self.inits_when_true.clone();
                 self.uninits = self.uninits_when_true.clone();
                 self.is_cond = false;
@@ -1871,7 +1923,16 @@ impl AssignAnalyzer {
             }
             TreeKind::Assign { lhs, rhs } => {
                 let pos = ctx.trees[tree].pos;
-                if let Some(target_sym) = simple_var_target(ctx, lhs, self.current_class) {
+                if self.declared_inside_guard.is_some() {
+                    let lhs_inner = tree_info::skip_parens(&ctx.trees, lhs);
+                    if !matches!(ctx.trees[lhs_inner].kind, TreeKind::Ident { .. }) {
+                        self.scan_expr(ctx, lhs_inner);
+                        self.merge();
+                    }
+                    self.scan_expr(ctx, rhs);
+                    self.merge();
+                    self.check_guard_assign(ctx, lhs_inner);
+                } else if let Some(target_sym) = simple_var_target(ctx, lhs, self.current_class) {
                     self.scan_expr(ctx, rhs);
                     self.merge();
                     self.let_init(ctx, pos, target_sym);
@@ -1885,7 +1946,13 @@ impl AssignAnalyzer {
             }
             TreeKind::AssignOp { lhs, rhs, .. } => {
                 let pos = ctx.trees[tree].pos;
-                if let Some(target_sym) = simple_var_target(ctx, lhs, self.current_class) {
+                if self.declared_inside_guard.is_some() {
+                    self.scan_expr(ctx, lhs);
+                    self.merge();
+                    self.scan_expr(ctx, rhs);
+                    self.merge();
+                    self.check_guard_assign(ctx, lhs);
+                } else if let Some(target_sym) = simple_var_target(ctx, lhs, self.current_class) {
                     self.check_init(ctx, pos, target_sym);
                     self.scan_expr(ctx, rhs);
                     self.merge();
@@ -1907,7 +1974,13 @@ impl AssignAnalyzer {
                         std::mem::swap(&mut self.uninits_when_true, &mut self.uninits_when_false);
                     }
                     UnaryOp::PreInc | UnaryOp::PostInc | UnaryOp::PreDec | UnaryOp::PostDec => {
-                        if let Some(target_sym) = simple_var_target(ctx, arg, self.current_class) {
+                        if self.declared_inside_guard.is_some() {
+                            self.scan_expr(ctx, arg);
+                            self.merge();
+                            self.check_guard_assign(ctx, arg);
+                        } else if let Some(target_sym) =
+                            simple_var_target(ctx, arg, self.current_class)
+                        {
                             self.check_init(ctx, pos, target_sym);
                             self.let_init(ctx, pos, target_sym);
                             self.check_capture(ctx, pos, target_sym);
@@ -2020,7 +2093,7 @@ impl AssignAnalyzer {
 
                 self.capture_boundaries.push(CaptureBoundary {
                     outer_limit: self.nextadr,
-                    is_lambda: true,
+                    kind: CaptureKind::Lambda,
                 });
 
                 for p in params {
@@ -2460,10 +2533,15 @@ impl FlowAnalyzer {
                             && !types::is_same_type(ctx, alt, ctx.symtab.throwable_type)
                             && !types::is_same_type(ctx, alt, ctx.symtab.exception_type)
                         {
-                            let can_throw = thrown_in_try.iter().any(|&t| {
-                                types::is_subtype(ctx, t, alt) || types::is_subtype(ctx, alt, t)
-                            });
-                            if !can_throw {
+                            let catchable: Vec<TypeId> = thrown_in_try
+                                .iter()
+                                .copied()
+                                .filter(|&t| {
+                                    types::is_subtype(ctx, t, alt)
+                                        || types::is_subtype(ctx, alt, t)
+                                })
+                                .collect();
+                            if catchable.is_empty() {
                                 let tname = format_type_name(ctx, alt);
                                 ctx.log.error(
                                     cpos,
@@ -2473,6 +2551,32 @@ impl FlowAnalyzer {
                                         "exception {tname} is never thrown in body of corresponding try statement"
                                     ),
                                 );
+                            } else {
+                                // `Flow.FlowAnalyzer.checkCaughtType`: warn when every catchable
+                                // thrown exception type was already caught by earlier catch clauses.
+                                let all_caught = catchable.iter().all(|&t| {
+                                    seen_caught.iter().any(|&prev| types::is_subtype(ctx, t, prev))
+                                });
+                                if all_caught {
+                                    let names_str = catchable
+                                        .iter()
+                                        .map(|&t| format_type_name(ctx, t))
+                                        .collect::<Vec<_>>()
+                                        .join(",");
+                                    let key = if catchable.len() == 1 {
+                                        "compiler.warn.unreachable.catch"
+                                    } else {
+                                        "compiler.warn.unreachable.catch.1"
+                                    };
+                                    ctx.log.warning(
+                                        cpos,
+                                        key,
+                                        vec![names_str.clone()],
+                                        format!(
+                                            "unreachable catch clause; thrown type {names_str} has already been caught"
+                                        ),
+                                    );
+                                }
                             }
                         }
 

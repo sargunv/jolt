@@ -10,8 +10,6 @@
  */
 // Rust port of OpenJDK javac 25.0.3 comp/ConstFold.java.
 
-#![expect(dead_code, reason = "complete 1:1 javac ConstFold.java implementation")]
-
 use crate::code::{ConstValue, TypeId, TypeTag};
 use crate::context::CompilerContext;
 use crate::jvm::bytecodes as bc;

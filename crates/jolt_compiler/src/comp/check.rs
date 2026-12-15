@@ -38,11 +38,19 @@ struct DeferredStrictfp {
 
 thread_local! {
     static DEFERRED_STRICTFP: RefCell<Vec<DeferredStrictfp>> = const { RefCell::new(Vec::new()) };
+    static CHECKED_IMPORT_UNITS: RefCell<HashSet<TreeId>> = RefCell::new(HashSet::new());
+    static CHECKED_DECL_MEMBERS: RefCell<HashSet<SymId>> = RefCell::new(HashSet::new());
+    static CHECKED_ANON_TREES: RefCell<HashSet<TreeId>> = RefCell::new(HashSet::new());
+    static CURRENT_CLASS: RefCell<Option<SymId>> = const { RefCell::new(None) };
 }
 
-/// Clear any queued deferred lint items at the start of a compilation.
+/// Clear any queued deferred lint items and per-compilation check state at the start of a compilation.
 pub(crate) fn reset_deferred_lint() {
     DEFERRED_STRICTFP.with(|q| q.borrow_mut().clear());
+    CHECKED_IMPORT_UNITS.with(|s| s.borrow_mut().clear());
+    CHECKED_DECL_MEMBERS.with(|s| s.borrow_mut().clear());
+    CHECKED_ANON_TREES.with(|s| s.borrow_mut().clear());
+    CURRENT_CLASS.with(|c| *c.borrow_mut() = None);
 }
 
 fn queue_deferred_strictfp(ctx: &CompilerContext<'_>, pos: Pos, sym: SymId) {
@@ -56,11 +64,24 @@ fn queue_deferred_strictfp(ctx: &CompilerContext<'_>, pos: Pos, sym: SymId) {
     });
 }
 
-/// Flush deferred lint warnings once `@SuppressWarnings` annotations have been attributed.
-pub(crate) fn flush_deferred_lint(ctx: &mut CompilerContext<'_>) {
-    let items: Vec<DeferredStrictfp> =
-        DEFERRED_STRICTFP.with(|q| std::mem::take(&mut *q.borrow_mut()));
-    for item in items {
+/// Flush deferred `strictfp` lint warnings for a single symbol in source order
+/// (matching javac `DeferredLintHandler.flush(pos)` during `Attr`).
+fn flush_deferred_strictfp_for_sym(ctx: &mut CompilerContext<'_>, sym: SymId) {
+    let matching: Vec<DeferredStrictfp> = DEFERRED_STRICTFP.with(|q| {
+        let mut guard = q.borrow_mut();
+        let mut matched = Vec::new();
+        let mut remaining = Vec::with_capacity(guard.len());
+        for item in guard.drain(..) {
+            if item.sym == sym {
+                matched.push(item);
+            } else {
+                remaining.push(item);
+            }
+        }
+        *guard = remaining;
+        matched
+    });
+    for item in matching {
         let lint = effective_lint(ctx, item.sym);
         if !lint.is_suppressed(LintCategory::Strictfp) {
             let prev = ctx.log.use_source(item.source_index);
@@ -73,6 +94,50 @@ pub(crate) fn flush_deferred_lint(ctx: &mut CompilerContext<'_>) {
             ctx.log.use_source(prev);
         }
     }
+}
+
+/// Flush any remaining deferred lint warnings (retained as cross-module hook; per-member
+/// `strictfp` warnings are flushed in declaration order during `check_class_decl_members`).
+pub(crate) fn flush_deferred_lint(_ctx: &mut CompilerContext<'_>) {}
+
+/// Compute the active `Lint` suppression mask at source position `pos` inside the current class.
+fn lint_at_pos(ctx: &CompilerContext<'_>, pos: Pos) -> Lint {
+    let cur_csym = CURRENT_CLASS.with(|c| *c.borrow());
+    let Some(csym) = cur_csym else {
+        return Lint::default();
+    };
+    if let Some(&cenv) = ctx.type_envs.get(&csym) {
+        let cdef = ctx.envs[cenv].tree;
+        if let Some(member_sym) = find_innermost_member_sym(ctx, cdef, pos) {
+            return effective_lint(ctx, member_sym);
+        }
+    }
+    effective_lint(ctx, csym)
+}
+
+fn find_innermost_member_sym(ctx: &CompilerContext<'_>, cdef: TreeId, pos: Pos) -> Option<SymId> {
+    if pos < 0 {
+        return None;
+    }
+    let TreeKind::ClassDecl { ref defs, sym, .. } = ctx.trees[cdef].kind else {
+        return None;
+    };
+    for &def in defs {
+        let node = &ctx.trees[def];
+        if node.pos >= 0 && node.end_pos >= node.pos && pos >= node.pos && pos <= node.end_pos {
+            match node.kind {
+                TreeKind::ClassDecl { .. } => {
+                    if let Some(inner) = find_innermost_member_sym(ctx, def, pos) {
+                        return Some(inner);
+                    }
+                }
+                TreeKind::MethodDecl { sym: Some(ms), .. } => return Some(ms),
+                TreeKind::VarDecl { sym: Some(vs), .. } => return Some(vs),
+                _ => {}
+            }
+        }
+    }
+    sym
 }
 
 /// Compute the effective `Lint` suppression mask for `sym`, walking up its enclosing
@@ -1262,16 +1327,35 @@ pub(crate) fn check_type(
         );
         return ctx.symtab.err_type;
     }
-    let mut warn_unchecked = false;
-    if types::is_assignable(ctx, found, req, &mut warn_unchecked) {
+    let mut unchecked = false;
+    if types::is_assignable(ctx, found, req, &mut unchecked) {
+        if unchecked {
+            let lint = lint_at_pos(ctx, pos);
+            let found_str = type_display_name(ctx, found);
+            let req_str = type_display_name(ctx, req);
+            warn_unchecked(
+                ctx,
+                pos,
+                lint,
+                "compiler.warn.unchecked.assign",
+                vec![found_str.clone(), req_str.clone()],
+                format!("unchecked conversion: required {req_str}, found {found_str}"),
+            );
+        }
         return found;
     }
     let found_str = type_display_name(ctx, found);
     let req_str = type_display_name(ctx, req);
+    let both_numeric = ctx.types[found].tag.is_numeric() && ctx.types[req].tag.is_numeric();
+    let frag = if both_numeric {
+        format!("(compiler.misc.possible.loss.of.precision: {found_str}, {req_str})")
+    } else {
+        format!("(compiler.misc.inconvertible.types: {found_str}, {req_str})")
+    };
     ctx.log.error(
         pos,
         "compiler.err.prob.found.req",
-        vec![found_str.clone(), req_str.clone()],
+        vec![frag],
         format!("incompatible types: {found_str} cannot be converted to {req_str}"),
     );
     ctx.symtab.err_type
@@ -1287,8 +1371,21 @@ pub(crate) fn check_castable(
     if ctx.types[req].tag == TypeTag::Error || ctx.types[found].tag == TypeTag::Error {
         return req;
     }
-    let mut warn_unchecked = false;
-    if types::is_castable(ctx, found, req, &mut warn_unchecked) {
+    let mut unchecked = false;
+    if types::is_castable(ctx, found, req, &mut unchecked) {
+        if unchecked {
+            let lint = lint_at_pos(ctx, pos);
+            let found_str = type_display_name(ctx, found);
+            let req_str = type_display_name(ctx, req);
+            warn_unchecked(
+                ctx,
+                pos,
+                lint,
+                "compiler.warn.unchecked.cast.to.type",
+                vec![found_str.clone(), req_str.clone()],
+                format!("unchecked cast: {found_str} cannot be cast to {req_str}"),
+            );
+        }
         return req;
     }
     let found_str = type_display_name(ctx, found);
@@ -1296,7 +1393,9 @@ pub(crate) fn check_castable(
     ctx.log.error(
         pos,
         "compiler.err.prob.found.req",
-        vec![found_str.clone(), req_str.clone()],
+        vec![format!(
+            "(compiler.misc.inconvertible.types: {found_str}, {req_str})"
+        )],
         format!("incompatible types: {found_str} cannot be converted to {req_str}"),
     );
     ctx.symtab.err_type
@@ -1315,7 +1414,18 @@ pub(crate) fn check_class(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId) 
     if types::is_erroneous(ctx, cty) {
         return;
     }
+    CURRENT_CLASS.with(|c| *c.borrow_mut() = Some(csym));
     let cflags = ctx.syms[csym].flags;
+
+    let cenv_opt = ctx.type_envs.get(&csym).copied();
+    let cdef_opt = cenv_opt.map(|e| ctx.envs[e].tree);
+
+    // 0. Check imports of this compilation unit once (for `sun.proprietary` and
+    //    deprecated-for-removal import qualifiers).
+    if let Some(cenv) = cenv_opt {
+        let toplevel = ctx.envs[cenv].toplevel;
+        check_compilation_unit_imports(ctx, toplevel);
+    }
 
     // 1. Check superclass cannot be final.
     let super_ty = types::supertype(ctx, cty);
@@ -1339,8 +1449,6 @@ pub(crate) fn check_class(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId) 
     check_sealed_class(ctx, pos, csym);
 
     // Collect method declaration positions and run AST-level class checks when `cdef` is available.
-    let cenv_opt = ctx.type_envs.get(&csym).copied();
-    let cdef_opt = cenv_opt.map(|e| ctx.envs[e].tree);
     let mut method_positions: HashMap<SymId, Pos> = HashMap::new();
     if let Some(cdef) = cdef_opt
         && let TreeKind::ClassDecl { ref defs, .. } = ctx.trees[cdef].kind
@@ -1383,7 +1491,7 @@ pub(crate) fn check_class(ctx: &mut CompilerContext<'_>, pos: Pos, csym: SymId) 
             check_non_cyclic_elements(ctx, cdef, csym);
         }
         check_class_decl_members(ctx, cdef, cenv, csym);
-        validate_class_type_annotations(ctx, cdef, cenv);
+        annotate::organize_type_annotations_class(ctx, cdef, cenv, csym);
     }
 }
 
@@ -1759,11 +1867,13 @@ fn check_override_throws(
     }
 
     // Check if any checked exception in `m_thrown` is unhandled by `subst_o_thrown` (unerased)
-    // while handled by `erasure(subst_o_thrown)`.
+    // or by `erasure(subst_o_thrown)` (`Check.java:1850-1863`).
     let erased_o: Vec<TypeId> = subst_o_thrown
         .iter()
         .map(|&t| types::erasure(ctx, t))
         .collect();
+    let mut first_unhandled_unerased: Option<TypeId> = None;
+    let mut first_unhandled_erased: Option<TypeId> = None;
     for &exc in &m_thrown {
         if is_unchecked_exception(ctx, exc) {
             continue;
@@ -1772,21 +1882,53 @@ fn check_override_throws(
             .iter()
             .any(|&ot| types::is_subtype(ctx, exc, ot));
         if !handled_unerased {
+            if first_unhandled_unerased.is_none() {
+                first_unhandled_unerased = Some(exc);
+            }
             let handled_erased = erased_o.iter().any(|&ot| types::is_subtype(ctx, exc, ot));
-            if handled_erased {
-                let exc_s = type_display_name(ctx, exc);
-                warn_unchecked(
-                    ctx,
-                    pos,
-                    lint,
-                    "compiler.warn.override.unchecked.thrown",
-                    vec![method_display_name(ctx, m), method_display_name(ctx, other), exc_s.clone()],
-                    format!("overridden method does not throw {exc_s}"),
-                );
-                return;
+            if !handled_erased && first_unhandled_erased.is_none() {
+                first_unhandled_erased = Some(exc);
             }
         }
     }
+    if let Some(exc) = first_unhandled_erased {
+        let exc_s = type_display_name(ctx, first_unhandled_unerased.unwrap_or(exc));
+        let frag = cannot_override_frag(ctx, m, other);
+        ctx.log.error(
+            pos,
+            "compiler.err.override.meth.doesnt.throw",
+            vec![frag, exc_s.clone()],
+            format!("overridden method does not throw {exc_s}"),
+        );
+    } else if let Some(exc) = first_unhandled_unerased {
+        let exc_s = type_display_name(ctx, exc);
+        let frag = cannot_override_frag(ctx, m, other);
+        warn_unchecked(
+            ctx,
+            pos,
+            lint,
+            "compiler.warn.override.unchecked.thrown",
+            vec![frag, exc_s.clone()],
+            format!("overridden method does not throw {exc_s}"),
+        );
+    }
+}
+
+fn cannot_override_frag(ctx: &CompilerContext<'_>, m: SymId, other: SymId) -> String {
+    let m_disp = method_display_name(ctx, m);
+    let m_owner = ctx.syms[m]
+        .owner
+        .map_or_else(String::new, |o| sym_display_name(ctx, o));
+    let o_disp = method_display_name(ctx, other);
+    let o_owner = ctx.syms[other]
+        .owner
+        .map_or_else(String::new, |o| sym_display_name(ctx, o));
+    let key = if (ctx.syms[other].flags & flags::ABSTRACT) != 0 {
+        "compiler.misc.cant.implement"
+    } else {
+        "compiler.misc.cant.override"
+    };
+    format!("({key}: {m_disp}, {m_owner}, {o_disp}, {o_owner})")
 }
 
 fn is_unchecked_exception(ctx: &mut CompilerContext<'_>, exc: TypeId) -> bool {
@@ -1932,9 +2074,15 @@ fn check_inherited_clashes(
 fn check_class_decl_members(
     ctx: &mut CompilerContext<'_>,
     cdef: TreeId,
-    _cenv: EnvId,
+    cenv: EnvId,
     csym: SymId,
 ) {
+    let already_checked = CHECKED_DECL_MEMBERS.with(|s| !s.borrow_mut().insert(csym));
+    if already_checked {
+        return;
+    }
+    let anon_prechecked = CHECKED_ANON_TREES.with(|s| s.borrow().contains(&cdef));
+
     let (cdef_pos, extending, implementing, defs) = match &ctx.trees[cdef].kind {
         TreeKind::ClassDecl {
             extending,
@@ -1952,9 +2100,10 @@ fn check_class_decl_members(
 
     let cflags = ctx.syms[csym].flags;
     let is_intf = (cflags & flags::INTERFACE) != 0;
+    let is_annot = (cflags & flags::ANNOTATION) != 0;
     let class_lint = effective_lint(ctx, csym);
 
-    // Check deprecated supertypes.
+    // Check deprecated / proprietary supertypes.
     if let Some(ext) = extending {
         check_deprecated_type_tree(ctx, ext, csym, class_lint);
     }
@@ -1964,6 +2113,15 @@ fn check_class_decl_members(
 
     for def in defs {
         match ctx.trees[def].kind.clone() {
+            TreeKind::ClassDecl {
+                sym: Some(nested_sym),
+                ..
+            } => {
+                // Check nested classes in declaration order (matching javac `Attr.visitClassDef`).
+                ctx.complete(nested_sym);
+                let nested_env = ctx.type_envs.get(&nested_sym).copied().unwrap_or(cenv);
+                check_class_decl_members(ctx, def, nested_env, nested_sym);
+            }
             TreeKind::MethodDecl {
                 restype,
                 params,
@@ -1979,7 +2137,8 @@ fn check_class_decl_members(
                 // Method body checks (`modifiers-interface-methods`, `modifiers-annotation-method`).
                 if is_intf {
                     if let Some(b) = body
-                        && (mflags & (flags::DEFAULT | flags::STATIC | flags::PRIVATE)) == 0
+                        && (is_annot
+                            || (mflags & (flags::DEFAULT | flags::STATIC | flags::PRIVATE)) == 0)
                     {
                         ctx.log.error(
                             ctx.trees[b].pos,
@@ -2009,17 +2168,22 @@ fn check_class_decl_members(
                     );
                 }
 
+                // Flush deferred `strictfp` lint right before `checkDeprecatedAnnotation`
+                // on the same method (matching javac `Attr.visitMethodDef` order).
+                flush_deferred_strictfp_for_sym(ctx, msym);
+
                 // `@SafeVarargs` & non-reifiable varargs checks (`Check.checkVarargsMethodDecl`).
                 check_varargs_method_decl(ctx, mpos, msym, &params, mlint);
 
                 // Javadoc `@deprecated` without `@Deprecated` (`Check.checkDeprecatedAnnotation`).
-                if (mflags & (flags::GENERATEDCONSTR | flags::GENERATED_MEMBER | flags::SYNTHETIC))
-                    == 0
+                if !anon_prechecked
+                    && (mflags & (flags::GENERATEDCONSTR | flags::GENERATED_MEMBER | flags::SYNTHETIC))
+                        == 0
                 {
                     check_deprecated_annotation(ctx, mpos, msym, mlint);
                 }
 
-                // Deprecated type references in signature.
+                // Deprecated / proprietary type references in signature.
                 if let Some(rt) = restype {
                     check_deprecated_type_tree(ctx, rt, msym, mlint);
                 }
@@ -2037,13 +2201,14 @@ fn check_class_decl_members(
             }
             TreeKind::VarDecl {
                 vartype,
+                init,
                 sym: Some(vsym),
                 ..
             } => {
                 let fpos = ctx.trees[def].pos;
                 let vflags = ctx.syms[vsym].flags;
                 let vlint = effective_lint(ctx, vsym);
-                if (vflags & (flags::GENERATED_MEMBER | flags::SYNTHETIC)) == 0 {
+                if !anon_prechecked && (vflags & (flags::GENERATED_MEMBER | flags::SYNTHETIC)) == 0 {
                     check_deprecated_annotation(ctx, fpos, vsym, vlint);
                 }
                 if let Some(vt) = vartype
@@ -2051,14 +2216,125 @@ fn check_class_decl_members(
                 {
                     check_deprecated_type_tree(ctx, vt, vsym, vlint);
                 }
+                if let Some(init_expr) = init {
+                    check_anon_dep_ann_in_expr(ctx, init_expr, vlint);
+                }
             }
             _ => {}
         }
     }
 
-    // Check Javadoc `@deprecated` on the class itself (after members, matching javac order).
+    // Flush deferred `strictfp` and check Javadoc `@deprecated` on the class itself
+    // AFTER all members and nested classes (matching javac `Attr.visitClassDef` order).
+    flush_deferred_strictfp_for_sym(ctx, csym);
     if (cflags & (flags::SYNTHETIC | flags::IMPLICIT_CLASS)) == 0 {
         check_deprecated_annotation(ctx, cdef_pos, csym, class_lint);
+    }
+}
+
+/// Pre-check Javadoc `@deprecated` without `@Deprecated` on members of anonymous classes
+/// inside field initializers so warnings emit in source order (matching `Attr.visitVarDef`).
+fn check_anon_dep_ann_in_expr(ctx: &mut CompilerContext<'_>, expr: TreeId, outer_lint: Lint) {
+    match ctx.trees[expr].kind.clone() {
+        TreeKind::NewClass {
+            def: Some(anon_cdef),
+            args,
+            ..
+        } => {
+            for a in args {
+                check_anon_dep_ann_in_expr(ctx, a, outer_lint);
+            }
+            let inserted = CHECKED_ANON_TREES.with(|s| s.borrow_mut().insert(anon_cdef));
+            if inserted && let TreeKind::ClassDecl { defs, .. } = ctx.trees[anon_cdef].kind.clone()
+            {
+                for def in defs {
+                    let (mpos, mods) = match ctx.trees[def].kind {
+                        TreeKind::MethodDecl { mods, .. } | TreeKind::VarDecl { mods, .. } => {
+                            (ctx.trees[def].pos, mods)
+                        }
+                        _ => continue,
+                    };
+                    if let TreeKind::Modifiers {
+                        flags: mflags,
+                        ref annotations,
+                    } = ctx.trees[mods].kind
+                        && (mflags & flags::DEPRECATED) != 0
+                        && !outer_lint.is_suppressed(LintCategory::DepAnn)
+                        && !has_raw_annotation_named(ctx, annotations, "Deprecated")
+                        && !has_raw_suppress_dep_ann(ctx, annotations)
+                    {
+                        ctx.log.warning(
+                            mpos,
+                            "compiler.warn.missing.deprecated.annotation",
+                            Vec::new(),
+                            "deprecated item is not annotated with @Deprecated".to_owned(),
+                        );
+                    }
+                }
+            }
+        }
+        TreeKind::Parens { expr: inner } => check_anon_dep_ann_in_expr(ctx, inner, outer_lint),
+        TreeKind::TypeCast { expr: inner, .. } => {
+            check_anon_dep_ann_in_expr(ctx, inner, outer_lint);
+        }
+        _ => {}
+    }
+}
+
+fn has_raw_annotation_named(
+    ctx: &CompilerContext<'_>,
+    annotations: &[TreeId],
+    simple: &str,
+) -> bool {
+    annotations.iter().any(|&ann| {
+        if let TreeKind::Annotation {
+            annotation_type, ..
+        } = ctx.trees[ann].kind
+        {
+            match ctx.trees[annotation_type].kind {
+                TreeKind::Ident { name, .. } | TreeKind::Select { name, .. } => {
+                    ctx.names.as_str(name) == simple
+                }
+                _ => false,
+            }
+        } else {
+            false
+        }
+    })
+}
+
+fn has_raw_suppress_dep_ann(ctx: &CompilerContext<'_>, annotations: &[TreeId]) -> bool {
+    annotations.iter().any(|&ann| {
+        if let TreeKind::Annotation {
+            annotation_type,
+            ref args,
+            ..
+        } = ctx.trees[ann].kind
+        {
+            let is_sw = match ctx.trees[annotation_type].kind {
+                TreeKind::Ident { name, .. } | TreeKind::Select { name, .. } => {
+                    ctx.names.as_str(name) == "SuppressWarnings"
+                }
+                _ => false,
+            };
+            is_sw && args.iter().any(|&a| expr_contains_string_lit(ctx, a, "dep-ann"))
+        } else {
+            false
+        }
+    })
+}
+
+fn expr_contains_string_lit(ctx: &CompilerContext<'_>, tree: TreeId, needle: &str) -> bool {
+    match &ctx.trees[tree].kind {
+        TreeKind::Literal {
+            value: Some(ConstValue::String(s)),
+            ..
+        } => s == needle || s == "all",
+        TreeKind::Assign { rhs, .. } => expr_contains_string_lit(ctx, *rhs, needle),
+        TreeKind::NewArray {
+            elems: Some(elems), ..
+        } => elems.iter().any(|&e| expr_contains_string_lit(ctx, e, needle)),
+        _ => false,
     }
 }
 
@@ -2342,7 +2618,180 @@ pub(crate) fn warn_unchecked(
     }
 }
 
-/// Inspect a type AST tree for references to deprecated / deprecated-for-removal classes.
+/// Emit `compiler.warn.sun.proprietary` when referencing an internal proprietary API class
+/// (`Check.checkSunAPI`, lines 3796-3802).
+pub(crate) fn check_sun_api(ctx: &mut CompilerContext<'_>, pos: Pos, sym: SymId) {
+    if (ctx.syms[sym].flags & flags::PROPRIETARY) != 0 {
+        let sname = sym_display_name(ctx, sym);
+        ctx.log.warning(
+            pos,
+            "compiler.warn.sun.proprietary",
+            vec![sname.clone()],
+            format!("{sname} is internal proprietary API and may be removed in a future release"),
+        );
+    }
+}
+
+/// Emit `compiler.warn.inexact.non-varargs.call` for non-varargs invocations of a varargs method
+/// where the last argument is a subtype of the varargs element type with a different erasure
+/// (`Check.checkMethod`, lines 1032-1040).
+pub(crate) fn check_inexact_non_varargs_call(
+    ctx: &mut CompilerContext<'_>,
+    pos: Pos,
+    var_param: TypeId,
+    last_arg: TypeId,
+) {
+    let Some(elem_ty) = types::elemtype(ctx, var_param) else {
+        return;
+    };
+    let mut warn = false;
+    if types::is_subtype_unchecked(ctx, last_arg, elem_ty, &mut warn) {
+        let erased_param = types::erasure(ctx, var_param);
+        let erased_arg = types::erasure(ctx, last_arg);
+        if !types::is_same_type(ctx, erased_param, erased_arg) {
+            let elem_s = type_display_name(ctx, elem_ty);
+            let param_s = type_display_name(ctx, var_param);
+            ctx.log.warning(
+                pos,
+                "compiler.warn.inexact.non-varargs.call",
+                vec![elem_s.clone(), param_s.clone()],
+                format!(
+                    "non-varargs call of varargs method with inexact argument type for last parameter;\ncast to {elem_s} for a varargs call\ncast to {param_s} for a non-varargs call and to suppress this warning"
+                ),
+            );
+        }
+    }
+}
+
+/// Check `import` statements of a compilation unit for `sun.proprietary` and
+/// deprecated-for-removal import qualifiers (matching `TypeEnter.ImportsPhase.doImport`).
+fn check_compilation_unit_imports(ctx: &mut CompilerContext<'_>, toplevel: TreeId) {
+    let first_time = CHECKED_IMPORT_UNITS.with(|s| s.borrow_mut().insert(toplevel));
+    if !first_time {
+        return;
+    }
+    let (source_index, defs, packge, modle) = match &ctx.trees[toplevel].kind {
+        TreeKind::CompilationUnit {
+            source_index,
+            defs,
+            packge,
+            modle,
+            ..
+        } => (*source_index, defs.clone(), *packge, *modle),
+        _ => return,
+    };
+    let prev = ctx.log.use_source(Some(source_index));
+    let site_sym = packge.unwrap_or(ctx.symtab.unnamed_package);
+    let modle_sym = modle.unwrap_or(ctx.symtab.unnamed_module);
+
+    for def in defs {
+        let TreeKind::Import {
+            qualid,
+            static_import,
+            is_module: false,
+        } = ctx.trees[def].kind
+        else {
+            continue;
+        };
+        let TreeKind::Select { selected, name, .. } = ctx.trees[qualid].kind else {
+            continue;
+        };
+        let is_star = name == ctx.names.asterisk;
+        // For `import a.b.C.*`, `import static a.b.C.m`, `import static a.b.C.*`:
+        // `selected` is attributed WITHOUT `importSuppression`, so check both deprecated and sun API.
+        // For `import a.b.C` (single-type import):
+        // `selected` (if a class, e.g. `Outer` in `import p.Outer.Inner`) is checked for both,
+        // while `qualid` (`C`) has `importSuppression = true` so only `check_sun_api` fires.
+        check_import_qualifier_chain(ctx, selected, site_sym, modle_sym, true);
+        if !static_import && !is_star {
+            if let Some(csym) = lookup_imported_class(ctx, qualid, modle_sym) {
+                check_sun_api(ctx, ctx.trees[qualid].pos, csym);
+            }
+        }
+    }
+    ctx.log.use_source(prev);
+}
+
+fn check_import_qualifier_chain(
+    ctx: &mut CompilerContext<'_>,
+    tree: TreeId,
+    site_sym: SymId,
+    modle_sym: SymId,
+    check_dep: bool,
+) {
+    if let TreeKind::Select { selected, .. } = ctx.trees[tree].kind {
+        check_import_qualifier_chain(ctx, selected, site_sym, modle_sym, check_dep);
+    }
+    if let Some(csym) = lookup_imported_class(ctx, tree, modle_sym) {
+        let pos = ctx.trees[tree].pos;
+        if check_dep {
+            check_deprecated(ctx, pos, site_sym, csym, Lint::default());
+        }
+        check_sun_api(ctx, pos, csym);
+    }
+}
+
+fn lookup_imported_class(
+    ctx: &mut CompilerContext<'_>,
+    tree: TreeId,
+    modle_sym: SymId,
+) -> Option<SymId> {
+    let mut parts = Vec::new();
+    let mut cur = tree;
+    loop {
+        match ctx.trees[cur].kind {
+            TreeKind::Ident { name, .. } => {
+                parts.push(name);
+                break;
+            }
+            TreeKind::Select { selected, name, .. } => {
+                parts.push(name);
+                cur = selected;
+            }
+            _ => return None,
+        }
+    }
+    parts.reverse();
+    if parts.is_empty() {
+        return None;
+    }
+
+    // Try every package/class split (`pkg.Outer$Inner`).
+    for split in 0..parts.len() {
+        let mut flat = ctx.names.empty;
+        for (i, &p) in parts.iter().enumerate() {
+            if i == 0 {
+                flat = p;
+            } else {
+                let sep = if i <= split { '.' } else { '$' };
+                flat = ctx.names.append_sep(flat, sep, p);
+            }
+        }
+        for cand_mod in [modle_sym, ctx.symtab.unnamed_module, ctx.symtab.java_base] {
+            if let Some(&csym) = ctx.symtab.classes.get(&(cand_mod, flat)) {
+                ctx.complete(csym);
+                if (ctx.syms[csym].flags & flags::EXISTS) != 0 {
+                    return Some(csym);
+                }
+            }
+        }
+        // Check all modules in `ctx.symtab.classes` (e.g. `jdk.unsupported` for `sun.misc.Unsafe`).
+        let found = ctx
+            .symtab
+            .classes
+            .iter()
+            .find_map(|(&(_, fname), &csym)| (fname == flat).then_some(csym));
+        if let Some(csym) = found {
+            ctx.complete(csym);
+            if (ctx.syms[csym].flags & flags::EXISTS) != 0 {
+                return Some(csym);
+            }
+        }
+    }
+    None
+}
+
+/// Inspect a type AST tree for references to deprecated / deprecated-for-removal / proprietary classes.
 fn check_deprecated_type_tree(
     ctx: &mut CompilerContext<'_>,
     tree: TreeId,
@@ -2353,7 +2802,12 @@ fn check_deprecated_type_tree(
     match ctx.trees[tree].kind.clone() {
         TreeKind::Ident { sym: Some(s), .. } => {
             if ctx.syms[s].kind == Kind::Typ {
+                if let Some(&tenv) = ctx.type_envs.get(&s) {
+                    let tl = ctx.envs[tenv].toplevel;
+                    check_compilation_unit_imports(ctx, tl);
+                }
                 check_deprecated(ctx, pos, site_sym, s, lint);
+                check_sun_api(ctx, pos, s);
             }
         }
         TreeKind::Select {
@@ -2363,7 +2817,12 @@ fn check_deprecated_type_tree(
         } => {
             check_deprecated_type_tree(ctx, selected, site_sym, lint);
             if ctx.syms[s].kind == Kind::Typ {
+                if let Some(&tenv) = ctx.type_envs.get(&s) {
+                    let tl = ctx.envs[tenv].toplevel;
+                    check_compilation_unit_imports(ctx, tl);
+                }
                 check_deprecated(ctx, pos, site_sym, s, lint);
+                check_sun_api(ctx, pos, s);
             }
         }
         TreeKind::Select { selected, .. } => {
@@ -2371,14 +2830,24 @@ fn check_deprecated_type_tree(
             if let Some(ty) = ctx.trees[tree].ty
                 && let Some(tsym) = ctx.types[ty].tsym
             {
+                if let Some(&tenv) = ctx.type_envs.get(&tsym) {
+                    let tl = ctx.envs[tenv].toplevel;
+                    check_compilation_unit_imports(ctx, tl);
+                }
                 check_deprecated(ctx, pos, site_sym, tsym, lint);
+                check_sun_api(ctx, pos, tsym);
             }
         }
         TreeKind::Ident { sym: None, .. } => {
             if let Some(ty) = ctx.trees[tree].ty
                 && let Some(tsym) = ctx.types[ty].tsym
             {
+                if let Some(&tenv) = ctx.type_envs.get(&tsym) {
+                    let tl = ctx.envs[tenv].toplevel;
+                    check_compilation_unit_imports(ctx, tl);
+                }
                 check_deprecated(ctx, pos, site_sym, tsym, lint);
+                check_sun_api(ctx, pos, tsym);
             }
         }
         TreeKind::TypeApply { clazz, arguments } => {
@@ -3043,7 +3512,7 @@ fn validate_repeatable_default(
 }
 
 /// Extract explicit `@Target` element names, or `None` if `@Target` is absent on `ann_sym`.
-fn get_explicit_target_names(ctx: &CompilerContext<'_>, ann_sym: SymId) -> Option<Vec<NameId>> {
+pub(crate) fn get_explicit_target_names(ctx: &CompilerContext<'_>, ann_sym: SymId) -> Option<Vec<NameId>> {
     let target_tsym = ctx.types[ctx.symtab.target_type].tsym?;
     let compound = ctx.syms[ann_sym]
         .metadata

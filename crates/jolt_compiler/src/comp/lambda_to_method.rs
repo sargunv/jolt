@@ -34,8 +34,7 @@ use crate::comp::env::EnvId;
 use crate::comp::operators;
 use crate::context::CompilerContext;
 use crate::jvm::class_file::{
-    REF_INVOKEINTERFACE, REF_INVOKESPECIAL, REF_INVOKESTATIC, REF_INVOKEVIRTUAL,
-    REF_NEWINVOKESPECIAL,
+    REF_INVOKEINTERFACE, REF_INVOKESTATIC, REF_INVOKEVIRTUAL, REF_NEWINVOKESPECIAL,
 };
 use crate::tree::{
     BinaryOp, CaseKind, PolyKind, RefMode, ReferenceKind, TreeId, TreeKind, TreeNode, UnaryOp,
@@ -69,7 +68,6 @@ struct DeserializeCase {
     captured_types: Vec<TypeId>,
     indy_sym: SymId,
     target_ty: TypeId,
-    pos: Pos,
 }
 
 /// Per-class state during lambda desugaring (`LambdaToMethod.KlassInfo`).
@@ -98,6 +96,50 @@ impl KlassInfo {
         *idx += 1;
         ctx.names.from_str(&format!("{prefix}{n}"))
     }
+
+    fn next_serialized_lambda_name(
+        &mut self,
+        ctx: &mut CompilerContext<'_>,
+        encl_name: &str,
+        disam: &str,
+    ) -> NameId {
+        let hash = java_string_hash_code(disam);
+        let prefix = format!("lambda${encl_name}${:x}$", hash as u32);
+        let idx = self.synthetic_names.entry(prefix.clone()).or_insert(1);
+        let n = *idx;
+        *idx += 1;
+        ctx.names.from_str(&format!("{prefix}{n}"))
+    }
+}
+
+fn expr_start_pos(trees: &crate::tree::TreeArena, mut tree: TreeId) -> Pos {
+    for _ in 0..64 {
+        match trees[tree].kind {
+            TreeKind::Binary { lhs, .. }
+            | TreeKind::Assign { lhs, .. }
+            | TreeKind::AssignOp { lhs, .. } => tree = lhs,
+            TreeKind::Conditional { cond, .. } => tree = cond,
+            TreeKind::Apply { meth, .. } => tree = meth,
+            TreeKind::Select { selected, .. } => tree = selected,
+            TreeKind::Indexed { indexed, .. } => tree = indexed,
+            TreeKind::InstanceOf { expr, .. } => tree = expr,
+            TreeKind::Unary {
+                op: UnaryOp::PostInc | UnaryOp::PostDec,
+                arg,
+                ..
+            } => tree = arg,
+            _ => return trees[tree].pos,
+        }
+    }
+    trees[tree].pos
+}
+
+fn java_string_hash_code(s: &str) -> i32 {
+    let mut h: i32 = 0;
+    for unit in s.encode_utf16() {
+        h = h.wrapping_mul(31).wrapping_add(i32::from(unit));
+    }
+    h
 }
 
 /// Active lambda translation scope for rewriting captured vars and lambda locals.
@@ -112,6 +154,8 @@ struct LambdaToMethod {
     /// Current enclosing method/initializer name used for `lambda$<encl>$<n>`.
     encl_method_name: String,
     encl_method_sym: Option<SymId>,
+    /// Variable whose initializer is currently being translated (`LambdaToMethod.pendingVar`).
+    pending_var: Option<SymId>,
     lambda_scopes: Vec<LambdaScope>,
 }
 
@@ -121,6 +165,7 @@ impl LambdaToMethod {
             klass_stack: Vec::new(),
             encl_method_name: String::new(),
             encl_method_sym: None,
+            pending_var: None,
             lambda_scopes: Vec::new(),
         }
     }
@@ -210,6 +255,23 @@ impl LambdaToMethod {
     }
 
     fn make_null_check(ctx: &mut CompilerContext<'_>, expr: TreeId) -> TreeId {
+        // `Attr.makeNullCheck`: skip null check for `new C(...)`, `this`, `X.this`, `super`.
+        let mut inner = expr;
+        loop {
+            match ctx.trees[inner].kind {
+                TreeKind::Parens { expr: e } | TreeKind::TypeCast { expr: e, .. } => inner = e,
+                _ => break,
+            }
+        }
+        match ctx.trees[inner].kind {
+            TreeKind::NewClass { .. } => return expr,
+            TreeKind::Ident { name, .. } | TreeKind::Select { name, .. }
+                if name == ctx.names._this || name == ctx.names._super =>
+            {
+                return expr;
+            }
+            _ => {}
+        }
         let pos = ctx.trees[expr].pos;
         let ty = ctx.trees[expr].ty.unwrap_or(ctx.symtab.object_type);
         let op = operators::resolve_unary(ctx, pos, UnaryOp::NullChk, ty);
@@ -320,7 +382,7 @@ impl LambdaToMethod {
     fn ref_kind_for_method(
         ctx: &CompilerContext<'_>,
         sym: SymId,
-        current_class: SymId,
+        _current_class: SymId,
     ) -> u8 {
         if ctx.syms[sym].name == ctx.names.init {
             return REF_NEWINVOKESPECIAL;
@@ -328,11 +390,8 @@ impl LambdaToMethod {
         if ctx.syms[sym].is_static() {
             return REF_INVOKESTATIC;
         }
-        if (ctx.syms[sym].flags & flags::PRIVATE) != 0
-            && ctx.syms[sym].owner == Some(current_class)
-        {
-            return REF_INVOKESPECIAL;
-        }
+        // Java 11+ nestmates (`allowPrivateInvokeVirtual == true`): private instance
+        // methods use `REF_invokeVirtual` / `REF_invokeInterface` rather than `REF_invokeSpecial`.
         if ctx.syms[sym]
             .owner
             .is_some_and(|o| ctx.syms[o].is_interface())
@@ -351,6 +410,7 @@ impl LambdaToMethod {
         lambda_params: &[TreeId],
         body: TreeId,
         current_class: SymId,
+        encl_is_static: bool,
     ) -> (bool, Vec<SymId>) {
         let mut declared: HashSet<SymId> = HashSet::new();
         for &p in lambda_params {
@@ -361,12 +421,15 @@ impl LambdaToMethod {
         let mut captures_this = false;
         let mut captured_locals: Vec<SymId> = Vec::new();
         let mut seen_captured: HashSet<SymId> = HashSet::new();
+        let mut seen_classes: HashSet<SymId> = HashSet::new();
 
         Self::scan_captures(
             ctx,
             body,
             current_class,
+            encl_is_static,
             &mut declared,
+            &mut seen_classes,
             &mut captures_this,
             &mut captured_locals,
             &mut seen_captured,
@@ -374,11 +437,14 @@ impl LambdaToMethod {
         (captures_this, captured_locals)
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn scan_captures(
         ctx: &CompilerContext<'_>,
         tree: TreeId,
         current_class: SymId,
+        encl_is_static: bool,
         declared: &mut HashSet<SymId>,
+        seen_classes: &mut HashSet<SymId>,
         captures_this: &mut bool,
         captured_locals: &mut Vec<SymId>,
         seen_captured: &mut HashSet<SymId>,
@@ -393,7 +459,9 @@ impl LambdaToMethod {
                         ctx,
                         e,
                         current_class,
+                        encl_is_static,
                         declared,
+                        seen_classes,
                         captures_this,
                         captured_locals,
                         seen_captured,
@@ -402,7 +470,9 @@ impl LambdaToMethod {
             }
             TreeKind::Ident { name, sym } => {
                 if name == ctx.names._this || name == ctx.names._super {
-                    *captures_this = true;
+                    if seen_classes.is_empty() {
+                        *captures_this = true;
+                    }
                     return;
                 }
                 let Some(s) = sym else { return };
@@ -422,34 +492,61 @@ impl LambdaToMethod {
                     }
                 } else if matches!(ctx.syms[s].kind, Kind::Var | Kind::Mth)
                     && !ctx.syms[s].is_static()
+                    && ctx.syms[s]
+                        .owner
+                        .is_none_or(|o| !seen_classes.contains(&o))
                 {
-                    // Implicit instance field/method access on `this` or enclosing class.
+                    // Implicit instance field/method access on `this` or enclosing class
+                    // (not owned by a local/anonymous class declared inside this lambda).
                     *captures_this = true;
                 }
             }
             TreeKind::Select { selected, name, .. } => {
                 if name == ctx.names._this || name == ctx.names._super {
-                    *captures_this = true;
+                    let qual_is_seen = crate::tree::tree_info::symbol(&ctx.trees, selected)
+                        .is_some_and(|s| seen_classes.contains(&s));
+                    if !qual_is_seen {
+                        *captures_this = true;
+                    }
                 } else {
                     Self::scan_captures(
                         ctx,
                         selected,
                         current_class,
+                        encl_is_static,
                         declared,
+                        seen_classes,
                         captures_this,
                         captured_locals,
                         seen_captured,
                     );
                 }
             }
-            TreeKind::ClassDecl { defs, .. } => {
+            TreeKind::ClassDecl { defs, sym, .. } => {
+                if let Some(csym) = sym {
+                    // A non-static local/anonymous class directly inside a lambda in an instance
+                    // context has an enclosing instance (`this$0`) of `current_class`, so the
+                    // lambda must capture `this`.
+                    if !encl_is_static
+                        && seen_classes.is_empty()
+                        && (ctx.syms[csym].flags & flags::STATIC) == 0
+                        && !ctx.syms[csym].is_interface()
+                        && !ctx.syms[csym].is_enum()
+                        && !ctx.syms[csym].is_record()
+                    {
+                        *captures_this = true;
+                    }
+                    seen_classes.insert(csym);
+                }
                 // Local / anonymous class inside lambda may capture outer locals/this.
                 for d in defs {
                     Self::scan_captures(
                         ctx,
                         d,
                         current_class,
+                        encl_is_static,
                         declared,
+                        seen_classes,
                         captures_this,
                         captured_locals,
                         seen_captured,
@@ -467,7 +564,9 @@ impl LambdaToMethod {
                         ctx,
                         b,
                         current_class,
+                        encl_is_static,
                         declared,
+                        seen_classes,
                         captures_this,
                         captured_locals,
                         seen_captured,
@@ -480,7 +579,9 @@ impl LambdaToMethod {
                         ctx,
                         s,
                         current_class,
+                        encl_is_static,
                         declared,
+                        seen_classes,
                         captures_this,
                         captured_locals,
                         seen_captured,
@@ -492,7 +593,9 @@ impl LambdaToMethod {
                     ctx,
                     cond,
                     current_class,
+                    encl_is_static,
                     declared,
+                    seen_classes,
                     captures_this,
                     captured_locals,
                     seen_captured,
@@ -501,7 +604,9 @@ impl LambdaToMethod {
                     ctx,
                     body,
                     current_class,
+                    encl_is_static,
                     declared,
+                    seen_classes,
                     captures_this,
                     captured_locals,
                     seen_captured,
@@ -518,7 +623,9 @@ impl LambdaToMethod {
                         ctx,
                         i,
                         current_class,
+                        encl_is_static,
                         declared,
+                        seen_classes,
                         captures_this,
                         captured_locals,
                         seen_captured,
@@ -529,7 +636,9 @@ impl LambdaToMethod {
                         ctx,
                         c,
                         current_class,
+                        encl_is_static,
                         declared,
+                        seen_classes,
                         captures_this,
                         captured_locals,
                         seen_captured,
@@ -540,7 +649,9 @@ impl LambdaToMethod {
                         ctx,
                         s,
                         current_class,
+                        encl_is_static,
                         declared,
+                        seen_classes,
                         captures_this,
                         captured_locals,
                         seen_captured,
@@ -550,7 +661,9 @@ impl LambdaToMethod {
                     ctx,
                     body,
                     current_class,
+                    encl_is_static,
                     declared,
+                    seen_classes,
                     captures_this,
                     captured_locals,
                     seen_captured,
@@ -564,7 +677,9 @@ impl LambdaToMethod {
                     ctx,
                     expr,
                     current_class,
+                    encl_is_static,
                     declared,
+                    seen_classes,
                     captures_this,
                     captured_locals,
                     seen_captured,
@@ -573,7 +688,9 @@ impl LambdaToMethod {
                     ctx,
                     body,
                     current_class,
+                    encl_is_static,
                     declared,
+                    seen_classes,
                     captures_this,
                     captured_locals,
                     seen_captured,
@@ -591,7 +708,9 @@ impl LambdaToMethod {
                     ctx,
                     body,
                     current_class,
+                    encl_is_static,
                     declared,
+                    seen_classes,
                     captures_this,
                     captured_locals,
                     seen_captured,
@@ -605,7 +724,9 @@ impl LambdaToMethod {
                     ctx,
                     expr,
                     current_class,
+                    encl_is_static,
                     declared,
+                    seen_classes,
                     captures_this,
                     captured_locals,
                     seen_captured,
@@ -617,7 +738,9 @@ impl LambdaToMethod {
                         ctx,
                         e,
                         current_class,
+                        encl_is_static,
                         declared,
+                        seen_classes,
                         captures_this,
                         captured_locals,
                         seen_captured,
@@ -633,7 +756,9 @@ impl LambdaToMethod {
                     ctx,
                     cond,
                     current_class,
+                    encl_is_static,
                     declared,
+                    seen_classes,
                     captures_this,
                     captured_locals,
                     seen_captured,
@@ -642,7 +767,9 @@ impl LambdaToMethod {
                     ctx,
                     thenpart,
                     current_class,
+                    encl_is_static,
                     declared,
+                    seen_classes,
                     captures_this,
                     captured_locals,
                     seen_captured,
@@ -652,7 +779,9 @@ impl LambdaToMethod {
                         ctx,
                         el,
                         current_class,
+                        encl_is_static,
                         declared,
+                        seen_classes,
                         captures_this,
                         captured_locals,
                         seen_captured,
@@ -669,7 +798,9 @@ impl LambdaToMethod {
                     ctx,
                     cond,
                     current_class,
+                    encl_is_static,
                     declared,
+                    seen_classes,
                     captures_this,
                     captured_locals,
                     seen_captured,
@@ -678,7 +809,9 @@ impl LambdaToMethod {
                     ctx,
                     truepart,
                     current_class,
+                    encl_is_static,
                     declared,
+                    seen_classes,
                     captures_this,
                     captured_locals,
                     seen_captured,
@@ -687,7 +820,9 @@ impl LambdaToMethod {
                     ctx,
                     falsepart,
                     current_class,
+                    encl_is_static,
                     declared,
+                    seen_classes,
                     captures_this,
                     captured_locals,
                     seen_captured,
@@ -708,7 +843,9 @@ impl LambdaToMethod {
                     ctx,
                     lhs,
                     current_class,
+                    encl_is_static,
                     declared,
+                    seen_classes,
                     captures_this,
                     captured_locals,
                     seen_captured,
@@ -717,7 +854,9 @@ impl LambdaToMethod {
                     ctx,
                     rhs,
                     current_class,
+                    encl_is_static,
                     declared,
+                    seen_classes,
                     captures_this,
                     captured_locals,
                     seen_captured,
@@ -728,7 +867,9 @@ impl LambdaToMethod {
                     ctx,
                     cond,
                     current_class,
+                    encl_is_static,
                     declared,
+                    seen_classes,
                     captures_this,
                     captured_locals,
                     seen_captured,
@@ -738,7 +879,9 @@ impl LambdaToMethod {
                         ctx,
                         d,
                         current_class,
+                        encl_is_static,
                         declared,
+                        seen_classes,
                         captures_this,
                         captured_locals,
                         seen_captured,
@@ -750,7 +893,9 @@ impl LambdaToMethod {
                     ctx,
                     meth,
                     current_class,
+                    encl_is_static,
                     declared,
+                    seen_classes,
                     captures_this,
                     captured_locals,
                     seen_captured,
@@ -760,7 +905,9 @@ impl LambdaToMethod {
                         ctx,
                         a,
                         current_class,
+                        encl_is_static,
                         declared,
+                        seen_classes,
                         captures_this,
                         captured_locals,
                         seen_captured,
@@ -779,7 +926,9 @@ impl LambdaToMethod {
                         ctx,
                         e,
                         current_class,
+                        encl_is_static,
                         declared,
+                        seen_classes,
                         captures_this,
                         captured_locals,
                         seen_captured,
@@ -796,7 +945,9 @@ impl LambdaToMethod {
                         ctx,
                         a,
                         current_class,
+                        encl_is_static,
                         declared,
+                        seen_classes,
                         captures_this,
                         captured_locals,
                         seen_captured,
@@ -807,7 +958,9 @@ impl LambdaToMethod {
                         ctx,
                         d,
                         current_class,
+                        encl_is_static,
                         declared,
+                        seen_classes,
                         captures_this,
                         captured_locals,
                         seen_captured,
@@ -820,7 +973,9 @@ impl LambdaToMethod {
                         ctx,
                         d,
                         current_class,
+                        encl_is_static,
                         declared,
+                        seen_classes,
                         captures_this,
                         captured_locals,
                         seen_captured,
@@ -832,7 +987,9 @@ impl LambdaToMethod {
                             ctx,
                             e,
                             current_class,
+                            encl_is_static,
                             declared,
+                            seen_classes,
                             captures_this,
                             captured_locals,
                             seen_captured,
@@ -850,7 +1007,9 @@ impl LambdaToMethod {
                     ctx,
                     selector,
                     current_class,
+                    encl_is_static,
                     declared,
+                    seen_classes,
                     captures_this,
                     captured_locals,
                     seen_captured,
@@ -869,7 +1028,9 @@ impl LambdaToMethod {
                                     ctx,
                                     expr,
                                     current_class,
+                                    encl_is_static,
                                     declared,
+                                    seen_classes,
                                     captures_this,
                                     captured_locals,
                                     seen_captured,
@@ -881,7 +1042,9 @@ impl LambdaToMethod {
                                 ctx,
                                 g,
                                 current_class,
+                                encl_is_static,
                                 declared,
+                                seen_classes,
                                 captures_this,
                                 captured_locals,
                                 seen_captured,
@@ -892,7 +1055,9 @@ impl LambdaToMethod {
                                 ctx,
                                 s,
                                 current_class,
+                                encl_is_static,
                                 declared,
+                                seen_classes,
                                 captures_this,
                                 captured_locals,
                                 seen_captured,
@@ -913,7 +1078,9 @@ impl LambdaToMethod {
                         ctx,
                         r,
                         current_class,
+                        encl_is_static,
                         declared,
+                        seen_classes,
                         captures_this,
                         captured_locals,
                         seen_captured,
@@ -923,7 +1090,9 @@ impl LambdaToMethod {
                     ctx,
                     body,
                     current_class,
+                    encl_is_static,
                     declared,
+                    seen_classes,
                     captures_this,
                     captured_locals,
                     seen_captured,
@@ -937,7 +1106,9 @@ impl LambdaToMethod {
                             ctx,
                             cb,
                             current_class,
+                            encl_is_static,
                             declared,
+                            seen_classes,
                             captures_this,
                             captured_locals,
                             seen_captured,
@@ -949,7 +1120,9 @@ impl LambdaToMethod {
                         ctx,
                         f,
                         current_class,
+                        encl_is_static,
                         declared,
+                        seen_classes,
                         captures_this,
                         captured_locals,
                         seen_captured,
@@ -966,7 +1139,9 @@ impl LambdaToMethod {
                     ctx,
                     body,
                     current_class,
+                    encl_is_static,
                     declared,
+                    seen_classes,
                     captures_this,
                     captured_locals,
                     seen_captured,
@@ -978,7 +1153,9 @@ impl LambdaToMethod {
                         ctx,
                         d,
                         current_class,
+                        encl_is_static,
                         declared,
+                        seen_classes,
                         captures_this,
                         captured_locals,
                         seen_captured,
@@ -988,7 +1165,9 @@ impl LambdaToMethod {
                     ctx,
                     expr,
                     current_class,
+                    encl_is_static,
                     declared,
+                    seen_classes,
                     captures_this,
                     captured_locals,
                     seen_captured,
@@ -1116,15 +1295,15 @@ impl LambdaToMethod {
         ];
 
         let bsm_sym = if use_alt {
-            let mut alt_flags = 0i32;
+            // Match `LambdaToMethod.makeMetafactoryIndyCall`: `bridges` always contains `samSym`
+            // so `hasBridges` is always true for `altMetafactory`, emitting `FLAG_BRIDGES` and
+            // `bridges.len()` (0 when only the SAM itself exists).
+            let mut alt_flags = FLAG_BRIDGES;
             if is_serializable {
                 alt_flags |= FLAG_SERIALIZABLE;
             }
             if !markers.is_empty() {
                 alt_flags |= FLAG_MARKERS;
-            }
-            if !bridges.is_empty() {
-                alt_flags |= FLAG_BRIDGES;
             }
             static_args.push(BootstrapStaticArg::Const(ConstValue::Int(alt_flags)));
             if !markers.is_empty() {
@@ -1135,13 +1314,11 @@ impl LambdaToMethod {
                     static_args.push(BootstrapStaticArg::Class(m));
                 }
             }
-            if !bridges.is_empty() {
-                static_args.push(BootstrapStaticArg::Const(ConstValue::Int(
-                    bridges.len() as i32,
-                )));
-                for b in bridges {
-                    static_args.push(BootstrapStaticArg::MethodType(b));
-                }
+            static_args.push(BootstrapStaticArg::Const(ConstValue::Int(
+                bridges.len() as i32,
+            )));
+            for b in bridges {
+                static_args.push(BootstrapStaticArg::MethodType(b));
             }
             let obj_arr = types::make_array_type(ctx, ctx.symtab.object_type);
             Self::lookup_method(
@@ -1238,7 +1415,6 @@ impl LambdaToMethod {
                     captured_types,
                     indy_sym: dyn_sym,
                     target_ty: erased_target,
-                    pos,
                 });
             }
         }
@@ -1306,7 +1482,7 @@ impl LambdaToMethod {
         let param_name = ctx.names.from_str("lambda");
         let param_sym = ctx.syms.alloc(SymData {
             kind: Kind::Var,
-            flags: flags::FINAL | flags::PARAMETER | flags::SYNTHETIC,
+            flags: flags::FINAL | flags::PARAMETER,
             name: param_name,
             owner: Some(deser_sym),
             ty: sl_ty,
@@ -1383,7 +1559,20 @@ impl LambdaToMethod {
         let get_cap_name = ctx.names.from_str("getCapturedArg");
         let get_cap_sym = Self::lookup_method(ctx, sl_ty, get_cap_name, &[int_ty], obj_ty, false);
 
-        let mut switch_cases: Vec<TreeId> = Vec::new();
+        // Pre-allocate the switch tree so each case's trailing `break;` targets it.
+        let sw_selector = call_sl_str(ctx, "getImplMethodName");
+        let sw_tree = ctx.trees.alloc(TreeNode::new(
+            pos,
+            TreeKind::Switch {
+                selector: sw_selector,
+                cases: Vec::new(),
+                has_total_pattern: false,
+                pattern_switch: false,
+            },
+        ));
+
+        // Group cases by `impl_method_name` in insertion order (`KlassInfo.deserializeCases`).
+        let mut grouped: Vec<(String, Vec<TreeId>)> = Vec::new();
         for dc in cases {
             let mut cond: Option<TreeId> = None;
             let mut add_cond = |ctx: &mut CompilerContext<'_>, c: TreeId| {
@@ -1515,47 +1704,63 @@ impl LambdaToMethod {
                 },
             });
             let ret_stmt = ctx.trees.alloc(TreeNode::new(
-                dc.pos,
+                pos,
                 TreeKind::Return {
                     expr: Some(indy_call),
                 },
             ));
             let if_stmt = ctx.trees.alloc(TreeNode::new(
-                dc.pos,
+                pos,
                 TreeKind::If {
                     cond: cond.unwrap(),
                     thenpart: ret_stmt,
                     elsepart: None,
                 },
             ));
-            let case_lit = Self::make_string_lit(ctx, dc.pos, dc.impl_method_name.clone());
+            if let Some((_, stmts)) = grouped
+                .iter_mut()
+                .find(|(k, _)| *k == dc.impl_method_name)
+            {
+                stmts.push(if_stmt);
+            } else {
+                grouped.push((dc.impl_method_name.clone(), vec![if_stmt]));
+            }
+        }
+
+        let mut switch_cases: Vec<TreeId> = Vec::with_capacity(grouped.len());
+        for (impl_name, mut stmts) in grouped {
+            let brk = ctx.trees.alloc(TreeNode::new(
+                pos,
+                TreeKind::Break {
+                    label: None,
+                    target: Some(sw_tree),
+                },
+            ));
+            stmts.push(brk);
+            let case_lit = Self::make_string_lit(ctx, pos, impl_name);
             let case_lbl = ctx.trees.alloc(TreeNode::new(
-                dc.pos,
+                pos,
                 TreeKind::ConstantCaseLabel { expr: case_lit },
             ));
             let case_tree = ctx.trees.alloc(TreeNode::new(
-                dc.pos,
+                pos,
                 TreeKind::Case {
                     case_kind: CaseKind::Statement,
                     labels: vec![case_lbl],
                     guard: None,
-                    stats: vec![if_stmt],
-                    completes_normally: true,
+                    stats: stmts,
+                    completes_normally: false,
                 },
             ));
             switch_cases.push(case_tree);
         }
 
-        let sw_sel = call_sl_str(ctx, "getImplMethodName");
-        let sw_tree = ctx.trees.alloc(TreeNode::new(
-            pos,
-            TreeKind::Switch {
-                selector: sw_sel,
-                cases: switch_cases,
-                has_total_pattern: false,
-                pattern_switch: false,
-            },
-        ));
+        if let TreeKind::Switch {
+            cases: ref mut cs, ..
+        } = ctx.trees[sw_tree].kind
+        {
+            *cs = switch_cases;
+        }
 
         // `throw new IllegalArgumentException("Invalid lambda deserialization");`
         let iae_name = ctx.names.from_str("java.lang.IllegalArgumentException");
@@ -1690,8 +1895,10 @@ impl LambdaToMethod {
                     };
                     if let Some(owner_str) = init_owner {
                         let saved = std::mem::replace(&mut self.encl_method_name, owner_str.to_owned());
+                        let saved_sym = self.encl_method_sym.take();
                         new_defs.push(self.translate(ctx, def));
                         self.encl_method_name = saved;
+                        self.encl_method_sym = saved_sym;
                     } else {
                         new_defs.push(self.translate(ctx, def));
                     }
@@ -1776,8 +1983,13 @@ impl LambdaToMethod {
                 let primary_target = targets.first().copied().unwrap_or(target_ty);
 
                 // Analyze captures (`this` and effectively-final outer locals).
+                let encl_is_static = self
+                    .encl_method_sym
+                    .filter(|&s| s != ctx.symtab.no_symbol)
+                    .map(|s| ctx.syms[s].is_static())
+                    .unwrap_or_else(|| self.encl_method_name == "static" || self.encl_method_name.is_empty());
                 let (captures_this, captured_locals) =
-                    Self::analyze_lambda_captures(ctx, &params, body, class_sym);
+                    Self::analyze_lambda_captures(ctx, &params, body, class_sym, encl_is_static);
 
                 // Determine lambda method signature: (captured_locals..., lambda_params...) -> desc_ret.
                 let desc = types::find_descriptor_type(ctx, primary_target);
@@ -1802,8 +2014,59 @@ impl LambdaToMethod {
                 } else {
                     self.encl_method_name.clone()
                 };
+                let is_serializable = targets
+                    .iter()
+                    .any(|&t| types::is_subtype(ctx, t, ctx.symtab.serializable_type))
+                    || types::is_subtype(ctx, primary_target, ctx.symtab.serializable_type);
+                let disam = if is_serializable {
+                    let mut buf = String::new();
+                    if let Some(owner_sym) = self.encl_method_sym
+                        && owner_sym != ctx.symtab.no_symbol
+                    {
+                        let sig = crate::jvm::pool_writer::type_sig(
+                            ctx,
+                            ctx.syms[owner_sym].ty,
+                            &mut Vec::new(),
+                        );
+                        buf.push_str(&sig);
+                        buf.push(':');
+                    }
+                    if let Some(target_sym) = ctx.types[primary_target].tsym
+                        && let Some(sam_sym) = types::find_descriptor_symbol(ctx, target_sym)
+                        && let Some(sam_owner) = ctx.syms[sam_sym].owner
+                    {
+                        let flat = match &ctx.syms[sam_owner].detail {
+                            SymKind::Class(c) => ctx.names.as_str(c.flatname),
+                            _ => ctx.names.as_str(ctx.syms[sam_owner].name),
+                        };
+                        buf.push_str(flat);
+                    }
+                    buf.push(' ');
+                    if let Some(pv) = self.pending_var {
+                        buf.push_str(ctx.names.as_str(ctx.syms[pv].name));
+                        buf.push('=');
+                    }
+                    for &fv in &captured_locals {
+                        let fsig = crate::jvm::pool_writer::type_sig(
+                            ctx,
+                            ctx.syms[fv].ty,
+                            &mut Vec::new(),
+                        );
+                        buf.push_str(&fsig);
+                        buf.push(' ');
+                        buf.push_str(ctx.names.as_str(ctx.syms[fv].name));
+                        buf.push(',');
+                    }
+                    Some(buf)
+                } else {
+                    None
+                };
                 let lambda_name = if let Some(kinfo) = self.klass_stack.last_mut() {
-                    kinfo.next_lambda_name(ctx, &encl_name)
+                    if let Some(ref d) = disam {
+                        kinfo.next_serialized_lambda_name(ctx, &encl_name, d)
+                    } else {
+                        kinfo.next_lambda_name(ctx, &encl_name)
+                    }
                 } else {
                     ctx.names.from_str("lambda$0")
                 };
@@ -1971,14 +2234,16 @@ impl LambdaToMethod {
                 });
                 // Nested lambdas keep the enclosing source method/initializer owner name (`lambda$<encl>$<n>`),
                 // matching `LambdaToMethod.java`.
+                let prev_pending = self.pending_var.take();
                 let translated_body = self.translate(ctx, body);
+                self.pending_var = prev_pending;
                 self.lambda_scopes.pop();
 
                 let body_block = if matches!(ctx.trees[translated_body].kind, TreeKind::Block { .. })
                 {
                     translated_body
                 } else {
-                    let bpos = ctx.trees[translated_body].pos;
+                    let bpos = expr_start_pos(&ctx.trees, translated_body);
                     let is_target_void = ctx.types[desc_ret].tag == TypeTag::Void;
                     let is_expr_void = ctx.trees[translated_body]
                         .ty
@@ -2093,13 +2358,54 @@ impl LambdaToMethod {
                         .map(|t| types::erasure(ctx, t))
                         .unwrap_or(ctx.symtab.object_type);
                     let elem_ty = types::elemtype(ctx, arr_ty).unwrap_or(ctx.symtab.object_type);
-                    let encl_name = if self.encl_method_name.is_empty() {
+                    let encl_name = if self.encl_method_sym.is_none()
+                        && let Some(pv) = self.pending_var
+                    {
+                        ctx.names.as_str(ctx.syms[pv].name).to_owned()
+                    } else if self.encl_method_name.is_empty() {
                         "static".to_owned()
                     } else {
                         self.encl_method_name.clone()
                     };
+                    let primary_target = targets.first().copied().unwrap_or(target_ty);
+                    let is_serializable = targets
+                        .iter()
+                        .any(|&t| types::is_subtype(ctx, t, ctx.symtab.serializable_type))
+                        || types::is_subtype(ctx, primary_target, ctx.symtab.serializable_type);
                     let lambda_name = if let Some(kinfo) = self.klass_stack.last_mut() {
-                        kinfo.next_lambda_name(ctx, &encl_name)
+                        if is_serializable {
+                            let mut buf = String::new();
+                            if let Some(owner_sym) = self.encl_method_sym
+                                && owner_sym != ctx.symtab.no_symbol
+                            {
+                                let sig = crate::jvm::pool_writer::type_sig(
+                                    ctx,
+                                    ctx.syms[owner_sym].ty,
+                                    &mut Vec::new(),
+                                );
+                                buf.push_str(&sig);
+                                buf.push(':');
+                            }
+                            if let Some(target_sym) = ctx.types[primary_target].tsym
+                                && let Some(sam_sym) =
+                                    types::find_descriptor_symbol(ctx, target_sym)
+                                && let Some(sam_owner) = ctx.syms[sam_sym].owner
+                            {
+                                let flat = match &ctx.syms[sam_owner].detail {
+                                    SymKind::Class(c) => ctx.names.as_str(c.flatname),
+                                    _ => ctx.names.as_str(ctx.syms[sam_owner].name),
+                                };
+                                buf.push_str(flat);
+                            }
+                            buf.push(' ');
+                            if let Some(pv) = self.pending_var {
+                                buf.push_str(ctx.names.as_str(ctx.syms[pv].name));
+                                buf.push('=');
+                            }
+                            kinfo.next_serialized_lambda_name(ctx, &encl_name, &buf)
+                        } else {
+                            kinfo.next_lambda_name(ctx, &encl_name)
+                        }
                     } else {
                         ctx.names.from_str("lambda$0")
                     };
@@ -2277,7 +2583,10 @@ impl LambdaToMethod {
                 {
                     ctx.syms[orig_sym].owner = Some(scope.translated_sym);
                 }
+                let prev_pending = self.pending_var;
+                self.pending_var = sym;
                 let new_init = init.map(|e| self.translate(ctx, e));
+                self.pending_var = prev_pending;
                 if let TreeKind::VarDecl {
                     init: ref mut ini, ..
                 } = ctx.trees[tree].kind
