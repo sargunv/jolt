@@ -135,6 +135,24 @@ impl Archive {
             .map(|entry| entry.read(&self.zip))
             .transpose()
     }
+
+    pub(super) fn list_package_classes(&self, package: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for key in self.index.keys() {
+            let matches = if package.is_empty() {
+                !key.contains('/')
+            } else if let Some(rest) = key.strip_prefix(package) {
+                rest.starts_with('/') && !rest[1..].contains('/')
+            } else {
+                false
+            };
+            if matches {
+                let simple = key.rsplit_once('/').map_or(key.as_str(), |(_, s)| s);
+                out.push(simple.to_owned());
+            }
+        }
+        out
+    }
 }
 
 // Only the main section of a manifest controls the archive. Join

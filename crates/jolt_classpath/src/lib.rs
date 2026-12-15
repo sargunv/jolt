@@ -26,6 +26,15 @@ use modules::ModulePath;
 
 const UNSUPPORTED_MODULE: &str = "jdk.unsupported";
 
+/// Raw `.class` bytes located on the platform, module, or class path.
+#[derive(Clone)]
+pub struct RawClass {
+    pub bytes: Vec<u8>,
+    pub visible: bool,
+    pub proprietary: bool,
+    pub module: Option<String>,
+}
+
 /// Platform classes followed by class directories and JARs in command-line order.
 pub struct ClassPath {
     loader: Arc<Mutex<Loader>>,
@@ -151,6 +160,91 @@ impl Location {
             Ok(class) => Ok(Some(class)),
             Err(_) if matches!(self, Self::Directory(root) if misspelled(root, &path)) => Ok(None),
             Err(e) => Err(at(&path, &e)),
+        }
+    }
+
+    fn read_raw(&self, name: &str) -> Result<Option<(Vec<u8>, Option<String>, bool)>> {
+        match self {
+            Self::Image(image) => Ok(lock(image)?.read_raw_class(name)?.map(|(bytes, module)| {
+                let proprietary = module == UNSUPPORTED_MODULE;
+                (bytes, Some(module), proprietary)
+            })),
+            Self::Directory(root) => {
+                let path = root.join(format!("{name}.class"));
+                match File::open(&path) {
+                    Ok(file) => {
+                        if misspelled(root, &path) {
+                            return Ok(None);
+                        }
+                        let bytes = read_bounded(file).map_err(|e| at(&path, &e))?;
+                        Ok(Some((bytes, None, false)))
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        Ok(None)
+                    }
+                    Err(e) => Err(at(&path, &e)),
+                }
+            }
+            Self::Archive { path, jmod, index } => {
+                let archive = indexed(index, path, *jmod)?;
+                let Some(bytes) = archive.read(name).map_err(|e| at(path, &e))? else {
+                    return Ok(None);
+                };
+                let module = if *jmod {
+                    path.file_stem().and_then(|s| s.to_str()).map(str::to_owned)
+                } else {
+                    None
+                };
+                let proprietary = module.as_deref() == Some(UNSUPPORTED_MODULE);
+                Ok(Some((bytes, module, proprietary)))
+            }
+        }
+    }
+
+    fn list_package_classes(&self, package: &str) -> Result<Vec<String>> {
+        match self {
+            Self::Image(image) => lock(image)?.list_package_classes(package),
+            Self::Directory(root) => {
+                let path = if package.is_empty() {
+                    root.clone()
+                } else {
+                    root.join(package)
+                };
+                let mut names = Vec::new();
+                match fs::read_dir(&path) {
+                    Ok(entries) => {
+                        for entry in entries {
+                            let entry = entry.map_err(|e| at(&path, &e))?;
+                            let p = entry.path();
+                            if p.extension().is_some_and(|e| e == "class")
+                                && p.is_file()
+                                && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                            {
+                                names.push(stem.to_owned());
+                            }
+                        }
+                        Ok(names)
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        Ok(names)
+                    }
+                    Err(e) => Err(at(&path, &e)),
+                }
+            }
+            Self::Archive { path, jmod, index } => {
+                let archive = indexed(index, path, *jmod)?;
+                Ok(archive.list_package_classes(package))
+            }
         }
     }
 }
@@ -414,6 +508,24 @@ impl ClassPath {
             .map(|loaded| &loaded.class))
     }
 
+    /// Read raw `.class` bytes for a JVM internal name such as `java/lang/String`.
+    ///
+    /// # Errors
+    ///
+    /// Reports invalid names or unreadable class path entries.
+    pub fn read_raw_class(&mut self, name: &str) -> Result<Option<RawClass>> {
+        lock(&self.loader)?.read_raw_class(name)
+    }
+
+    /// List direct `.class` simple names declared in a slash-separated package.
+    ///
+    /// # Errors
+    ///
+    /// Reports invalid package names or unreadable class path entries.
+    pub fn list_package_classes(&mut self, package: &str) -> Result<Vec<String>> {
+        lock(&self.loader)?.list_package_classes(package)
+    }
+
     fn loaded(&mut self, name: &str) -> Result<Option<&Loaded>> {
         let cached = match self.classes.entry_ref(name) {
             EntryRef::Occupied(entry) => entry.into_mut(),
@@ -493,6 +605,81 @@ impl Loader {
         self.classes.insert(name.to_owned(), result.clone());
         Ok(result)
     }
+
+    fn read_raw_class(&mut self, name: &str) -> Result<Option<RawClass>> {
+        if !valid_name(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid JVM class name",
+            ));
+        }
+        let package = name.rsplit_once('/').map_or("", |(p, _)| p);
+        let (found, visible) = if let Some(owners) = &self.owners {
+            (
+                find_raw(self.locations(package), name)?,
+                owners.contains_key(package),
+            )
+        } else if self.platform_count == self.locations.len() {
+            let found = find_raw(&self.locations, name)?;
+            let visible = found.is_some() && self.platform_package(package)? == Some(true);
+            (found, visible)
+        } else {
+            let visibility = self.platform_package(package)?;
+            let (jdk, entries) = self.locations.split_at(self.platform_count);
+            match visibility {
+                Some(true) => (find_raw(jdk, name)?, true),
+                None => (find_raw(entries, name)?, true),
+                Some(false) => match find_raw(entries, name)? {
+                    Some(raw) => (Some(raw), true),
+                    None => (find_raw(jdk, name)?, false),
+                },
+            }
+        };
+        Ok(found.map(|(bytes, module, proprietary)| RawClass {
+            bytes,
+            visible,
+            proprietary,
+            module,
+        }))
+    }
+
+    fn list_package_classes(&mut self, package: &str) -> Result<Vec<String>> {
+        if !package.is_empty() && !valid_name(package) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid package name",
+            ));
+        }
+        let mut names = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let locations: &[Location] = if self.owners.is_some() {
+            self.locations(package)
+        } else {
+            let visibility = self.platform_package(package)?;
+            let (jdk, entries) = self.locations.split_at(self.platform_count);
+            match visibility {
+                Some(true) => jdk,
+                None | Some(false) => entries,
+            }
+        };
+        for location in locations {
+            for name in location.list_package_classes(package)? {
+                if seen.insert(name.clone()) {
+                    names.push(name);
+                }
+            }
+        }
+        Ok(names)
+    }
+}
+
+fn find_raw(locations: &[Location], name: &str) -> Result<Option<(Vec<u8>, Option<String>, bool)>> {
+    for location in locations {
+        if let Some(raw) = location.read_raw(name)? {
+            return Ok(Some(raw));
+        }
+    }
+    Ok(None)
 }
 
 fn find(locations: &[Location], name: &str) -> Result<Option<Class>> {

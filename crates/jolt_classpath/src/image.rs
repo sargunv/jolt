@@ -99,6 +99,14 @@ impl Image {
     }
 
     pub(super) fn lookup(&mut self, name: &str) -> Result<Option<Class>> {
+        let Some((bytes, module)) = self.read_raw_class(name)? else {
+            return Ok(None);
+        };
+        let proprietary = module == crate::UNSUPPORTED_MODULE;
+        Class::parse(&bytes, name, proprietary).map(Some)
+    }
+
+    pub(super) fn read_raw_class(&mut self, name: &str) -> Result<Option<(Vec<u8>, String)>> {
         let Some((package, _)) = name.rsplit_once('/') else {
             return Ok(None);
         };
@@ -111,14 +119,42 @@ impl Image {
                 // This module contains only subpackages.
                 continue;
             }
-            let module = self.string(word(owner, 4)? as usize)?;
+            let module = self.string(word(owner, 4)? as usize)?.to_owned();
             let key = format!("/{module}/{name}.class");
             if let Some(row) = self.find(&key)? {
-                let proprietary = module == crate::UNSUPPORTED_MODULE;
-                return Class::parse(&self.read(&row)?, name, proprietary).map(Some);
+                return Ok(Some((self.read(&row)?, module)));
             }
         }
         Ok(None)
+    }
+
+    /// List direct `.class` simple names in a slash-separated package inside the JDK image.
+    pub(super) fn list_package_classes(&mut self, package: &str) -> Result<Vec<String>> {
+        let Some(row) = self.find(&format!("/packages/{}", package.replace('/', ".")))? else {
+            return Ok(Vec::new());
+        };
+        let owners = self.read(&row)?;
+        let mut names = Vec::new();
+        for owner in owners.chunks_exact(8) {
+            if word(owner, 0)? != 0 {
+                continue;
+            }
+            let module = self.string(word(owner, 4)? as usize)?.to_owned();
+            let dir_key = format!("/{module}/{package}");
+            if let Some(dir_row) = self.find(&dir_key)? {
+                let directory = self.read(&dir_row)?;
+                if !directory.len().is_multiple_of(4) || directory.len() / 4 > self.slots {
+                    return Err(malformed());
+                }
+                for offset in directory.chunks_exact(4) {
+                    let entry = self.row(word(offset, 0)? as usize)?;
+                    if entry[4] != 0 && self.string(entry[4])? == "class" {
+                        names.push(self.string(entry[3])?.to_owned());
+                    }
+                }
+            }
+        }
+        Ok(names)
     }
 
     fn read(&mut self, row: &[usize; 8]) -> Result<Vec<u8>> {
