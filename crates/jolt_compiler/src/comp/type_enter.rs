@@ -35,6 +35,8 @@ thread_local! {
     static HIERARCHY_DEPTH: Cell<usize> = const { Cell::new(0) };
     /// Classes that have already finished `imports_phase` + `hierarchy_phase` while deferred.
     static HIERARCHY_DONE: RefCell<HashSet<SymId>> = RefCell::new(HashSet::new());
+    /// Compilation units in the exact order their `ImportsPhase` ran (`TypeEnter.ImportsPhase`).
+    static IMPORT_ORDER: RefCell<Vec<TreeId>> = const { RefCell::new(Vec::new()) };
 }
 
 // =========================================================================
@@ -45,6 +47,12 @@ thread_local! {
 pub(crate) fn reset_hierarchy_state() {
     HIERARCHY_DEPTH.with(|d| d.set(0));
     HIERARCHY_DONE.with(|s| s.borrow_mut().clear());
+    IMPORT_ORDER.with(|v| v.borrow_mut().clear());
+}
+
+/// Return compilation units in the order `resolve_imports` processed them.
+pub(crate) fn resolved_import_units() -> Vec<TreeId> {
+    IMPORT_ORDER.with(|v| v.borrow().clone())
 }
 
 /// Complete entering a source class through the 4 `TypeEnter` phases:
@@ -308,6 +316,7 @@ fn resolve_imports(ctx: &mut CompilerContext<'_>, unit: TreeId, env: EnvId) {
     if is_star_import_filled(ctx, unit) {
         return;
     }
+    IMPORT_ORDER.with(|v| v.borrow_mut().push(unit));
 
     let (defs, packge, modle, named_scope, star_scope) = match &ctx.trees[unit].kind {
         TreeKind::CompilationUnit {

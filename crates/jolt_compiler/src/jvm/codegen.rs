@@ -464,8 +464,26 @@ impl Gen {
         {
             return sym;
         }
-        if sym_owner == ctx.types[ctx.symtab.object_type].tsym {
+        let obj_tsym = ctx.types[ctx.symtab.object_type].tsym;
+        if sym_owner == obj_tsym {
             return sym;
+        }
+        // JLS §13.1 / `Gen.binaryQualifier`: when a concrete or abstract class inherits an
+        // interface declaration of a public `java.lang.Object` method (`equals`, `hashCode`,
+        // `toString`) without overriding it in any class (e.g. `Ordering implements Comparator`),
+        // the resolved binary method is `java.lang.Object.<m>`, not `<Class>.<m>`.
+        if let Some(site_s) = site_tsym
+            && !ctx.syms[site_s].is_interface()
+            && let Some(owner_s) = sym_owner
+            && ctx.syms[owner_s].is_interface()
+            && ctx.syms[sym].kind == Kind::Mth
+            && (ctx.syms[sym].flags & flags::STATIC) == 0
+            && let Some(obj_s) = obj_tsym
+            && crate::code::types::overrides_object_method(ctx, site_s, sym)
+        {
+            let mut cloned = ctx.syms[sym].clone();
+            cloned.owner = Some(obj_s);
+            return ctx.syms.alloc(cloned);
         }
         if let Some(new_owner) = site_tsym {
             let mut cloned = ctx.syms[sym].clone();
@@ -726,14 +744,19 @@ impl Gen {
             if !matched_tas.is_empty() {
                 let code = self.code_mut();
                 for filled in matched_tas {
-                    let dup = code.code_type_annotations.iter().any(|e| {
+                    if let Some(existing) = code.code_type_annotations.iter_mut().find(|e| {
                         e.compound.ty == filled.compound.ty
                             && e.position.pos == filled.position.pos
                             && e.position.target_type == filled.position.target_type
-                            && e.position.offset == filled.position.offset
+                            && e.position.type_index == filled.position.type_index
+                            && e.position.bound_index == filled.position.bound_index
+                            && e.position.parameter_index == filled.position.parameter_index
+                            && e.position.exception_index == filled.position.exception_index
                             && e.position.location == filled.position.location
-                    });
-                    if !dup {
+                    }) {
+                        existing.position.offset = cp;
+                        existing.position.is_valid_offset = true;
+                    } else {
                         code.code_type_annotations.push(filled);
                     }
                 }
@@ -3420,7 +3443,8 @@ fn collect_pruned_const_idents(
                 && let Some(owner) = ctx.syms[s].owner
                 && ctx.syms[owner].kind == Kind::Typ
                 && owner != ctx.symtab.predef_class
-                && !is_member_of_class(ctx, owner, csym)
+                && !(is_member_of_class(ctx, owner, csym)
+                    && ((ctx.syms[s].flags & flags::PRIVATE) == 0 || owner == csym))
             {
                 out.push(tree);
             }

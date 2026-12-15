@@ -1287,6 +1287,9 @@ impl ClassWriter {
             if (f & flags::INTERFACE as u16) != 0 {
                 f |= flags::ABSTRACT as u16;
             }
+            if enum_needs_abstract(ctx, inner) {
+                f |= flags::ABSTRACT as u16;
+            }
             f &= !(flags::STRICTFP as u16);
 
             let inner_idx = self.pool.put_class(ctx, inner);
@@ -1316,6 +1319,111 @@ impl ClassWriter {
 // ---------------------------------------------------------------------------
 // Helper functions
 // ---------------------------------------------------------------------------
+
+fn method_arity(ctx: &CompilerContext<'_>, ty: TypeId) -> usize {
+    match &ctx.types[ty].kind {
+        TypeKind::Method(m) => m.argtypes.len(),
+        TypeKind::ForAll { qtype, .. } => method_arity(ctx, *qtype),
+        _ => 0,
+    }
+}
+
+/// Match `ClassSymbol.markAbstractIfNeeded`: an enum class extending `java.lang.Enum`
+/// that is not `final` or already `abstract` gets `ACC_ABSTRACT` in `InnerClasses`
+/// if it declares or inherits any unimplemented abstract method.
+fn enum_needs_abstract(ctx: &CompilerContext<'_>, inner: SymId) -> bool {
+    let sym = &ctx.syms[inner];
+    if (sym.flags & flags::ENUM) == 0 || (sym.flags & (flags::FINAL | flags::ABSTRACT)) != 0 {
+        return false;
+    }
+    let TypeKind::Class(ref ct) = ctx.types[sym.ty].kind else {
+        return false;
+    };
+    let Some(super_ty) = ct.supertype_field else {
+        return false;
+    };
+    if ctx.types[super_ty].tsym != ctx.types[ctx.symtab.enum_type].tsym {
+        return false;
+    }
+    let mut declared_concrete: Vec<(NameId, usize)> = Vec::new();
+    if let SymKind::Class(ref cd) = sym.detail
+        && let Some(sc) = cd.members_field
+    {
+        for m in ctx.scopes.local_symbols(sc) {
+            if ctx.syms[m].kind == Kind::Mth {
+                let mf = ctx.syms[m].flags;
+                if (mf & (flags::ABSTRACT | flags::DEFAULT | flags::PRIVATE)) == flags::ABSTRACT {
+                    return true;
+                }
+                if (mf & flags::ABSTRACT) == 0 && (mf & flags::STATIC) == 0 {
+                    declared_concrete.push((ctx.syms[m].name, method_arity(ctx, ctx.syms[m].ty)));
+                }
+            }
+        }
+    }
+    let mut visited: IndexSet<SymId> = IndexSet::new();
+    let mut stack: Vec<TypeId> = ct.interfaces_field.clone().unwrap_or_default();
+    let mut abstract_intfs: Vec<SymId> = Vec::new();
+    let mut default_methods: Vec<(NameId, usize)> = Vec::new();
+    while let Some(ity) = stack.pop() {
+        let Some(isym) = ctx.types[ity].tsym else {
+            continue;
+        };
+        if !visited.insert(isym) {
+            continue;
+        }
+        if let SymKind::Class(ref cd) = ctx.syms[isym].detail
+            && let Some(sc) = cd.members_field
+        {
+            for m in ctx.scopes.local_symbols(sc) {
+                if ctx.syms[m].kind != Kind::Mth {
+                    continue;
+                }
+                let mf = ctx.syms[m].flags;
+                if (mf & flags::DEFAULT) != 0 {
+                    default_methods.push((ctx.syms[m].name, method_arity(ctx, ctx.syms[m].ty)));
+                } else if (mf & (flags::ABSTRACT | flags::PRIVATE | flags::STATIC))
+                    == flags::ABSTRACT
+                {
+                    abstract_intfs.push(m);
+                }
+            }
+        }
+        if let TypeKind::Class(ref ict) = ctx.types[ctx.syms[isym].ty].kind
+            && let Some(ref parents) = ict.interfaces_field
+        {
+            stack.extend(parents.iter().copied());
+        }
+    }
+    for base_ty in [ctx.symtab.enum_type, ctx.symtab.object_type] {
+        if let Some(bsym) = ctx.types[base_ty].tsym
+            && let SymKind::Class(ref cd) = ctx.syms[bsym].detail
+            && let Some(sc) = cd.members_field
+        {
+            for m in ctx.scopes.local_symbols(sc) {
+                if ctx.syms[m].kind == Kind::Mth
+                    && (ctx.syms[m].flags & (flags::ABSTRACT | flags::STATIC | flags::PRIVATE)) == 0
+                {
+                    declared_concrete.push((ctx.syms[m].name, method_arity(ctx, ctx.syms[m].ty)));
+                }
+            }
+        }
+    }
+    for absm in abstract_intfs {
+        let name = ctx.syms[absm].name;
+        let arity = method_arity(ctx, ctx.syms[absm].ty);
+        if !declared_concrete
+            .iter()
+            .any(|&(n, a)| n == name && a == arity)
+            && !default_methods
+                .iter()
+                .any(|&(n, a)| n == name && a == arity)
+        {
+            return true;
+        }
+    }
+    false
+}
 
 fn adjust_flags(sym_flags: u64) -> u16 {
     let mut res = (sym_flags as u16) & !(flags::STRICTFP as u16);

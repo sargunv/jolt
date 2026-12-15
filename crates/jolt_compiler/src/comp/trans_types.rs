@@ -48,6 +48,7 @@ pub(crate) fn translate_toplevel_class(
         pt: None,
         return_type: None,
         current_class: None,
+        poly_return_override: None,
     };
     tt.translate(ctx, tree, None)
 }
@@ -56,6 +57,9 @@ struct TransTypes {
     pt: Option<TypeId>,
     return_type: Option<TypeId>,
     current_class: Option<SymId>,
+    /// Target return type for a direct signature-polymorphic `Apply` inside `Exec` (`void`)
+    /// or `TypeCast` (`erasure(cast.clazz.ty)`), matching `Infer.instantiatePolymorphicSignatureInstance`.
+    poly_return_override: Option<(TreeId, TypeId)>,
 }
 
 // ============================================================================
@@ -1277,7 +1281,13 @@ impl TransTypes {
                 tree
             }
             TreeKind::Exec { expr } => {
+                let inner = tree_info::skip_parens(&ctx.trees, expr);
+                let prev_poly = self.poly_return_override;
+                if matches!(ctx.trees[inner].kind, TreeKind::Apply { .. }) {
+                    self.poly_return_override = Some((inner, ctx.symtab.void_type));
+                }
                 let new_expr = self.translate(ctx, expr, None);
+                self.poly_return_override = prev_poly;
                 if let TreeKind::Exec { expr: ref mut e } = ctx.trees[tree].kind {
                     *e = new_expr;
                 }
@@ -1342,11 +1352,33 @@ impl TransTypes {
                 let new_meth = self.translate(ctx, meth, None);
                 let meth_sym = tree_info::symbol(&ctx.trees, new_meth);
                 let is_sig_poly = meth_sym.is_some_and(|s| types::is_signature_polymorphic(ctx, s));
+                let mut poly_ret_override: Option<TypeId> = None;
                 let mt = if is_sig_poly
                     && let Some(msym) = meth_sym
                     && let Some(poly_ty) = ctx.trees[new_meth].ty
                 {
-                    let poly_mt = types::erasure(ctx, poly_ty);
+                    let mut poly_mt = types::erasure(ctx, poly_ty);
+                    // Match `Infer.instantiatePolymorphicSignatureInstance` +
+                    // `Resolve.findPolymorphicSignatureInstance`: when the declared return type
+                    // is `java.lang.Object` and the call sits directly inside `Exec` (`void`) or
+                    // `TypeCast` (`erasure(cast_target)`), adopt that return type.
+                    if let Some((target_apply, override_ret)) = self.poly_return_override
+                        && target_apply == tree
+                    {
+                        let decl_ret = types::return_type(ctx, ctx.syms[msym].ty);
+                        if types::is_same_type(ctx, decl_ret, ctx.symtab.object_type) {
+                            let p_args = types::param_types(ctx, poly_mt);
+                            let p_thrown = types::thrown_types(ctx, poly_mt);
+                            poly_mt = ctx.types.alloc_method(
+                                p_args,
+                                override_ret,
+                                p_thrown,
+                                ctx.symtab.method_class,
+                            );
+                            ctx.trees[new_meth].ty = Some(poly_mt);
+                            poly_ret_override = Some(override_ret);
+                        }
+                    }
                     let mut cloned = ctx.syms[msym].clone();
                     cloned.ty = poly_mt;
                     cloned.erasure_field = Some(poly_mt);
@@ -1402,10 +1434,12 @@ impl TransTypes {
                     *a = new_args;
                     *ve = new_ve;
                 }
-                let erased_tree_ty = ctx.trees[tree]
-                    .ty
-                    .map(|t| types::erasure(ctx, t))
-                    .unwrap_or_else(|| types::return_type(ctx, mt));
+                let erased_tree_ty = poly_ret_override.unwrap_or_else(|| {
+                    ctx.trees[tree]
+                        .ty
+                        .map(|t| types::erasure(ctx, t))
+                        .unwrap_or_else(|| types::return_type(ctx, mt))
+                });
                 ctx.trees[tree].ty = Some(erased_tree_ty);
                 let erased_ret = types::return_type(ctx, mt);
                 self.retype(ctx, tree, erased_ret, pt)
@@ -1442,6 +1476,36 @@ impl TransTypes {
                 } else {
                     Vec::new()
                 };
+
+                // Match `Attr.visitNewClass` + `TypeEnter.getDefaultConstructorHelper`:
+                // Non-diamond anonymous classes implementing an interface (`new I<T>() {}`) use
+                // `BasicConstructorHelper` (no `ANONCONSTR`), whereas diamond interface anonymous
+                // classes (`new I<>() {}`) and class-extending anonymous classes use
+                // `AnonClassConstructorHelper` (`ANONCONSTR`, omitting `<init>` Signature).
+                if let Some(def_tree) = def
+                    && let TreeKind::ClassDecl {
+                        sym: Some(dsym),
+                        defs: ref anon_defs,
+                        ..
+                    } = ctx.trees[def_tree].kind
+                {
+                    let anon_defs = anon_defs.clone();
+                    if !types::interfaces(ctx, ctx.syms[dsym].ty).is_empty()
+                        && !crate::comp::deferred_attr::is_diamond(ctx, clazz)
+                    {
+                        for mem in anon_defs {
+                            if let TreeKind::MethodDecl {
+                                name,
+                                sym: Some(msym),
+                                ..
+                            } = ctx.trees[mem].kind
+                                && name == ctx.names.init
+                            {
+                                ctx.syms[msym].flags &= !flags::ANONCONSTR;
+                            }
+                        }
+                    }
+                }
 
                 let new_clazz = self.translate(ctx, clazz, None);
                 let new_ve = varargs_element.map(|v| types::erasure(ctx, v));
@@ -1753,7 +1817,13 @@ impl TransTypes {
                 let orig_target = ctx.trees[tree].ty.unwrap_or(ctx.symtab.object_type);
                 let erased_target = types::erasure(ctx, orig_target);
                 ctx.trees[tree].ty = Some(erased_target);
+                let inner = tree_info::skip_parens(&ctx.trees, expr);
+                let prev_poly = self.poly_return_override;
+                if matches!(ctx.trees[inner].kind, TreeKind::Apply { .. }) {
+                    self.poly_return_override = Some((inner, erased_target));
+                }
                 let mut new_expr = self.translate(ctx, expr, Some(erased_target));
+                self.poly_return_override = prev_poly;
                 // Avoid double identical cast `(T)(T)x`.
                 if new_expr != expr
                     && let TreeKind::TypeCast { expr: inner, .. } = ctx.trees[new_expr].kind

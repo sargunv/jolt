@@ -72,6 +72,7 @@ struct ClassCaptureInfo {
 struct ClassLowerState {
     class_sym: SymId,
     class_pos: Pos,
+    access_pos: Pos,
     capture: ClassCaptureInfo,
     assertions_disabled: Option<SymId>,
     has_access_methods: bool,
@@ -840,6 +841,56 @@ impl Lower {
         })
     }
 
+    /// Match `Lower.visitIterableForeachLoop` -> `lookupMethod(pos, names.iterator, tree.expr.type, nil)`:
+    /// resolve `iterator()` on the receiver's erased type, skipping bridge/synthetic methods
+    /// and preferring class declarations and more specific covariant return types (e.g.
+    /// `ImmutableCollection.iterator() -> UnmodifiableIterator` over `Iterable.iterator() -> Iterator`).
+    fn lookup_iterator_method(
+        ctx: &mut CompilerContext<'_>,
+        recv_ty: TypeId,
+        iter_ty: TypeId,
+    ) -> SymId {
+        if let Some(csym) = ctx.types[recv_ty].tsym {
+            ctx.complete(csym);
+            let members = types::members_closure_symbols(ctx, recv_ty, false);
+            let mut best: Option<(SymId, TypeId, bool)> = None;
+            for msym in members {
+                if ctx.syms[msym].kind != Kind::Mth
+                    || ctx.syms[msym].name != ctx.names.iterator
+                    || ctx.syms[msym].is_static()
+                    || (ctx.syms[msym].flags & (flags::SYNTHETIC | flags::BRIDGE | flags::PRIVATE))
+                        != 0
+                {
+                    continue;
+                }
+                if !types::param_types(ctx, ctx.syms[msym].ty).is_empty() {
+                    continue;
+                }
+                let ret = types::erasure(ctx, types::return_type(ctx, ctx.syms[msym].ty));
+                let is_class_member = ctx.syms[msym]
+                    .owner
+                    .is_some_and(|o| !ctx.syms[o].is_interface());
+                match best {
+                    None => best = Some((msym, ret, is_class_member)),
+                    Some((_, best_ret, best_is_class)) => {
+                        let more_specific_ret = !types::is_same_type(ctx, ret, best_ret)
+                            && types::is_subtype(ctx, ret, best_ret);
+                        let same_ret_better_owner = types::is_same_type(ctx, ret, best_ret)
+                            && is_class_member
+                            && !best_is_class;
+                        if more_specific_ret || same_ret_better_owner {
+                            best = Some((msym, ret, is_class_member));
+                        }
+                    }
+                }
+            }
+            if let Some((msym, _, _)) = best {
+                return msym;
+            }
+        }
+        Self::lookup_method(ctx, recv_ty, ctx.names.iterator, &[], iter_ty, false)
+    }
+
     fn lookup_method(
         ctx: &mut CompilerContext<'_>,
         owner_ty: TypeId,
@@ -1197,7 +1248,11 @@ impl Lower {
                     Self::scan_free_vars(ctx, s, class_sym, declared, free_vars, seen);
                 }
             }
-            TreeKind::DoWhileLoop { body, cond } | TreeKind::WhileLoop { cond, body } => {
+            TreeKind::DoWhileLoop { body, cond } => {
+                Self::scan_free_vars(ctx, body, class_sym, declared, free_vars, seen);
+                Self::scan_free_vars(ctx, cond, class_sym, declared, free_vars, seen);
+            }
+            TreeKind::WhileLoop { cond, body } => {
                 Self::scan_free_vars(ctx, cond, class_sym, declared, free_vars, seen);
                 Self::scan_free_vars(ctx, body, class_sym, declared, free_vars, seen);
             }
@@ -1903,7 +1958,7 @@ impl Lower {
             .iter()
             .rev()
             .find(|s| s.class_sym == acc_owner)?
-            .class_pos;
+            .access_pos;
 
         let anum = self.access_counter;
         self.access_counter += 1;
@@ -2818,7 +2873,19 @@ impl Lower {
                         sym: Some(msym),
                     },
                 });
-                defs.push(mdecl);
+                // OpenJDK runs `Lower` before `LambdaToMethod`, so generated record methods
+                // (`toString`, `hashCode`, `equals`, accessors) precede `lambda$*` methods.
+                if let Some(first_lambda) = defs.iter().position(|&d| {
+                    matches!(
+                        ctx.trees[d].kind,
+                        TreeKind::MethodDecl { sym: Some(s), .. }
+                            if (ctx.syms[s].flags & flags::LAMBDA_METHOD) != 0
+                    )
+                }) {
+                    defs.insert(first_lambda, mdecl);
+                } else {
+                    defs.push(mdecl);
+                }
                 existing_msyms.insert(msym);
             }
         }
@@ -4073,8 +4140,8 @@ impl Lower {
             } else {
                 lowered_expr
             };
-            let iterator_sym =
-                Self::lookup_method(ctx, iterable_ty, ctx.names.iterator, &[], iter_ty, false);
+            let iter_recv_ty = ctx.trees[iter_recv].ty.unwrap_or(iterable_ty);
+            let iterator_sym = Self::lookup_iterator_method(ctx, iter_recv_ty, iter_ty);
             let has_next_sym = Self::lookup_method(
                 ctx,
                 iter_ty,
@@ -4737,7 +4804,7 @@ impl Lower {
     fn pack_varargs(
         &mut self,
         ctx: &mut CompilerContext<'_>,
-        pos: Pos,
+        _pos: Pos,
         args: Vec<TreeId>,
         param_types: &[TypeId],
         varargs_element: Option<TypeId>,
@@ -4762,11 +4829,14 @@ impl Lower {
                 varargs_elems.push(self.translate(ctx, a, Some(ve)));
             }
         }
+        let arr_pos = varargs_elems
+            .first()
+            .map_or(crate::util::NOPOS, |&e| ctx.trees[e].pos);
         let arr_ty = types::make_array_type(ctx, ve);
-        let elem_tree = Self::make_type_tree(ctx, pos, ve);
+        let elem_tree = Self::make_type_tree(ctx, arr_pos, ve);
         let new_arr = ctx.trees.alloc(TreeNode {
-            pos,
-            end_pos: pos,
+            pos: arr_pos,
+            end_pos: arr_pos,
             ty: Some(arr_ty),
             kind: TreeKind::NewArray {
                 elemtype: Some(elem_tree),
@@ -4834,6 +4904,7 @@ impl Lower {
         self.class_stack.push(ClassLowerState {
             class_sym: csym,
             class_pos: class_start_pos,
+            access_pos: pos,
             capture: capture.clone(),
             assertions_disabled: None,
             has_access_methods: false,
@@ -4905,10 +4976,11 @@ impl Lower {
         let state = self.class_stack.pop().unwrap();
         self.in_static_context = prev_static_ctx;
 
-        // OpenJDK runs `Lower` before `LambdaToMethod`, so `access$NNN` bridges and enum
-        // `$values()` entered in `members_field` precede `lambda$*` / `$deserializeLambda$`
-        // methods in `ClassWriter`.
-        if (state.has_access_methods || (ctx.syms[csym].flags & flags::ENUM) != 0)
+        // OpenJDK runs `Lower` before `LambdaToMethod`, so `access$NNN` bridges, enum
+        // `$values()`, and generated record methods entered in `members_field` precede
+        // `lambda$*` / `$deserializeLambda$` methods in `ClassWriter`.
+        if (state.has_access_methods
+            || (ctx.syms[csym].flags & (flags::ENUM | flags::RECORD)) != 0)
             && let SymKind::Class(ref cdata) = ctx.syms[csym].detail
             && let Some(sc) = cdata.members_field
         {
@@ -5050,14 +5122,13 @@ impl Lower {
         let mut cap_params: Vec<(SymId, SymId)> = Vec::new();
 
         if is_ctor && let Some(msym) = sym {
-            // Match `TypeEnter`: anonymous classes extending a class (not implementing an
-            // interface) use `ANONCONSTR` so `ClassWriter` omits `Signature` on `<init>`.
-            if ctx.syms[csym].name == ctx.names.empty {
-                if types::interfaces(ctx, ctx.syms[csym].ty).is_empty() {
-                    ctx.syms[msym].flags |= flags::ANONCONSTR;
-                } else {
-                    ctx.syms[msym].flags &= !flags::ANONCONSTR;
-                }
+            // Match `TypeEnter`: anonymous classes extending a class (or diamond interface,
+            // handled in `trans_types`) use `ANONCONSTR` so `ClassWriter` omits `Signature`
+            // on `<init>`.
+            if ctx.syms[csym].name == ctx.names.empty
+                && types::interfaces(ctx, ctx.syms[csym].ty).is_empty()
+            {
+                ctx.syms[msym].flags |= flags::ANONCONSTR;
             }
             let mut prefix_params: Vec<(SymId, TreeId)> = Vec::new();
             let mut suffix_params: Vec<(SymId, TreeId)> = Vec::new();
@@ -6708,14 +6779,25 @@ impl Lower {
                 }
 
                 // Implicit reference to instance member of an enclosing outer class -> `this$0.member`!
+                // A `private` member of an enclosing superclass is NOT inherited by a subclass
+                // (`Joiner$2 extends Joiner` reading `Joiner.separator`), so it must resolve via
+                // the enclosing `this$0` chain (`make_outer_this_exact`). Never rewrite `super(...)`
+                // / `this(...)` constructor identifiers (`name == <init>`).
                 if matches!(ctx.syms[s].kind, Kind::Var | Kind::Mth)
                     && !ctx.syms[s].is_static()
+                    && ctx.syms[s].name != ctx.names.init
                     && let Some(owner) = ctx.syms[s].owner
                     && matches!(ctx.syms[owner].detail, SymKind::Class(_))
                 {
                     let cur_cls = self.current_class_sym(ctx);
-                    if owner != cur_cls && !types::is_subclass(ctx, cur_cls, owner) {
-                        let outer_recv = self.make_outer_this(ctx, pos, owner);
+                    let is_private = (ctx.syms[s].flags & flags::PRIVATE) != 0;
+                    if owner != cur_cls && (is_private || !types::is_subclass(ctx, cur_cls, owner))
+                    {
+                        let outer_recv = if is_private {
+                            self.make_outer_this_exact(ctx, pos, owner)
+                        } else {
+                            self.make_outer_this(ctx, pos, owner)
+                        };
                         let sty = types::erasure(ctx, ctx.syms[s].ty);
                         let sel = ctx.trees.alloc(TreeNode {
                             pos,

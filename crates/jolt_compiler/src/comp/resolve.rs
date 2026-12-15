@@ -2644,7 +2644,11 @@ fn m1_overrides(ctx: &mut CompilerContext<'_>, m1: SymId, m2: SymId) -> bool {
     if o1 == o2 {
         return false;
     }
-    types::is_subclass(ctx, o1, o2) && types::overrides(ctx, m1, m2, o1)
+    // Match `Resolve.mostSpecific` (lines 1715-1724): an interface method (e.g.
+    // `Comparator.equals`) never overrides a class method (e.g. `Object.equals`).
+    (!ctx.syms[o1].is_interface() || ctx.syms[o2].is_interface())
+        && types::is_subclass(ctx, o1, o2)
+        && types::overrides(ctx, m1, m2, o1)
 }
 
 /// Check if `m1` (with type `mt1`) is strictly more specific than `m2` (with type `mt2`)
@@ -3170,7 +3174,17 @@ fn find_method_in_class(
         }
     }
 
-    // 3. Superinterfaces
+    // 3. Superinterfaces (matching `Resolve.findMethod` lines 1900-1925: a concrete class
+    //    method found in the class/superclass chain wins over an override-equivalent interface
+    //    method).
+    let concrete = if !ctx.syms[csym].is_interface()
+        && is_valid_sym(ctx, best)
+        && (ctx.syms[best].flags & flags::ABSTRACT) == 0
+    {
+        Some(best)
+    } else {
+        None
+    };
     for intf in types::interfaces(ctx, ctype) {
         if let Some(isym) = ctx.types[intf].tsym {
             best = find_method_in_class(
@@ -3186,6 +3200,13 @@ fn find_method_in_class(
                 use_varargs,
                 visited,
             );
+            if let Some(c) = concrete
+                && best != c
+                && is_valid_sym(ctx, best)
+                && types::is_subsignature(ctx, ctx.syms[c].ty, ctx.syms[best].ty)
+            {
+                best = c;
+            }
         }
     }
 

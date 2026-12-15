@@ -468,6 +468,37 @@ impl LambdaToMethod {
     // ========================================================================
 
     /// Check whether `ancestor` is a strictly enclosing class of `cls`.
+    fn is_subtype_sym(ctx: &CompilerContext<'_>, sub: SymId, sup: SymId) -> bool {
+        if sub == sup {
+            return true;
+        }
+        let mut stack = vec![sub];
+        let mut visited: HashSet<SymId> = HashSet::new();
+        while let Some(cur) = stack.pop() {
+            if !visited.insert(cur) {
+                continue;
+            }
+            if cur == sup {
+                return true;
+            }
+            if let TypeKind::Class(ref ct) = ctx.types[ctx.syms[cur].ty].kind {
+                if let Some(st) = ct.supertype_field
+                    && let Some(ss) = ctx.types[st].tsym
+                {
+                    stack.push(ss);
+                }
+                if let Some(ref intfs) = ct.interfaces_field {
+                    for &it in intfs {
+                        if let Some(is) = ctx.types[it].tsym {
+                            stack.push(is);
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn is_enclosing_class(ctx: &CompilerContext<'_>, cls: SymId, ancestor: SymId) -> bool {
         let mut cur = ctx.syms[cls].owner;
         for _ in 0..64 {
@@ -591,17 +622,20 @@ impl LambdaToMethod {
                     }
                 } else if matches!(ctx.syms[s].kind, Kind::Var | Kind::Mth)
                     && !ctx.syms[s].is_static()
-                    && ctx.syms[s]
-                        .owner
-                        .is_none_or(|o| !seen_classes.contains(&o))
+                    && ctx.syms[s].owner.is_none_or(|o| {
+                        let is_priv = (ctx.syms[s].flags & flags::PRIVATE) != 0;
+                        !seen_classes.iter().any(|&sc| {
+                            sc == o || (!is_priv && Self::is_subtype_sym(ctx, sc, o))
+                        })
+                    })
                 {
                     // Implicit instance field/method access on `this` or enclosing class
-                    // (not owned by a local/anonymous class declared inside this lambda).
+                    // (not owned by or inherited by a local/anonymous class declared inside this lambda).
                     if let Some(owner) = ctx.syms[s].owner
                         && Self::is_enclosing_class(ctx, current_class, owner)
                     {
                         captures_this.encl_this = true;
-                    } else {
+                    } else if !encl_is_static {
                         captures_this.own_this = true;
                     }
                 }
@@ -1388,9 +1422,11 @@ impl LambdaToMethod {
         }
 
         // Collect bridge signatures from superinterfaces of the functional interface whose erased
-        // descriptor differs from `sam_erased`.
+        // descriptor differs from `sam_erased` (`Types.functionalInterfaceBridges`).
         let mut bridges: Vec<TypeId> = Vec::new();
-        if let Some(fi_sym) = ctx.types[primary_target].tsym {
+        if let Some(fi_sym) = ctx.types[primary_target].tsym
+            && let Some(sam_s) = sam_sym
+        {
             let closure = types::closure(ctx, primary_target);
             for sup in closure {
                 let Some(ssym) = ctx.types[sup].tsym else {
@@ -1409,7 +1445,9 @@ impl LambdaToMethod {
                 };
                 for m in members {
                     if ctx.syms[m].kind == Kind::Mth
-                        && (ctx.syms[m].flags & flags::ABSTRACT) != 0
+                        && m != sam_s
+                        && (ctx.syms[m].flags & flags::SYNTHETIC) == 0
+                        && types::overrides_ex(ctx, sam_s, m, fi_sym, false, false)
                     {
                         let em = types::erasure(ctx, ctx.syms[m].ty);
                         if !types::is_same_type(ctx, em, sam_erased)
@@ -2911,7 +2949,18 @@ impl LambdaToMethod {
                             .owner
                             .map(|o| types::erasure(ctx, ctx.syms[o].ty))
                             .unwrap_or(ctx.symtab.object_type);
-                        let cast_expr = Self::make_cast(ctx, pos, t_expr, owner_erased);
+                        // Match `LambdaToMethod.visitReference` -> `transTypes.coerce`:
+                        // only cast when `t_expr`'s type is not already assignable to `owner_erased`,
+                        // preserving the more specific receiver type for `invokedynamic`.
+                        let expr_ty = ctx.trees[t_expr].ty.unwrap_or(ctx.symtab.object_type);
+                        let cast_expr = if types::is_primitive(ctx, expr_ty)
+                            == types::is_primitive(ctx, owner_erased)
+                            && types::is_assignable(ctx, expr_ty, owner_erased, &mut false)
+                        {
+                            t_expr
+                        } else {
+                            Self::make_cast(ctx, pos, t_expr, owner_erased)
+                        };
                         vec![Self::make_null_check(ctx, cast_expr, class_sym)]
                     }
                     _ => Vec::new(),

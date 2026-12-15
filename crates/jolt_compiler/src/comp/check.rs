@@ -163,6 +163,13 @@ fn flush_deferred_strictfp_for_sym(ctx: &mut CompilerContext<'_>, sym: SymId) {
 /// Flush any remaining deferred lint warnings and check compilation-unit imports in
 /// `TypeEnter`/`MemberEnter` completion order (before `Attr` runs on class bodies).
 pub(crate) fn flush_deferred_lint(ctx: &mut CompilerContext<'_>) {
+    // First check compilation units in the exact order `TypeEnter.ImportsPhase` resolved them
+    // (which captures superclass/on-demand completion order, e.g. `AbstractFutureState` before
+    // later source files in `guava`).
+    for tl in crate::comp::type_enter::resolved_import_units() {
+        check_compilation_unit_imports(ctx, tl);
+        check_unit_referenced_imports(ctx, tl);
+    }
     let mut units: Vec<(usize, TreeId)> = Vec::new();
     let mut seen: HashSet<TreeId> = HashSet::new();
     for &cenv in ctx.type_envs.values() {

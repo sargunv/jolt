@@ -2708,9 +2708,10 @@ impl TransPatterns {
                     );
                     ctx.syms[s].kind == Kind::Var
                         && !is_const_var
-                        && ctx.syms[s]
-                            .owner
-                            .is_some_and(|o| matches!(ctx.syms[o].kind, Kind::Mth | Kind::Var))
+                        && ((ctx.syms[s].flags & flags::PARAMETER) != 0
+                            || ctx.syms[s]
+                                .owner
+                                .is_some_and(|o| matches!(ctx.syms[o].kind, Kind::Mth | Kind::Var)))
                 });
                 let temp_sym = if let Some(existing) = expr_local_sym {
                     existing

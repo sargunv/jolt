@@ -58,6 +58,30 @@ fn double_val(cv: &ConstValue) -> Option<f64> {
     }
 }
 
+fn needs_utf16(ty_tag: TypeTag, cv: &ConstValue) -> bool {
+    match (ty_tag, cv) {
+        (_, ConstValue::Utf16(_)) => true,
+        (TypeTag::Char, ConstValue::Int(v)) => matches!(*v as u16, 0xD800..=0xDFFF),
+        _ => false,
+    }
+}
+
+fn append_utf16(ty_tag: TypeTag, cv: &ConstValue, out: &mut Vec<u16>) {
+    match (ty_tag, cv) {
+        (_, ConstValue::Utf16(u)) => out.extend_from_slice(u),
+        (TypeTag::Char, ConstValue::Int(v)) => out.push(*v as u16),
+        _ => out.extend(string_val(ty_tag, cv).encode_utf16()),
+    }
+}
+
+fn const_string_eq(l: &ConstValue, r: &ConstValue) -> bool {
+    match (l, r) {
+        (ConstValue::String(a), ConstValue::Utf16(b))
+        | (ConstValue::Utf16(b), ConstValue::String(a)) => a.encode_utf16().eq(b.iter().copied()),
+        _ => l == r,
+    }
+}
+
 fn string_val(ty_tag: TypeTag, cv: &ConstValue) -> String {
     match (ty_tag, cv) {
         (TypeTag::Boolean, ConstValue::Int(v)) => {
@@ -460,14 +484,23 @@ pub(crate) fn fold2(
             Some(ctx.types.alloc_const(int_t, ConstValue::Int(c)))
         }
         x if x == i32::from(bc::IF_ACMPEQ) => {
-            Some(ctx.types.alloc_const(bool_t, ConstValue::Int(b2i(l == r))))
+            Some(ctx.types.alloc_const(bool_t, ConstValue::Int(b2i(const_string_eq(&l, &r)))))
         }
         x if x == i32::from(bc::IF_ACMPNE) => {
-            Some(ctx.types.alloc_const(bool_t, ConstValue::Int(b2i(l != r))))
+            Some(ctx.types.alloc_const(bool_t, ConstValue::Int(b2i(!const_string_eq(&l, &r)))))
         }
         x if x == bc::STRING_ADD => {
-            let combined = format!("{}{}", string_val(l_tag, &l), string_val(r_tag, &r));
-            Some(ctx.types.alloc_const(str_t, ConstValue::String(combined)))
+            if needs_utf16(l_tag, &l) || needs_utf16(r_tag, &r) {
+                let mut units = Vec::new();
+                append_utf16(l_tag, &l, &mut units);
+                append_utf16(r_tag, &r, &mut units);
+                let cv = String::from_utf16(&units)
+                    .map_or(ConstValue::Utf16(units), ConstValue::String);
+                Some(ctx.types.alloc_const(str_t, cv))
+            } else {
+                let combined = format!("{}{}", string_val(l_tag, &l), string_val(r_tag, &r));
+                Some(ctx.types.alloc_const(str_t, ConstValue::String(combined)))
+            }
         }
         _ => None,
     }
