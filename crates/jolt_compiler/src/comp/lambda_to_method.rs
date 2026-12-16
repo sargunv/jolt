@@ -579,12 +579,12 @@ impl LambdaToMethod {
         captured_locals: &mut Vec<SymId>,
         seen_captured: &mut HashSet<SymId>,
     ) {
-        match ctx.trees[tree].kind.clone() {
+        match &ctx.trees[tree].kind {
             TreeKind::VarDecl { init, sym, .. } => {
-                if let Some(s) = sym {
+                if let Some(s) = *sym {
                     declared.insert(s);
                 }
-                if let Some(e) = init {
+                if let Some(e) = *init {
                     Self::scan_captures(
                         ctx,
                         e,
@@ -599,13 +599,13 @@ impl LambdaToMethod {
                 }
             }
             TreeKind::Ident { name, sym } => {
-                if name == ctx.names._this || name == ctx.names._super {
+                if *name == ctx.names._this || *name == ctx.names._super {
                     if seen_classes.is_empty() {
                         captures_this.own_this = true;
                     }
                     return;
                 }
-                let Some(s) = sym else { return };
+                let Some(s) = *sym else { return };
                 // Lambda parameters and locals declared inside this lambda body never capture
                 // `this` or outer locals (even in field initializers where a lambda parameter's
                 // owner may be the enclosing class symbol rather than a method symbol).
@@ -647,8 +647,8 @@ impl LambdaToMethod {
                 }
             }
             TreeKind::Select { selected, name, .. } => {
-                if name == ctx.names._this || name == ctx.names._super {
-                    let qual_sym = crate::tree::tree_info::symbol(&ctx.trees, selected);
+                if *name == ctx.names._this || *name == ctx.names._super {
+                    let qual_sym = crate::tree::tree_info::symbol(&ctx.trees, *selected);
                     let qual_is_seen = qual_sym.is_some_and(|s| seen_classes.contains(&s));
                     if !qual_is_seen {
                         if qual_sym == Some(current_class) {
@@ -660,7 +660,7 @@ impl LambdaToMethod {
                 } else {
                     Self::scan_captures(
                         ctx,
-                        selected,
+                        *selected,
                         current_class,
                         encl_is_static,
                         declared,
@@ -672,7 +672,7 @@ impl LambdaToMethod {
                 }
             }
             TreeKind::ClassDecl { defs, sym, .. } => {
-                if let Some(csym) = sym {
+                if let Some(csym) = *sym {
                     // A non-static local/anonymous class directly inside a lambda captures the
                     // enclosing instance indicated by its `outer_field` (`current_class` -> `own_this`,
                     // outer enclosing class in early construction context -> `encl_this`).
@@ -697,7 +697,7 @@ impl LambdaToMethod {
                     seen_classes.insert(csym);
                 }
                 // Local / anonymous class inside lambda may capture outer locals/this.
-                for d in defs {
+                for &d in defs {
                     Self::scan_captures(
                         ctx,
                         d,
@@ -712,12 +712,12 @@ impl LambdaToMethod {
                 }
             }
             TreeKind::MethodDecl { params, body, .. } => {
-                for p in params {
+                for &p in params {
                     if let TreeKind::VarDecl { sym: Some(s), .. } = ctx.trees[p].kind {
                         declared.insert(s);
                     }
                 }
-                if let Some(b) = body {
+                if let Some(b) = *body {
                     Self::scan_captures(
                         ctx,
                         b,
@@ -732,7 +732,7 @@ impl LambdaToMethod {
                 }
             }
             TreeKind::Block { stats, .. } => {
-                for s in stats {
+                for &s in stats {
                     Self::scan_captures(
                         ctx,
                         s,
@@ -749,7 +749,7 @@ impl LambdaToMethod {
             TreeKind::DoWhileLoop { body, cond } | TreeKind::WhileLoop { cond, body } => {
                 Self::scan_captures(
                     ctx,
-                    cond,
+                    *cond,
                     current_class,
                     encl_is_static,
                     declared,
@@ -760,7 +760,7 @@ impl LambdaToMethod {
                 );
                 Self::scan_captures(
                     ctx,
-                    body,
+                    *body,
                     current_class,
                     encl_is_static,
                     declared,
@@ -776,7 +776,7 @@ impl LambdaToMethod {
                 step,
                 body,
             } => {
-                for i in init {
+                for &i in init {
                     Self::scan_captures(
                         ctx,
                         i,
@@ -789,7 +789,7 @@ impl LambdaToMethod {
                         seen_captured,
                     );
                 }
-                if let Some(c) = cond {
+                if let Some(c) = *cond {
                     Self::scan_captures(
                         ctx,
                         c,
@@ -802,7 +802,7 @@ impl LambdaToMethod {
                         seen_captured,
                     );
                 }
-                for s in step {
+                for &s in step {
                     Self::scan_captures(
                         ctx,
                         s,
@@ -817,7 +817,7 @@ impl LambdaToMethod {
                 }
                 Self::scan_captures(
                     ctx,
-                    body,
+                    *body,
                     current_class,
                     encl_is_static,
                     declared,
@@ -828,12 +828,12 @@ impl LambdaToMethod {
                 );
             }
             TreeKind::EnhancedForLoop { var, expr, body } => {
-                if let TreeKind::VarDecl { sym: Some(s), .. } = ctx.trees[var].kind {
+                if let TreeKind::VarDecl { sym: Some(s), .. } = ctx.trees[*var].kind {
                     declared.insert(s);
                 }
                 Self::scan_captures(
                     ctx,
-                    expr,
+                    *expr,
                     current_class,
                     encl_is_static,
                     declared,
@@ -844,7 +844,7 @@ impl LambdaToMethod {
                 );
                 Self::scan_captures(
                     ctx,
-                    body,
+                    *body,
                     current_class,
                     encl_is_static,
                     declared,
@@ -864,7 +864,7 @@ impl LambdaToMethod {
             | TreeKind::InstanceOf { expr: body, .. } => {
                 Self::scan_captures(
                     ctx,
-                    body,
+                    *body,
                     current_class,
                     encl_is_static,
                     declared,
@@ -883,7 +883,7 @@ impl LambdaToMethod {
                 }
                 Self::scan_captures(
                     ctx,
-                    expr,
+                    *expr,
                     current_class,
                     encl_is_static,
                     declared,
@@ -896,7 +896,7 @@ impl LambdaToMethod {
             TreeKind::Return { expr: Some(e) } => {
                 Self::scan_captures(
                     ctx,
-                    e,
+                    *e,
                     current_class,
                     encl_is_static,
                     declared,
@@ -913,7 +913,7 @@ impl LambdaToMethod {
             } => {
                 Self::scan_captures(
                     ctx,
-                    cond,
+                    *cond,
                     current_class,
                     encl_is_static,
                     declared,
@@ -924,7 +924,7 @@ impl LambdaToMethod {
                 );
                 Self::scan_captures(
                     ctx,
-                    thenpart,
+                    *thenpart,
                     current_class,
                     encl_is_static,
                     declared,
@@ -933,7 +933,7 @@ impl LambdaToMethod {
                     captured_locals,
                     seen_captured,
                 );
-                if let Some(el) = elsepart {
+                if let Some(el) = *elsepart {
                     Self::scan_captures(
                         ctx,
                         el,
@@ -955,7 +955,7 @@ impl LambdaToMethod {
             } => {
                 Self::scan_captures(
                     ctx,
-                    cond,
+                    *cond,
                     current_class,
                     encl_is_static,
                     declared,
@@ -966,7 +966,7 @@ impl LambdaToMethod {
                 );
                 Self::scan_captures(
                     ctx,
-                    truepart,
+                    *truepart,
                     current_class,
                     encl_is_static,
                     declared,
@@ -977,7 +977,7 @@ impl LambdaToMethod {
                 );
                 Self::scan_captures(
                     ctx,
-                    falsepart,
+                    *falsepart,
                     current_class,
                     encl_is_static,
                     declared,
@@ -1000,7 +1000,7 @@ impl LambdaToMethod {
             } => {
                 Self::scan_captures(
                     ctx,
-                    lhs,
+                    *lhs,
                     current_class,
                     encl_is_static,
                     declared,
@@ -1011,7 +1011,7 @@ impl LambdaToMethod {
                 );
                 Self::scan_captures(
                     ctx,
-                    rhs,
+                    *rhs,
                     current_class,
                     encl_is_static,
                     declared,
@@ -1024,7 +1024,7 @@ impl LambdaToMethod {
             TreeKind::Assert { cond, detail } => {
                 Self::scan_captures(
                     ctx,
-                    cond,
+                    *cond,
                     current_class,
                     encl_is_static,
                     declared,
@@ -1033,7 +1033,7 @@ impl LambdaToMethod {
                     captured_locals,
                     seen_captured,
                 );
-                if let Some(d) = detail {
+                if let Some(d) = *detail {
                     Self::scan_captures(
                         ctx,
                         d,
@@ -1050,7 +1050,7 @@ impl LambdaToMethod {
             TreeKind::Apply { meth, args, .. } => {
                 Self::scan_captures(
                     ctx,
-                    meth,
+                    *meth,
                     current_class,
                     encl_is_static,
                     declared,
@@ -1059,7 +1059,7 @@ impl LambdaToMethod {
                     captured_locals,
                     seen_captured,
                 );
-                for a in args {
+                for &a in args {
                     Self::scan_captures(
                         ctx,
                         a,
@@ -1080,7 +1080,7 @@ impl LambdaToMethod {
                 constructor,
                 ..
             } => {
-                if let Some(e) = encl {
+                if let Some(e) = *encl {
                     Self::scan_captures(
                         ctx,
                         e,
@@ -1092,7 +1092,7 @@ impl LambdaToMethod {
                         captured_locals,
                         seen_captured,
                     );
-                } else if let Some(ctor) = constructor
+                } else if let Some(ctor) = *constructor
                     && let Some(owner) = ctx.syms[ctor].owner
                     && (ctx.syms[owner].flags & flags::STATIC) == 0
                 {
@@ -1112,7 +1112,7 @@ impl LambdaToMethod {
                         }
                     }
                 }
-                for a in args {
+                for &a in args {
                     Self::scan_captures(
                         ctx,
                         a,
@@ -1125,7 +1125,7 @@ impl LambdaToMethod {
                         seen_captured,
                     );
                 }
-                if let Some(d) = def {
+                if let Some(d) = *def {
                     Self::scan_captures(
                         ctx,
                         d,
@@ -1141,7 +1141,7 @@ impl LambdaToMethod {
                 // Transitively capture free variables of a local class (or superclass of an
                 // anonymous class) instantiated inside this lambda (matching `Lower` running
                 // before `LambdaToMethod` in javac).
-                if let Some(ctor) = constructor
+                if let Some(ctor) = *constructor
                     && let Some(owner) = ctx.syms[ctor].owner
                 {
                     let mut cur_opt = Some(owner);
@@ -1151,9 +1151,8 @@ impl LambdaToMethod {
                             && let Some(&local_cdef) = captures_this.local_class_defs.get(&cur)
                             && let TreeKind::ClassDecl { ref defs, .. } = ctx.trees[local_cdef].kind
                         {
-                            let local_defs = defs.clone();
                             seen_classes.insert(cur);
-                            for ld in local_defs {
+                            for &ld in defs {
                                 Self::scan_captures(
                                     ctx,
                                     ld,
@@ -1182,7 +1181,7 @@ impl LambdaToMethod {
                 }
             }
             TreeKind::NewArray { dims, elems, .. } => {
-                for d in dims {
+                for &d in dims {
                     Self::scan_captures(
                         ctx,
                         d,
@@ -1196,7 +1195,7 @@ impl LambdaToMethod {
                     );
                 }
                 if let Some(el) = elems {
-                    for e in el {
+                    for &e in el {
                         Self::scan_captures(
                             ctx,
                             e,
@@ -1219,7 +1218,7 @@ impl LambdaToMethod {
             } => {
                 Self::scan_captures(
                     ctx,
-                    selector,
+                    *selector,
                     current_class,
                     encl_is_static,
                     declared,
@@ -1228,15 +1227,15 @@ impl LambdaToMethod {
                     captured_locals,
                     seen_captured,
                 );
-                for c in cases {
+                for &c in cases {
                     if let TreeKind::Case {
                         labels,
                         guard,
                         stats,
                         ..
-                    } = ctx.trees[c].kind.clone()
+                    } = &ctx.trees[c].kind
                     {
-                        for l in labels {
+                        for &l in labels {
                             if let TreeKind::ConstantCaseLabel { expr } = ctx.trees[l].kind {
                                 Self::scan_captures(
                                     ctx,
@@ -1251,7 +1250,7 @@ impl LambdaToMethod {
                                 );
                             }
                         }
-                        if let Some(g) = guard {
+                        if let Some(g) = *guard {
                             Self::scan_captures(
                                 ctx,
                                 g,
@@ -1264,7 +1263,7 @@ impl LambdaToMethod {
                                 seen_captured,
                             );
                         }
-                        for s in stats {
+                        for &s in stats {
                             Self::scan_captures(
                                 ctx,
                                 s,
@@ -1287,7 +1286,7 @@ impl LambdaToMethod {
                 finalizer,
                 ..
             } => {
-                for r in resources {
+                for &r in resources {
                     Self::scan_captures(
                         ctx,
                         r,
@@ -1302,7 +1301,7 @@ impl LambdaToMethod {
                 }
                 Self::scan_captures(
                     ctx,
-                    body,
+                    *body,
                     current_class,
                     encl_is_static,
                     declared,
@@ -1311,7 +1310,7 @@ impl LambdaToMethod {
                     captured_locals,
                     seen_captured,
                 );
-                for c in catchers {
+                for &c in catchers {
                     if let TreeKind::Catch { param, body: cb } = ctx.trees[c].kind {
                         if let TreeKind::VarDecl { sym: Some(s), .. } = ctx.trees[param].kind {
                             declared.insert(s);
@@ -1329,7 +1328,7 @@ impl LambdaToMethod {
                         );
                     }
                 }
-                if let Some(f) = finalizer {
+                if let Some(f) = *finalizer {
                     Self::scan_captures(
                         ctx,
                         f,
@@ -1344,14 +1343,14 @@ impl LambdaToMethod {
                 }
             }
             TreeKind::Lambda { params, body, .. } => {
-                for p in params {
+                for &p in params {
                     if let TreeKind::VarDecl { sym: Some(s), .. } = ctx.trees[p].kind {
                         declared.insert(s);
                     }
                 }
                 Self::scan_captures(
                     ctx,
-                    body,
+                    *body,
                     current_class,
                     encl_is_static,
                     declared,
@@ -1362,7 +1361,7 @@ impl LambdaToMethod {
                 );
             }
             TreeKind::LetExpr { defs, expr } => {
-                for d in defs {
+                for &d in defs {
                     Self::scan_captures(
                         ctx,
                         d,
@@ -1377,7 +1376,7 @@ impl LambdaToMethod {
                 }
                 Self::scan_captures(
                     ctx,
-                    expr,
+                    *expr,
                     current_class,
                     encl_is_static,
                     declared,
@@ -3059,13 +3058,16 @@ impl LambdaToMethod {
         reason = "complete 1:1 javac LambdaToMethod AST visitor"
     )]
     fn translate(&mut self, ctx: &mut CompilerContext<'_>, tree: TreeId) -> TreeId {
-        match ctx.trees[tree].kind.clone() {
+        match &ctx.trees[tree].kind {
             TreeKind::ClassDecl { defs, sym, .. } => {
+                let defs = defs.clone();
+                let sym = *sym;
                 self.translate_class_decl(ctx, tree, defs, sym)
             }
             TreeKind::MethodDecl {
                 name, body, sym, ..
             } => {
+                let (name, body, sym) = (*name, *body, *sym);
                 let prev_name = std::mem::replace(
                     &mut self.encl_method_name,
                     if name == ctx.names.init {
@@ -3097,7 +3099,12 @@ impl LambdaToMethod {
                 body,
                 targets,
                 ..
-            } => self.translate_lambda(ctx, tree, params, body, targets),
+            } => {
+                let params = params.clone();
+                let body = *body;
+                let targets = targets.clone();
+                self.translate_lambda(ctx, tree, params, body, targets)
+            }
             TreeKind::MemberReference {
                 mode,
                 expr,
@@ -3105,8 +3112,13 @@ impl LambdaToMethod {
                 kind,
                 targets,
                 ..
-            } => self.translate_member_reference(ctx, tree, mode, expr, sym, kind, targets),
+            } => {
+                let (mode, expr, sym, kind) = (*mode, *expr, *sym, *kind);
+                let targets = targets.clone();
+                self.translate_member_reference(ctx, tree, mode, expr, sym, kind, targets)
+            }
             TreeKind::Ident { sym: Some(s), .. } => {
+                let s = *s;
                 if let Some(scope) = self.lambda_scopes.last()
                     && let Some(&mapped) = scope.var_map.get(&s)
                 {
@@ -3115,6 +3127,7 @@ impl LambdaToMethod {
                 tree
             }
             TreeKind::VarDecl { init, sym, .. } => {
+                let (init, sym) = (*init, *sym);
                 // Re-own local variable declarations inside a lambda body to the synthetic lambda method!
                 if let Some(scope) = self.lambda_scopes.last_mut()
                     && self
@@ -3139,6 +3152,7 @@ impl LambdaToMethod {
                 tree
             }
             TreeKind::Block { stats, .. } => {
+                let stats = stats.clone();
                 let new_stats = self.translate_list(ctx, stats);
                 if let TreeKind::Block {
                     stats: ref mut ss, ..
@@ -3149,6 +3163,7 @@ impl LambdaToMethod {
                 tree
             }
             TreeKind::DoWhileLoop { body, cond } => {
+                let (body, cond) = (*body, *cond);
                 let nb = self.translate(ctx, body);
                 let nc = self.translate(ctx, cond);
                 if let TreeKind::DoWhileLoop {
@@ -3162,6 +3177,7 @@ impl LambdaToMethod {
                 tree
             }
             TreeKind::WhileLoop { cond, body } => {
+                let (cond, body) = (*cond, *body);
                 let nc = self.translate(ctx, cond);
                 let nb = self.translate(ctx, body);
                 if let TreeKind::WhileLoop {
@@ -3180,6 +3196,10 @@ impl LambdaToMethod {
                 step,
                 body,
             } => {
+                let init = init.clone();
+                let cond = *cond;
+                let step = step.clone();
+                let body = *body;
                 let ni = self.translate_list(ctx, init);
                 let nc = cond.map(|c| self.translate(ctx, c));
                 let ns = self.translate_list(ctx, step);
@@ -3199,6 +3219,7 @@ impl LambdaToMethod {
                 tree
             }
             TreeKind::EnhancedForLoop { var, expr, body } => {
+                let (var, expr, body) = (*var, *expr, *body);
                 let nv = self.translate(ctx, var);
                 let ne = self.translate(ctx, expr);
                 let nb = self.translate(ctx, body);
@@ -3215,6 +3236,7 @@ impl LambdaToMethod {
                 tree
             }
             TreeKind::LabeledStatement { body, .. } => {
+                let body = *body;
                 let nb = self.translate(ctx, body);
                 if let TreeKind::LabeledStatement {
                     body: ref mut b, ..
@@ -3227,6 +3249,8 @@ impl LambdaToMethod {
             TreeKind::Switch {
                 selector, cases, ..
             } => {
+                let selector = *selector;
+                let cases = cases.clone();
                 let ns = self.translate(ctx, selector);
                 let ncs = self.translate_list(ctx, cases);
                 if let TreeKind::Switch {
@@ -3243,6 +3267,8 @@ impl LambdaToMethod {
             TreeKind::SwitchExpression {
                 selector, cases, ..
             } => {
+                let selector = *selector;
+                let cases = cases.clone();
                 let ns = self.translate(ctx, selector);
                 let ncs = self.translate_list(ctx, cases);
                 if let TreeKind::SwitchExpression {
@@ -3262,6 +3288,9 @@ impl LambdaToMethod {
                 stats,
                 ..
             } => {
+                let labels = labels.clone();
+                let guard = *guard;
+                let stats = stats.clone();
                 let nl = self.translate_list(ctx, labels);
                 let ng = guard.map(|g| self.translate(ctx, g));
                 let ns = self.translate_list(ctx, stats);
@@ -3279,6 +3308,7 @@ impl LambdaToMethod {
                 tree
             }
             TreeKind::Synchronized { lock, body } => {
+                let (lock, body) = (*lock, *body);
                 let nl = self.translate(ctx, lock);
                 let nb = self.translate(ctx, body);
                 if let TreeKind::Synchronized {
@@ -3298,6 +3328,10 @@ impl LambdaToMethod {
                 finalizer,
                 ..
             } => {
+                let resources = resources.clone();
+                let body = *body;
+                let catchers = catchers.clone();
+                let finalizer = *finalizer;
                 let nr = self.translate_list(ctx, resources);
                 let nb = self.translate(ctx, body);
                 let nc = self.translate_list(ctx, catchers);
@@ -3318,6 +3352,7 @@ impl LambdaToMethod {
                 tree
             }
             TreeKind::Catch { param, body } => {
+                let (param, body) = (*param, *body);
                 let np = self.translate(ctx, param);
                 let nb = self.translate(ctx, body);
                 if let TreeKind::Catch {
@@ -3336,6 +3371,7 @@ impl LambdaToMethod {
                 falsepart,
                 ..
             } => {
+                let (cond, truepart, falsepart) = (*cond, *truepart, *falsepart);
                 let nc = self.translate(ctx, cond);
                 let nt = self.translate(ctx, truepart);
                 let nf = self.translate(ctx, falsepart);
@@ -3402,6 +3438,7 @@ impl LambdaToMethod {
                 tree
             }
             TreeKind::Exec { expr } => {
+                let expr = *expr;
                 let ne = self.translate(ctx, expr);
                 if let TreeKind::Exec { expr: ref mut e } = ctx.trees[tree].kind {
                     *e = ne;
@@ -3409,6 +3446,7 @@ impl LambdaToMethod {
                 tree
             }
             TreeKind::Return { expr } => {
+                let expr = *expr;
                 let ne = expr.map(|e| self.translate(ctx, e));
                 if let TreeKind::Return { expr: ref mut e } = ctx.trees[tree].kind {
                     *e = ne;
@@ -3416,6 +3454,7 @@ impl LambdaToMethod {
                 tree
             }
             TreeKind::Yield { value, .. } => {
+                let value = *value;
                 let nv = self.translate(ctx, value);
                 if let TreeKind::Yield {
                     value: ref mut v, ..
@@ -3426,6 +3465,7 @@ impl LambdaToMethod {
                 tree
             }
             TreeKind::Throw { expr } => {
+                let expr = *expr;
                 let ne = self.translate(ctx, expr);
                 if let TreeKind::Throw { expr: ref mut e } = ctx.trees[tree].kind {
                     *e = ne;
@@ -3433,6 +3473,7 @@ impl LambdaToMethod {
                 tree
             }
             TreeKind::Assert { cond, detail } => {
+                let (cond, detail) = (*cond, *detail);
                 let nc = self.translate(ctx, cond);
                 let nd = detail.map(|d| self.translate(ctx, d));
                 if let TreeKind::Assert {
@@ -3474,8 +3515,9 @@ impl LambdaToMethod {
                 };
                 let mut acc = self.translate(ctx, base);
                 for step in steps.into_iter().rev() {
-                    match ctx.trees[step].kind.clone() {
+                    match &ctx.trees[step].kind {
                         TreeKind::Apply { args, .. } => {
+                            let args = args.clone();
                             let na = self.translate_list(ctx, args);
                             if let TreeKind::Apply {
                                 meth: ref mut m,
@@ -3488,6 +3530,7 @@ impl LambdaToMethod {
                             }
                         }
                         TreeKind::Binary { rhs, .. } => {
+                            let rhs = *rhs;
                             let nr = self.translate(ctx, rhs);
                             if let TreeKind::Binary {
                                 lhs: ref mut l,
@@ -3500,6 +3543,7 @@ impl LambdaToMethod {
                             }
                         }
                         TreeKind::Indexed { index, .. } => {
+                            let index = *index;
                             let ni = self.translate(ctx, index);
                             if let TreeKind::Indexed {
                                 indexed: ref mut a,
@@ -3528,6 +3572,9 @@ impl LambdaToMethod {
             TreeKind::NewClass {
                 encl, args, def, ..
             } => {
+                let encl = *encl;
+                let args = args.clone();
+                let def = *def;
                 let nen = encl.map(|e| self.translate(ctx, e));
                 let na = self.translate_list(ctx, args);
                 let nd = def.map(|d| self.translate(ctx, d));
@@ -3545,6 +3592,8 @@ impl LambdaToMethod {
                 tree
             }
             TreeKind::NewArray { dims, elems, .. } => {
+                let dims = dims.clone();
+                let elems = elems.clone();
                 let nd = self.translate_list(ctx, dims);
                 let ne = elems.map(|es| self.translate_list(ctx, es));
                 if let TreeKind::NewArray {
@@ -3559,6 +3608,7 @@ impl LambdaToMethod {
                 tree
             }
             TreeKind::Parens { expr } => {
+                let expr = *expr;
                 let ne = self.translate(ctx, expr);
                 if let TreeKind::Parens { expr: ref mut e } = ctx.trees[tree].kind {
                     *e = ne;
@@ -3566,6 +3616,7 @@ impl LambdaToMethod {
                 tree
             }
             TreeKind::Assign { lhs, rhs } => {
+                let (lhs, rhs) = (*lhs, *rhs);
                 let nl = self.translate(ctx, lhs);
                 let nr = self.translate(ctx, rhs);
                 if let TreeKind::Assign {
@@ -3579,6 +3630,7 @@ impl LambdaToMethod {
                 tree
             }
             TreeKind::AssignOp { lhs, rhs, .. } => {
+                let (lhs, rhs) = (*lhs, *rhs);
                 let nl = self.translate(ctx, lhs);
                 let nr = self.translate(ctx, rhs);
                 if let TreeKind::AssignOp {
@@ -3593,6 +3645,7 @@ impl LambdaToMethod {
                 tree
             }
             TreeKind::Unary { arg, .. } => {
+                let arg = *arg;
                 let na = self.translate(ctx, arg);
                 if let TreeKind::Unary { arg: ref mut a, .. } = ctx.trees[tree].kind {
                     *a = na;
@@ -3600,6 +3653,7 @@ impl LambdaToMethod {
                 tree
             }
             TreeKind::TypeCast { expr, .. } => {
+                let expr = *expr;
                 let ne = self.translate(ctx, expr);
                 if let TreeKind::TypeCast {
                     expr: ref mut e, ..
@@ -3610,6 +3664,7 @@ impl LambdaToMethod {
                 tree
             }
             TreeKind::InstanceOf { expr, .. } => {
+                let expr = *expr;
                 let ne = self.translate(ctx, expr);
                 if let TreeKind::InstanceOf {
                     expr: ref mut e, ..
@@ -3620,6 +3675,8 @@ impl LambdaToMethod {
                 tree
             }
             TreeKind::LetExpr { defs, expr } => {
+                let defs = defs.clone();
+                let expr = *expr;
                 let nd = self.translate_list(ctx, defs);
                 let ne = self.translate(ctx, expr);
                 if let TreeKind::LetExpr {

@@ -79,10 +79,14 @@ pub fn compile_files(
         });
     }
     let result = compile(&sources, path);
+    let mut created_dirs: hashbrown::HashSet<PathBuf> = hashbrown::HashSet::new();
     for class in &result.files {
         let dest = output.join(format!("{}.class", class.name));
-        if let Some(parent) = dest.parent() {
+        if let Some(parent) = dest.parent()
+            && !created_dirs.contains(parent)
+        {
             fs::create_dir_all(parent)?;
+            created_dirs.insert(parent.to_path_buf());
         }
         fs::write(&dest, &class.bytes)?;
     }

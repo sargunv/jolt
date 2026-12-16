@@ -184,15 +184,16 @@ impl Lower {
     fn collect_enum_constants(&mut self, ctx: &CompilerContext<'_>, root: TreeId) {
         let mut stack = vec![root];
         while let Some(tree) = stack.pop() {
-            match ctx.trees[tree].kind.clone() {
+            match &ctx.trees[tree].kind {
                 TreeKind::ClassDecl {
                     defs,
                     sym: Some(csym),
                     ..
                 } => {
+                    let csym = *csym;
                     if ctx.syms[csym].is_enum() && ctx.syms[csym].name != ctx.names.empty {
                         let mut names = Vec::new();
-                        for &def in &defs {
+                        for &def in defs {
                             if let TreeKind::VarDecl {
                                 name,
                                 sym: Some(vsym),
@@ -205,26 +206,26 @@ impl Lower {
                         }
                         self.enum_constants_map.insert(csym, names);
                     }
-                    stack.extend(defs.into_iter().rev());
+                    stack.extend(defs.iter().rev().copied());
                 }
-                TreeKind::ClassDecl { defs, .. } => stack.extend(defs.into_iter().rev()),
-                TreeKind::MethodDecl { body: Some(b), .. } => stack.push(b),
-                TreeKind::Block { stats, .. } => stack.extend(stats.into_iter().rev()),
-                TreeKind::VarDecl { init: Some(e), .. } => stack.push(e),
+                TreeKind::ClassDecl { defs, .. } => stack.extend(defs.iter().rev().copied()),
+                TreeKind::MethodDecl { body: Some(b), .. } => stack.push(*b),
+                TreeKind::Block { stats, .. } => stack.extend(stats.iter().rev().copied()),
+                TreeKind::VarDecl { init: Some(e), .. } => stack.push(*e),
                 TreeKind::If {
                     cond,
                     thenpart,
                     elsepart,
                 } => {
-                    if let Some(el) = elsepart {
+                    if let Some(el) = *elsepart {
                         stack.push(el);
                     }
-                    stack.push(thenpart);
-                    stack.push(cond);
+                    stack.push(*thenpart);
+                    stack.push(*cond);
                 }
                 TreeKind::WhileLoop { cond, body } | TreeKind::DoWhileLoop { cond, body } => {
-                    stack.push(body);
-                    stack.push(cond);
+                    stack.push(*body);
+                    stack.push(*cond);
                 }
                 TreeKind::ForLoop {
                     init,
@@ -232,19 +233,19 @@ impl Lower {
                     step,
                     body,
                 } => {
-                    stack.push(body);
-                    stack.extend(step.into_iter().rev());
-                    if let Some(c) = cond {
+                    stack.push(*body);
+                    stack.extend(step.iter().rev().copied());
+                    if let Some(c) = *cond {
                         stack.push(c);
                     }
-                    stack.extend(init.into_iter().rev());
+                    stack.extend(init.iter().rev().copied());
                 }
                 TreeKind::EnhancedForLoop { expr, body, .. } => {
-                    stack.push(body);
-                    stack.push(expr);
+                    stack.push(*body);
+                    stack.push(*expr);
                 }
                 TreeKind::LabeledStatement { body, .. } | TreeKind::Synchronized { body, .. } => {
-                    stack.push(body);
+                    stack.push(*body);
                 }
                 TreeKind::Switch {
                     selector, cases, ..
@@ -252,10 +253,10 @@ impl Lower {
                 | TreeKind::SwitchExpression {
                     selector, cases, ..
                 } => {
-                    stack.extend(cases.into_iter().rev());
-                    stack.push(selector);
+                    stack.extend(cases.iter().rev().copied());
+                    stack.push(*selector);
                 }
-                TreeKind::Case { stats, .. } => stack.extend(stats.into_iter().rev()),
+                TreeKind::Case { stats, .. } => stack.extend(stats.iter().rev().copied()),
                 TreeKind::Try {
                     resources,
                     body,
@@ -263,38 +264,38 @@ impl Lower {
                     finalizer,
                     ..
                 } => {
-                    if let Some(f) = finalizer {
+                    if let Some(f) = *finalizer {
                         stack.push(f);
                     }
-                    stack.extend(catchers.into_iter().rev());
-                    stack.push(body);
-                    stack.extend(resources.into_iter().rev());
+                    stack.extend(catchers.iter().rev().copied());
+                    stack.push(*body);
+                    stack.extend(resources.iter().rev().copied());
                 }
-                TreeKind::Catch { body, .. } => stack.push(body),
+                TreeKind::Catch { body, .. } => stack.push(*body),
                 TreeKind::Exec { expr }
                 | TreeKind::Yield { value: expr, .. }
                 | TreeKind::Throw { expr }
-                | TreeKind::Parens { expr } => stack.push(expr),
-                TreeKind::Return { expr: Some(e) } => stack.push(e),
+                | TreeKind::Parens { expr } => stack.push(*expr),
+                TreeKind::Return { expr: Some(e) } => stack.push(*e),
                 TreeKind::NewClass {
                     encl, args, def, ..
                 } => {
-                    if let Some(d) = def {
+                    if let Some(d) = *def {
                         stack.push(d);
                     }
-                    stack.extend(args.into_iter().rev());
-                    if let Some(e) = encl {
+                    stack.extend(args.iter().rev().copied());
+                    if let Some(e) = *encl {
                         stack.push(e);
                     }
                 }
-                TreeKind::Lambda { body, .. } => stack.push(body),
+                TreeKind::Lambda { body, .. } => stack.push(*body),
                 TreeKind::Apply { meth, args, .. } => {
-                    stack.extend(args.into_iter().rev());
-                    stack.push(meth);
+                    stack.extend(args.iter().rev().copied());
+                    stack.push(*meth);
                 }
                 TreeKind::Assign { lhs, rhs } | TreeKind::AssignOp { lhs, rhs, .. } => {
-                    stack.push(rhs);
-                    stack.push(lhs);
+                    stack.push(*rhs);
+                    stack.push(*lhs);
                 }
                 TreeKind::Conditional {
                     cond,
@@ -302,9 +303,9 @@ impl Lower {
                     falsepart,
                     ..
                 } => {
-                    stack.push(falsepart);
-                    stack.push(truepart);
-                    stack.push(cond);
+                    stack.push(*falsepart);
+                    stack.push(*truepart);
+                    stack.push(*cond);
                 }
                 _ => {}
             }
@@ -1273,9 +1274,9 @@ impl Lower {
         free_vars: &mut Vec<SymId>,
         seen: &mut HashSet<SymId>,
     ) {
-        match ctx.trees[tree].kind.clone() {
+        match &ctx.trees[tree].kind {
             TreeKind::ClassDecl { defs, .. } => {
-                for d in defs {
+                for &d in defs {
                     Self::scan_free_vars(
                         ctx,
                         d,
@@ -1288,12 +1289,12 @@ impl Lower {
                 }
             }
             TreeKind::MethodDecl { params, body, .. } => {
-                for p in params {
+                for &p in params {
                     if let TreeKind::VarDecl { sym: Some(s), .. } = ctx.trees[p].kind {
                         declared.insert(s);
                     }
                 }
-                if let Some(b) = body {
+                if let Some(b) = *body {
                     Self::scan_free_vars(
                         ctx,
                         b,
@@ -1306,10 +1307,10 @@ impl Lower {
                 }
             }
             TreeKind::VarDecl { init, sym, .. } => {
-                if let Some(s) = sym {
+                if let Some(s) = *sym {
                     declared.insert(s);
                 }
-                if let Some(e) = init {
+                if let Some(e) = *init {
                     Self::scan_free_vars(
                         ctx,
                         e,
@@ -1322,6 +1323,7 @@ impl Lower {
                 }
             }
             TreeKind::Ident { sym: Some(s), .. } => {
+                let s = *s;
                 if ctx.syms[s].kind != Kind::Var {
                     return;
                 }
@@ -1351,7 +1353,7 @@ impl Lower {
                 }
             }
             TreeKind::Block { stats, .. } => {
-                for s in stats {
+                for &s in stats {
                     Self::scan_free_vars(
                         ctx,
                         s,
@@ -1366,7 +1368,7 @@ impl Lower {
             TreeKind::DoWhileLoop { body, cond } => {
                 Self::scan_free_vars(
                     ctx,
-                    body,
+                    *body,
                     class_sym,
                     class_captures,
                     declared,
@@ -1375,7 +1377,7 @@ impl Lower {
                 );
                 Self::scan_free_vars(
                     ctx,
-                    cond,
+                    *cond,
                     class_sym,
                     class_captures,
                     declared,
@@ -1386,7 +1388,7 @@ impl Lower {
             TreeKind::WhileLoop { cond, body } => {
                 Self::scan_free_vars(
                     ctx,
-                    cond,
+                    *cond,
                     class_sym,
                     class_captures,
                     declared,
@@ -1395,7 +1397,7 @@ impl Lower {
                 );
                 Self::scan_free_vars(
                     ctx,
-                    body,
+                    *body,
                     class_sym,
                     class_captures,
                     declared,
@@ -1409,7 +1411,7 @@ impl Lower {
                 step,
                 body,
             } => {
-                for i in init {
+                for &i in init {
                     Self::scan_free_vars(
                         ctx,
                         i,
@@ -1420,7 +1422,7 @@ impl Lower {
                         seen,
                     );
                 }
-                if let Some(c) = cond {
+                if let Some(c) = *cond {
                     Self::scan_free_vars(
                         ctx,
                         c,
@@ -1431,7 +1433,7 @@ impl Lower {
                         seen,
                     );
                 }
-                for s in step {
+                for &s in step {
                     Self::scan_free_vars(
                         ctx,
                         s,
@@ -1444,7 +1446,7 @@ impl Lower {
                 }
                 Self::scan_free_vars(
                     ctx,
-                    body,
+                    *body,
                     class_sym,
                     class_captures,
                     declared,
@@ -1453,12 +1455,12 @@ impl Lower {
                 );
             }
             TreeKind::EnhancedForLoop { var, expr, body } => {
-                if let TreeKind::VarDecl { sym: Some(s), .. } = ctx.trees[var].kind {
+                if let TreeKind::VarDecl { sym: Some(s), .. } = ctx.trees[*var].kind {
                     declared.insert(s);
                 }
                 Self::scan_free_vars(
                     ctx,
-                    expr,
+                    *expr,
                     class_sym,
                     class_captures,
                     declared,
@@ -1467,7 +1469,7 @@ impl Lower {
                 );
                 Self::scan_free_vars(
                     ctx,
-                    body,
+                    *body,
                     class_sym,
                     class_captures,
                     declared,
@@ -1486,7 +1488,7 @@ impl Lower {
             | TreeKind::Select { selected: body, .. } => {
                 Self::scan_free_vars(
                     ctx,
-                    body,
+                    *body,
                     class_sym,
                     class_captures,
                     declared,
@@ -1495,7 +1497,15 @@ impl Lower {
                 );
             }
             TreeKind::Return { expr: Some(e) } => {
-                Self::scan_free_vars(ctx, e, class_sym, class_captures, declared, free_vars, seen);
+                Self::scan_free_vars(
+                    ctx,
+                    *e,
+                    class_sym,
+                    class_captures,
+                    declared,
+                    free_vars,
+                    seen,
+                );
             }
             TreeKind::If {
                 cond,
@@ -1504,7 +1514,7 @@ impl Lower {
             } => {
                 Self::scan_free_vars(
                     ctx,
-                    cond,
+                    *cond,
                     class_sym,
                     class_captures,
                     declared,
@@ -1513,14 +1523,14 @@ impl Lower {
                 );
                 Self::scan_free_vars(
                     ctx,
-                    thenpart,
+                    *thenpart,
                     class_sym,
                     class_captures,
                     declared,
                     free_vars,
                     seen,
                 );
-                if let Some(el) = elsepart {
+                if let Some(el) = *elsepart {
                     Self::scan_free_vars(
                         ctx,
                         el,
@@ -1540,7 +1550,7 @@ impl Lower {
             } => {
                 Self::scan_free_vars(
                     ctx,
-                    cond,
+                    *cond,
                     class_sym,
                     class_captures,
                     declared,
@@ -1549,7 +1559,7 @@ impl Lower {
                 );
                 Self::scan_free_vars(
                     ctx,
-                    truepart,
+                    *truepart,
                     class_sym,
                     class_captures,
                     declared,
@@ -1558,7 +1568,7 @@ impl Lower {
                 );
                 Self::scan_free_vars(
                     ctx,
-                    falsepart,
+                    *falsepart,
                     class_sym,
                     class_captures,
                     declared,
@@ -1579,7 +1589,7 @@ impl Lower {
             } => {
                 Self::scan_free_vars(
                     ctx,
-                    lhs,
+                    *lhs,
                     class_sym,
                     class_captures,
                     declared,
@@ -1588,7 +1598,7 @@ impl Lower {
                 );
                 Self::scan_free_vars(
                     ctx,
-                    rhs,
+                    *rhs,
                     class_sym,
                     class_captures,
                     declared,
@@ -1599,14 +1609,14 @@ impl Lower {
             TreeKind::Assert { cond, detail } => {
                 Self::scan_free_vars(
                     ctx,
-                    cond,
+                    *cond,
                     class_sym,
                     class_captures,
                     declared,
                     free_vars,
                     seen,
                 );
-                if let Some(d) = detail {
+                if let Some(d) = *detail {
                     Self::scan_free_vars(
                         ctx,
                         d,
@@ -1621,14 +1631,14 @@ impl Lower {
             TreeKind::Apply { meth, args, .. } => {
                 Self::scan_free_vars(
                     ctx,
-                    meth,
+                    *meth,
                     class_sym,
                     class_captures,
                     declared,
                     free_vars,
                     seen,
                 );
-                for a in args {
+                for &a in args {
                     Self::scan_free_vars(
                         ctx,
                         a,
@@ -1647,7 +1657,7 @@ impl Lower {
                 constructor,
                 ..
             } => {
-                if let Some(e) = encl {
+                if let Some(e) = *encl {
                     Self::scan_free_vars(
                         ctx,
                         e,
@@ -1658,7 +1668,7 @@ impl Lower {
                         seen,
                     );
                 }
-                for a in args {
+                for &a in args {
                     Self::scan_free_vars(
                         ctx,
                         a,
@@ -1669,7 +1679,7 @@ impl Lower {
                         seen,
                     );
                 }
-                if let Some(d) = def {
+                if let Some(d) = *def {
                     Self::scan_free_vars(
                         ctx,
                         d,
@@ -1680,7 +1690,7 @@ impl Lower {
                         seen,
                     );
                 }
-                if let Some(ctor) = constructor
+                if let Some(ctor) = *constructor
                     && let Some(owner) = ctx.syms[ctor].owner
                 {
                     Self::collect_transitive_captures(
@@ -1695,7 +1705,7 @@ impl Lower {
                 }
             }
             TreeKind::NewArray { dims, elems, .. } => {
-                for d in dims {
+                for &d in dims {
                     Self::scan_free_vars(
                         ctx,
                         d,
@@ -1707,7 +1717,7 @@ impl Lower {
                     );
                 }
                 if let Some(el) = elems {
-                    for e in el {
+                    for &e in el {
                         Self::scan_free_vars(
                             ctx,
                             e,
@@ -1728,22 +1738,22 @@ impl Lower {
             } => {
                 Self::scan_free_vars(
                     ctx,
-                    selector,
+                    *selector,
                     class_sym,
                     class_captures,
                     declared,
                     free_vars,
                     seen,
                 );
-                for c in cases {
+                for &c in cases {
                     if let TreeKind::Case {
                         labels,
                         guard,
                         stats,
                         ..
-                    } = ctx.trees[c].kind.clone()
+                    } = &ctx.trees[c].kind
                     {
-                        for l in labels {
+                        for &l in labels {
                             if let TreeKind::ConstantCaseLabel { expr } = ctx.trees[l].kind {
                                 Self::scan_free_vars(
                                     ctx,
@@ -1756,7 +1766,7 @@ impl Lower {
                                 );
                             }
                         }
-                        if let Some(g) = guard {
+                        if let Some(g) = *guard {
                             Self::scan_free_vars(
                                 ctx,
                                 g,
@@ -1767,7 +1777,7 @@ impl Lower {
                                 seen,
                             );
                         }
-                        for s in stats {
+                        for &s in stats {
                             Self::scan_free_vars(
                                 ctx,
                                 s,
@@ -1788,7 +1798,7 @@ impl Lower {
                 finalizer,
                 ..
             } => {
-                for r in resources {
+                for &r in resources {
                     Self::scan_free_vars(
                         ctx,
                         r,
@@ -1801,14 +1811,14 @@ impl Lower {
                 }
                 Self::scan_free_vars(
                     ctx,
-                    body,
+                    *body,
                     class_sym,
                     class_captures,
                     declared,
                     free_vars,
                     seen,
                 );
-                for c in catchers {
+                for &c in catchers {
                     if let TreeKind::Catch { param, body: cb } = ctx.trees[c].kind {
                         if let TreeKind::VarDecl { sym: Some(s), .. } = ctx.trees[param].kind {
                             declared.insert(s);
@@ -1824,7 +1834,7 @@ impl Lower {
                         );
                     }
                 }
-                if let Some(f) = finalizer {
+                if let Some(f) = *finalizer {
                     Self::scan_free_vars(
                         ctx,
                         f,
@@ -1837,7 +1847,7 @@ impl Lower {
                 }
             }
             TreeKind::LetExpr { defs, expr } => {
-                for d in defs {
+                for &d in defs {
                     Self::scan_free_vars(
                         ctx,
                         d,
@@ -1850,7 +1860,7 @@ impl Lower {
                 }
                 Self::scan_free_vars(
                     ctx,
-                    expr,
+                    *expr,
                     class_sym,
                     class_captures,
                     declared,
@@ -6203,7 +6213,7 @@ impl Lower {
         tree: TreeId,
         target: Option<TypeId>,
     ) -> TreeId {
-        let res = match ctx.trees[tree].kind.clone() {
+        let res = match &ctx.trees[tree].kind {
             TreeKind::ClassDecl { .. } => {
                 // Local class inside a method body: flatten into `self.translated` and replace with `Skip`.
                 let pos = ctx.trees[tree].pos;
@@ -6212,6 +6222,7 @@ impl Lower {
             }
             TreeKind::MethodDecl { .. } => self.lower_method_decl(ctx, tree),
             TreeKind::VarDecl { init, sym, .. } => {
+                let (init, sym) = (*init, *sym);
                 let var_ty = sym
                     .map(|s| types::erasure(ctx, ctx.syms[s].ty))
                     .or(ctx.trees[tree].ty);
@@ -6225,6 +6236,7 @@ impl Lower {
                 tree
             }
             TreeKind::Block { stats, .. } => {
+                let stats = stats.clone();
                 let new_stats = self.translate_list(ctx, stats);
                 if let TreeKind::Block {
                     stats: ref mut ss, ..
@@ -6235,9 +6247,11 @@ impl Lower {
                 tree
             }
             TreeKind::EnhancedForLoop { var, expr, body } => {
+                let (var, expr, body) = (*var, *expr, *body);
                 self.lower_enhanced_for(ctx, tree, var, expr, body)
             }
             TreeKind::WhileLoop { cond, body } => {
+                let (cond, body) = (*cond, *body);
                 let nc = self.translate(ctx, cond, Some(ctx.symtab.boolean_type));
                 let nb = self.translate(ctx, body, None);
                 if let TreeKind::WhileLoop {
@@ -6251,6 +6265,7 @@ impl Lower {
                 tree
             }
             TreeKind::DoWhileLoop { body, cond } => {
+                let (body, cond) = (*body, *cond);
                 let nb = self.translate(ctx, body, None);
                 let nc = self.translate(ctx, cond, Some(ctx.symtab.boolean_type));
                 if let TreeKind::DoWhileLoop {
@@ -6269,6 +6284,10 @@ impl Lower {
                 step,
                 body,
             } => {
+                let init = init.clone();
+                let cond = *cond;
+                let step = step.clone();
+                let body = *body;
                 let ni = self.translate_list(ctx, init);
                 let nc = cond.map(|c| self.translate(ctx, c, Some(ctx.symtab.boolean_type)));
                 let ns = self.translate_list(ctx, step);
@@ -6288,6 +6307,7 @@ impl Lower {
                 tree
             }
             TreeKind::LabeledStatement { body, .. } => {
+                let body = *body;
                 let nb = self.translate(ctx, body, None);
                 if let TreeKind::LabeledStatement {
                     body: ref mut b, ..
@@ -6302,13 +6322,19 @@ impl Lower {
                 cases,
                 pattern_switch,
                 ..
-            } => self.lower_switch(ctx, tree, selector, cases, pattern_switch, false),
+            } => {
+                let (selector, pattern_switch) = (*selector, *pattern_switch);
+                let cases = cases.clone();
+                self.lower_switch(ctx, tree, selector, cases, pattern_switch, false)
+            }
             TreeKind::SwitchExpression {
                 selector,
                 cases,
                 pattern_switch,
                 ..
             } => {
+                let (selector, pattern_switch) = (*selector, *pattern_switch);
+                let cases = cases.clone();
                 let sw_ty = ctx.trees[tree].ty.unwrap_or(ctx.symtab.object_type);
                 self.switch_expr_types.push(sw_ty);
                 let res = self.lower_switch(ctx, tree, selector, cases, pattern_switch, true);
@@ -6321,6 +6347,9 @@ impl Lower {
                 stats,
                 ..
             } => {
+                let labels = labels.clone();
+                let guard = *guard;
+                let stats = stats.clone();
                 let nl = self.translate_list(ctx, labels);
                 let ng = guard.map(|g| self.translate(ctx, g, Some(ctx.symtab.boolean_type)));
                 let ns = self.translate_list(ctx, stats);
@@ -6344,6 +6373,11 @@ impl Lower {
                 finalizer,
                 finally_can_complete_normally,
             } => {
+                let resources = resources.clone();
+                let body = *body;
+                let catchers = catchers.clone();
+                let finalizer = *finalizer;
+                let finally_can_complete_normally = *finally_can_complete_normally;
                 let pos = ctx.trees[tree].pos;
                 if !resources.is_empty() {
                     let twr_block = self.make_twr_block(ctx, pos, &resources, body, 0);
@@ -6403,6 +6437,7 @@ impl Lower {
                 tree
             }
             TreeKind::Catch { param, body } => {
+                let (param, body) = (*param, *body);
                 let nb = self.translate(ctx, body, None);
                 if let TreeKind::Catch {
                     body: ref mut b, ..
@@ -6414,6 +6449,7 @@ impl Lower {
                 tree
             }
             TreeKind::Synchronized { lock, body } => {
+                let (lock, body) = (*lock, *body);
                 let nl = self.translate(ctx, lock, None);
                 let nb = self.translate(ctx, body, None);
                 if let TreeKind::Synchronized {
@@ -6519,6 +6555,7 @@ impl Lower {
                 falsepart,
                 ..
             } => {
+                let (cond, truepart, falsepart) = (*cond, *truepart, *falsepart);
                 let cty = ctx.trees[tree].ty;
                 let is_lit_cond = matches!(
                     ctx.trees[tree_info::skip_parens(&ctx.trees, cond)].kind,
@@ -6578,6 +6615,7 @@ impl Lower {
                 tree
             }
             TreeKind::Assert { cond, detail } => {
+                let (cond, detail) = (*cond, *detail);
                 let pos = ctx.trees[tree].pos;
                 let nc = self.translate(ctx, cond, Some(ctx.symtab.boolean_type));
                 let const_bool = ctx.trees[nc]
@@ -6660,6 +6698,7 @@ impl Lower {
                 ))
             }
             TreeKind::Exec { expr } => {
+                let expr = *expr;
                 let ne = self.translate(ctx, expr, None);
                 if let TreeKind::Exec { expr: ref mut e } = ctx.trees[tree].kind {
                     *e = ne;
@@ -6667,6 +6706,7 @@ impl Lower {
                 tree
             }
             TreeKind::Return { expr } => {
+                let expr = *expr;
                 let rpt = self.current_return_type;
                 let ne = expr.map(|e| self.translate(ctx, e, rpt));
                 if let TreeKind::Return { expr: ref mut e } = ctx.trees[tree].kind {
@@ -6678,6 +6718,7 @@ impl Lower {
                 value,
                 target: ytarget,
             } => {
+                let (value, ytarget) = (*value, *ytarget);
                 let ypt = self.switch_expr_types.last().copied();
                 let nv = self.translate(ctx, value, ypt);
                 let new_target = ytarget.map(|t| *self.target_remap.get(&t).unwrap_or(&t));
@@ -6694,7 +6735,7 @@ impl Lower {
             TreeKind::Break {
                 target: btarget, ..
             } => {
-                if let Some(t) = btarget
+                if let Some(t) = *btarget
                     && let Some(&remapped) = self.target_remap.get(&t)
                     && let TreeKind::Break {
                         target: ref mut bt, ..
@@ -6707,7 +6748,7 @@ impl Lower {
             TreeKind::Continue {
                 target: ctarget, ..
             } => {
-                if let Some(t) = ctarget
+                if let Some(t) = *ctarget
                     && let Some(&remapped) = self.target_remap.get(&t)
                     && let TreeKind::Continue {
                         target: ref mut ct, ..
@@ -6718,6 +6759,7 @@ impl Lower {
                 tree
             }
             TreeKind::Throw { expr } => {
+                let expr = *expr;
                 let ne = self.translate(ctx, expr, None);
                 if let TreeKind::Throw { expr: ref mut e } = ctx.trees[tree].kind {
                     *e = ne;
@@ -6730,9 +6772,11 @@ impl Lower {
                 varargs_element,
                 ..
             } => {
+                let (meth, varargs_element) = (*meth, *varargs_element);
                 if self.is_chainable_postfix(ctx, tree) && self.is_chainable_postfix(ctx, meth) {
                     return self.translate_postfix_chain(ctx, tree, target);
                 }
+                let args = args.clone();
                 let pos = ctx.trees[tree].pos;
                 // Check for qualified `Outer.super.m(...)` or cross-package `protected` `m(...)`
                 // -> `acc_owner.access$NNN([base], args...)`.
@@ -6740,8 +6784,7 @@ impl Lower {
                 if let Some(msym) = tree_info::symbol(&ctx.trees, meth) {
                     let em = types::erasure(ctx, ctx.syms[msym].ty);
                     let ptypes = types::param_types(ctx, em);
-                    let mut packed =
-                        self.pack_varargs(ctx, pos, args.clone(), &ptypes, varargs_element);
+                    let mut packed = self.pack_varargs(ctx, pos, args, &ptypes, varargs_element);
 
                     // Qualified `encl.super(...)` constructor call (`Lower.visitApply` line 3185):
                     // prepend `NullChk(translate(encl))` to `args` and replace `meth` with `Ident(super)`.
@@ -6899,6 +6942,9 @@ impl Lower {
                 varargs_element,
                 ..
             } => {
+                let (encl, def, constructor, varargs_element) =
+                    (*encl, *def, *constructor, *varargs_element);
+                let args = args.clone();
                 let pos = ctx.trees[tree].pos;
                 let mut target_cls: Option<SymId> = constructor.and_then(|c| ctx.syms[c].owner);
                 let mut resolved_ctor = constructor;
@@ -7151,6 +7197,8 @@ impl Lower {
                 tree
             }
             TreeKind::NewArray { dims, elems, .. } => {
+                let dims = dims.clone();
+                let elems = elems.clone();
                 let nd: Vec<TreeId> = dims
                     .into_iter()
                     .map(|d| self.translate(ctx, d, Some(ctx.symtab.int_type)))
@@ -7173,6 +7221,7 @@ impl Lower {
                 tree
             }
             TreeKind::Assign { lhs, rhs } => {
+                let (lhs, rhs) = (*lhs, *rhs);
                 let pos = ctx.trees[tree].pos;
                 if let Some((acc_owner, target_sym, ref_super, base)) =
                     self.check_member_access(ctx, lhs, 2)
@@ -7211,6 +7260,7 @@ impl Lower {
                 rhs,
                 operator,
             } => {
+                let (op, lhs, rhs, operator) = (*op, *lhs, *rhs, *operator);
                 let pos = ctx.trees[tree].pos;
                 let l_ty = ctx.trees[lhs]
                     .ty
@@ -7267,6 +7317,7 @@ impl Lower {
                 }
             }
             TreeKind::Unary { op, arg, operator } => {
+                let (op, arg, operator) = (*op, *arg, *operator);
                 let pos = ctx.trees[tree].pos;
                 if matches!(
                     op,
@@ -7415,6 +7466,7 @@ impl Lower {
                 nl
             }
             TreeKind::TypeCast { clazz, expr } => {
+                let (clazz, expr) = (*clazz, *expr);
                 let cast_ty = ctx.trees[tree].ty;
                 let ne = self.translate(ctx, expr, cast_ty);
                 if let TreeKind::TypeCast {
@@ -7428,6 +7480,7 @@ impl Lower {
                 tree
             }
             TreeKind::InstanceOf { expr, .. } => {
+                let expr = *expr;
                 let ne = self.translate(ctx, expr, None);
                 if let TreeKind::InstanceOf {
                     expr: ref mut e, ..
@@ -7438,6 +7491,7 @@ impl Lower {
                 tree
             }
             TreeKind::Indexed { indexed, index } => {
+                let (indexed, index) = (*indexed, *index);
                 if self.is_chainable_postfix(ctx, indexed) {
                     return self.translate_postfix_chain(ctx, tree, target);
                 }
@@ -7458,6 +7512,7 @@ impl Lower {
                 name,
                 sym,
             } => {
+                let (selected, name, sym) = (*selected, *name, *sym);
                 if self.is_chainable_postfix(ctx, tree) && self.is_chainable_postfix(ctx, selected)
                 {
                     return self.translate_postfix_chain(ctx, tree, target);
@@ -7542,6 +7597,7 @@ impl Lower {
                 tree
             }
             TreeKind::Ident { sym: Some(s), .. } => {
+                let s = *s;
                 let pos = ctx.trees[tree].pos;
                 // Inside a constructor, captured outer locals resolve directly to the synthetic
                 // `val$x` parameter (`Lower.proxies`).
@@ -7662,6 +7718,7 @@ impl Lower {
                 tree
             }
             TreeKind::Parens { expr } => {
+                let expr = *expr;
                 let ne = self.translate(ctx, expr, target);
                 if let TreeKind::Parens { expr: ref mut e } = ctx.trees[tree].kind {
                     *e = ne;
@@ -7670,6 +7727,8 @@ impl Lower {
                 return tree;
             }
             TreeKind::LetExpr { defs, expr } => {
+                let defs = defs.clone();
+                let expr = *expr;
                 let nd = self.translate_list(ctx, defs);
                 let ne = self.translate(ctx, expr, target);
                 if let TreeKind::LetExpr {
@@ -7772,8 +7831,9 @@ impl Lower {
 
         let mut acc = self.translate(ctx, base, None);
         for step in steps.into_iter().rev() {
-            match ctx.trees[step].kind.clone() {
+            match &ctx.trees[step].kind {
                 TreeKind::Indexed { index, .. } => {
+                    let index = *index;
                     let ni = self.translate(ctx, index, Some(ctx.symtab.int_type));
                     if let TreeKind::Indexed {
                         indexed: ref mut a,
@@ -7800,6 +7860,8 @@ impl Lower {
                     varargs_element,
                     ..
                 } => {
+                    let args = args.clone();
+                    let varargs_element = *varargs_element;
                     let pos = ctx.trees[step].pos;
                     let ptypes = tree_info::symbol(&ctx.trees, acc)
                         .map(|s| {

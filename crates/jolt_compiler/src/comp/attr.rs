@@ -1276,13 +1276,14 @@ fn attrib_type_inner(
     inside_type_apply: bool,
 ) -> TypeId {
     let pos = ctx.trees[tree].pos;
-    let ty = match ctx.trees[tree].kind.clone() {
+    let ty = match &ctx.trees[tree].kind {
         TreeKind::TypeIdent { typetag } => ctx
             .symtab
-            .primitive_type(typetag)
+            .primitive_type(*typetag)
             .unwrap_or(ctx.symtab.err_type),
 
         TreeKind::Ident { name, .. } => {
+            let name = *name;
             let sym = resolve::resolve_ident(ctx, pos, env, name, KindSelector::TYP);
             if let TreeKind::Ident { sym: ref mut s, .. } = ctx.trees[tree].kind {
                 *s = Some(sym);
@@ -1297,6 +1298,7 @@ fn attrib_type_inner(
         }
 
         TreeKind::Select { selected, name, .. } => {
+            let (selected, name) = (*selected, *name);
             // Selected can be a package (`java.util`) or a type (`Map` or `Outer<T>`)
             let sel_ty = attrib_type_or_package(ctx, selected, env);
             let sym = if ctx.types[sel_ty].tag == TypeTag::Package {
@@ -1366,6 +1368,8 @@ fn attrib_type_inner(
         }
 
         TreeKind::TypeApply { clazz, arguments } => {
+            let clazz = *clazz;
+            let arguments = arguments.clone();
             let base = attrib_type_inner(ctx, clazz, env, true);
             if ctx.types[base].tag == TypeTag::Error {
                 ctx.symtab.err_type
@@ -1410,11 +1414,13 @@ fn attrib_type_inner(
         }
 
         TreeKind::TypeArray { elemtype } => {
+            let elemtype = *elemtype;
             let elem = attrib_type(ctx, elemtype, env);
             types::make_array_type(ctx, elem)
         }
 
         TreeKind::Wildcard { kind, inner } => {
+            let (kind, inner) = (*kind, *inner);
             let bound_ty = match (kind, inner) {
                 (BoundKind::Unbound, _) => ctx.symtab.object_type,
                 (_, Some(inner_tree)) => attrib_type(ctx, inner_tree, env),
@@ -1425,6 +1431,7 @@ fn attrib_type_inner(
         }
 
         TreeKind::TypeUnion { alternatives } => {
+            let alternatives = alternatives.clone();
             let mut alts = Vec::with_capacity(alternatives.len());
             for alt in alternatives {
                 let ctype = attrib_type(ctx, alt, env);
@@ -1478,6 +1485,7 @@ fn attrib_type_inner(
         }
 
         TreeKind::TypeIntersection { bounds } => {
+            let bounds = bounds.clone();
             let mut btypes = Vec::with_capacity(bounds.len());
             let mut seen_syms = Vec::new();
             for (i, b) in bounds.iter().copied().enumerate() {
@@ -1515,7 +1523,10 @@ fn attrib_type_inner(
 
         TreeKind::AnnotatedType {
             underlying_type, ..
-        } => attrib_type_inner(ctx, underlying_type, env, inside_type_apply),
+        } => {
+            let underlying_type = *underlying_type;
+            attrib_type_inner(ctx, underlying_type, env, inside_type_apply)
+        }
 
         TreeKind::Erroneous { .. } => ctx.symtab.err_type,
 
@@ -1637,8 +1648,9 @@ fn maybe_raw_class_type(
 /// Attribute a qualifier in a type `Select` (`a.b.C`), allowing intermediate package names.
 fn attrib_type_or_package(ctx: &mut CompilerContext<'_>, tree: TreeId, env: EnvId) -> TypeId {
     let pos = ctx.trees[tree].pos;
-    let ty = match ctx.trees[tree].kind.clone() {
+    let ty = match &ctx.trees[tree].kind {
         TreeKind::Ident { name, .. } => {
+            let name = *name;
             let sym = resolve::resolve_ident(ctx, pos, env, name, KindSelector::TYP_PCK);
             if let TreeKind::Ident { sym: ref mut s, .. } = ctx.trees[tree].kind {
                 *s = Some(sym);
@@ -1654,6 +1666,7 @@ fn attrib_type_or_package(ctx: &mut CompilerContext<'_>, tree: TreeId, env: EnvI
             }
         }
         TreeKind::Select { selected, name, .. } => {
+            let (selected, name) = (*selected, *name);
             let sel_ty = attrib_type_or_package(ctx, selected, env);
             let sym = if ctx.types[sel_ty].tag == TypeTag::Package {
                 if let Some(pck) = ctx.types[sel_ty].tsym {
@@ -1720,10 +1733,11 @@ fn attrib_stat_inner(
     state: &mut AttrState,
 ) -> TypeId {
     let pos = ctx.trees[tree].pos;
-    match ctx.trees[tree].kind.clone() {
+    match &ctx.trees[tree].kind {
         TreeKind::Skip => {}
 
         TreeKind::Block { stats, .. } => {
+            let stats = stats.clone();
             let mut info = ctx.envs[env].info.clone();
             info.scope = ctx.scopes.dup(info.scope);
             let benv = ctx.envs.dup(env, tree, info);
@@ -1738,6 +1752,7 @@ fn attrib_stat_inner(
             sym,
             ..
         } => {
+            let (mods, name, vartype, init, sym) = (*mods, *name, *vartype, *init, *sym);
             attrib_local_var_decl(ctx, tree, env, mods, name, vartype, init, sym, state);
         }
 
@@ -1774,6 +1789,7 @@ fn attrib_stat_inner(
         }
 
         TreeKind::WhileLoop { cond, body } => {
+            let (cond, body) = (*cond, *body);
             let bool_t = ctx.symtab.boolean_type;
             let cond_ty = attrib_expr_inner(ctx, cond, env, bool_t, state);
             check_assignable(ctx, ctx.trees[cond].pos, cond_ty, bool_t, env);
@@ -1790,6 +1806,7 @@ fn attrib_stat_inner(
         }
 
         TreeKind::DoWhileLoop { body, cond } => {
+            let (body, cond) = (*body, *cond);
             state.push_loop(tree, None);
             let body_env = enter_bindings_env(ctx, env, body, &[]);
             attrib_stat_inner(ctx, body, body_env, state);
@@ -1810,6 +1827,10 @@ fn attrib_stat_inner(
             step,
             body,
         } => {
+            let init = init.clone();
+            let cond = *cond;
+            let step = step.clone();
+            let body = *body;
             let mut info = ctx.envs[env].info.clone();
             info.scope = ctx.scopes.dup(info.scope);
             let fenv = ctx.envs.dup(env, tree, info);
@@ -1837,6 +1858,7 @@ fn attrib_stat_inner(
         }
 
         TreeKind::EnhancedForLoop { var, expr, body } => {
+            let (var, expr, body) = (*var, *expr, *body);
             let expr_ty = attrib_expr_inner(ctx, expr, env, ctx.symtab.no_type, state);
             let elem_ty = enhanced_for_elem_type(ctx, ctx.trees[expr].pos, expr_ty);
 
@@ -1851,7 +1873,7 @@ fn attrib_stat_inner(
                 vartype,
                 sym,
                 ..
-            } = ctx.trees[var].kind.clone()
+            } = ctx.trees[var].kind
             {
                 let vty = if let Some(vt) = vartype {
                     let explicit_ty = attrib_type(ctx, vt, fenv);
@@ -1876,6 +1898,7 @@ fn attrib_stat_inner(
         }
 
         TreeKind::LabeledStatement { label, body } => {
+            let (label, body) = (*label, *body);
             // JLS §14.7 / `Attr.visitLabelled`: reject duplicate label in an enclosing statement.
             if state.targets.iter().any(|t| t.label == Some(label)) {
                 let lname = ctx.names.as_str(label).to_owned();
@@ -1919,6 +1942,8 @@ fn attrib_stat_inner(
         TreeKind::Switch {
             selector, cases, ..
         } => {
+            let selector = *selector;
+            let cases = cases.clone();
             let sel_ty = attrib_expr_inner(ctx, selector, env, ctx.symtab.no_type, state);
             state.push_switch(tree, None);
             let (pattern_switch, has_total) = attrib_switch_cases(ctx, &cases, sel_ty, env, state);
@@ -1935,6 +1960,7 @@ fn attrib_stat_inner(
         }
 
         TreeKind::Synchronized { lock, body } => {
+            let (lock, body) = (*lock, *body);
             let lock_ty = attrib_expr_inner(ctx, lock, env, ctx.symtab.object_type, state);
             if !types::is_reference(ctx, lock_ty) && ctx.types[lock_ty].tag != TypeTag::Error {
                 ctx.log.error(
@@ -1954,6 +1980,10 @@ fn attrib_stat_inner(
             finalizer,
             ..
         } => {
+            let resources = resources.clone();
+            let body = *body;
+            let catchers = catchers.clone();
+            let finalizer = *finalizer;
             let mut info = ctx.envs[env].info.clone();
             info.scope = ctx.scopes.dup(info.scope);
             let tenv = ctx.envs.dup(env, tree, info);
@@ -1999,8 +2029,9 @@ fn attrib_stat_inner(
                                 }
                             };
                         if types::is_union(ctx, pty) {
-                            if let TypeKind::Class(c) = ctx.types[pty].kind.clone() {
-                                for alt in c.alternatives {
+                            if let TypeKind::Class(c) = &ctx.types[pty].kind {
+                                let alts = c.alternatives.clone();
+                                for alt in alts {
                                     check_catch_ty(ctx, alt, ctx.trees[param].pos);
                                 }
                             }
@@ -2018,6 +2049,7 @@ fn attrib_stat_inner(
         }
 
         TreeKind::Return { expr } => {
+            let expr = *expr;
             let expected = state
                 .lambda_returns
                 .last()
@@ -2089,6 +2121,7 @@ fn attrib_stat_inner(
         }
 
         TreeKind::Yield { value, .. } => {
+            let value = *value;
             let (target_tree, pt) = match state.switch_exprs.last() {
                 Some(f) => (Some(f.tree), f.pt.unwrap_or(ctx.symtab.no_type)),
                 None => (None, ctx.symtab.no_type),
@@ -2133,6 +2166,7 @@ fn attrib_stat_inner(
         }
 
         TreeKind::Break { label, .. } => {
+            let label = *label;
             let found = state.find_break_target(label);
             if found.is_none() {
                 ctx.log.error(
@@ -2148,6 +2182,7 @@ fn attrib_stat_inner(
         }
 
         TreeKind::Continue { label, .. } => {
+            let label = *label;
             let found = state.find_continue_target(label);
             if found.is_none() {
                 ctx.log.error(
@@ -2163,6 +2198,7 @@ fn attrib_stat_inner(
         }
 
         TreeKind::Throw { expr } => {
+            let expr = *expr;
             // JLS §14.18: `throw` is neither an assignment nor an invocation context, so `expr`
             // is attributed as a standalone expression (`pt = no_type`) before checking `Throwable`.
             let throwable = ctx.symtab.throwable_type;
@@ -2171,6 +2207,7 @@ fn attrib_stat_inner(
         }
 
         TreeKind::Assert { cond, detail } => {
+            let (cond, detail) = (*cond, *detail);
             let bool_t = ctx.symtab.boolean_type;
             let cty = attrib_expr_inner(ctx, cond, env, bool_t, state);
             check_assignable(ctx, ctx.trees[cond].pos, cty, bool_t, env);
@@ -2188,6 +2225,7 @@ fn attrib_stat_inner(
         }
 
         TreeKind::Exec { expr } => {
+            let expr = *expr;
             attrib_expr_inner(ctx, expr, env, ctx.symtab.no_type, state);
         }
 
@@ -3708,9 +3746,13 @@ fn attrib_qualifier_expr(
     kind: KindSelector,
     state: &mut AttrState,
 ) -> TypeId {
-    let ty = match ctx.trees[tree].kind.clone() {
-        TreeKind::Ident { name, .. } => attrib_ident(ctx, tree, env, name, kind, state),
+    let ty = match &ctx.trees[tree].kind {
+        TreeKind::Ident { name, .. } => {
+            let name = *name;
+            attrib_ident(ctx, tree, env, name, kind, state)
+        }
         TreeKind::Select { selected, name, .. } => {
+            let (selected, name) = (*selected, *name);
             attrib_select(ctx, tree, env, selected, name, true, state)
         }
         _ => return attrib_expr_inner(ctx, tree, env, ctx.symtab.no_type, state),
@@ -4206,8 +4248,9 @@ fn attrib_apply(
     //    (b) `encl.super(...)` qualified superclass constructor invocation
     //    (c) `recv.m(...)` qualified method call
     //    (d) `m(...)` unqualified method call
-    match ctx.trees[meth].kind.clone() {
-        TreeKind::Ident { name, .. } if name == ctx.names._this || name == ctx.names._super => {
+    match &ctx.trees[meth].kind {
+        TreeKind::Ident { name, .. } if *name == ctx.names._this || *name == ctx.names._super => {
+            let name = *name;
             let Some(csym) = resolve::encl_class_sym(ctx, env) else {
                 return ctx.symtab.err_type;
             };
@@ -4264,7 +4307,8 @@ fn attrib_apply(
             ctx.symtab.void_type
         }
 
-        TreeKind::Select { selected, name, .. } if name == ctx.names._super => {
+        TreeKind::Select { selected, name, .. } if *name == ctx.names._super => {
+            let selected = *selected;
             // Qualified superclass constructor invocation `encl.super(...)`
             let encl_ty = attrib_expr_inner(ctx, selected, env, ctx.symtab.no_type, state);
             let Some(csym) = resolve::encl_class_sym(ctx, env) else {
@@ -4315,6 +4359,7 @@ fn attrib_apply(
         }
 
         TreeKind::Select { selected, name, .. } => {
+            let (selected, name) = (*selected, *name);
             let sel_ty =
                 attrib_qualifier_expr(ctx, selected, env, KindSelector::VAL_TYP_PCK, state);
             if ctx.types[sel_ty].tag == TypeTag::Error {
@@ -4387,6 +4432,7 @@ fn attrib_apply(
         }
 
         TreeKind::Ident { name, .. } => {
+            let name = *name;
             let call_env = ctx.envs.dup(env, tree, ctx.envs[env].info.clone());
             let meth_pos = ctx.trees[meth].pos;
             let res = resolve::resolve_unqualified_method(
@@ -5842,8 +5888,10 @@ fn check_accessible_type_rec(
         }
         return true;
     }
-    match ctx.types[ty].kind.clone() {
+    match &ctx.types[ty].kind {
         TypeKind::Class(c) => {
+            let outer_field = c.outer_field;
+            let typarams = c.typarams_field.clone();
             if let Some(tsym) = ctx.types[ty].tsym
                 && (ctx.syms[tsym].flags & flags::COMPOUND) == 0
                 && !resolve::is_accessible(ctx, env, ctx.symtab.no_type, tsym)
@@ -5851,13 +5899,13 @@ fn check_accessible_type_rec(
                 resolve::report_inaccessible_type(ctx, pos, tsym);
                 return false;
             }
-            if c.outer_field != ctx.symtab.no_type
-                && ctx.types[c.outer_field].tag == TypeTag::Class
-                && !check_accessible_type_rec(ctx, pos, env, c.outer_field, depth + 1)
+            if outer_field != ctx.symtab.no_type
+                && ctx.types[outer_field].tag == TypeTag::Class
+                && !check_accessible_type_rec(ctx, pos, env, outer_field, depth + 1)
             {
                 return false;
             }
-            for ta in c.typarams_field {
+            for ta in typarams {
                 if !check_accessible_type_rec(ctx, pos, env, ta, depth + 1) {
                     return false;
                 }
@@ -5865,9 +5913,11 @@ fn check_accessible_type_rec(
             true
         }
         TypeKind::Array { elemtype } => {
+            let elemtype = *elemtype;
             check_accessible_type_rec(ctx, pos, env, elemtype, depth + 1)
         }
         TypeKind::Wildcard { ty: wty, .. } => {
+            let wty = *wty;
             check_accessible_type_rec(ctx, pos, env, wty, depth + 1)
         }
         _ => true,
@@ -6751,8 +6801,10 @@ fn check_id_warnings(ctx: &mut CompilerContext<'_>, pos: Pos, env: EnvId, sym: S
 /// matching javac so errors on later classes do not suppress earlier classes in `BY_TODO` mode.
 fn validate_type_tree(ctx: &mut CompilerContext<'_>, tree: TreeId) {
     let pos = ctx.trees[tree].pos;
-    match ctx.trees[tree].kind.clone() {
+    match &ctx.trees[tree].kind {
         TreeKind::TypeApply { clazz, arguments } => {
+            let clazz = *clazz;
+            let arguments = arguments.clone();
             for a in arguments {
                 validate_type_tree(ctx, a);
             }
@@ -6787,6 +6839,7 @@ fn validate_type_tree(ctx: &mut CompilerContext<'_>, tree: TreeId) {
             }
         }
         TreeKind::Select { selected, .. } => {
+            let selected = *selected;
             if let Some(ty) = ctx.trees[tree].ty
                 && ctx.types[ty].tag == TypeTag::Class
             {
@@ -6811,17 +6864,28 @@ fn validate_type_tree(ctx: &mut CompilerContext<'_>, tree: TreeId) {
                 }
             }
         }
-        TreeKind::TypeArray { elemtype } => validate_type_tree(ctx, elemtype),
-        TreeKind::Wildcard { inner: Some(i), .. } => validate_type_tree(ctx, i),
+        TreeKind::TypeArray { elemtype } => {
+            let elemtype = *elemtype;
+            validate_type_tree(ctx, elemtype);
+        }
+        TreeKind::Wildcard { inner: Some(i), .. } => {
+            let i = *i;
+            validate_type_tree(ctx, i);
+        }
         TreeKind::AnnotatedType {
             underlying_type, ..
-        } => validate_type_tree(ctx, underlying_type),
+        } => {
+            let underlying_type = *underlying_type;
+            validate_type_tree(ctx, underlying_type);
+        }
         TreeKind::TypeIntersection { bounds } => {
+            let bounds = bounds.clone();
             for b in bounds {
                 validate_type_tree(ctx, b);
             }
         }
         TreeKind::TypeUnion { alternatives } => {
+            let alternatives = alternatives.clone();
             for a in alternatives {
                 validate_type_tree(ctx, a);
             }
@@ -6868,8 +6932,9 @@ fn check_body_type_tree_inner(ctx: &mut CompilerContext<'_>, tree: TreeId, env: 
         return;
     }
     let pos = ctx.trees[tree].pos;
-    match ctx.trees[tree].kind.clone() {
+    match &ctx.trees[tree].kind {
         TreeKind::Ident { sym: Some(s), .. } => {
+            let s = *s;
             if ctx.syms[s].kind == Kind::Typ {
                 check_id_warnings(ctx, pos, env, s);
             }
@@ -6887,12 +6952,14 @@ fn check_body_type_tree_inner(ctx: &mut CompilerContext<'_>, tree: TreeId, env: 
             sym: Some(s),
             ..
         } => {
+            let (selected, s) = (*selected, *s);
             check_body_type_tree_inner(ctx, selected, env);
             if ctx.syms[s].kind == Kind::Typ {
                 check_id_warnings(ctx, pos, env, s);
             }
         }
         TreeKind::Select { selected, .. } => {
+            let selected = *selected;
             check_body_type_tree_inner(ctx, selected, env);
             if let Some(ty) = ctx.trees[tree].ty
                 && let Some(tsym) = ctx.types[ty].tsym
@@ -6902,27 +6969,41 @@ fn check_body_type_tree_inner(ctx: &mut CompilerContext<'_>, tree: TreeId, env: 
             }
         }
         TreeKind::TypeApply { clazz, arguments } => {
+            let clazz = *clazz;
+            let arguments = arguments.clone();
             check_body_type_tree_inner(ctx, clazz, env);
             for a in arguments {
                 check_body_type_tree_inner(ctx, a, env);
             }
         }
-        TreeKind::TypeArray { elemtype } => check_body_type_tree_inner(ctx, elemtype, env),
-        TreeKind::Wildcard { inner: Some(i), .. } => check_body_type_tree_inner(ctx, i, env),
+        TreeKind::TypeArray { elemtype } => {
+            let elemtype = *elemtype;
+            check_body_type_tree_inner(ctx, elemtype, env);
+        }
+        TreeKind::Wildcard { inner: Some(i), .. } => {
+            let i = *i;
+            check_body_type_tree_inner(ctx, i, env);
+        }
         TreeKind::TypeUnion { alternatives } => {
+            let alternatives = alternatives.clone();
             for a in alternatives {
                 check_body_type_tree_inner(ctx, a, env);
             }
         }
         TreeKind::TypeIntersection { bounds } => {
+            let bounds = bounds.clone();
             for b in bounds {
                 check_body_type_tree_inner(ctx, b, env);
             }
         }
         TreeKind::AnnotatedType {
             underlying_type, ..
-        } => check_body_type_tree_inner(ctx, underlying_type, env),
+        } => {
+            let underlying_type = *underlying_type;
+            check_body_type_tree_inner(ctx, underlying_type, env);
+        }
         TreeKind::BindingPattern { var } => {
+            let var = *var;
             if let TreeKind::VarDecl {
                 vartype: Some(vt), ..
             } = ctx.trees[var].kind
@@ -6935,6 +7016,8 @@ fn check_body_type_tree_inner(ctx: &mut CompilerContext<'_>, tree: TreeId, env: 
             nested,
             ..
         } => {
+            let deconstructor = *deconstructor;
+            let nested = nested.clone();
             check_body_type_tree(ctx, deconstructor, env);
             for n in nested {
                 check_body_type_tree(ctx, n, env);
@@ -7023,21 +7106,21 @@ fn check_call_warnings(
     }
 }
 
-fn type_contains_raw(ctx: &mut CompilerContext<'_>, ty: TypeId) -> bool {
-    match ctx.types[ty].kind.clone() {
+fn type_contains_raw(ctx: &CompilerContext<'_>, ty: TypeId) -> bool {
+    match &ctx.types[ty].kind {
         TypeKind::Class(c) => {
             types::is_raw(ctx, ty)
                 || c.typarams_field.iter().any(|&a| type_contains_raw(ctx, a))
                 || (ctx.types[c.outer_field].tag == TypeTag::Class
                     && type_contains_raw(ctx, c.outer_field))
         }
-        TypeKind::Array { elemtype } => type_contains_raw(ctx, elemtype),
-        TypeKind::Wildcard { ty: inner, .. } => type_contains_raw(ctx, inner),
+        TypeKind::Array { elemtype } => type_contains_raw(ctx, *elemtype),
+        TypeKind::Wildcard { ty: inner, .. } => type_contains_raw(ctx, *inner),
         TypeKind::Method(mt) => {
             mt.argtypes.iter().any(|&a| type_contains_raw(ctx, a))
                 || type_contains_raw(ctx, mt.restype)
         }
-        TypeKind::ForAll { qtype, .. } => type_contains_raw(ctx, qtype),
+        TypeKind::ForAll { qtype, .. } => type_contains_raw(ctx, *qtype),
         _ => false,
     }
 }

@@ -11,7 +11,7 @@
 //! Rust port of `OpenJDK` javac 25.0.3 `jvm/ClassReader.java`, `jvm/PoolReader.java`,
 //! and `code/ClassFinder.java`.
 
-use std::collections::HashSet;
+use hashbrown::HashSet;
 
 use jolt_classpath::RawClass;
 
@@ -228,11 +228,11 @@ fn complete_package(ctx: &mut CompilerContext<'_>, pkg_sym: SymId) {
         mark_package_exists(ctx, pkg_sym);
     }
 
-    for stem in listed {
+    for stem in listed.iter() {
         if stem.is_empty() || stem == "module-info" {
             continue;
         }
-        let simple = ctx.names.from_str(&stem);
+        let simple = ctx.names.from_str(stem);
         let flatname = if fullname == ctx.names.empty {
             simple
         } else {

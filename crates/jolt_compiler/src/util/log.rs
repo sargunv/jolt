@@ -10,8 +10,9 @@
  */
 // Rust port of OpenJDK javac 25.0.3 util/Log.java and util/MandatoryWarningHandler.java.
 
-use std::collections::HashSet;
 use std::path::PathBuf;
+
+use hashbrown::HashSet;
 
 use crate::util::{Diagnostic, DiagnosticKind, Diagnostics, LineMap, Pos};
 

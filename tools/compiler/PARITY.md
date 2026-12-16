@@ -13,16 +13,16 @@ logical CPUs) against the pinned Zulu 25.0.3+9 JDK. No reference changed between
 repeats, and there were no extra output paths or harness failures in the parity
 runs.
 
-| Selection                      | Exact cases | Javac classes | Identical | Changed | Missing |
-| ------------------------------ | ----------: | ------------: | --------: | ------: | ------: |
-| Default parity (`parity`)      |     630/630 |           744 |       744 |       0 |       0 |
-| Extended parity (`extended`)   |     614/615 |           683 |       682 |       1 |       0 |
-| Core (`core`)                  |       20/20 |            62 |        62 |       0 |       0 |
-| All library builds (`library`) |       46/46 |         8,638 |     8,638 |       0 |       0 |
-| SLF4J API 2.0.17, 47 sources   |         1/1 |            53 |        53 |       0 |       0 |
-| Guava 33.4.8-jre, 615 sources  |         1/1 |         1,914 |     1,914 |       0 |       0 |
-| Spring combined, 1,325 sources |         1/1 |         1,758 |     1,758 |       0 |       0 |
-| Library clients (`clients`)    |       33/33 |            62 |        62 |       0 |       0 |
+| Selection                             | Exact cases | Javac classes | Identical | Changed | Missing |
+| ------------------------------------- | ----------: | ------------: | --------: | ------: | ------: |
+| Default parity (`parity --count 512`) |     630/630 |         1,077 |     1,077 |       0 |       0 |
+| Extended parity (`extended`)          |     614/615 |           683 |       682 |       1 |       0 |
+| Core (`core`)                         |       20/20 |            62 |        62 |       0 |       0 |
+| All library builds (`library`)        |       46/46 |         8,638 |     8,638 |       0 |       0 |
+| SLF4J API 2.0.17, 47 sources          |         1/1 |            53 |        53 |       0 |       0 |
+| Guava 33.4.8-jre, 615 sources         |         1/1 |         1,914 |     1,914 |       0 |       0 |
+| Spring combined, 1,325 sources        |         1/1 |         1,758 |     1,758 |       0 |       0 |
+| Library clients (`clients`)           |       33/33 |            62 |        62 |       0 |       0 |
 
 The library suite includes six Spring modules individually and together in
 `spring-combined`. Counting only the 45 individual builds gives 6,880 identical
@@ -42,22 +42,14 @@ that fails `java -Xverify:all`. See
 
 ## Independent verification suites
 
-| Suite                                                               | Result                                                                |
-| ------------------------------------------------------------------- | --------------------------------------------------------------------- |
-| OpenJDK runtime (`langtools_runtime`)                               | 151/151 pass (`-Xverify:all`, default assertions and `-ea`)           |
-| Platform visibility (`platform_scope`)                              | 1,951/1,951 match (992 accepted, 959 rejected)                        |
-| Module path (`module_path`)                                         | Pass across all four compiler pairings and 11 negative cases          |
-| Module libraries (`module_libraries`)                               | Pass across all four pairings (Gson, Jackson, SLF4J clients)          |
-| Enum evolution (`enum_switch`)                                      | Exact client/helper bytes + all four runtime enum versions            |
-| Local semantic oracle (`oracle --suite local`, seed 2501, count 64) | 1,407/1,656 pass (648 accepted, 759 rejected; 249 remaining failures) |
-
-The remaining 249 failures in `oracle --suite local` break down as: 174 false
-acceptances (mostly `conformance-*`, `flow-*`, `infer-*`, `inner-*`), 44 false
-rejections, 13 verification/execution failures, 12 API/stdout mismatches, 3
-output-after-error cases (`adversarial-final-parent`,
-`adversarial-class-as-interface`, `adversarial-interface-as-class`), 2 compiler
-failures (`conformance-enum-missing`, `conformance-enum-body-abstract`), and 1
-wrong diagnostic location (`annotation-literal`).
+| Suite                                                               | Result                                                       |
+| ------------------------------------------------------------------- | ------------------------------------------------------------ |
+| Local semantic oracle (`oracle --suite local`, seed 2501, count 64) | 1,656/1,656 pass (717 accepted, 939 rejected, 0 mismatches)  |
+| OpenJDK runtime (`langtools_runtime`)                               | 151/151 pass (`-Xverify:all`, default assertions and `-ea`)  |
+| Platform visibility (`platform_scope`)                              | 1,951/1,951 match (992 accepted, 959 rejected)               |
+| Module path (`module_path`)                                         | Pass across all four compiler pairings and 11 negative cases |
+| Module libraries (`module_libraries`)                               | Pass across all four pairings (Gson, Jackson, SLF4J clients) |
+| Enum evolution (`enum_switch`)                                      | Exact client/helper bytes + all four runtime enum versions   |
 
 ## Clean build timings
 
@@ -70,14 +62,12 @@ the timed interval.
 
 | Input                       | javac CLI | Jolt CLI | javac warm | Jolt warm | Identical classes |
 | --------------------------- | --------: | -------: | ---------: | --------: | ----------------: |
-| `--library slf4j`           |   387.149 |   37.373 |     58.739 |    31.778 |             53/53 |
-| `--library spring-combined` |  2173.923 | 1317.967 |    796.377 |  1286.997 |       1,758/1,758 |
-| `--library guava`           |  2396.251 | 2498.542 |    973.263 |  2507.886 |       1,914/1,914 |
+| `--library slf4j`           |   385.708 |   28.321 |     59.424 |    22.606 |             53/53 |
+| `--library guava`           |  2499.389 |  835.317 |   1032.584 |   897.280 |       1,914/1,914 |
+| `--library spring-combined` |  4169.632 |  988.349 |   1037.223 |   753.689 |       1,758/1,758 |
 
 All three benchmarks verify 100% of emitted classes under `java -Xverify:all`
-and match javac byte for byte on every classfile. The single-threaded port
-matches javac's pass structure without parallel compilation or inference
-hot-path tuning yet.
+and match javac byte for byte on every classfile in a single-threaded build.
 
 ## Javac and the Java specification
 

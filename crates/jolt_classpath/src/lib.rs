@@ -41,6 +41,8 @@ pub struct ClassPath {
     modules: Arc<ModulePath>,
     // Keep hot lookups local. Only the first probe per worker takes the lock.
     classes: hashbrown::HashMap<String, Option<Arc<Loaded>>>,
+    raw_classes: hashbrown::HashMap<String, Option<Arc<RawClass>>>,
+    package_classes: hashbrown::HashMap<String, Arc<[String]>>,
 }
 
 struct Loaded {
@@ -54,8 +56,10 @@ struct Loader {
     // Package ownership is fixed before the first class lookup in each view.
     owners: Option<HashMap<String, usize>>,
     platform: platform::Platform,
-    classes: HashMap<String, Option<Arc<Loaded>>>,
-    packages: HashMap<String, bool>,
+    classes: hashbrown::HashMap<String, Option<Arc<Loaded>>>,
+    raw_classes: hashbrown::HashMap<String, Option<Arc<RawClass>>>,
+    packages: hashbrown::HashMap<String, bool>,
+    package_classes: hashbrown::HashMap<String, Arc<[String]>>,
 }
 
 #[derive(Clone)]
@@ -358,10 +362,14 @@ impl ClassPath {
                 owners,
                 platform_count,
                 platform: platform::Platform::default(),
-                classes: HashMap::new(),
-                packages: HashMap::new(),
+                classes: hashbrown::HashMap::new(),
+                raw_classes: hashbrown::HashMap::new(),
+                packages: hashbrown::HashMap::new(),
+                package_classes: hashbrown::HashMap::new(),
             })),
             classes: hashbrown::HashMap::new(),
+            raw_classes: hashbrown::HashMap::new(),
+            package_classes: hashbrown::HashMap::new(),
         }
     }
 
@@ -391,6 +399,8 @@ impl ClassPath {
             loader: Arc::clone(&self.loader),
             modules: Arc::clone(&self.modules),
             classes: hashbrown::HashMap::new(),
+            raw_classes: hashbrown::HashMap::new(),
+            package_classes: hashbrown::HashMap::new(),
         }
     }
 
@@ -515,8 +525,12 @@ impl ClassPath {
     /// # Errors
     ///
     /// Reports invalid names or unreadable class path entries.
-    pub fn read_raw_class(&mut self, name: &str) -> Result<Option<RawClass>> {
-        lock(&self.loader)?.read_raw_class(name)
+    pub fn read_raw_class(&mut self, name: &str) -> Result<Option<Arc<RawClass>>> {
+        let cached = match self.raw_classes.entry_ref(name) {
+            EntryRef::Occupied(entry) => entry.into_mut(),
+            EntryRef::Vacant(entry) => entry.insert(lock(&self.loader)?.read_raw_class(name)?),
+        };
+        Ok(cached.clone())
     }
 
     /// List direct `.class` simple names declared in a slash-separated package.
@@ -524,8 +538,14 @@ impl ClassPath {
     /// # Errors
     ///
     /// Reports invalid package names or unreadable class path entries.
-    pub fn list_package_classes(&mut self, package: &str) -> Result<Vec<String>> {
-        lock(&self.loader)?.list_package_classes(package)
+    pub fn list_package_classes(&mut self, package: &str) -> Result<Arc<[String]>> {
+        let cached = match self.package_classes.entry_ref(package) {
+            EntryRef::Occupied(entry) => entry.into_mut(),
+            EntryRef::Vacant(entry) => {
+                entry.insert(lock(&self.loader)?.list_package_classes(package)?)
+            }
+        };
+        Ok(Arc::clone(cached))
     }
 
     fn loaded(&mut self, name: &str) -> Result<Option<&Loaded>> {
@@ -608,7 +628,10 @@ impl Loader {
         Ok(result)
     }
 
-    fn read_raw_class(&mut self, name: &str) -> Result<Option<RawClass>> {
+    fn read_raw_class(&mut self, name: &str) -> Result<Option<Arc<RawClass>>> {
+        if let Some(cached) = self.raw_classes.get(name) {
+            return Ok(cached.clone());
+        }
         if !valid_name(name) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -637,15 +660,22 @@ impl Loader {
                 },
             }
         };
-        Ok(found.map(|(bytes, module, proprietary)| RawClass {
-            bytes,
-            visible,
-            proprietary,
-            module,
-        }))
+        let result = found.map(|(bytes, module, proprietary)| {
+            Arc::new(RawClass {
+                bytes,
+                visible,
+                proprietary,
+                module,
+            })
+        });
+        self.raw_classes.insert(name.to_owned(), result.clone());
+        Ok(result)
     }
 
-    fn list_package_classes(&mut self, package: &str) -> Result<Vec<String>> {
+    fn list_package_classes(&mut self, package: &str) -> Result<Arc<[String]>> {
+        if let Some(cached) = self.package_classes.get(package) {
+            return Ok(Arc::clone(cached));
+        }
         if !package.is_empty() && !valid_name(package) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -653,7 +683,7 @@ impl Loader {
             ));
         }
         let mut names = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = hashbrown::HashSet::new();
         let locations: &[Location] = if self.owners.is_some() {
             self.locations(package)
         } else {
@@ -671,7 +701,10 @@ impl Loader {
                 }
             }
         }
-        Ok(names)
+        let result: Arc<[String]> = names.into();
+        self.package_classes
+            .insert(package.to_owned(), Arc::clone(&result));
+        Ok(result)
     }
 }
 

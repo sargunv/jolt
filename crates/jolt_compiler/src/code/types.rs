@@ -218,6 +218,32 @@ pub(crate) fn type_args(ctx: &CompilerContext<'_>, ty: TypeId) -> Vec<TypeId> {
     }
 }
 
+/// Return whether `ty` or any of its enclosing types has at least one type parameter
+/// (`!all_params(ctx, ty).is_empty()` without allocating).
+fn has_all_params(ctx: &CompilerContext<'_>, ty: TypeId) -> bool {
+    has_all_params_rec(ctx, ty, 0)
+}
+
+fn has_all_params_rec(ctx: &CompilerContext<'_>, ty: TypeId, depth: usize) -> bool {
+    if depth >= MAX_RECURSION_DEPTH {
+        return false;
+    }
+    match &ctx.types[ty].kind {
+        TypeKind::Class(c) => {
+            if let Some(ref cached) = c.allparams_field {
+                return !cached.is_empty();
+            }
+            !c.typarams_field.is_empty()
+                || (c.outer_field != ctx.symtab.no_type
+                    && c.outer_field != ty
+                    && has_all_params_rec(ctx, c.outer_field, depth + 1))
+        }
+        TypeKind::Array { elemtype } => has_all_params_rec(ctx, *elemtype, depth + 1),
+        TypeKind::ForAll { qtype, .. } => has_all_params_rec(ctx, *qtype, depth + 1),
+        _ => false,
+    }
+}
+
 /// Return all type parameters of `ty` and all its enclosing types, outer-first (`Type.allparams`).
 pub(crate) fn all_params(ctx: &CompilerContext<'_>, ty: TypeId) -> Vec<TypeId> {
     all_params_rec(ctx, ty, 0)
@@ -449,32 +475,55 @@ pub(crate) fn map_undet_to_typevar(
     if depth >= MAX_RECURSION_DEPTH {
         return ty;
     }
-    let kind = ctx.types[ty].kind.clone();
-    match kind {
+    match &ctx.types[ty].kind {
         TypeKind::UndetVar(u) => u.inst.unwrap_or(u.qtype),
         TypeKind::Class(c) => {
             if c.is_intersection || c.is_union {
                 return ty;
             }
-            let outer1 = map_undet_to_typevar(ctx, c.outer_field, depth + 1);
-            let mut changed = outer1 != c.outer_field;
-            let mut params1 = Vec::with_capacity(c.typarams_field.len());
-            for &p in &c.typarams_field {
+            let outer_field = c.outer_field;
+            let param_len = c.typarams_field.len();
+            if outer_field == ctx.symtab.no_type && param_len == 0 {
+                return ty;
+            }
+            let outer1 = map_undet_to_typevar(ctx, outer_field, depth + 1);
+            let mut changed = outer1 != outer_field;
+            let mut params1: Option<Vec<TypeId>> = None;
+            for i in 0..param_len {
+                let p = match &ctx.types[ty].kind {
+                    TypeKind::Class(c) => c.typarams_field[i],
+                    _ => unreachable!(),
+                };
                 let p1 = map_undet_to_typevar(ctx, p, depth + 1);
                 if p1 != p {
                     changed = true;
+                    let vec = params1.get_or_insert_with(|| match &ctx.types[ty].kind {
+                        TypeKind::Class(c) => {
+                            let mut v = Vec::with_capacity(param_len);
+                            v.extend_from_slice(&c.typarams_field[..i]);
+                            v
+                        }
+                        _ => unreachable!(),
+                    });
+                    vec.push(p1);
+                } else if let Some(ref mut vec) = params1 {
+                    vec.push(p1);
                 }
-                params1.push(p1);
             }
             if !changed {
                 ty
             } else if let Some(tsym) = ctx.types[ty].tsym {
-                ctx.types.alloc_class(outer1, params1, tsym)
+                let final_params = params1.unwrap_or_else(|| match &ctx.types[ty].kind {
+                    TypeKind::Class(c) => c.typarams_field.clone(),
+                    _ => unreachable!(),
+                });
+                ctx.types.alloc_class(outer1, final_params, tsym)
             } else {
                 ty
             }
         }
         TypeKind::Array { elemtype } => {
+            let elemtype = *elemtype;
             let e1 = map_undet_to_typevar(ctx, elemtype, depth + 1);
             if e1 == elemtype {
                 ty
@@ -487,6 +536,7 @@ pub(crate) fn map_undet_to_typevar(
             kind: bk,
             bound,
         } => {
+            let (wty, bk, bound) = (*wty, *bk, *bound);
             let w1 = map_undet_to_typevar(ctx, wty, depth + 1);
             if w1 == wty {
                 ty
@@ -560,9 +610,50 @@ fn collect_undet_vars_rec(
 
 /// Return true if `ty` contains any `TypeTag::UndetVar`.
 pub(crate) fn contains_undet_var(ctx: &CompilerContext<'_>, ty: TypeId) -> bool {
-    let mut found = Vec::new();
-    collect_undet_vars(ctx, ty, &mut found);
-    !found.is_empty()
+    contains_undet_var_rec(ctx, ty, 0)
+}
+
+fn contains_undet_var_rec(ctx: &CompilerContext<'_>, ty: TypeId, depth: usize) -> bool {
+    if depth >= MAX_RECURSION_DEPTH {
+        return false;
+    }
+    match &ctx.types[ty].kind {
+        TypeKind::UndetVar(_) => true,
+        TypeKind::Class(c) => {
+            if c.is_intersection {
+                c.supertype_field
+                    .is_some_and(|st| contains_undet_var_rec(ctx, st, depth + 1))
+                    || c.interfaces_field.as_ref().is_some_and(|intfs| {
+                        intfs
+                            .iter()
+                            .any(|&i| contains_undet_var_rec(ctx, i, depth + 1))
+                    })
+            } else if c.is_union {
+                c.alternatives
+                    .iter()
+                    .any(|&alt| contains_undet_var_rec(ctx, alt, depth + 1))
+            } else {
+                (c.outer_field != ctx.symtab.no_type
+                    && contains_undet_var_rec(ctx, c.outer_field, depth + 1))
+                    || c.typarams_field
+                        .iter()
+                        .any(|&p| contains_undet_var_rec(ctx, p, depth + 1))
+            }
+        }
+        TypeKind::Array { elemtype } => contains_undet_var_rec(ctx, *elemtype, depth + 1),
+        TypeKind::Wildcard { ty: wty, .. } => contains_undet_var_rec(ctx, *wty, depth + 1),
+        TypeKind::Method(m) => {
+            m.argtypes
+                .iter()
+                .any(|&a| contains_undet_var_rec(ctx, a, depth + 1))
+                || contains_undet_var_rec(ctx, m.restype, depth + 1)
+                || m.thrown
+                    .iter()
+                    .any(|&th| contains_undet_var_rec(ctx, th, depth + 1))
+        }
+        TypeKind::ForAll { qtype, .. } => contains_undet_var_rec(ctx, *qtype, depth + 1),
+        _ => false,
+    }
 }
 
 /// Return the explicit components of an `IntersectionClassType` (dropping implicit `Object` when
@@ -612,7 +703,7 @@ fn is_raw_rec(ctx: &CompilerContext<'_>, ty: TypeId, depth: usize) -> bool {
                 return false;
             };
             let decl_ty = ctx.syms[tsym].ty;
-            ty != decl_ty && !all_params(ctx, decl_ty).is_empty() && all_params(ctx, ty).is_empty()
+            ty != decl_ty && has_all_params(ctx, decl_ty) && !has_all_params(ctx, ty)
         }
         TypeKind::Array { elemtype } => is_raw_rec(ctx, *elemtype, depth + 1),
         _ => false,
@@ -629,7 +720,7 @@ fn is_parameterized_rec(ctx: &CompilerContext<'_>, ty: TypeId, depth: usize) -> 
         return false;
     }
     match &ctx.types[ty].kind {
-        TypeKind::Class(_) => !all_params(ctx, ty).is_empty(),
+        TypeKind::Class(_) => has_all_params(ctx, ty),
         TypeKind::Array { elemtype } => is_parameterized_rec(ctx, *elemtype, depth + 1),
         _ => false,
     }
@@ -888,7 +979,7 @@ fn has_unchecked_bounds_rec(ctx: &mut CompilerContext<'_>, ty: TypeId, depth: us
     if depth >= MAX_RECURSION_DEPTH || is_erroneous(ctx, ty) {
         return false;
     }
-    match ctx.types[ty].kind.clone() {
+    match &ctx.types[ty].kind {
         TypeKind::Class(_) => {
             if is_raw(ctx, ty) {
                 return true;
@@ -917,7 +1008,10 @@ fn has_unchecked_bounds_rec(ctx: &mut CompilerContext<'_>, ty: TypeId, depth: us
             }
             is_derived_raw(ctx, ty)
         }
-        TypeKind::Array { elemtype } => has_unchecked_bounds_rec(ctx, elemtype, depth + 1),
+        TypeKind::Array { elemtype } => {
+            let elemtype = *elemtype;
+            has_unchecked_bounds_rec(ctx, elemtype, depth + 1)
+        }
         TypeKind::TypeVar { .. } | TypeKind::Captured { .. } => {
             let ub = upper_bound(ctx, ty);
             ub != ty && has_unchecked_bounds_rec(ctx, ub, depth + 1)
@@ -1129,7 +1223,7 @@ fn supertype_rec(ctx: &mut CompilerContext<'_>, ty: TypeId, depth: usize) -> Typ
     if depth >= MAX_RECURSION_DEPTH {
         return ctx.symtab.no_type;
     }
-    match ctx.types[ty].kind.clone() {
+    match &ctx.types[ty].kind {
         TypeKind::Class(c) => {
             if let Some(st) = c.supertype_field {
                 return st;
@@ -1170,12 +1264,12 @@ fn supertype_rec(ctx: &mut CompilerContext<'_>, ty: TypeId, depth: usize) -> Typ
                 return decl_super;
             }
 
-            let cb = class_bound(ctx, ty);
-            let actuals = all_params(ctx, cb);
-            let formals = all_params(ctx, decl_ty);
             let computed = if has_erased_supertypes(ctx, ty) {
                 erasure_recursive(ctx, decl_super)
-            } else if !formals.is_empty() {
+            } else if has_all_params(ctx, decl_ty) {
+                let cb = class_bound(ctx, ty);
+                let actuals = all_params(ctx, cb);
+                let formals = all_params(ctx, decl_ty);
                 subst(ctx, decl_super, &formals, &actuals)
             } else {
                 decl_super
@@ -1199,6 +1293,7 @@ fn supertype_rec(ctx: &mut CompilerContext<'_>, ty: TypeId, depth: usize) -> Typ
             }
         }
         TypeKind::Array { elemtype } => {
+            let elemtype = *elemtype;
             if is_primitive(ctx, elemtype) || is_same_type(ctx, elemtype, ctx.symtab.object_type) {
                 array_super_type(ctx)
             } else {
@@ -1210,8 +1305,14 @@ fn supertype_rec(ctx: &mut CompilerContext<'_>, ty: TypeId, depth: usize) -> Typ
                 }
             }
         }
-        TypeKind::ForAll { qtype, .. } => supertype_rec(ctx, qtype, depth + 1),
-        TypeKind::UndetVar(u) => supertype_rec(ctx, u.qtype, depth + 1),
+        TypeKind::ForAll { qtype, .. } => {
+            let qtype = *qtype;
+            supertype_rec(ctx, qtype, depth + 1)
+        }
+        TypeKind::UndetVar(u) => {
+            let q = u.qtype;
+            supertype_rec(ctx, q, depth + 1)
+        }
         _ => ctx.symtab.no_type,
     }
 }
@@ -1225,7 +1326,7 @@ fn interfaces_rec(ctx: &mut CompilerContext<'_>, ty: TypeId, depth: usize) -> Ve
     if depth >= MAX_RECURSION_DEPTH {
         return Vec::new();
     }
-    match ctx.types[ty].kind.clone() {
+    match &ctx.types[ty].kind {
         TypeKind::Class(c) => {
             if let Some(ref intfs) = c.interfaces_field {
                 return intfs.clone();
@@ -1257,11 +1358,13 @@ fn interfaces_rec(ctx: &mut CompilerContext<'_>, ty: TypeId, depth: usize) -> Ve
                 return decl_intfs;
             }
 
-            let actuals = all_params(ctx, ty);
-            let formals = all_params(ctx, decl_ty);
-            let computed = if has_erased_supertypes(ctx, ty) {
+            let computed = if decl_intfs.is_empty() {
+                decl_intfs
+            } else if has_erased_supertypes(ctx, ty) {
                 erasure_recursive_list(ctx, &decl_intfs)
-            } else if !formals.is_empty() {
+            } else if has_all_params(ctx, decl_ty) {
+                let actuals = all_params(ctx, ty);
+                let formals = all_params(ctx, decl_ty);
                 subst_list(ctx, &decl_intfs, &formals, &actuals)
             } else {
                 decl_intfs
@@ -1284,8 +1387,14 @@ fn interfaces_rec(ctx: &mut CompilerContext<'_>, ty: TypeId, depth: usize) -> Ve
                 Vec::new()
             }
         }
-        TypeKind::ForAll { qtype, .. } => interfaces_rec(ctx, qtype, depth + 1),
-        TypeKind::UndetVar(u) => interfaces_rec(ctx, u.qtype, depth + 1),
+        TypeKind::ForAll { qtype, .. } => {
+            let qtype = *qtype;
+            interfaces_rec(ctx, qtype, depth + 1)
+        }
+        TypeKind::UndetVar(u) => {
+            let q = u.qtype;
+            interfaces_rec(ctx, q, depth + 1)
+        }
         _ => Vec::new(),
     }
 }
@@ -1329,10 +1438,14 @@ fn class_bound_rec(ctx: &mut CompilerContext<'_>, ty: TypeId, depth: usize) -> T
     if depth >= MAX_RECURSION_DEPTH {
         return ty;
     }
-    match ctx.types[ty].kind.clone() {
+    match &ctx.types[ty].kind {
         TypeKind::Class(c) => {
-            let outer1 = class_bound_rec(ctx, c.outer_field, depth + 1);
-            if outer1 != c.outer_field
+            let outer_field = c.outer_field;
+            if outer_field == ctx.symtab.no_type {
+                return ty;
+            }
+            let outer1 = class_bound_rec(ctx, outer_field, depth + 1);
+            if outer1 != outer_field
                 && let Some(tsym) = ctx.types[ty].tsym
             {
                 let mut data = ctx.types[ty].clone();
@@ -1351,8 +1464,14 @@ fn class_bound_rec(ctx: &mut CompilerContext<'_>, ty: TypeId, depth: usize) -> T
             let st = supertype(ctx, ty);
             class_bound_rec(ctx, st, depth + 1)
         }
-        TypeKind::ForAll { qtype, .. } => class_bound_rec(ctx, qtype, depth + 1),
-        TypeKind::UndetVar(u) => class_bound_rec(ctx, u.qtype, depth + 1),
+        TypeKind::ForAll { qtype, .. } => {
+            let qtype = *qtype;
+            class_bound_rec(ctx, qtype, depth + 1)
+        }
+        TypeKind::UndetVar(u) => {
+            let q = u.qtype;
+            class_bound_rec(ctx, q, depth + 1)
+        }
         _ => ty,
     }
 }
@@ -1410,19 +1529,20 @@ pub(crate) fn get_bounds(ctx: &mut CompilerContext<'_>, tvar: TypeId) -> Vec<Typ
 
 /// Longest path length between `ty` and `java.lang.Object` in the inheritance graph (`Types.rank`).
 pub(crate) fn rank(ctx: &mut CompilerContext<'_>, ty: TypeId) -> i32 {
-    let mut seen = HashSet::new();
+    let mut seen = Vec::new();
     rank_rec(ctx, ty, &mut seen, 0)
 }
 
 fn rank_rec(
     ctx: &mut CompilerContext<'_>,
     ty: TypeId,
-    seen: &mut HashSet<TypeId>,
+    seen: &mut Vec<TypeId>,
     depth: usize,
 ) -> i32 {
-    if depth >= MAX_RECURSION_DEPTH || !seen.insert(ty) {
+    if depth >= MAX_RECURSION_DEPTH || seen.contains(&ty) {
         return 0;
     }
+    seen.push(ty);
     let result = match ctx.types[ty].tag {
         TypeTag::Class => {
             let is_object = ctx.types[ty]
@@ -1455,7 +1575,7 @@ fn rank_rec(
         }
         _ => 0,
     };
-    seen.remove(&ty);
+    seen.pop();
     result
 }
 
@@ -1594,7 +1714,7 @@ pub(crate) fn as_super(ctx: &mut CompilerContext<'_>, ty: TypeId, sym: SymId) ->
             _ => None,
         };
     }
-    let mut seen = HashSet::new();
+    let mut seen = Vec::new();
     as_super_rec(ctx, ty, sym, &mut seen, 0)
 }
 
@@ -1602,21 +1722,22 @@ fn as_super_rec(
     ctx: &mut CompilerContext<'_>,
     ty: TypeId,
     sym: SymId,
-    seen: &mut HashSet<SymId>,
+    seen: &mut Vec<SymId>,
     depth: usize,
 ) -> Option<TypeId> {
     if depth >= MAX_RECURSION_DEPTH {
         return None;
     }
-    match ctx.types[ty].kind.clone() {
+    match &ctx.types[ty].kind {
         TypeKind::Class(_) => {
             let c = ctx.types[ty].tsym?;
             if c == sym {
                 return Some(ty);
             }
-            if !seen.insert(c) {
+            if seen.contains(&c) {
                 return None;
             }
+            seen.push(c);
             let st = supertype(ctx, ty);
             let res = if matches!(ctx.types[st].tag, TypeTag::Class | TypeTag::TypeVar)
                 && let Some(x) = as_super_rec(ctx, st, sym, seen, depth + 1)
@@ -1636,7 +1757,7 @@ fn as_super_rec(
             } else {
                 None
             };
-            seen.remove(&c);
+            seen.pop();
             res
         }
         TypeKind::Array { .. } => {
@@ -1659,8 +1780,14 @@ fn as_super_rec(
                 }
             }
         }
-        TypeKind::ForAll { qtype, .. } => as_super_rec(ctx, qtype, sym, seen, depth + 1),
-        TypeKind::UndetVar(u) => as_super_rec(ctx, u.qtype, sym, seen, depth + 1),
+        TypeKind::ForAll { qtype, .. } => {
+            let qtype = *qtype;
+            as_super_rec(ctx, qtype, sym, seen, depth + 1)
+        }
+        TypeKind::UndetVar(u) => {
+            let q = u.qtype;
+            as_super_rec(ctx, q, sym, seen, depth + 1)
+        }
         TypeKind::Error { .. } => Some(ty),
         _ => None,
     }
@@ -1869,7 +1996,7 @@ fn subst_rec(
     if depth >= MAX_RECURSION_DEPTH {
         return ty;
     }
-    match ctx.types[ty].kind.clone() {
+    match &ctx.types[ty].kind {
         TypeKind::TypeVar { .. } | TypeKind::Captured { .. } => {
             for (&f, &t) in from.iter().zip(to.iter()) {
                 if is_same_tvar(ctx, ty, f) {
@@ -1902,21 +2029,44 @@ fn subst_rec(
                 bounds.extend(is1);
                 return make_intersection_type(ctx, bounds);
             }
-            let outer1 = subst_rec(ctx, c.outer_field, from, to, depth + 1);
-            let mut changed = outer1 != c.outer_field;
-            let mut params1 = Vec::with_capacity(c.typarams_field.len());
-            for &p in &c.typarams_field {
+            let outer_field = c.outer_field;
+            let param_len = c.typarams_field.len();
+            if outer_field == ctx.symtab.no_type && param_len == 0 {
+                return ty;
+            }
+            let outer1 = subst_rec(ctx, outer_field, from, to, depth + 1);
+            let mut changed = outer1 != outer_field;
+            let mut params1: Option<Vec<TypeId>> = None;
+            for i in 0..param_len {
+                let p = match &ctx.types[ty].kind {
+                    TypeKind::Class(c) => c.typarams_field[i],
+                    _ => unreachable!(),
+                };
                 let p1 = subst_rec(ctx, p, from, to, depth + 1);
                 if p1 != p {
                     changed = true;
+                    let vec = params1.get_or_insert_with(|| match &ctx.types[ty].kind {
+                        TypeKind::Class(c) => {
+                            let mut v = Vec::with_capacity(param_len);
+                            v.extend_from_slice(&c.typarams_field[..i]);
+                            v
+                        }
+                        _ => unreachable!(),
+                    });
+                    vec.push(p1);
+                } else if let Some(ref mut vec) = params1 {
+                    vec.push(p1);
                 }
-                params1.push(p1);
             }
             if !changed {
                 ty
             } else if let Some(tsym) = ctx.types[ty].tsym {
+                let final_params = params1.unwrap_or_else(|| match &ctx.types[ty].kind {
+                    TypeKind::Class(c) => c.typarams_field.clone(),
+                    _ => unreachable!(),
+                });
                 let meta = ctx.types[ty].metadata.clone();
-                let new_ty = ctx.types.alloc_class(outer1, params1, tsym);
+                let new_ty = ctx.types.alloc_class(outer1, final_params, tsym);
                 ctx.types[new_ty].metadata = meta;
                 new_ty
             } else {
@@ -1928,6 +2078,7 @@ fn subst_rec(
             kind,
             bound,
         } => {
+            let (wty, kind, bound) = (*wty, *kind, *bound);
             let mut w1 = subst_rec(ctx, wty, from, to, depth + 1);
             if w1 == wty {
                 return ty;
@@ -1957,28 +2108,60 @@ fn subst_rec(
             }
         }
         TypeKind::Method(m) => {
+            let restype = m.restype;
+            let recvtype = m.recvtype;
+            let arg_len = m.argtypes.len();
+            let thrown_len = m.thrown.len();
             let mut changed = false;
-            let mut args1 = Vec::with_capacity(m.argtypes.len());
-            for &a in &m.argtypes {
+            let mut args1: Option<Vec<TypeId>> = None;
+            for i in 0..arg_len {
+                let a = match &ctx.types[ty].kind {
+                    TypeKind::Method(m) => m.argtypes[i],
+                    _ => unreachable!(),
+                };
                 let a1 = subst_rec(ctx, a, from, to, depth + 1);
                 if a1 != a {
                     changed = true;
+                    let vec = args1.get_or_insert_with(|| match &ctx.types[ty].kind {
+                        TypeKind::Method(m) => {
+                            let mut v = Vec::with_capacity(arg_len);
+                            v.extend_from_slice(&m.argtypes[..i]);
+                            v
+                        }
+                        _ => unreachable!(),
+                    });
+                    vec.push(a1);
+                } else if let Some(ref mut vec) = args1 {
+                    vec.push(a1);
                 }
-                args1.push(a1);
             }
-            let res1 = subst_rec(ctx, m.restype, from, to, depth + 1);
-            if res1 != m.restype {
+            let res1 = subst_rec(ctx, restype, from, to, depth + 1);
+            if res1 != restype {
                 changed = true;
             }
-            let mut thrown1 = Vec::with_capacity(m.thrown.len());
-            for &th in &m.thrown {
+            let mut thrown1: Option<Vec<TypeId>> = None;
+            for i in 0..thrown_len {
+                let th = match &ctx.types[ty].kind {
+                    TypeKind::Method(m) => m.thrown[i],
+                    _ => unreachable!(),
+                };
                 let th1 = subst_rec(ctx, th, from, to, depth + 1);
                 if th1 != th {
                     changed = true;
+                    let vec = thrown1.get_or_insert_with(|| match &ctx.types[ty].kind {
+                        TypeKind::Method(m) => {
+                            let mut v = Vec::with_capacity(thrown_len);
+                            v.extend_from_slice(&m.thrown[..i]);
+                            v
+                        }
+                        _ => unreachable!(),
+                    });
+                    vec.push(th1);
+                } else if let Some(ref mut vec) = thrown1 {
+                    vec.push(th1);
                 }
-                thrown1.push(th1);
             }
-            let recv1 = m.recvtype.map(|r| {
+            let recv1 = recvtype.map(|r| {
                 let r1 = subst_rec(ctx, r, from, to, depth + 1);
                 if r1 != r {
                     changed = true;
@@ -1986,9 +2169,17 @@ fn subst_rec(
                 r1
             });
             if changed {
-                let new_ty = ctx
-                    .types
-                    .alloc_method(args1, res1, thrown1, ctx.symtab.method_class);
+                let final_args = args1.unwrap_or_else(|| match &ctx.types[ty].kind {
+                    TypeKind::Method(m) => m.argtypes.clone(),
+                    _ => unreachable!(),
+                });
+                let final_thrown = thrown1.unwrap_or_else(|| match &ctx.types[ty].kind {
+                    TypeKind::Method(m) => m.thrown.clone(),
+                    _ => unreachable!(),
+                });
+                let new_ty =
+                    ctx.types
+                        .alloc_method(final_args, res1, final_thrown, ctx.symtab.method_class);
                 if let TypeKind::Method(ref mut md) = ctx.types[new_ty].kind {
                     md.recvtype = recv1;
                 }
@@ -1998,6 +2189,8 @@ fn subst_rec(
             }
         }
         TypeKind::ForAll { tvars, qtype } => {
+            let tvars = tvars.clone();
+            let qtype = *qtype;
             let (cur_tvars, cur_qtype) = if list_contains_any(ctx, to, &tvars) {
                 let freevars = new_instances(ctx, &tvars);
                 let renamed_qtype = subst(ctx, qtype, &tvars, &freevars);
@@ -2200,7 +2393,7 @@ fn erasure_rec(ctx: &mut CompilerContext<'_>, ty: TypeId, recurse: bool, depth: 
     if is_primitive(ctx, ty) || depth >= MAX_RECURSION_DEPTH {
         return ty;
     }
-    match ctx.types[ty].kind.clone() {
+    match &ctx.types[ty].kind {
         TypeKind::Class(c) => {
             if c.is_union {
                 // Erase union type to the erasure of its LUB (`tsym.ty`).
@@ -2266,35 +2459,77 @@ fn erasure_rec(ctx: &mut CompilerContext<'_>, ty: TypeId, recurse: bool, depth: 
             }
         }
         TypeKind::Method(m) => {
+            let restype = m.restype;
+            let arg_len = m.argtypes.len();
+            let thrown_len = m.thrown.len();
             let mut changed = false;
-            let mut args1 = Vec::with_capacity(m.argtypes.len());
-            for &a in &m.argtypes {
+            let mut args1: Option<Vec<TypeId>> = None;
+            for i in 0..arg_len {
+                let a = match &ctx.types[ty].kind {
+                    TypeKind::Method(m) => m.argtypes[i],
+                    _ => unreachable!(),
+                };
                 let a1 = erasure_rec(ctx, a, recurse, depth + 1);
                 if a1 != a {
                     changed = true;
+                    let vec = args1.get_or_insert_with(|| match &ctx.types[ty].kind {
+                        TypeKind::Method(m) => {
+                            let mut v = Vec::with_capacity(arg_len);
+                            v.extend_from_slice(&m.argtypes[..i]);
+                            v
+                        }
+                        _ => unreachable!(),
+                    });
+                    vec.push(a1);
+                } else if let Some(ref mut vec) = args1 {
+                    vec.push(a1);
                 }
-                args1.push(a1);
             }
-            let res1 = erasure_rec(ctx, m.restype, recurse, depth + 1);
-            if res1 != m.restype {
+            let res1 = erasure_rec(ctx, restype, recurse, depth + 1);
+            if res1 != restype {
                 changed = true;
             }
-            let mut thrown1 = Vec::with_capacity(m.thrown.len());
-            for &th in &m.thrown {
+            let mut thrown1: Option<Vec<TypeId>> = None;
+            for i in 0..thrown_len {
+                let th = match &ctx.types[ty].kind {
+                    TypeKind::Method(m) => m.thrown[i],
+                    _ => unreachable!(),
+                };
                 let th1 = erasure_rec(ctx, th, recurse, depth + 1);
                 if th1 != th {
                     changed = true;
+                    let vec = thrown1.get_or_insert_with(|| match &ctx.types[ty].kind {
+                        TypeKind::Method(m) => {
+                            let mut v = Vec::with_capacity(thrown_len);
+                            v.extend_from_slice(&m.thrown[..i]);
+                            v
+                        }
+                        _ => unreachable!(),
+                    });
+                    vec.push(th1);
+                } else if let Some(ref mut vec) = thrown1 {
+                    vec.push(th1);
                 }
-                thrown1.push(th1);
             }
             if changed {
+                let final_args = args1.unwrap_or_else(|| match &ctx.types[ty].kind {
+                    TypeKind::Method(m) => m.argtypes.clone(),
+                    _ => unreachable!(),
+                });
+                let final_thrown = thrown1.unwrap_or_else(|| match &ctx.types[ty].kind {
+                    TypeKind::Method(m) => m.thrown.clone(),
+                    _ => unreachable!(),
+                });
                 ctx.types
-                    .alloc_method(args1, res1, thrown1, ctx.symtab.method_class)
+                    .alloc_method(final_args, res1, final_thrown, ctx.symtab.method_class)
             } else {
                 ty
             }
         }
-        TypeKind::ForAll { qtype, .. } => erasure_rec(ctx, qtype, recurse, depth + 1),
+        TypeKind::ForAll { qtype, .. } => {
+            let qtype = *qtype;
+            erasure_rec(ctx, qtype, recurse, depth + 1)
+        }
         TypeKind::TypeVar { .. } | TypeKind::Captured { .. } => {
             let ub = upper_bound(ctx, ty);
             if ub == ty {
@@ -2311,7 +2546,10 @@ fn erasure_rec(ctx: &mut CompilerContext<'_>, ty: TypeId, recurse: bool, depth: 
                 erasure_rec(ctx, ub, recurse, depth + 1)
             }
         }
-        TypeKind::UndetVar(u) => erasure_rec(ctx, u.inst.unwrap_or(u.qtype), recurse, depth + 1),
+        TypeKind::UndetVar(u) => {
+            let next = u.inst.unwrap_or(u.qtype);
+            erasure_rec(ctx, next, recurse, depth + 1)
+        }
         _ => ty,
     }
 }
@@ -2334,7 +2572,7 @@ fn member_type_rec(
     if depth >= MAX_RECURSION_DEPTH {
         return ctx.syms[sym].ty;
     }
-    match ctx.types[site].kind.clone() {
+    match &ctx.types[site].kind {
         TypeKind::Wildcard { .. } => {
             let ub = wild_upper_bound(ctx, site);
             member_type_rec(ctx, ub, sym, depth + 1)
@@ -2392,8 +2630,14 @@ fn member_type_rec(
             }
             ctx.syms[sym].ty
         }
-        TypeKind::ForAll { qtype, .. } => member_type_rec(ctx, qtype, sym, depth + 1),
-        TypeKind::UndetVar(u) => member_type_rec(ctx, u.qtype, sym, depth + 1),
+        TypeKind::ForAll { qtype, .. } => {
+            let qtype = *qtype;
+            member_type_rec(ctx, qtype, sym, depth + 1)
+        }
+        TypeKind::UndetVar(u) => {
+            let q = u.qtype;
+            member_type_rec(ctx, q, sym, depth + 1)
+        }
         TypeKind::Error { .. } => site,
         _ => ctx.syms[sym].ty,
     }
@@ -2405,17 +2649,22 @@ pub(crate) fn create_method_type_with_parameters(
     original: TypeId,
     new_params: Vec<TypeId>,
 ) -> TypeId {
-    match ctx.types[original].kind.clone() {
+    match &ctx.types[original].kind {
         TypeKind::Method(m) => {
-            let mt =
-                ctx.types
-                    .alloc_method(new_params, m.restype, m.thrown, ctx.symtab.method_class);
+            let restype = m.restype;
+            let thrown = m.thrown.clone();
+            let recvtype = m.recvtype;
+            let mt = ctx
+                .types
+                .alloc_method(new_params, restype, thrown, ctx.symtab.method_class);
             if let TypeKind::Method(ref mut md) = ctx.types[mt].kind {
-                md.recvtype = m.recvtype;
+                md.recvtype = recvtype;
             }
             mt
         }
         TypeKind::ForAll { tvars, qtype } => {
+            let tvars = tvars.clone();
+            let qtype = *qtype;
             let q = create_method_type_with_parameters(ctx, qtype, new_params);
             ctx.types.alloc_forall(tvars, q)
         }
@@ -2429,17 +2678,22 @@ pub(crate) fn create_method_type_with_thrown(
     original: TypeId,
     new_thrown: Vec<TypeId>,
 ) -> TypeId {
-    match ctx.types[original].kind.clone() {
+    match &ctx.types[original].kind {
         TypeKind::Method(m) => {
-            let mt =
-                ctx.types
-                    .alloc_method(m.argtypes, m.restype, new_thrown, ctx.symtab.method_class);
+            let argtypes = m.argtypes.clone();
+            let restype = m.restype;
+            let recvtype = m.recvtype;
+            let mt = ctx
+                .types
+                .alloc_method(argtypes, restype, new_thrown, ctx.symtab.method_class);
             if let TypeKind::Method(ref mut md) = ctx.types[mt].kind {
-                md.recvtype = m.recvtype;
+                md.recvtype = recvtype;
             }
             mt
         }
         TypeKind::ForAll { tvars, qtype } => {
+            let tvars = tvars.clone();
+            let qtype = *qtype;
             let q = create_method_type_with_thrown(ctx, qtype, new_thrown);
             ctx.types.alloc_forall(tvars, q)
         }
@@ -2453,17 +2707,22 @@ pub(crate) fn create_method_type_with_return(
     original: TypeId,
     new_return: TypeId,
 ) -> TypeId {
-    match ctx.types[original].kind.clone() {
+    match &ctx.types[original].kind {
         TypeKind::Method(m) => {
-            let mt =
-                ctx.types
-                    .alloc_method(m.argtypes, new_return, m.thrown, ctx.symtab.method_class);
+            let argtypes = m.argtypes.clone();
+            let thrown = m.thrown.clone();
+            let recvtype = m.recvtype;
+            let mt = ctx
+                .types
+                .alloc_method(argtypes, new_return, thrown, ctx.symtab.method_class);
             if let TypeKind::Method(ref mut md) = ctx.types[mt].kind {
-                md.recvtype = m.recvtype;
+                md.recvtype = recvtype;
             }
             mt
         }
         TypeKind::ForAll { tvars, qtype } => {
+            let tvars = tvars.clone();
+            let qtype = *qtype;
             let q = create_method_type_with_return(ctx, qtype, new_return);
             ctx.types.alloc_forall(tvars, q)
         }
@@ -2513,15 +2772,16 @@ fn is_same_type_rec(ctx: &mut CompilerContext<'_>, t: TypeId, s: TypeId, depth: 
     if t_tag == TypeTag::Error || s_tag == TypeTag::Error {
         return true;
     }
-    match ctx.types[t].kind.clone() {
+    match &ctx.types[t].kind {
         TypeKind::UndetVar(u) => {
-            if let Some(inst) = u.inst {
+            let (inst, qtype) = (u.inst, u.qtype);
+            if let Some(inst) = inst {
                 return is_same_type_rec(ctx, inst, s, depth + 1);
             }
             if s_tag == TypeTag::Wildcard {
                 return false;
             }
-            if t == s || is_same_tvar(ctx, u.qtype, s) || s_tag == TypeTag::Error {
+            if t == s || is_same_tvar(ctx, qtype, s) || s_tag == TypeTag::Error {
                 return true;
             }
             if let TypeKind::UndetVar(su) = &ctx.types[s].kind
@@ -2537,6 +2797,7 @@ fn is_same_type_rec(ctx: &mut CompilerContext<'_>, t: TypeId, s: TypeId, depth: 
             kind: t_kind,
             ..
         } => {
+            let (t_inner, t_kind) = (*t_inner, *t_kind);
             if let TypeKind::Wildcard {
                 ty: s_inner,
                 kind: s_kind,
@@ -2595,11 +2856,33 @@ fn is_same_type_rec(ctx: &mut CompilerContext<'_>, t: TypeId, s: TypeId, depth: 
             if !is_same_type_rec(ctx, t_encl, s_encl, depth + 1) {
                 return false;
             }
+            let (t_len, s_len) = match (&ctx.types[t].kind, &ctx.types[s].kind) {
+                (TypeKind::Class(tc), TypeKind::Class(sc)) => {
+                    (tc.typarams_field.len(), sc.typarams_field.len())
+                }
+                _ => (0, 0),
+            };
+            if t_len != s_len {
+                return false;
+            }
+            if t_len == 0 {
+                return true;
+            }
+            if t_len == 1 {
+                let (t0, s0) = match (&ctx.types[t].kind, &ctx.types[s].kind) {
+                    (TypeKind::Class(tc), TypeKind::Class(sc)) => {
+                        (tc.typarams_field[0], sc.typarams_field[0])
+                    }
+                    _ => unreachable!(),
+                };
+                return contains_type_equivalent_rec(ctx, t0, s0, depth + 1);
+            }
             let t_args = type_args(ctx, t);
             let s_args = type_args(ctx, s);
             contains_type_equivalents_rec(ctx, &t_args, &s_args, depth + 1)
         }
-        TypeKind::Array { elemtype: mut te } => {
+        TypeKind::Array { elemtype: arr_elem } => {
+            let mut te = *arr_elem;
             if is_partial(ctx, s) {
                 return is_same_type_rec(ctx, s, t, depth + 1);
             }
@@ -2629,18 +2912,26 @@ fn is_same_type_rec(ctx: &mut CompilerContext<'_>, t: TypeId, s: TypeId, depth: 
             contains_type_equivalent_rec(ctx, te, se, depth + 1)
         }
         TypeKind::Method(m) => {
+            let restype = m.restype;
             if is_partial(ctx, s) {
                 return is_same_type_rec(ctx, s, t, depth + 1);
             }
             has_same_args(ctx, t, s)
-                && is_same_type_rec(ctx, m.restype, return_type(ctx, s), depth + 1)
+                && is_same_type_rec(ctx, restype, return_type(ctx, s), depth + 1)
         }
         TypeKind::ForAll { tvars, qtype } => {
+            let qtype = *qtype;
             if let TypeKind::ForAll {
                 tvars: svars,
                 qtype: sqtype,
-            } = ctx.types[s].kind.clone()
+            } = &ctx.types[s].kind
             {
+                if tvars.len() != svars.len() {
+                    return false;
+                }
+                let tvars = tvars.clone();
+                let svars = svars.clone();
+                let sqtype = *sqtype;
                 if !has_same_bounds_lists(ctx, &tvars, &svars, depth + 1) {
                     return false;
                 }
@@ -2811,7 +3102,7 @@ pub(crate) fn is_capture_of(ctx: &CompilerContext<'_>, s: TypeId, t: TypeId) -> 
 
 /// Are `t` and `s` identical wildcards (`Types.isSameWildcard`)?
 pub(crate) fn is_same_wildcard(ctx: &CompilerContext<'_>, t: TypeId, s: TypeId) -> bool {
-    match (ctx.types[t].kind.clone(), ctx.types[s].kind.clone()) {
+    match (&ctx.types[t].kind, &ctx.types[s].kind) {
         (
             TypeKind::Wildcard {
                 ty: t_ty,
@@ -2823,7 +3114,7 @@ pub(crate) fn is_same_wildcard(ctx: &CompilerContext<'_>, t: TypeId, s: TypeId) 
                 kind: s_kind,
                 ..
             },
-        ) => t_kind == s_kind && (t_ty == s_ty || is_same_tvar(ctx, t_ty, s_ty)),
+        ) => t_kind == s_kind && (*t_ty == *s_ty || is_same_tvar(ctx, *t_ty, *s_ty)),
         _ => false,
     }
 }
@@ -2904,14 +3195,15 @@ pub(crate) fn is_subtypes(ctx: &mut CompilerContext<'_>, ts: &[TypeId], ss: &[Ty
 
 /// Is `t` a supertype of `s` (`Types.isSuperType`)?
 pub(crate) fn is_super_type(ctx: &mut CompilerContext<'_>, t: TypeId, s: TypeId) -> bool {
-    match ctx.types[t].kind.clone() {
+    match &ctx.types[t].kind {
         TypeKind::Error { .. } => true,
         TypeKind::UndetVar(u) => {
-            if let Some(inst) = u.inst {
+            let (inst, qtype) = (u.inst, u.qtype);
+            if let Some(inst) = inst {
                 return is_subtype(ctx, s, inst);
             }
             if t == s
-                || is_same_tvar(ctx, u.qtype, s)
+                || is_same_tvar(ctx, qtype, s)
                 || matches!(ctx.types[s].tag, TypeTag::Error | TypeTag::Bot)
             {
                 return true;
@@ -2978,7 +3270,7 @@ fn is_subtype_internal(
     }
     let t_tag = ctx.types[t].tag;
     let s_tag = ctx.types[s].tag;
-    match ctx.types[t].kind.clone() {
+    match &ctx.types[t].kind {
         TypeKind::Primitive => match t_tag {
             TypeTag::Byte => s_tag != TypeTag::Char && t_tag.is_sub_range_of(s_tag),
             TypeTag::Char => s_tag != TypeTag::Short && t_tag.is_sub_range_of(s_tag),
@@ -3000,10 +3292,10 @@ fn is_subtype_internal(
         TypeKind::Class(c) => {
             if c.is_union {
                 if !c.alternatives.is_empty() {
-                    return c
-                        .alternatives
-                        .iter()
-                        .all(|&alt| is_subtype_internal(ctx, alt, s, false, cache, depth + 1));
+                    let alts = c.alternatives.clone();
+                    return alts
+                        .into_iter()
+                        .all(|alt| is_subtype_internal(ctx, alt, s, false, cache, depth + 1));
                 }
                 if let Some(sup) = c.supertype_field {
                     return is_subtype_internal(ctx, sup, s, false, cache, depth + 1);
@@ -3028,7 +3320,8 @@ fn is_subtype_internal(
             let s_encl = enclosing_type(ctx, s);
             is_subtype_internal(ctx, sup_encl, s_encl, false, cache, depth + 1)
         }
-        TypeKind::Array { elemtype: mut te } => {
+        TypeKind::Array { elemtype: arr_elem } => {
+            let mut te = *arr_elem;
             if s_tag == TypeTag::Array {
                 let Some(mut se) = elemtype(ctx, s) else {
                     return false;
@@ -3066,10 +3359,11 @@ fn is_subtype_internal(
             }
         }
         TypeKind::UndetVar(u) => {
-            if let Some(inst) = u.inst {
+            let (inst, qtype) = (u.inst, u.qtype);
+            if let Some(inst) = inst {
                 return is_subtype_internal(ctx, inst, s, false, cache, depth + 1);
             }
-            if t == s || is_same_tvar(ctx, u.qtype, s) || s_tag == TypeTag::Error {
+            if t == s || is_same_tvar(ctx, qtype, s) || s_tag == TypeTag::Error {
                 return true;
             }
             if s_tag == TypeTag::Bot {
@@ -3080,6 +3374,7 @@ fn is_subtype_internal(
         }
         TypeKind::Error { .. } => true,
         TypeKind::ForAll { qtype, .. } => {
+            let qtype = *qtype;
             is_subtype_internal(ctx, qtype, s, false, cache, depth + 1)
         }
         _ => false,
@@ -3458,7 +3753,7 @@ fn is_castable_visit(
     if s_tag == TypeTag::Error || t_tag == TypeTag::Error || t_tag == TypeTag::None {
         return true;
     }
-    match ctx.types[t].kind.clone() {
+    match &ctx.types[t].kind {
         TypeKind::Primitive => match t_tag {
             TypeTag::Byte
             | TypeTag::Char
@@ -3496,43 +3791,47 @@ fn is_castable_visit(
                 ub != t && is_castable_rec(ctx, ub, s, warn, depth + 1)
             }
         },
-        TypeKind::Array { elemtype: te } => match s_tag {
-            TypeTag::Error | TypeTag::Bot => true,
-            TypeTag::TypeVar => {
-                let mut ignored = false;
-                if is_castable_rec(ctx, s, t, &mut ignored, depth + 1) {
-                    *warn = true;
-                    true
-                } else {
-                    false
+        TypeKind::Array { elemtype: te } => {
+            let te = *te;
+            match s_tag {
+                TypeTag::Error | TypeTag::Bot => true,
+                TypeTag::TypeVar => {
+                    let mut ignored = false;
+                    if is_castable_rec(ctx, s, t, &mut ignored, depth + 1) {
+                        *warn = true;
+                        true
+                    } else {
+                        false
+                    }
                 }
-            }
-            TypeTag::Class => is_subtype(ctx, t, s),
-            TypeTag::Array => {
-                let Some(mut se) = elemtype(ctx, s) else {
-                    return false;
-                };
-                let mut te_cur = te;
-                let mut peeled = 0usize;
-                while ctx.types[te_cur].tag == TypeTag::Array
-                    && ctx.types[se].tag == TypeTag::Array
-                    && peeled < MAX_ARRAY_PEEL
-                {
-                    let (Some(nte), Some(nse)) = (elemtype(ctx, te_cur), elemtype(ctx, se)) else {
-                        break;
+                TypeTag::Class => is_subtype(ctx, t, s),
+                TypeTag::Array => {
+                    let Some(mut se) = elemtype(ctx, s) else {
+                        return false;
                     };
-                    te_cur = nte;
-                    se = nse;
-                    peeled += 1;
+                    let mut te_cur = te;
+                    let mut peeled = 0usize;
+                    while ctx.types[te_cur].tag == TypeTag::Array
+                        && ctx.types[se].tag == TypeTag::Array
+                        && peeled < MAX_ARRAY_PEEL
+                    {
+                        let (Some(nte), Some(nse)) = (elemtype(ctx, te_cur), elemtype(ctx, se))
+                        else {
+                            break;
+                        };
+                        te_cur = nte;
+                        se = nse;
+                        peeled += 1;
+                    }
+                    if is_primitive(ctx, te_cur) || is_primitive(ctx, se) {
+                        ctx.types[te_cur].tag == ctx.types[se].tag
+                    } else {
+                        is_castable_rec(ctx, te_cur, se, warn, depth + 1)
+                    }
                 }
-                if is_primitive(ctx, te_cur) || is_primitive(ctx, se) {
-                    ctx.types[te_cur].tag == ctx.types[se].tag
-                } else {
-                    is_castable_rec(ctx, te_cur, se, warn, depth + 1)
-                }
+                _ => false,
             }
-            _ => false,
-        },
+        }
         TypeKind::Class(_) => {
             if matches!(s_tag, TypeTag::Error | TypeTag::Bot) {
                 return true;
@@ -3653,8 +3952,14 @@ fn is_castable_visit(
             }
             false
         }
-        TypeKind::ForAll { qtype, .. } => is_castable_rec(ctx, qtype, s, warn, depth + 1),
-        TypeKind::UndetVar(u) => is_castable_rec(ctx, u.qtype, s, warn, depth + 1),
+        TypeKind::ForAll { qtype, .. } => {
+            let qtype = *qtype;
+            is_castable_rec(ctx, qtype, s, warn, depth + 1)
+        }
+        TypeKind::UndetVar(u) => {
+            let q = u.qtype;
+            is_castable_rec(ctx, q, s, warn, depth + 1)
+        }
         _ => false,
     }
 }
@@ -3981,7 +4286,7 @@ fn adapt_visit(
     if depth >= MAX_RECURSION_DEPTH {
         return Ok(());
     }
-    match ctx.types[source].kind.clone() {
+    match &ctx.types[source].kind {
         TypeKind::Class(_) => {
             if ctx.types[target].tag == TypeTag::Class {
                 let sp = all_params(ctx, source);
@@ -3995,6 +4300,7 @@ fn adapt_visit(
             Ok(())
         }
         TypeKind::Array { elemtype: se } => {
+            let se = *se;
             if ctx.types[target].tag == TypeTag::Array
                 && let Some(te) = elemtype(ctx, target)
             {
@@ -4053,10 +4359,12 @@ fn adapt_visit(
             Ok(())
         }
         TypeKind::ForAll { qtype, .. } => {
+            let qtype = *qtype;
             adapt_visit(ctx, qtype, target, from, to, mapping, cache, depth + 1)
         }
         TypeKind::UndetVar(u) => {
-            adapt_visit(ctx, u.qtype, target, from, to, mapping, cache, depth + 1)
+            let q = u.qtype;
+            adapt_visit(ctx, q, target, from, to, mapping, cache, depth + 1)
         }
         _ => Ok(()),
     }
@@ -4114,7 +4422,7 @@ fn rewrite_quantifiers_rec(
     if depth >= MAX_RECURSION_DEPTH {
         return ty;
     }
-    match ctx.types[ty].kind.clone() {
+    match &ctx.types[ty].kind {
         TypeKind::Class(_) => {
             let params = all_params(ctx, ty);
             let mut rewritten = Vec::with_capacity(params.len());
@@ -4148,6 +4456,7 @@ fn rewrite_quantifiers_rec(
             ty
         }
         TypeKind::Captured { wildcard, .. } => {
+            let wildcard = *wildcard;
             if let TypeKind::Wildcard {
                 ty: w_bound,
                 kind: w_kind,
@@ -4213,6 +4522,7 @@ fn rewrite_quantifiers_rec(
             kind,
             bound,
         } => {
+            let (w_ty, kind, bound) = (*w_ty, *kind, *bound);
             let b2 = rewrite_quantifiers_rec(
                 ctx,
                 w_ty,
@@ -4506,7 +4816,7 @@ fn captures_scan(
     if depth >= MAX_RECURSION_DEPTH {
         return;
     }
-    match ctx.types[ty].kind.clone() {
+    match &ctx.types[ty].kind {
         TypeKind::Class(_) => {
             if is_compound(ctx, ty) {
                 for s in direct_supertypes(ctx, ty) {
@@ -4518,9 +4828,16 @@ fn captures_scan(
                 }
             }
         }
-        TypeKind::Array { elemtype } => captures_scan(ctx, elemtype, seen, out, depth + 1),
-        TypeKind::Wildcard { ty: w_ty, .. } => captures_scan(ctx, w_ty, seen, out, depth + 1),
+        TypeKind::Array { elemtype } => {
+            let elemtype = *elemtype;
+            captures_scan(ctx, elemtype, seen, out, depth + 1);
+        }
+        TypeKind::Wildcard { ty: w_ty, .. } => {
+            let w_ty = *w_ty;
+            captures_scan(ctx, w_ty, seen, out, depth + 1);
+        }
         TypeKind::Captured { bound, lower, .. } => {
+            let (bound, lower) = (*bound, *lower);
             if seen.insert(ty) {
                 out.push(ty);
                 if let Some(b) = bound {
@@ -4530,6 +4847,7 @@ fn captures_scan(
             }
         }
         TypeKind::TypeVar { bound, .. } => {
+            let bound = *bound;
             let is_synthetic = ctx.types[ty]
                 .tsym
                 .is_some_and(|s| (ctx.syms[s].flags & flags::SYNTHETIC) != 0);
@@ -4601,7 +4919,7 @@ fn project_type(
             ProjectionKind::Downwards => None,
         };
     }
-    match ctx.types[ty].kind.clone() {
+    match &ctx.types[ty].kind {
         TypeKind::Class(c) => {
             if is_compound(ctx, ty) {
                 let comps = direct_supertypes(ctx, ty);
@@ -4620,15 +4938,17 @@ fn project_type(
                     Some(ty)
                 }
             } else {
-                let outer1 = project_type(ctx, c.outer_field, vars, pkind, seen, depth + 1)?;
+                let outer_field = c.outer_field;
+                let typarams_field = c.typarams_field.clone();
+                let outer1 = project_type(ctx, outer_field, vars, pkind, seen, depth + 1)?;
                 let Some(tsym) = ctx.types[ty].tsym else {
                     return Some(ty);
                 };
                 ctx.complete(tsym);
                 let formals = type_args(ctx, ctx.syms[tsym].ty);
-                let mut typarams1 = Vec::with_capacity(c.typarams_field.len());
-                let mut changed = outer1 != c.outer_field;
-                for (i, &actual) in c.typarams_field.iter().enumerate() {
+                let mut typarams1 = Vec::with_capacity(typarams_field.len());
+                let mut changed = outer1 != outer_field;
+                for (i, &actual) in typarams_field.iter().enumerate() {
                     let declared_bound = formals
                         .get(i)
                         .map_or(ctx.symtab.object_type, |&f| upper_bound(ctx, f));
@@ -4662,6 +4982,7 @@ fn project_type(
             }
         }
         TypeKind::Array { elemtype } => {
+            let elemtype = *elemtype;
             let e1 = project_type(ctx, elemtype, vars, pkind, seen, depth + 1)?;
             if e1 == elemtype {
                 Some(ty)
@@ -5293,20 +5614,48 @@ pub(crate) fn has_same_args_strict(
     s: TypeId,
     strict: bool,
 ) -> bool {
-    match ctx.types[t].kind.clone() {
+    match &ctx.types[t].kind {
         TypeKind::Method(m) => {
             if ctx.types[s].tag != TypeTag::Method {
                 return false;
             }
+            let m_len = m.argtypes.len();
+            let s_len = match &ctx.types[s].kind {
+                TypeKind::Method(sm) => sm.argtypes.len(),
+                _ => return false,
+            };
+            if m_len != s_len {
+                return false;
+            }
+            if m_len == 0 {
+                return true;
+            }
+            if m_len == 1 {
+                let (m0, s0) = match (&ctx.types[t].kind, &ctx.types[s].kind) {
+                    (TypeKind::Method(mm), TypeKind::Method(sm)) => {
+                        (mm.argtypes[0], sm.argtypes[0])
+                    }
+                    _ => unreachable!(),
+                };
+                return contains_type_equivalent(ctx, m0, s0);
+            }
+            let m_args = m.argtypes.clone();
             let s_args = param_types(ctx, s);
-            contains_type_equivalents(ctx, &m.argtypes, &s_args)
+            contains_type_equivalents(ctx, &m_args, &s_args)
         }
         TypeKind::ForAll { tvars, qtype } => {
+            let qtype = *qtype;
             if let TypeKind::ForAll {
                 tvars: svars,
                 qtype: sqtype,
-            } = ctx.types[s].kind.clone()
+            } = &ctx.types[s].kind
             {
+                if tvars.len() != svars.len() {
+                    return false;
+                }
+                let tvars = tvars.clone();
+                let svars = svars.clone();
+                let sqtype = *sqtype;
                 if !has_same_bounds_lists(ctx, &tvars, &svars, 0) {
                     return false;
                 }
@@ -5324,8 +5673,13 @@ pub(crate) fn has_same_args_strict(
 
 /// Do two `ForAll` types have the same bounds for quantified type variables (`Types.hasSameBounds`)?
 pub(crate) fn has_same_bounds(ctx: &mut CompilerContext<'_>, t: TypeId, s: TypeId) -> bool {
-    match (ctx.types[t].kind.clone(), ctx.types[s].kind.clone()) {
+    match (&ctx.types[t].kind, &ctx.types[s].kind) {
         (TypeKind::ForAll { tvars: l1, .. }, TypeKind::ForAll { tvars: l2, .. }) => {
+            if l1.len() != l2.len() {
+                return false;
+            }
+            let l1 = l1.clone();
+            let l2 = l2.clone();
             has_same_bounds_lists(ctx, &l1, &l2, 0)
         }
         _ => false,
@@ -5487,7 +5841,7 @@ pub(crate) fn return_type_substitutable_with_res(
 
 /// Is class symbol `sym` a subclass/subinterface of `base` (`ClassSymbol.isSubClass`)?
 pub(crate) fn is_subclass(ctx: &mut CompilerContext<'_>, sym: SymId, base: SymId) -> bool {
-    let mut seen = HashSet::new();
+    let mut seen = Vec::new();
     is_subclass_rec(ctx, sym, base, &mut seen, 0)
 }
 
@@ -5495,22 +5849,23 @@ fn is_subclass_rec(
     ctx: &mut CompilerContext<'_>,
     sym: SymId,
     base: SymId,
-    seen: &mut HashSet<SymId>,
+    seen: &mut Vec<SymId>,
     depth: usize,
 ) -> bool {
     if sym == base {
         return true;
     }
-    if depth >= MAX_RECURSION_DEPTH || !seen.insert(sym) {
+    if depth >= MAX_RECURSION_DEPTH || seen.contains(&sym) {
         return false;
     }
+    seen.push(sym);
     let base_is_intf = sym_is_interface(ctx, base);
     let mut cur = ctx.syms[sym].ty;
     let mut steps = 0;
     while ctx.types[cur].tag == TypeTag::Class && steps < MAX_RECURSION_DEPTH {
         steps += 1;
         if ctx.types[cur].tsym == Some(base) {
-            seen.remove(&sym);
+            seen.pop();
             return true;
         }
         if base_is_intf {
@@ -5518,7 +5873,7 @@ fn is_subclass_rec(
                 if let Some(isym) = ctx.types[intf].tsym
                     && is_subclass_rec(ctx, isym, base, seen, depth + 1)
                 {
-                    seen.remove(&sym);
+                    seen.pop();
                     return true;
                 }
             }
@@ -5529,7 +5884,7 @@ fn is_subclass_rec(
         }
         cur = next;
     }
-    seen.remove(&sym);
+    seen.pop();
     false
 }
 
@@ -5609,7 +5964,7 @@ pub(crate) fn is_member_of(ctx: &mut CompilerContext<'_>, sym: SymId, clazz: Sym
 }
 
 fn hidden_in(ctx: &mut CompilerContext<'_>, sym: SymId, clazz: SymId) -> bool {
-    let mut seen = HashSet::new();
+    let mut seen = Vec::new();
     match hidden_in_internal(ctx, sym, clazz, &mut seen, 0) {
         Some(found) => found != sym,
         None => false,
@@ -5620,15 +5975,16 @@ fn hidden_in_internal(
     ctx: &mut CompilerContext<'_>,
     target: SymId,
     current_class: SymId,
-    seen: &mut HashSet<SymId>,
+    seen: &mut Vec<SymId>,
     depth: usize,
 ) -> Option<SymId> {
     if Some(current_class) == ctx.syms[target].owner {
         return Some(target);
     }
-    if depth >= MAX_RECURSION_DEPTH || !seen.insert(current_class) {
+    if depth >= MAX_RECURSION_DEPTH || seen.contains(&current_class) {
         return None;
     }
+    seen.push(current_class);
     ctx.complete(current_class);
     let target_name = ctx.syms[target].name;
     let target_kind = ctx.syms[target].kind;
@@ -5636,35 +5992,58 @@ fn hidden_in_internal(
     if let SymKind::Class(ref c) = ctx.syms[current_class].detail
         && let Some(scope) = c.members_field
     {
-        let candidates = ctx.scopes.get_symbols_by_name(scope, target_name);
-        for s in candidates {
-            if ctx.syms[s].kind == target_kind
-                && (target_kind != Kind::Mth
-                    || ((ctx.syms[s].flags & flags::STATIC) != 0
-                        && is_subsignature(ctx, ctx.syms[s].ty, target_ty)))
-            {
-                seen.remove(&current_class);
-                return Some(s);
+        if target_kind != Kind::Mth {
+            let mut found = None;
+            ctx.scopes.for_each_by_name(scope, target_name, &mut |s| {
+                if found.is_none() && ctx.syms[s].kind == target_kind {
+                    found = Some(s);
+                }
+            });
+            if found.is_some() {
+                seen.pop();
+                return found;
+            }
+        } else {
+            let mut candidates = Vec::new();
+            ctx.scopes.for_each_by_name(scope, target_name, &mut |s| {
+                if ctx.syms[s].kind == Kind::Mth && (ctx.syms[s].flags & flags::STATIC) != 0 {
+                    candidates.push(s);
+                }
+            });
+            for s in candidates {
+                if is_subsignature(ctx, ctx.syms[s].ty, target_ty) {
+                    seen.pop();
+                    return Some(s);
+                }
             }
         }
     }
     let mut hidden_sym = None;
     let cur_ty = ctx.syms[current_class].ty;
-    let mut sups = vec![supertype(ctx, cur_ty)];
-    sups.extend(interfaces(ctx, cur_ty));
-    for st in sups {
-        if ctx.types[st].tag == TypeTag::Class
-            && let Some(st_sym) = ctx.types[st].tsym
+    let st = supertype(ctx, cur_ty);
+    if ctx.types[st].tag == TypeTag::Class
+        && let Some(st_sym) = ctx.types[st].tsym
+        && let Some(found) = hidden_in_internal(ctx, target, st_sym, seen, depth + 1)
+    {
+        if found == target {
+            seen.pop();
+            return Some(target);
+        }
+        hidden_sym = Some(found);
+    }
+    for intf in interfaces(ctx, cur_ty) {
+        if ctx.types[intf].tag == TypeTag::Class
+            && let Some(st_sym) = ctx.types[intf].tsym
             && let Some(found) = hidden_in_internal(ctx, target, st_sym, seen, depth + 1)
         {
             if found == target {
-                seen.remove(&current_class);
+                seen.pop();
                 return Some(target);
             }
             hidden_sym = Some(found);
         }
     }
-    seen.remove(&current_class);
+    seen.pop();
     hidden_sym
 }
 
@@ -5787,6 +6166,7 @@ pub(crate) fn implementation(
 ) -> Option<SymId> {
     let mname = ctx.syms[method].name;
     let mut t = ctx.syms[origin].ty;
+    let mut candidates = Vec::new();
     for _ in 0..MAX_RECURSION_DEPTH {
         if !matches!(ctx.types[t].tag, TypeTag::Class | TypeTag::TypeVar) {
             break;
@@ -5796,18 +6176,19 @@ pub(crate) fn implementation(
             break;
         };
         ctx.complete(c);
-        let candidates = match &ctx.syms[c].detail {
-            SymKind::Class(cd) => cd
-                .members_field
-                .map(|sc| ctx.scopes.get_symbols_by_name(sc, mname))
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        };
+        candidates.clear();
+        if let SymKind::Class(cd) = &ctx.syms[c].detail
+            && let Some(sc) = cd.members_field
+        {
+            ctx.scopes.for_each_by_name(sc, mname, &mut |sym| {
+                if ctx.syms[sym].kind == Kind::Mth && (ctx.syms[sym].flags & flags::SYNTHETIC) == 0
+                {
+                    candidates.push(sym);
+                }
+            });
+        }
         let mut best_so_far = None;
-        for sym in candidates {
-            if ctx.syms[sym].kind != Kind::Mth || (ctx.syms[sym].flags & flags::SYNTHETIC) != 0 {
-                continue;
-            }
+        for &sym in &candidates {
             if overrides_ex(ctx, sym, method, origin, check_result, true) {
                 best_so_far = Some(sym);
                 if (ctx.syms[sym].flags & flags::ABSTRACT) == 0 {
@@ -5850,7 +6231,7 @@ fn collect_members_closure(
     if depth >= MAX_RECURSION_DEPTH {
         return;
     }
-    match ctx.types[site].kind.clone() {
+    match &ctx.types[site].kind {
         TypeKind::Class(_) => {
             let Some(csym) = ctx.types[site].tsym else {
                 return;
@@ -5881,10 +6262,12 @@ fn collect_members_closure(
             }
         }
         TypeKind::ForAll { qtype, .. } => {
+            let qtype = *qtype;
             collect_members_closure(ctx, qtype, skip_interface, seen, out, depth + 1);
         }
         TypeKind::UndetVar(u) => {
-            collect_members_closure(ctx, u.qtype, skip_interface, seen, out, depth + 1);
+            let q = u.qtype;
+            collect_members_closure(ctx, q, skip_interface, seen, out, depth + 1);
         }
         _ => {}
     }
@@ -6646,7 +7029,9 @@ fn assemble_sig_rec(ctx: &mut CompilerContext<'_>, ty: TypeId, out: &mut String,
             out.push(';');
         }
         TypeTag::ForAll => {
-            if let TypeKind::ForAll { tvars, qtype } = ctx.types[ty].kind.clone() {
+            if let TypeKind::ForAll { tvars, qtype } = &ctx.types[ty].kind {
+                let tvars = tvars.clone();
+                let qtype = *qtype;
                 assemble_params_sig_rec(ctx, &tvars, out, depth + 1);
                 assemble_sig_rec(ctx, qtype, out, depth + 1);
             }
@@ -6684,7 +7069,7 @@ fn assemble_class_sig_rec(
         return;
     };
     let outer = enclosing_type(ctx, ty);
-    if !all_params(ctx, outer).is_empty() && depth < MAX_RECURSION_DEPTH {
+    if has_all_params(ctx, outer) && depth < MAX_RECURSION_DEPTH {
         let owner_is_mth = ctx.syms[c]
             .owner
             .is_some_and(|o| ctx.syms[o].kind == Kind::Mth);

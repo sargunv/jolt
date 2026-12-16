@@ -24,8 +24,6 @@
     reason = "complete 1:1 javac Resolve.java resolution engine and cross-module contracts"
 )]
 
-use hashbrown::HashSet;
-
 use crate::code::{
     Completer, Kind, KindSelector, ResolveErrorData, ScopeId, ScopeKind, SymData, SymId, SymKind,
     TypeId, TypeKind, TypeTag, flags, types,
@@ -1037,8 +1035,19 @@ pub(crate) fn find_ident_in_package(
     if kind.contains(KindSelector::TYP) {
         // Check package's member scope first (catches source classes in this package)
         if let Some(pscope) = package_members_scope(ctx, pck) {
-            for sym in ctx.scopes.get_symbols_by_name(pscope, name) {
+            let mut first = None;
+            let mut rest = Vec::new();
+            ctx.scopes.for_each_by_name(pscope, name, &mut |sym| {
                 if ctx.syms[sym].kind == Kind::Typ {
+                    if first.is_none() {
+                        first = Some(sym);
+                    } else {
+                        rest.push(sym);
+                    }
+                }
+            });
+            if let Some(first_sym) = first {
+                for sym in std::iter::once(first_sym).chain(rest) {
                     if is_accessible(ctx, env, ctx.symtab.no_type, sym) {
                         return sym;
                     }
@@ -1092,8 +1101,19 @@ pub(crate) fn find_ident_in_package(
         }
         // Check package scope
         if let Some(pscope) = package_members_scope(ctx, pck) {
-            for sym in ctx.scopes.get_symbols_by_name(pscope, name) {
+            let mut first = None;
+            let mut rest = Vec::new();
+            ctx.scopes.for_each_by_name(pscope, name, &mut |sym| {
                 if ctx.syms[sym].kind == Kind::Pck {
+                    if first.is_none() {
+                        first = Some(sym);
+                    } else {
+                        rest.push(sym);
+                    }
+                }
+            });
+            if let Some(first_sym) = first {
+                for sym in std::iter::once(first_sym).chain(rest) {
                     ctx.complete(sym);
                     if (ctx.syms[sym].flags & flags::EXISTS) != 0 {
                         return sym;
@@ -1171,19 +1191,20 @@ fn find_type_var(
     static_only: bool,
 ) -> SymId {
     let scope = ctx.envs[env].info.scope;
-    for sym in ctx.scopes.get_symbols_by_name(scope, name) {
-        if ctx.syms[sym].kind == Kind::Typ {
-            if matches!(ctx.syms[sym].detail, SymKind::TypeVariable)
-                && (static_only
-                    || (is_static_env(ctx, env)
-                        && ctx.syms[sym]
-                            .owner
-                            .is_some_and(|o| ctx.syms[o].kind == Kind::Typ)))
-            {
-                return static_error(ctx, sym);
-            }
-            return sym;
+    if let Some(sym) = ctx
+        .scopes
+        .find_by_name(scope, name, &mut |sym| ctx.syms[sym].kind == Kind::Typ)
+    {
+        if matches!(ctx.syms[sym].detail, SymKind::TypeVariable)
+            && (static_only
+                || (is_static_env(ctx, env)
+                    && ctx.syms[sym]
+                        .owner
+                        .is_some_and(|o| ctx.syms[o].kind == Kind::Typ)))
+        {
+            return static_error(ctx, sym);
         }
+        return sym;
     }
     absent_type(ctx)
 }
@@ -1327,20 +1348,31 @@ pub(crate) fn find_global_type(
         };
 
     // 1. Toplevel scope (declarations in current compilation unit)
-    if let Some(ts) = toplevel_scope {
-        for sym in ctx.scopes.get_symbols_by_name(ts, name) {
-            if ctx.syms[sym].kind == Kind::Typ {
-                ctx.complete(sym);
-                return sym;
-            }
-        }
+    if let Some(ts) = toplevel_scope
+        && let Some(sym) = ctx
+            .scopes
+            .find_by_name(ts, name, &mut |sym| ctx.syms[sym].kind == Kind::Typ)
+    {
+        ctx.complete(sym);
+        return sym;
     }
 
     // 2. Named import scope (single-type & single-static imports)
     if let Some(nis) = named_import_scope {
-        let mut found: Option<SymId> = None;
-        for sym in ctx.scopes.get_symbols_by_name(nis, name) {
+        let mut first = None;
+        let mut rest = Vec::new();
+        ctx.scopes.for_each_by_name(nis, name, &mut |sym| {
             if ctx.syms[sym].kind == Kind::Typ {
+                if first.is_none() {
+                    first = Some(sym);
+                } else {
+                    rest.push(sym);
+                }
+            }
+        });
+        let mut found: Option<SymId> = None;
+        if let Some(first_sym) = first {
+            for sym in std::iter::once(first_sym).chain(rest) {
                 if !is_accessible(ctx, env, ctx.symtab.no_type, sym) {
                     let ae = access_error(ctx, sym);
                     best = pick_better(ctx, best, ae);
@@ -1397,8 +1429,19 @@ pub(crate) fn find_global_type(
                     best = pick_better(ctx, best, sym);
                 }
             } else {
-                for sym in ctx.scopes.get_symbols_by_name(sub, name) {
+                let mut first = None;
+                let mut rest = Vec::new();
+                ctx.scopes.for_each_by_name(sub, name, &mut |sym| {
                     if ctx.syms[sym].kind == Kind::Typ {
+                        if first.is_none() {
+                            first = Some(sym);
+                        } else {
+                            rest.push(sym);
+                        }
+                    }
+                });
+                if let Some(first_sym) = first {
+                    for sym in std::iter::once(first_sym).chain(rest) {
                         if !is_accessible(ctx, env, ctx.symtab.no_type, sym) {
                             let ae = access_error(ctx, sym);
                             best = pick_better(ctx, best, ae);
@@ -1455,13 +1498,13 @@ pub(crate) fn find_var(ctx: &mut CompilerContext<'_>, env: EnvId, name: NameId) 
 
         // 1. Check lexical scope of `e` (locals, parameters, pattern bindings) BEFORE updating `static_only`
         let scope = ctx.envs[e].info.scope;
-        for sym in ctx.scopes.get_symbols_by_name(scope, name) {
-            if ctx.syms[sym].kind == Kind::Var && (ctx.syms[sym].flags & flags::SYNTHETIC) == 0 {
-                if static_only {
-                    return static_error(ctx, sym);
-                }
-                return sym;
+        if let Some(sym) = ctx.scopes.find_by_name(scope, name, &mut |sym| {
+            ctx.syms[sym].kind == Kind::Var && (ctx.syms[sym].flags & flags::SYNTHETIC) == 0
+        }) {
+            if static_only {
+                return static_error(ctx, sym);
             }
+            return sym;
         }
 
         if is_static_env(ctx, e) {
@@ -1555,27 +1598,22 @@ fn import_scope_symbols_with_origin(
     name: NameId,
 ) -> Vec<(SymId, SymId)> {
     use crate::code::ScopeKind;
+    let mut out = Vec::new();
     match &ctx.scopes[scope].kind {
         ScopeKind::Compound { sub_scopes } => {
-            let subs = sub_scopes.clone();
-            let mut out = Vec::new();
-            for sub in subs {
+            for &sub in sub_scopes {
                 let origin = ctx.scopes[sub].owner;
-                for sym in ctx.scopes.get_symbols_by_name(sub, name) {
-                    out.push((sym, origin));
-                }
+                ctx.scopes
+                    .for_each_by_name(sub, name, &mut |sym| out.push((sym, origin)));
             }
-            out
         }
         _ => {
             let origin = ctx.scopes[scope].owner;
             ctx.scopes
-                .get_symbols_by_name(scope, name)
-                .into_iter()
-                .map(|sym| (sym, origin))
-                .collect()
+                .for_each_by_name(scope, name, &mut |sym| out.push((sym, origin)));
         }
     }
+    out
 }
 
 fn clone_sym_with_owner(ctx: &mut CompilerContext<'_>, sym: SymId, new_owner: SymId) -> SymId {
@@ -1618,7 +1656,7 @@ fn find_field_with_access_site(
             access_site,
             name,
             ctx.symtab.array_class,
-            &mut HashSet::new(),
+            &mut Vec::new(),
         );
     }
     // TypeVar / Captured / Wildcard -> search upper bound, preserving `access_site` so private
@@ -1656,7 +1694,7 @@ fn find_field_with_access_site(
     if csym == ctx.symtab.no_symbol {
         return absent_var(ctx);
     }
-    find_field_rec(ctx, env, access_site, name, csym, &mut HashSet::new())
+    find_field_rec(ctx, env, access_site, name, csym, &mut Vec::new())
 }
 
 fn find_field_rec(
@@ -1665,23 +1703,24 @@ fn find_field_rec(
     site: TypeId,
     name: NameId,
     csym: SymId,
-    visited: &mut HashSet<SymId>,
+    visited: &mut Vec<SymId>,
 ) -> SymId {
-    if !visited.insert(csym) {
+    if visited.contains(&csym) {
         return absent_var(ctx);
     }
+    visited.push(csym);
     let mut best = absent_var(ctx);
 
     // 1. Direct members of `csym`
-    if let Some(mscope) = class_members_scope(ctx, csym) {
-        for sym in ctx.scopes.get_symbols_by_name(mscope, name) {
-            if ctx.syms[sym].kind == Kind::Var {
-                if is_accessible(ctx, env, site, sym) {
-                    return sym;
-                }
-                return access_error(ctx, sym);
-            }
+    if let Some(mscope) = class_members_scope(ctx, csym)
+        && let Some(sym) = ctx
+            .scopes
+            .find_by_name(mscope, name, &mut |sym| ctx.syms[sym].kind == Kind::Var)
+    {
+        if is_accessible(ctx, env, site, sym) {
+            return sym;
         }
+        return access_error(ctx, sym);
     }
 
     let ctype = ctx.syms[csym].ty;
@@ -1773,7 +1812,7 @@ fn find_member_type_with_access_site(
     if csym == ctx.symtab.no_symbol {
         return absent_type(ctx);
     }
-    find_member_type_rec(ctx, env, access_site, name, csym, &mut HashSet::new())
+    find_member_type_rec(ctx, env, access_site, name, csym, &mut Vec::new())
 }
 
 /// Look up a direct (non-inherited) member type `name` declared on `csym`
@@ -1786,15 +1825,15 @@ fn find_immediate_member_type(
     csym: SymId,
 ) -> SymId {
     // 1. Direct member types of `csym`
-    if let Some(mscope) = class_members_scope(ctx, csym) {
-        for sym in ctx.scopes.get_symbols_by_name(mscope, name) {
-            if ctx.syms[sym].kind == Kind::Typ {
-                if is_accessible(ctx, env, site, sym) {
-                    return sym;
-                }
-                return access_error(ctx, sym);
-            }
+    if let Some(mscope) = class_members_scope(ctx, csym)
+        && let Some(sym) = ctx
+            .scopes
+            .find_by_name(mscope, name, &mut |sym| ctx.syms[sym].kind == Kind::Typ)
+    {
+        if is_accessible(ctx, env, site, sym) {
+            return sym;
         }
+        return access_error(ctx, sym);
     }
 
     // 1b. Binary inner class fallback: try loading `<flatname>$<name>` directly from classpath
@@ -1822,8 +1861,7 @@ fn find_inherited_member_type(
     name: NameId,
     csym: SymId,
 ) -> SymId {
-    let mut visited = HashSet::new();
-    visited.insert(csym);
+    let mut visited = vec![csym];
     let mut best = absent_type(ctx);
     let ctype = ctx.syms[csym].ty;
 
@@ -1854,11 +1892,12 @@ fn find_member_type_rec(
     site: TypeId,
     name: NameId,
     csym: SymId,
-    visited: &mut HashSet<SymId>,
+    visited: &mut Vec<SymId>,
 ) -> SymId {
-    if !visited.insert(csym) {
+    if visited.contains(&csym) {
         return absent_type(ctx);
     }
+    visited.push(csym);
     let imm = find_immediate_member_type(ctx, env, site, name, csym);
     if ctx.syms[imm].kind != Kind::AbsentTyp {
         return imm;
@@ -2151,17 +2190,18 @@ fn source_constructor_type(ctx: &mut CompilerContext<'_>, sym: SymId, mtype: Typ
     if extra_len == 0 && cap_len == 0 {
         return mtype;
     }
-    match ctx.types[mtype].kind.clone() {
+    match &ctx.types[mtype].kind {
         TypeKind::Method(mt) if mt.argtypes.len() == extra_len + user_len + cap_len => {
             let end = mt.argtypes.len() - cap_len;
-            ctx.types.alloc_method(
-                mt.argtypes[extra_len..end].to_vec(),
-                mt.restype,
-                mt.thrown,
-                ctx.symtab.method_class,
-            )
+            let argtypes = mt.argtypes[extra_len..end].to_vec();
+            let restype = mt.restype;
+            let thrown = mt.thrown.clone();
+            ctx.types
+                .alloc_method(argtypes, restype, thrown, ctx.symtab.method_class)
         }
         TypeKind::ForAll { tvars, qtype } => {
+            let qtype = *qtype;
+            let tvars = tvars.clone();
             let inner = source_constructor_type(ctx, sym, qtype);
             if inner == qtype {
                 mtype
@@ -2350,21 +2390,24 @@ fn apply_explicit_typeargs(
     mtype: TypeId,
     typeargtypes: &[TypeId],
 ) -> Result<TypeId, String> {
-    let TypeKind::ForAll { ref tvars, qtype } = ctx.types[mtype].kind.clone() else {
-        return Ok(mtype);
+    let (tvars, qtype) = match &ctx.types[mtype].kind {
+        TypeKind::ForAll { tvars, qtype } => {
+            if typeargtypes.len() != tvars.len() {
+                return Err(format!(
+                    "(compiler.misc.wrong.number.type.args: {})",
+                    tvars.len()
+                ));
+            }
+            (tvars.clone(), *qtype)
+        }
+        _ => return Ok(mtype),
     };
-    if typeargtypes.len() != tvars.len() {
-        return Err(format!(
-            "(compiler.misc.wrong.number.type.args: {})",
-            tvars.len()
-        ));
-    }
     for (&actual_ta, &tvar) in typeargtypes.iter().zip(tvars.iter()) {
         if ctx.types[actual_ta].tag == TypeTag::Error {
             continue;
         }
         let raw_bound = types::upper_bound(ctx, tvar);
-        let bound = types::subst(ctx, raw_bound, tvars, typeargtypes);
+        let bound = types::subst(ctx, raw_bound, &tvars, typeargtypes);
         let mut warn = false;
         if !types::is_subtype_unchecked(ctx, actual_ta, bound, &mut warn) {
             return Err(format!(
@@ -2374,7 +2417,7 @@ fn apply_explicit_typeargs(
             ));
         }
     }
-    Ok(types::subst(ctx, qtype, tvars, typeargtypes))
+    Ok(types::subst(ctx, qtype, &tvars, typeargtypes))
 }
 
 #[inline(never)]
@@ -2614,16 +2657,15 @@ fn raw_instantiate_non_generic(
 
     inf_ctx.unchecked |= warn;
     let final_mtype = if inf_ctx.unchecked
-        && let TypeKind::Method(m) = ctx.types[mtype].kind.clone()
+        && let TypeKind::Method(ref m) = ctx.types[mtype].kind
     {
-        let erased_ret = types::erasure(ctx, m.restype);
-        let erased_thrown = types::erasure_list(ctx, &m.thrown);
-        ctx.types.alloc_method(
-            m.argtypes,
-            erased_ret,
-            erased_thrown,
-            ctx.symtab.method_class,
-        )
+        let restype = m.restype;
+        let argtypes = m.argtypes.clone();
+        let thrown = m.thrown.clone();
+        let erased_ret = types::erasure(ctx, restype);
+        let erased_thrown = types::erasure_list(ctx, &thrown);
+        ctx.types
+            .alloc_method(argtypes, erased_ret, erased_thrown, ctx.symtab.method_class)
     } else {
         mtype
     };
@@ -3109,18 +3151,30 @@ fn is_more_specific_functional_arg(
         return false;
     }
 
-    let (tvars1, m1_ty) = match ctx.types[d1].kind.clone() {
-        TypeKind::ForAll { tvars, qtype } => (tvars, qtype),
-        _ => (Vec::new(), d1),
+    let (tvars1_len, m1_ty) = match &ctx.types[d1].kind {
+        TypeKind::ForAll { tvars, qtype } => (tvars.len(), *qtype),
+        _ => (0, d1),
     };
-    let (tvars2, m2_ty) = match ctx.types[d2].kind.clone() {
-        TypeKind::ForAll { tvars, qtype } => (tvars, qtype),
-        _ => (Vec::new(), d2),
+    let (tvars2_len, m2_ty) = match &ctx.types[d2].kind {
+        TypeKind::ForAll { tvars, qtype } => (tvars.len(), *qtype),
+        _ => (0, d2),
     };
-    if tvars1.len() != tvars2.len() {
+    if tvars1_len != tvars2_len {
         return false;
     }
+    let tvars1 = if tvars1_len > 0 {
+        match &ctx.types[d1].kind {
+            TypeKind::ForAll { tvars, .. } => tvars.clone(),
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
     let m2_adapted = if !tvars1.is_empty() {
+        let tvars2 = match &ctx.types[d2].kind {
+            TypeKind::ForAll { tvars, .. } => tvars.clone(),
+            _ => Vec::new(),
+        };
         // JLS §15.12.2.5: adapt d2's type parameters to d1's and verify identical bounds.
         for (&tv1, &tv2) in tvars1.iter().zip(tvars2.iter()) {
             let b1 = types::upper_bound(ctx, tv1);
@@ -3191,15 +3245,15 @@ fn is_more_specific_functional_arg(
             return false;
         }
         let cloned_inner = tree_info::skip_parens(&ctx.trees, cloned);
-        let res_types: Vec<TypeId> = match ctx.trees[cloned_inner].kind.clone() {
+        let res_types: Vec<TypeId> = match &ctx.trees[cloned_inner].kind {
             TreeKind::MemberReference {
                 mode,
                 expr,
                 referent_type,
                 ..
             } => {
-                if mode == RefMode::New {
-                    ctx.trees[expr].ty.into_iter().collect()
+                if *mode == RefMode::New {
+                    ctx.trees[*expr].ty.into_iter().collect()
                 } else {
                     referent_type
                         .map(|mt| types::return_type(ctx, mt))
@@ -3207,7 +3261,7 @@ fn is_more_specific_functional_arg(
                         .collect()
                 }
             }
-            TreeKind::Lambda { body, .. } => collect_lambda_return_expr_trees(ctx, body)
+            TreeKind::Lambda { body, .. } => collect_lambda_return_expr_trees(ctx, *body)
                 .into_iter()
                 .filter_map(|e| ctx.trees[e].ty)
                 .collect(),
@@ -3235,7 +3289,7 @@ fn is_more_specific_functional_arg(
 
     // JLS §15.12.2.5: if `r1` and `r2` are both functional interface types and `arg_tree` is an
     // explicitly typed lambda, recursively check each return expression against `(r1, r2)`.
-    if let TreeKind::Lambda { body, .. } = ctx.trees[inner].kind.clone()
+    if let TreeKind::Lambda { body, .. } = ctx.trees[inner].kind
         && types::find_descriptor_type(ctx, r1).is_some()
         && types::find_descriptor_type(ctx, r2).is_some()
     {
@@ -3416,7 +3470,7 @@ fn find_method_with_access_site(
     // Handle array types (methods of `Array` like `clone()` and `Object`)
     if ctx.types[target_ty].tag == TypeTag::Array {
         let mut best = absent_method(ctx);
-        let mut visited = HashSet::new();
+        let mut visited = Vec::new();
         best = find_method_in_class(
             ctx,
             env,
@@ -3461,7 +3515,7 @@ fn find_method_with_access_site(
     // (matching javac `Resolve.findMethod` lines 1900-1924).
     if types::is_intersection(ctx, target_ty) {
         let mut best = absent_method(ctx);
-        let mut visited = HashSet::new();
+        let mut visited = Vec::new();
         let st = types::supertype(ctx, target_ty);
         if st != ctx.symtab.no_type
             && let Some(ssym) = ctx.types[st].tsym
@@ -3516,7 +3570,7 @@ fn find_method_with_access_site(
         return absent_method(ctx);
     };
     let best = absent_method(ctx);
-    let mut visited = HashSet::new();
+    let mut visited = Vec::new();
     find_method_in_class(
         ctx,
         env,
@@ -3547,26 +3601,38 @@ fn find_method_in_class(
     mut best: SymId,
     allow_boxing: bool,
     use_varargs: bool,
-    visited: &mut HashSet<SymId>,
+    visited: &mut Vec<SymId>,
 ) -> SymId {
-    if !visited.insert(csym) {
+    if visited.contains(&csym) {
         return best;
     }
+    visited.push(csym);
     let is_ctor = name == ctx.names.init;
 
     // 1. Direct methods in `csym`
     if let Some(mscope) = class_members_scope(ctx, csym) {
-        let syms = ctx.scopes.get_symbols_by_name(mscope, name);
-        for sym in syms {
+        let csym_is_interface = ctx.syms[csym].is_interface();
+        let site_is_not_csym = ctx.types[site].tsym != Some(csym);
+        let mut first = None;
+        let mut rest = Vec::new();
+        ctx.scopes.for_each_by_name(mscope, name, &mut |sym| {
             if ctx.syms[sym].kind == Kind::Mth {
                 // Static and private methods on interfaces are NOT inherited by subtypes (JLS §8.4.8, §9.2)
                 let sym_is_noninherited_intf = (ctx.syms[sym].is_static()
                     || (ctx.syms[sym].flags & flags::PRIVATE) != 0)
-                    && ctx.syms[csym].is_interface()
-                    && ctx.types[site].tsym != Some(csym);
-                if sym_is_noninherited_intf {
-                    continue;
+                    && csym_is_interface
+                    && site_is_not_csym;
+                if !sym_is_noninherited_intf {
+                    if first.is_none() {
+                        first = Some(sym);
+                    } else {
+                        rest.push(sym);
+                    }
                 }
+            }
+        });
+        if let Some(first_sym) = first {
+            for sym in std::iter::once(first_sym).chain(rest) {
                 best = select_best(
                     ctx,
                     env,
@@ -4524,15 +4590,15 @@ pub(crate) fn find_diamond(
         .alloc_class(base_outer, fresh_class_tvars.clone(), csym);
 
     // Collect accessible constructors of `csym`
-    let ctors: Vec<SymId> = class_members_scope(ctx, csym)
-        .map(|scope| {
-            ctx.scopes
-                .get_symbols_by_name(scope, ctx.names.init)
-                .into_iter()
-                .filter(|&s| ctx.syms[s].kind == Kind::Mth)
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut ctors = Vec::new();
+    if let Some(scope) = class_members_scope(ctx, csym) {
+        ctx.scopes
+            .for_each_by_name(scope, ctx.names.init, &mut |s| {
+                if ctx.syms[s].kind == Kind::Mth {
+                    ctors.push(s);
+                }
+            });
+    }
 
     let phases = [
         MethodResolutionPhase::Basic,
@@ -4557,13 +4623,20 @@ pub(crate) fn find_diamond(
                 continue;
             }
             let ctor_mt = types::member_type(ctx, fresh_decl_ty, ctor);
-            let (ctor_tvars, base_mt) = match ctx.types[ctor_mt].kind.clone() {
-                TypeKind::ForAll { tvars, qtype } => (tvars, qtype),
-                _ => (Vec::new(), ctor_mt),
+            let (ctor_tvars, base_mt) = match &ctx.types[ctor_mt].kind {
+                TypeKind::ForAll { tvars, qtype } => {
+                    if !typeargtypes.is_empty() && typeargtypes.len() != tvars.len() {
+                        continue;
+                    }
+                    (tvars.clone(), *qtype)
+                }
+                _ => {
+                    if !typeargtypes.is_empty() {
+                        continue;
+                    }
+                    (Vec::new(), ctor_mt)
+                }
             };
-            if !typeargtypes.is_empty() && typeargtypes.len() != ctor_tvars.len() {
-                continue;
-            }
 
             // Build synthetic diamond constructor type: `<FreshClassTVars, CtorTVars>(params) -> BaseOuter.DeclClass<FreshClassTVars>`
             let synth_params: Vec<TypeId> = types::param_types(ctx, base_mt);
@@ -5153,7 +5226,7 @@ fn classify_overload_kind(
     };
     let mut count = 0usize;
     let mut has_generic_or_varargs = false;
-    let mut visited = HashSet::new();
+    let mut visited = Vec::new();
     count_methods_by_name(
         ctx,
         csym,
@@ -5177,13 +5250,14 @@ fn count_methods_by_name(
     name: NameId,
     count: &mut usize,
     has_generic_or_varargs: &mut bool,
-    visited: &mut HashSet<SymId>,
+    visited: &mut Vec<SymId>,
 ) {
-    if !visited.insert(csym) {
+    if visited.contains(&csym) {
         return;
     }
+    visited.push(csym);
     if let Some(mscope) = class_members_scope(ctx, csym) {
-        for sym in ctx.scopes.get_symbols_by_name(mscope, name) {
+        ctx.scopes.for_each_by_name(mscope, name, &mut |sym| {
             if ctx.syms[sym].kind == Kind::Mth && (ctx.syms[sym].flags & flags::BRIDGE) == 0 {
                 *count += 1;
                 if matches!(ctx.types[ctx.syms[sym].ty].kind, TypeKind::ForAll { .. })
@@ -5192,7 +5266,7 @@ fn count_methods_by_name(
                     *has_generic_or_varargs = true;
                 }
             }
-        }
+        });
     }
     if name == ctx.names.init {
         return;

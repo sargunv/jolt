@@ -15,6 +15,8 @@ pub(super) struct Image {
     index: Vec<u8>,
     slots: usize,
     strings: usize,
+    /// Cache `/packages/<dot_pkg>` -> owning module names (empty if not a JDK package).
+    package_modules: hashbrown::HashMap<String, Vec<String>>,
 }
 
 impl Image {
@@ -43,6 +45,7 @@ impl Image {
             index,
             slots,
             strings,
+            package_modules: hashbrown::HashMap::new(),
         };
         // A jlink image may compress its resources. Let JMODs handle that case.
         if let Some(row) = image.find("/java.base/java/lang/Object.class")?
@@ -106,20 +109,30 @@ impl Image {
         Class::parse(&bytes, name, proprietary).map(Some)
     }
 
+    fn package_owner_modules(&mut self, package: &str) -> Result<&[String]> {
+        if !self.package_modules.contains_key(package) {
+            let mut mods = Vec::new();
+            if let Some(row) = self.find(&format!("/packages/{}", package.replace('/', ".")))? {
+                let owners = self.read(&row)?;
+                for owner in owners.chunks_exact(8) {
+                    if word(owner, 0)? != 0 {
+                        // This module contains only subpackages.
+                        continue;
+                    }
+                    mods.push(self.string(word(owner, 4)? as usize)?.to_owned());
+                }
+            }
+            self.package_modules.insert(package.to_owned(), mods);
+        }
+        Ok(self.package_modules[package].as_slice())
+    }
+
     pub(super) fn read_raw_class(&mut self, name: &str) -> Result<Option<(Vec<u8>, String)>> {
         let Some((package, _)) = name.rsplit_once('/') else {
             return Ok(None);
         };
-        let Some(row) = self.find(&format!("/packages/{}", package.replace('/', ".")))? else {
-            return Ok(None);
-        };
-        let owners = self.read(&row)?;
-        for owner in owners.chunks_exact(8) {
-            if word(owner, 0)? != 0 {
-                // This module contains only subpackages.
-                continue;
-            }
-            let module = self.string(word(owner, 4)? as usize)?.to_owned();
+        let modules: Vec<String> = self.package_owner_modules(package)?.to_vec();
+        for module in modules {
             let key = format!("/{module}/{name}.class");
             if let Some(row) = self.find(&key)? {
                 return Ok(Some((self.read(&row)?, module)));
@@ -130,16 +143,9 @@ impl Image {
 
     /// List direct `.class` simple names in a slash-separated package inside the JDK image.
     pub(super) fn list_package_classes(&mut self, package: &str) -> Result<Vec<String>> {
-        let Some(row) = self.find(&format!("/packages/{}", package.replace('/', ".")))? else {
-            return Ok(Vec::new());
-        };
-        let owners = self.read(&row)?;
+        let modules: Vec<String> = self.package_owner_modules(package)?.to_vec();
         let mut names = Vec::new();
-        for owner in owners.chunks_exact(8) {
-            if word(owner, 0)? != 0 {
-                continue;
-            }
-            let module = self.string(word(owner, 4)? as usize)?.to_owned();
+        for module in modules {
             let dir_key = format!("/{module}/{package}");
             if let Some(dir_row) = self.find(&dir_key)? {
                 let directory = self.read(&dir_row)?;

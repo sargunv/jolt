@@ -204,6 +204,7 @@ pub(crate) fn flush(ctx: &mut CompilerContext<'_>) {
         return;
     }
 
+    let mut need_sig_org = true;
     loop {
         let next = STATE.with(|s| {
             let mut st = s.borrow_mut();
@@ -213,6 +214,7 @@ pub(crate) fn flush(ctx: &mut CompilerContext<'_>) {
                 .or_else(|| st.normal_queue.pop_front())
         });
         if let Some(task) = next {
+            need_sig_org = true;
             match task {
                 AnnotateTask::DeclAnnotations {
                     annotations,
@@ -243,7 +245,10 @@ pub(crate) fn flush(ctx: &mut CompilerContext<'_>) {
         // before running `validate_queue` (`Annotate.flush`, lines 194-205), so
         // `separate_annotations_kinds` moves `TYPE_USE` annotations off declaration
         // metadata before `Check.validateAnnotation` trims generated record members.
-        organize_pending_sig_classes(ctx);
+        if need_sig_org {
+            organize_pending_sig_classes(ctx);
+            need_sig_org = false;
+        }
 
         let next_val = STATE.with(|s| s.borrow_mut().validate_queue.pop_front());
         let Some(vtask) = next_val else {
@@ -2230,19 +2235,22 @@ impl TypeAnnotationOrganizer<'_, '_> {
     }
 
     fn prevalidate_anon_extends(&mut self, expr: TreeId) {
-        match self.ctx.trees[expr].kind.clone() {
+        match &self.ctx.trees[expr].kind {
             TreeKind::NewClass {
                 def: Some(_),
                 clazz,
                 args,
                 ..
             } => {
+                let clazz = *clazz;
+                let args = args.clone();
                 self.prevalidate_type_tree(clazz);
                 for a in args {
                     self.prevalidate_anon_extends(a);
                 }
             }
             TreeKind::Parens { expr: inner } | TreeKind::TypeCast { expr: inner, .. } => {
+                let inner = *inner;
                 self.prevalidate_anon_extends(inner);
             }
             _ => {}
@@ -2250,13 +2258,15 @@ impl TypeAnnotationOrganizer<'_, '_> {
     }
 
     fn prevalidate_type_tree(&mut self, tree: TreeId) {
-        match self.ctx.trees[tree].kind.clone() {
+        match &self.ctx.trees[tree].kind {
             TreeKind::AnnotatedType {
                 annotations,
                 underlying_type,
             } => {
+                let underlying_type = *underlying_type;
                 let first = PREPROCESSED_TYPE_TREES.with(|s| s.borrow_mut().insert(tree));
                 if first {
+                    let annotations = annotations.clone();
                     let _ = enter_type_annotations_compounds(
                         self.ctx,
                         &annotations,
@@ -2268,13 +2278,21 @@ impl TypeAnnotationOrganizer<'_, '_> {
                 self.prevalidate_type_tree(underlying_type);
             }
             TreeKind::TypeApply { clazz, arguments } => {
+                let clazz = *clazz;
+                let arguments = arguments.clone();
                 self.prevalidate_type_tree(clazz);
                 for a in arguments {
                     self.prevalidate_type_tree(a);
                 }
             }
-            TreeKind::TypeArray { elemtype } => self.prevalidate_type_tree(elemtype),
-            TreeKind::Wildcard { inner: Some(i), .. } => self.prevalidate_type_tree(i),
+            TreeKind::TypeArray { elemtype } => {
+                let elemtype = *elemtype;
+                self.prevalidate_type_tree(elemtype);
+            }
+            TreeKind::Wildcard { inner: Some(i), .. } => {
+                let i = *i;
+                self.prevalidate_type_tree(i);
+            }
             _ => {}
         }
     }
@@ -2367,7 +2385,7 @@ impl TypeAnnotationOrganizer<'_, '_> {
         reason = "exhaustive AST traversal for TypeAnnotations"
     )]
     fn visit(&mut self, tree: TreeId) {
-        match self.ctx.trees[tree].kind.clone() {
+        match &self.ctx.trees[tree].kind {
             TreeKind::ClassDecl { .. } => {
                 // Nested classes get their own `organize_type_annotations_class` call.
             }
@@ -2383,13 +2401,18 @@ impl TypeAnnotationOrganizer<'_, '_> {
                 sym,
                 ..
             } => {
-                let Some(msym) = sym else {
+                let Some(msym) = *sym else {
                     return;
                 };
+                let (mods, restype, recvparam, body, default_value) =
+                    (*mods, *restype, *recvparam, *body, *default_value);
                 let prev_owner = self.owner_sym;
                 self.owner_sym = msym;
 
                 if self.sig_only {
+                    let typarams = typarams.clone();
+                    let params = params.clone();
+                    let thrown = thrown.clone();
                     // Match javac ordering: `MemberEnter.signature` attaches non-modifier
                     // `JCAnnotatedType` annotations on `restype`, `typarams`, and `thrown`
                     // directly to `msym` before `TypeAnnotations.visitMethodDef` separates
@@ -2490,6 +2513,7 @@ impl TypeAnnotationOrganizer<'_, '_> {
                 sym,
                 ..
             } => {
+                let (mods, name, vartype, init, sym) = (*mods, *name, *vartype, *init, *sym);
                 if self.sig_only {
                     if let Some(vsym) = sym {
                         let is_field = self.ctx.syms[vsym].kind == Kind::Var
@@ -2682,8 +2706,10 @@ impl TypeAnnotationOrganizer<'_, '_> {
                 annotations,
                 underlying_type,
             } => {
+                let underlying_type = *underlying_type;
                 let already = PREPROCESSED_TYPE_TREES.with(|s| s.borrow().contains(&tree));
                 if !already {
+                    let annotations = annotations.clone();
                     let compounds = enter_type_annotations_compounds(
                         self.ctx,
                         &annotations,
@@ -2708,7 +2734,9 @@ impl TypeAnnotationOrganizer<'_, '_> {
                 bounds,
                 ..
             } => {
+                let bounds = bounds.clone();
                 if !annotations.is_empty() {
+                    let annotations = annotations.clone();
                     let compounds = enter_type_annotations_compounds(
                         self.ctx,
                         &annotations,
@@ -2730,26 +2758,37 @@ impl TypeAnnotationOrganizer<'_, '_> {
                     self.scan(b);
                 }
             }
-            TreeKind::TypeArray { elemtype } => self.scan(elemtype),
+            TreeKind::TypeArray { elemtype } => {
+                let elemtype = *elemtype;
+                self.scan(elemtype);
+            }
             TreeKind::TypeApply { clazz, arguments } => {
+                let clazz = *clazz;
+                let arguments = arguments.clone();
                 self.scan(clazz);
                 for a in arguments {
                     self.scan(a);
                 }
             }
-            TreeKind::Wildcard { inner: Some(i), .. } => self.scan(i),
+            TreeKind::Wildcard { inner: Some(i), .. } => {
+                let i = *i;
+                self.scan(i);
+            }
             TreeKind::TypeIntersection { bounds } => {
+                let bounds = bounds.clone();
                 for b in bounds {
                     self.scan(b);
                 }
             }
             TreeKind::TypeUnion { alternatives } => {
+                let alternatives = alternatives.clone();
                 for a in alternatives {
                     self.scan(a);
                 }
             }
             TreeKind::Block { stats, .. } => {
                 if !self.sig_only {
+                    let stats = stats.clone();
                     for st in stats {
                         self.scan(st);
                     }
@@ -2762,6 +2801,11 @@ impl TypeAnnotationOrganizer<'_, '_> {
                 dim_annotations,
                 elems,
             } => {
+                let elemtype = *elemtype;
+                let dims = dims.clone();
+                let annotations = annotations.clone();
+                let dim_annotations = dim_annotations.clone();
+                let elems = elems.clone();
                 let tree_pos = self.ctx.trees[tree].pos;
                 if !annotations.is_empty() {
                     let compounds = enter_type_annotations_compounds(
@@ -2821,11 +2865,13 @@ impl TypeAnnotationOrganizer<'_, '_> {
                 depth.push(TYPE_PATH_ARRAY);
                 let mut cur_elem = elemtype;
                 while let Some(et) = cur_elem {
-                    match self.ctx.trees[et].kind.clone() {
+                    match &self.ctx.trees[et].kind {
                         TreeKind::AnnotatedType {
                             annotations: et_anns,
                             underlying_type,
                         } => {
+                            let et_anns = et_anns.clone();
+                            let underlying_type = *underlying_type;
                             let compounds = enter_type_annotations_compounds(
                                 self.ctx, &et_anns, self.env, None, false,
                             );
@@ -2855,11 +2901,12 @@ impl TypeAnnotationOrganizer<'_, '_> {
                             cur_elem = Some(underlying_type);
                         }
                         TreeKind::TypeArray { elemtype: inner } => {
+                            let inner = *inner;
                             depth.push(TYPE_PATH_ARRAY);
                             cur_elem = Some(inner);
                         }
                         TreeKind::Select { selected, .. } => {
-                            cur_elem = Some(selected);
+                            cur_elem = Some(*selected);
                         }
                         _ => break,
                     }
@@ -2882,30 +2929,36 @@ impl TypeAnnotationOrganizer<'_, '_> {
                 def,
                 ..
             } => {
+                let (encl, clazz, _def) = (*encl, *clazz, *def);
+                let typeargs = typeargs.clone();
+                let args = args.clone();
                 if let Some(e) = encl {
                     self.scan(e);
                 }
                 for ta in typeargs {
                     self.scan(ta);
                 }
-                let _ = def;
                 self.scan(clazz);
                 for a in args {
                     self.scan(a);
                 }
             }
             TreeKind::TypeCast { clazz, expr } => {
+                let (clazz, expr) = (*clazz, *expr);
                 self.scan(clazz);
                 self.scan(expr);
             }
             TreeKind::InstanceOf { expr, pattern } => {
+                let (expr, pattern) = (*expr, *pattern);
                 self.scan(expr);
                 self.scan(pattern);
             }
             TreeKind::BindingPattern { var } => {
+                let var = *var;
                 self.scan(var);
             }
             TreeKind::RecordPattern { nested, .. } => {
+                let nested = nested.clone();
                 for n in nested {
                     self.scan(n);
                 }
@@ -2914,20 +2967,29 @@ impl TypeAnnotationOrganizer<'_, '_> {
             | TreeKind::Throw { expr }
             | TreeKind::Parens { expr }
             | TreeKind::Yield { value: expr, .. } => {
+                let expr = *expr;
                 self.scan(expr);
             }
-            TreeKind::Return { expr: Some(e) } => self.scan(e),
+            TreeKind::Return { expr: Some(e) } => {
+                let e = *e;
+                self.scan(e);
+            }
             TreeKind::Assert { cond, detail } => {
+                let (cond, detail) = (*cond, *detail);
                 self.scan(cond);
                 if let Some(d) = detail {
                     self.scan(d);
                 }
             }
             TreeKind::Synchronized { lock, body } => {
+                let (lock, body) = (*lock, *body);
                 self.scan(lock);
                 self.scan(body);
             }
-            TreeKind::LabeledStatement { body, .. } => self.scan(body),
+            TreeKind::LabeledStatement { body, .. } => {
+                let body = *body;
+                self.scan(body);
+            }
             TreeKind::If { .. } => {
                 let mut cur = tree;
                 let mut pushed = 0usize;
@@ -2960,6 +3022,7 @@ impl TypeAnnotationOrganizer<'_, '_> {
                 }
             }
             TreeKind::WhileLoop { cond, body } | TreeKind::DoWhileLoop { body, cond } => {
+                let (cond, body) = (*cond, *body);
                 self.scan(cond);
                 self.scan(body);
             }
@@ -2969,6 +3032,10 @@ impl TypeAnnotationOrganizer<'_, '_> {
                 step,
                 body,
             } => {
+                let init = init.clone();
+                let cond = *cond;
+                let step = step.clone();
+                let body = *body;
                 for s in init {
                     self.scan(s);
                 }
@@ -2981,6 +3048,7 @@ impl TypeAnnotationOrganizer<'_, '_> {
                 self.scan(body);
             }
             TreeKind::EnhancedForLoop { var, expr, body } => {
+                let (var, expr, body) = (*var, *expr, *body);
                 self.scan(var);
                 self.scan(expr);
                 self.scan(body);
@@ -2992,6 +3060,10 @@ impl TypeAnnotationOrganizer<'_, '_> {
                 finalizer,
                 ..
             } => {
+                let resources = resources.clone();
+                let body = *body;
+                let catchers = catchers.clone();
+                let finalizer = *finalizer;
                 let prev_ctx = self.local_var_ctx;
                 self.local_var_ctx = LocalVarContext::Resource;
                 for r in resources {
@@ -3007,6 +3079,7 @@ impl TypeAnnotationOrganizer<'_, '_> {
                 }
             }
             TreeKind::Catch { param, body } => {
+                let (param, body) = (*param, *body);
                 let prev_ctx = self.local_var_ctx;
                 self.local_var_ctx = LocalVarContext::Exception;
                 self.scan(param);
@@ -3019,6 +3092,8 @@ impl TypeAnnotationOrganizer<'_, '_> {
             | TreeKind::SwitchExpression {
                 selector, cases, ..
             } => {
+                let selector = *selector;
+                let cases = cases.clone();
                 self.scan(selector);
                 for c in cases {
                     self.scan(c);
@@ -3030,6 +3105,9 @@ impl TypeAnnotationOrganizer<'_, '_> {
                 stats,
                 ..
             } => {
+                let labels = labels.clone();
+                let guard = *guard;
+                let stats = stats.clone();
                 for l in labels {
                     self.scan(l);
                 }
@@ -3040,8 +3118,14 @@ impl TypeAnnotationOrganizer<'_, '_> {
                     self.scan(s);
                 }
             }
-            TreeKind::ConstantCaseLabel { expr } => self.scan(expr),
-            TreeKind::PatternCaseLabel { pat } => self.scan(pat),
+            TreeKind::ConstantCaseLabel { expr } => {
+                let expr = *expr;
+                self.scan(expr);
+            }
+            TreeKind::PatternCaseLabel { pat } => {
+                let pat = *pat;
+                self.scan(pat);
+            }
             TreeKind::Apply { .. }
             | TreeKind::Binary { .. }
             | TreeKind::Select { .. }
@@ -3075,8 +3159,10 @@ impl TypeAnnotationOrganizer<'_, '_> {
                 }
                 self.scan(base);
                 for (i, &step) in steps.iter().enumerate().rev() {
-                    match self.ctx.trees[step].kind.clone() {
+                    match &self.ctx.trees[step].kind {
                         TreeKind::Apply { typeargs, args, .. } => {
+                            let typeargs = typeargs.clone();
+                            let args = args.clone();
                             for ta in typeargs {
                                 self.scan(ta);
                             }
@@ -3084,8 +3170,14 @@ impl TypeAnnotationOrganizer<'_, '_> {
                                 self.scan(a);
                             }
                         }
-                        TreeKind::Binary { rhs, .. } => self.scan(rhs),
-                        TreeKind::Indexed { index, .. } => self.scan(index),
+                        TreeKind::Binary { rhs, .. } => {
+                            let rhs = *rhs;
+                            self.scan(rhs);
+                        }
+                        TreeKind::Indexed { index, .. } => {
+                            let index = *index;
+                            self.scan(index);
+                        }
                         TreeKind::Select { .. } => {}
                         _ => {}
                     }
@@ -3095,21 +3187,28 @@ impl TypeAnnotationOrganizer<'_, '_> {
                 }
             }
             TreeKind::Assign { lhs, rhs } | TreeKind::AssignOp { lhs, rhs, .. } => {
+                let (lhs, rhs) = (*lhs, *rhs);
                 self.scan(lhs);
                 self.scan(rhs);
             }
-            TreeKind::Unary { arg, .. } => self.scan(arg),
+            TreeKind::Unary { arg, .. } => {
+                let arg = *arg;
+                self.scan(arg);
+            }
             TreeKind::Conditional {
                 cond,
                 truepart,
                 falsepart,
                 ..
             } => {
+                let (cond, truepart, falsepart) = (*cond, *truepart, *falsepart);
                 self.scan(cond);
                 self.scan(truepart);
                 self.scan(falsepart);
             }
             TreeKind::Lambda { params, body, .. } => {
+                let params = params.clone();
+                let body = *body;
                 let prev_lambda = self.current_lambda;
                 self.current_lambda = Some(tree);
                 for p in params {
@@ -3119,6 +3218,8 @@ impl TypeAnnotationOrganizer<'_, '_> {
                 self.current_lambda = prev_lambda;
             }
             TreeKind::MemberReference { expr, typeargs, .. } => {
+                let expr = *expr;
+                let typeargs = typeargs.clone();
                 self.scan(expr);
                 if let Some(tas) = typeargs {
                     for ta in tas {

@@ -2705,8 +2705,10 @@ impl TransPatterns {
         reason = "1:1 javac TransPatterns.java visitor across all JCTree variants"
     )]
     fn translate(&mut self, ctx: &mut CompilerContext<'_>, tree: TreeId) -> TreeId {
-        match ctx.trees[tree].kind.clone() {
+        match &ctx.trees[tree].kind {
             TreeKind::ClassDecl { defs, sym, .. } => {
+                let defs = defs.clone();
+                let sym = *sym;
                 let prev_class = self.current_class;
                 let prev_method = self.current_method;
                 self.current_class = sym;
@@ -2725,6 +2727,7 @@ impl TransPatterns {
                 tree
             }
             TreeKind::MethodDecl { body, sym, .. } => {
+                let (body, sym) = (*body, *sym);
                 let prev_method = self.current_method;
                 let prev_idx = self.var_index;
                 let prev_decon = self.deconstructor_calls.take();
@@ -2748,6 +2751,7 @@ impl TransPatterns {
                 tree
             }
             TreeKind::Block { stats, .. } => {
+                let stats = stats.clone();
                 let is_init = self.current_method.is_none();
                 let prev_decon = if is_init {
                     self.deconstructor_calls.take()
@@ -2779,6 +2783,7 @@ impl TransPatterns {
                 tree
             }
             TreeKind::InstanceOf { expr, pattern } => {
+                let (expr, pattern) = (*expr, *pattern);
                 let is_pat = matches!(
                     ctx.trees[pattern].kind,
                     TreeKind::BindingPattern { .. }
@@ -2902,6 +2907,7 @@ impl TransPatterns {
             }
             TreeKind::AnyPattern => Self::make_bool_lit(ctx, ctx.trees[tree].pos, true),
             TreeKind::BindingPattern { var } => {
+                let var = *var;
                 let pos = ctx.trees[tree].pos;
                 self.make_pos = pos;
                 let orig_sym = match ctx.trees[var].kind {
@@ -2942,6 +2948,7 @@ impl TransPatterns {
                 }
             }
             TreeKind::Ident { sym: Some(s), .. } => {
+                let s = *s;
                 if (ctx.syms[s].flags & flags::MATCH_BINDING) != 0
                     && let Some(mapped) = self.lookup_binding(s)
                 {
@@ -2954,36 +2961,49 @@ impl TransPatterns {
                 cases,
                 has_total_pattern,
                 pattern_switch,
-            } => self.handle_switch(
-                ctx,
-                tree,
-                selector,
-                cases,
-                has_total_pattern,
-                pattern_switch,
-                false,
-            ),
+            } => {
+                let (selector, has_total_pattern, pattern_switch) =
+                    (*selector, *has_total_pattern, *pattern_switch);
+                let cases = cases.clone();
+                self.handle_switch(
+                    ctx,
+                    tree,
+                    selector,
+                    cases,
+                    has_total_pattern,
+                    pattern_switch,
+                    false,
+                )
+            }
             TreeKind::SwitchExpression {
                 selector,
                 cases,
                 has_total_pattern,
                 pattern_switch,
                 ..
-            } => self.handle_switch(
-                ctx,
-                tree,
-                selector,
-                cases,
-                has_total_pattern,
-                pattern_switch,
-                true,
-            ),
+            } => {
+                let (selector, has_total_pattern, pattern_switch) =
+                    (*selector, *has_total_pattern, *pattern_switch);
+                let cases = cases.clone();
+                self.handle_switch(
+                    ctx,
+                    tree,
+                    selector,
+                    cases,
+                    has_total_pattern,
+                    pattern_switch,
+                    true,
+                )
+            }
             TreeKind::Case {
                 labels,
                 guard,
                 stats,
                 ..
             } => {
+                let labels = labels.clone();
+                let guard = *guard;
+                let stats = stats.clone();
                 let new_labels = self.translate_list(ctx, labels);
                 let new_guard = guard.map(|g| self.translate(ctx, g));
                 let new_stats = self.translate_list(ctx, stats);
@@ -3035,6 +3055,7 @@ impl TransPatterns {
                 falsepart,
                 ..
             } => {
+                let (cond, truepart, falsepart) = (*cond, *truepart, *falsepart);
                 self.scopes.push(BindingScope::basic());
                 let new_cond = self.translate(ctx, cond);
                 let new_true = self.translate(ctx, truepart);
@@ -3106,6 +3127,7 @@ impl TransPatterns {
                 acc.unwrap()
             }
             TreeKind::WhileLoop { cond, body } => {
+                let (cond, body) = (*cond, *body);
                 self.scopes.push(BindingScope::basic());
                 let new_cond = self.translate(ctx, cond);
                 let new_body = self.translate(ctx, body);
@@ -3122,6 +3144,7 @@ impl TransPatterns {
                 res
             }
             TreeKind::DoWhileLoop { body, cond } => {
+                let (body, cond) = (*body, *cond);
                 self.scopes.push(BindingScope::basic());
                 let new_body = self.translate(ctx, body);
                 let new_cond = self.translate(ctx, cond);
@@ -3143,6 +3166,10 @@ impl TransPatterns {
                 step,
                 body,
             } => {
+                let init = init.clone();
+                let cond = *cond;
+                let step = step.clone();
+                let body = *body;
                 self.scopes.push(BindingScope::basic());
                 let new_init = self.translate_list(ctx, init);
                 let new_cond = cond.map(|c| self.translate(ctx, c));
@@ -3165,6 +3192,7 @@ impl TransPatterns {
                 res
             }
             TreeKind::EnhancedForLoop { var, expr, body } => {
+                let (var, expr, body) = (*var, *expr, *body);
                 let new_var = self.translate(ctx, var);
                 let new_expr = self.translate(ctx, expr);
                 let new_body = self.translate(ctx, body);
@@ -3181,6 +3209,7 @@ impl TransPatterns {
                 tree
             }
             TreeKind::LabeledStatement { body, .. } => {
+                let body = *body;
                 let new_body = self.translate(ctx, body);
                 if let TreeKind::LabeledStatement {
                     body: ref mut b, ..
@@ -3191,6 +3220,7 @@ impl TransPatterns {
                 tree
             }
             TreeKind::Synchronized { lock, body } => {
+                let (lock, body) = (*lock, *body);
                 let new_lock = self.translate(ctx, lock);
                 let new_body = self.translate(ctx, body);
                 if let TreeKind::Synchronized {
@@ -3210,6 +3240,10 @@ impl TransPatterns {
                 finalizer,
                 ..
             } => {
+                let resources = resources.clone();
+                let body = *body;
+                let catchers = catchers.clone();
+                let finalizer = *finalizer;
                 let new_res = self.translate_list(ctx, resources);
                 let prev_decon = self.deconstructor_calls.take();
                 let new_body = self.translate(ctx, body);
@@ -3233,6 +3267,7 @@ impl TransPatterns {
                 tree
             }
             TreeKind::Catch { param, body } => {
+                let (param, body) = (*param, *body);
                 let new_body = self.translate(ctx, body);
                 if let TreeKind::Catch {
                     param: _,
@@ -3245,6 +3280,7 @@ impl TransPatterns {
                 tree
             }
             TreeKind::VarDecl { init, .. } => {
+                let init = *init;
                 let new_init = init.map(|e| self.translate(ctx, e));
                 if let TreeKind::VarDecl {
                     init: ref mut ini, ..
@@ -3255,6 +3291,7 @@ impl TransPatterns {
                 tree
             }
             TreeKind::Exec { expr } => {
+                let expr = *expr;
                 let new_expr = self.translate(ctx, expr);
                 if let TreeKind::Exec { expr: ref mut e } = ctx.trees[tree].kind {
                     *e = new_expr;
@@ -3262,6 +3299,7 @@ impl TransPatterns {
                 tree
             }
             TreeKind::Return { expr } => {
+                let expr = *expr;
                 let new_expr = expr.map(|e| self.translate(ctx, e));
                 if let TreeKind::Return { expr: ref mut e } = ctx.trees[tree].kind {
                     *e = new_expr;
@@ -3269,6 +3307,7 @@ impl TransPatterns {
                 tree
             }
             TreeKind::Yield { value, .. } => {
+                let value = *value;
                 let new_val = self.translate(ctx, value);
                 if let TreeKind::Yield {
                     value: ref mut v, ..
@@ -3279,6 +3318,7 @@ impl TransPatterns {
                 tree
             }
             TreeKind::Throw { expr } => {
+                let expr = *expr;
                 let new_expr = self.translate(ctx, expr);
                 if let TreeKind::Throw { expr: ref mut e } = ctx.trees[tree].kind {
                     *e = new_expr;
@@ -3286,6 +3326,7 @@ impl TransPatterns {
                 tree
             }
             TreeKind::Assert { cond, detail } => {
+                let (cond, detail) = (*cond, *detail);
                 let new_cond = self.translate(ctx, cond);
                 let new_detail = detail.map(|d| self.translate(ctx, d));
                 if let TreeKind::Assert {
@@ -3320,8 +3361,9 @@ impl TransPatterns {
                 };
                 let mut acc = self.translate(ctx, base);
                 for step in steps.into_iter().rev() {
-                    match ctx.trees[step].kind.clone() {
+                    match &ctx.trees[step].kind {
                         TreeKind::Apply { args, .. } => {
+                            let args = args.clone();
                             let new_args = self.translate_list(ctx, args);
                             if let TreeKind::Apply {
                                 meth: ref mut m,
@@ -3334,6 +3376,7 @@ impl TransPatterns {
                             }
                         }
                         TreeKind::Indexed { index, .. } => {
+                            let index = *index;
                             let new_idx = self.translate(ctx, index);
                             if let TreeKind::Indexed {
                                 indexed: ref mut a,
@@ -3362,6 +3405,9 @@ impl TransPatterns {
             TreeKind::NewClass {
                 encl, args, def, ..
             } => {
+                let encl = *encl;
+                let args = args.clone();
+                let def = *def;
                 let new_encl = encl.map(|e| self.translate(ctx, e));
                 let new_args = self.translate_list(ctx, args);
                 let new_def = def.map(|d| self.translate(ctx, d));
@@ -3379,6 +3425,8 @@ impl TransPatterns {
                 tree
             }
             TreeKind::NewArray { dims, elems, .. } => {
+                let dims = dims.clone();
+                let elems = elems.clone();
                 let new_dims = self.translate_list(ctx, dims);
                 let new_elems = elems.map(|es| self.translate_list(ctx, es));
                 if let TreeKind::NewArray {
@@ -3393,6 +3441,7 @@ impl TransPatterns {
                 tree
             }
             TreeKind::Lambda { body, .. } => {
+                let body = *body;
                 self.scopes.push(BindingScope::fence());
                 let prev_decon = self.deconstructor_calls.take();
                 let mut new_body = self.translate(ctx, body);
@@ -3437,6 +3486,7 @@ impl TransPatterns {
                 tree
             }
             TreeKind::Parens { expr } => {
+                let expr = *expr;
                 let new_expr = self.translate(ctx, expr);
                 if let TreeKind::Parens { expr: ref mut e } = ctx.trees[tree].kind {
                     *e = new_expr;
@@ -3444,6 +3494,7 @@ impl TransPatterns {
                 tree
             }
             TreeKind::Assign { lhs, rhs } => {
+                let (lhs, rhs) = (*lhs, *rhs);
                 let new_lhs = self.translate(ctx, lhs);
                 let new_rhs = self.translate(ctx, rhs);
                 if let TreeKind::Assign {
@@ -3457,6 +3508,7 @@ impl TransPatterns {
                 tree
             }
             TreeKind::AssignOp { lhs, rhs, .. } => {
+                let (lhs, rhs) = (*lhs, *rhs);
                 let new_lhs = self.translate(ctx, lhs);
                 let new_rhs = self.translate(ctx, rhs);
                 if let TreeKind::AssignOp {
@@ -3471,6 +3523,7 @@ impl TransPatterns {
                 tree
             }
             TreeKind::Unary { arg, .. } => {
+                let arg = *arg;
                 let new_arg = self.translate(ctx, arg);
                 if let TreeKind::Unary { arg: ref mut a, .. } = ctx.trees[tree].kind {
                     *a = new_arg;
@@ -3478,6 +3531,7 @@ impl TransPatterns {
                 tree
             }
             TreeKind::TypeCast { expr, .. } => {
+                let expr = *expr;
                 let new_expr = self.translate(ctx, expr);
                 if let TreeKind::TypeCast {
                     expr: ref mut e, ..
@@ -3488,6 +3542,7 @@ impl TransPatterns {
                 tree
             }
             TreeKind::MemberReference { expr, .. } => {
+                let expr = *expr;
                 let new_expr = self.translate(ctx, expr);
                 if let TreeKind::MemberReference {
                     expr: ref mut e, ..
@@ -3498,6 +3553,8 @@ impl TransPatterns {
                 tree
             }
             TreeKind::LetExpr { defs, expr } => {
+                let defs = defs.clone();
+                let expr = *expr;
                 let new_defs = self.translate_list(ctx, defs);
                 let new_expr = self.translate(ctx, expr);
                 if let TreeKind::LetExpr {

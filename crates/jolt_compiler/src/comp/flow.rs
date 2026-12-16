@@ -541,18 +541,20 @@ impl AliveAnalyzer {
     }
 
     fn scan_stat_no_reach(&mut self, ctx: &mut CompilerContext<'_>, tree: TreeId) {
-        match ctx.trees[tree].kind.clone() {
+        match &ctx.trees[tree].kind {
             TreeKind::Skip => {}
             TreeKind::ClassDecl { .. } => self.scan_def(ctx, tree),
             TreeKind::VarDecl { init, .. } => {
-                if let Some(e) = init {
+                if let Some(e) = *init {
                     self.scan_expr(ctx, e);
                 }
             }
             TreeKind::Block { stats, .. } => {
+                let stats = stats.clone();
                 self.scan_stats(ctx, &stats);
             }
             TreeKind::DoWhileLoop { body, cond } => {
+                let (body, cond) = (*body, *cond);
                 self.record_target(tree);
                 self.scan_stat(ctx, body);
                 self.resolve_jumps(tree, JumpKind::Continue);
@@ -574,6 +576,7 @@ impl AliveAnalyzer {
                 self.resolve_jumps(tree, JumpKind::Break);
             }
             TreeKind::WhileLoop { cond, body } => {
+                let (cond, body) = (*cond, *body);
                 self.record_target(tree);
                 self.scan_expr(ctx, cond);
                 self.alive = if is_const_bool(ctx, cond, false) {
@@ -605,6 +608,10 @@ impl AliveAnalyzer {
                 step,
                 body,
             } => {
+                let init = init.clone();
+                let cond = *cond;
+                let step = step.clone();
+                let body = *body;
                 self.record_target(tree);
                 self.scan_stats(ctx, &init);
                 if let Some(c) = cond {
@@ -646,6 +653,7 @@ impl AliveAnalyzer {
                 self.resolve_jumps(tree, JumpKind::Break);
             }
             TreeKind::EnhancedForLoop { expr, body, .. } => {
+                let (expr, body) = (*expr, *body);
                 self.record_target(tree);
                 self.scan_expr(ctx, expr);
                 self.scan_stat(ctx, body);
@@ -654,6 +662,7 @@ impl AliveAnalyzer {
                 self.resolve_jumps(tree, JumpKind::Break);
             }
             TreeKind::LabeledStatement { body, .. } => {
+                let body = *body;
                 self.record_target(tree);
                 self.enclosing_labels.push((tree, body));
                 self.scan_stat(ctx, body);
@@ -666,6 +675,8 @@ impl AliveAnalyzer {
                 has_total_pattern,
                 ..
             } => {
+                let (selector, has_total_pattern) = (*selector, *has_total_pattern);
+                let cases = cases.clone();
                 self.record_target(tree);
                 self.scan_expr(ctx, selector);
                 check_switch_rules(ctx, tree, selector, &cases, false);
@@ -678,15 +689,14 @@ impl AliveAnalyzer {
                 for (ci, &case_tree) in cases.iter().enumerate() {
                     let prev_alive = last_alive;
                     self.alive = Liveness::Alive;
-                    let (case_kind, labels, guard, stats) = match ctx.trees[case_tree].kind.clone()
-                    {
+                    let (case_kind, labels, guard, stats) = match &ctx.trees[case_tree].kind {
                         TreeKind::Case {
                             case_kind,
                             labels,
                             guard,
                             stats,
                             ..
-                        } => (case_kind, labels, guard, stats),
+                        } => (*case_kind, labels.clone(), *guard, stats.clone()),
                         _ => continue,
                     };
                     let has_following_stats =
@@ -749,6 +759,7 @@ impl AliveAnalyzer {
                 self.resolve_jumps(tree, JumpKind::Break);
             }
             TreeKind::Synchronized { lock, body } => {
+                let (lock, body) = (*lock, *body);
                 self.scan_expr(ctx, lock);
                 self.scan_stat(ctx, body);
             }
@@ -759,6 +770,10 @@ impl AliveAnalyzer {
                 finalizer,
                 ..
             } => {
+                let resources = resources.clone();
+                let body = *body;
+                let catchers = catchers.clone();
+                let finalizer = *finalizer;
                 for r in resources {
                     match ctx.trees[r].kind {
                         TreeKind::VarDecl { .. } => self.scan_stat(ctx, r),
@@ -858,8 +873,12 @@ impl AliveAnalyzer {
                     Liveness::Dead
                 };
             }
-            TreeKind::Exec { expr } => self.scan_expr(ctx, expr),
+            TreeKind::Exec { expr } => {
+                let expr = *expr;
+                self.scan_expr(ctx, expr);
+            }
             TreeKind::Break { label, target } => {
+                let (label, target) = (*label, *target);
                 if let Some(top) = self.lambda_targets.last()
                     && let Some(t) = target
                     && !top.contains(&t)
@@ -885,6 +904,7 @@ impl AliveAnalyzer {
                 self.record_exit(JumpKind::Break, target);
             }
             TreeKind::Continue { label, target } => {
+                let (label, target) = (*label, *target);
                 if let Some(top) = self.lambda_targets.last()
                     && let Some(t) = target
                     && !top.contains(&t)
@@ -910,10 +930,12 @@ impl AliveAnalyzer {
                 self.record_exit(JumpKind::Continue, target);
             }
             TreeKind::Yield { value, target } => {
+                let (value, target) = (*value, *target);
                 self.scan_expr(ctx, value);
                 self.record_exit(JumpKind::Yield, target);
             }
             TreeKind::Return { expr } => {
+                let expr = *expr;
                 if self.in_ctor_prologue {
                     ctx.log.error(
                         ctx.trees[tree].pos,
@@ -937,10 +959,12 @@ impl AliveAnalyzer {
                 self.mark_dead();
             }
             TreeKind::Throw { expr } => {
+                let expr = *expr;
                 self.scan_expr(ctx, expr);
                 self.mark_dead();
             }
             TreeKind::Assert { cond, detail } => {
+                let (cond, detail) = (*cond, *detail);
                 self.scan_expr(ctx, cond);
                 if let Some(d) = detail {
                     self.scan_expr(ctx, d);
@@ -951,8 +975,10 @@ impl AliveAnalyzer {
     }
 
     fn scan_expr(&mut self, ctx: &mut CompilerContext<'_>, tree: TreeId) {
-        match ctx.trees[tree].kind.clone() {
+        match &ctx.trees[tree].kind {
             TreeKind::Lambda { body, targets, .. } => {
+                let body = *body;
+                let targets = targets.clone();
                 let prev_alive = self.alive;
                 let prev_exits = std::mem::take(&mut self.pending_exits);
                 let prev_switch_targets = std::mem::take(&mut self.switch_expr_targets);
@@ -1007,6 +1033,8 @@ impl AliveAnalyzer {
             TreeKind::SwitchExpression {
                 selector, cases, ..
             } => {
+                let selector = *selector;
+                let cases = cases.clone();
                 self.scan_expr(ctx, selector);
                 check_switch_rules(ctx, tree, selector, &cases, true);
                 let prev_alive = self.alive;
@@ -1019,15 +1047,14 @@ impl AliveAnalyzer {
                 for (ci, &case_tree) in cases.iter().enumerate() {
                     let prev_case_alive = last_case_alive;
                     self.alive = Liveness::Alive;
-                    let (case_kind, labels, guard, stats) = match ctx.trees[case_tree].kind.clone()
-                    {
+                    let (case_kind, labels, guard, stats) = match &ctx.trees[case_tree].kind {
                         TreeKind::Case {
                             case_kind,
                             labels,
                             guard,
                             stats,
                             ..
-                        } => (case_kind, labels, guard, stats),
+                        } => (*case_kind, labels.clone(), *guard, stats.clone()),
                         _ => continue,
                     };
                     let has_following_stats =
@@ -1106,19 +1133,19 @@ impl AliveAnalyzer {
             | TreeKind::Indexed { .. } => {
                 let mut stack = vec![tree];
                 while let Some(cur) = stack.pop() {
-                    match ctx.trees[cur].kind.clone() {
+                    match &ctx.trees[cur].kind {
                         TreeKind::Apply { meth, args, .. } => {
-                            stack.extend(args.into_iter().rev());
-                            stack.push(meth);
+                            stack.extend(args.iter().rev().copied());
+                            stack.push(*meth);
                         }
-                        TreeKind::Select { selected, .. } => stack.push(selected),
+                        TreeKind::Select { selected, .. } => stack.push(*selected),
                         TreeKind::Binary { lhs, rhs, .. }
                         | TreeKind::Indexed {
                             indexed: lhs,
                             index: rhs,
                         } => {
-                            stack.push(rhs);
-                            stack.push(lhs);
+                            stack.push(*rhs);
+                            stack.push(*lhs);
                         }
                         _ => self.scan_expr(ctx, cur),
                     }
@@ -1127,6 +1154,8 @@ impl AliveAnalyzer {
             TreeKind::NewClass {
                 encl, args, def, ..
             } => {
+                let (encl, def) = (*encl, *def);
+                let args = args.clone();
                 if let Some(e) = encl {
                     self.scan_expr(ctx, e);
                 }
@@ -1138,6 +1167,8 @@ impl AliveAnalyzer {
                 }
             }
             TreeKind::NewArray { dims, elems, .. } => {
+                let dims = dims.clone();
+                let elems = elems.clone();
                 for d in dims {
                     self.scan_expr(ctx, d);
                 }
@@ -1148,6 +1179,7 @@ impl AliveAnalyzer {
                 }
             }
             TreeKind::InstanceOf { expr, pattern, .. } => {
+                let (expr, pattern) = (*expr, *pattern);
                 self.scan_expr(ctx, expr);
                 check_pattern_validity(ctx, pattern);
             }
@@ -1155,9 +1187,11 @@ impl AliveAnalyzer {
             | TreeKind::Unary { arg: expr, .. }
             | TreeKind::TypeCast { expr, .. }
             | TreeKind::MemberReference { expr, .. } => {
+                let expr = *expr;
                 self.scan_expr(ctx, expr);
             }
             TreeKind::Assign { lhs, rhs } | TreeKind::AssignOp { lhs, rhs, .. } => {
+                let (lhs, rhs) = (*lhs, *rhs);
                 self.scan_expr(ctx, lhs);
                 self.scan_expr(ctx, rhs);
             }
@@ -1167,11 +1201,14 @@ impl AliveAnalyzer {
                 falsepart,
                 ..
             } => {
+                let (cond, truepart, falsepart) = (*cond, *truepart, *falsepart);
                 self.scan_expr(ctx, cond);
                 self.scan_expr(ctx, truepart);
                 self.scan_expr(ctx, falsepart);
             }
             TreeKind::LetExpr { defs, expr } => {
+                let defs = defs.clone();
+                let expr = *expr;
                 self.scan_stats(ctx, &defs);
                 self.scan_expr(ctx, expr);
             }
@@ -2036,10 +2073,11 @@ impl AssignAnalyzer {
 
     fn scan_stat(&mut self, ctx: &mut CompilerContext<'_>, tree: TreeId) {
         self.merge();
-        match ctx.trees[tree].kind.clone() {
+        match &ctx.trees[tree].kind {
             TreeKind::Skip => {}
             TreeKind::ClassDecl { .. } => self.scan_def(ctx, tree),
             TreeKind::VarDecl { init, sym, .. } => {
+                let (init, sym) = (*init, *sym);
                 if let Some(vsym) = sym {
                     let adr = self.new_var(ctx, vsym, ctx.trees[tree].pos);
                     if let Some(init_expr) = init {
@@ -2054,6 +2092,7 @@ impl AssignAnalyzer {
                 }
             }
             TreeKind::Block { stats, .. } => {
+                let stats = stats.clone();
                 let saved_nextadr = self.nextadr;
                 self.scan_stats(ctx, &stats);
                 self.truncate_vars(saved_nextadr);
@@ -2107,6 +2146,7 @@ impl AssignAnalyzer {
                 }
             }
             TreeKind::WhileLoop { cond, body } => {
+                let (cond, body) = (*cond, *body);
                 let prev_flow = self.flow_kind;
                 let prev_exits = std::mem::take(&mut self.pending_exits);
                 let init_inits = self.inits.clone();
@@ -2150,6 +2190,7 @@ impl AssignAnalyzer {
                 self.flow_kind = prev_flow;
             }
             TreeKind::DoWhileLoop { body, cond } => {
+                let (body, cond) = (*body, *cond);
                 let prev_flow = self.flow_kind;
                 let prev_exits = std::mem::take(&mut self.pending_exits);
                 let init_inits = self.inits.clone();
@@ -2194,6 +2235,10 @@ impl AssignAnalyzer {
                 step,
                 body,
             } => {
+                let init = init.clone();
+                let cond = *cond;
+                let step = step.clone();
+                let body = *body;
                 let saved_nextadr = self.nextadr;
                 self.scan_stats(ctx, &init);
 
@@ -2252,6 +2297,7 @@ impl AssignAnalyzer {
                 self.truncate_vars(saved_nextadr);
             }
             TreeKind::EnhancedForLoop { var, expr, body } => {
+                let (var, expr, body) = (*var, *expr, *body);
                 let saved_nextadr = self.nextadr;
                 self.scan_expr(ctx, expr);
                 self.merge();
@@ -2302,6 +2348,7 @@ impl AssignAnalyzer {
                 self.truncate_vars(saved_nextadr);
             }
             TreeKind::LabeledStatement { body, .. } => {
+                let body = *body;
                 self.scan_stat(ctx, body);
                 self.resolve_jumps(tree, JumpKind::Break);
             }
@@ -2311,9 +2358,12 @@ impl AssignAnalyzer {
                 has_total_pattern,
                 ..
             } => {
+                let (selector, has_total_pattern) = (*selector, *has_total_pattern);
+                let cases = cases.clone();
                 self.scan_switch_common(ctx, tree, selector, &cases, has_total_pattern, false);
             }
             TreeKind::Synchronized { lock, body } => {
+                let (lock, body) = (*lock, *body);
                 self.scan_expr(ctx, lock);
                 self.merge();
                 self.scan_stat(ctx, body);
@@ -2325,6 +2375,11 @@ impl AssignAnalyzer {
                 finalizer,
                 finally_can_complete_normally,
             } => {
+                let resources = resources.clone();
+                let body = *body;
+                let catchers = catchers.clone();
+                let finalizer = *finalizer;
+                let finally_can_complete_normally = *finally_can_complete_normally;
                 let saved_nextadr = self.nextadr;
                 for r in &resources {
                     match ctx.trees[*r].kind {
@@ -2437,16 +2492,20 @@ impl AssignAnalyzer {
                 self.truncate_vars(saved_nextadr);
             }
             TreeKind::Exec { expr } => {
+                let expr = *expr;
                 self.scan_expr(ctx, expr);
                 self.merge();
             }
             TreeKind::Break { target, .. } => {
-                self.record_exit(JumpKind::Break, target, ctx.trees[tree].pos)
+                let target = *target;
+                self.record_exit(JumpKind::Break, target, ctx.trees[tree].pos);
             }
             TreeKind::Continue { target, .. } => {
-                self.record_exit(JumpKind::Continue, target, ctx.trees[tree].pos)
+                let target = *target;
+                self.record_exit(JumpKind::Continue, target, ctx.trees[tree].pos);
             }
             TreeKind::Yield { value, target } => {
+                let (value, target) = (*value, *target);
                 let is_bool_switch = target
                     .and_then(|t| ctx.trees[t].ty)
                     .is_some_and(|ty| ctx.types[ty].tag == TypeTag::Boolean);
@@ -2460,16 +2519,18 @@ impl AssignAnalyzer {
                 }
             }
             TreeKind::Return { expr } => {
-                if let Some(e) = expr {
+                if let Some(e) = *expr {
                     self.scan_expr(ctx, e);
                 }
                 self.record_exit(JumpKind::Return, None, ctx.trees[tree].pos);
             }
             TreeKind::Throw { expr } => {
+                let expr = *expr;
                 self.scan_expr(ctx, expr);
                 self.record_exit(JumpKind::Throw, None, ctx.trees[tree].pos);
             }
             TreeKind::Assert { cond, detail } => {
+                let (cond, detail) = (*cond, *detail);
                 let prev_inits = self.inits.clone();
                 let prev_uninits = self.uninits.clone();
                 self.scan_cond(ctx, cond);
@@ -2610,8 +2671,9 @@ impl AssignAnalyzer {
     }
 
     fn scan_expr(&mut self, ctx: &mut CompilerContext<'_>, tree: TreeId) {
-        match ctx.trees[tree].kind.clone() {
+        match &ctx.trees[tree].kind {
             TreeKind::Ident { sym: Some(s), .. } => {
+                let s = *s;
                 let pos = ctx.trees[tree].pos;
                 self.check_init(ctx, pos, s);
                 self.check_capture(ctx, pos, s);
@@ -2639,8 +2701,9 @@ impl AssignAnalyzer {
                 self.scan_expr(ctx, base);
                 self.merge();
                 for step in steps.into_iter().rev() {
-                    match ctx.trees[step].kind.clone() {
+                    match &ctx.trees[step].kind {
                         TreeKind::Select { selected, sym, .. } => {
+                            let (selected, sym) = (*selected, *sym);
                             if is_this_qualifier(ctx, selected)
                                 && let Some(s) = sym
                                 && ctx.syms[s].kind == Kind::Var
@@ -2649,6 +2712,8 @@ impl AssignAnalyzer {
                             }
                         }
                         TreeKind::Apply { meth, args, .. } => {
+                            let meth = *meth;
+                            let args = args.clone();
                             for a in args {
                                 self.scan_expr(ctx, a);
                                 self.merge();
@@ -2678,6 +2743,7 @@ impl AssignAnalyzer {
                             }
                         }
                         TreeKind::Indexed { index, .. } => {
+                            let index = *index;
                             self.scan_expr(ctx, index);
                             self.merge();
                         }
@@ -2686,6 +2752,7 @@ impl AssignAnalyzer {
                 }
             }
             TreeKind::Assign { lhs, rhs } => {
+                let (lhs, rhs) = (*lhs, *rhs);
                 if self.capture_mode {
                     let lhs_inner = tree_info::skip_parens(&ctx.trees, lhs);
                     if !matches!(ctx.trees[lhs_inner].kind, TreeKind::Ident { .. }) {
@@ -2706,6 +2773,7 @@ impl AssignAnalyzer {
                 }
             }
             TreeKind::AssignOp { lhs, rhs, .. } => {
+                let (lhs, rhs) = (*lhs, *rhs);
                 self.scan_expr(ctx, lhs);
                 self.merge();
                 self.scan_expr(ctx, rhs);
@@ -2716,27 +2784,30 @@ impl AssignAnalyzer {
                     self.let_init_tree(ctx, lhs);
                 }
             }
-            TreeKind::Unary { op, arg, .. } => match op {
-                UnaryOp::Not => {
-                    self.scan_cond(ctx, arg);
-                    std::mem::swap(&mut self.inits_when_true, &mut self.inits_when_false);
-                    std::mem::swap(&mut self.uninits_when_true, &mut self.uninits_when_false);
-                }
-                UnaryOp::PreInc | UnaryOp::PostInc | UnaryOp::PreDec | UnaryOp::PostDec => {
-                    self.scan_expr(ctx, arg);
-                    self.merge();
-                    if self.capture_mode {
-                        self.capture_let_init(ctx, arg);
-                    } else {
-                        self.let_init_tree(ctx, arg);
+            TreeKind::Unary { op, arg, .. } => {
+                let (op, arg) = (*op, *arg);
+                match op {
+                    UnaryOp::Not => {
+                        self.scan_cond(ctx, arg);
+                        std::mem::swap(&mut self.inits_when_true, &mut self.inits_when_false);
+                        std::mem::swap(&mut self.uninits_when_true, &mut self.uninits_when_false);
+                    }
+                    UnaryOp::PreInc | UnaryOp::PostInc | UnaryOp::PreDec | UnaryOp::PostDec => {
+                        self.scan_expr(ctx, arg);
+                        self.merge();
+                        if self.capture_mode {
+                            self.capture_let_init(ctx, arg);
+                        } else {
+                            self.let_init_tree(ctx, arg);
+                        }
+                    }
+                    _ => {
+                        self.scan_expr(ctx, arg);
+                        self.merge();
                     }
                 }
-                _ => {
-                    self.scan_expr(ctx, arg);
-                    self.merge();
-                }
-            },
-            TreeKind::Binary { op, .. } => match op {
+            }
+            TreeKind::Binary { op, .. } => match *op {
                 BinaryOp::And | BinaryOp::Or => {
                     let mut chain: Vec<(BinaryOp, TreeId)> = Vec::new();
                     let mut cur = tree;
@@ -2802,6 +2873,7 @@ impl AssignAnalyzer {
                 falsepart,
                 ..
             } => {
+                let (cond, truepart, falsepart) = (*cond, *truepart, *falsepart);
                 let is_bool = ctx.trees[tree]
                     .ty
                     .is_some_and(|t| ctx.types[t].tag == TypeTag::Boolean);
@@ -2839,6 +2911,7 @@ impl AssignAnalyzer {
                 }
             }
             TreeKind::InstanceOf { expr, pattern } => {
+                let (expr, pattern) = (*expr, *pattern);
                 self.scan_expr(ctx, expr);
                 self.merge();
                 if is_pattern_tree(ctx, pattern) {
@@ -2855,6 +2928,8 @@ impl AssignAnalyzer {
                 }
             }
             TreeKind::Lambda { params, body, .. } => {
+                let params = params.clone();
+                let body = *body;
                 self.merge();
                 let saved_inits = self.inits.clone();
                 let saved_uninits = self.uninits.clone();
@@ -2900,11 +2975,15 @@ impl AssignAnalyzer {
                 has_total_pattern,
                 ..
             } => {
+                let (selector, has_total_pattern) = (*selector, *has_total_pattern);
+                let cases = cases.clone();
                 self.scan_switch_common(ctx, tree, selector, &cases, has_total_pattern, true);
             }
             TreeKind::NewClass {
                 encl, args, def, ..
             } => {
+                let (encl, def) = (*encl, *def);
+                let args = args.clone();
                 if let Some(e) = encl {
                     self.scan_expr(ctx, e);
                     self.merge();
@@ -2918,6 +2997,8 @@ impl AssignAnalyzer {
                 }
             }
             TreeKind::NewArray { dims, elems, .. } => {
+                let dims = dims.clone();
+                let elems = elems.clone();
                 for d in dims {
                     self.scan_expr(ctx, d);
                     self.merge();
@@ -2929,12 +3010,18 @@ impl AssignAnalyzer {
                     }
                 }
             }
-            TreeKind::Parens { expr } => self.scan_expr(ctx, expr),
+            TreeKind::Parens { expr } => {
+                let expr = *expr;
+                self.scan_expr(ctx, expr);
+            }
             TreeKind::TypeCast { expr, .. } | TreeKind::MemberReference { expr, .. } => {
+                let expr = *expr;
                 self.scan_expr(ctx, expr);
                 self.merge();
             }
             TreeKind::LetExpr { defs, expr } => {
+                let defs = defs.clone();
+                let expr = *expr;
                 self.scan_stats(ctx, &defs);
                 self.scan_expr(ctx, expr);
             }
@@ -3299,16 +3386,20 @@ impl FlowAnalyzer {
     }
 
     fn scan_stat(&mut self, ctx: &mut CompilerContext<'_>, tree: TreeId) {
-        match ctx.trees[tree].kind.clone() {
+        match &ctx.trees[tree].kind {
             TreeKind::Skip => {}
             TreeKind::ClassDecl { .. } => self.scan_def(ctx, tree),
             TreeKind::VarDecl { init, .. } => {
-                if let Some(e) = init {
+                if let Some(e) = *init {
                     self.scan_expr(ctx, e);
                 }
             }
-            TreeKind::Block { stats, .. } => self.scan_stats(ctx, &stats),
+            TreeKind::Block { stats, .. } => {
+                let stats = stats.clone();
+                self.scan_stats(ctx, &stats);
+            }
             TreeKind::DoWhileLoop { body, cond } | TreeKind::WhileLoop { cond, body } => {
+                let (cond, body) = (*cond, *body);
                 self.scan_expr(ctx, cond);
                 self.scan_stat(ctx, body);
             }
@@ -3318,6 +3409,10 @@ impl FlowAnalyzer {
                 step,
                 body,
             } => {
+                let init = init.clone();
+                let cond = *cond;
+                let step = step.clone();
+                let body = *body;
                 self.scan_stats(ctx, &init);
                 if let Some(c) = cond {
                     self.scan_expr(ctx, c);
@@ -3326,13 +3421,19 @@ impl FlowAnalyzer {
                 self.scan_stats(ctx, &step);
             }
             TreeKind::EnhancedForLoop { expr, body, .. } => {
+                let (expr, body) = (*expr, *body);
                 self.scan_expr(ctx, expr);
                 self.scan_stat(ctx, body);
             }
-            TreeKind::LabeledStatement { body, .. } => self.scan_stat(ctx, body),
+            TreeKind::LabeledStatement { body, .. } => {
+                let body = *body;
+                self.scan_stat(ctx, body);
+            }
             TreeKind::Switch {
                 selector, cases, ..
             } => {
+                let selector = *selector;
+                let cases = cases.clone();
                 self.scan_expr(ctx, selector);
                 for c in cases {
                     if let TreeKind::Case {
@@ -3340,8 +3441,11 @@ impl FlowAnalyzer {
                         guard,
                         stats,
                         ..
-                    } = ctx.trees[c].kind.clone()
+                    } = &ctx.trees[c].kind
                     {
+                        let labels = labels.clone();
+                        let guard = *guard;
+                        let stats = stats.clone();
                         for lbl in labels {
                             if let TreeKind::ConstantCaseLabel { expr } = ctx.trees[lbl].kind {
                                 self.scan_expr(ctx, expr);
@@ -3355,6 +3459,7 @@ impl FlowAnalyzer {
                 }
             }
             TreeKind::Synchronized { lock, body } => {
+                let (lock, body) = (*lock, *body);
                 self.scan_expr(ctx, lock);
                 self.scan_stat(ctx, body);
             }
@@ -3365,6 +3470,11 @@ impl FlowAnalyzer {
                 finalizer,
                 finally_can_complete_normally,
             } => {
+                let resources = resources.clone();
+                let body = *body;
+                let catchers = catchers.clone();
+                let finalizer = *finalizer;
+                let finally_can_complete_normally = *finally_can_complete_normally;
                 let prev_caught = self.caught.clone();
                 let prev_thrown = std::mem::take(&mut self.thrown);
 
@@ -3505,14 +3615,21 @@ impl FlowAnalyzer {
                     }
                 }
             }
-            TreeKind::Exec { expr } => self.scan_expr(ctx, expr),
-            TreeKind::Yield { value, .. } => self.scan_expr(ctx, value),
+            TreeKind::Exec { expr } => {
+                let expr = *expr;
+                self.scan_expr(ctx, expr);
+            }
+            TreeKind::Yield { value, .. } => {
+                let value = *value;
+                self.scan_expr(ctx, value);
+            }
             TreeKind::Return { expr } => {
-                if let Some(e) = expr {
+                if let Some(e) = *expr {
                     self.scan_expr(ctx, e);
                 }
             }
             TreeKind::Throw { expr } => {
+                let expr = *expr;
                 self.scan_expr(ctx, expr);
                 let pos = ctx.trees[tree].pos;
                 let inner = tree_info::skip_parens(&ctx.trees, expr);
@@ -3529,6 +3646,7 @@ impl FlowAnalyzer {
                 }
             }
             TreeKind::Assert { cond, detail } => {
+                let (cond, detail) = (*cond, *detail);
                 self.scan_expr(ctx, cond);
                 if let Some(d) = detail {
                     self.scan_expr(ctx, d);
@@ -3616,7 +3734,7 @@ impl FlowAnalyzer {
     }
 
     fn scan_expr(&mut self, ctx: &mut CompilerContext<'_>, tree: TreeId) {
-        match ctx.trees[tree].kind.clone() {
+        match &ctx.trees[tree].kind {
             TreeKind::Apply { .. }
             | TreeKind::Select { .. }
             | TreeKind::Binary { .. }
@@ -3646,8 +3764,10 @@ impl FlowAnalyzer {
                 };
                 self.scan_expr(ctx, base);
                 for step in steps.into_iter().rev() {
-                    match ctx.trees[step].kind.clone() {
+                    match &ctx.trees[step].kind {
                         TreeKind::Apply { meth, args, .. } => {
+                            let meth = *meth;
+                            let args = args.clone();
                             for a in args {
                                 self.scan_expr(ctx, a);
                             }
@@ -3664,8 +3784,14 @@ impl FlowAnalyzer {
                                 self.scan_initializers(ctx, ctree, false);
                             }
                         }
-                        TreeKind::Binary { rhs, .. } => self.scan_expr(ctx, rhs),
-                        TreeKind::Indexed { index, .. } => self.scan_expr(ctx, index),
+                        TreeKind::Binary { rhs, .. } => {
+                            let rhs = *rhs;
+                            self.scan_expr(ctx, rhs);
+                        }
+                        TreeKind::Indexed { index, .. } => {
+                            let index = *index;
+                            self.scan_expr(ctx, index);
+                        }
                         _ => {}
                     }
                 }
@@ -3678,6 +3804,9 @@ impl FlowAnalyzer {
                 constructor_type,
                 ..
             } => {
+                let (encl, def, constructor, constructor_type) =
+                    (*encl, *def, *constructor, *constructor_type);
+                let args = args.clone();
                 if let Some(e) = encl {
                     self.scan_expr(ctx, e);
                 }
@@ -3704,6 +3833,8 @@ impl FlowAnalyzer {
                 }
             }
             TreeKind::Lambda { body, targets, .. } => {
+                let body = *body;
+                let targets = targets.clone();
                 let prev_thrown = std::mem::take(&mut self.thrown);
                 let prev_caught = std::mem::take(&mut self.caught);
                 let prev_exits = std::mem::take(&mut self.pending_exits);
@@ -3729,6 +3860,8 @@ impl FlowAnalyzer {
             TreeKind::SwitchExpression {
                 selector, cases, ..
             } => {
+                let selector = *selector;
+                let cases = cases.clone();
                 self.scan_expr(ctx, selector);
                 for c in cases {
                     if let TreeKind::Case {
@@ -3736,8 +3869,11 @@ impl FlowAnalyzer {
                         guard,
                         stats,
                         ..
-                    } = ctx.trees[c].kind.clone()
+                    } = &ctx.trees[c].kind
                     {
+                        let labels = labels.clone();
+                        let guard = *guard;
+                        let stats = stats.clone();
                         for lbl in labels {
                             if let TreeKind::ConstantCaseLabel { expr } = ctx.trees[lbl].kind {
                                 self.scan_expr(ctx, expr);
@@ -3751,6 +3887,8 @@ impl FlowAnalyzer {
                 }
             }
             TreeKind::NewArray { dims, elems, .. } => {
+                let dims = dims.clone();
+                let elems = elems.clone();
                 for d in dims {
                     self.scan_expr(ctx, d);
                 }
@@ -3764,8 +3902,12 @@ impl FlowAnalyzer {
             | TreeKind::Unary { arg: expr, .. }
             | TreeKind::TypeCast { expr, .. }
             | TreeKind::InstanceOf { expr, .. }
-            | TreeKind::MemberReference { expr, .. } => self.scan_expr(ctx, expr),
+            | TreeKind::MemberReference { expr, .. } => {
+                let expr = *expr;
+                self.scan_expr(ctx, expr);
+            }
             TreeKind::Assign { lhs, rhs } | TreeKind::AssignOp { lhs, rhs, .. } => {
+                let (lhs, rhs) = (*lhs, *rhs);
                 self.scan_expr(ctx, lhs);
                 self.scan_expr(ctx, rhs);
             }
@@ -3775,11 +3917,14 @@ impl FlowAnalyzer {
                 falsepart,
                 ..
             } => {
+                let (cond, truepart, falsepart) = (*cond, *truepart, *falsepart);
                 self.scan_expr(ctx, cond);
                 self.scan_expr(ctx, truepart);
                 self.scan_expr(ctx, falsepart);
             }
             TreeKind::LetExpr { defs, expr } => {
+                let defs = defs.clone();
+                let expr = *expr;
                 self.scan_stats(ctx, &defs);
                 self.scan_expr(ctx, expr);
             }

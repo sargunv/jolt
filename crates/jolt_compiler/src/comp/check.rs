@@ -48,6 +48,7 @@ struct ClassHeaderDiags {
 thread_local! {
     static DEFERRED_STRICTFP: RefCell<Vec<DeferredStrictfp>> = const { RefCell::new(Vec::new()) };
     static CHECKED_IMPORT_UNITS: RefCell<HashSet<TreeId>> = RefCell::new(HashSet::new());
+    static CHECKED_REF_IMPORT_UNITS: RefCell<HashSet<TreeId>> = RefCell::new(HashSet::new());
     static CHECKED_DECL_MEMBERS: RefCell<HashSet<SymId>> = RefCell::new(HashSet::new());
     static CHECKED_ANON_TREES: RefCell<HashSet<TreeId>> = RefCell::new(HashSet::new());
     static CURRENT_CLASS: RefCell<Option<SymId>> = const { RefCell::new(None) };
@@ -59,6 +60,7 @@ thread_local! {
 pub(crate) fn reset_deferred_lint() {
     DEFERRED_STRICTFP.with(|q| q.borrow_mut().clear());
     CHECKED_IMPORT_UNITS.with(|s| s.borrow_mut().clear());
+    CHECKED_REF_IMPORT_UNITS.with(|s| s.borrow_mut().clear());
     CHECKED_DECL_MEMBERS.with(|s| s.borrow_mut().clear());
     CHECKED_ANON_TREES.with(|s| s.borrow_mut().clear());
     CURRENT_CLASS.with(|c| *c.borrow_mut() = None);
@@ -162,6 +164,18 @@ fn flush_deferred_strictfp_for_sym(ctx: &mut CompilerContext<'_>, sym: SymId) {
 /// Flush any remaining deferred lint warnings and check compilation-unit imports in
 /// `TypeEnter`/`MemberEnter` completion order (before `Attr` runs on class bodies).
 pub(crate) fn flush_deferred_lint(ctx: &mut CompilerContext<'_>) {
+    // Fast path: once every compilation unit in the batch has had its imports and referenced
+    // imports checked, subsequent `annotate::flush` calls (e.g. for local/anonymous classes)
+    // have no new compilation units to inspect.
+    let all_checked = CHECKED_IMPORT_UNITS.with(|ci| {
+        CHECKED_REF_IMPORT_UNITS.with(|cr| {
+            let n = ctx.log.sources.len();
+            n > 0 && ci.borrow().len() >= n && cr.borrow().len() >= n
+        })
+    });
+    if all_checked {
+        return;
+    }
     // First check compilation units in the exact order `TypeEnter.ImportsPhase` resolved them
     // (which captures superclass/on-demand completion order, e.g. `AbstractFutureState` before
     // later source files in `guava`).
@@ -189,6 +203,9 @@ pub(crate) fn flush_deferred_lint(ctx: &mut CompilerContext<'_>) {
 /// Trigger import checking on source compilation units referenced by member signatures of `tl`
 /// (matching javac `MemberEnter` on-demand `TypeEnter.ImportsPhase` ordering).
 fn check_unit_referenced_imports(ctx: &mut CompilerContext<'_>, tl: TreeId) {
+    if !CHECKED_REF_IMPORT_UNITS.with(|s| s.borrow_mut().insert(tl)) {
+        return;
+    }
     let defs = match &ctx.trees[tl].kind {
         TreeKind::CompilationUnit { defs, .. } => defs.clone(),
         _ => return,
@@ -199,14 +216,14 @@ fn check_unit_referenced_imports(ctx: &mut CompilerContext<'_>, tl: TreeId) {
 }
 
 fn check_class_referenced_imports(ctx: &mut CompilerContext<'_>, tree: TreeId) {
-    let TreeKind::ClassDecl {
-        extending,
-        implementing,
-        defs,
-        ..
-    } = ctx.trees[tree].kind.clone()
-    else {
-        return;
+    let (extending, implementing, defs) = match &ctx.trees[tree].kind {
+        TreeKind::ClassDecl {
+            extending,
+            implementing,
+            defs,
+            ..
+        } => (*extending, implementing.clone(), defs.clone()),
+        _ => return,
     };
     if let Some(ext) = extending {
         check_type_tree_referenced_imports(ctx, ext);
@@ -215,17 +232,23 @@ fn check_class_referenced_imports(ctx: &mut CompilerContext<'_>, tree: TreeId) {
         check_type_tree_referenced_imports(ctx, itf);
     }
     for def in defs {
-        match ctx.trees[def].kind.clone() {
+        match &ctx.trees[def].kind {
             TreeKind::ClassDecl { .. } => check_class_referenced_imports(ctx, def),
             TreeKind::VarDecl {
                 vartype: Some(vt), ..
-            } => check_type_tree_referenced_imports(ctx, vt),
+            } => {
+                let vt = *vt;
+                check_type_tree_referenced_imports(ctx, vt);
+            }
             TreeKind::MethodDecl {
                 restype,
                 params,
                 thrown,
                 ..
             } => {
+                let restype = *restype;
+                let params = params.clone();
+                let thrown = thrown.clone();
                 if let Some(rt) = restype {
                     check_type_tree_referenced_imports(ctx, rt);
                 }
@@ -247,15 +270,18 @@ fn check_class_referenced_imports(ctx: &mut CompilerContext<'_>, tree: TreeId) {
 }
 
 fn check_type_tree_referenced_imports(ctx: &mut CompilerContext<'_>, tree: TreeId) {
-    let sym_opt = match ctx.trees[tree].kind.clone() {
+    let sym_opt = match &ctx.trees[tree].kind {
         TreeKind::Ident { sym, .. } => {
             sym.or_else(|| ctx.trees[tree].ty.and_then(|t| ctx.types[t].tsym))
         }
         TreeKind::Select { selected, sym, .. } => {
+            let (selected, sym) = (*selected, *sym);
             check_type_tree_referenced_imports(ctx, selected);
             sym.or_else(|| ctx.trees[tree].ty.and_then(|t| ctx.types[t].tsym))
         }
         TreeKind::TypeApply { clazz, arguments } => {
+            let clazz = *clazz;
+            let arguments = arguments.clone();
             check_type_tree_referenced_imports(ctx, clazz);
             for a in arguments {
                 check_type_tree_referenced_imports(ctx, a);
@@ -263,16 +289,19 @@ fn check_type_tree_referenced_imports(ctx: &mut CompilerContext<'_>, tree: TreeI
             None
         }
         TreeKind::TypeArray { elemtype } => {
+            let elemtype = *elemtype;
             check_type_tree_referenced_imports(ctx, elemtype);
             None
         }
         TreeKind::AnnotatedType {
             underlying_type, ..
         } => {
+            let underlying_type = *underlying_type;
             check_type_tree_referenced_imports(ctx, underlying_type);
             None
         }
         TreeKind::Wildcard { inner: Some(i), .. } => {
+            let i = *i;
             check_type_tree_referenced_imports(ctx, i);
             None
         }
@@ -1295,21 +1324,10 @@ pub(crate) fn check_unique(
 
 /// Non-recursive lookup by name in a single `WriteableScope`.
 fn local_symbols_by_name(ctx: &CompilerContext<'_>, scope: ScopeId, name: NameId) -> Vec<SymId> {
-    use crate::code::ScopeKind;
-    match &ctx.scopes[scope].kind {
-        ScopeKind::Writeable { entries, by_name } => by_name
-            .get(&name)
-            .map(|indices| indices.iter().rev().map(|&i| entries[i].1).collect())
-            .unwrap_or_default(),
-        ScopeKind::Compound { sub_scopes } => {
-            let mut out = Vec::new();
-            for &sub in sub_scopes {
-                out.extend(local_symbols_by_name(ctx, sub, name));
-            }
-            out
-        }
-        ScopeKind::Error => Vec::new(),
-    }
+    let mut out = Vec::new();
+    ctx.scopes
+        .for_each_local_by_name(scope, name, &mut |sym| out.push(sym));
+    out
 }
 
 fn report_duplicate(ctx: &mut CompilerContext<'_>, pos: Pos, sym: SymId) {
@@ -4832,12 +4850,16 @@ fn lookup_imported_class(
                 }
             }
         }
-        // Check all modules in `ctx.symtab.classes` (e.g. `jdk.unsupported` for `sun.misc.Unsafe`).
+        // Check other loaded modules in `ctx.symtab.modules` (e.g. `jdk.unsupported` for `sun.misc.Unsafe`).
         let found = ctx
             .symtab
-            .classes
-            .iter()
-            .find_map(|(&(_, fname), &csym)| (fname == flat).then_some(csym));
+            .modules
+            .values()
+            .copied()
+            .filter(|&m| {
+                m != modle_sym && m != ctx.symtab.unnamed_module && m != ctx.symtab.java_base
+            })
+            .find_map(|m| ctx.symtab.classes.get(&(m, flat)).copied());
         if let Some(csym) = found {
             ctx.complete(csym);
             if (ctx.syms[csym].flags & flags::EXISTS) != 0 {
