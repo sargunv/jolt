@@ -305,56 +305,12 @@ fn const_value_to_utf16(cv: &ConstValue, tag: TypeTag) -> Vec<u16> {
             _ => v.to_string().encode_utf16().collect(),
         },
         ConstValue::Long(v) => v.to_string().encode_utf16().collect(),
-        ConstValue::Float(v) => {
-            let s = if v.is_nan() {
-                "NaN".to_owned()
-            } else if v.is_infinite() {
-                if v.is_sign_positive() {
-                    "Infinity".to_owned()
-                } else {
-                    "-Infinity".to_owned()
-                }
-            } else if *v == 0.0 {
-                if v.is_sign_negative() {
-                    "-0.0".to_owned()
-                } else {
-                    "0.0".to_owned()
-                }
-            } else {
-                let s = v.to_string();
-                if s.contains('.') || s.contains('E') || s.contains('e') {
-                    s
-                } else {
-                    format!("{s}.0")
-                }
-            };
-            s.encode_utf16().collect()
-        }
-        ConstValue::Double(v) => {
-            let s = if v.is_nan() {
-                "NaN".to_owned()
-            } else if v.is_infinite() {
-                if v.is_sign_positive() {
-                    "Infinity".to_owned()
-                } else {
-                    "-Infinity".to_owned()
-                }
-            } else if *v == 0.0 {
-                if v.is_sign_negative() {
-                    "-0.0".to_owned()
-                } else {
-                    "0.0".to_owned()
-                }
-            } else {
-                let s = v.to_string();
-                if s.contains('.') || s.contains('E') || s.contains('e') {
-                    s
-                } else {
-                    format!("{s}.0")
-                }
-            };
-            s.encode_utf16().collect()
-        }
+        ConstValue::Float(v) => crate::comp::const_fold::java_float_string(*v)
+            .encode_utf16()
+            .collect(),
+        ConstValue::Double(v) => crate::comp::const_fold::java_double_string(*v)
+            .encode_utf16()
+            .collect(),
         ConstValue::String(s) => s.encode_utf16().collect(),
         ConstValue::Utf16(u) => u.clone(),
     }

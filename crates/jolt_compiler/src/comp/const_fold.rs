@@ -156,7 +156,7 @@ fn format_java_decimal(neg: bool, sci: &str) -> String {
     out
 }
 
-fn java_float_string(v: f32) -> String {
+pub(crate) fn java_float_string(v: f32) -> String {
     if v.is_nan() {
         return "NaN".into();
     }
@@ -185,7 +185,7 @@ fn java_float_string(v: f32) -> String {
     format_java_decimal(v.is_sign_negative(), &sci)
 }
 
-fn java_double_string(v: f64) -> String {
+pub(crate) fn java_double_string(v: f64) -> String {
     if v.is_nan() {
         return "NaN".into();
     }

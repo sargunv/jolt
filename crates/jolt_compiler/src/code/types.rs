@@ -6512,15 +6512,39 @@ fn thrown_incl(ctx: &mut CompilerContext<'_>, t: TypeId, mut ts: Vec<TypeId>) ->
 }
 
 /// Internal result of finding a functional interface's descriptor.
-struct FunctionDescriptorInfo {
-    sym: SymId,
-    merged_thrown: Option<Vec<TypeId>>,
+pub(crate) struct FunctionDescriptorInfo {
+    pub(crate) sym: SymId,
+    pub(crate) merged_thrown: Option<Vec<TypeId>>,
 }
 
-fn find_descriptor_info(
+/// Reason a type is not a functional interface (`Types.FunctionDescriptorLookupError`,
+/// `Types.java:735-788`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum FunctionalIntfError {
+    /// Target symbol is not an interface, or is an annotation or sealed interface
+    /// (`compiler.misc.not.a.functional.intf: <origin>`).
+    NotInterface(SymId),
+    /// Target type has no class/interface symbol (e.g. primitive or array)
+    /// (`compiler.misc.not.a.functional.intf: <ty>`).
+    NotInterfaceType(TypeId),
+    /// Target interface has no abstract non-Object methods
+    /// (`compiler.misc.not.a.functional.intf.1: <origin>, (compiler.misc.no.abstracts: ...)`).
+    NoAbstracts(SymId),
+    /// Target interface has multiple non-overriding abstract methods
+    /// (`compiler.misc.not.a.functional.intf.1: <origin>, (compiler.misc.incompatible.abstracts: ...)`).
+    IncompatibleAbstracts(SymId),
+    /// Target interface has multiple override-equivalent abstract methods that cannot be merged
+    /// (`compiler.misc.incompatible.descs.in.functional.intf: ...`).
+    IncompatibleDescs(SymId),
+    /// Parameterized functional interface instantiation fails generic bounds check
+    /// (`compiler.misc.no.suitable.functional.intf.inst: <site>`).
+    NoSuitableInst(TypeId),
+}
+
+pub(crate) fn find_descriptor_info_result(
     ctx: &mut CompilerContext<'_>,
     origin: SymId,
-) -> Option<FunctionDescriptorInfo> {
+) -> Result<FunctionDescriptorInfo, FunctionalIntfError> {
     let o_flags = flags_complete(ctx, origin);
     let origin_ty = ctx.syms[origin].ty;
     let mut check_ty = origin_ty;
@@ -6532,21 +6556,23 @@ fn find_descriptor_info(
         if sup != ctx.symtab.no_type
             && ctx.types[sup].tsym != ctx.types[ctx.symtab.object_type].tsym
         {
-            return None;
+            return Err(FunctionalIntfError::NotInterface(origin));
         }
         let intfs = interfaces(ctx, origin_ty);
         if intfs.is_empty() {
-            return None;
+            return Err(FunctionalIntfError::NotInterface(origin));
         }
         let mut unspec_comps = Vec::with_capacity(intfs.len());
         for intf in intfs {
-            let isym = ctx.types[intf].tsym?;
+            let Some(isym) = ctx.types[intf].tsym else {
+                return Err(FunctionalIntfError::NotInterface(origin));
+            };
             let iflags = flags_complete(ctx, isym);
             if (iflags & flags::INTERFACE) == 0
                 || (iflags & flags::ANNOTATION) != 0
                 || (iflags & flags::SEALED) != 0
             {
-                return None;
+                return Err(FunctionalIntfError::NotInterface(origin));
             }
             unspec_comps.push(ctx.syms[isym].ty);
         }
@@ -6558,7 +6584,7 @@ fn find_descriptor_info(
         || (o_flags & flags::ANNOTATION) != 0
         || (o_flags & flags::SEALED) != 0
     {
-        return None;
+        return Err(FunctionalIntfError::NotInterface(origin));
     }
     let mut abstracts: Vec<SymId> = Vec::new();
     for sym in members_closure_symbols(ctx, check_ty, false) {
@@ -6600,25 +6626,35 @@ fn find_descriptor_info(
                 }
             } else {
                 // Multiple unrelated abstract methods -> not a functional interface.
-                return None;
+                return Err(FunctionalIntfError::IncompatibleAbstracts(origin));
             }
         }
     }
 
     match abstracts.len() {
-        0 => None,
-        1 => Some(FunctionDescriptorInfo {
+        0 => Err(FunctionalIntfError::NoAbstracts(origin)),
+        1 => Ok(FunctionDescriptorInfo {
             sym: abstracts[0],
             merged_thrown: None,
         }),
         _ => {
-            let (base_sym, all_thrown) = merge_abstracts(ctx, &abstracts, origin_ty, false)?;
-            Some(FunctionDescriptorInfo {
+            let Some((base_sym, all_thrown)) = merge_abstracts(ctx, &abstracts, origin_ty, false)
+            else {
+                return Err(FunctionalIntfError::IncompatibleDescs(origin));
+            };
+            Ok(FunctionDescriptorInfo {
                 sym: base_sym,
                 merged_thrown: Some(all_thrown),
             })
         }
     }
+}
+
+fn find_descriptor_info(
+    ctx: &mut CompilerContext<'_>,
+    origin: SymId,
+) -> Option<FunctionDescriptorInfo> {
+    find_descriptor_info_result(ctx, origin).ok()
 }
 
 /// Is `sym` a functional interface (JLS §9.8, `Types.isFunctionalInterface(TypeSymbol)`)?
@@ -6638,26 +6674,37 @@ pub(crate) fn find_descriptor_symbol(ctx: &mut CompilerContext<'_>, sym: SymId) 
 }
 
 /// Find the instantiated function descriptor `MethodType` (or `ForAll`) of functional interface
-/// type `ty` (`Types.findDescriptorType`).
-pub(crate) fn find_descriptor_type(ctx: &mut CompilerContext<'_>, ty: TypeId) -> Option<TypeId> {
-    let tsym = ctx.types[ty].tsym?;
-    let info = find_descriptor_info(ctx, tsym)?;
+/// type `ty` (`Types.findDescriptorType`), returning the exact `FunctionalIntfError` on failure.
+pub(crate) fn find_descriptor_type_result(
+    ctx: &mut CompilerContext<'_>,
+    ty: TypeId,
+) -> Result<TypeId, FunctionalIntfError> {
+    let Some(tsym) = ctx.types[ty].tsym else {
+        return Err(FunctionalIntfError::NotInterfaceType(ty));
+    };
+    let info = find_descriptor_info_result(ctx, tsym)?;
     let site = remove_wildcards(ctx, ty);
     if is_intersection(ctx, site) {
         for comp in intersection_explicit_components(ctx, site) {
             if !check_valid_generic_type_bounds(ctx, comp) {
-                return None;
+                return Err(FunctionalIntfError::NoSuitableInst(site));
             }
         }
     } else if !check_valid_generic_type_bounds(ctx, site) {
-        return None;
+        return Err(FunctionalIntfError::NoSuitableInst(site));
     }
     let mt = member_type(ctx, site, info.sym);
     if let Some(thrown) = info.merged_thrown {
-        Some(create_method_type_with_thrown(ctx, mt, thrown))
+        Ok(create_method_type_with_thrown(ctx, mt, thrown))
     } else {
-        Some(mt)
+        Ok(mt)
     }
+}
+
+/// Find the instantiated function descriptor `MethodType` (or `ForAll`) of functional interface
+/// type `ty` (`Types.findDescriptorType`).
+pub(crate) fn find_descriptor_type(ctx: &mut CompilerContext<'_>, ty: TypeId) -> Option<TypeId> {
+    find_descriptor_type_result(ctx, ty).ok()
 }
 
 fn check_valid_generic_type_bounds(ctx: &mut CompilerContext<'_>, ty: TypeId) -> bool {

@@ -1068,9 +1068,19 @@ pub(crate) fn check_source_modules(ctx: &mut CompilerContext<'_>) {
         let mut resolved_provides: Vec<ProvidesDirective> = Vec::new();
         let mut seen_provides: HashSet<SymId> = HashSet::new();
 
+        let cur_mod_name = ctx.names.as_str(ctx.syms[msym].name).to_owned();
+        let suppress_module_warn =
+            check::effective_lint(ctx, msym).is_suppressed(crate::code::LintCategory::Module);
         for dir in directives {
             match ctx.trees[dir].kind.clone() {
-                TreeKind::Exports { qualid, .. } | TreeKind::Opens { qualid, .. } => {
+                TreeKind::Exports {
+                    qualid,
+                    module_names,
+                }
+                | TreeKind::Opens {
+                    qualid,
+                    module_names,
+                } => {
                     let pkg_name = tree_info::full_name(&ctx.trees, qualid, &mut ctx.names);
                     if pkg_name == ctx.names.empty {
                         continue;
@@ -1100,6 +1110,35 @@ pub(crate) fn check_source_modules(ctx: &mut CompilerContext<'_>) {
                             vec![pstr.clone()],
                             format!("package is empty or does not exist: {pstr}"),
                         );
+                    }
+                    if let Some(targets) = module_names {
+                        for mtree in targets {
+                            let target_mod =
+                                tree_info::full_name(&ctx.trees, mtree, &mut ctx.names);
+                            if target_mod == ctx.names.empty {
+                                continue;
+                            }
+                            let tstr = ctx.names.as_str(target_mod).to_owned();
+                            let exists =
+                                target_mod == ctx.syms[msym].name
+                                    || ctx.symtab.modules.get(&target_mod).copied().is_some_and(
+                                        |m| is_source_module(m) || is_binary_populated(m),
+                                    )
+                                    || ctx
+                                        .classpath
+                                        .module(&tstr, &cur_mod_name)
+                                        .ok()
+                                        .flatten()
+                                        .is_some();
+                            if !exists && !suppress_module_warn {
+                                ctx.log.warning(
+                                    ctx.trees[mtree].pos,
+                                    "compiler.warn.module.not.found",
+                                    vec![tstr.clone()],
+                                    format!("module not found: {tstr}"),
+                                );
+                            }
+                        }
                     }
                 }
                 TreeKind::Uses { qualid } => {

@@ -13,21 +13,31 @@ logical CPUs) against the pinned Zulu 25.0.3+9 JDK. No reference changed between
 repeats, and there were no extra output paths or harness failures in the parity
 runs.
 
-| Selection                             | Exact cases | Javac classes | Identical | Changed | Missing |
-| ------------------------------------- | ----------: | ------------: | --------: | ------: | ------: |
-| Default parity (`parity --count 512`) |     630/630 |         1,077 |     1,077 |       0 |       0 |
-| Extended parity (`extended`)          |     614/615 |           683 |       682 |       1 |       0 |
-| Core (`core`)                         |       20/20 |            62 |        62 |       0 |       0 |
-| All library builds (`library`)        |       46/46 |         8,638 |     8,638 |       0 |       0 |
-| SLF4J API 2.0.17, 47 sources          |         1/1 |            53 |        53 |       0 |       0 |
-| Guava 33.4.8-jre, 615 sources         |         1/1 |         1,914 |     1,914 |       0 |       0 |
-| Spring combined, 1,325 sources        |         1/1 |         1,758 |     1,758 |       0 |       0 |
-| Library clients (`clients`)           |       33/33 |            62 |        62 |       0 |       0 |
+| Selection                                  | Exact cases | Javac classes | Identical | Changed | Missing |
+| ------------------------------------------ | ----------: | ------------: | --------: | ------: | ------: |
+| Default parity (`parity --count 512`)      |     630/630 |         1,077 |     1,077 |       0 |       0 |
+| Extended parity (`extended`)               |     614/615 |           683 |       682 |       1 |       0 |
+| Core (`core`)                              |       20/20 |            62 |        62 |       0 |       0 |
+| OpenJDK multi-file (`langtools-multi`)     |       30/30 |            80 |        80 |       0 |       0 |
+| All library builds (`library`)             |       52/52 |        16,570 |    16,570 |       0 |       0 |
+| SLF4J API 2.0.17, 47 sources               |         1/1 |            53 |        53 |       0 |       0 |
+| Guava 33.4.8-jre, 615 sources              |         1/1 |         1,914 |     1,914 |       0 |       0 |
+| Spring combined, 1,325 sources             |         1/1 |         1,758 |     1,758 |       0 |       0 |
+| OpenJDK `jdk.compiler` 25.0.3, 368 sources |         1/1 |         1,597 |     1,597 |       0 |       0 |
+| Apache Lucene Core 10.6.1, 1,224 sources   |         1/1 |         2,693 |     2,693 |       0 |       0 |
+| Caffeine 3.3.1, 643 sources                |         1/1 |           802 |       802 |       0 |       0 |
+| RxJava 3.1.10, 856 sources                 |         1/1 |         1,757 |     1,757 |       0 |       0 |
+| AssertJ Core 3.27.7, 792 sources           |         1/1 |           836 |       836 |       0 |       0 |
+| JUnit Jupiter API 6.1.3, 194 sources       |         1/1 |           247 |       247 |       0 |       0 |
+| Library clients (`clients`)                |       33/33 |            62 |        62 |       0 |       0 |
 
 The library suite includes six Spring modules individually and together in
-`spring-combined`. Counting only the 45 individual builds gives 6,880 identical
-classfiles out of 6,880. All 46 builds agree on acceptance, output paths and
-diagnostic streams, including 100 warnings and 34 notes.
+`spring-combined`. Counting only the 51 individual builds gives 14,812 identical
+classfiles out of 14,812. All 52 builds agree on acceptance, output paths and
+diagnostic streams, including 106 warnings and 42 notes.
+
+The `langtools-multi` suite includes 16 accepted and 14 rejected multi-file
+OpenJDK langtools tests, matching on all 80 classfiles and 25 errors.
 
 The default `parity` selection includes 355 accepted programs and 275 rejected
 programs. The diagnostic streams match on 621 displayed errors, 75 warnings and

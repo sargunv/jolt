@@ -4910,29 +4910,9 @@ fn attrib_new_class(
         }
     }
 
-    // Enter anonymous class BEFORE attributing arguments so outer anonymous classes receive
-    // lower synthetic `$N` numbers than anonymous classes nested inside their constructor
-    // arguments (matching javac `Attr.visitNewClass`). Skip during speculative attribution.
-    let pre_entered_anon: Option<(TypeId, SymId)> = if let Some(anon_def) = def
-        && !ctx.envs[env].info.is_speculative
-    {
-        if let TreeKind::ClassDecl {
-            sym: Some(existing),
-            ..
-        } = ctx.trees[anon_def].kind
-        {
-            Some((ctx.syms[existing].ty, existing))
-        } else {
-            let nc_info = ctx.envs[env].info.clone();
-            let nc_env = ctx.envs.dup(env, tree, nc_info);
-            enter::class_enter(ctx, anon_def, Some(nc_env))
-                .and_then(|anon_ty| ctx.types[anon_ty].tsym.map(|s| (anon_ty, s)))
-        }
-    } else {
-        None
-    };
-
     // 4. Attribute arguments via `ArgumentAttr` with JLS §15.12.2.1 capture conversion
+    // (before entering `def`, matching javac `Attr.visitNewClass` so anonymous classes nested
+    // inside constructor arguments receive lower `$N` numbers than the outer anonymous class).
     let mut arg_attr = ArgumentAttr::new();
     let arg_types: Vec<TypeId> = arg_attr
         .attrib_args(ctx, &args, env)
@@ -4953,6 +4933,30 @@ fn attrib_new_class(
         && ctx.types[pt].tag != TypeTag::Void
     {
         Some(pt)
+    } else {
+        None
+    };
+
+    // Match OpenJDK 25 `Attr.visitNewClass` lines 2821 / 2905 / 2918:
+    // non-poly args were already attributed (and any non-diamond inner anonymous classes inside
+    // them already received lower `$N` numbers during `attrib_args`), whereas deferred poly args
+    // (like `new Box<>(42) {}` inside `new Box<Box<Integer>>(new Box<>(42) {}) {}`) are checked
+    // inside `visitAnonymousClassDefinition` AFTER the outer anonymous class is entered.
+    let pre_entered_anon: Option<(TypeId, SymId)> = if let Some(anon_def) = def
+        && !ctx.envs[env].info.is_speculative
+    {
+        if let TreeKind::ClassDecl {
+            sym: Some(existing),
+            ..
+        } = ctx.trees[anon_def].kind
+        {
+            Some((ctx.syms[existing].ty, existing))
+        } else {
+            let nc_info = ctx.envs[env].info.clone();
+            let nc_env = ctx.envs.dup(env, tree, nc_info);
+            enter::class_enter(ctx, anon_def, Some(nc_env))
+                .and_then(|ty| ctx.types[ty].tsym.map(|s| (ty, s)))
+        }
     } else {
         None
     };
@@ -5168,12 +5172,13 @@ fn attrib_new_class(
                 }
             }
         }
-        if let Some((anon_ty, anon_sym)) = pre_entered_anon.or_else(|| {
+        let entered_anon = pre_entered_anon.or_else(|| {
             let nc_info = ctx.envs[env].info.clone();
             let nc_env = ctx.envs.dup(env, tree, nc_info);
             enter::class_enter(ctx, anon_def, Some(nc_env))
                 .and_then(|ty| ctx.types[ty].tsym.map(|s| (ty, s)))
-        }) {
+        });
+        if let Some((anon_ty, anon_sym)) = entered_anon {
             if let Some(&anon_cenv) = ctx.type_envs.get(&anon_sym) {
                 ctx.envs[anon_cenv].info.is_ctor_prologue = false;
                 ctx.envs[anon_cenv].info.is_self_call = false;
@@ -5924,6 +5929,39 @@ fn check_accessible_type_rec(
     }
 }
 
+#[inline(never)]
+fn report_functional_intf_inst_err(
+    ctx: &mut CompilerContext<'_>,
+    pos: Pos,
+    e: infer::InferenceException,
+) {
+    if e.message.starts_with("(compiler.misc.") {
+        ctx.log.error(
+            pos,
+            "compiler.err.prob.found.req",
+            vec![e.message.clone()],
+            format!("incompatible types: {}", e.message),
+        );
+    } else {
+        ctx.log.error(pos, e.key, Vec::new(), e.message);
+    }
+}
+
+#[inline(never)]
+fn report_functional_intf_desc_err(
+    ctx: &mut CompilerContext<'_>,
+    pos: Pos,
+    err: &types::FunctionalIntfError,
+) {
+    let frag = resolve::format_functional_intf_error(ctx, err);
+    ctx.log.error(
+        pos,
+        "compiler.err.prob.found.req",
+        vec![frag.clone()],
+        format!("incompatible types: {frag}"),
+    );
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "JLS 15.27 lambda expression attribution"
@@ -5977,7 +6015,7 @@ fn attrib_lambda(
         match infer::instantiate_functional_interface(ctx, pt, explicit_param_types.as_deref()) {
             Ok(g) => g,
             Err(e) => {
-                ctx.log.error(pos, e.key, Vec::new(), e.message);
+                report_functional_intf_inst_err(ctx, pos, e);
                 return ctx.symtab.err_type;
             }
         };
@@ -6009,14 +6047,12 @@ fn attrib_lambda(
         check_functional_interface_override_throws_unchecked(ctx, pos, env, grounded_fi);
     }
 
-    let Some(desc_ty) = types::find_descriptor_type(ctx, grounded_fi) else {
-        ctx.log.error(
-            pos,
-            "compiler.err.not.a.functional.intf",
-            Vec::new(),
-            "target type of lambda conversion is not a functional interface".to_owned(),
-        );
-        return ctx.symtab.err_type;
+    let desc_ty = match types::find_descriptor_type_result(ctx, grounded_fi) {
+        Ok(d) => d,
+        Err(err) => {
+            report_functional_intf_desc_err(ctx, pos, &err);
+            return ctx.symtab.err_type;
+        }
     };
 
     // Generic functional interface descriptors cannot be implemented by lambdas (JLS §15.27.3)
@@ -6435,7 +6471,7 @@ fn attrib_member_reference(
     let grounded_fi = match infer::instantiate_functional_interface(ctx, pt, None) {
         Ok(g) => g,
         Err(e) => {
-            ctx.log.error(pos, e.key, Vec::new(), e.message);
+            report_functional_intf_inst_err(ctx, pos, e);
             return ctx.symtab.err_type;
         }
     };
@@ -6443,14 +6479,12 @@ fn attrib_member_reference(
         check_accessible_type(ctx, pos, env, grounded_fi);
     }
 
-    let Some(desc_ty) = types::find_descriptor_type(ctx, grounded_fi) else {
-        ctx.log.error(
-            pos,
-            "compiler.err.not.a.functional.intf",
-            Vec::new(),
-            "target type of method reference is not a functional interface".to_owned(),
-        );
-        return ctx.symtab.err_type;
+    let desc_ty = match types::find_descriptor_type_result(ctx, grounded_fi) {
+        Ok(d) => d,
+        Err(err) => {
+            report_functional_intf_desc_err(ctx, pos, &err);
+            return ctx.symtab.err_type;
+        }
     };
 
     // Attribute explicit type arguments on `expr::<T>m`

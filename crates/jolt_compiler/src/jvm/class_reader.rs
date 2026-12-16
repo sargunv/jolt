@@ -1825,7 +1825,8 @@ fn read_inner_classes(
             name = ctx.names.one;
         }
 
-        let member = enter_member_class(ctx, state.current_module, name, outer);
+        let outer_module = module_of_symbol(ctx, outer);
+        let member = enter_member_class(ctx, outer_module, name, outer);
 
         if (inner_flags & flags::STATIC) == 0 {
             let outer_ty = ctx.syms[outer].ty;

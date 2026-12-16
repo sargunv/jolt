@@ -95,12 +95,10 @@ pub(crate) fn complete_class(ctx: &mut CompilerContext<'_>, sym: SymId) {
     if !already_hier {
         ctx.syms[sym].flags |= flags::UNATTRIBUTED;
 
-        // Phase 1: ImportsPhase
-        imports_phase(ctx, sym, env);
-
-        // Phase 2: HierarchyPhase (prevent nested completions from jumping to MembersPhase
-        // before `sym`'s own `supertype_field` / `interfaces_field` are populated).
+        // Phase 1 & 2: ImportsPhase + HierarchyPhase (prevent nested completions from jumping
+        // to HeaderPhase/MembersPhase before `sym`'s own imports and supertypes are populated).
         HIERARCHY_DEPTH.with(|d| d.set(d.get() + 1));
+        imports_phase(ctx, sym, env);
         hierarchy_phase(ctx, sym, env);
         HIERARCHY_DEPTH.with(|d| d.set(d.get() - 1));
         HIERARCHY_DONE.with(|s| s.borrow_mut().insert(sym));
@@ -246,7 +244,7 @@ pub(crate) fn refresh_class_imports(ctx: &mut CompilerContext<'_>, roots: &[Tree
                     }
                 } else {
                     // Non-static `import Type.*;` imports only directly declared accessible
-                    // member types of `target` (JLS §7.5.2), never inherited ones.
+                    // member types of `target` (`Scope.SymbolImporter(false)` / JLS §7.5.2).
                     ctx.complete(target);
                     let members = match &ctx.syms[target].detail {
                         SymKind::Class(c) => c.members_field,
@@ -280,22 +278,24 @@ pub(crate) fn refresh_class_imports(ctx: &mut CompilerContext<'_>, roots: &[Tree
 }
 
 fn refresh_static_type_imports_for_unit(ctx: &mut CompilerContext<'_>, unit: TreeId) {
-    let (defs, packge, modle, named_scope) = match &ctx.trees[unit].kind {
+    let (defs, packge, modle, named_scope, star_scope) = match &ctx.trees[unit].kind {
         TreeKind::CompilationUnit {
             defs,
             packge,
             modle,
             named_import_scope,
+            star_import_scope,
             ..
         } => (
             defs.clone(),
             packge.unwrap_or(ctx.symtab.unnamed_package),
             modle.unwrap_or(ctx.current_module),
             *named_import_scope,
+            *star_import_scope,
         ),
         _ => return,
     };
-    let Some(named_scope) = named_scope else {
+    let (Some(named_scope), Some(star_scope)) = (named_scope, star_scope) else {
         return;
     };
     for &def in &defs {
@@ -310,17 +310,65 @@ fn refresh_static_type_imports_for_unit(ctx: &mut CompilerContext<'_>, unit: Tre
         let TreeKind::Select { selected, name, .. } = ctx.trees[qualid].kind else {
             continue;
         };
-        if name == ctx.names.asterisk {
-            continue;
-        }
         let Some(target) = resolve_import_qualifier(ctx, selected, modle) else {
             continue;
         };
         if ctx.syms[target].kind != Kind::Typ {
             continue;
         }
+        // Ensure `target` has at least completed `HierarchyPhase` so `types::closure` sees
+        // its supertypes (e.g. `Symbol implements PoolConstant` -> `LoadableConstant`),
+        // without jumping into `HeaderPhase`/`MembersPhase`.
+        if (ctx.syms[target].flags & flags::FROM_SOURCE) != 0
+            && !ctx.type_enter_done.contains(&target)
+            && !HIERARCHY_DONE.with(|s| s.borrow().contains(&target))
+        {
+            HIERARCHY_DEPTH.with(|d| d.set(d.get() + 1));
+            ctx.complete(target);
+            HIERARCHY_DEPTH.with(|d| d.set(d.get() - 1));
+        } else if (ctx.syms[target].flags & flags::FROM_SOURCE) == 0 {
+            ctx.complete(target);
+        }
         let target_ty = ctx.syms[target].ty;
         let closure = types::closure(ctx, target_ty);
+        if name == ctx.names.asterisk {
+            let sub_scopes: Vec<ScopeId> = match &ctx.scopes[star_scope].kind {
+                ScopeKind::Compound { sub_scopes } => sub_scopes
+                    .iter()
+                    .copied()
+                    .filter(|&s| ctx.scopes[s].owner == target)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if sub_scopes.is_empty() {
+                continue;
+            }
+            for sup_ty in closure {
+                let Some(ssym) = ctx.types[sup_ty].tsym else {
+                    continue;
+                };
+                if (ctx.syms[ssym].flags & flags::FROM_SOURCE) == 0 {
+                    ctx.complete(ssym);
+                }
+                let members = match &ctx.syms[ssym].detail {
+                    SymKind::Class(c) => c.members_field,
+                    _ => None,
+                };
+                let Some(mscope) = members else { continue };
+                for s in ctx.scopes.local_symbols(mscope) {
+                    if ctx.syms[s].kind == Kind::Typ
+                        && ctx.syms[s].is_static()
+                        && is_import_accessible(ctx, s, packge)
+                    {
+                        let sname = ctx.syms[s].name;
+                        for &sub in &sub_scopes {
+                            ctx.scopes.enter_if_absent(sub, sname, s);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         for sup_ty in closure {
             let Some(ssym) = ctx.types[sup_ty].tsym else {
                 continue;
@@ -688,7 +736,9 @@ fn do_import(
 
     if name == ctx.names.asterisk {
         // Wildcard import (`import p.*;`, `import Outer.*;`, `import static Cls.*;`).
-        let Some(target) = resolve_import_qualifier(ctx, selected, modle) else {
+        let Some((target, is_canonical)) =
+            resolve_import_qualifier_with_canonical(ctx, selected, modle)
+        else {
             let qname = tree_info::full_name(&ctx.trees, selected, &mut ctx.names);
             let qstr = ctx.names.as_str(qname).to_owned();
             let pkg_slash = convert::internalize(&qstr);
@@ -711,6 +761,9 @@ fn do_import(
             }
             return;
         };
+        if !is_canonical {
+            report_import_requires_canonical(ctx, ctx.trees[selected].pos, target);
+        }
 
         if static_import {
             if ctx.syms[target].kind != Kind::Typ {
@@ -728,7 +781,9 @@ fn do_import(
         }
     } else if static_import {
         // Single static import (`import static Cls.member;`).
-        let Some(target) = resolve_import_qualifier(ctx, selected, modle) else {
+        let Some((target, is_canonical)) =
+            resolve_import_qualifier_with_canonical(ctx, selected, modle)
+        else {
             let qname = tree_info::full_name(&ctx.trees, selected, &mut ctx.names);
             let qstr = ctx.names.as_str(qname).to_owned();
             ctx.log.error(
@@ -751,6 +806,9 @@ fn do_import(
         let report_missing = (ctx.syms[target].flags & flags::FROM_SOURCE) == 0;
         let imported_typ =
             import_named_static(ctx, pos, target, name, packge, named_scope, report_missing);
+        if !is_canonical {
+            report_import_requires_canonical(ctx, ctx.trees[selected].pos, target);
+        }
         if let Some(csym) = imported_typ {
             // JLS §7.5.3: two single-static-import declarations for different types with the
             // same simple name are allowed until referenced (ambiguity at use site). Only a
@@ -759,12 +817,14 @@ fn do_import(
                 && prev != csym
                 && !prev_was_static
             {
-                let nstr = ctx.names.as_str(name).to_owned();
+                let prev_q = crate::comp::resolve::format_qualified_sym_name(ctx, prev);
                 ctx.log.error(
                     pos,
                     "compiler.err.already.defined.single.import",
-                    vec![nstr.clone()],
-                    format!("a type with the same simple name {nstr} is already defined by import"),
+                    vec![prev_q.clone()],
+                    format!(
+                        "a type with the same simple name {prev_q} is already defined by import"
+                    ),
                 );
                 return;
             }
@@ -772,7 +832,8 @@ fn do_import(
         }
     } else {
         // Single-type import (`import pkg.Foo;` or `import pkg.Outer.Inner;`).
-        let Some(csym) = resolve_import_type(ctx, qualid, modle) else {
+        let Some((csym, is_canonical)) = resolve_import_type_with_canonical(ctx, qualid, modle)
+        else {
             let sel_name = tree_info::full_name(&ctx.trees, selected, &mut ctx.names);
             let sel_str = ctx.names.as_str(sel_name).to_owned();
             let sel_slash = convert::internalize(&sel_str);
@@ -798,6 +859,9 @@ fn do_import(
             }
             return;
         };
+        if !is_canonical {
+            report_import_requires_canonical(ctx, ctx.trees[qualid].pos, csym);
+        }
         if ctx.syms[csym].kind == Kind::Typ {
             if let Some(tls) = toplevel_scope
                 && ctx
@@ -818,7 +882,7 @@ fn do_import(
             if let Some(&(prev, prev_was_static)) = imported_named_types.get(&name)
                 && prev != csym
             {
-                let nstr = ctx.names.as_str(name).to_owned();
+                let prev_q = crate::comp::resolve::format_qualified_sym_name(ctx, prev);
                 let key = if prev_was_static {
                     "compiler.err.already.defined.static.single.import"
                 } else {
@@ -827,13 +891,17 @@ fn do_import(
                 ctx.log.error(
                     pos,
                     key,
-                    vec![nstr.clone()],
-                    format!("a type with the same simple name {nstr} is already defined by the single-type-import"),
+                    vec![prev_q.clone()],
+                    format!("a type with the same simple name {prev_q} is already defined by the single-type-import"),
                 );
-                return;
+                // Match OpenJDK `TypeEnter.importNamed` + `Check.checkImportsUnique`: the
+                // clashing import is still entered into `namedImportScope` so downstream
+                // references report `compiler.err.ref.ambiguous`.
+            } else {
+                imported_named_types.insert(name, (csym, false));
             }
-            imported_named_types.insert(name, (csym, false));
-            enter_in_named_scope(ctx, named_scope, packge, name, csym);
+            let origin = ctx.syms[csym].owner.unwrap_or(packge);
+            enter_in_named_scope_append(ctx, named_scope, origin, name, csym);
         }
     }
 }
@@ -844,7 +912,12 @@ fn import_all_types(
     packge: SymId,
     star_scope: ScopeId,
 ) {
-    ctx.complete(target);
+    // Directly declared nested types of `FROM_SOURCE` classes are already in `members_field`
+    // from `Enter`. Completing a source class here would re-enter `TypeEnter` mid-`ImportsPhase`
+    // (breaking cyclic `import A.*;` / `import B.*;` between source classes).
+    if ctx.syms[target].kind != Kind::Typ || (ctx.syms[target].flags & flags::FROM_SOURCE) == 0 {
+        ctx.complete(target);
+    }
     match &ctx.syms[target].detail {
         SymKind::Package(p) => {
             if let Some(pscope) = p.members_field {
@@ -884,6 +957,33 @@ fn import_static_all(
     if let ScopeKind::Compound { ref sub_scopes } = ctx.scopes[star_scope].kind
         && sub_scopes.iter().any(|&s| ctx.scopes[s].owner == target)
     {
+        return;
+    }
+    // During `ImportsPhase`, do not force-complete uncompleted `FROM_SOURCE` classes;
+    // enter already-declared static nested types now, and `refresh_static_type_imports_for_unit`
+    // / `refresh_class_imports` will populate inherited types and static members once
+    // `HierarchyPhase` and `MembersPhase` finish.
+    if (ctx.syms[target].flags & flags::FROM_SOURCE) != 0 && !ctx.type_enter_done.contains(&target)
+    {
+        // Match OpenJDK `TypeEnter.importStaticAll` calling `origin.members()` -> `origin.complete()`:
+        // run `target`'s `imports_phase` + `hierarchy_phase` (bounded by `HIERARCHY_DEPTH > 0`)
+        // so `ctx.todo` receives `target` before the importing class.
+        ctx.complete(target);
+        let filtered = ctx.scopes.create_writeable(target, None);
+        if let SymKind::Class(c) = &ctx.syms[target].detail
+            && let Some(mscope) = c.members_field
+        {
+            for s in ctx.scopes.local_symbols(mscope) {
+                if ctx.syms[s].kind == Kind::Typ
+                    && ctx.syms[s].is_static()
+                    && is_import_accessible(ctx, s, packge)
+                {
+                    let sname = ctx.syms[s].name;
+                    ctx.scopes.enter_if_absent(filtered, sname, s);
+                }
+            }
+        }
+        ctx.scopes.prepend_subscope(star_scope, filtered);
         return;
     }
     ctx.complete(target);
@@ -934,6 +1034,10 @@ fn import_named_static(
         && (ctx.syms[target].flags & flags::FROM_SOURCE) != 0
         && !ctx.type_enter_done.contains(&target)
     {
+        // Match OpenJDK `TypeEnter.importNamedStatic` calling `tsym.members()` -> `tsym.complete()`:
+        // run `target`'s `imports_phase` + `hierarchy_phase` (bounded by `HIERARCHY_DEPTH > 0`)
+        // so `ctx.todo` receives `target` before the importing class.
+        ctx.complete(target);
         let mut found_typ = None;
         if let SymKind::Class(c) = &ctx.syms[target].detail
             && let Some(mscope) = c.members_field
@@ -1017,6 +1121,28 @@ fn enter_in_named_scope(
     ctx.scopes.enter_if_absent(sub, name, sym);
 }
 
+fn enter_in_named_scope_append(
+    ctx: &mut CompilerContext<'_>,
+    named_scope: ScopeId,
+    origin: SymId,
+    name: NameId,
+    sym: SymId,
+) {
+    let sub = ctx.scopes.create_writeable(origin, None);
+    ctx.scopes.enter_if_absent(sub, name, sym);
+    ctx.scopes.append_subscope(named_scope, sub);
+}
+
+fn report_import_requires_canonical(ctx: &mut CompilerContext<'_>, pos: Pos, sym: SymId) {
+    let qname = crate::comp::resolve::format_qualified_sym_name(ctx, sym);
+    ctx.log.error(
+        pos,
+        "compiler.err.import.requires.canonical",
+        vec![qname.clone()],
+        format!("import requires canonical name for {qname}"),
+    );
+}
+
 fn is_import_accessible(ctx: &CompilerContext<'_>, sym: SymId, from_pkg: SymId) -> bool {
     let f = ctx.syms[sym].flags;
     if (f & flags::PUBLIC) != 0 {
@@ -1047,28 +1173,94 @@ fn resolve_import_qualifier(
     tree: TreeId,
     modle: SymId,
 ) -> Option<SymId> {
+    resolve_import_qualifier_with_canonical(ctx, tree, modle).map(|(sym, _)| sym)
+}
+
+fn resolve_import_qualifier_with_canonical(
+    ctx: &mut CompilerContext<'_>,
+    tree: TreeId,
+    modle: SymId,
+) -> Option<(SymId, bool)> {
     let parts = collect_qual_parts(ctx, tree);
     if parts.is_empty() {
         return None;
     }
 
-    // Try resolving as a class (including nested class chains like `pkg.Outer.Inner`).
-    if let Some(csym) = resolve_parts_as_class(ctx, &parts, modle) {
-        return Some(csym);
+    // Try resolving as a class (including nested and inherited nested class chains).
+    if let Some(res) = resolve_parts_as_class_with_canonical(ctx, &parts, modle) {
+        return Some(res);
     }
 
     // Otherwise resolve as a package.
     let pkg_full = join_parts(ctx, &parts, '.');
-    resolve_package(ctx, pkg_full, modle)
+    resolve_package(ctx, pkg_full, modle).map(|p| (p, true))
 }
 
-/// Resolve an import single-type (`pkg.Foo` or `pkg.Outer.Inner`) to a `ClassSymbol`.
-fn resolve_import_type(ctx: &mut CompilerContext<'_>, tree: TreeId, modle: SymId) -> Option<SymId> {
+/// Resolve an import single-type (`pkg.Foo` or `pkg.Outer.Inner`) to a `ClassSymbol`
+/// along with whether the qualified name is canonical (`Check.isCanonical`, JLS §7.5.1).
+fn resolve_import_type_with_canonical(
+    ctx: &mut CompilerContext<'_>,
+    tree: TreeId,
+    modle: SymId,
+) -> Option<(SymId, bool)> {
     let parts = collect_qual_parts(ctx, tree);
     if parts.is_empty() {
         return None;
     }
-    resolve_parts_as_class(ctx, &parts, modle)
+    resolve_parts_as_class_with_canonical(ctx, &parts, modle)
+}
+
+fn resolve_parts_as_class_with_canonical(
+    ctx: &mut CompilerContext<'_>,
+    parts: &[NameId],
+    modle: SymId,
+) -> Option<(SymId, bool)> {
+    if let Some(csym) = resolve_parts_as_class(ctx, parts, modle) {
+        return Some((csym, true));
+    }
+    // Fallback for non-canonical nested class imports (`import pkg.Sub.InheritedInner;`, JLS §7.5.1):
+    // find the longest prefix that resolves as a class, then look up each remaining segment
+    // through the class's supertype closure.
+    for prefix_len in (1..parts.len()).rev() {
+        let Some(mut cur_sym) = resolve_parts_as_class(ctx, &parts[..prefix_len], modle) else {
+            continue;
+        };
+        let mut is_canonical = true;
+        let mut ok = true;
+        for &seg in &parts[prefix_len..] {
+            ctx.complete(cur_sym);
+            let mut found = None;
+            let closure = types::closure(ctx, ctx.syms[cur_sym].ty);
+            for sup_ty in closure {
+                let Some(ssym) = ctx.types[sup_ty].tsym else {
+                    continue;
+                };
+                ctx.complete(ssym);
+                if let SymKind::Class(ref c) = ctx.syms[ssym].detail
+                    && let Some(mscope) = c.members_field
+                    && let Some(m) = ctx
+                        .scopes
+                        .find_by_name(mscope, seg, &mut |s| ctx.syms[s].kind == Kind::Typ)
+                {
+                    found = Some(m);
+                    break;
+                }
+            }
+            if let Some(m) = found {
+                if ctx.syms[m].owner != Some(cur_sym) {
+                    is_canonical = false;
+                }
+                cur_sym = m;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return Some((cur_sym, is_canonical));
+        }
+    }
+    None
 }
 
 fn collect_qual_parts(ctx: &CompilerContext<'_>, tree: TreeId) -> Vec<NameId> {

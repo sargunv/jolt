@@ -2792,6 +2792,9 @@ fn check_member_overrides(
                     }
                     continue;
                 }
+                if !types::overrides_ex(ctx, m, other, csym, false, true) {
+                    continue;
+                }
                 // Check static vs instance mismatch
                 let m_static = (m_flags & flags::STATIC) != 0;
                 let o_static = (other_flags & flags::STATIC) != 0;
@@ -2819,13 +2822,9 @@ fn check_member_overrides(
                     }
                     continue;
                 }
-                if m_static {
-                    continue;
+                if !m_static {
+                    overrode_any = true;
                 }
-                if !types::overrides_ex(ctx, m, other, csym, false, true) {
-                    continue;
-                }
-                overrode_any = true;
                 // Check final override
                 if (other_flags & flags::FINAL) != 0 {
                     let mname = ctx.names.as_str(m_name).to_owned();
@@ -2856,13 +2855,33 @@ fn check_member_overrides(
                 // Check return type substitutability (including unchecked return type warning)
                 let mut warn_ret = false;
                 if !types::return_type_substitutable(ctx, m_ty, o_ty, &mut warn_ret) {
-                    let mname = ctx.names.as_str(m_name).to_owned();
-                    let oname = sym_display_name(ctx, sup_sym);
+                    let mtvars = match &ctx.types[m_ty].kind {
+                        TypeKind::ForAll { tvars, .. } => tvars.clone(),
+                        _ => Vec::new(),
+                    };
+                    let otvars = match &ctx.types[o_ty].kind {
+                        TypeKind::ForAll { tvars, .. } => tvars.clone(),
+                        _ => Vec::new(),
+                    };
+                    let mtres_ty = types::return_type(ctx, m_ty);
+                    let otres_raw = types::return_type(ctx, o_ty);
+                    let otres_ty = if !otvars.is_empty() && otvars.len() == mtvars.len() {
+                        types::subst(ctx, otres_raw, &otvars, &mtvars)
+                    } else {
+                        otres_raw
+                    };
+                    let mtres = type_display_name(ctx, mtres_ty);
+                    let otres = type_display_name(ctx, otres_ty);
+                    let frag = if m_static && o_static {
+                        cant_hide_frag(ctx, m, other)
+                    } else {
+                        cannot_override_frag(ctx, m, other)
+                    };
                     ctx.log.error(
                         pos,
                         "compiler.err.override.incompatible.ret",
-                        vec![mname.clone(), oname.clone()],
-                        format!("incompatible return type when overriding {mname} in {oname}"),
+                        vec![frag, mtres.clone(), otres.clone()],
+                        format!("return type {mtres} is not compatible with {otres}"),
                     );
                     continue;
                 }
@@ -3065,6 +3084,7 @@ fn check_override_throws(
     }
 }
 
+/// Port of `Check.cannotOverride` (`Check.java:1698-1708`).
 fn cannot_override_frag(ctx: &CompilerContext<'_>, m: SymId, other: SymId) -> String {
     let m_disp = method_display_name(ctx, m);
     let m_owner = ctx.syms[m]
@@ -3074,12 +3094,33 @@ fn cannot_override_frag(ctx: &CompilerContext<'_>, m: SymId, other: SymId) -> St
     let o_owner = ctx.syms[other]
         .owner
         .map_or_else(String::new, |o| sym_display_name(ctx, o));
-    let key = if (ctx.syms[other].flags & flags::ABSTRACT) != 0 {
+    let other_is_intf = ctx.syms[other]
+        .owner
+        .is_some_and(|o| (ctx.syms[o].flags & flags::INTERFACE) != 0);
+    let m_is_intf = ctx.syms[m]
+        .owner
+        .is_some_and(|o| (ctx.syms[o].flags & flags::INTERFACE) != 0);
+    let key = if !other_is_intf {
+        "compiler.misc.cant.override"
+    } else if !m_is_intf {
         "compiler.misc.cant.implement"
     } else {
-        "compiler.misc.cant.override"
+        "compiler.misc.clashes.with"
     };
     format!("({key}: {m_disp}, {m_owner}, {o_disp}, {o_owner})")
+}
+
+/// Port of `Fragments.CantHide(m, m.location(), other, other.location())` (`Check.java:1834`).
+fn cant_hide_frag(ctx: &CompilerContext<'_>, m: SymId, other: SymId) -> String {
+    let m_disp = method_display_name(ctx, m);
+    let m_owner = ctx.syms[m]
+        .owner
+        .map_or_else(String::new, |o| sym_display_name(ctx, o));
+    let o_disp = method_display_name(ctx, other);
+    let o_owner = ctx.syms[other]
+        .owner
+        .map_or_else(String::new, |o| sym_display_name(ctx, o));
+    format!("(compiler.misc.cant.hide: {m_disp}, {m_owner}, {o_disp}, {o_owner})")
 }
 
 /// Port of `Check.uncheckedOverrides` (`Check.java:1715-1725`).
@@ -3350,21 +3391,23 @@ fn check_inherited_clashes(
                 let e1 = types::erasure(ctx, t1);
                 let e2 = types::erasure(ctx, t2);
                 if types::has_same_args(ctx, e1, e2) {
-                    // If `csym` itself declares a method whose signature is a subsignature of both
-                    // `t1` and `t2` (e.g. a raw override `count(List)` overriding `count(List<String>)`
-                    // and `count(List<Integer>)`), it overrides both and resolves the clash.
-                    let resolved_by_subsig = o1 != Some(csym)
-                        && o2 != Some(csym)
-                        && list.iter().any(|&own_m| {
-                            ctx.syms[own_m].owner == Some(csym)
-                                && (ctx.syms[own_m].flags & flags::STATIC) == 0
-                                && {
-                                    let ot = types::member_type(ctx, cty, own_m);
-                                    types::is_subsignature(ctx, ot, t1)
-                                        && types::is_subsignature(ctx, ot, t2)
-                                }
-                        });
-                    if resolved_by_subsig {
+                    // Match OpenJDK `Check.checkCommonOverriderIn` (`Check.java:2094-2112`):
+                    // if any method `s3` in `csym`'s closure (declared on `csym` or inherited
+                    // from a supertype, e.g. `interface ABC extends A, B, C` where `B` has raw
+                    // `getOldest(List)`) is override-equivalent with and return-type substitutable
+                    // for both `m1` and `m2`, it resolves the clash.
+                    let resolved_by_common_overrider = list.iter().any(|&s3| {
+                        s3 != m1 && s3 != m2 && (ctx.syms[s3].flags & flags::STATIC) == 0 && {
+                            let st3 = types::member_type(ctx, cty, s3);
+                            let mut w1 = false;
+                            let mut w2 = false;
+                            types::override_equivalent(ctx, st3, t1)
+                                && types::override_equivalent(ctx, st3, t2)
+                                && types::return_type_substitutable(ctx, st3, t1, &mut w1)
+                                && types::return_type_substitutable(ctx, st3, t2, &mut w2)
+                        }
+                    });
+                    if resolved_by_common_overrider {
                         continue;
                     }
                     let err_pos = method_positions

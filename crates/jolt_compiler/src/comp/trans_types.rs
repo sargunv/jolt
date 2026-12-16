@@ -50,6 +50,7 @@ pub(crate) fn translate_toplevel_class(
         return_type: None,
         current_class: None,
         poly_return_override: None,
+        poly_sig_cache: Vec::new(),
     };
     tt.translate(ctx, tree, None)
 }
@@ -62,6 +63,10 @@ struct TransTypes {
     /// Target return type for a direct signature-polymorphic `Apply` inside `Exec` (`void`)
     /// or `TypeCast` (`erasure(cast.clazz.ty)`), matching `Infer.instantiatePolymorphicSignatureInstance`.
     poly_return_override: Option<(TreeId, TypeId)>,
+    /// Cache of synthetic `@PolymorphicSignature` `MethodSymbol` instances keyed by
+    /// `(base_sym, erased_ret, implicit_arg_types)` matching `Resolve.findPolymorphicSignatureInstance`
+    /// + `Infer.ImplicitArgType` (`visitClassType` erases class types; `TypeVar` stays un-erased).
+    poly_sig_cache: Vec<(SymId, TypeId, Vec<TypeId>, SymId)>,
 }
 
 // ============================================================================
@@ -1415,11 +1420,13 @@ impl TransTypes {
             } => {
                 let mut new_encl = encl;
                 let mut new_args = args;
+                let mut prepended_encl_ty: Option<TypeId> = None;
                 if let Some(e) = new_encl {
                     if def.is_none() {
                         let ept = ctx.trees[e].ty.map(|t| types::erasure(ctx, t));
                         new_encl = Some(self.translate(ctx, e, ept));
                     } else {
+                        prepended_encl_ty = ctx.trees[e].ty.map(|t| types::erasure(ctx, t));
                         let checked = make_null_check(ctx, e);
                         new_args.insert(0, checked);
                         new_encl = None;
@@ -1427,7 +1434,7 @@ impl TransTypes {
                 }
 
                 let erased_ctor_ty = constructor_type.map(|ct| types::erasure(ctx, ct));
-                let argtypes = if let Some(ect) = erased_ctor_ty {
+                let mut argtypes = if let Some(ect) = erased_ctor_ty {
                     types::param_types(ctx, ect)
                 } else if let Some(csym) = constructor {
                     let se = sym_erasure(ctx, csym);
@@ -1435,6 +1442,15 @@ impl TransTypes {
                 } else {
                     Vec::new()
                 };
+                if let Some(encl_ty) = prepended_encl_ty {
+                    let def_sym = def.and_then(|d| match ctx.trees[d].kind {
+                        TreeKind::ClassDecl { sym, .. } => sym,
+                        _ => None,
+                    });
+                    if constructor.and_then(|c| ctx.syms[c].owner) != def_sym {
+                        argtypes.insert(0, encl_ty);
+                    }
+                }
 
                 // Match `Attr.visitNewClass` + `TypeEnter.getDefaultConstructorHelper`:
                 // Non-diamond anonymous classes implementing an interface (`new I<T>() {}`) use
@@ -2047,10 +2063,46 @@ impl TransTypes {
                                 poly_ret_override = Some(override_ret);
                             }
                         }
-                        let mut cloned = ctx.syms[msym].clone();
-                        cloned.ty = poly_mt;
-                        cloned.erasure_field = Some(poly_mt);
-                        let poly_sym = ctx.syms.alloc(cloned);
+                        // Match `Resolve.findPolymorphicSignatureInstance` + `Infer.ImplicitArgType`:
+                        // class-typed arguments are erased, `null` becomes `java.lang.Void`, while
+                        // type-variable arguments remain un-erased in the dedup key so calls like
+                        // `KEY.set(this, Object)` and `VALUE.set(this, V)` get distinct `HYPOTHETICAL`
+                        // method symbols (and therefore distinct CP `Methodref` entries in `PoolWriter`).
+                        let implicit_args: Vec<TypeId> = args
+                            .iter()
+                            .map(|&a| {
+                                let aty = ctx.trees[a].ty.unwrap_or(ctx.symtab.object_type);
+                                match ctx.types[aty].tag {
+                                    TypeTag::Class => types::erasure(ctx, aty),
+                                    TypeTag::Bot => ctx.symtab.boxed_void_type,
+                                    _ => aty,
+                                }
+                            })
+                            .collect();
+                        let cache_ret = types::return_type(ctx, poly_mt);
+                        let poly_sym = if let Some(&(_, _, _, existing)) = self
+                            .poly_sig_cache
+                            .iter()
+                            .find(|&&(bsym, cret, ref cargs, _)| {
+                                bsym == msym
+                                    && types::is_same_type(ctx, cret, cache_ret)
+                                    && cargs.len() == implicit_args.len()
+                                    && cargs
+                                        .iter()
+                                        .zip(implicit_args.iter())
+                                        .all(|(&x, &y)| types::is_same_type(ctx, x, y))
+                            }) {
+                            existing
+                        } else {
+                            let mut cloned = ctx.syms[msym].clone();
+                            cloned.flags |= flags::HYPOTHETICAL;
+                            cloned.ty = poly_mt;
+                            cloned.erasure_field = Some(poly_mt);
+                            let ps = ctx.syms.alloc(cloned);
+                            self.poly_sig_cache
+                                .push((msym, cache_ret, implicit_args, ps));
+                            ps
+                        };
                         match ctx.trees[new_meth].kind {
                             TreeKind::Select { ref mut sym, .. }
                             | TreeKind::Ident { ref mut sym, .. } => {

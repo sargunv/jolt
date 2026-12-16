@@ -22,10 +22,11 @@
 )]
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 use crate::code::{
-    BoundKind, InferenceBound, TypeData, TypeId, TypeKind, TypeMetadata, TypeTag, UndetVarData,
-    flags, types,
+    BoundKind, InferenceBound, SymId, TypeData, TypeId, TypeKind, TypeMetadata, TypeTag,
+    UndetVarData, flags, types,
 };
 use crate::comp::deferred_attr::{DeferredAttrContext, DeferredAttrMode};
 use crate::comp::resolve;
@@ -131,7 +132,7 @@ fn expand_active_outer_undets(
     if outer_undets.is_empty() {
         return;
     }
-    let active_snapshot: Vec<(TypeId, TypeId)> = ACTIVE_UNDETS.with(|stack| {
+    let mut active_snapshot: Vec<(TypeId, TypeId)> = ACTIVE_UNDETS.with(|stack| {
         stack
             .borrow()
             .iter()
@@ -141,6 +142,14 @@ fn expand_active_outer_undets(
             })
             .collect()
     });
+    for u in crate::comp::deferred_attr::active_parent_frame_undets() {
+        if let TypeKind::UndetVar(d) = &ctx.types[u].kind
+            && d.inst.is_none()
+            && !active_snapshot.iter().any(|&(existing, _)| existing == u)
+        {
+            active_snapshot.push((u, d.qtype));
+        }
+    }
     if active_snapshot.is_empty() {
         return;
     }
@@ -766,6 +775,54 @@ impl InferenceContext {
         let mut seen_eqs = vec![0usize; n];
         let mut seen_uppers = vec![0usize; n];
         let mut seen_inst = vec![false; n];
+        // Fast O(1) lookup tables for large inference contexts (`n > 8`) so inter-variable
+        // transitivity does not perform O(n) linear scans per `(lower, upper)` pair.
+        let use_fast_maps = n > 8;
+        let mut var_to_target: HashMap<TypeId, TypeId> = if use_fast_maps {
+            HashMap::with_capacity(n)
+        } else {
+            HashMap::new()
+        };
+        let mut sym_to_target: HashMap<SymId, TypeId> = if use_fast_maps {
+            HashMap::with_capacity(n)
+        } else {
+            HashMap::new()
+        };
+        let mut undet_to_idx: HashMap<TypeId, usize> = if use_fast_maps {
+            HashMap::with_capacity(n)
+        } else {
+            HashMap::new()
+        };
+        let mut upper_sets: Vec<HashSet<TypeId>> = Vec::new();
+        let mut lower_sets: Vec<HashSet<TypeId>> = Vec::new();
+        if use_fast_maps {
+            upper_sets.reserve(n);
+            lower_sets.reserve(n);
+            for (i, (&v, &u)) in self
+                .inferencevars
+                .iter()
+                .zip(self.undetvars.iter())
+                .enumerate()
+            {
+                let target = match &ctx.types[u].kind {
+                    TypeKind::UndetVar(d) => {
+                        upper_sets.push(d.upper.iter().copied().collect());
+                        lower_sets.push(d.lower.iter().copied().collect());
+                        d.inst.unwrap_or(u)
+                    }
+                    _ => {
+                        upper_sets.push(HashSet::new());
+                        lower_sets.push(HashSet::new());
+                        u
+                    }
+                };
+                var_to_target.insert(v, target);
+                if let Some(tsym) = ctx.types[v].tsym {
+                    sym_to_target.entry(tsym).or_insert(target);
+                }
+                undet_to_idx.insert(u, i);
+            }
+        }
         for _step in 0..MAX_INCORPORATION_STEPS {
             let before = self.total_bounds(ctx);
 
@@ -968,21 +1025,86 @@ impl InferenceContext {
                 if lowers_len > prev_l || uppers_len > prev_u {
                     for (li, &l) in lowers.iter().enumerate() {
                         let u_start = if li < prev_l { prev_u } else { 0 };
+                        let s_fast = if use_fast_maps && ctx.types[l].tag == TypeTag::TypeVar {
+                            var_to_target
+                                .get(&l)
+                                .copied()
+                                .or_else(|| {
+                                    ctx.types[l]
+                                        .tsym
+                                        .and_then(|sym| sym_to_target.get(&sym).copied())
+                                })
+                                .unwrap_or(l)
+                        } else {
+                            self.as_undet_var(ctx, l)
+                        };
+                        let s_is_undet = ctx.types[s_fast].tag == TypeTag::UndetVar;
+                        let s_idx = if use_fast_maps && s_is_undet {
+                            undet_to_idx.get(&s_fast).copied()
+                        } else {
+                            None
+                        };
                         for &up in &uppers[u_start..] {
                             if l == up {
                                 continue;
                             }
-                            let s = self.as_undet_var(ctx, l);
-                            let t = self.as_undet_var(ctx, up);
-                            if ctx.types[s].tag == TypeTag::UndetVar
-                                && ctx.types[t].tag == TypeTag::UndetVar
+                            let t = if use_fast_maps && ctx.types[up].tag == TypeTag::TypeVar {
+                                var_to_target
+                                    .get(&up)
+                                    .copied()
+                                    .or_else(|| {
+                                        ctx.types[up]
+                                            .tsym
+                                            .and_then(|sym| sym_to_target.get(&sym).copied())
+                                    })
+                                    .unwrap_or(up)
+                            } else {
+                                self.as_undet_var(ctx, up)
+                            };
+                            if s_is_undet && ctx.types[t].tag == TypeTag::UndetVar {
+                                if let Some(si) = s_idx {
+                                    if upper_sets[si].insert(up) {
+                                        self.add_bound(ctx, s_fast, InferenceBound::Upper, up);
+                                    }
+                                } else {
+                                    self.add_bound(ctx, s_fast, InferenceBound::Upper, up);
+                                }
+                                if let Some(&ti) =
+                                    use_fast_maps.then(|| undet_to_idx.get(&t)).flatten()
+                                {
+                                    if lower_sets[ti].insert(l) {
+                                        self.add_bound(ctx, t, InferenceBound::Lower, l);
+                                    }
+                                } else {
+                                    self.add_bound(ctx, t, InferenceBound::Lower, l);
+                                }
+                                continue;
+                            }
+                            if s_is_undet
+                                && let Some(si) = s_idx
+                                && t == up
+                                && matches!(
+                                    &ctx.types[up].kind,
+                                    TypeKind::Class(c)
+                                        if c.typarams_field.is_empty()
+                                            && !c.is_union
+                                            && !c.is_intersection
+                                )
+                                && !types::is_raw(ctx, up)
+                                && upper_sets[si].contains(&up)
                             {
-                                self.add_bound(ctx, s, InferenceBound::Upper, up);
-                                self.add_bound(ctx, t, InferenceBound::Lower, l);
                                 continue;
                             }
                             let mut warn = false;
-                            let ok = types::is_subtype_unchecked(ctx, s, t, &mut warn);
+                            let ok = types::is_subtype_unchecked(ctx, s_fast, t, &mut warn);
+                            if ok
+                                && !warn
+                                && s_is_undet
+                                && t == up
+                                && let Some(si) = s_idx
+                            {
+                                upper_sets[si].insert(up);
+                            }
                             if warn {
                                 self.unchecked = true;
                             }
@@ -2107,6 +2229,30 @@ fn instantiate_method_inferred(
         return Ok(inf_ctx.as_inst_type(ctx, qtype));
     }
 
+    // OpenJDK `Infer.instantiateMethod` lines 195-216 (`shouldPropagate`):
+    // When this poly invocation is checked against an enclosing generic invocation's target type
+    // containing unsolved outer `UndetVar`s, propagate unsolved local inference variables up to
+    // the enclosing `InferenceContext` instead of prematurely solving unconstrained variables
+    // (such as `K, V` in `HashMapSupplier.asSupplier()`) to `Object`.
+    if !inf_ctx.unchecked
+        && !outer_undets.is_empty()
+        && let Some(target_pt) = pt
+        && should_propagate(ctx, qtype, target_pt, inf_ctx, outer_undets)
+    {
+        let local_pairs: Vec<(TypeId, TypeId)> = inf_ctx
+            .inferencevars
+            .iter()
+            .copied()
+            .zip(inf_ctx.undetvars.iter().copied())
+            .filter(|&(_, u)| !outer_undets.contains(&u))
+            .collect();
+        if !local_pairs.is_empty()
+            && crate::comp::deferred_attr::try_propagate_vars_to_parent(outer_undets, &local_pairs)
+        {
+            return Ok(inf_ctx.as_inst_type(ctx, qtype));
+        }
+    }
+
     // Solve all local inference variables (leaving any adopted outer `UndetVar`s unsolved so the
     // enclosing invocation can continue collecting bounds on them).
     let all_local: Vec<TypeId> = inf_ctx
@@ -2204,6 +2350,123 @@ fn instantiate_method_inferred(
         return Ok(erased_mt);
     }
     Ok(inst_mt)
+}
+
+/// OpenJDK `Infer.shouldPropagate` (JLS §18.5.2.1): return true when a nested poly call's
+/// return type contains unsolved local inference variables and does not require eager instantiation
+/// against `target_pt`.
+fn should_propagate(
+    ctx: &mut CompilerContext<'_>,
+    qtype: TypeId,
+    target_pt: TypeId,
+    inf_ctx: &InferenceContext,
+    outer_undets: &[TypeId],
+) -> bool {
+    let restype = types::return_type(ctx, qtype);
+    if restype == ctx.symtab.no_type || ctx.types[restype].tag == TypeTag::Void {
+        return false;
+    }
+    let unsolved_local: Vec<(TypeId, TypeId)> = inf_ctx
+        .inferencevars
+        .iter()
+        .copied()
+        .zip(inf_ctx.undetvars.iter().copied())
+        .filter(|&(_, u)| {
+            !outer_undets.contains(&u)
+                && matches!(&ctx.types[u].kind, TypeKind::UndetVar(d) if d.inst.is_none())
+        })
+        .collect();
+    if !unsolved_local
+        .iter()
+        .any(|&(v, _)| types::contains(ctx, restype, v))
+    {
+        return false;
+    }
+    if let Some(&(_, ret_u)) = unsolved_local.iter().find(|&&(v, _)| v == restype)
+        && needs_eager_instantiation(ctx, ret_u, target_pt, inf_ctx)
+    {
+        return false;
+    }
+    true
+}
+
+/// OpenJDK `Infer.needsEagerInstantiation` (JLS §18.5.2.1): check whether a bare return inference
+/// variable `from_undet` must be instantiated eagerly against target `to` rather than propagated.
+fn needs_eager_instantiation(
+    ctx: &mut CompilerContext<'_>,
+    from_undet: TypeId,
+    to: TypeId,
+    inf_ctx: &InferenceContext,
+) -> bool {
+    let (lowers, eqs, uppers) = match &ctx.types[from_undet].kind {
+        TypeKind::UndetVar(d) => (d.lower.clone(), d.eq.clone(), d.upper.clone()),
+        _ => return false,
+    };
+    if types::is_primitive(ctx, to) {
+        return lowers
+            .iter()
+            .chain(eqs.iter())
+            .chain(uppers.iter())
+            .any(|&b| types::unboxed_type(ctx, b) != ctx.symtab.no_type);
+    }
+
+    let to_has_wildcards = types::type_args(ctx, to)
+        .iter()
+        .any(|&a| ctx.types[a].tag == TypeTag::Wildcard);
+    if !to_has_wildcards {
+        // (i) EQ or LOWER bound is wildcard-parameterized
+        for &b in eqs.iter().chain(lowers.iter()) {
+            if types::type_args(ctx, b)
+                .iter()
+                .any(|&a| ctx.types[a].tag == TypeTag::Wildcard)
+            {
+                return true;
+            }
+        }
+        // (ii) Two distinct proper LOWER bounds have different parameterizations of a common supertype
+        let rest = inf_ctx.restvars(ctx);
+        for (i, &s1) in lowers.iter().enumerate() {
+            if types::contains_any(ctx, s1, &rest) {
+                continue;
+            }
+            for &s2 in &lowers[i + 1..] {
+                if s1 == s2 || types::contains_any(ctx, s2, &rest) {
+                    continue;
+                }
+                if let Some(tsym1) = ctx.types[s1].tsym
+                    && let Some(sup2) = types::as_super(ctx, s2, tsym1)
+                    && !types::is_same_type(ctx, s1, sup2)
+                    && !types::is_raw(ctx, s1)
+                    && !types::is_raw(ctx, sup2)
+                {
+                    return true;
+                }
+                if let Some(tsym2) = ctx.types[s2].tsym
+                    && let Some(sup1) = types::as_super(ctx, s1, tsym2)
+                    && !types::is_same_type(ctx, s2, sup1)
+                    && !types::is_raw(ctx, s2)
+                    && !types::is_raw(ctx, sup1)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Target is parameterized G<...> and EQ/LOWER bound has raw supertype G
+    if types::is_parameterized(ctx, to)
+        && let Some(to_tsym) = ctx.types[to].tsym
+    {
+        for &b in eqs.iter().chain(lowers.iter()) {
+            if let Some(sup) = types::as_super(ctx, b, to_tsym)
+                && types::is_raw(ctx, sup)
+            {
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 /// Incorporate the expected target type `pt` against the method's return type (JLS §18.5.2.1).
@@ -2421,6 +2684,15 @@ fn check_args_against_method(
 /// or a raw functional interface) and optional explicit lambda parameter types `explicit_param_types`,
 /// returns the grounded functional interface type whose descriptor can be extracted via
 /// `types::find_descriptor_type`.
+#[inline(never)]
+fn functional_intf_err(
+    ctx: &CompilerContext<'_>,
+    err: &types::FunctionalIntfError,
+) -> InferenceException {
+    let frag = crate::comp::resolve::format_functional_intf_error(ctx, err);
+    InferenceException::new("compiler.misc.not.a.functional.intf", frag)
+}
+
 pub(crate) fn instantiate_functional_interface(
     ctx: &mut CompilerContext<'_>,
     target: TypeId,
@@ -2475,27 +2747,21 @@ pub(crate) fn instantiate_functional_interface(
         if let Some(sym) = ctx.types[rebuilt].tsym {
             ctx.syms[sym].flags |= flags::INTERFACE;
         }
-        if types::find_descriptor_type(ctx, rebuilt).is_some() {
-            return Ok(rebuilt);
+        match types::find_descriptor_type_result(ctx, rebuilt) {
+            Ok(_) => return Ok(rebuilt),
+            Err(err) => return Err(functional_intf_err(ctx, &err)),
         }
-        return Err(InferenceException::new(
-            "compiler.misc.not.a.functional.intf",
-            "target type of lambda conversion is not a functional interface",
-        ));
     }
 
     let Some(tsym) = ctx.types[target].tsym else {
-        return Err(InferenceException::new(
-            "compiler.misc.not.a.functional.intf",
-            "target type is not a functional interface",
+        return Err(functional_intf_err(
+            ctx,
+            &types::FunctionalIntfError::NotInterfaceType(target),
         ));
     };
 
-    if !types::is_functional_interface(ctx, tsym) {
-        return Err(InferenceException::new(
-            "compiler.misc.not.a.functional.intf",
-            "target type is not a functional interface",
-        ));
+    if let Err(err) = types::find_descriptor_info_result(ctx, tsym) {
+        return Err(functional_intf_err(ctx, &err));
     }
 
     // If `target` has wildcards and we have explicit lambda parameter types (JLS §18.5.3),

@@ -1,6 +1,7 @@
 """Pinned production sources and binary inputs. No build scripts or resolution."""
 
 import hashlib
+import os
 import shutil
 import tempfile
 import urllib.request
@@ -71,6 +72,29 @@ class Library(Jar):
                 sources[name] = jar.read(entry).decode()
         if not sources:
             raise ValueError(f"no Java sources in {self.coordinate}")
+        return sources
+
+
+@dataclass(frozen=True)
+class JdkModule:
+    """Compile a JDK module directly from the pinned $JAVA_HOME/lib/src.zip."""
+
+    module: str
+    dependencies: tuple[Jar, ...] = ()
+
+    def sources(self):
+        prefix = f"{self.module}/"
+        sources = {}
+        with zipfile.ZipFile(
+            Path(os.environ["JAVA_HOME"]) / "lib/src.zip"
+        ) as jar:
+            for entry in jar.infolist():
+                name = entry.filename
+                if not name.startswith(prefix) or not name.endswith(".java"):
+                    continue
+                sources[name.removeprefix(prefix)] = jar.read(entry).decode()
+        if not sources:
+            raise ValueError(f"no Java sources for JDK module {self.module}")
         return sources
 
 
@@ -522,6 +546,81 @@ LIBRARIES = {
         "org.slf4j:log4j-over-slf4j:2.0.17",
         "8979d8b96daf80abc693dd367747889f44903b74d2192976591cabc60f5f55fa",
         (SLF4J_API,),
+    ),
+    "jdk-compiler": JdkModule("jdk.compiler"),
+    "lucene-core": Library(
+        "org.apache.lucene:lucene-core:10.6.1",
+        "806e2a9674ee407007aeac28f207211785e9e0a983557c2e2a6cabae7f481253",
+    ),
+    "caffeine": Library(
+        "com.github.ben-manes.caffeine:caffeine:3.3.1",
+        "b1c9e864d31e0faf8fdc9a7b846a4c931969fd7dec64d141286e5ee84ff514b1",
+        (
+            JSPECIFY,
+            Jar(
+                "com.google.errorprone:error_prone_annotations:2.38.0",
+                "6661d5335090a5fc61dd869d2095bc6c1e2156e3aa47a6e4ababdf64c99a7889",
+            ),
+        ),
+    ),
+    "rxjava": Library(
+        "io.reactivex.rxjava3:rxjava:3.1.10",
+        "d549ba266ae0bd0afcdc35ccfee7e73593b7ec358e2657c5e818643a1cdff997",
+        (REACTIVE_STREAMS,),
+    ),
+    "assertj-core": Library(
+        "org.assertj:assertj-core:3.27.7",
+        "5ba6de05730cf76021001f8437f35db4cb5b513465d4ace8c3a6fcd68d9a19ee",
+        (
+            Jar(
+                "net.bytebuddy:byte-buddy:1.17.7",
+                "3575dcb8a98faf943d3c1595c47a16047c4fce8a83ebbb26262f1a2f67546357",
+            ),
+            Jar(
+                "org.opentest4j:opentest4j:1.3.0",
+                "48e2df636cab6563ced64dcdff8abb2355627cb236ef0bf37598682ddf742f1b",
+            ),
+            Jar(
+                "org.junit.jupiter:junit-jupiter-api:6.1.3",
+                "555d6cf20fa1710884dd01b86cc5785397ba73e21ada2d4b784f5f1a14dcafc4",
+            ),
+            Jar(
+                "org.junit.platform:junit-platform-commons:6.1.3",
+                "a4774ae923c109544034aeae7c762cf017fbcdd1342403ba90e0921984b608c3",
+            ),
+            Jar(
+                "org.apiguardian:apiguardian-api:1.1.2",
+                "b509448ac506d607319f182537f0b35d71007582ec741832a1f111e5b5b70b38",
+            ),
+            Jar(
+                "junit:junit:4.13.2",
+                "8e495b634469d64fb8acfa3495a065cbacc8a0fff55ce1e31007be4c16dc57d3",
+            ),
+            Jar(
+                "org.hamcrest:hamcrest:3.0",
+                "5d66b6a4a680755cb6ed7cb104fa7835ef644667586ff0737adeb977c39ecdbc",
+            ),
+        ),
+    ),
+    "junit-jupiter-api": Library(
+        "org.junit.jupiter:junit-jupiter-api:6.1.3",
+        "ab473ece6cb3a3c6f88a22e3c87a51899118a702a2fcbaf831d63bd2df5d11e0",
+        (
+            Jar(
+                "org.apiguardian:apiguardian-api:1.1.2",
+                "b509448ac506d607319f182537f0b35d71007582ec741832a1f111e5b5b70b38",
+            ),
+            JSPECIFY,
+            Jar(
+                "org.junit.platform:junit-platform-commons:6.1.3",
+                "a4774ae923c109544034aeae7c762cf017fbcdd1342403ba90e0921984b608c3",
+            ),
+            Jar(
+                "org.opentest4j:opentest4j:1.3.0",
+                "48e2df636cab6563ced64dcdff8abb2355627cb236ef0bf37598682ddf742f1b",
+            ),
+            KOTLIN_STDLIB,
+        ),
     ),
 }
 

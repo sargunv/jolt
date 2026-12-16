@@ -47,6 +47,8 @@ use crate::util::{Diagnostic, DiagnosticKind};
 struct ParentPropagationFrame {
     owned_undets: Vec<TypeId>,
     propagated: Vec<DeferredAttrNode>,
+    propagated_vars: Vec<(TypeId, TypeId)>,
+    suppress_var_propagation: bool,
 }
 
 thread_local! {
@@ -62,17 +64,19 @@ impl ParentPropagationGuard {
             stack.borrow_mut().push(ParentPropagationFrame {
                 owned_undets,
                 propagated: Vec::new(),
+                propagated_vars: Vec::new(),
+                suppress_var_propagation: false,
             });
         });
         Self
     }
 
-    fn drain(self) -> Vec<DeferredAttrNode> {
+    fn drain(self) -> (Vec<DeferredAttrNode>, Vec<(TypeId, TypeId)>) {
         let res = PARENT_PROPAGATION_STACK.with(|stack| {
-            stack
-                .borrow_mut()
-                .pop()
-                .map_or_else(Vec::new, |f| f.propagated)
+            stack.borrow_mut().pop().map_or_else(
+                || (Vec::new(), Vec::new()),
+                |f| (f.propagated, f.propagated_vars),
+            )
         });
         std::mem::forget(self);
         res
@@ -85,6 +89,86 @@ impl Drop for ParentPropagationGuard {
             let _ = stack.borrow_mut().pop();
         });
     }
+}
+
+/// Barrier guard preventing speculative overload/constructor candidate checks (such as
+/// `find_diamond`'s candidate loop) from propagating local inference variables into an
+/// enclosing poly call's `ParentPropagationFrame`.
+pub(crate) struct SuppressVarPropagationGuard;
+
+impl SuppressVarPropagationGuard {
+    pub(crate) fn push() -> Self {
+        PARENT_PROPAGATION_STACK.with(|stack| {
+            stack.borrow_mut().push(ParentPropagationFrame {
+                owned_undets: Vec::new(),
+                propagated: Vec::new(),
+                propagated_vars: Vec::new(),
+                suppress_var_propagation: true,
+            });
+        });
+        Self
+    }
+}
+
+impl Drop for SuppressVarPropagationGuard {
+    fn drop(&mut self) {
+        PARENT_PROPAGATION_STACK.with(|stack| {
+            let _ = stack.borrow_mut().pop();
+        });
+    }
+}
+
+/// Return all currently active `UndetVar`s owned by enclosing `ParentPropagationFrame`s (including
+/// variables previously propagated from sibling poly arguments).
+pub(crate) fn active_parent_frame_undets() -> Vec<TypeId> {
+    PARENT_PROPAGATION_STACK.with(|stack| {
+        let mut out = Vec::new();
+        for frame in stack.borrow().iter() {
+            for &u in &frame.owned_undets {
+                if !out.contains(&u) {
+                    out.push(u);
+                }
+            }
+            for &(_, u) in &frame.propagated_vars {
+                if !out.contains(&u) {
+                    out.push(u);
+                }
+            }
+        }
+        out
+    })
+}
+
+/// Try to propagate unsolved local `(inferencevar, undetvar)` pairs from a nested poly call
+/// up to the immediately enclosing `ParentPropagationFrame` if it owns at least one `UndetVar`
+/// in `outer_undets` (1:1 with OpenJDK `Infer.instantiateMethod` `shouldPropagate` + `dupTo`,
+/// which propagates strictly to the immediate `resultInfo.checkContext.inferenceContext()`).
+pub(crate) fn try_propagate_vars_to_parent(
+    outer_undets: &[TypeId],
+    vars: &[(TypeId, TypeId)],
+) -> bool {
+    PARENT_PROPAGATION_STACK.with(|stack| {
+        let mut s = stack.borrow_mut();
+        let Some(frame) = s.last_mut() else {
+            return false;
+        };
+        if frame.suppress_var_propagation {
+            return false;
+        }
+        if outer_undets.iter().any(|u| frame.owned_undets.contains(u)) {
+            for &(iv, uv) in vars {
+                if !frame
+                    .propagated_vars
+                    .iter()
+                    .any(|&(existing, _)| existing == iv)
+                {
+                    frame.propagated_vars.push((iv, uv));
+                }
+            }
+            return true;
+        }
+        false
+    })
 }
 
 /// Try to propagate a stuck deferred argument from an inner generic call up to an enclosing
@@ -410,19 +494,20 @@ impl DeferredAttrContext {
                 env
             };
 
-            let (res_ty, attributed_tree, propagated_children) = match self.mode {
+            let (res_ty, attributed_tree, propagated_children, propagated_vars) = match self.mode {
                 DeferredAttrMode::Speculative => {
-                    let (ty, cloned, diags, children) = if push_guard {
+                    let (ty, cloned, diags, children, pvars) = if push_guard {
                         let owned = inf_ctx.unsolved_undetvars(ctx);
                         let guard = ParentPropagationGuard::push(owned);
                         let (ty, cloned, diags) =
                             attrib_speculative_with_tree(ctx, tree, arg_env, target_pt);
-                        let children = guard.drain();
-                        (ty, cloned, diags, children)
+                        let (children, pvars) = guard.drain();
+                        (ty, cloned, diags, children, pvars)
                     } else {
+                        let _suppress = SuppressVarPropagationGuard::push();
                         let (ty, cloned, diags) =
                             attrib_speculative_with_tree(ctx, tree, arg_env, target_pt);
-                        (ty, cloned, diags, Vec::new())
+                        (ty, cloned, diags, Vec::new(), Vec::new())
                     };
                     if let Some(saved) = saved_mref_inf {
                         inf_ctx.restore(ctx, saved);
@@ -433,26 +518,21 @@ impl DeferredAttrContext {
                         }
                     }
                     if has_error_diag(&diags) || ctx.types[ty].tag == TypeTag::Error {
-                        return Err(InferenceException::new(
-                            "compiler.misc.incompatible.arg.types.in.lambda",
-                            diags.first().map_or_else(
-                                || "deferred argument mismatch".to_owned(),
-                                |d| d.message.clone(),
-                            ),
-                        ));
+                        return Err(speculative_arg_mismatch_err(&diags));
                     }
-                    (ty, cloned, children)
+                    (ty, cloned, children, pvars)
                 }
                 DeferredAttrMode::Check => {
-                    let (ty, children) = if push_guard {
+                    let (ty, children, pvars) = if push_guard {
                         let owned = inf_ctx.unsolved_undetvars(ctx);
                         let guard = ParentPropagationGuard::push(owned);
                         let ty = attr::attrib_expr_with_pt(ctx, tree, arg_env, target_pt);
-                        let children = guard.drain();
-                        (ty, children)
+                        let (children, pvars) = guard.drain();
+                        (ty, children, pvars)
                     } else {
+                        let _suppress = SuppressVarPropagationGuard::push();
                         let ty = attr::attrib_expr_with_pt(ctx, tree, arg_env, target_pt);
-                        (ty, Vec::new())
+                        (ty, Vec::new(), Vec::new())
                     };
                     if let Some(saved) = saved_mref_inf {
                         inf_ctx.restore(ctx, saved);
@@ -462,12 +542,21 @@ impl DeferredAttrContext {
                             d.upper = uppers;
                         }
                     }
-                    (ty, tree, children)
+                    (ty, tree, children, pvars)
                 }
             };
 
             self.nodes[idx].resolved = true;
             self.nodes[idx].resolved_type = Some(res_ty);
+
+            // Merge any inference variables propagated from nested poly calls (1:1 with OpenJDK
+            // `Infer.instantiateMethod` `dupTo`) BEFORE incorporating this argument's result type!
+            for (iv, uv) in propagated_vars {
+                if !inf_ctx.inferencevars.contains(&iv) {
+                    inf_ctx.inferencevars.push(iv);
+                    inf_ctx.undetvars.push(uv);
+                }
+            }
 
             // Append any deferred nodes propagated from inner poly calls (e.g. `return pick(x -> src);`)
             for child in propagated_children {
@@ -691,7 +780,61 @@ fn patch_tree_types(ctx: &mut CompilerContext<'_>, id: TreeId, inf_ctx: &Inferen
     }
     match ctx.trees[id].kind.clone() {
         TreeKind::Parens { expr } => patch_tree_types(ctx, expr, inf_ctx),
-        TreeKind::Lambda { body, .. } => patch_tree_types(ctx, body, inf_ctx),
+        TreeKind::Lambda {
+            params,
+            body,
+            targets,
+            ..
+        } => {
+            if !targets.is_empty() {
+                let patched: Vec<TypeId> = targets
+                    .iter()
+                    .map(|&t| {
+                        let norm = types::map_undet_to_typevar(ctx, t, 0);
+                        inf_ctx.as_inst_type(ctx, norm)
+                    })
+                    .collect();
+                if let TreeKind::Lambda {
+                    targets: ref mut t_mut,
+                    ..
+                } = ctx.trees[id].kind
+                {
+                    *t_mut = patched;
+                }
+            }
+            for p in params {
+                patch_tree_types(ctx, p, inf_ctx);
+            }
+            patch_tree_types(ctx, body, inf_ctx);
+        }
+        TreeKind::MemberReference {
+            expr,
+            targets,
+            referent_type,
+            ..
+        } => {
+            let patched_targets: Vec<TypeId> = targets
+                .iter()
+                .map(|&t| {
+                    let norm = types::map_undet_to_typevar(ctx, t, 0);
+                    inf_ctx.as_inst_type(ctx, norm)
+                })
+                .collect();
+            let patched_ref = referent_type.map(|rt| {
+                let norm = types::map_undet_to_typevar(ctx, rt, 0);
+                inf_ctx.as_inst_type(ctx, norm)
+            });
+            if let TreeKind::MemberReference {
+                targets: ref mut t_mut,
+                referent_type: ref mut rt_mut,
+                ..
+            } = ctx.trees[id].kind
+            {
+                *t_mut = patched_targets;
+                *rt_mut = patched_ref;
+            }
+            patch_tree_types(ctx, expr, inf_ctx);
+        }
         TreeKind::Block { stats, .. } => {
             for s in stats {
                 patch_tree_types(ctx, s, inf_ctx);
@@ -721,13 +864,53 @@ fn patch_tree_types(ctx: &mut CompilerContext<'_>, id: TreeId, inf_ctx: &Inferen
             patch_tree_types(ctx, truepart, inf_ctx);
             patch_tree_types(ctx, falsepart, inf_ctx);
         }
-        TreeKind::Apply { meth, args, .. } => {
+        TreeKind::Apply {
+            meth,
+            args,
+            varargs_element,
+            ..
+        } => {
+            if let Some(ve) = varargs_element {
+                let norm = types::map_undet_to_typevar(ctx, ve, 0);
+                let inst = inf_ctx.as_inst_type(ctx, norm);
+                if inst != ve
+                    && let TreeKind::Apply {
+                        varargs_element: ref mut ve_mut,
+                        ..
+                    } = ctx.trees[id].kind
+                {
+                    *ve_mut = Some(inst);
+                }
+            }
             patch_tree_types(ctx, meth, inf_ctx);
             for a in args {
                 patch_tree_types(ctx, a, inf_ctx);
             }
         }
-        TreeKind::NewClass { clazz, args, .. } => {
+        TreeKind::NewClass {
+            clazz,
+            args,
+            constructor_type,
+            varargs_element,
+            ..
+        } => {
+            let patched_ct = constructor_type.map(|ct| {
+                let norm = types::map_undet_to_typevar(ctx, ct, 0);
+                inf_ctx.as_inst_type(ctx, norm)
+            });
+            let patched_ve = varargs_element.map(|ve| {
+                let norm = types::map_undet_to_typevar(ctx, ve, 0);
+                inf_ctx.as_inst_type(ctx, norm)
+            });
+            if let TreeKind::NewClass {
+                constructor_type: ref mut ct_mut,
+                varargs_element: ref mut ve_mut,
+                ..
+            } = ctx.trees[id].kind
+            {
+                *ct_mut = patched_ct;
+                *ve_mut = patched_ve;
+            }
             patch_tree_types(ctx, clazz, inf_ctx);
             for a in args {
                 patch_tree_types(ctx, a, inf_ctx);
@@ -877,6 +1060,36 @@ fn constrain_explicit_lambda_params(
     Ok(())
 }
 
+#[inline(never)]
+fn speculative_arg_mismatch_err(diags: &[Diagnostic]) -> InferenceException {
+    let msg = diags
+        .iter()
+        .find(|d| matches!(d.kind, DiagnosticKind::Error | DiagnosticKind::Unsupported))
+        .map_or_else(
+            || "deferred argument mismatch".to_owned(),
+            |d| {
+                if d.key.as_deref() == Some("compiler.err.prob.found.req")
+                    && let Some(arg) = d.raw_args.first()
+                    && arg.starts_with("(compiler.misc.")
+                {
+                    arg.clone()
+                } else {
+                    d.message.clone()
+                }
+            },
+        );
+    InferenceException::new("compiler.misc.incompatible.arg.types.in.lambda", msg)
+}
+
+#[inline(never)]
+fn functional_intf_inference_err(
+    ctx: &CompilerContext<'_>,
+    err: &types::FunctionalIntfError,
+) -> InferenceException {
+    let frag = crate::comp::resolve::format_functional_intf_error(ctx, err);
+    InferenceException::new("compiler.misc.not.a.functional.intf", frag)
+}
+
 /// Structural congruence check for stuck non-pertinent arguments during `Speculative` overload
 /// applicability checking (`DeferredAttr.StructuralStuckChecker`, JLS §15.12.2.1).
 fn check_structural_stuck(
@@ -896,11 +1109,9 @@ fn check_structural_stuck(
 
     match ctx.trees[inner].kind.clone() {
         TreeKind::Lambda { params, body, .. } => {
-            let Some(desc) = types::find_descriptor_type(ctx, inst_formal) else {
-                return Err(InferenceException::new(
-                    "compiler.misc.not.a.functional.intf",
-                    "target type of lambda conversion is not a functional interface",
-                ));
+            let desc = match types::find_descriptor_type_result(ctx, inst_formal) {
+                Ok(d) => d,
+                Err(err) => return Err(functional_intf_inference_err(ctx, &err)),
             };
             if matches!(ctx.types[desc].kind, TypeKind::ForAll { .. }) {
                 return Err(InferenceException::new(
@@ -945,11 +1156,8 @@ fn check_structural_stuck(
             Ok(())
         }
         TreeKind::MemberReference { .. } => {
-            if types::find_descriptor_type(ctx, inst_formal).is_none() {
-                return Err(InferenceException::new(
-                    "compiler.misc.not.a.functional.intf",
-                    "target type of method reference is not a functional interface",
-                ));
+            if let Err(err) = types::find_descriptor_type_result(ctx, inst_formal) {
+                return Err(functional_intf_inference_err(ctx, &err));
             }
             Ok(())
         }
@@ -1161,6 +1369,7 @@ fn incorporate_deferred_result(
         }
         TreeKind::MemberReference {
             mode,
+            name,
             expr,
             sym,
             referent_type,
@@ -1193,7 +1402,28 @@ fn incorporate_deferred_result(
                             constrain_return_expr(ctx, actual_ctor_ret, f_ret_u, inf_ctx)?;
                         }
                     } else if let Some(ref_mt) = referent_type {
-                        let r_ret = types::return_type(ctx, ref_mt);
+                        let raw_ret = types::return_type(ctx, ref_mt);
+                        let r_ret = if name == ctx.names.get_class
+                            && types::param_types(ctx, ref_mt).is_empty()
+                            && let Some(recv_ty) = ctx.trees[expr].ty
+                            && ctx.types[recv_ty].tag != TypeTag::Error
+                        {
+                            // JLS §15.13.2 / §4.3.2: `X::getClass` / `x::getClass` returns `Class<? extends |X|>`.
+                            let erased_site = types::erasure(ctx, recv_ty);
+                            let class_sym = ctx.types[ctx.symtab.class_type]
+                                .tsym
+                                .unwrap_or(ctx.symtab.no_symbol);
+                            let wc = ctx.types.alloc_wildcard(
+                                erased_site,
+                                crate::code::BoundKind::Extends,
+                                ctx.symtab.bound_class,
+                                None,
+                            );
+                            ctx.types
+                                .alloc_class(ctx.symtab.no_type, vec![wc], class_sym)
+                        } else {
+                            raw_ret
+                        };
                         if ctx.types[r_ret].tag == TypeTag::Void {
                             return Err(InferenceException::new(
                                 "compiler.misc.incompatible.ret.type.in.mref",
@@ -1307,11 +1537,16 @@ fn incorporate_deferred_result(
             // inferred supertype (not the anonymous subclass `Main$1`), so outer inference gets
             // the supertype rather than an inaccessible anonymous type.
             let eff_ty = ctx.trees[clazz].ty.unwrap_or(res_ty);
+            let eff_u = if inf_ctx.is_empty() {
+                eff_ty
+            } else {
+                inf_ctx.as_undet_var(ctx, eff_ty)
+            };
             let mut warn = false;
             let compatible = if phase == MethodResolutionPhase::Basic {
-                types::is_subtype_unchecked(ctx, eff_ty, formal_u, &mut warn)
+                types::is_subtype_unchecked(ctx, eff_u, formal_u, &mut warn)
             } else {
-                types::is_convertible(ctx, eff_ty, formal_u, &mut warn)
+                types::is_convertible(ctx, eff_u, formal_u, &mut warn)
             };
             if !compatible {
                 return Err(InferenceException::new(
@@ -1324,16 +1559,21 @@ fn incorporate_deferred_result(
             }
         }
         _ => {
+            let res_u = if inf_ctx.is_empty() {
+                res_ty
+            } else {
+                inf_ctx.as_undet_var(ctx, res_ty)
+            };
             let mut warn = false;
             let compatible = if phase == MethodResolutionPhase::Basic {
-                types::is_subtype_unchecked(ctx, res_ty, formal_u, &mut warn)
+                types::is_subtype_unchecked(ctx, res_u, formal_u, &mut warn)
             } else {
-                let res_boxed = if types::is_primitive(ctx, res_ty)
+                let res_boxed = if types::is_primitive(ctx, res_u)
                     && ctx.types[formal_u].tag == TypeTag::UndetVar
                 {
-                    types::boxed_type_or_type(ctx, res_ty)
+                    types::boxed_type_or_type(ctx, res_u)
                 } else {
-                    res_ty
+                    res_u
                 };
                 types::is_convertible(ctx, res_boxed, formal_u, &mut warn)
             };
@@ -1396,11 +1636,16 @@ fn constrain_return_expr(
     f_ret_u: TypeId,
     inf_ctx: &mut InferenceContext,
 ) -> Result<(), InferenceException> {
+    let actual_u = if inf_ctx.is_empty() {
+        actual_ret
+    } else {
+        inf_ctx.as_undet_var(ctx, actual_ret)
+    };
     let a_ret_boxed =
-        if types::is_primitive(ctx, actual_ret) && ctx.types[f_ret_u].tag == TypeTag::UndetVar {
-            types::boxed_type_or_type(ctx, actual_ret)
+        if types::is_primitive(ctx, actual_u) && ctx.types[f_ret_u].tag == TypeTag::UndetVar {
+            types::boxed_type_or_type(ctx, actual_u)
         } else {
-            actual_ret
+            actual_u
         };
     let mut warn = false;
     if !types::is_convertible(ctx, a_ret_boxed, f_ret_u, &mut warn) {

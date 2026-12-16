@@ -28,6 +28,7 @@ use crate::code::{
     Completer, Kind, KindSelector, ResolveErrorData, ScopeId, ScopeKind, SymData, SymId, SymKind,
     TypeId, TypeKind, TypeTag, flags, types,
 };
+use crate::comp::attr;
 use crate::comp::deferred_attr::{self, DeferredAttrContext, DeferredAttrMode};
 use crate::comp::env::EnvId;
 use crate::comp::infer::{self, InferenceContext};
@@ -463,6 +464,60 @@ pub(crate) fn format_inconvertible_fragment(
     }
 }
 
+/// Format a `FunctionalIntfError` as its exact OpenJDK diagnostic fragment
+/// (`Types.findDescriptorInternal`, `Types.java:737-788`).
+pub(crate) fn format_functional_intf_error(
+    ctx: &CompilerContext<'_>,
+    err: &types::FunctionalIntfError,
+) -> String {
+    let sym_name = |sym: SymId| -> String {
+        if (ctx.syms[sym].flags & flags::COMPOUND) != 0 {
+            format_type_name(ctx, ctx.syms[sym].ty)
+        } else {
+            format_qualified_sym_name(ctx, sym)
+        }
+    };
+    match *err {
+        types::FunctionalIntfError::NotInterface(origin) => {
+            format!(
+                "(compiler.misc.not.a.functional.intf: {})",
+                sym_name(origin)
+            )
+        }
+        types::FunctionalIntfError::NotInterfaceType(ty) => {
+            format!(
+                "(compiler.misc.not.a.functional.intf: {})",
+                format_type_name(ctx, ty)
+            )
+        }
+        types::FunctionalIntfError::NoAbstracts(origin) => {
+            let name = sym_name(origin);
+            let kind = kind_name_key(ctx, origin);
+            format!(
+                "(compiler.misc.not.a.functional.intf.1: {name}, (compiler.misc.no.abstracts: {kind}, {name}))"
+            )
+        }
+        types::FunctionalIntfError::IncompatibleAbstracts(origin) => {
+            let name = sym_name(origin);
+            let kind = kind_name_key(ctx, origin);
+            format!(
+                "(compiler.misc.not.a.functional.intf.1: {name}, (compiler.misc.incompatible.abstracts: {kind}, {name}))"
+            )
+        }
+        types::FunctionalIntfError::IncompatibleDescs(origin) => {
+            let name = sym_name(origin);
+            let kind = kind_name_key(ctx, origin);
+            format!("(compiler.misc.incompatible.descs.in.functional.intf: {kind}, {name})")
+        }
+        types::FunctionalIntfError::NoSuitableInst(site) => {
+            format!(
+                "(compiler.misc.no.suitable.functional.intf.inst: {})",
+                format_type_name(ctx, site)
+            )
+        }
+    }
+}
+
 /// Exact 1:1 port of `Kinds.kindName(Symbol)`.
 pub(crate) fn kind_name_key(ctx: &CompilerContext<'_>, sym: SymId) -> &'static str {
     let s = &ctx.syms[sym];
@@ -798,9 +853,19 @@ pub(crate) fn is_accessible(
                         return true;
                     }
                 }
-                cur = ctx.syms[c]
-                    .owner
-                    .filter(|&o| matches!(ctx.syms[o].detail, SymKind::Class(_)));
+                // Walk up enclosing classes across local/anonymous classes whose owner is a method/var.
+                let mut next = ctx.syms[c].owner;
+                cur = None;
+                while let Some(o) = next {
+                    match ctx.syms[o].kind {
+                        Kind::Typ => {
+                            cur = Some(o);
+                            break;
+                        }
+                        Kind::Pck | Kind::Mdl => break,
+                        _ => next = ctx.syms[o].owner,
+                    }
+                }
             }
             false
         }
@@ -1617,6 +1682,12 @@ fn import_scope_symbols_with_origin(
 }
 
 fn clone_sym_with_owner(ctx: &mut CompilerContext<'_>, sym: SymId, new_owner: SymId) -> SymId {
+    // Match `VarSymbol.clone(newOwner)` copying `data`: evaluate any pending lazy constant
+    // initializer on `sym` before cloning so the cloned symbol preserves `const_value`
+    // (and can be constant-folded and pruned in `Lower`).
+    if ctx.syms[sym].kind == Kind::Var {
+        let _ = crate::comp::attr::evaluate_const_value(ctx, sym);
+    }
     let mut data = ctx.syms[sym].clone();
     data.owner = Some(new_owner);
     ctx.syms.alloc(data)
@@ -2020,11 +2091,9 @@ fn check_implicit_lambda_potential_compat(
         return Ok(());
     };
     let param_count = params.len();
-    let Some(desc_ty) = types::find_descriptor_type(ctx, formal_ty) else {
-        return Err(format!(
-            "(compiler.misc.not.a.functional.intf: {})",
-            format_type_name(ctx, formal_ty)
-        ));
+    let desc_ty = match types::find_descriptor_type_result(ctx, formal_ty) {
+        Ok(d) => d,
+        Err(err) => return Err(format_functional_intf_error(ctx, &err)),
     };
     if matches!(ctx.types[desc_ty].kind, TypeKind::ForAll { .. }) {
         return Err("(compiler.misc.illegal.generic.lambda)".to_owned());
@@ -2239,8 +2308,30 @@ pub(crate) fn raw_instantiate(
 
     // Handle `@PolymorphicSignature` methods (e.g. `MethodHandle.invoke` / `invokeExact`)
     if types::is_signature_polymorphic(ctx, sym) {
+        let resolved_args: Vec<TypeId> = argtypes
+            .iter()
+            .map(|&arg_ty| {
+                if let Some(arg_tree) = deferred_attr::deferred_tree(ctx, arg_ty) {
+                    match mode {
+                        DeferredAttrMode::Speculative => {
+                            deferred_attr::attrib_speculative(
+                                ctx,
+                                arg_tree,
+                                env,
+                                ctx.symtab.no_type,
+                            )
+                            .0
+                        }
+                        DeferredAttrMode::Check => attr::attrib_expr(ctx, arg_tree, env),
+                    }
+                } else {
+                    arg_ty
+                }
+            })
+            .collect();
         let target_pt = pt.unwrap_or(ctx.symtab.no_type);
-        let poly_mt = infer::instantiate_polymorphic_signature_call(ctx, sym, argtypes, target_pt);
+        let poly_mt =
+            infer::instantiate_polymorphic_signature_call(ctx, sym, &resolved_args, target_pt);
         return Ok((poly_mt, InferenceContext::empty(), None));
     }
 
@@ -2308,7 +2399,7 @@ pub(crate) fn raw_instantiate(
                 return Err("varargs parameter is not an array type".to_owned());
             };
             let arg_inner = tree_info::skip_parens(&ctx.trees, arg_tree);
-            if (mode == DeferredAttrMode::Speculative || ctx.envs[env].info.is_speculative)
+            if mode == DeferredAttrMode::Speculative
                 && matches!(ctx.trees[arg_inner].kind, TreeKind::Lambda { .. })
                 && !deferred_attr::is_pertinent_to_applicability(ctx, arg_tree)
             {
@@ -3617,12 +3708,12 @@ fn find_method_in_class(
         let mut rest = Vec::new();
         ctx.scopes.for_each_by_name(mscope, name, &mut |sym| {
             if ctx.syms[sym].kind == Kind::Mth {
-                // Static and private methods on interfaces are NOT inherited by subtypes (JLS §8.4.8, §9.2)
-                let sym_is_noninherited_intf = (ctx.syms[sym].is_static()
-                    || (ctx.syms[sym].flags & flags::PRIVATE) != 0)
-                    && csym_is_interface
-                    && site_is_not_csym;
-                if !sym_is_noninherited_intf {
+                // Private methods on supertypes and static methods on superinterfaces are NOT
+                // inherited by subtypes (`Resolve.selectBest` -> `sym.isInheritedIn`, JLS §8.2, §8.4.8, §9.2).
+                let sym_is_noninherited = site_is_not_csym
+                    && ((ctx.syms[sym].flags & flags::PRIVATE) != 0
+                        || (ctx.syms[sym].is_static() && csym_is_interface));
+                if !sym_is_noninherited {
                     if first.is_none() {
                         first = Some(sym);
                     } else {
@@ -4224,7 +4315,7 @@ fn finalize_method_match(
         ctx.log.push_deferred();
     }
     let errs_before = ctx.log.nerrors();
-    let inst_mode = if ctx.envs[env].info.is_speculative {
+    let inst_mode = if ctx.envs[env].info.is_speculative && pt.is_some() {
         DeferredAttrMode::Speculative
     } else {
         DeferredAttrMode::Check
@@ -4689,6 +4780,7 @@ pub(crate) fn find_diamond(
                 Some(&mut dctx)
             };
 
+            let _suppress_prop = deferred_attr::SuppressVarPropagationGuard::push();
             if let Ok((inst_synth, inf_ctx)) = infer::instantiate_method(
                 ctx,
                 synth_forall,
@@ -4750,22 +4842,49 @@ pub(crate) fn find_diamond(
             }
         }
 
-        if let Some((ctor, _synth_sym, inferred_class_ty, _spec_mt, _va, _ic)) = winning {
-            // Finalize the winning diamond constructor directly on `inferred_class_ty`
-            // (do NOT re-run overload resolution on `inferred_class_ty`, which could pick
-            // a different constructor like `Selection(T)` instead of `Selection(Number)`!).
-            let final_res = finalize_method_match(
+        if let Some((ctor, synth_sym, spec_inferred_class_ty, _spec_mt, _va, _ic)) = winning {
+            // Finalize the winning synthetic diamond constructor directly in `Check` mode
+            // (1:1 with OpenJDK `Attr.visitNewClass` lines 2869-2890: `checkId(tree, site, constructor, ...)`).
+            // Attributing deferred arguments against `synth_sym` on `fresh_decl_ty` with `pt` ensures
+            // they see the inferred parameterized formal types BEFORE any JLS §15.12.2.6 unchecked
+            // return-type erasure turns the diamond result into a raw type.
+            // Anonymous diamond classes (`new C<>(...) { ... }`) must solve their class type
+            // variables immediately because `Attr::visitNewClass` enters the anonymous subclass
+            // body right after `find_diamond` returns.
+            let is_anon_diamond = matches!(
+                ctx.trees[ctx.envs[env].tree].kind,
+                TreeKind::NewClass { def: Some(_), .. }
+            );
+            let _suppress_anon_prop =
+                is_anon_diamond.then(deferred_attr::SuppressVarPropagationGuard::push);
+            let mut final_res = finalize_method_match(
                 ctx,
                 pos,
                 env,
-                inferred_class_ty,
-                ctor,
+                fresh_decl_ty,
+                synth_sym,
                 argtypes,
-                typeargtypes,
+                &[],
                 phase,
-                None,
+                pt,
             );
-            return (inferred_class_ty, final_res);
+            let final_class_ty = if ctx.types[final_res.mtype].tag == TypeTag::Method {
+                types::return_type(ctx, final_res.mtype)
+            } else {
+                spec_inferred_class_ty
+            };
+            final_res.sym = ctor;
+            if let TypeKind::Method(ref m) = ctx.types[final_res.mtype].kind {
+                let args = m.argtypes.clone();
+                let thrown = m.thrown.clone();
+                final_res.mtype = ctx.types.alloc_method(
+                    args,
+                    ctx.symtab.void_type,
+                    thrown,
+                    ctx.symtab.method_class,
+                );
+            }
+            return (final_class_ty, final_res);
         }
     }
 
@@ -4792,6 +4911,9 @@ pub(crate) fn resolve_method_reference(
     typeargtypes: &[TypeId],
     desc_type: TypeId,
 ) -> MethodRefResolution {
+    // Referent resolution inside a method reference must solve its own type variables against
+    // the descriptor rather than propagating them into an enclosing poly call's inference context.
+    let _suppress_prop = deferred_attr::SuppressVarPropagationGuard::push();
     // Capture wildcard receiver types for bound instance method references
     // (`Resolve.getMemberReference:3090`, e.g. `Constructor<?> c; c::newInstance`).
     let site = if !recv_is_type && ctx.types[site].tag == TypeTag::Class {
@@ -5489,7 +5611,7 @@ pub(crate) fn access_base(
                     vec![target_name.clone(), owner_name.clone()],
                     format!("{target_name} in {owner_name} is defined in an inaccessible class or interface"),
                 );
-            } else {
+            } else if access_flags == flags::PRIVATE || access_flags == flags::PROTECTED {
                 let access_str =
                     err_sym.map_or("private", |s| format_access_modifier(ctx.syms[s].flags));
                 ctx.log.error(
@@ -5501,6 +5623,13 @@ pub(crate) fn access_base(
                         owner_name.clone(),
                     ],
                     format!("{target_name} has {access_str} access in {owner_name}"),
+                );
+            } else {
+                ctx.log.error(
+                    pos,
+                    "compiler.err.not.def.public.cant.access",
+                    vec![target_name.clone(), owner_name.clone()],
+                    format!("{target_name} is not public in {owner_name}; cannot be accessed from outside package"),
                 );
             }
         }
@@ -5741,8 +5870,17 @@ pub(crate) fn access_base(
                 };
                 let sig = format_method_sig_with_type(ctx, csym, cmt, true, &mut captures);
                 let reason = if ckind == Kind::Hidden {
-                    let acc = format_access_modifier(ctx.syms[csym].flags);
-                    format!("(compiler.misc.report.access: {sig}, {acc}, {owner_disp})")
+                    let af = ctx.syms[csym].flags & flags::ACCESS_FLAGS;
+                    if af == flags::PUBLIC {
+                        format!(
+                            "(compiler.misc.not.def.access.class.intf.cant.access: {sig}, {owner_disp})"
+                        )
+                    } else if af == flags::PRIVATE || af == flags::PROTECTED {
+                        let acc = format_access_modifier(ctx.syms[csym].flags);
+                        format!("(compiler.misc.report.access: {sig}, {acc}, {owner_disp})")
+                    } else {
+                        format!("(compiler.misc.not.def.public.cant.access: {sig}, {owner_disp})")
+                    }
                 } else {
                     cmsg
                 };

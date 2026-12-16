@@ -62,11 +62,15 @@ pub(crate) fn complete(ctx: &mut CompilerContext<'_>, roots: &[TreeId]) {
         }
         type_enter::ensure_imports_checked(ctx, roots);
         type_enter::refresh_class_imports(ctx, roots);
-        crate::comp::modules::check_source_modules(ctx);
     }
 
-    // Flush deferred declaration annotations & default values.
+    // Flush deferred declaration annotations & default values before validating module directives
+    // so `@SuppressWarnings("module")` on `module-info.java` is attached to the `ModuleSymbol`.
     annotate::unblock_annotations(ctx);
+
+    if ctx.type_enter_enabled {
+        crate::comp::modules::check_source_modules(ctx);
+    }
 }
 
 fn check_class_package_clashes(ctx: &mut CompilerContext<'_>, roots: &[TreeId]) {

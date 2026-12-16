@@ -142,6 +142,7 @@ enum PoolKey {
         owner: String,
         name: NameId,
         desc: String,
+        distinct_sym: Option<SymId>,
     },
     InterfaceMethodRef {
         owner: String,
@@ -431,6 +432,8 @@ impl PoolWriter {
                 owner: owner_name.clone(),
                 name,
                 desc: desc.clone(),
+                distinct_sym: ((ctx.syms[sym].flags & crate::code::flags::HYPOTHETICAL) != 0)
+                    .then_some(sym),
             },
         };
         self.write_if_needed(

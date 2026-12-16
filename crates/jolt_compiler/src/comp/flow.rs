@@ -2268,8 +2268,8 @@ impl AssignAnalyzer {
                     } else {
                         let mut ie = Bits::default();
                         let mut ue = Bits::default();
-                        ie.incl_range(self.firstadr, self.nextadr);
-                        ue.incl_range(self.firstadr, self.nextadr);
+                        ie.incl_range(0, self.nextadr);
+                        ue.incl_range(0, self.nextadr);
                         (ie, ue)
                     };
 
@@ -2568,16 +2568,19 @@ impl AssignAnalyzer {
         self.scan_expr(ctx, selector);
         self.merge();
         let inits_switch = self.inits.clone();
-        let uninits_switch = self.uninits.clone();
+        let mut uninits_switch = self.uninits.clone();
 
         let mut has_default = has_total_pattern;
         let mut rule_inits_end = Bits::default();
         let mut rule_uninits_end = Bits::default();
-        rule_inits_end.incl_range(self.firstadr, self.nextadr);
-        rule_uninits_end.incl_range(self.firstadr, self.nextadr);
+        rule_inits_end.incl_range(0, self.nextadr);
+        rule_uninits_end.incl_range(0, self.nextadr);
         let mut any_rule = false;
 
         for &case_tree in cases {
+            // Variables declared inside earlier switch cases are definitely unassigned
+            // when jumping directly from the switch selector to this case label (`Flow.visitSwitch`).
+            uninits_switch.incl_range(saved_nextadr, self.nextadr);
             let (case_kind, labels, guard, stats) = match ctx.trees[case_tree].kind.clone() {
                 TreeKind::Case {
                     case_kind,

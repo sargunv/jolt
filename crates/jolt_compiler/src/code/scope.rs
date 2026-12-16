@@ -221,10 +221,18 @@ impl ScopeArena {
         }
     }
 
-    /// Append a sub-scope to a `CompoundScope`.
+    /// Prepend a sub-scope to a `CompoundScope`.
     pub(crate) fn prepend_subscope(&mut self, scope: ScopeId, sub: ScopeId) {
         if let ScopeKind::Compound { sub_scopes } = &mut self.items[scope.0 as usize].kind {
             sub_scopes.insert(0, sub);
+        }
+    }
+
+    /// Append a sub-scope to a `CompoundScope` (preserving declaration/FIFO order,
+    /// matching `NamedImportScope.appendScope`).
+    pub(crate) fn append_subscope(&mut self, scope: ScopeId, sub: ScopeId) {
+        if let ScopeKind::Compound { sub_scopes } = &mut self.items[scope.0 as usize].kind {
+            sub_scopes.push(sub);
         }
     }
 

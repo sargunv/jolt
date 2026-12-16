@@ -38,3 +38,27 @@ jobs:
         with:
           name: hunt-report
           path: target/hunt/
+
+  compiler-sweep:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d9e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@e6a8b3978addb5a52f2b4cd9d91eafa7f0ab959d # v4.2.0
+        with:
+          cache: true
+          cache_key_prefix: mise-v1
+      - name: Ensure Rust toolchain
+        run: MISE_NO_HOOKS=1 mise install --force rust
+      - name: Build release jolt
+        run: mise exec -- cargo build --release --bin jolt
+      - name: All pinned libraries parity
+        run: mise exec -- python tools/compiler/parity.py --jolt target/release/jolt --suite library
+      - name: Library clients parity
+        run: mise exec -- python tools/compiler/parity.py --jolt target/release/jolt --suite clients
+      - name: Module libraries and OpenJDK runtime checks
+        run: |
+          mise exec -- python tools/compiler/module_libraries.py --jolt target/release/jolt
+          mise exec -- python tools/compiler/langtools_runtime.py --jolt target/release/jolt

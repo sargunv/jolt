@@ -2229,9 +2229,8 @@ impl TransPatterns {
                 }
             }
             if case_kind == CaseKind::Rule || (idx + 1 == num_cases && completes_normally) {
-                let bpos = stats
-                    .last()
-                    .map_or(ctx.trees[case_tree].pos, |&s| ctx.trees[s].pos);
+                let pos_tree = stats.last().copied().unwrap_or(case_tree);
+                let bpos = crate::comp::lower::tree_end_pos(ctx, pos_tree);
                 self.make_pos = bpos;
                 if !is_expr {
                     let brk = ctx.trees.alloc(TreeNode::new(

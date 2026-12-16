@@ -620,9 +620,25 @@ impl LambdaToMethod {
                     return;
                 }
                 let owner_kind = ctx.syms[s].owner.map(|o| ctx.syms[o].kind);
-                if ctx.syms[s].kind == Kind::Var
-                    && matches!(owner_kind, Some(Kind::Mth | Kind::Var))
-                {
+                // Parameters and locals of an enclosing lambda in a field initializer may still
+                // have `owner = ClassSymbol` (`Kind::Typ`) rather than `Kind::Mth`, so also check
+                // `PARAMETER` / `is_param` and whether `s` is actually a field in `owner.members_field`.
+                let is_local_or_param = ctx.syms[s].kind == Kind::Var
+                    && (matches!(owner_kind, Some(Kind::Mth | Kind::Var))
+                        || (ctx.syms[s].flags & flags::PARAMETER) != 0
+                        || matches!(&ctx.syms[s].detail, SymKind::Var(v) if v.is_param)
+                        || ctx.syms[s].owner.is_some_and(|o| {
+                            if let SymKind::Class(ref cdata) = ctx.syms[o].detail
+                                && let Some(sc) = cdata.members_field
+                            {
+                                !ctx.scopes
+                                    .get_symbols_by_name(sc, ctx.syms[s].name)
+                                    .contains(&s)
+                            } else {
+                                false
+                            }
+                        }));
+                if is_local_or_param {
                     if !declared.contains(&s) && seen_captured.insert(s) {
                         captured_locals.push(s);
                     }
@@ -2674,11 +2690,50 @@ impl LambdaToMethod {
         let translated_body = self.translate(ctx, body);
         self.lambda_scopes.pop();
 
+        let can_complete_normally = match ctx.trees[tree].kind {
+            TreeKind::Lambda {
+                can_complete_normally,
+                ..
+            } => can_complete_normally,
+            _ => true,
+        };
+        let is_target_void = ctx.types[desc_ret].tag == TypeTag::Void;
+        let is_target_boxed_void = types::is_same_type(ctx, desc_ret, ctx.symtab.boxed_void_type);
+
         let body_block = if matches!(ctx.trees[translated_body].kind, TreeKind::Block { .. }) {
-            translated_body
+            let block = if is_target_void {
+                let make_pos = ctx
+                    .type_envs
+                    .get(&class_sym)
+                    .map_or(pos, |&e| ctx.trees[ctx.envs[e].tree].pos);
+                Self::rewrite_void_lambda_returns(ctx, translated_body, lambda_sym, make_pos)
+            } else {
+                translated_body
+            };
+            if can_complete_normally && is_target_boxed_void {
+                let bpos = ctx.trees[block].end_pos;
+                let null_lit = ctx.trees.alloc(TreeNode {
+                    pos: bpos,
+                    end_pos: bpos,
+                    ty: Some(ctx.symtab.bot_type),
+                    kind: TreeKind::Literal {
+                        typetag: TypeTag::Bot,
+                        value: None,
+                    },
+                });
+                let ret = ctx.trees.alloc(TreeNode::new(
+                    bpos,
+                    TreeKind::Return {
+                        expr: Some(null_lit),
+                    },
+                ));
+                if let TreeKind::Block { ref mut stats, .. } = ctx.trees[block].kind {
+                    stats.push(ret);
+                }
+            }
+            block
         } else {
             let bpos = expr_start_pos(&ctx.trees, translated_body);
-            let is_target_void = ctx.types[desc_ret].tag == TypeTag::Void;
             let is_expr_void = ctx.trees[translated_body]
                 .ty
                 .is_some_and(|t| ctx.types[t].tag == TypeTag::Void);
@@ -2765,6 +2820,236 @@ impl LambdaToMethod {
         self.make_metafactory_indy_call(
             ctx, pos, target_ty, &targets, lambda_sym, ref_kind, indy_args,
         )
+    }
+
+    /// Match `LambdaToMethod.makeLambdaStatementBody`'s `LambdaBodyTranslator`:
+    /// inside a `void`-returning statement lambda (or an expression lambda whose body was
+    /// converted into a block by `TransPatterns`), rewrite `return expr;` into
+    /// `{ TYPE $loc = expr; return; }` without descending into nested classes or lambdas.
+    fn rewrite_void_lambda_returns(
+        ctx: &mut CompilerContext<'_>,
+        tree: TreeId,
+        lambda_sym: SymId,
+        ret_pos: Pos,
+    ) -> TreeId {
+        match ctx.trees[tree].kind.clone() {
+            TreeKind::ClassDecl { .. } | TreeKind::Lambda { .. } => tree,
+            TreeKind::Return {
+                expr: Some(ret_expr),
+            } => {
+                let pos = ctx.trees[tree].pos;
+                let expr_ty = ctx.trees[ret_expr].ty.unwrap_or(ctx.symtab.object_type);
+                let loc_name = ctx.names.from_str("$loc");
+                let loc_sym = ctx.syms.alloc(SymData {
+                    kind: Kind::Var,
+                    flags: flags::SYNTHETIC,
+                    name: loc_name,
+                    owner: Some(lambda_sym),
+                    ty: expr_ty,
+                    erasure_field: None,
+                    completer: Completer::None,
+                    metadata: Default::default(),
+                    detail: SymKind::Var(VarSymData {
+                        pos: 0,
+                        adr: -1,
+                        const_value: None,
+                        is_record_component: false,
+                        ..VarSymData::default()
+                    }),
+                });
+                let vmods = ctx.trees.alloc(TreeNode::new(
+                    pos,
+                    TreeKind::Modifiers {
+                        flags: flags::SYNTHETIC,
+                        annotations: Vec::new(),
+                    },
+                ));
+                let vartype = Self::make_type_tree(ctx, pos, expr_ty);
+                let var_decl = ctx.trees.alloc(TreeNode {
+                    pos,
+                    end_pos: pos,
+                    ty: Some(expr_ty),
+                    kind: TreeKind::VarDecl {
+                        mods: vmods,
+                        name: loc_name,
+                        nameexpr: None,
+                        vartype: Some(vartype),
+                        init: Some(ret_expr),
+                        sym: Some(loc_sym),
+                    },
+                });
+                let ret_void = ctx
+                    .trees
+                    .alloc(TreeNode::new(ret_pos, TreeKind::Return { expr: None }));
+                ctx.trees.alloc(TreeNode {
+                    pos,
+                    end_pos: pos,
+                    ty: None,
+                    kind: TreeKind::Block {
+                        flags: 0,
+                        stats: vec![var_decl, ret_void],
+                        endpos: pos,
+                    },
+                })
+            }
+            TreeKind::Block { stats, .. } => {
+                let new_stats: Vec<TreeId> = stats
+                    .into_iter()
+                    .map(|s| Self::rewrite_void_lambda_returns(ctx, s, lambda_sym, ret_pos))
+                    .collect();
+                if let TreeKind::Block {
+                    stats: ref mut s, ..
+                } = ctx.trees[tree].kind
+                {
+                    *s = new_stats;
+                }
+                tree
+            }
+            TreeKind::Try {
+                resources,
+                body,
+                catchers,
+                finalizer,
+                ..
+            } => {
+                let new_body = Self::rewrite_void_lambda_returns(ctx, body, lambda_sym, ret_pos);
+                let new_catchers: Vec<TreeId> = catchers
+                    .into_iter()
+                    .map(|c| Self::rewrite_void_lambda_returns(ctx, c, lambda_sym, ret_pos))
+                    .collect();
+                let new_fin = finalizer
+                    .map(|f| Self::rewrite_void_lambda_returns(ctx, f, lambda_sym, ret_pos));
+                if let TreeKind::Try {
+                    resources: ref mut r,
+                    body: ref mut b,
+                    catchers: ref mut c,
+                    finalizer: ref mut f,
+                    ..
+                } = ctx.trees[tree].kind
+                {
+                    *r = resources;
+                    *b = new_body;
+                    *c = new_catchers;
+                    *f = new_fin;
+                }
+                tree
+            }
+            TreeKind::Catch { body, .. } => {
+                let new_body = Self::rewrite_void_lambda_returns(ctx, body, lambda_sym, ret_pos);
+                if let TreeKind::Catch {
+                    body: ref mut b, ..
+                } = ctx.trees[tree].kind
+                {
+                    *b = new_body;
+                }
+                tree
+            }
+            TreeKind::If {
+                thenpart, elsepart, ..
+            } => {
+                let new_then =
+                    Self::rewrite_void_lambda_returns(ctx, thenpart, lambda_sym, ret_pos);
+                let new_else = elsepart
+                    .map(|e| Self::rewrite_void_lambda_returns(ctx, e, lambda_sym, ret_pos));
+                if let TreeKind::If {
+                    thenpart: ref mut t,
+                    elsepart: ref mut e,
+                    ..
+                } = ctx.trees[tree].kind
+                {
+                    *t = new_then;
+                    *e = new_else;
+                }
+                tree
+            }
+            TreeKind::WhileLoop { body, .. } => {
+                let new_body = Self::rewrite_void_lambda_returns(ctx, body, lambda_sym, ret_pos);
+                if let TreeKind::WhileLoop {
+                    body: ref mut b, ..
+                } = ctx.trees[tree].kind
+                {
+                    *b = new_body;
+                }
+                tree
+            }
+            TreeKind::DoWhileLoop { body, .. } => {
+                let new_body = Self::rewrite_void_lambda_returns(ctx, body, lambda_sym, ret_pos);
+                if let TreeKind::DoWhileLoop {
+                    body: ref mut b, ..
+                } = ctx.trees[tree].kind
+                {
+                    *b = new_body;
+                }
+                tree
+            }
+            TreeKind::ForLoop { body, .. } => {
+                let new_body = Self::rewrite_void_lambda_returns(ctx, body, lambda_sym, ret_pos);
+                if let TreeKind::ForLoop {
+                    body: ref mut b, ..
+                } = ctx.trees[tree].kind
+                {
+                    *b = new_body;
+                }
+                tree
+            }
+            TreeKind::EnhancedForLoop { body, .. } => {
+                let new_body = Self::rewrite_void_lambda_returns(ctx, body, lambda_sym, ret_pos);
+                if let TreeKind::EnhancedForLoop {
+                    body: ref mut b, ..
+                } = ctx.trees[tree].kind
+                {
+                    *b = new_body;
+                }
+                tree
+            }
+            TreeKind::LabeledStatement { body, .. } => {
+                let new_body = Self::rewrite_void_lambda_returns(ctx, body, lambda_sym, ret_pos);
+                if let TreeKind::LabeledStatement {
+                    body: ref mut b, ..
+                } = ctx.trees[tree].kind
+                {
+                    *b = new_body;
+                }
+                tree
+            }
+            TreeKind::Synchronized { body, .. } => {
+                let new_body = Self::rewrite_void_lambda_returns(ctx, body, lambda_sym, ret_pos);
+                if let TreeKind::Synchronized {
+                    body: ref mut b, ..
+                } = ctx.trees[tree].kind
+                {
+                    *b = new_body;
+                }
+                tree
+            }
+            TreeKind::Switch { cases, .. } => {
+                let new_cases: Vec<TreeId> = cases
+                    .into_iter()
+                    .map(|c| Self::rewrite_void_lambda_returns(ctx, c, lambda_sym, ret_pos))
+                    .collect();
+                if let TreeKind::Switch {
+                    cases: ref mut cs, ..
+                } = ctx.trees[tree].kind
+                {
+                    *cs = new_cases;
+                }
+                tree
+            }
+            TreeKind::Case { stats, .. } => {
+                let new_stats: Vec<TreeId> = stats
+                    .into_iter()
+                    .map(|s| Self::rewrite_void_lambda_returns(ctx, s, lambda_sym, ret_pos))
+                    .collect();
+                if let TreeKind::Case {
+                    stats: ref mut s, ..
+                } = ctx.trees[tree].kind
+                {
+                    *s = new_stats;
+                }
+                tree
+            }
+            _ => tree,
+        }
     }
 
     #[inline(never)]
