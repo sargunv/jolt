@@ -1,13 +1,16 @@
 # Jolt
 
-Fast, opinionated Java formatter.
+Fast, opinionated Java formatter and experimental Java 25 compiler.
 
 ## Project Map
 
-- `crates/`: Rust workspace crates for the formatter engine and wrappers.
-  `jolt_cli` (the `jolt` binary) and `jolt_fmt_dprint` (the dprint plugin) use
-  only `jolt_formatter` and `jolt_config`, the one definition of the user-facing
-  format options.
+- `crates/` contains the Rust workspace. The `jolt_cli` binary and
+  `jolt_fmt_dprint` plugin format through `jolt_formatter` and `jolt_config`.
+  The CLI also calls `jolt_compiler` (a 1:1 Rust port of OpenJDK 25 `javac`),
+  which shares `jolt_java_syntax` with the formatter, reads classes through
+  `jolt_classpath`, and emits JVM bytecode directly via its `jvm/` backend.
+- `docs/internals/compiler.md` describes the compiler and its scope.
+  `tools/compiler/README.md` covers the javac oracle, sweep and benchmarks.
 - `tools/`: corpus import (`import/import.py`), the baseline outputs
   (`baseline.sh`), the profile-guided release build (`pgo.py`), the optimized
   plugin build (`wasm.sh`), and the benchmark (`bench.py`).
@@ -26,6 +29,10 @@ Fast, opinionated Java formatter.
 - `mise run test`: run all tests.
 - `mise run test --update`: run tests with `INSTA_UPDATE=always`.
 - `mise run jolt ...`: run the Jolt CLI from local source.
+- `mise run compiler:oracle --suite local` runs the Java 25 differential checks
+  used in CI. Use `--suite all --count 512` for the larger generated workload
+  and pinned external sources.
+- `mise run compiler:bench --library slf4j` measures validated clean builds.
 - `mise run hunt`: sweep the repository fixtures and the imported corpora
   (tools/import/.imports) for formatter bugs. Formats every file at several line
   widths, and with a comment injected at token boundaries in each shape of

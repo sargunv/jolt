@@ -38,3 +38,53 @@ jobs:
         run: |
           mise exec -- pnpm exec playwright-core install chromium --no-shell
           mise run docs:test
+
+  compiler-parity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: jdx/mise-action@e6a8b3978addb5a52f2b4cd9d91eafa7f0ab959d # v4.2.0
+        with:
+          cache: true
+          cache_key_prefix: mise-v1
+      - name: Ensure Rust toolchain
+        run: MISE_NO_HOOKS=1 mise install --force rust
+      - name: Build release jolt
+        run: mise exec -- cargo build --release --bin jolt
+      - name: Default parity suite
+        run: mise exec -- python tools/compiler/parity.py --jolt target/release/jolt --count 512
+      - name: Enum switch, modules, and platform scope
+        run: |
+          mise exec -- python tools/compiler/enum_switch.py --jolt target/release/jolt
+          mise exec -- python tools/compiler/module_path.py --jolt target/release/jolt
+          mise exec -- python tools/compiler/platform_scope.py --jolt target/release/jolt
+      - name: OpenJDK langtools-multi parity
+        run: mise exec -- python tools/compiler/parity.py --jolt target/release/jolt --suite langtools-multi
+      - name: Library and jdk.compiler parity
+        run: |
+          for target in slf4j jdk-compiler junit-jupiter-api caffeine assertj-core rxjava lucene-core; do
+            mise exec -- python tools/compiler/parity.py --jolt target/release/jolt --suite library --case "$target"
+          done
+
+  compiler-oracle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: jdx/mise-action@e6a8b3978addb5a52f2b4cd9d91eafa7f0ab959d # v4.2.0
+        with:
+          cache: true
+          cache_key_prefix: mise-v1
+      - name: Ensure Rust toolchain
+        run: MISE_NO_HOOKS=1 mise install --force rust
+      - name: Build release jolt
+        run: mise exec -- cargo build --release --bin jolt
+      - name: Local semantic oracle
+        run: mise exec -- python tools/compiler/oracle.py --jolt target/release/jolt --suite local

@@ -463,3 +463,198 @@ fn config_schemas() {
     insta::assert_snapshot!(project.run(&["config", "schema"], ""));
     insta::assert_snapshot!(project.run(&["config", "schema", "--dprint"], ""));
 }
+
+#[test]
+fn compile_keeps_completed_classes_before_a_body_error() {
+    let project = Project::new(&[
+        ("First.java", "class First { int x = 1; }"),
+        (
+            "Second.java",
+            "class Second {\r  int x = /*🚀*/ missing;\r}",
+        ),
+    ]);
+    let args = ["compile", "-d", "out", "First.java", "Second.java"];
+    insta::assert_snapshot!(project.run(&args, ""));
+    let output = project.dir.path().join("out");
+    assert!(output.join("First.class").is_file());
+    assert!(!output.join("Second.class").exists());
+}
+
+#[test]
+fn compile_package_without_java_on_path() {
+    let project = Project::new(&[
+        (
+            "Main.java",
+            "package p; class Main { int value() { return Answer.get(); } }",
+        ),
+        (
+            "Answer.java",
+            "package p; class Answer { static int get() { return 42; } }",
+        ),
+    ]);
+    let output = Command::new(env!("CARGO_BIN_EXE_jolt"))
+        .env("PATH", "")
+        .current_dir(project.dir.path())
+        .args(["compile", "-d", "out", "Main.java", "Answer.java"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for name in ["Main", "Answer"] {
+        let bytes = fs::read(project.dir.path().join(format!("out/p/{name}.class"))).unwrap();
+        // JVMS §4.1, Java SE 25.
+        assert_eq!(&bytes[..8], b"\xca\xfe\xba\xbe\0\0\0\x45");
+    }
+}
+
+/// JLS §13.1 and §13.4.9. Replace only the library. An unchanged client
+/// retains inlined instance constants and observes updated nonconstants.
+#[test]
+fn compile_instance_constants_across_library_replacement() {
+    for jolt_library in [true, false] {
+        let project = Project::new(&[(
+            "Client.java",
+            r#"class Client {
+                public static void main(String[] args) {
+                    Lib lib = new Lib();
+                    System.out.println(lib.value + "/" + lib.text + "/" + lib.dynamic);
+                }
+            }"#,
+        )]);
+        let run = |program: &str, args: &[&str]| {
+            let output = Command::new(program)
+                .current_dir(project.dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{program} {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        fs::create_dir(project.dir.path().join("out")).unwrap();
+        let compile = |source, jolt| {
+            if jolt {
+                run(
+                    env!("CARGO_BIN_EXE_jolt"),
+                    &["compile", "-d", "out", "--classpath", "out", source],
+                );
+            } else {
+                run("javac", &["-d", "out", "-classpath", "out", source]);
+            }
+        };
+        let library = |version| {
+            project.write(
+                "Lib.java",
+                &format!(
+                    r#"public class Lib {{
+                        public final int value = {version};
+                        public final String text = "v{version}";
+                        public final int dynamic = Integer.parseInt("{version}");
+                    }}"#
+                ),
+            );
+            compile("Lib.java", jolt_library);
+        };
+        library(1);
+        compile("Client.java", !jolt_library);
+        library(2);
+        let output = run("java", &["-Xverify:all", "-cp", "out", "Client"]);
+        assert_eq!(output.trim(), "1/v1/2", "Jolt library = {jolt_library}");
+    }
+}
+
+fn verify_main(project: &Project) -> String {
+    let output = project.output("", &["compile", "-d", "out", "Main.java"], "");
+    assert!(output.contains("status: 0\n"), "{output}");
+    let result = Command::new("java")
+        .current_dir(project.dir.path())
+        .args(["-Xverify:all", "-cp", "out", "Main"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    String::from_utf8(result.stdout).unwrap()
+}
+
+/// JVMS §4.10.1. A constant local has no initialized slot to load.
+/// The pinned javac emits an invalid aload here, so run Jolt independently.
+#[test]
+fn compile_pattern_on_constant_local() {
+    let project = Project::new(&[(
+        "Main.java",
+        include_str!("java/pattern-constant-local/Main.java"),
+    )]);
+    assert_eq!(verify_main(&project).trim_end(), "3");
+}
+
+/// A constructor call keeps two uninitialized references plus a long and
+/// a double live across a switch expression with an exception handler.
+/// javac 25.0.3 crashes during generation, so check the JLS result directly.
+#[test]
+fn compile_switch_restores_wide_arguments_after_cleanup() {
+    let project = Project::new(&[(
+        "Main.java",
+        r#"class Main {
+            Main(long a, double b, long c) {
+                System.out.println(a + (long)b + c);
+            }
+            public static void main(String[] args) {
+                for (int i = 0; i < 2; i++) {
+                    new Main(10000000000L, 2.5, switch (i) {
+                        default -> {
+                            try { yield 7L / i; }
+                            catch (ArithmeticException e) { yield -1L; }
+                            finally { System.out.print("cleaned "); }
+                        }
+                    });
+                }
+            }
+        }"#,
+    )]);
+    assert_eq!(
+        verify_main(&project).lines().collect::<Vec<_>>(),
+        ["cleaned 10000000001", "cleaned 10000000009"]
+    );
+}
+
+#[test]
+fn compile_large_batch_replaces_existing_files_only_after_success() {
+    let project = Project::new(&[]);
+    let classes = |expr: &str| {
+        let mut source = String::from("package p;\n");
+        for i in 0..64 {
+            writeln!(source, "class C{i} {{ int value() {{ return {expr}; }} }}").unwrap();
+        }
+        source
+    };
+    let outputs = |dir: &str| {
+        (0..64)
+            .map(|i| fs::read(project.dir.path().join(format!("{dir}/p/C{i}.class"))).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let build = |dir: &str, status: i32| {
+        let output = project.output("", &["compile", "-d", dir, "Batch.java"], "");
+        assert!(output.contains(&format!("status: {status}\n")), "{output}");
+    };
+    project.write("Batch.java", &classes("1"));
+    build("out", 0);
+    let original = outputs("out");
+    project.write("Batch.java", &classes("unknown"));
+    build("out", 1);
+    assert_eq!(outputs("out"), original);
+    project.write("Batch.java", &classes("2"));
+    build("clean", 0);
+    build("out", 0);
+    let rebuilt = outputs("out");
+    assert!(original.iter().zip(&rebuilt).all(|(a, b)| a != b));
+    assert_eq!(rebuilt, outputs("clean"));
+}

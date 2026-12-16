@@ -11,7 +11,7 @@ mod tree;
 
 pub use cursor::{AstNode, ListElement, SyntaxElement, SyntaxNode, SyntaxToken, TriviaPiece};
 pub use debug_tree::debug_tree;
-pub use diagnostic::Diagnostic;
+pub use diagnostic::{Diagnostic, Expected};
 pub use language::{Language, RawSyntaxKind};
 pub use parser::{
     CompletedMarker, LexedToken, Lexer, Lookahead, LoopGuard, MAX_DEPTH, Marker, ParseOutput,

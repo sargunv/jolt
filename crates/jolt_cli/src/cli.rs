@@ -41,6 +41,9 @@ enum Command {
     )]
     Format(FormatArgs),
 
+    /// Compile Java source files to JVM class files (experimental subset).
+    Compile(crate::compile::CompileArgs),
+
     /// Inspect Jolt configuration.
     Config {
         #[command(subcommand)]
@@ -82,6 +85,7 @@ enum ConfigCommand {
 pub(crate) fn run(cli: Cli) -> Result<Exit> {
     match cli.command {
         Command::Format(args) => format::run(&args),
+        Command::Compile(args) => crate::compile::run(args),
         Command::Config { command } => config(command).map(|()| Exit::Success),
         Command::Completions { shell } => {
             clap_complete::generate(shell, &mut Cli::command(), "jolt", &mut io::stdout());

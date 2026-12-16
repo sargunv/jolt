@@ -1,1 +1,5 @@
 .github/workflows/release.yml linguist-generated=true
+# Keep the exact legal texts shipped with the pinned JDK.
+licenses/openjdk/ADDITIONAL_LICENSE_INFO -whitespace
+licenses/openjdk/ASSEMBLY_EXCEPTION -whitespace
+licenses/openjdk/LICENSE -whitespace

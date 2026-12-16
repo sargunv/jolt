@@ -11,6 +11,19 @@ class YieldIdentifierStatementExpressions {
         yield++;
         yield.foo();
     }
+
+    int nested(int n) {
+        int yield = 0;
+        return switch (n) {
+            case 0 -> { yield++; yield ++n; }
+            default -> {
+                yield --;
+                yield switch (yield) {
+                    default -> { yield --n; }
+                };
+            }
+        };
+    }
 }
 
 syntax:
@@ -84,8 +97,129 @@ CompilationUnit
                           RParen ")" @ 160..161
                     Semicolon ";" @ 161..162
               RBrace "}" @ 167..168 leading=[Newline "\n", Whitespace "    "]
-        RBrace "}" @ 169..170 leading=[Newline "\n"]
-  Eof "" @ 171..171 leading=[Newline "\n"]
+          MethodDeclaration
+            PrimitiveType
+              AnnotationList
+              IntKw "int" @ 174..177 leading=[Newline "\n", Newline "\n", Whitespace "    "] trailing=[Whitespace " "]
+            Identifier "nested" @ 178..184
+            LParen "(" @ 184..185
+            FormalParameterList
+              FormalParameter
+                ParameterModifierList
+                PrimitiveType
+                  AnnotationList
+                  IntKw "int" @ 185..188 trailing=[Whitespace " "]
+                AnnotationList
+                Identifier "n" @ 189..190
+            RParen ")" @ 190..191 trailing=[Whitespace " "]
+            Block
+              LBrace "{" @ 192..193
+              BlockStatementList
+                BlockStatement
+                  LocalVariableDeclaration
+                    ParameterModifierList
+                    PrimitiveType
+                      AnnotationList
+                      IntKw "int" @ 202..205 leading=[Newline "\n", Whitespace "        "] trailing=[Whitespace " "]
+                    VariableDeclaratorList
+                      VariableDeclarator
+                        Identifier "yield" @ 206..211 trailing=[Whitespace " "]
+                        Assign "=" @ 212..213 trailing=[Whitespace " "]
+                        VariableInitializer
+                          LiteralExpression
+                            IntegerLiteral "0" @ 214..215
+                  Semicolon ";" @ 215..216
+                BlockStatement
+                  ReturnStatement
+                    ReturnKw "return" @ 225..231 leading=[Newline "\n", Whitespace "        "] trailing=[Whitespace " "]
+                    SwitchExpression
+                      SwitchKw "switch" @ 232..238 trailing=[Whitespace " "]
+                      LParen "(" @ 239..240
+                      NameExpression
+                        Identifier "n" @ 240..241
+                      RParen ")" @ 241..242 trailing=[Whitespace " "]
+                      SwitchBlock
+                        LBrace "{" @ 243..244
+                        SwitchEntryList
+                          SwitchRule
+                            SwitchLabel
+                              CaseKw "case" @ 257..261 leading=[Newline "\n", Whitespace "            "] trailing=[Whitespace " "]
+                              SwitchLabelItemList
+                                CaseConstant
+                                  LiteralExpression
+                                    IntegerLiteral "0" @ 262..263 trailing=[Whitespace " "]
+                            Arrow "->" @ 264..266 trailing=[Whitespace " "]
+                            Block
+                              LBrace "{" @ 267..268 trailing=[Whitespace " "]
+                              BlockStatementList
+                                BlockStatement
+                                  ExpressionStatement
+                                    PostfixExpression
+                                      NameExpression
+                                        Identifier "yield" @ 269..274
+                                      PlusPlus "++" @ 274..276
+                                    Semicolon ";" @ 276..277 trailing=[Whitespace " "]
+                                BlockStatement
+                                  YieldStatement
+                                    Identifier "yield" @ 278..283 trailing=[Whitespace " "]
+                                    UnaryExpression
+                                      PlusPlus "++" @ 284..286
+                                      NameExpression
+                                        Identifier "n" @ 286..287
+                                    Semicolon ";" @ 287..288 trailing=[Whitespace " "]
+                              RBrace "}" @ 289..290
+                          SwitchRule
+                            SwitchLabel
+                              DefaultKw "default" @ 303..310 leading=[Newline "\n", Whitespace "            "] trailing=[Whitespace " "]
+                              SwitchLabelItemList
+                            Arrow "->" @ 311..313 trailing=[Whitespace " "]
+                            Block
+                              LBrace "{" @ 314..315
+                              BlockStatementList
+                                BlockStatement
+                                  ExpressionStatement
+                                    PostfixExpression
+                                      NameExpression
+                                        Identifier "yield" @ 332..337 leading=[Newline "\n", Whitespace "                "] trailing=[Whitespace " "]
+                                      MinusMinus "--" @ 338..340
+                                    Semicolon ";" @ 340..341
+                                BlockStatement
+                                  YieldStatement
+                                    Identifier "yield" @ 358..363 leading=[Newline "\n", Whitespace "                "] trailing=[Whitespace " "]
+                                    SwitchExpression
+                                      SwitchKw "switch" @ 364..370 trailing=[Whitespace " "]
+                                      LParen "(" @ 371..372
+                                      NameExpression
+                                        Identifier "yield" @ 372..377
+                                      RParen ")" @ 377..378 trailing=[Whitespace " "]
+                                      SwitchBlock
+                                        LBrace "{" @ 379..380
+                                        SwitchEntryList
+                                          SwitchRule
+                                            SwitchLabel
+                                              DefaultKw "default" @ 401..408 leading=[Newline "\n", Whitespace "                    "] trailing=[Whitespace " "]
+                                              SwitchLabelItemList
+                                            Arrow "->" @ 409..411 trailing=[Whitespace " "]
+                                            Block
+                                              LBrace "{" @ 412..413 trailing=[Whitespace " "]
+                                              BlockStatementList
+                                                BlockStatement
+                                                  YieldStatement
+                                                    Identifier "yield" @ 414..419 trailing=[Whitespace " "]
+                                                    UnaryExpression
+                                                      MinusMinus "--" @ 420..422
+                                                      NameExpression
+                                                        Identifier "n" @ 422..423
+                                                    Semicolon ";" @ 423..424 trailing=[Whitespace " "]
+                                              RBrace "}" @ 425..426
+                                        RBrace "}" @ 443..444 leading=[Newline "\n", Whitespace "                "]
+                                    Semicolon ";" @ 444..445
+                              RBrace "}" @ 458..459 leading=[Newline "\n", Whitespace "            "]
+                        RBrace "}" @ 468..469 leading=[Newline "\n", Whitespace "        "]
+                    Semicolon ";" @ 469..470
+              RBrace "}" @ 475..476 leading=[Newline "\n", Whitespace "    "]
+        RBrace "}" @ 477..478 leading=[Newline "\n"]
+  Eof "" @ 479..479 leading=[Newline "\n"]
 
 diagnostics:
 (none)

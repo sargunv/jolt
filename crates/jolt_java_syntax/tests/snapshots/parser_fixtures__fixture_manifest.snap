@@ -142,6 +142,7 @@ syntax/parser/disambiguates-parenthesized-expression-from-reference-cast.java
 syntax/parser/disambiguates-when-in-switch-labels--invalid-guard.java
 syntax/parser/disambiguates-when-in-switch-labels.java
 syntax/parser/instanceof-forms-have-dedicated-expression-nodes.java
+syntax/parser/lone-trailing-comma.java
 syntax/parser/module-import-declarations-expose-structured-module-names.java
 syntax/parser/normal-annotation-pairs-have-structured-element-value-pairs.java
 syntax/parser/ordinary-import-declarations-expose-structured-names.java

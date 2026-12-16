@@ -22,12 +22,6 @@ impl Parser<'_> {
         lookahead.at(JavaSyntaxKind::DoubleColon)
     }
 
-    pub(in crate::parser::grammar) fn type_arguments_are_followed_by_dot(&self) -> bool {
-        let mut lookahead = self.lookahead();
-        lookahead.skip_type_arguments();
-        lookahead.at(JavaSyntaxKind::Dot)
-    }
-
     pub(in crate::parser::grammar) fn dot_is_followed_by_annotated_name(&self) -> bool {
         if !self.at(JavaSyntaxKind::Dot) {
             return false;

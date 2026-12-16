@@ -15,9 +15,21 @@ use unicode_general_category::{GeneralCategory, get_general_category};
 
 pub(crate) use diagnostics::JavaLexDiagnosticCode;
 pub(crate) use unicode::{NormalizedJavaSource, normalize_unicode_escapes};
+pub use unicode::{lexical_text, literal_utf16};
 
 pub(crate) fn lexical_text_is(text: &str, expected: &str) -> bool {
     normalize_unicode_escapes(text).source() == expected
+}
+
+/// Whether decoded text is a single Java identifier (JLS §3.8).
+/// This accepts contextual keywords and does not translate Unicode escapes.
+#[must_use]
+pub fn is_identifier(name: &str) -> bool {
+    if !name.chars().next().is_some_and(is_java_identifier_start) {
+        return false;
+    }
+    let mut scanner = Scanner::new(name);
+    scanner.identifier_or_keyword() == JavaSyntaxKind::Identifier && scanner.at_end()
 }
 
 /// The Java lexer: tokens with their leading and trailing trivia.

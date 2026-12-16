@@ -116,7 +116,12 @@ impl<'a> SyntaxNode<'a> {
         self.tree.tree.node(self.id)
     }
 
-    fn node(self, id: NodeId) -> Self {
+    /// Recover a borrowed cursor from an ID saved by [`Self::id`].
+    /// The ID must come from this same tree, even after a reparse of
+    /// identical text. IDs carry no provenance. A foreign ID can select
+    /// an unrelated node or panic when the cursor reads outside the arena.
+    #[must_use]
+    pub fn node(self, id: NodeId) -> Self {
         Self { id, ..self }
     }
 

@@ -37,18 +37,18 @@ impl Parser<'_> {
     }
 
     pub(in crate::parser::grammar) fn starts_yield_statement(&self) -> bool {
-        let position = self.position();
-        self.at_contextual("yield")
-            && !is_assignment_operator(self.nth(1))
-            && !matches!(
-                self.nth(1),
-                JavaSyntaxKind::LBracket
-                    | JavaSyntaxKind::Dot
-                    | JavaSyntaxKind::PlusPlus
-                    | JavaSyntaxKind::MinusMinus
-                    | JavaSyntaxKind::Semicolon
-            )
-            && (self.nth(1) != JavaSyntaxKind::LParen || !self.tokens_touch(position))
+        use JavaSyntaxKind as K;
+        if !self.at_contextual("yield") {
+            return false;
+        }
+        match self.nth(1) {
+            K::LBracket | K::Dot | K::Semicolon => false,
+            // `yield++;` modifies a variable. In `yield ++x;` the
+            // increment starts the expression being yielded (§14.21).
+            K::PlusPlus | K::MinusMinus => self.nth(2) != K::Semicolon,
+            K::LParen => !self.tokens_touch(self.position()),
+            kind => !is_assignment_operator(kind),
+        }
     }
 
     /// Whether the statement at the current token is an explicit constructor
@@ -103,7 +103,9 @@ impl Parser<'_> {
             let kind = self.kind_at(index);
             match kind {
                 JavaSyntaxKind::Eof => return kind,
-                JavaSyntaxKind::LParen | JavaSyntaxKind::LBracket => {
+                // A switch guard may contain an anonymous class or a
+                // nested switch with label delimiters of its own.
+                JavaSyntaxKind::LParen | JavaSyntaxKind::LBracket | JavaSyntaxKind::LBrace => {
                     index = self.table.bracket_end(index);
                     continue;
                 }
