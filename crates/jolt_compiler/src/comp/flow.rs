@@ -4216,8 +4216,8 @@ fn const_key_for_expr(ctx: &CompilerContext<'_>, expr: TreeId) -> Option<ConstKe
     Some(match cv {
         ConstValue::Int(v) => ConstKey::Int(v),
         ConstValue::Long(v) => ConstKey::Long(v),
-        ConstValue::Float(v) => ConstKey::Float(v.to_bits()),
-        ConstValue::Double(v) => ConstKey::Double(v.to_bits()),
+        ConstValue::Float(v) => ConstKey::Float(crate::jvm::pool_writer::float_to_java_bits(v)),
+        ConstValue::Double(v) => ConstKey::Double(crate::jvm::pool_writer::double_to_java_bits(v)),
         ConstValue::String(s) => ConstKey::Str(s),
         ConstValue::Utf16(u) => ConstKey::Utf16(u),
     })

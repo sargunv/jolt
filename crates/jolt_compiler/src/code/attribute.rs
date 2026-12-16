@@ -60,14 +60,21 @@ impl ConstValue {
         }
     }
 
-    /// Exact bitwise equality matching Java's boxed constant comparison (`Float.floatToRawIntBits`
-    /// / `Double.doubleToRawLongBits` for pool deduplication, distinguishing `-0.0` and `0.0`).
+    /// Exact bitwise equality matching Java's boxed constant comparison (`Float.floatToIntBits`
+    /// / `Double.doubleToLongBits` for pool deduplication, canonicalizing NaN while distinguishing
+    /// `-0.0` and `0.0`).
     pub(crate) fn pool_eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Int(a), Self::Int(b)) => a == b,
             (Self::Long(a), Self::Long(b)) => a == b,
-            (Self::Float(a), Self::Float(b)) => a.to_bits() == b.to_bits(),
-            (Self::Double(a), Self::Double(b)) => a.to_bits() == b.to_bits(),
+            (Self::Float(a), Self::Float(b)) => {
+                crate::jvm::pool_writer::float_to_java_bits(*a)
+                    == crate::jvm::pool_writer::float_to_java_bits(*b)
+            }
+            (Self::Double(a), Self::Double(b)) => {
+                crate::jvm::pool_writer::double_to_java_bits(*a)
+                    == crate::jvm::pool_writer::double_to_java_bits(*b)
+            }
             (Self::String(a), Self::String(b)) => a == b,
             (Self::Utf16(a), Self::Utf16(b)) => a == b,
             _ => false,

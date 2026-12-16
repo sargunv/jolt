@@ -14,6 +14,22 @@ use crate::code::{ConstValue, TypeId, TypeTag};
 use crate::context::CompilerContext;
 use crate::jvm::bytecodes as bc;
 
+fn canon_f32(v: f32) -> f32 {
+    if v.is_nan() {
+        f32::from_bits(0x7fc0_0000)
+    } else {
+        v
+    }
+}
+
+fn canon_f64(v: f64) -> f64 {
+    if v.is_nan() {
+        f64::from_bits(0x7ff8_0000_0000_0000)
+    } else {
+        v
+    }
+}
+
 fn b2i(b: bool) -> i32 {
     i32::from(b)
 }
@@ -266,11 +282,11 @@ pub(crate) fn fold1(ctx: &mut CompilerContext<'_>, opcode: i32, operand: TypeId)
         ),
         x if x == i32::from(bc::FNEG) => Some(
             ctx.types
-                .alloc_const(float_t, ConstValue::Float(-float_val(&od)?)),
+                .alloc_const(float_t, ConstValue::Float(canon_f32(-float_val(&od)?))),
         ),
         x if x == i32::from(bc::DNEG) => Some(
             ctx.types
-                .alloc_const(double_t, ConstValue::Double(-double_val(&od)?)),
+                .alloc_const(double_t, ConstValue::Double(canon_f64(-double_val(&od)?))),
         ),
         _ => None,
     }
@@ -486,26 +502,26 @@ pub(crate) fn fold2(
             };
             Some(ctx.types.alloc_const(int_t, ConstValue::Int(c)))
         }
-        x if x == i32::from(bc::FADD) => Some(
-            ctx.types
-                .alloc_const(float_t, ConstValue::Float(float_val(&l)? + float_val(&r)?)),
-        ),
-        x if x == i32::from(bc::FSUB) => Some(
-            ctx.types
-                .alloc_const(float_t, ConstValue::Float(float_val(&l)? - float_val(&r)?)),
-        ),
-        x if x == i32::from(bc::FMUL) => Some(
-            ctx.types
-                .alloc_const(float_t, ConstValue::Float(float_val(&l)? * float_val(&r)?)),
-        ),
-        x if x == i32::from(bc::FDIV) => Some(
-            ctx.types
-                .alloc_const(float_t, ConstValue::Float(float_val(&l)? / float_val(&r)?)),
-        ),
-        x if x == i32::from(bc::FMOD) => Some(
-            ctx.types
-                .alloc_const(float_t, ConstValue::Float(float_val(&l)? % float_val(&r)?)),
-        ),
+        x if x == i32::from(bc::FADD) => Some(ctx.types.alloc_const(
+            float_t,
+            ConstValue::Float(canon_f32(float_val(&l)? + float_val(&r)?)),
+        )),
+        x if x == i32::from(bc::FSUB) => Some(ctx.types.alloc_const(
+            float_t,
+            ConstValue::Float(canon_f32(float_val(&l)? - float_val(&r)?)),
+        )),
+        x if x == i32::from(bc::FMUL) => Some(ctx.types.alloc_const(
+            float_t,
+            ConstValue::Float(canon_f32(float_val(&l)? * float_val(&r)?)),
+        )),
+        x if x == i32::from(bc::FDIV) => Some(ctx.types.alloc_const(
+            float_t,
+            ConstValue::Float(canon_f32(float_val(&l)? / float_val(&r)?)),
+        )),
+        x if x == i32::from(bc::FMOD) => Some(ctx.types.alloc_const(
+            float_t,
+            ConstValue::Float(canon_f32(float_val(&l)? % float_val(&r)?)),
+        )),
         x if x == i32::from(bc::FCMPG) || x == i32::from(bc::FCMPL) => {
             let lv = float_val(&l)?;
             let rv = float_val(&r)?;
@@ -524,23 +540,23 @@ pub(crate) fn fold2(
         }
         x if x == i32::from(bc::DADD) => Some(ctx.types.alloc_const(
             double_t,
-            ConstValue::Double(double_val(&l)? + double_val(&r)?),
+            ConstValue::Double(canon_f64(double_val(&l)? + double_val(&r)?)),
         )),
         x if x == i32::from(bc::DSUB) => Some(ctx.types.alloc_const(
             double_t,
-            ConstValue::Double(double_val(&l)? - double_val(&r)?),
+            ConstValue::Double(canon_f64(double_val(&l)? - double_val(&r)?)),
         )),
         x if x == i32::from(bc::DMUL) => Some(ctx.types.alloc_const(
             double_t,
-            ConstValue::Double(double_val(&l)? * double_val(&r)?),
+            ConstValue::Double(canon_f64(double_val(&l)? * double_val(&r)?)),
         )),
         x if x == i32::from(bc::DDIV) => Some(ctx.types.alloc_const(
             double_t,
-            ConstValue::Double(double_val(&l)? / double_val(&r)?),
+            ConstValue::Double(canon_f64(double_val(&l)? / double_val(&r)?)),
         )),
         x if x == i32::from(bc::DMOD) => Some(ctx.types.alloc_const(
             double_t,
-            ConstValue::Double(double_val(&l)? % double_val(&r)?),
+            ConstValue::Double(canon_f64(double_val(&l)? % double_val(&r)?)),
         )),
         x if x == i32::from(bc::DCMPG) || x == i32::from(bc::DCMPL) => {
             let lv = double_val(&l)?;
@@ -633,14 +649,14 @@ pub(crate) fn coerce(ctx: &mut CompilerContext<'_>, etype: TypeId, ttype: TypeId
                 if let Some(v) = float_val(&cv) {
                     return ctx
                         .types
-                        .alloc_const(ctx.symtab.float_type, ConstValue::Float(v));
+                        .alloc_const(ctx.symtab.float_type, ConstValue::Float(canon_f32(v)));
                 }
             }
             TypeTag::Double => {
                 if let Some(v) = double_val(&cv) {
                     return ctx
                         .types
-                        .alloc_const(ctx.symtab.double_type, ConstValue::Double(v));
+                        .alloc_const(ctx.symtab.double_type, ConstValue::Double(canon_f64(v)));
                 }
             }
             _ => {}

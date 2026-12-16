@@ -32,6 +32,25 @@ use crate::jvm::class_file::{
 use crate::util::NameId;
 use crate::util::convert::{internalize, string_to_mutf8, utf16_to_mutf8};
 
+/// Canonical Java `Float.floatToIntBits`: collapse any NaN bit pattern (such as x86_64
+/// negative QNaN `0xffc0_0000` from `0.0f / 0.0f`) to JVM canonical NaN `0x7fc0_0000`.
+#[inline]
+pub(crate) fn float_to_java_bits(v: f32) -> u32 {
+    if v.is_nan() { 0x7fc0_0000 } else { v.to_bits() }
+}
+
+/// Canonical Java `Double.doubleToLongBits`: collapse any NaN bit pattern (such as x86_64
+/// negative QNaN `0xfff8_0000_0000_0000` from `0.0 / 0.0`) to JVM canonical NaN
+/// `0x7ff8_0000_0000_0000`.
+#[inline]
+pub(crate) fn double_to_java_bits(v: f64) -> u64 {
+    if v.is_nan() {
+        0x7ff8_0000_0000_0000
+    } else {
+        v.to_bits()
+    }
+}
+
 /// Maximum number of constant pool entries (`PoolWriter.MAX_ENTRIES`).
 pub(crate) const MAX_ENTRIES: usize = MAX_POOL;
 
@@ -536,7 +555,7 @@ impl PoolWriter {
             ),
             LoadableConstant::Float(v) => self.write_if_needed(
                 ctx,
-                PoolKey::Float(v.to_bits()),
+                PoolKey::Float(float_to_java_bits(*v)),
                 PendingPoolItem::Float(*v),
                 false,
             ),
@@ -545,7 +564,7 @@ impl PoolWriter {
             }
             LoadableConstant::Double(v) => self.write_if_needed(
                 ctx,
-                PoolKey::Double(v.to_bits()),
+                PoolKey::Double(double_to_java_bits(*v)),
                 PendingPoolItem::Double(*v),
                 true,
             ),
@@ -759,7 +778,8 @@ impl PoolWriter {
             }
             PendingPoolItem::Float(v) => {
                 self.poolbuf.push(CONSTANT_FLOAT);
-                self.poolbuf.extend_from_slice(&v.to_bits().to_be_bytes());
+                self.poolbuf
+                    .extend_from_slice(&float_to_java_bits(v).to_be_bytes());
             }
             PendingPoolItem::Long(v) => {
                 self.poolbuf.push(CONSTANT_LONG);
@@ -767,7 +787,8 @@ impl PoolWriter {
             }
             PendingPoolItem::Double(v) => {
                 self.poolbuf.push(CONSTANT_DOUBLE);
-                self.poolbuf.extend_from_slice(&v.to_bits().to_be_bytes());
+                self.poolbuf
+                    .extend_from_slice(&double_to_java_bits(v).to_be_bytes());
             }
             PendingPoolItem::String(bytes) => {
                 let utf_idx = self.put_utf8_bytes(ctx, bytes);
@@ -1010,9 +1031,9 @@ fn build_bsm_key(
 fn bsm_arg_key(ctx: &CompilerContext<'_>, arg: &LoadableConstant) -> BsmArgKey {
     match arg {
         LoadableConstant::Int(v) => BsmArgKey::Int(*v),
-        LoadableConstant::Float(v) => BsmArgKey::Float(v.to_bits()),
+        LoadableConstant::Float(v) => BsmArgKey::Float(float_to_java_bits(*v)),
         LoadableConstant::Long(v) => BsmArgKey::Long(*v),
-        LoadableConstant::Double(v) => BsmArgKey::Double(v.to_bits()),
+        LoadableConstant::Double(v) => BsmArgKey::Double(double_to_java_bits(*v)),
         LoadableConstant::String(s) => BsmArgKey::String(string_to_mutf8(s)),
         LoadableConstant::Utf16(u) => BsmArgKey::String(utf16_to_mutf8(u)),
         LoadableConstant::Class(ty) => {
