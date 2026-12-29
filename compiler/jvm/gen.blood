@@ -300,7 +300,7 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
             let width = emit_arguments(mut code, mut pool, mut names, trees, args)?
             emit_closure(mut code, mut pool, mut names, trees.closures[index.to_u64()], expr.ty, width)?
         }
-        .MethodReference(_, _) | .Lambda(_) | .Error | .Cast(_, _) | .Package(_) | .This | .Constructor(_, _) | .Ident(_) | .Select(_, _) | .Call(_, _, _, _) | .Type(_) => fail .Code
+        .ClassLiteral(_) | .MethodReference(_, _) | .Lambda(_) | .Error | .Cast(_, _) | .Package(_) | .This | .Constructor(_, _) | .Ident(_) | .Select(_, _) | .Call(_, _, _, _) | .Type(_) => fail .Code
     }
 }
 
@@ -505,8 +505,8 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
     // Lowering substitutes unqualified constants from enclosing scopes
     // before generating any method, retaining each declaring type.
     for owner in class.constant_owners { let _ = pool.put(names, .Class(owner))? }
-    let flags = decl.flags & (PUBLIC | FINAL | ABSTRACT | INTERFACE)
-    let info = ClassInfo { signature: class.signature, name: decl.binary, flags, source: decl.source, parent: class.parent }
+    let flags = decl.flags & (PUBLIC | FINAL | ABSTRACT | INTERFACE | ANNOTATION)
+    let info = ClassInfo { annotations: decl.annotations, signature: class.signature, name: decl.binary, flags, source: decl.source, parent: class.parent }
     if flags & INTERFACE == 0 { info.flags |= SUPER }
     if decl.flags & PROTECTED != 0 { info.flags |= PUBLIC }
     for interface in class.interfaces { info.interfaces.push(interface) }
@@ -521,7 +521,7 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
             type_signature(mut text, names, types, field.ty)
             .Some(names.intern(text))
         } else { .None }
-        info.fields.push(FieldInfo { signature, name: field.name, flags: field.flags, descriptor: field.descriptor, value: field.constant })
+        info.fields.push(FieldInfo { annotations: decl.fields[i].variable.annotations, signature, name: field.name, flags: field.flags, descriptor: field.descriptor, value: field.constant })
     }
     for capture in class.captures {
         let field = capture.field
@@ -537,6 +537,12 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
         }
         if method.result.base is .Class(name) { info.declared_types.push(name) }
         let item = MethodInfo { signature: method.signature, exceptions: method.exceptions.clone(), name: method.name, flags: method.flags, descriptor: method.descriptor }
+        let declaration = decl.methods[i]
+        item.annotations = declaration.annotations
+        item.default_value = declaration.default_value
+        if declaration.params.any({ p => p.annotations != 0 }) {
+            for param in declaration.params { item.parameter_annotations.push(param.annotations) }
+        }
         let ctor = names.text(method.name) == "<init>"
         let outer: Option<Name> = if ctor { enclosing_type(nests, decl.binary) } else { .None }
         let captures: [Capture] = class.captures[0..if ctor { class.captures.len() } else { 0 }]
@@ -557,7 +563,7 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
         }
         info.methods.push(move item)
     }
-    write_class(mut names, move pool, info, nests)?
+    write_class(mut names, move pool, info, nests, trees.annotations)?
 }
 
 // Leave conditions as branches until the context needs a boolean value.

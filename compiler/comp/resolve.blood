@@ -453,7 +453,7 @@ priv fn report_call_failure(mut log: Diagnostics, symbols: Symbols, pos: Positio
     kind: str, what: str, signature: str, formal: str, args: str, reason: str) {
     let owner = symbols.classes.values_view()[id.class]
     let site = class_text(symbols, owner.name)
-    let tag = if owner.flags & INTERFACE != 0 { "interface" } else { "class" }
+    let tag = if owner.flags & (INTERFACE | ANNOTATION) == INTERFACE { "interface" } else { "class" }
     if owner.type_params.start != owner.type_params.end { site.push("<${type_parameter_list(symbols, owner.type_params)}>") }
     log.error(pos, "cant.apply.symbol", "cannot apply $signature to $args", "$kind, $what, $formal, $args, kindname.$tag, $site, $reason")
 }

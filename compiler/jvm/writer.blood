@@ -28,6 +28,7 @@ namespace jolt_compiler
 
 @derive(Copy)
 priv struct FieldInfo {
+    priv annotations: u32 = 0
     priv signature: Option<Name> = .None
     priv flags: u16
     priv name: Name
@@ -36,6 +37,9 @@ priv struct FieldInfo {
 }
 
 priv struct MethodInfo {
+    priv default_value: Option<u32> = .None
+    priv parameter_annotations: Vec<u32> = []
+    priv annotations: u32 = 0
     priv signature: Option<Name> = .None
     priv exceptions: Vec<Name> = []
     priv parameter_flags: Vec<u16> = []
@@ -46,6 +50,7 @@ priv struct MethodInfo {
 }
 
 priv struct ClassInfo {
+    priv annotations: u32 = 0
     priv signature: Option<Name> = .None
     priv declared_types: Vec<Name> = []
     priv flags: u16
@@ -114,7 +119,7 @@ priv fn Writer.code(mut w: Writer, mut names: Names, code: Code) fails { Limit }
     w.finish(start)
 }
 
-priv fn Writer.members(mut w: Writer, mut names: Names, info: ClassInfo) fails { Limit } {
+priv fn Writer.members(mut w: Writer, mut names: Names, info: ClassInfo, annotations: Annotations) fails { Limit } {
     w.count(info.fields.len())?
     for field in info.fields {
         w.body.push_u16_be(field.flags)
@@ -122,13 +127,17 @@ priv fn Writer.members(mut w: Writer, mut names: Names, info: ClassInfo) fails {
         w.constant(names, .Utf8(field.descriptor))?
         let count: u16 = if field.value.is_some() { 1 } else { 0 }
         if field.signature.is_some() { count += 1 }
-        w.body.push_u16_be(count)
+        let count_at = w.body.len()
+        w.body.push_u16_be(0)
         if field.value is .Some(value) {
             let at = w.attribute(mut names, "ConstantValue")?
             w.constant(names, value)?
             w.finish(at)
         }
+        count += w.deprecated(mut names, annotations, field.annotations)?
         w.signature(mut names, field.signature)?
+        count += w.annotations(mut names, annotations, field.annotations)?
+        w.body.put_u16_be(count_at, count)
     }
     w.count(info.methods.len())?
     for method in info.methods {
@@ -139,7 +148,8 @@ priv fn Writer.members(mut w: Writer, mut names: Names, info: ClassInfo) fails {
         if method.signature.is_some() { count += 1 }
         if !method.exceptions.is_empty() { count += 1 }
         if !method.parameter_flags.is_empty() { count += 1 }
-        w.body.push_u16_be(count)
+        let count_at = w.body.len()
+        w.body.push_u16_be(0)
         if method.code is .Some(code) { w.code(mut names, code)? }
         if !method.exceptions.is_empty() {
             let at = w.attribute(mut names, "Exceptions")?
@@ -157,7 +167,17 @@ priv fn Writer.members(mut w: Writer, mut names: Names, info: ClassInfo) fails {
             }
             w.finish(at)
         }
+        if method.default_value is .Some(value) {
+            let at = w.attribute(mut names, "AnnotationDefault")?
+            w.element(mut names, annotations, value)?
+            w.finish(at)
+            count += 1
+        }
+        if method.flags & BRIDGE == 0 { count += w.deprecated(mut names, annotations, method.annotations)? }
         w.signature(mut names, method.signature)?
+        count += w.annotations(mut names, annotations, method.annotations)?
+        count += w.parameter_annotations(mut names, annotations, method.parameter_annotations)?
+        w.body.put_u16_be(count_at, count)
     }
 }
 
@@ -171,7 +191,7 @@ priv fn Writer.signature(mut w: Writer, mut names: Names, signature: Option<Name
 
 /// Instruction operands have already reserved their pool slots. Write
 /// the declarations next, then prepend the resulting constant pool.
-priv fn write_class(mut names: Names, move pool: Pool, info: ClassInfo, nests: Nests) -> Vec<u8> fails { Limit } {
+priv fn write_class(mut names: Names, move pool: Pool, info: ClassInfo, nests: Nests, annotations: Annotations) -> Vec<u8> fails { Limit } {
     let w = Writer { pool: move pool }
     w.body.push_u16_be(info.flags)
     w.constant(names, .Class(info.name))?
@@ -182,7 +202,7 @@ priv fn write_class(mut names: Names, move pool: Pool, info: ClassInfo, nests: N
     }
     w.count(info.interfaces.len())?
     for interface in info.interfaces { w.constant(names, .Class(interface))? }
-    w.members(mut names, info)?
+    w.members(mut names, info, annotations)?
     let count_at = w.body.len()
     w.body.push_u16_be(0)
     let count = 1u16
@@ -191,6 +211,8 @@ priv fn write_class(mut names: Names, move pool: Pool, info: ClassInfo, nests: N
     let at = w.attribute(mut names, "SourceFile")?
     w.constant(names, .Utf8(info.source))?
     w.finish(at)
+    count += w.deprecated(mut names, annotations, info.annotations)?
+    count += w.annotations(mut names, annotations, info.annotations)?
     let bootstrap = !w.pool.bootstraps.is_empty()
     if nests.inner.lookup(info.name) is .Some(inner) && inner.local {
         let at = w.attribute(mut names, "EnclosingMethod")?
@@ -357,8 +379,108 @@ priv fn Writer.inner_classes(mut w: Writer, mut names: Names, nests: Nests, info
         w.constant(names, .Class(entries.keys_view()[i]))?
         if inner.local { w.body.push_u16_be(0) } else { w.constant(names, .Class(inner.owner))? }
         w.constant(names, .Utf8(inner.simple))?
-        w.body.push_u16_be(inner.flags & (ACCESS | STATIC | FINAL | INTERFACE | ABSTRACT | SYNTHETIC))
+        w.body.push_u16_be(inner.flags & (ACCESS | STATIC | FINAL | INTERFACE | ABSTRACT | ANNOTATION | SYNTHETIC))
     }
     w.finish(at)
     true
+}
+
+priv fn Writer.deprecated(mut w: Writer, mut names: Names, store: Annotations, list: u32) -> u16 fails { Limit } {
+    if list == 0 { return 0 }
+    for id in store.lists[list.to_u64() - 1] {
+        if !store.entries[id.to_u64()].deprecated { continue }
+        let at = w.attribute(mut names, "Deprecated")?
+        w.finish(at)
+        return 1
+    }
+    0
+}
+
+priv fn retained(store: Annotations, list: u32, retention: Retention) -> bool {
+    if list == 0 { return false }
+    for id in store.lists[list.to_u64() - 1] {
+        if store.entries[id.to_u64()].retention == retention { return true }
+    }
+    false
+}
+
+priv fn Writer.annotations(mut w: Writer, mut names: Names, store: Annotations, list: u32) -> u16 fails { Limit } {
+    let count = 0u16
+    for retention in [Retention.Runtime, .Binary] {
+        if !retained(store, list, retention) { continue }
+        let label = if retention == .Runtime { "RuntimeVisibleAnnotations" } else { "RuntimeInvisibleAnnotations" }
+        let at = w.attribute(mut names, label)?
+        w.annotation_list(mut names, store, list, retention)?
+        w.finish(at)
+        count += 1
+    }
+    count
+}
+
+priv fn Writer.parameter_annotations(mut w: Writer, mut names: Names, store: Annotations, lists: [u32]) -> u16 fails { Limit } {
+    let count = 0u16
+    if lists.len() > 255 { fail .Members }
+    for retention in [Retention.Runtime, .Binary] {
+        if !lists.any({ list => retained(store, list, retention) }) { continue }
+        let label = if retention == .Runtime { "RuntimeVisibleParameterAnnotations" } else { "RuntimeInvisibleParameterAnnotations" }
+        let at = w.attribute(mut names, label)?
+        w.body.push_byte(lists.len().to_u8())
+        for list in lists { w.annotation_list(mut names, store, list, retention)? }
+        w.finish(at)
+        count += 1
+    }
+    count
+}
+
+priv fn Writer.annotation_list(mut w: Writer, mut names: Names, store: Annotations, list: u32, retention: Retention) fails { Limit } {
+    let at = w.body.len()
+    w.body.push_u16_be(0)
+    if list == 0 { return }
+    let count = 0u16
+    for id in store.lists[list.to_u64() - 1] {
+        let entry = store.entries[id.to_u64()]
+        if entry.retention != retention { continue }
+        if count == std.u16.MAX { fail .Members }
+        w.annotation(mut names, store, entry)?
+        count += 1
+    }
+    w.body.put_u16_be(at, count)
+}
+
+priv fn Writer.annotation(mut w: Writer, mut names: Names, store: Annotations, entry: Annotation) fails { Limit } {
+    let descriptor = field_descriptor(mut names, Type { base: .Class(entry.name) })
+    w.constant(names, .Utf8(descriptor))?
+    w.count(entry.pairs.len())?
+    for pair in entry.pairs {
+        w.constant(names, .Utf8(pair.name))?
+        w.element(mut names, store, pair.value)?
+    }
+}
+
+priv fn Writer.element(mut w: Writer, mut names: Names, store: Annotations, id: u32) fails { Limit } {
+    match store.values[id.to_u64()] {
+        .Expression(_) => fail .Code
+        .Literal(tag, value) => {
+            w.body.push_byte(tag)
+            w.constant(names, value)?
+        }
+        .Enum(descriptor, name) => {
+            w.body.push_byte('e')
+            w.constant(names, .Utf8(descriptor))?
+            w.constant(names, .Utf8(name))?
+        }
+        .Class(descriptor) => {
+            w.body.push_byte('c')
+            w.constant(names, .Utf8(descriptor))?
+        }
+        .Nested(index) => {
+            w.body.push_byte('@')
+            w.annotation(mut names, store, store.entries[index.to_u64()])?
+        }
+        .Array(_, items) => {
+            w.body.push_byte('[')
+            w.count(items.len())?
+            for child in items { w.element(mut names, store, child)? }
+        }
+    }
 }

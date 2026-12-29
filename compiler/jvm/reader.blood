@@ -118,6 +118,7 @@ priv fn read_binary(mut names: Names, mut types: Types, expected: Name, bytes: [
                         data.end()?
                         continue
                     }
+                    if kind == "AnnotationDefault" { entry.has_default = true }
                     if kind != "Exceptions" { continue }
                     for _ in 0..data.u2()?.to_u64() {
                         entry.exceptions.push(binary_name(mut names, file, data.u2()?)?)

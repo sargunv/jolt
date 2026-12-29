@@ -39,6 +39,7 @@ priv struct FieldSymbol {
 }
 
 priv struct MethodSymbol {
+    priv has_default: bool = false
     priv type_params: Parameters = Parameters {}
     priv signature: Option<Name> = .None
     priv lambda_captures: Option<u64> = .None
@@ -59,6 +60,8 @@ priv struct LambdaMethod {
 }
 
 priv struct ClassSymbol {
+    priv retention: Retention = .Binary
+    priv container: Option<Name> = .None
     priv type_params: Parameters = Parameters {}
     priv bases: Vec<Type> = []
     priv signature: Option<Name> = .None
@@ -126,6 +129,7 @@ priv struct Nests {
 }
 
 priv struct Symbols {
+    priv checked_annotations: Set<Name> = Set.new()
     priv types: Types = Types {}
     priv nests: Nests = Nests {}
     priv constants: Map<(Name, Name), Initializer> = Map.new()

@@ -27,6 +27,8 @@
 namespace jolt_compiler
 
 priv struct ClassDecl {
+    priv start: Position
+    priv annotations: u32 = 0
     priv type_params: Parameters = Parameters {}
     priv pos: Position
     priv simple: Name
@@ -57,6 +59,7 @@ priv enum Definition {
 
 @derive(Copy)
 priv struct Parameter {
+    priv annotations: u32 = 0
     priv pos: Position
     priv type_offset: u32
     priv name: Name
@@ -81,6 +84,8 @@ priv struct Thrown {
 }
 
 priv struct MethodDecl {
+    priv default_value: Option<u32> = .None
+    priv annotations: u32 = 0
     priv type_params: Parameters = Parameters {}
     priv varargs: bool = false
     priv exceptions: Vec<Thrown> = []
@@ -155,6 +160,7 @@ priv enum ArrayKind { Dimensions, Elements }
 
 @derive(Copy)
 priv enum ExprKind {
+    ClassLiteral(Type)
     MethodReference(ExprId, Name)
     Lambda(u32)
     Closure(u32, Arguments)
@@ -264,6 +270,7 @@ priv struct Closure {
 }
 
 priv struct Trees {
+    priv annotations: Annotations = Annotations {}
     priv witnesses: Map<ExprId, Vec<Type>> = Map.new()
     priv captured: Map<Position, Vec<(Position, bool)>> = Map.new()
     priv lambdas: Vec<Lambda> = []

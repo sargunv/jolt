@@ -146,7 +146,22 @@ priv fn read_signatures(mut names: Names, mut types: Types, file: classpath.Clas
     let remaining = budget
     for _ in 0..input.u2()?.to_u64() {
         let (attr, data) = input.attribute()?
-        if file.text(attr)? != "Signature" { continue }
+        let kind = file.text(attr)?
+        if kind == "RuntimeVisibleAnnotations" && symbol.flags & ANNOTATION != 0 {
+            for _ in 0..data.u2()?.to_u64() {
+                let entry = file.text(data.u2()?)?
+                for _ in 0..data.u2()?.to_u64() {
+                    let key = file.text(data.u2()?)?
+                    if entry == "Ljava/lang/annotation/Retention;" && key == "value" {
+                        if data.u1()? != 'e' { fail Malformed { at: 0 } }
+                        let _ = data.u2()?
+                        symbol.retention = retention_policy(file.text(data.u2()?)?)
+                    } else { skip_element(mut data, 0)? }
+                }
+            }
+            data.end()?
+        }
+        if kind != "Signature" { continue }
         let r = SignatureReader { text: file.text(data.u2()?)? }
         data.end()?
         r.formals(mut names, mut types)?
@@ -168,5 +183,22 @@ priv fn read_signatures(mut names: Names, mut types: Types, file: classpath.Clas
             if r.at != r.text.len() { fail Malformed { at: r.at } }
             symbol.fields[index].ty = ty
         }
+    }
+}
+
+priv fn skip_element(mut data: classpath.Input, depth: u64) fails { Malformed } {
+    if depth > 256 { fail Malformed { at: 0 } }
+    match data.u1()? {
+        'e' => data.skip(4)?
+        '@' => {
+            data.skip(2)?
+            for _ in 0..data.u2()?.to_u64() {
+                data.skip(2)?
+                skip_element(mut data, depth + 1)?
+            }
+        }
+        '[' => { for _ in 0..data.u2()?.to_u64() { skip_element(mut data, depth + 1)? } }
+        'B' | 'C' | 'D' | 'F' | 'I' | 'J' | 'S' | 'Z' | 's' | 'c' => data.skip(2)?
+        _ => fail Malformed { at: 0 }
     }
 }

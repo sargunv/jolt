@@ -77,6 +77,28 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     let write = usage == .Store
     let expr = expression(trees, id)
     match expr.kind {
+        .ClassLiteral(ty) => {
+            let target = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, ty, expr.pos)?
+            if target == ERROR { return ERROR }
+            if type_variable(symbols.types, target).is_some() {
+                log.error(expr.pos, "type.var.cant.be.deref", "cannot select from a type variable")
+                return ERROR
+            }
+            let class = symbols.names.intern("java/lang/Class")
+            let arg = if reference(target) { target }
+                else if target == VOID { Type { base: .Class(symbols.names.intern("java/lang/Void")) } }
+                else { wrapper(mut symbols.names, target) }
+            let form = intern_form(mut symbols.types, .Applied([arg]))
+            expr.ty = Type { base: .Class(class), form }
+            if target.rank != 0 { expr.kind = .Literal(.Class(field_descriptor(mut symbols.names, target))) }
+            else if target.base is .Class(owner) { expr.kind = .Literal(.Class(owner)) }
+            else {
+                let .Class(owner) = arg.base else { return ERROR }
+                let name = symbols.names.intern("TYPE")
+                let descriptor = field_descriptor(mut symbols.names, expr.ty)
+                expr.kind = .Field(.None, Member { owner, name, descriptor, flags: PUBLIC | STATIC | FINAL })
+            }
+        }
         .MethodReference(receiver, name) => {
             expr = attr_reference(mut symbols, mut path, mut trees, mut log, mut env, receiver, name, expr.pos, expected)?
         }
@@ -485,6 +507,7 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     if symbols.nests.inner.lookup(decl.binary) is .Some(inner) && inner.local {
         check_parameter_names(mut log, symbols, decl, decl.type_params)
     }
+    check_annotation_contracts(mut symbols, mut log, trees.annotations, decl)
     check_bodies(mut log, symbols, decl)
     let .Some(class_index) = symbols.classes.index_of_opt(decl.binary) else { return }
     let constructors: Vec<MethodId> = []

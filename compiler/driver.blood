@@ -96,6 +96,7 @@ pub fn compile(sources: [Source], mut path: classpath.ClassPath) -> Compilation 
         for decl in ctx.classes {
             member_enter(mut ctx.symbols, mut path, mut ctx.log, decl)?
         }
+        if !ctx.trees.annotations.entries.is_empty() || !ctx.trees.annotations.values.is_empty() { enter_annotations(mut ctx, mut path)? }
         // Parsing stores a nest in postorder. Attribute its members in
         // source order, then write the entire nest before the next root.
         let first = 0u64

@@ -176,7 +176,10 @@ priv fn infer_arguments(types: Types, params: Parameters, formal: Type, actual: 
             item.rank -= formal.rank
             values.values.insert(index, item)
         }
-        .Wildcard(_, bound) => infer_arguments(types, params, bound, actual, mut values)
+        .Wildcard(variance, bound) => {
+            let value = if actual.form != 0 && generic(types, actual) is .Wildcard(other, ty) && variance == other { ty } else { actual }
+            infer_arguments(types, params, bound, value, mut values)
+        }
         .Applied(args) => {
             if formal.base != actual.base || formal.rank != actual.rank { return }
             let .Some(items) = type_arguments(types, actual) else { return }

@@ -7,7 +7,7 @@ test "source compilation matches javac and passes JVM verification" {
         let sources: Vec<Source> = []
         let cmd = std.sys.command("javac")
         cmd.args = ["-proc:none", "-d", dir.path()]
-        for file in ["Example.java", "Main.java", "Operators.java", "Control.java", "Counter.java", "Initializers.java", "Blank.java", "Overloads.java", "Arrays.java", "Strings.java", "Parent.java", "Child.java", "Numeric.java", "Exposure.java", "Bindings.java", "Switches.java", "Stream.java", "Cleanup.java", "ProtectedYield.java", "Constants.java", "Resources.java", "Qualified.java", "Locals.java", "Closures.java", "Updates.java", "Refs.java", "Boxing.java", "Varargs.java", "Generics.java", "Uses.java"] {
+        for file in ["Example.java", "Main.java", "Operators.java", "Control.java", "Counter.java", "Initializers.java", "Blank.java", "Overloads.java", "Arrays.java", "Strings.java", "Parent.java", "Child.java", "Numeric.java", "Exposure.java", "Bindings.java", "Switches.java", "Stream.java", "Cleanup.java", "ProtectedYield.java", "Constants.java", "Resources.java", "Qualified.java", "Locals.java", "Closures.java", "Updates.java", "Refs.java", "Boxing.java", "Varargs.java", "Generics.java", "Uses.java", "Labels.java"] {
             let path = "tests/compiler/$file"
             cmd.args.push(path.clone())
             sources.push(Source { path, text: std.sys.Fs.read_text(path)? })
@@ -17,7 +17,7 @@ test "source compilation matches javac and passes JVM verification" {
         defer classpath.ClassPath.close(move path)
         let result = compile(sources, mut path)?
         assert result.diagnostics.errors == 0
-        assert result.files.len() == 47
+        assert result.files.len() == 53
         for file in result.files {
             let expected = std.sys.Fs.read(dir.join("${file.name}.class")?)?
             assert file.bytes == expected
@@ -32,7 +32,7 @@ test "invalid programs match javac diagnostics in order and location" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
-        for fixture in ["Assignment", "Inference", "Exceptions", "InitializerFailure", "Capture", "Ambiguous", "Erasure", "Wildcards", "Deferred"] {
+        for fixture in ["Assignment", "Inference", "Exceptions", "InitializerFailure", "Capture", "Ambiguous", "Erasure", "Wildcards", "Deferred", "Annotations"] {
             let file = "tests/compiler/errors/$fixture.java"
             let sources = [Source { path: file.clone(), text: std.sys.Fs.read_text(file)? }]
             let cmd = std.sys.command("javac")

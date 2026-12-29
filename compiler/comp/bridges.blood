@@ -112,7 +112,7 @@ priv fn add_bridges(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
                 method.flags & (PUBLIC | ABSTRACT | FINAL) == PUBLIC
             if !expose && (target.result == method.result || !reference(target.result) || !reference(method.result)) { continue }
             if !emitted.insert((method.name, method.descriptor)) { continue }
-            let body = bridge_body(mut trees, decl.pos, owner.name, owner.parent, owner.flags & INTERFACE != 0, target, id.class != order[0])
+            let body = bridge_body(mut trees, decl.start, owner.name, owner.parent, owner.flags & INTERFACE != 0, target, id.class != order[0])
             let flags = (target.flags & ACCESS) | SYNTHETIC | BRIDGE
             decl.methods.push(MethodDecl { name: method.name, flags, result: method.result, pos: decl.pos, body: .Some(body) })
             extra.push(MethodSymbol {

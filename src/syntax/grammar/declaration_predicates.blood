@@ -62,6 +62,7 @@ priv fn starts_annotation_element(p: Parser) -> bool {
     }
 
     let _ = lookahead.skip_type()
+    if p.mode == .Compiler && lookahead.at_name_segment() && lookahead.nth(3) == .LBrace { return false }
     (lookahead.at(.LParen) && lookahead.nth(1) == .RParen)
         || (lookahead.at_name_segment()
             && lookahead.nth(1) == .LParen

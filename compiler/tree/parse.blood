@@ -79,6 +79,7 @@ priv fn Parser.modifiers(p: Parser, mut log: Diagnostics, item: jolt.Element) ->
     for i in start..end {
         let token = p.tree.slots[i].child
         if p.tree.kind(item) == .LambdaParameter && p.tree.kind(token) == .Identifier { continue }
+        if p.tree.kind(token) == .Annotation { continue }
         let flag = modifier(p.tree.kind(token))
         if flag == 0 {
             p.unsupported(mut log, token)
@@ -153,11 +154,21 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
         let spelling = "${ctx.symbols.names.text(owner)}\u{24}$number${ctx.symbols.names.text(simple)}"
         ctx.symbols.names.intern(spelling)
     } else { qualified(mut ctx.symbols.names, package, simple) }
-    let interface = t.kind(item) == .InterfaceDeclaration
+    let annotation = t.kind(item) == .AnnotationInterfaceDeclaration
+    let interface = annotation || t.kind(item) == .InterfaceDeclaration
     let keyword: jolt.Field = if interface { .InterfaceKeyword } else { .ClassKeyword }
     let pos = parser.position(t.child(item, keyword))
     let flags = parser.modifiers(mut ctx.log, item)
+    let annotations = parser.annotations(mut ctx, item)
     if interface { flags |= INTERFACE | ABSTRACT }
+    if annotation {
+        flags |= ANNOTATION
+        if local { ctx.log.error(pos, "annotation.decl.not.allowed.here", "annotation declaration not allowed here") }
+        if outer is .Some(owner) && ctx.symbols.nests.inner.lookup(owner) is .Some(inner) && inner.flags & STATIC == 0 {
+            if inner.local { ctx.log.error(pos, "annotation.decl.not.allowed.here", "annotation declaration not allowed here") }
+            else if flags & STATIC != 0 { ctx.log.error(pos, "mod.not.allowed.here", "modifier static not allowed here", "static") }
+        }
+    }
     if outer is .Some(owner) {
         if in_interface { flags |= PUBLIC | STATIC }
         if interface { flags |= STATIC }
@@ -172,7 +183,11 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
     if flags & STATIC != 0 { ctx.static_boundary = scope }
     let type_params = parser.type_parameters(mut ctx, item)
     let p = Parser { tree: t, file: parser.file, enclosing: .Some((binary, package, source)) }
-    let decl = ClassDecl { pos, simple, binary, package, flags, source, type_params }
+    let decl = ClassDecl { start: parser.position(item), pos, simple, binary, package, flags, source, type_params, annotations }
+    if annotation {
+        let base = ctx.symbols.names.intern("java/lang/annotation/Annotation")
+        decl.bases.push(Supertype { pos, ty: Type { base: .Class(base) }, interface: true })
+    }
     for field in [jolt.Field.Extends, .Implements] {
         let (a, b) = t.bounds(t.child(t.child(item, field), .Types))
         for i in a..b {
@@ -194,7 +209,7 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
     for i in start..end {
         let member = t.slots[i].child
         match t.kind(member) {
-            .ClassDeclaration | .InterfaceDeclaration => {
+            .ClassDeclaration | .InterfaceDeclaration | .AnnotationInterfaceDeclaration => {
                 p.class_decl(mut ctx, member, package, source, .Some(binary), interface)
                 decl.definitions.push(.Member(ctx.classes.len() - 1))
             }
@@ -205,7 +220,7 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
                 decl.definitions.push(.Method(decl.methods.len()))
                 decl.methods.push(p.method(mut ctx, member))
             }
-            .MethodDeclaration => {
+            .MethodDeclaration | .AnnotationElementDeclaration => {
                 decl.definitions.push(.Method(decl.methods.len()))
                 decl.methods.push(p.method(mut ctx, member))
             }
@@ -265,7 +280,7 @@ priv fn parse_unit(mut ctx: Context, file: u32, source: Source) {
                 let is_static = tree.child(item, .StaticKeyword) != .Empty
                 ctx.symbols.imports[file.to_u64()].clauses.push(Import { pos: p.position(node), owner, member, is_static })
             }
-            .ClassDeclaration | .InterfaceDeclaration => p.class_decl(mut ctx, item, package, name)
+            .ClassDeclaration | .InterfaceDeclaration | .AnnotationInterfaceDeclaration => p.class_decl(mut ctx, item, package, name)
             .EmptyDeclaration => {}
             _ => p.unsupported(mut ctx.log, item)
         }
@@ -321,20 +336,7 @@ priv fn Parser.ty(p: Parser, mut ctx: Context, item: jolt.Element) -> Type {
                 if !text.is_empty() { text.push("/") }
                 text.push(ctx.symbols.names.text(name))
             }
-            let name = ctx.symbols.names.intern(text)
-            if form == 0 {
-                for i in 0..ctx.variables.len() {
-                    let index = ctx.variables[ctx.variables.len() - 1 - i]
-                    if ctx.symbols.types.variables[index.to_u64()].name == name {
-                        if ctx.variables.len() - 1 - i < ctx.static_boundary {
-                            ctx.log.error(p.position(item), "non-static.cant.be.ref",
-                                "non-static type variable $text referenced from a static context", "kindname.type.variable, $text")
-                        }
-                        return variable_type(mut ctx.symbols.types, index)
-                    }
-                }
-            }
-            return Type { base: .Class(name), form }
+            return p.named_type(mut ctx, item, text, form)
         }
         .ArrayType => {
             let element = p.ty(mut ctx, t.child(item, .ElementType))
@@ -358,6 +360,26 @@ priv fn Parser.expr(p: Parser, mut ctx: Context, item: jolt.Element, negated: bo
 priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, negated: bool, pos: Position) -> ExprId {
     let t = p.tree
     let kind: ExprKind = match t.kind(item) {
+        .ClassLiteralExpression => {
+            let target = t.child(item, .Target)
+            let ty = if t.kind(target) is .PrimitiveType | .VoidType { p.ty(mut ctx, target) }
+                else {
+                    let current = target
+                    let parts: Vec<Name> = []
+                    while t.kind(current) == .FieldAccessExpression {
+                        parts.push(p.identifier(t.child(current, .Name), mut ctx.symbols.names))
+                        current = t.child(current, .Receiver)
+                    }
+                    let first = p.identifier(t.child(current, .Identifier), mut ctx.symbols.names)
+                    let text = ctx.symbols.names.text(first).to_owned()
+                    while (try parts.pop()).ok() is .Some(part) {
+                        text.push("/")
+                        text.push(ctx.symbols.names.text(part))
+                    }
+                    p.named_type(mut ctx, target, text, 0)
+                }
+            .ClassLiteral(p.dimensions(mut ctx.log, ty, item))
+        }
         .MethodReferenceExpression => {
             let qualifier = t.child(item, .Receiver)
             let receiver = if t.kind(qualifier) == .ClassType {
@@ -543,7 +565,7 @@ priv fn Parser.statement(p: Parser, mut ctx: Context, mut items: Vec<Statement>,
         .LocalClassOrInterfaceDeclaration => {
             let .Some((owner, package, source)) = p.enclosing else { p.unsupported(mut ctx.log, node); return }
             let item = t.child(node, .Declaration)
-            if !(t.kind(item) is .ClassDeclaration | .InterfaceDeclaration) { p.unsupported(mut ctx.log, item); return }
+            if !(t.kind(item) is .ClassDeclaration | .InterfaceDeclaration | .AnnotationInterfaceDeclaration) { p.unsupported(mut ctx.log, item); return }
             p.class_decl(mut ctx, item, package, source, .Some(owner), false, true)
             .LocalClass(ctx.classes.len() - 1)
         }
@@ -615,10 +637,13 @@ priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> Method
     let boundary = ctx.static_boundary
     if flags & STATIC != 0 { ctx.static_boundary = scope }
     let type_params = p.type_parameters(mut ctx, item)
+    let element = t.kind(item) == .AnnotationElementDeclaration
+    let result_node = t.child(item, if element { .Type } else { .ReturnType })
     let method = MethodDecl {
+        annotations: p.annotations(mut ctx, item)
         type_params
         pos: p.position(token)
-        result_offset: p.position(t.child(item, .ReturnType)).offset
+        result_offset: p.position(result_node).offset
         name
         flags
         result: VOID
@@ -640,6 +665,7 @@ priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> Method
             method.varargs = true
         }
         method.params.push(Parameter {
+            annotations: p.annotations(mut ctx, param)
             type_offset: p.position(t.child(param, .Type)).offset
             pos: p.position(id)
             name: p.identifier(id, mut ctx.symbols.names)
@@ -648,8 +674,11 @@ priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> Method
         })
     }
     if !constructor {
-        let result = p.ty(mut ctx, t.child(item, .ReturnType))
+        let result = p.ty(mut ctx, result_node)
         method.result = p.dimensions(mut ctx.log, result, item)
+    }
+    if element && t.child(item, .Default) != .Empty {
+        method.default_value = .Some(p.annotation_value(mut ctx, t.child(t.child(item, .Default), .Value)))
     }
     let body = t.child(item, .Body)
     if constructor { method.body = .Some(p.constructor_body(mut ctx, body, method.pos)) }
@@ -671,6 +700,7 @@ priv fn Parser.variables(p: Parser, mut ctx: Context, item: jolt.Element, mut va
     let flags = p.modifiers(mut ctx.log, item)
     let boundary = ctx.static_boundary
     if implicit_static || flags & STATIC != 0 { ctx.static_boundary = ctx.variables.len() }
+    let annotations = p.annotations(mut ctx, item)
     let type_node = t.child(item, .Type)
     let inferred = t.kind(type_node) == .Identifier
     let ty = if inferred { ERROR } else { p.ty(mut ctx, type_node) }
@@ -683,6 +713,7 @@ priv fn Parser.variables(p: Parser, mut ctx: Context, item: jolt.Element, mut va
         if t.kind(var) != .VariableDeclarator { continue }
         let token = t.child(var, .Name)
         let variable = Parameter {
+            annotations
             inferred
             type_offset: p.position(t.child(item, .Type)).offset
             pos: p.position(token)
@@ -939,4 +970,73 @@ priv fn Parser.witnesses(p: Parser, mut ctx: Context, id: ExprId, list: jolt.Ele
     if list == .Empty { return }
     let args = p.type_arguments(mut ctx, list)
     ctx.trees.witnesses.insert(id, move args)
+}
+
+priv fn Parser.annotations(p: Parser, mut ctx: Context, item: jolt.Element) -> u32 {
+    let t = p.tree
+    let (a, b) = t.bounds(t.child(item, .Modifiers))
+    let ids: Vec<u32> = []
+    for i in a..b {
+        let node = t.slots[i].child
+        if t.kind(node) == .Annotation { ids.push(p.annotation(mut ctx, node)) }
+    }
+    if ids.is_empty() { return 0 }
+    ctx.trees.annotations.lists.push(move ids)
+    ctx.trees.annotations.lists.len().to_u32()
+}
+
+priv fn Parser.annotation(p: Parser, mut ctx: Context, item: jolt.Element) -> u32 {
+    let t = p.tree
+    let name = p.qualified_name(t.child(item, .Name), mut ctx.symbols.names)
+    let entry = Annotation { pos: p.position(item), name }
+    let (a, b) = t.bounds(t.child(t.child(item, .Arguments), .Elements))
+    for i in a..b {
+        let pair = t.slots[i].child
+        if t.kind(pair) == .Comma { continue }
+        let named = t.kind(pair) == .AnnotationElementValuePair
+        let key = if named { p.identifier(t.child(pair, .Name), mut ctx.symbols.names) } else { ctx.symbols.names.intern("value") }
+        let value = p.annotation_value(mut ctx, if named { t.child(pair, .Value) } else { pair })
+        entry.pairs.push(AnnotationPair { pos: p.position(pair), name: key, value })
+    }
+    let id = ctx.trees.annotations.entries.len().to_u32()
+    ctx.trees.annotations.entries.push(move entry)
+    id
+}
+
+priv fn Parser.annotation_value(p: Parser, mut ctx: Context, element: jolt.Element) -> u32 {
+    let t = p.tree
+    let item = t.child(element, .Value)
+    let value: ElementValue = match t.kind(item) {
+        .Annotation => .Nested(p.annotation(mut ctx, item))
+        .AnnotationArrayInitializer => {
+            let items: Vec<u32> = []
+            let (a, b) = t.bounds(t.child(item, .Values))
+            for i in a..b {
+                let child = t.slots[i].child
+                if t.kind(child) == .AnnotationElementValue { items.push(p.annotation_value(mut ctx, child)) }
+            }
+            .Array(p.position(item), move items)
+        }
+        _ => .Expression(p.expr(mut ctx, item))
+    }
+    let id = ctx.trees.annotations.values.len().to_u32()
+    ctx.trees.annotations.values.push(move value)
+    id
+}
+
+priv fn Parser.named_type(p: Parser, mut ctx: Context, item: jolt.Element, text: str, form: u32) -> Type {
+    let name = ctx.symbols.names.intern(text)
+    if form == 0 {
+        for i in 0..ctx.variables.len() {
+            let index = ctx.variables[ctx.variables.len() - 1 - i]
+            if ctx.symbols.types.variables[index.to_u64()].name == name {
+                if ctx.variables.len() - 1 - i < ctx.static_boundary {
+                    ctx.log.error(p.position(item), "non-static.cant.be.ref",
+                        "non-static type variable $text referenced from a static context", "kindname.type.variable, $text")
+                }
+                return variable_type(mut ctx.symbols.types, index)
+            }
+        }
+    }
+    return Type { base: .Class(name), form }
 }
