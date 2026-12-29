@@ -67,7 +67,7 @@ pub struct Docs {
     priv literals: Vec<str> = []
 }
 
-pub fn Docs.new(source: str, tokens: u64) -> Docs from { source } {
+pub fn Docs.new(source: view str, tokens: u64) -> Docs from { source } {
     let d = Docs {
         source
         nodes: Vec.with_capacity(7 + 3 * tokens)

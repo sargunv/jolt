@@ -1,0 +1,85 @@
+namespace jolt
+
+pub fn Formatter.switch_group(mut f: Formatter, n: u32) -> Doc {
+    let parts: Vec<Doc> = []
+    let count = 0u64
+    let (start, end) = f.t.bounds(f.t.field(n, .Labels))
+    for i in start..end {
+        let element = f.t.slots[i].child
+        if element is .Node(_) {
+            if count > 0 { parts.push(HARD_LINE) }
+            count += 1
+        }
+        parts.push(f.fmt(element))
+    }
+    let labels = f.d.concat(parts)
+    let statements = body_items(f.t, n, f.t.field(n, .Statements))
+    let parent = f.t.node(n).parent
+    let last = parent == NO_PARENT || f.t.next_sibling(parent, .Node(n)) == .Empty
+    let kept = statements.len()
+    while kept > 0 && statements[kept - 1].elide { kept -= 1 }
+    // Removing every statement before a following label would merge the
+    // groups. Keep the first empty statement to preserve the boundary.
+    if !last && kept == 0 && !statements.is_empty() {
+        statements[0].elide = false
+        kept = 1
+    }
+    let removed = f.item_list(statements.view_of()[kept..statements.len()], { _, _ => HARD_LINE })
+    if count == 1 && kept == 1 {
+        let id = statements[0].node
+        if f.t.kind(f.t.field(id, .Item)) == .Block && !comments_break(f.comments, .Node(id), .Leading) &&
+            !f.ignored(id) {
+            return f.d.concat([labels, SPACE, f.node(id), removed])
+        }
+    }
+    let content = f.item_list(statements.view_of()[0..kept], statement_separator)
+    if content == NIL { return f.d.concat([labels, removed]) }
+    f.d.concat([labels, f.d.indent(f.d.concat([HARD_LINE, content])), removed])
+}
+
+pub fn Formatter.switch_rule(mut f: Formatter, n: u32) -> Doc {
+    let label = f.field(n, .Label)
+    let body = f.t.field(n, .Body)
+    let value = f.fmt(body)
+    let semi = f.field(n, .Semicolon)
+    let arrow = f.t.field(n, .Arrow)
+    let tail = if is_expression(f.t.kind(body)) {
+        f.operator_value(arrow, body, f.d.concat([value, semi]))
+    } else {
+        f.after_token(arrow, body, value, semi)
+    }
+    f.d.concat([label, SPACE, tail])
+}
+
+pub fn Formatter.switch_label(mut f: Formatter, n: u32) -> Doc {
+    let keyword = f.field(n, .Keyword)
+    let (start, end) = f.t.bounds(f.t.field(n, .Items))
+    let parts: Vec<Doc> = []
+    let several = false
+    for i in start..end {
+        let item = f.t.slots[i].child
+        parts.push(f.fmt(item))
+        if f.t.kind(item) == .Comma {
+            parts.push(LINE)
+            several = true
+        }
+    }
+    let items = f.d.concat(parts)
+    let body = if several {
+        f.d.group(f.d.indent(f.d.concat([LINE, items])))
+    } else { f.spaced(items) }
+    f.d.concat([keyword, body, f.spaced_node(f.t.field(n, .Guard))])
+}
+
+pub fn Formatter.guard(mut f: Formatter, n: u32) -> Doc {
+    let keyword = f.field(n, .WhenKeyword)
+    let condition = f.t.field(n, .Condition)
+    let doc = f.fmt(condition)
+    let open = f.t.field(n, .OpenParen)
+    let close = f.t.field(n, .CloseParen)
+    let removable = open != .Empty && close != .Empty && !f.t.node(n).recovery &&
+        !f.comments.has(open) && !f.comments.has(close) && !has_side(f.comments, .Node(n), .Dangling) &&
+        !(condition is .Node(id) && f.has_comments_within(id))
+    let body = if removable || (open == .Empty && close == .Empty) { doc } else { f.parens(n, doc) }
+    f.d.concat([keyword, SPACE, body])
+}

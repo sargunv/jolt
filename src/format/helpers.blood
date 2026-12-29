@@ -1,0 +1,85 @@
+namespace jolt
+
+pub fn Formatter.spaced(mut f: Formatter, doc: Doc) -> Doc {
+    if doc == NIL { NIL } else { f.d.concat([SPACE, doc]) }
+}
+
+pub fn Formatter.spaced_node(mut f: Formatter, node: Element) -> Doc {
+    if node == .Empty { return NIL }
+    let doc = f.fmt(node)
+    if comments_break(f.comments, node, .Leading) { return f.spaced(f.d.indent(doc)) }
+    f.spaced(doc)
+}
+
+/// A keyword's trailing comment forces its value to start one level
+/// deeper. A line comment leading the value supplies its own break.
+pub fn Formatter.after_token(mut f: Formatter, token: Element, value: Element, doc: Doc, tail: Doc) -> Doc {
+    let head = f.fmt(token)
+    if value == .Empty { return f.d.concat([head, tail]) }
+    let rest = if comments_break(f.comments, token, .Trailing) {
+        f.d.group(f.d.indent(f.d.concat([LINE, doc, tail])))
+    } else if comments_break(f.comments, value, .Leading) {
+        f.d.concat([SPACE, f.d.indent(f.d.concat([doc, tail]))])
+    } else { f.d.concat([SPACE, doc, tail]) }
+    f.d.concat([head, rest])
+}
+
+pub fn Formatter.value_after(mut f: Formatter, op: Element, value: Element, doc: Doc) -> Doc {
+    let chain = f.t.kind(value) is .BinaryExpression | .InstanceofExpression | .ConditionalExpression
+    if chain || comments_break(f.comments, op, .Trailing) {
+        f.d.group(f.d.indent(f.d.concat([LINE, doc])))
+    } else {
+        f.d.hang(LINE, doc)
+    }
+}
+
+pub fn Formatter.operator_value(mut f: Formatter, op: Element, value: Element, doc: Doc) -> Doc {
+    let rest = f.value_after(op, value, doc)
+    f.d.concat([f.fmt(op), rest])
+}
+
+pub fn Formatter.assignment(mut f: Formatter, left: Doc, op: Element, value: Element, right: Doc) -> Doc {
+    f.d.concat([left, SPACE, f.operator_value(op, value, right)])
+}
+
+priv fn stray_semicolon(t: Tree, node: u32) -> bool {
+    match t.node(node).kind {
+        .EmptyDeclaration | .EmptyStatement => true
+        .BlockStatement => t.kind(t.field(node, .Item)) == .EmptyStatement
+        _ => false
+    }
+}
+
+priv fn body_items(t: Tree, owner: u32, list: Element) -> Vec<ListItem> {
+    let normalize = !t.node(owner).recovery
+    let (start, end) = t.bounds(list)
+    let items = Vec.with_capacity<ListItem>(end - start)
+    for i in start..end {
+        if t.slots[i].child is .Node(node) {
+            items.push(ListItem { node, elide: normalize && stray_semicolon(t, node) })
+        }
+    }
+    move items
+}
+
+priv fn member_separator(t: Tree, sep: Separator) -> Doc {
+    let fields = t.node(sep.prev).kind == .FieldDeclaration && t.node(sep.next).kind == .FieldDeclaration
+    line_break(sep.blank || !(fields || stray_semicolon(t, sep.prev)))
+}
+
+priv fn statement_separator(_t: Tree, sep: Separator) -> Doc { line_break(sep.blank) }
+
+pub fn Formatter.braced_body(mut f: Formatter, owner: u32, items: [ListItem], separator: (Tree, Separator) -> Doc) -> Doc {
+    let open = f.field(owner, .OpenBrace)
+    let body = f.item_list(items, separator)
+    let close = f.field(owner, .CloseBrace)
+    f.braced(.Some(owner), open, body, close)
+}
+
+pub fn Formatter.braced(mut f: Formatter, owner: Option<u32>, open: Doc, body: Doc, close: Doc) -> Doc {
+    let content = if owner is .Some(id) { f.with_dangling(id, body) } else { body }
+    if content == NIL { return f.d.concat([open, close]) }
+    let inner = f.d.indent(f.d.concat([HARD_LINE, content]))
+    if close == NIL { return f.d.concat([open, inner]) }
+    f.d.concat([open, inner, HARD_LINE, close])
+}

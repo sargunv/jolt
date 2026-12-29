@@ -1,0 +1,138 @@
+namespace jolt
+
+@derive(Copy)
+priv enum Marker { Off, On }
+
+priv fn marker(text: str) -> Option<Marker> {
+    let body: view str = if text.starts_with("//") {
+        text[2..text.len()]
+    } else if text.len() >= 4 && text.starts_with("/*") && text.ends_with("*/") {
+        text[2..text.len() - 2]
+    } else { return .None }
+    match trimmed(body) {
+        "@formatter:off" => .Some(.Off)
+        "@formatter:on" => .Some(.On)
+        _ => .None
+    }
+}
+
+/// Pairs only apply within one item-list owner. An unmatched off marker
+/// stops before the closing delimiter of that owner.
+priv fn ignore_regions(t: Tree, comments: Comments) -> Vec<Span> {
+    let spans: Vec<Span> = []
+    let open: Option<(u64, u32)> = .None
+    for c in comments.list {
+        match (marker(c.span.text(t.source)), open) {
+            (.Some(.Off), .None) => {
+                if ignore_scope(t, enclosing(t, c.next)) is .Some(id) {
+                    open = .Some((c.span.end, id))
+                }
+            }
+            (.Some(.On), .Some((start, owner))) => {
+                if ignore_scope(t, enclosing(t, c.next)) == .Some(owner) {
+                    spans.push(Span { start, end: c.span.start })
+                }
+                open = .None
+            }
+            _ => ()
+        }
+    }
+    if open is .Some((start, owner)) {
+        let end = t.span(owner).end
+        if t.last(.Node(owner)) is .Some(last) {
+            let span = t.token(last).span
+            if span.start == span.end || is_closer(t, last) { end = span.start }
+        }
+        if start < end { spans.push(Span { start, end }) }
+    }
+    move spans
+}
+
+priv fn lines_outside(text: str, prefix: str) -> bool {
+    let cursor = 0u64
+    let _ = next_line(text, mut cursor)
+    while cursor <= text.len() {
+        let line = next_line(text, mut cursor).text(text)
+        if !line.starts_with(prefix) && !trim_left(line).is_empty() { return true }
+    }
+    false
+}
+
+pub fn Formatter.verbatim_with_comments(mut f: Formatter, id: u32) -> Doc {
+    let body = f.verbatim(id)
+    if !f.comments.has(.Node(id)) { return body }
+    let before = f.leading_comments(id)
+    let after = f.trailing_comments(id)
+    f.d.concat([before, body, after])
+}
+
+/// Preserve an ignored item or malformed subtree. Its first piece records
+/// the output indentation. Raw text blocks and comments whose continuation
+/// lines cross the source margin each need their own indentation policy.
+priv fn Formatter.verbatim(mut f: Formatter, id: u32) -> Doc {
+    let n = f.t.node(id)
+    let span = f.t.span(id)
+    if n.first == n.after || span.start == span.end { return NIL }
+    f.settle(.Some(n.first))
+    f.last_token = .Some(n.after - 1)
+
+    let prefix = line_indentation(f.t.source, span.start)
+    let apart: Vec<(Span, Reindent)> = []
+    for i in n.first..n.after {
+        let token = f.t.token(i).span
+        if has_line_break(token.text(f.t.source)) { apart.push((token, .None)) }
+    }
+    let (start, end) = within(f.comments, span)
+    for i in start..end {
+        f.emitted[i] += 1
+        let _ = f.by_verbatim.set(i)
+        let c = f.comments.list[i]
+        if !c.raw && lines_outside(c.span.text(f.t.source), prefix.text(f.t.source)) {
+            apart.push((c.span, .Comment(line_indentation(f.t.source, c.span.start))))
+        }
+    }
+    apart.sort_by_key { part => part.0.start }
+    let before: Vec<u64> = []
+    let after: Vec<u64> = []
+    // Attachments below this node can lie just outside its byte range
+    // after separator movement or brace promotion.
+    if !f.comments.list.is_empty() {
+        let pending: Vec<u32> = [id]
+        while (try pending.pop()).ok() is .Some(node) {
+            for slot in f.t.children(node) {
+                if slot.child is .Node(child) { pending.push(child) }
+                if !f.comments.has(slot.child) { continue }
+                for side in [Side.Leading, Side.Dangling, Side.Trailing] {
+                    let (a, b) = positions(f.comments, slot.child, side)
+                    for j in a..b {
+                        let i = f.comments.attachments[j].index
+                        if f.by_verbatim.get(i) { continue }
+                        if f.comments.list[i].span.start < span.start { before.push(i) }
+                        else { after.push(i) }
+                    }
+                }
+            }
+        }
+    }
+    before.sort()
+    after.sort()
+    let parts: Vec<Doc> = []
+    for i in before { parts.push(f.attached_comment(i)) }
+    let cursor = span.start
+    let flags = VERBATIM_START
+    for part in apart {
+        let (piece, indent) = part
+        if cursor < piece.start {
+            let gap = Span { start: cursor, end: piece.start }
+            parts.push(f.d.text_with(gap, .Strip(prefix), flags))
+            flags = 0
+        }
+        parts.push(f.d.text_with(piece, indent, flags))
+        flags = 0
+        cursor = piece.end
+    }
+    let tail = Span { start: cursor, end: span.end }
+    parts.push(f.d.text_with(tail, .Strip(prefix), flags))
+    for i in after { parts.push(f.attached_comment(i)) }
+    f.d.concat(parts)
+}

@@ -1,0 +1,191 @@
+namespace jolt
+
+priv fn line_indentation(source: str, offset: u64) -> Span {
+    let start = offset
+    while start > 0 && !newline(source.byte(start - 1)) { start -= 1 }
+    let end = source.skip_bytes(start, { b => b is ' ' | '\t' })
+    Span { start, end }
+}
+
+pub fn Formatter.comments_on(mut f: Formatter, element: Element, side: Side) -> Doc {
+    let (start, end) = positions(f.comments, element, side)
+    if start == end { return NIL }
+    if start + 1 == end { return f.attached_comment(f.comments.attachments[start].index) }
+    let parts = Vec.with_capacity<Doc>(end - start)
+    for pos in start..end {
+        parts.push(f.attached_comment(f.comments.attachments[pos].index))
+    }
+    f.d.concat(parts)
+}
+
+pub fn Formatter.attached_comment(mut f: Formatter, i: u64) -> Doc {
+    if f.by_verbatim.get(i) { return NIL }
+    let c = f.comments.list[i]
+    let end = match c.run {
+        .Head(last) => last
+        .Member => {
+            f.emitted[i] += 1
+            return NIL
+        }
+        .None => i
+    }
+    let text = f.comment_doc(i)
+    let blank = f.comments.list[end].lines_after >= 2
+    let p = c.placement
+    let first = i == 0 || f.comments.list[i - 1].next != c.next
+    let before = if first && c.next > 0 && hugs_next(f.t, c.next - 1) { NIL } else { SPACE }
+    let tight = is_closer(f.t, c.next) || is_separator(f.t.token(c.next).kind)
+    let after = if tight { NIL } else { SPACE }
+    match (p.side, p.layout) {
+        (.Leading, .OwnLine) => f.d.concat([HARD_LINE, text, line_break(blank)])
+        (.Leading, .StartOfLine) => f.d.concat([HARD_LINE, text, after])
+        (.Leading, .EndOfLine) => {
+            let shared = f.comments.list.get_view(end + 1) is .Some(next) &&
+                next.lines_before == 0 && next.placement.side == p.side && next.placement.target == p.target
+            f.d.concat([before, text, if shared { SPACE } else { line_break(blank) }])
+        }
+        (_, .EndOfLine) if c.kind == .Line => {
+            let suffix = f.d.line_suffix(f.d.concat([SPACE, text]))
+            f.d.concat([suffix, BREAK_PARENT])
+        }
+        (_, .OwnLine) => f.d.concat([HARD_LINE, text, HARD_LINE])
+        _ => f.d.concat([before, text, after])
+    }
+}
+
+priv fn Formatter.formats_doc(f: Formatter, c: Comment) -> bool {
+    let id = match c.placement.target {
+        .Token(i) => f.t.token(i).parent
+        .Node(n) => n
+        .Empty => return false
+    }
+    !f.t.node(id).recovery && !f.in_region(c.span.start)
+}
+
+priv fn Formatter.comment_doc(mut f: Formatter, index: u64) -> Doc {
+    f.emitted[index] += 1
+    let c = f.comments.list[index]
+    if c.kind == .Doc || (c.kind == .Line && is_doc_line(c.span.text(f.t.source))) { f.settle(.None) }
+    if c.run is .Head(end) {
+        let whole = !f.continues_run(end) && (index == 0 || !f.continues_run(index - 1))
+        if whole && c.placement.side == .Leading && f.formats_doc(c) {
+            let slot = f.d.slot()
+            f.pending = .Some(PendingRun { slot, head: index, end, before: f.last_token })
+            return slot
+        }
+        return f.written_run(index, end)
+    }
+    let source = f.t.source
+    let text = c.span.text(source)
+    if c.kind == .Line || c.raw {
+        let run = c.kind == .Line && text.starts_with("///")
+        let stop = if run { c.span.end } else { c.span.start + trim_right(text).len() }
+        let flags: u8 = if c.kind != .Line { 0 }
+            else if run && !f.continues_run(index) { LINE_COMMENT | RUN_END } else { LINE_COMMENT }
+        return f.d.text_with(Span { start: c.span.start, end: stop }, .None, flags)
+    }
+    let raw = c.kind == .Doc && keeps_bytes(text)
+    let written = if !raw && has_line_break(text) {
+        let prefix = line_indentation(source, c.span.start)
+        f.d.text_with(c.span, .Comment(prefix), 0)
+    } else { f.d.text(c.span) }
+    if c.kind == .Doc && f.formats_doc(c) && !file_header(f.t, c.placement.target, f.has_types) &&
+        javadoc(mut f.d, c.span) is .Some(doc) { return f.d.doc_comment(doc, written) }
+    written
+}
+
+priv fn Formatter.continues_run(f: Formatter, i: u64) -> bool {
+    if i + 1 >= f.comments.list.len() { return false }
+    let a = f.comments.list[i]
+    let b = f.comments.list[i + 1]
+    if a.kind != .Line || b.kind != .Line { return false }
+    let source = f.t.source
+    if !a.span.text(source).starts_with("///") || !b.span.text(source).starts_with("///") { return false }
+    let gap: view str = source[a.span.end..b.span.start]
+    if gap.is_empty() || !newline(gap.byte(0)) { return false }
+    let start: u64 = if gap.starts_with("\r\n") { 2 } else { 1 }
+    gap.skip_bytes(start, horizontal) == gap.len()
+}
+
+priv fn Formatter.written_run(mut f: Formatter, head: u64, end: u64) -> Doc {
+    let parts = Vec.with_capacity<Doc>(2 * (end - head + 1))
+    for i in head..=end {
+        if i > head { parts.push(HARD_LINE) }
+        let flags = if i == end && !f.continues_run(i) { LINE_COMMENT | RUN_END } else { LINE_COMMENT }
+        parts.push(f.d.text_with(f.comments.list[i].span, .None, flags))
+    }
+    f.d.concat(parts)
+}
+
+pub fn Formatter.settle(mut f: Formatter, after: Option<u32>) {
+    let .Some(run) = f.pending else { return }
+    f.pending = .None
+    let written = f.written_run(run.head, run.end)
+    let doc = written
+    if after is .Some(token) && documents(f.t, run.before, token, f.has_types) {
+        let lines = f.comments.list.view_of()[run.head..run.end + 1]
+        if markdown(mut f.d, lines) is .Some(laid_out) { doc = f.d.doc_comment(laid_out, written) }
+    }
+    f.d.fill(run.slot, doc)
+}
+
+pub fn Formatter.removed(mut f: Formatter, element: Element) -> Doc {
+    f.removed_comments(element).0
+}
+
+/// Elision keeps the element's comments in source order. Let the next item
+/// decide the line break after the last leading comment.
+pub fn Formatter.removed_comments(mut f: Formatter, element: Element) -> (Doc, bool) {
+    let indices: Vec<u64> = []
+    for side in [Side.Leading, Side.Trailing] {
+        let (start, end) = positions(f.comments, element, side)
+        for j in start..end { indices.push(f.comments.attachments[j].index) }
+    }
+    if element is .Node(id) {
+        let (start, end) = within(f.comments, f.t.span(id))
+        for j in start..end { indices.push(j) }
+    }
+    if indices.is_empty() { return (NIL, false) }
+    indices.sort()
+    let last = indices[indices.len() - 1]
+    let blank = f.comments.list[last].lines_after >= 2
+    while f.comments.list[last].run == .Member { last -= 1 }
+    let parts = Vec.with_capacity<Doc>(indices.len())
+    for i in indices {
+        let p = f.comments.list[i].placement
+        if i == last && p.side == .Leading && p.layout is .OwnLine | .StartOfLine {
+            let text = f.comment_doc(i)
+            parts.push(f.d.concat([HARD_LINE, text]))
+        } else { parts.push(f.attached_comment(i)) }
+    }
+    (f.d.concat(parts), blank)
+}
+
+pub fn Formatter.dangling(mut f: Formatter, node: u32) -> Doc {
+    let (start, end) = positions(f.comments, .Node(node), .Dangling)
+    if start == end { return NIL }
+    let parts = Vec.with_capacity<Doc>(2 * (end - start))
+    for j in start..end {
+        let i = f.comments.attachments[j].index
+        if f.by_verbatim.get(i) { continue }
+        let c = f.comments.list[i]
+        if c.run == .Member {
+            f.emitted[i] += 1
+            continue
+        }
+        if parts.is_empty() { parts.push(BREAK_PARENT) }
+        else if c.lines_before == 0 { parts.push(SPACE) }
+        else { parts.push(line_break(c.lines_before > 1)) }
+        parts.push(f.comment_doc(i))
+    }
+    f.d.concat(parts)
+}
+
+pub fn Formatter.with_dangling(mut f: Formatter, owner: u32, inner: Doc) -> Doc {
+    let tail = f.dangling(owner)
+    if tail == NIL { return inner }
+    if inner == NIL { return tail }
+    let (start, _) = positions(f.comments, .Node(owner), .Dangling)
+    let first = f.comments.attachments[start].index
+    f.d.concat([inner, line_break(f.comments.list[first].lines_before >= 2), tail])
+}

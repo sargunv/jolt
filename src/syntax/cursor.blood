@@ -58,3 +58,15 @@ pub fn Tree.next_sibling(t: Tree, parent: u32, element: Element) -> Element {
     }
     .Empty
 }
+
+/// A pair of slot indices lets a rule visit an optional list without
+/// borrowing the formatter for the duration of the loop.
+pub fn Tree.bounds(t: Tree, list: Element) -> (u64, u64) {
+    let .Node(id) = list else { return (0, 0) }
+    let n = t.node(id)
+    (n.start.to_u64(), n.end.to_u64())
+}
+
+pub fn Tree.child(t: Tree, element: Element, field: Field) -> Element {
+    if element is .Node(id) { t.field(id, field) } else { .Empty }
+}

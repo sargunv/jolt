@@ -1,0 +1,144 @@
+namespace jolt
+
+/// A comparison key borrows the contiguous spelling in the common case.
+/// Only names containing trivia or a synthesized .* need a separate key.
+priv enum NameKey {
+    Source(Span)
+    Joined(str)
+}
+
+priv fn name_key(t: Tree, name: Element, star: bool) -> NameKey {
+    let .Node(id) = name else { return .Joined("") }
+    let n = t.node(id)
+    let span = t.span(id)
+    let size = 0u64
+    for i in n.first..n.after {
+        let token = t.token(i).span
+        size += token.end - token.start
+    }
+    if !star && size == span.end - span.start { return .Source(span) }
+    let key = std.text.with_capacity(size + 2)
+    for i in n.first..n.after { key.push(t.token(i).span.text(t.source)) }
+    if star { key.push(".*") }
+    .Joined(move key)
+}
+
+priv fn key_text(key: NameKey, source: str) -> view str from { key, source } {
+    match key {
+        .Source(span) => span.text(source)
+        .Joined(text) => text
+    }
+}
+
+@derive(Copy)
+priv struct ImportRole {
+    priv section: u64
+    priv is_static: bool
+    priv anchor: bool
+}
+
+priv struct Import {
+    priv start: u64
+    priv index: u64
+    priv role: ImportRole
+    priv segment: u64
+    priv run: u64
+    priv key: NameKey
+}
+
+priv struct OrderedItems {
+    priv items: Vec<ListItem> = []
+    priv roles: Vec<Option<ImportRole>> = []
+    priv last_content: u64 = 0
+}
+
+priv fn OrderedItems.add(mut order: OrderedItems, t: Tree, node: u32, role: Option<ImportRole>) {
+    let elide = t.node(node).kind == .EmptyDeclaration
+    if !elide { order.last_content = order.items.len() }
+    order.items.push(ListItem { node, elide })
+    order.roles.push(role)
+}
+
+priv fn compare_imports(source: str, a: Import, b: Import) -> Ordering {
+    if a.segment != b.segment { return a.segment.cmp(b.segment) }
+    if a.role.is_static != b.role.is_static { return a.role.is_static.cmp(b.role.is_static) }
+    if a.run != b.run { return a.run.cmp(b.run) }
+    if a.role.anchor != b.role.anchor { return b.role.anchor.cmp(a.role.anchor) }
+    key_text(a.key, source).cmp(key_text(b.key, source))
+}
+
+/// N1. Each unsortable import separates two segments. Each group within a
+/// segment starts a new run at every import carrying leading comments. The
+/// empty declarations between imports travel with the import they lead.
+priv fn order_items(f: Formatter, list: Element) -> OrderedItems {
+    let order = OrderedItems {}
+    let (start, end) = f.t.bounds(list)
+    let index = start
+    while index < end {
+        let .Node(node) = f.t.slots[index].child else { index += 1; continue }
+        if f.t.node(node).kind != .ImportDeclaration {
+            order.add(f.t, node, .None)
+            index += 1
+            continue
+        }
+        let section = index
+        let segment = 0u64
+        let runs = [0u64, 0u64]
+        let imports: Vec<Import> = []
+        let carrier = false
+        for j in section..end {
+            let element = f.t.slots[j].child
+            let .Node(id) = element else { continue }
+            let n = f.t.node(id)
+            if n.kind == .EmptyDeclaration {
+                carrier = carrier || f.has_comments_within(id)
+                continue
+            }
+            if n.kind != .ImportDeclaration { break }
+            let name = f.t.field(id, .Name)
+            let sortable = !n.recovery && !f.ignored(id) &&
+                name is .Node(q) && !f.has_comments_within(q)
+            let anchor = carrier || has_side(f.comments, element, .Leading)
+            let is_static = f.t.field(id, .StaticKeyword) != .Empty
+            let group: u64 = if is_static { 1 } else { 0 }
+            if anchor { runs[group] += 1 }
+            if !sortable { segment += 1 }
+            imports.push(Import {
+                start: index, index: j, role: ImportRole { section, is_static, anchor }
+                segment, run: runs[group], key: name_key(f.t, name, f.t.field(id, .Star) != .Empty)
+            })
+            if !sortable { segment += 1 }
+            carrier = false
+            index = j + 1
+        }
+        imports.sort_by { a, b => compare_imports(f.t.source, a, b) }
+        for item in imports {
+            for j in item.start..=item.index {
+                if f.t.slots[j].child is .Node(id) { order.add(f.t, id, .Some(item.role)) }
+            }
+        }
+    }
+    move order
+}
+
+priv fn top_separator(t: Tree, order: OrderedItems, s: Separator) -> Doc {
+    let semicolon = t.node(s.prev).kind == .EmptyDeclaration
+    if order.roles[s.prev_index] is .Some(a) && order.roles[s.next_index] is .Some(b) &&
+        a.section == b.section {
+        if semicolon { return HARD_LINE }
+        if !a.is_static && b.is_static { return EMPTY_LINE }
+        return line_break(b.anchor && s.blank)
+    }
+    let fields = t.node(s.prev).kind == .FieldDeclaration && t.node(s.next).kind == .FieldDeclaration
+    if semicolon || s.next_index > order.last_content || fields { line_break(s.blank) } else { EMPTY_LINE }
+}
+
+pub fn Formatter.compilation_unit(mut f: Formatter, n: u32) -> Doc {
+    let order = order_items(f, f.t.field(n, .Items))
+    let body = f.item_list(order.items, { t, sep => top_separator(t, order, sep) })
+    let eof = f.t.field(n, .Eof)
+    let line = if body != NIL && has_side(f.comments, eof, .Leading) {
+        line_break(f.blank_line_before(eof))
+    } else { NIL }
+    f.d.concat([body, line, f.fmt(eof)])
+}

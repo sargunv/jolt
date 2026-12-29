@@ -1,0 +1,142 @@
+namespace jolt
+
+/// A qualified invocation has two nodes with distinct comment attachments.
+/// The form holds its receiver and dot. All other links use the outer node.
+@derive(Copy)
+priv struct Link {
+    priv node: u32
+    priv form: Option<u32> = .None
+    priv receiver: Element = .Empty
+}
+
+priv fn link(t: Tree, id: u32) -> Option<Link> {
+    let n = t.node(id)
+    if n.malformed { return .None }
+    let field: Field = match n.kind {
+        .MethodInvocationExpression => {
+            if t.field(id, .Form) is .Node(form) && t.node(form).kind == .QualifiedMethodInvocation &&
+                !t.node(form).malformed {
+                return .Some(Link { node: id, form: .Some(form), receiver: t.field(form, .Receiver) })
+            }
+            return .Some(Link { node: id })
+        }
+        .FieldAccessExpression | .MethodReferenceExpression => .Receiver
+        .ArrayAccessExpression => .Array
+        .PostfixExpression => .Operand
+        .ClassLiteralExpression => .Target
+        .ObjectCreationExpression | .ThisExpression | .SuperExpression => .Qualifier
+        _ => return .None
+    }
+    .Some(Link { node: id, receiver: t.field(id, field) })
+}
+
+priv fn Formatter.segment(mut f: Formatter, part: Link) -> Doc {
+    let n = part.node
+    if part.form is .Some(form) { return f.invocation_segment(form) }
+    match f.t.node(n).kind {
+        .MethodInvocationExpression => f.field(n, .Form)
+        .FieldAccessExpression => f.d.concat([f.field(n, .Dot), f.field(n, .Name), f.field(n, .TypeArguments)])
+        .ArrayAccessExpression => f.brackets(n, .Index)
+        .PostfixExpression => f.field(n, .Operator)
+        .MethodReferenceExpression => f.d.concat([
+            f.field(n, .ReceiverTypeArguments), f.field(n, .DoubleColon),
+            f.field(n, .TargetTypeArguments), f.field(n, .Target)
+        ])
+        .ClassLiteralExpression => f.d.concat([f.field(n, .Dimensions), f.field(n, .Dot), f.field(n, .ClassKeyword)])
+        .ObjectCreationExpression => f.d.concat([
+            f.field(n, .Dot), f.field(n, .NewKeyword), SPACE, f.field(n, .ConstructorTypeArguments),
+            SPACE, f.field(n, .Type), f.field(n, .Arguments), f.spaced_node(f.t.field(n, .Body))
+        ])
+        .ThisExpression => f.d.concat([f.field(n, .Dot), f.field(n, .ThisKeyword)])
+        .SuperExpression => f.d.concat([f.field(n, .Dot), f.field(n, .SuperKeyword)])
+        _ => { assert false; NIL }
+    }
+}
+
+@derive(Copy)
+priv struct Member {
+    priv doc: Doc
+    priv call: bool
+}
+
+/// Each call is a segment. Consecutive fields share a segment. One final
+/// call can hang from a quiet chain when its own arguments need to break.
+priv fn Docs.member_chain(mut d: Docs, root: Doc, mut chain: Vec<Member>, join: bool, quiet: bool) -> Doc {
+    if chain.is_empty() { return root }
+    let head = root
+    let rest: Vec<Doc> = []
+    let fields: Vec<Doc> = []
+    let start = 0u64
+    while start < chain.len() {
+        let end = start + 1
+        if !chain[start].call {
+            while end < chain.len() && !chain[end].call { end += 1 }
+        }
+        let doc = chain[start].doc
+        if start + 1 < end {
+            fields.clear()
+            for i in start..end { fields.push(chain[i].doc) }
+            doc = d.concat(fields)
+        }
+        if join && start == 0 { head = d.concat([head, doc]) }
+        else { rest.append_copy([SOFT_LINE, doc]) }
+        start = end
+    }
+    let last_call = chain[chain.len() - 1].call
+    chain.clear()
+    if rest.is_empty() { return d.group(head) }
+    if rest.len() == 2 && quiet && last_call {
+        return d.concat([head, d.hang(SOFT_LINE, rest[1])])
+    }
+    d.group(d.concat([head, d.indent(d.concat(rest))]))
+}
+
+pub fn Formatter.spine(mut f: Formatter, outer: u32) -> Doc {
+    let links: Vec<Link> = []
+    let leading: Vec<Doc> = []
+    let head = Element.Node(outer)
+    while head is .Node(n) && link(f.t, n) is .Some(part) {
+        if n != outer && f.comments.has(head) { leading.push(f.leading_comments(n)) }
+        if part.form is .Some(form) && f.comments.has(.Node(form)) { leading.push(f.leading_comments(form)) }
+        links.push(part)
+        head = part.receiver
+    }
+    leading.push(f.fmt(head))
+    let formatted = f.d.concat(leading)
+    let simple = f.t.kind(head) == .NameExpression
+    let root_quiet = head != .Empty && !has_side(f.comments, head, .Trailing)
+    let chain: Vec<Member> = []
+    let join = false
+    let quiet = false
+    let member_quiet = true
+    while (try links.pop()).ok() is .Some(part) {
+        let n = part.node
+        let kind = f.t.node(n).kind
+        let segment = f.segment(part)
+        let dot = if kind == .ClassLiteralExpression && f.t.field(n, .Dimensions) != .Empty {
+            Element.Empty
+        } else { f.t.field(part.form ?? n, .Dot) }
+        let merges = dot != .Empty && f.t.last(part.receiver) is .Some(last) &&
+            f.t.token(last).kind == .IntegerLiteral
+        let separator = if merges { SPACE } else { NIL }
+        let form_end = if part.form is .Some(form) { f.trailing_comments(form) } else { NIL }
+        let trailing = if n != outer { f.trailing_comments(n) } else { NIL }
+        let doc = f.d.concat([separator, segment, form_end, trailing])
+        let node_quiet = !has_side(f.comments, .Node(n), .Trailing)
+        if part.form.is_some() || kind == .FieldAccessExpression {
+            let dot_quiet = !has_side(f.comments, dot, .Leading)
+            if chain.is_empty() {
+                quiet = root_quiet && dot_quiet
+                join = simple && quiet
+            } else { quiet = quiet && member_quiet && dot_quiet }
+            member_quiet = node_quiet && !(part.form is .Some(form) && has_side(f.comments, .Node(form), .Trailing))
+            chain.push(Member { doc, call: part.form.is_some() })
+            continue
+        }
+        formatted = f.d.member_chain(formatted, mut chain, join, quiet)
+        formatted = f.d.concat([formatted, doc])
+        simple = kind is .ThisExpression | .SuperExpression | .ClassLiteralExpression
+        root_quiet = node_quiet
+    }
+    f.d.member_chain(formatted, mut chain, join, quiet)
+}

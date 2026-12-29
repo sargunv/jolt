@@ -1,0 +1,80 @@
+namespace jolt
+
+priv struct Directive {
+    priv node: u32
+    priv segment: u64
+    priv rank: u8
+    priv key: NameKey
+}
+
+/// N3. A leading comment, ignored directive or recovery forms a group of
+/// its own. Group the rest by directive kind, then sort by name.
+priv fn directives(f: Formatter, list: Element) -> Vec<Directive> {
+    let segment = 0u64
+    let (start, end) = f.t.bounds(list)
+    let ordered = Vec.with_capacity<Directive>(end - start)
+    for i in start..end {
+        let element = f.t.slots[i].child
+        let .Node(node) = element else { continue }
+        let n = f.t.node(node)
+        let fields: (u8, Field) = match n.kind {
+            .RequiresDirective => (0, .Module)
+            .ExportsDirective => (1, .Package)
+            .OpensDirective => (2, .Package)
+            .UsesDirective => (3, .Service)
+            .ProvidesDirective => (4, .Service)
+            _ => (0, .Unnamed)
+        }
+        let name = f.t.field(node, fields.1)
+        if n.recovery || f.ignored(node) || has_side(f.comments, element, .Leading) || name == .Empty {
+            ordered.push(Directive { node, segment: segment + 1, rank: 0, key: .Joined("") })
+            segment += 2
+        } else {
+            ordered.push(Directive { node, segment, rank: fields.0, key: name_key(f.t, name, false) })
+        }
+    }
+    ordered.sort_by { a, b =>
+        if a.segment != b.segment { a.segment.cmp(b.segment) }
+        else if a.rank != b.rank { a.rank.cmp(b.rank) }
+        else { key_text(a.key, f.t.source).cmp(key_text(b.key, f.t.source)) }
+    }
+    move ordered
+}
+
+pub fn Formatter.module_declaration(mut f: Formatter, n: u32) -> Doc {
+    let annotations = f.each_with(f.t.field(n, .Annotations), HARD_LINE)
+    let open = f.field(n, .OpenKeyword)
+    let keyword = f.field(n, .ModuleKeyword)
+    let name = f.field(n, .Name)
+    let ordered = directives(f, f.t.field(n, .Directives))
+    let items = Vec.with_capacity<ListItem>(ordered.len())
+    let groups = Vec.with_capacity<u64>(ordered.len())
+    for d in ordered {
+        items.push(ListItem { node: d.node })
+        groups.push(d.segment * 5 + d.rank.to_u64())
+    }
+    let body = f.braced_body(n, items, { _, sep =>
+        line_break(groups[sep.prev_index] != groups[sep.next_index])
+    })
+    f.d.concat([annotations, open, if open == NIL { NIL } else { SPACE }, keyword, SPACE, name, SPACE, body])
+}
+
+pub fn Formatter.requires_directive(mut f: Formatter, n: u32) -> Doc {
+    let parts: Vec<Doc> = [f.field(n, .RequiresKeyword), SPACE]
+    let (start, end) = f.t.bounds(f.t.field(n, .Modifiers))
+    let modifiers: Vec<Element> = []
+    let sortable = !f.t.node(n).recovery
+    for i in start..end {
+        let child = f.t.slots[i].child
+        sortable = sortable && child is .Token(_) && !f.comments.has(child)
+        if child != .Empty { modifiers.push(child) }
+    }
+    if sortable { modifiers.sort_by_key { e => f.t.kind(e) != .StaticKw } }
+    for element in modifiers {
+        parts.push(f.fmt(element))
+        parts.push(SPACE)
+    }
+    parts.push(f.field(n, .Module))
+    parts.push(f.field(n, .Semicolon))
+    f.d.concat(parts)
+}
