@@ -124,7 +124,9 @@ pub fn Formatter.settle(mut f: Formatter, after: Option<u32>) {
     let doc = written
     if after is .Some(token) && documents(f.t, run.before, token, f.has_types) {
         let lines = f.comments.list.view_of()[run.head..run.end + 1]
-        if markdown(mut f.d, lines) is .Some(laid_out) { doc = f.d.doc_comment(laid_out, written) }
+        if markdown_frame(f.t.source, lines) is .Some(frame) && markdown(mut f.d, frame) is .Some(laid_out) {
+            doc = f.d.doc_comment(laid_out, written)
+        }
     }
     f.d.fill(run.slot, doc)
 }

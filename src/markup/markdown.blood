@@ -1,0 +1,142 @@
+namespace jolt
+
+priv struct Markdown {
+    priv flow: Flow
+    priv next: u64 = 0
+    priv first_text: u64 = 0
+    priv first_sentence: bool = true
+    priv keep_original: bool = false
+}
+
+priv fn keep_tag_ends(mut f: Flow, tree: DocTree, nodes: [Mark]) {
+    for node in nodes {
+        match node.kind {
+            .Text => {}
+            .Inline(_, .Some(index)) => {
+                let rich = tree.rich[index]
+                if rich.head is .Some(head) { f.keep_ends(head.start.line, head.end.line) }
+                keep_tag_ends(mut f, tree, rich.content)
+            }
+            _ => f.keep_ends(node.span.start.line, node.span.end.line)
+        }
+    }
+}
+
+priv fn markdown(mut d: Docs, frame: Frame) -> Option<Doc> {
+    let .Some(tree) = parse_comment(d.source, frame.lines, true) else { return .None }
+    let p = Markdown { flow: flow(frame) }
+    keep_tag_ends(mut p.flow, tree, tree.body)
+    for tag in tree.tags {
+        let start = tag.span.start
+        let text = frame.lines[start.line].text.text(d.source)
+        if text.skip_bytes(0, tab_space) < start.off { return .None }
+        let _ = p.flow.tag_lines.set(start.line)
+        if tag.body is .Some(body) { keep_tag_ends(mut p.flow, tree, body) }
+        else { p.flow.keep_ends(start.line, tag.span.end.line) }
+    }
+    if tree.tail is .Some(tail) { p.flow.keep_ends(tail.start.line, tail.end.line) }
+    while p.first_text < frame.lines.len() && blank_doc_line(frame.lines[p.first_text].text.text(d.source)) {
+        p.first_text += 1
+    }
+    p.section(mut d, tree, tree.body, .None, !tree.tags.is_empty())
+    for i in 0..tree.tags.len() {
+        p.block_tag(mut d, tree, tree.tags[i], i == 0, i + 1 < tree.tags.len())
+    }
+    if p.keep_original { return .None }
+    p.verbatim_until(mut d, frame.lines.len())
+    .Some(p.flow.finish(mut d))
+}
+
+priv fn Markdown.verbatim_until(mut p: Markdown, mut d: Docs, line: u64) {
+    while p.next < line && p.next < p.flow.lines.len() {
+        if p.next < p.first_text { p.flow.exact_line(mut d, p.next) }
+        else { p.flow.verbatim_lines(mut d, p.next, p.next) }
+        p.next += 1
+    }
+}
+
+priv fn Markdown.block_tag(mut p: Markdown, mut d: Docs, tree: DocTree, tag: BlockTag, first: bool, before_tag: bool) {
+    p.first_sentence = false
+    let line = tag.span.start.line
+    p.verbatim_until(mut d, line)
+    if first {
+        let blank = line > 0 && blank_doc_line(p.flow.lines[line - 1].text.text(d.source))
+        let text = p.flow.lines[line].text.text(d.source)
+        let indented = tag.body.is_none() && doc_indent(text[0..tag.span.start.off]) >= 4
+        if !blank && !indented { p.flow.blank(mut d) }
+    }
+    let .Some(body) = tag.body else {
+        p.verbatim_until(mut d, tag.span.end.line + 1)
+        return
+    }
+    p.flow.line(false, 0, 0)
+    let end = line
+    for i in 0..tag.head.len() {
+        let parts = head_parts(d.source, p.flow.lines, tag.head[i])
+        for j in 0..parts.len() {
+            let join: Join = if i == 0 && j == 0 { .Wrap } else { .Space }
+            p.flow.word(mut d, parts[j], join, false)
+        }
+        end = tag.head[i].end.line
+    }
+    p.next = end + 1
+    p.section(mut d, tree, body, .Some(end), before_tag)
+}
+
+priv fn Markdown.end_sentence(mut p: Markdown, source: str, mut checked: u64, until: u64) {
+    while checked < until && checked < p.flow.lines.len() && p.first_sentence {
+        let text = p.flow.lines[checked].text.text(source)
+        let spaces = text.skip_bytes(0, { b => b == ' ' })
+        if text.skip_bytes(spaces, tab_space) == text.len() ||
+            (spaces <= 3 && ends_first_paragraph(text[spaces..text.len()])) { p.first_sentence = false }
+        checked += 1
+    }
+}
+
+/// Each description or block tag is a separate Markdown document.
+/// Reference definitions and lines shared by two blocks stay as written.
+priv fn Markdown.section(mut p: Markdown, mut d: Docs, tree: DocTree, nodes: [Mark], tag: Option<u64>, before_tag: bool) {
+    let m = markdown_text(d.source, p.flow.lines, nodes)
+    if m.text.is_empty() { return }
+    let blocks = markdown_blocks(m, mut p.flow)
+    if (blocks.open_fence && before_tag) || blocks.open_tag { p.keep_original = true; return }
+    let start = m.pos(0)
+    let gap = start.line
+    for i in 0..=blocks.list.len() {
+        let to = if i == blocks.list.len() { m.end(m.text.len()).line + 1 } else { blocks.list[i].lines.start }
+        for line in gap..to {
+            if !blank_doc_line(p.flow.lines[line].text.text(d.source)) { p.flow.keep_ends(line, line + 1) }
+        }
+        if i < blocks.list.len() { gap = std.num.max(gap, blocks.list[i].lines.end) }
+    }
+    if tag == .Some(start.line) && (blocks.list.is_empty() || blocks.list[0].lines.start != start.line) {
+        let end = Pos { line: start.line, off: p.flow.lines[start.line].text.text(d.source).len() }
+        p.flow.word(mut d, MarkSpan { start, end }, .Space, false)
+    }
+    let checked = start.line + 1
+    let i = 0u64
+    while i < blocks.list.len() {
+        let lines = blocks.list[i].lines
+        let end = i + 1
+        while end < blocks.list.len() && blocks.list[end].lines.start < lines.end {
+            lines.end = std.num.max(lines.end, blocks.list[end].lines.end)
+            end += 1
+        }
+        let on_tag = tag == .Some(lines.start)
+        if !on_tag { p.verbatim_until(mut d, lines.start) }
+        if tag.is_none() { p.end_sentence(d.source, mut checked, lines.start + 1) }
+        if end == i + 1 && blocks.list[i].paragraph is .Some(para) && fills(m, para) {
+            paragraph(mut d, mut p.flow, tree, m, para, on_tag, p.first_sentence)
+        } else if on_tag {
+            let last = lines.end - 1
+            let pos = Pos { line: last, off: p.flow.lines[last].text.text(d.source).len() }
+            p.flow.word(mut d, MarkSpan { start, end: pos }, .Space, false)
+        } else {
+            if p.first_sentence { p.flow.keep_ends(lines.start, lines.end) }
+            p.flow.verbatim_lines(mut d, lines.start, lines.end - 1)
+        }
+        if tag.is_none() { p.end_sentence(d.source, mut checked, lines.end) }
+        p.next = std.num.max(p.next, lines.end)
+        i = end
+    }
+}

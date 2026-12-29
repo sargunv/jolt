@@ -1,2 +1,0 @@
-namespace jolt
-priv fn markdown(mut d: Docs, lines: [Comment]) -> Option<Doc> { .None }

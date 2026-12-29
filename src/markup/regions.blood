@@ -2,7 +2,7 @@ namespace jolt
 
 @derive(Copy, Eq)
 priv enum HtmlName {
-    Other, P, List, Item, Heading, Br, Block, Pre, Table, Script, Style, Textarea, Title
+    Other, P, List, Item, Heading, Br, Block, Pre, Table, Code, Script, Style, Textarea, Title
 }
 
 priv fn raw_element(name: HtmlName) -> bool { name is .Script | .Style | .Textarea | .Title }
@@ -16,6 +16,7 @@ priv fn html_name(name: str) -> HtmlName {
         "br" => .Br
         "pre" => .Pre
         "table" => .Table
+        "code" => .Code
         "script" => .Script
         "style" => .Style
         "textarea" => .Textarea

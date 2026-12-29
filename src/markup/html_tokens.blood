@@ -154,7 +154,7 @@ priv fn HtmlTokens.section(mut p: HtmlTokens, source: str, lines: [DocLine], mut
                 if piece.kind == .Erroneous { p.after_error = true }
             }
             .Element(name, closing) => {
-                let kind: HtmlKind = if name == .Other || raw_element(name) { .Word }
+                let kind: HtmlKind = if name is .Other | .Code || raw_element(name) { .Word }
                     else if name is .Pre | .Table { if closing { .Element(.Block, true) } else { .Word } }
                     else { .Element(name, closing) }
                 p.push(source, lines, HtmlToken { kind, span })
