@@ -155,6 +155,7 @@ priv fn function_type(mut symbols: Symbols, mut path: classpath.ClassPath, targe
 }
 
 priv struct CallSite {
+    priv super_call: bool = false
     priv receiver: Type = ERROR
     priv expected: Type = ERROR
     priv explicit: Vec<Type> = []

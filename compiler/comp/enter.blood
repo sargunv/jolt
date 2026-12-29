@@ -99,7 +99,7 @@ priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
     ERROR
 }
 
-priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, decl: ClassDecl)
+priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut decl: ClassDecl)
     needs { std.sys.Fs } fails { classpath.Error } {
     let fields: Vec<FieldSymbol> = []
     let methods: Vec<MethodSymbol> = []
@@ -119,7 +119,13 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
                 let flags = if interface { field_mask } else { var.flags & field_mask }
                 if !variables.insert(var.name) {
                     let name = symbols.names.text(var.name).to_owned()
-                    duplicate_member(mut log, symbols.names, decl, var.pos, "variable", name)
+                    if i < (decl.components ?? 0) {
+                        duplicate_member(mut log, symbols, decl, var.pos, "record.component", name)
+                        let first = for j in 0..i {
+                            if decl.fields[j].variable.name == var.name { break decl.fields[j].start }
+                        } else { var.pos }
+                        duplicate_member(mut log, symbols, decl, first, "method", "$name()")
+                    } else { duplicate_member(mut log, symbols, decl, var.pos, "variable", name) }
                 }
                 if flags & FINAL != 0 && constant_type(symbols.names, ty) && decl.fields[i].init is .Some(expr) {
                     symbols.constants.insert((decl.binary, var.name), Initializer { package: decl.package, index: i, expr })
@@ -148,7 +154,7 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
                 }
                 let result = resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, method.result, Position { file: decl.pos.file, offset: method.result_offset })?
                 let signature = method_descriptor(mut symbols.names, params, result)
-                let flags = method_flags(mut log, symbols.names, method, interface)
+                let flags = method_flags(mut log, symbols.names, method, interface, decl.components.is_some())
                 if decl.flags & ANNOTATION != 0 && method.flags & DEFAULT != 0 {
                     log.error(method.pos, "mod.not.allowed.here", "modifier default not allowed here", "default")
                     if method.body is .Some(body) { log.error(opening(body), "intf.meth.cant.have.body", "annotation elements cannot have bodies") }
@@ -190,6 +196,9 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
             .Member(_) | .Initializer(_, _) => {}
         }
     }
+    if decl.components is .Some(n) {
+        enter_record(mut symbols, mut trees, mut log, mut decl, fields[0..n], mut methods, signatures)
+    }
     let index = symbols.classes.index_of(decl.binary) catch {
         NotFound {} => fail classpath.Error { message: "missing source class at member entry" }
     }
@@ -198,9 +207,9 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
     entries[index].methods = move methods
 }
 
-priv fn duplicate_member(mut log: Diagnostics, names: Names, decl: ClassDecl, pos: Position, kind: str, name: str) {
-    let owner = names.text(decl.binary).to_owned().replace("/", ".")
-    let tag = if decl.flags & INTERFACE == 0 { "class" } else { "interface" }
+priv fn duplicate_member(mut log: Diagnostics, symbols: Symbols, decl: ClassDecl, pos: Position, kind: str, name: str) {
+    let owner = class_text(symbols, decl.binary)
+    let tag = if decl.components.is_some() { "record" } else if decl.flags & INTERFACE == 0 { "class" } else { "interface" }
     log.error(pos, "already.defined", "$kind $name is already defined in $tag $owner", "kindname.$kind, $name, kindname.$tag, $owner")
 }
 

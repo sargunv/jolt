@@ -27,14 +27,15 @@
 namespace jolt_compiler
 
 priv struct CaptureScope {
+    priv boundary: bool
     priv lambda: bool
     priv locals: Map<Name, Local>
     priv is_static: bool
 }
 
-priv fn enter_capture_scope(mut nests: Nests, mut env: Env, lambda: bool = false) {
+priv fn enter_capture_scope(mut nests: Nests, mut env: Env, lambda: bool = false, boundary: bool = false) {
     let locals = std.mem.replace(mut env.locals, Map.new())
-    nests.scopes.push(CaptureScope { lambda, locals: move locals, is_static: env.is_static && !env.lambda })
+    nests.scopes.push(CaptureScope { boundary, lambda, locals: move locals, is_static: env.is_static && !env.lambda })
 }
 
 priv fn leave_capture_scope(mut nests: Nests, mut env: Env) {
@@ -60,6 +61,7 @@ priv fn captured_local(mut symbols: Symbols, mut trees: Trees, mut log: Diagnost
     let blocked = env.is_static && !env.lambda
     for i in 0..scopes.len() {
         let scope = scopes[scopes.len() - 1 - i]
+        blocked = blocked || scope.boundary
         let .Some(local) = scope.locals.lookup(name) else {
             blocked = blocked || scope.is_static
             continue

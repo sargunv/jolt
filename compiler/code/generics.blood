@@ -166,7 +166,9 @@ priv fn same_parameter(types: Types, a: Type, left: Parameters, b: Type, right: 
         }
         .Wildcard(v, x) => {
             let .Wildcard(w, y) = generic(types, b) else { return false }
-            v == w && same_parameter(types, x, left, y, right)
+            // An unbounded wildcard has the same upper bound as
+            // ? extends Object, even though their signatures differ.
+            (v == w || (v != .Super && w != .Super)) && same_parameter(types, x, left, y, right)
         }
     }
 }

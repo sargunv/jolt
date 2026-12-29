@@ -166,7 +166,7 @@ priv fn parameter_type(method: MethodType, i: u64, expanded: bool) -> Type {
     if expanded && i + 1 >= n { component_type(method.params[n - 1]) } else { method.params[i] }
 }
 
-priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, caller: Name, entry: Candidate, actual: [Type], phase: Phase = .Strict, arities: [Option<u64>] = []) -> Applicability
+priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, caller: Name, entry: Candidate, actual: [Type], phase: Phase = .Strict, arities: [Option<u64>] = [], super_call: bool = false) -> Applicability
     needs { std.sys.Fs } fails { classpath.Error } {
     let id = entry.id
     if !(entry.failure is .Applicable) { return entry.failure }
@@ -195,7 +195,9 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, caller: 
         }
     }
     let owner = symbols.classes.keys_view()[id.class]
-    if !accessible(symbols, caller, owner, method_at(symbols.classes.values_view(), id).flags) { return .Hidden }
+    let flags = method_at(symbols.classes.values_view(), id).flags
+    // JLS 6.6.2.2 permits super(...) even across package boundaries.
+    if !(super_call && flags & PROTECTED != 0) && !accessible(symbols, caller, owner, flags) { return .Hidden }
     .Applicable
 }
 
@@ -257,7 +259,7 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         for i in 0..candidates.len() {
             let id = candidates[i].id
             if expanded && !variable_arity(method_at(symbols.classes.values_view(), id)) { continue }
-            let result = applicable(mut symbols, mut path, caller, candidates[i], actual, phase, arities)?
+            let result = applicable(mut symbols, mut path, caller, candidates[i], actual, phase, arities, call.super_call)?
             if phase == .Strict { failures.push(result) } else { failures[i] = result }
             if !(result is .Applicable) { continue }
             if best is .Some(previous) {
@@ -453,7 +455,8 @@ priv fn report_call_failure(mut log: Diagnostics, symbols: Symbols, pos: Positio
     kind: str, what: str, signature: str, formal: str, args: str, reason: str) {
     let owner = symbols.classes.values_view()[id.class]
     let site = class_text(symbols, owner.name)
-    let tag = if owner.flags & (INTERFACE | ANNOTATION) == INTERFACE { "interface" } else { "class" }
+    let tag = if owner.parent is .Some(parent) && symbols.names.text(parent) == "java/lang/Record" { "record" }
+        else if owner.flags & (INTERFACE | ANNOTATION) == INTERFACE { "interface" } else { "class" }
     if owner.type_params.start != owner.type_params.end { site.push("<${type_parameter_list(symbols, owner.type_params)}>") }
     log.error(pos, "cant.apply.symbol", "cannot apply $signature to $args", "$kind, $what, $formal, $args, kindname.$tag, $site, $reason")
 }

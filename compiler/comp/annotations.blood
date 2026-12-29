@@ -43,6 +43,7 @@ priv fn enter_annotations(mut ctx: Context, mut path: classpath.ClassPath) needs
                 .Method(i) => {
                     let method = decl.methods[i]
                     check_annotations(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, mut env, method.annotations)?
+                    if method.record_method is .Implicit | .Compact { continue }
                     for param in method.params {
                         check_annotations(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, mut env, param.annotations)?
                     }

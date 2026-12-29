@@ -1,0 +1,27 @@
+import java.lang.annotation.ElementType;
+import java.lang.annotation.Target;
+
+@Target(ElementType.RECORD_COMPONENT)
+@interface Column {}
+
+record Row<T>(@Column T key, long count) {
+  Row(T key) {
+    this(key, 1);
+  }
+}
+
+record Range(int low, int high) {
+  Range {
+    high = Math.max(low, high);
+  }
+}
+
+record Checked(String name) {
+  Checked(final String name) {
+    this.name = name.trim();
+  }
+
+  public String name() {
+    return name.toUpperCase();
+  }
+}

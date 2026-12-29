@@ -58,9 +58,5 @@ priv fn emit_closure(mut code: Code, mut pool: Pool, mut names: Names, closure: 
         handle: .Handle(factory, name, signature, 6, false)
         arguments: [.MethodType(closure.sam), closure.implementation, .MethodType(closure.instantiated)]
     }
-    let index = bootstrap(mut pool, move entry)?
-    let constant = pool.put(names, .InvokeDynamic(index, closure.name, closure.descriptor))?
-    emit(mut code, 0xba, width, ty)?
-    code.instructions.push_u16_be(constant)
-    code.instructions.push_u16_be(0)
+    emit_dynamic(mut code, mut pool, names, move entry, closure.name, closure.descriptor, width, ty)?
 }

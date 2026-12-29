@@ -38,6 +38,7 @@ priv struct Local {
 }
 
 priv struct Env {
+    priv compact: Option<Position> = .None
     priv lambda: bool = false
     priv rejected: Option<LambdaFailure> = .None
     priv uses_this: bool = false
@@ -229,6 +230,10 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, left, if op == .Assign { .Store } else { .Value })?
             let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, right, .Value, ty)?
             let destination = expression(trees, left).kind
+            if env.compact.is_some() && destination is .Field(_, field) && field.owner == env.owner && field.flags & (STATIC | FINAL) == FINAL {
+                let name = symbols.names.text(field.name)
+                log.error(expression(trees, left).pos, "cant.assign.val.to.var", "cannot assign a value to final variable $name", "final, $name")
+            }
             if ty == ERROR { return ERROR }
             if !(destination is .Local(_) | .Field(_, _) | .Index(_, _)) {
                 log.report(Diagnostic { severity: .Unsupported, position: .Some(expr.pos), key: "jolt.unsupported", message: "unsupported assignment target" })
@@ -425,6 +430,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let name = symbols.names.intern("<init>")
             let params = attr_arguments(mut symbols, mut path, mut trees, mut log, mut env, args)?
             let call = call_site(mut symbols, mut path, mut log, mut trees, env, id, expr.pos, site, ERROR)?
+            call.super_call = target is .Super
             if find_method(mut symbols, mut path, mut trees, mut log, mut env, owner, name, args, expr.pos, params, call)? is .Some(method) {
                 record_throws(mut env, symbols, method.id, expr.pos)
                 let actual = method.args
@@ -553,6 +559,7 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             owner: decl.binary
             package: decl.package
             method: i
+            compact: if method.record_method == .Compact { .Some(method.pos) } else { .None }
             result: signature.result
             is_static
             early: symbols.names.text(method.name) == "<init>"
@@ -618,7 +625,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 }
                 symbols.nests.inner.insert(decl.binary, inner)
                 symbols.nests.local_types.push((decl.simple, decl.binary))
-                enter_capture_scope(mut symbols.nests, mut env)
+                enter_capture_scope(mut symbols.nests, mut env, false, inner.flags & STATIC != 0)
                 attribute(mut symbols, mut path, mut trees, mut log, env.declarations, child)?
                 leave_capture_scope(mut symbols.nests, mut env)
             }
@@ -723,6 +730,13 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 if ty == VOID && expression(trees, id).kind is .Construct(_, _) { env.early = false }
             }
             .Return(value) => {
+                if env.constructor && env.early {
+                    log.error(stmt.pos, "return.before.superclass.initialized", "cannot return before superclass is initialized")
+                }
+                if env.compact is .Some(pos) {
+                    log.error(pos, "invalid.canonical.constructor.in.record", "a compact constructor cannot return",
+                        "(compiler.misc.compact), <init>, (compiler.misc.canonical.cant.have.return.statement)")
+                }
                 if value is .Some(id) {
                     let result = env.result
                     let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id, .Value, result)?

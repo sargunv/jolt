@@ -27,6 +27,9 @@
 namespace jolt_compiler
 
 priv struct ClassDecl {
+    // Components occupy the first fields, in header order.
+    priv components: Option<u64> = .None
+    priv component_varargs: bool = false
     priv start: Position
     priv annotations: u32 = 0
     priv type_params: Parameters = Parameters {}
@@ -83,7 +86,11 @@ priv struct Thrown {
     priv ty: Type
 }
 
+@derive(Copy, Eq)
+priv enum RecordMethod { Ordinary, Implicit, Compact, Canonical, ObjectMethod, Accessor }
+
 priv struct MethodDecl {
+    priv record_method: RecordMethod = .Ordinary
     priv default_value: Option<u32> = .None
     priv annotations: u32 = 0
     priv type_params: Parameters = Parameters {}

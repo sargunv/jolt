@@ -70,9 +70,10 @@ priv fn check_flags(mut log: Diagnostics, pos: Position, flags: u16, allowed: u1
     }
 }
 
-priv fn method_flags(mut log: Diagnostics, names: Names, method: MethodDecl, interface: bool) -> u16 {
+priv fn method_flags(mut log: Diagnostics, names: Names, method: MethodDecl, interface: bool, record: bool) -> u16 {
     let flags = method.flags
     let allowed = ACCESS | STATIC | FINAL | SYNCHRONIZED | NATIVE | ABSTRACT | STRICTFP
+    if record { allowed &= ~NATIVE }
     let implicit = 0u16
     if names.text(method.name) == "<init>" {
         allowed = ACCESS
@@ -127,6 +128,7 @@ priv fn check_bodies(mut log: Diagnostics, symbols: Symbols, decl: ClassDecl) {
     warn_strictfp(mut log, decl.pos, decl.flags)
     for i in 0..decl.methods.len() {
         let method = decl.methods[i]
+        if method.record_method == .ObjectMethod { continue }
         let flags = class.methods[i].flags
         warn_strictfp(mut log, method.pos, method.flags)
         if flags & ABSTRACT != 0 && decl.flags & ABSTRACT == 0 {
@@ -181,10 +183,11 @@ priv fn check_field_access(mut log: Diagnostics, names: Names, env: Env, field: 
 }
 
 // Each constructor can delegate to at most one other constructor. Walk
-// each edge once and report the first call leading into each cycle.
+// each edge once and report the first call to the repeated target.
 priv fn check_constructors(mut log: Diagnostics, symbols: Symbols, trees: Trees, decl: ClassDecl) {
     let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
-    let edges: Map<Name, (Name, Position)> = Map.new()
+    let edges: Map<Name, Name> = Map.new()
+    let first_call: Map<Name, Position> = Map.new()
     for i in 0..decl.methods.len() {
         let method = decl.methods[i]
         if symbols.names.text(method.name) != "<init>" { continue }
@@ -194,7 +197,8 @@ priv fn check_constructors(mut log: Diagnostics, symbols: Symbols, trees: Trees,
             let .Exec(id) = stmt.kind else { continue }
             let expr = expression(trees, id)
             if expr.ty == VOID && expr.kind is .Construct(ctor, _) && ctor.owner == decl.binary {
-                edges.insert(class.methods[i].descriptor, (ctor.descriptor, stmt.pos))
+                edges.insert(class.methods[i].descriptor, ctor.descriptor)
+                if !first_call.contains(ctor.descriptor) { first_call.insert(ctor.descriptor, stmt.pos) }
             }
         }
     }
@@ -203,13 +207,13 @@ priv fn check_constructors(mut log: Diagnostics, symbols: Symbols, trees: Trees,
         let current = root
         while edges.lookup(current) is .Some(next) {
             if visited.lookup(current) is .Some(start) {
-                if start == root && edges.lookup(root) is .Some(first) {
-                    log.error(first.1, "recursive.ctor.invocation", "recursive constructor invocation")
+                if start == root && first_call.lookup(current) is .Some(first) {
+                    log.error(first, "recursive.ctor.invocation", "recursive constructor invocation")
                 }
                 break
             }
             visited.insert(current, root)
-            current = next.0
+            current = next
         }
     }
 }
@@ -276,7 +280,7 @@ priv fn method_clash(mut log: Diagnostics, symbols: Symbols, decl: ClassDecl, po
     } else if !same_signature(symbols.types, first, second) {
         log.error(pos, "name.clash.same.erasure", "$b and $a have the same erasure", "$b, $a")
     } else {
-        duplicate_member(mut log, symbols.names, decl, pos, if ctor { "constructor" } else { "method" }, a)
+        duplicate_member(mut log, symbols, decl, pos, if ctor { "constructor" } else { "method" }, a)
     }
 }
 

@@ -43,7 +43,7 @@ priv struct MethodInfo {
     priv annotations: u32 = 0
     priv signature: Option<Name> = .None
     priv exceptions: Vec<Name> = []
-    priv parameter_flags: Vec<u16> = []
+    priv parameters: Vec<(Option<Name>, u16)> = []
     priv flags: u16
     priv name: Name
     priv descriptor: Name
@@ -51,6 +51,7 @@ priv struct MethodInfo {
 }
 
 priv struct ClassInfo {
+    priv components: Option<u64> = .None
     priv annotations: u32 = 0
     priv signature: Option<Name> = .None
     priv declared_types: Vec<Name> = []
@@ -149,7 +150,7 @@ priv fn Writer.members(mut w: Writer, mut names: Names, info: ClassInfo, annotat
         let count: u16 = if method.code.is_some() { 1 } else { 0 }
         if method.signature.is_some() { count += 1 }
         if !method.exceptions.is_empty() { count += 1 }
-        if !method.parameter_flags.is_empty() { count += 1 }
+        if !method.parameters.is_empty() { count += 1 }
         let count_at = w.body.len()
         w.body.push_u16_be(0)
         if method.code is .Some(code) { w.code(mut names, code)? }
@@ -159,12 +160,12 @@ priv fn Writer.members(mut w: Writer, mut names: Names, info: ClassInfo, annotat
             for exception in method.exceptions { w.constant(names, .Class(exception))? }
             w.finish(at)
         }
-        if !method.parameter_flags.is_empty() {
-            if method.parameter_flags.len() > 255 { fail .Members }
+        if !method.parameters.is_empty() {
+            if method.parameters.len() > 255 { fail .Members }
             let at = w.attribute(mut names, "MethodParameters")?
-            w.body.push_byte(method.parameter_flags.len().to_u8())
-            for flags in method.parameter_flags {
-                w.body.push_u16_be(0)
+            w.body.push_byte(method.parameters.len().to_u8())
+            for (name, flags) in method.parameters {
+                if name is .Some(id) { w.constant(names, .Utf8(id))? } else { w.body.push_u16_be(0) }
                 w.body.push_u16_be(flags)
             }
             w.finish(at)
@@ -227,6 +228,23 @@ priv fn write_class(mut names: Names, move pool: Pool, info: ClassInfo, nests: N
         count += 1
     }
     if w.nest(mut names, nests, info.name)? { count += 1 }
+    if info.components is .Some(n) {
+        let at = w.attribute(mut names, "Record")?
+        w.count(n)?
+        for field in info.fields[0..n] {
+            w.constant(names, .Utf8(field.name))?
+            w.constant(names, .Utf8(field.descriptor))?
+            let offset = w.body.len()
+            w.body.push_u16_be(0)
+            let attributes: u16 = if field.signature.is_some() { 1 } else { 0 }
+            w.signature(mut names, field.signature)?
+            attributes += w.annotations(mut names, annotations, field.annotations, ON_COMPONENT)?
+            attributes += w.type_annotations(mut names, annotations, field.type_annotations)?
+            w.body.put_u16_be(offset, attributes)
+        }
+        w.finish(at)
+        count += 1
+    }
     if bootstrap { w.bootstrap_methods(mut names)?; count += 1 }
     if w.inner_classes(mut names, nests, info, bootstrap)? { count += 1 }
     w.body.put_u16_be(count_at, count)

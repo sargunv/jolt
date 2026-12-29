@@ -156,11 +156,13 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
     } else { qualified(mut ctx.symbols.names, package, simple) }
     let annotation = t.kind(item) == .AnnotationInterfaceDeclaration
     let interface = annotation || t.kind(item) == .InterfaceDeclaration
-    let keyword: jolt.Field = if interface { .InterfaceKeyword } else { .ClassKeyword }
+    let record = t.kind(item) == .RecordDeclaration
+    let keyword: jolt.Field = if record { .RecordKeyword } else if interface { .InterfaceKeyword } else { .ClassKeyword }
     let pos = parser.position(t.child(item, keyword))
     let flags = parser.modifiers(mut ctx.log, item)
     let annotations = parser.annotations(mut ctx, item)
     if interface { flags |= INTERFACE | ABSTRACT }
+    if record { flags |= FINAL }
     if annotation {
         flags |= ANNOTATION
         if local { ctx.log.error(pos, "annotation.decl.not.allowed.here", "annotation declaration not allowed here") }
@@ -171,7 +173,7 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
     }
     if outer is .Some(owner) {
         if in_interface { flags |= PUBLIC | STATIC }
-        if interface { flags |= STATIC }
+        if interface || record { flags |= STATIC }
         let nests = ctx.symbols.nests
         let host = nest_host(nests, owner)
         register_inner(mut ctx.symbols.nests, binary, Inner { owner, host, simple, flags, local })
@@ -188,6 +190,21 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
         let base = ctx.symbols.names.intern("java/lang/annotation/Annotation")
         decl.bases.push(Supertype { pos, ty: Type { base: .Class(base) }, interface: true })
     }
+    if record {
+        let base = ctx.symbols.names.intern("java/lang/Record")
+        decl.bases.push(Supertype { pos, ty: Type { base: .Class(base) }, interface: false })
+        let (a, b) = t.bounds(t.child(item, .Components))
+        for i in a..b {
+            let component = t.slots[i].child
+            if t.kind(component) != .RecordComponent { continue }
+            let param = p.parameter(mut ctx, component, i + 1 == b)
+            decl.component_varargs = t.child(component, .Ellipsis) != .Empty
+            param.flags = PRIVATE | FINAL
+            decl.definitions.push(.Field(decl.fields.len()))
+            decl.fields.push(VarDecl { start: p.position(component), variable: param, init: .None })
+        }
+        decl.components = .Some(decl.fields.len())
+    }
     for field in [jolt.Field.Extends, .Implements] {
         let (a, b) = t.bounds(t.child(t.child(item, field), .Types))
         for i in a..b {
@@ -200,7 +217,7 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
     }
     let body = t.child(item, .Body)
     let (start, end) = t.bounds(t.child(body, .Members))
-    if !interface && !p.has_entry(start, end, .ConstructorDeclaration) {
+    if !interface && !record && !p.has_entry(start, end, .ConstructorDeclaration) {
         let init = ctx.symbols.names.intern("<init>")
         let block = p.constructor_body(mut ctx, .Empty, pos)
         decl.definitions.push(.Method(0))
@@ -209,16 +226,22 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
     for i in start..end {
         let member = t.slots[i].child
         match t.kind(member) {
-            .ClassDeclaration | .InterfaceDeclaration | .AnnotationInterfaceDeclaration => {
+            .ClassDeclaration | .InterfaceDeclaration | .AnnotationInterfaceDeclaration | .RecordDeclaration => {
                 p.class_decl(mut ctx, member, package, source, .Some(binary), interface)
                 decl.definitions.push(.Member(ctx.classes.len() - 1))
             }
-            .ConstructorDeclaration => {
+            .ConstructorDeclaration | .CompactConstructorDeclaration => {
                 if p.identifier(t.child(member, .Name), mut ctx.symbols.names) != simple {
                     ctx.log.error(p.position(member), "invalid.meth.decl.ret.type.req", "invalid method declaration; return type required")
                 }
                 decl.definitions.push(.Method(decl.methods.len()))
-                decl.methods.push(p.method(mut ctx, member))
+                let method = p.method(mut ctx, member)
+                if t.kind(member) == .CompactConstructorDeclaration {
+                    method.record_method = .Compact
+                    method.params = component_parameters(decl)
+                    method.varargs = decl.component_varargs
+                }
+                decl.methods.push(move method)
             }
             .MethodDeclaration | .AnnotationElementDeclaration => {
                 decl.definitions.push(.Method(decl.methods.len()))
@@ -280,7 +303,7 @@ priv fn parse_unit(mut ctx: Context, file: u32, source: Source) {
                 let is_static = tree.child(item, .StaticKeyword) != .Empty
                 ctx.symbols.imports[file.to_u64()].clauses.push(Import { pos: p.position(node), owner, member, is_static })
             }
-            .ClassDeclaration | .InterfaceDeclaration | .AnnotationInterfaceDeclaration => p.class_decl(mut ctx, item, package, name)
+            .ClassDeclaration | .InterfaceDeclaration | .AnnotationInterfaceDeclaration | .RecordDeclaration => p.class_decl(mut ctx, item, package, name)
             .EmptyDeclaration => {}
             _ => p.unsupported(mut ctx.log, item)
         }
@@ -565,7 +588,7 @@ priv fn Parser.statement(p: Parser, mut ctx: Context, mut items: Vec<Statement>,
         .LocalClassOrInterfaceDeclaration => {
             let .Some((owner, package, source)) = p.enclosing else { p.unsupported(mut ctx.log, node); return }
             let item = t.child(node, .Declaration)
-            if !(t.kind(item) is .ClassDeclaration | .InterfaceDeclaration | .AnnotationInterfaceDeclaration) { p.unsupported(mut ctx.log, item); return }
+            if !(t.kind(item) is .ClassDeclaration | .InterfaceDeclaration | .AnnotationInterfaceDeclaration | .RecordDeclaration) { p.unsupported(mut ctx.log, item); return }
             p.class_decl(mut ctx, item, package, source, .Some(owner), false, true)
             .LocalClass(ctx.classes.len() - 1)
         }
@@ -627,10 +650,29 @@ priv fn Parser.statement(p: Parser, mut ctx: Context, mut items: Vec<Statement>,
     items.push(Statement { pos, kind })
 }
 
+priv fn Parser.parameter(p: Parser, mut ctx: Context, param: jolt.Element, last: bool) -> Parameter {
+    let t = p.tree
+    let id = t.child(param, .Name)
+    let ty = p.ty(mut ctx, t.child(param, .Type))
+    if t.child(param, .Ellipsis) != .Empty {
+        if !last { ctx.log.error(p.position(id), "varargs.must.be.last", "varargs parameter must be last") }
+        if ty.rank == 255 { ctx.log.error(p.position(id), "limit.dimensions", "array type has too many dimensions") }
+        else { ty.rank += 1 }
+    }
+    Parameter {
+        annotations: p.annotations(mut ctx, param)
+        type_offset: p.position(t.child(param, .Type)).offset
+        pos: p.position(id)
+        name: p.identifier(id, mut ctx.symbols.names)
+        flags: p.modifiers(mut ctx.log, param)
+        ty: p.dimensions(mut ctx.log, ty, param)
+    }
+}
+
 priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> MethodDecl {
     let t = p.tree
     let token = t.child(item, .Name)
-    let constructor = t.kind(item) == .ConstructorDeclaration
+    let constructor = t.kind(item) is .ConstructorDeclaration | .CompactConstructorDeclaration
     let name = if constructor { ctx.symbols.names.intern("<init>") } else { p.identifier(token, mut ctx.symbols.names) }
     let flags = p.modifiers(mut ctx.log, item)
     let scope = ctx.variables.len()
@@ -656,22 +698,8 @@ priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> Method
             p.unsupported(mut ctx.log, param)
             continue
         }
-        let id = t.child(param, .Name)
-        let ty = p.ty(mut ctx, t.child(param, .Type))
-        if t.child(param, .Ellipsis) != .Empty {
-            if i + 1 < end { ctx.log.error(p.position(id), "varargs.must.be.last", "varargs parameter must be last") }
-            if ty.rank == 255 { ctx.log.error(p.position(id), "limit.dimensions", "array type has too many dimensions") }
-            else { ty.rank += 1 }
-            method.varargs = true
-        }
-        method.params.push(Parameter {
-            annotations: p.annotations(mut ctx, param)
-            type_offset: p.position(t.child(param, .Type)).offset
-            pos: p.position(id)
-            name: p.identifier(id, mut ctx.symbols.names)
-            flags: p.modifiers(mut ctx.log, param)
-            ty: p.dimensions(mut ctx.log, ty, param)
-        })
+        method.params.push(p.parameter(mut ctx, param, i + 1 == end))
+        method.varargs = t.child(param, .Ellipsis) != .Empty
     }
     if !constructor {
         let result = p.ty(mut ctx, result_node)
@@ -681,7 +709,10 @@ priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> Method
         method.default_value = .Some(p.annotation_value(mut ctx, t.child(t.child(item, .Default), .Value)))
     }
     let body = t.child(item, .Body)
-    if constructor { method.body = .Some(p.constructor_body(mut ctx, body, method.pos)) }
+    if constructor {
+        let pos = if t.kind(item) == .CompactConstructorDeclaration { p.position(body) } else { method.pos }
+        method.body = .Some(p.constructor_body(mut ctx, body, pos))
+    }
     else if t.kind(body) == .Block { method.body = .Some(p.block(mut ctx, body)) }
     let (a, b) = t.bounds(t.child(t.child(item, .Throws), .Exceptions))
     for i in a..b {
@@ -747,6 +778,12 @@ priv fn Parser.expr_list(p: Parser, mut ctx: Context, args: jolt.Element) -> Arg
     Arguments { start: first, end: ctx.trees.arguments.len().to_u32() }
 }
 
+priv fn implicit_super(mut trees: Trees, pos: Position) -> Statement {
+    let args = Arguments { start: 0, end: 0 }
+    let call = add_expr(mut trees, Expr { pos, kind: .Constructor(.Super, args) })
+    Statement { pos, kind: .Exec(call) }
+}
+
 // An implicit constructor and an implicit super() use the same trees as
 // their source counterparts. In Java 25 the invocation may follow a prologue.
 priv fn Parser.constructor_body(p: Parser, mut ctx: Context, item: jolt.Element, pos: Position) -> Block {
@@ -754,9 +791,7 @@ priv fn Parser.constructor_body(p: Parser, mut ctx: Context, item: jolt.Element,
     let items: Vec<Statement> = []
     let (start, end) = t.bounds(t.child(item, .Entries))
     if !p.has_entry(start, end, .ConstructorInvocation) {
-        let args = Arguments { start: 0, end: 0 }
-        let call = add_expr(mut ctx.trees, Expr { pos, kind: .Constructor(.Super, args) })
-        items.push(Statement { pos, kind: .Exec(call) })
+        items.push(implicit_super(mut ctx.trees, pos))
     }
     let invoked = false
     for i in start..end {

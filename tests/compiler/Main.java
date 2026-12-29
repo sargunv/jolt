@@ -21,6 +21,10 @@ public class Main {
     System.out.println(Boxing.compute() + Boxing.recover(2));
     System.out.println(Varargs.run());
     System.out.println(Uses.run());
+    Row<String> row = new Row<>("id");
+    System.out.println(row.key() + row.count());
+    System.out.println(new Range(4, 2).equals(new Range(4, 4)));
+    System.out.println(new Checked(" sample ").name());
     Echo<String> words = new Echoing();
     System.out.println(words.echo("bridge"));
     System.out.println(Cleanup.nested("lock", 1) + Cleanup.calls);

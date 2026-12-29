@@ -41,11 +41,7 @@ priv fn concat_call(mut code: Code, mut pool: Pool, mut names: Names, move recip
     let args: Vec<Constant> = [string_constant(mut names, move recipe.units)]
     args.append_move(move recipe.constants)
     let entry = Bootstrap { handle: .Handle(factory, name, signature, 6, false), arguments: move args }
-    let index = bootstrap(mut pool, move entry)?
-    let constant = pool.put(names, .InvokeDynamic(index, name, desc))?
-    emit(mut code, 0xba, recipe.width, ty)?
-    code.instructions.push_u16_be(constant)
-    code.instructions.push_u16_be(0)
+    emit_dynamic(mut code, mut pool, names, move entry, name, desc, recipe.width, ty)?
 }
 
 priv fn eager_string(names: Names, ty: Type) -> bool {

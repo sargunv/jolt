@@ -93,8 +93,8 @@ pub fn compile(sources: [Source], mut path: classpath.ClassPath) -> Compilation 
             enter_bases(mut ctx.symbols, mut path, mut ctx.log, ctx.classes[ctx.classes.len() - 1 - i])?
         }
         check_cycles(mut ctx.log, ctx.symbols, ctx.classes)
-        for decl in ctx.classes {
-            member_enter(mut ctx.symbols, mut path, mut ctx.log, decl)?
+        for decl in mut ctx.classes {
+            member_enter(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, mut decl)?
         }
         if !ctx.trees.annotations.entries.is_empty() || !ctx.trees.annotations.values.is_empty() { enter_annotations(mut ctx, mut path)? }
         // Parsing stores a nest in postorder. Attribute its members in

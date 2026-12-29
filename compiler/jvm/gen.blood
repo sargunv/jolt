@@ -506,7 +506,7 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
     // before generating any method, retaining each declaring type.
     for owner in class.constant_owners { let _ = pool.put(names, .Class(owner))? }
     let flags = decl.flags & (PUBLIC | FINAL | ABSTRACT | INTERFACE | ANNOTATION)
-    let info = ClassInfo { annotations: decl.annotations, signature: class.signature, name: decl.binary, flags, source: decl.source, parent: class.parent }
+    let info = ClassInfo { components: decl.components, annotations: decl.annotations, signature: class.signature, name: decl.binary, flags, source: decl.source, parent: class.parent }
     if flags & INTERFACE == 0 { info.flags |= SUPER }
     if decl.flags & PROTECTED != 0 { info.flags |= PUBLIC }
     for interface in class.interfaces { info.interfaces.push(interface) }
@@ -561,19 +561,44 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
         }
         if outer.is_some() {
             let extra: u16 = if decl.flags & PRIVATE != 0 { SYNTHETIC } else { 0x8000 }
-            item.parameter_flags.push(FINAL | extra)
-            for p in decl.methods[i].params { item.parameter_flags.push(p.flags & FINAL) }
-            for _ in captures { item.parameter_flags.push(FINAL | SYNTHETIC) }
+            item.parameters.push((.None, FINAL | extra))
+            for p in decl.methods[i].params { item.parameters.push((.None, p.flags & FINAL)) }
+            for _ in captures { item.parameters.push((.None, FINAL | SYNTHETIC)) }
+        } else if declaration.record_method is .Implicit | .Compact | .Canonical {
+            let mandated: u16 = if declaration.record_method == .Compact { 0x8000 } else { 0 }
+            for p in declaration.params { item.parameters.push((.Some(p.name), (p.flags & FINAL) | mandated)) }
         } else if method.flags & BRIDGE != 0 {
             for j in 0..method.params.len() {
                 let flags = if declaration.params.get_view(j) is .Some(param) { param.flags & FINAL } else { 0 }
-                item.parameter_flags.push(SYNTHETIC | flags)
+                item.parameters.push((.None, SYNTHETIC | flags))
             }
         }
-        if decl.methods[i].body is .Some(body) {
-            item.code = .Some(method_code(mut pool, mut names, trees, decl.binary, method, body, outer, captures)?)
-        }
         info.methods.push(move item)
+    }
+    // Pool slots follow code generation order. The class file lists
+    // record constructors first, in declaration order.
+    let order = record_code_order(decl)
+    for step in 0..class.methods.len() {
+        let i = if order.is_empty() { step } else { order[step] }
+        let declaration = decl.methods[i]
+        let method = class.methods[i]
+        if declaration.record_method == .ObjectMethod {
+            info.methods[i].code = .Some(record_object_method(mut pool, mut names, class, decl.components ?? 0, method, line_number(trees, decl.pos))?)
+        } else if declaration.body is .Some(body) {
+            let ctor = names.text(method.name) == "<init>"
+            let outer: Option<Name> = if ctor { enclosing_type(nests, decl.binary) } else { .None }
+            let captures: [Capture] = class.captures[0..if ctor { class.captures.len() } else { 0 }]
+            info.methods[i].code = .Some(method_code(mut pool, mut names, trees, decl.binary, method, body, outer, captures)?)
+        }
+    }
+    if decl.components.is_some() {
+        let others: Vec<MethodInfo> = []
+        let all = std.mem.take(mut info.methods)
+        for method in move all {
+            if names.text(method.name) == "<init>" { info.methods.push(move method) }
+            else { others.push(move method) }
+        }
+        info.methods.append_move(move others)
     }
     write_class(mut names, move pool, info, nests, trees.annotations)?
 }
@@ -677,4 +702,56 @@ priv fn collect_type_annotations(mut annotations: Vec<TypeAnnotation>, store: An
             annotations.push(TypeAnnotation { id, site, rank })
         }
     }
+}
+
+priv fn emit_dynamic(mut code: Code, mut pool: Pool, names: Names, move entry: Bootstrap, name: Name, desc: Name, width: u16, ty: Type) fails { Limit } {
+    let index = bootstrap(mut pool, move entry)?
+    let constant = pool.put(names, .InvokeDynamic(index, name, desc))?
+    emit(mut code, 0xba, width, ty)?
+    code.instructions.push_u16_be(constant)
+    code.instructions.push_u16_be(0)
+}
+
+priv fn record_object_method(mut pool: Pool, mut names: Names, class: ClassSymbol, count: u64, method: MethodSymbol, line: u64) -> Code fails { Limit } {
+    let factory = names.intern("java/lang/runtime/ObjectMethods")
+    let name = names.intern("bootstrap")
+    let signature = names.intern("(Ljava/lang/invoke/MethodHandles\u{24}Lookup;Ljava/lang/String;Ljava/lang/invoke/TypeDescriptor;Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/invoke/MethodHandle;)Ljava/lang/Object;")
+    let labels = ""
+    for field in class.fields[0..count] {
+        if !labels.is_empty() { labels.push(";") }
+        labels.push(names.text(field.name))
+    }
+    let args: Vec<Constant> = [.Class(class.name), .String(names.intern(labels))]
+    for field in class.fields[0..count] {
+        args.push(.Handle(class.name, field.name, field.descriptor, 1, false))
+    }
+    let entry = Bootstrap { handle: .Handle(factory, name, signature, 6, false), arguments: move args }
+    let params: Vec<Type> = [Type { base: .Class(class.name) }]
+    for ty in method.params { params.push(ty) }
+    let desc = method_descriptor(mut names, params, method.result)
+    let width = params.len().to_u16()
+    let code = Code { max_locals: width }
+    mark_line(mut code, line)
+    for i in 0..params.len() { local_access(mut code, params[i], i.to_u16(), false)? }
+    emit_dynamic(mut code, mut pool, names, move entry, method.name, desc, width, method.result)?
+    emit(mut code, 0xac + family(method.result), 1, VOID)?
+    code
+}
+
+// The implicit constructor precedes source methods. Bridges are lowered
+// before the generated object methods and accessors.
+priv fn record_code_order(decl: ClassDecl) -> Vec<u64> {
+    if decl.components.is_none() { return [] }
+    let order: Vec<u64> = []
+    for phase in 0..3 {
+        for i in 0..decl.methods.len() {
+            let stage: u64 = match decl.methods[i].record_method {
+                .Implicit => 0
+                .ObjectMethod | .Accessor => 2
+                _ => 1
+            }
+            if stage == phase { order.push(i) }
+        }
+    }
+    order
 }
