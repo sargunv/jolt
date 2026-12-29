@@ -33,6 +33,8 @@ test "display width counts tabs and Unicode columns on the first line" {
     }
     let (width, more) = measure("ab中́c\r\nd")
     assert width == 5 && more
+    assert display_width("🇺🇳") == 2
+    assert display_width("a\u{2028}b") == 3
     assert display_width("x\u{7}é\tz") == 4
 }
 
