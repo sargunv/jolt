@@ -165,6 +165,7 @@ priv enum ExprKind {
     Binary(jolt.Kind, ExprId, ExprId)
     Concat(ExprId, ExprId)
     Assign(jolt.Kind, ExprId, ExprId)
+    ReadTarget(ExprId)
     Update(ExprId, i32, bool)
     Array(ArrayKind, Arguments, Option<Name>)
     Index(ExprId, ExprId)

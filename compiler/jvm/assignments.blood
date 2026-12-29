@@ -1,0 +1,181 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2022, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: jvm/Gen.java, jvm/Items.java
+
+namespace jolt_compiler
+
+priv fn increment_local(mut code: Code, mut pool: Pool, names: Names, slot: u16, delta: i32, prefix: bool, needed: bool) fails { Limit } {
+    if needed && !prefix { local_access(mut code, INT, slot, false)? }
+    if delta < -32768 || delta > 32767 {
+        local_access(mut code, INT, slot, false)?
+        let magnitude = if delta < 0 { delta.wrapping_neg() } else { delta }
+        load_constant(mut code, mut pool, names, .Integer(magnitude.cast_unsigned()), INT)?
+        emit(mut code, if delta < 0 { 0x64 } else { 0x60 }, 2, INT)?
+        local_access(mut code, INT, slot, true)?
+    } else if slot > 255 || delta < -128 || delta > 127 {
+        emit(mut code, 0xc4, 0, VOID)?
+        emit(mut code, 0x84, 0, VOID)?
+        code.instructions.push_u16_be(slot)
+        code.instructions.push_u16_be((delta & 65535).to_u16())
+    } else {
+        emit(mut code, 0x84, 0, VOID)?
+        code.instructions.push_byte(slot.to_u8())
+        code.instructions.push_byte((delta & 255).to_u8())
+    }
+    if needed && prefix { local_access(mut code, INT, slot, false)? }
+}
+
+// Leave the address on the stack until the store. A compound assignment
+// or update reads from a duplicate, evaluating each subexpression once.
+priv fn address(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, target: Expr) -> u8 fails { Limit, Abrupt } {
+    match target.kind {
+        .Index(array, index) => {
+            emit_expr(mut code, mut pool, mut names, trees, array)?
+            emit_expr(mut code, mut pool, mut names, trees, index)?
+            2
+        }
+        .Field(receiver, field) => {
+            let shared = field.flags & STATIC != 0
+            emit_receiver(mut code, mut pool, mut names, trees, receiver, shared)?
+            if shared { 0 } else { 1 }
+        }
+        .Local(_) => 0
+        _ => fail .Code
+    }
+}
+
+priv fn load_target(mut code: Code, mut pool: Pool, names: Names, target: Expr) fails { Limit } {
+    match target.kind {
+        .Index(_, _) => {
+            let array = code.stack[code.stack.len() - 2]
+            emit(mut code, 0x5c, 0, array)?
+            push_type(mut code, INT)?
+            emit(mut code, 0x2e + array_family(target.ty), 2, target.ty)?
+        }
+        .Field(_, field) => {
+            let shared = field.flags & STATIC != 0
+            if !shared {
+                let receiver = code.stack[code.stack.len() - 1]
+                emit(mut code, 0x59, 0, receiver)?
+            }
+            let index = pool.put(names, .Field(field.owner, field.name, field.descriptor))?
+            emit(mut code, if shared { 0xb2 } else { 0xb4 }, if shared { 0 } else { 1 }, target.ty)?
+            code.instructions.push_u16_be(index)
+        }
+        .Local(index) => {
+            let slot = physical_slot(code, index)
+            local_access(mut code, target.ty, slot, false)?
+        }
+        _ => fail .Code
+    }
+}
+
+// dup[_x1|_x2] or dup2[_x1|_x2] keeps the expression's result below
+// the zero, one or two address words consumed by the store.
+priv fn keep_value(mut code: Code, ty: Type, depth: u8) fails { Limit } {
+    let dup: u8 = if slots(ty) == 2 { 0x5c } else { 0x59 }
+    emit(mut code, dup + depth, 0, ty)?
+    let n = code.stack.len() - 2
+    for i in 0..depth.to_u64() { code.stack[n - i] = code.stack[n - i - 1] }
+    code.stack[n - depth.to_u64()] = ty
+}
+
+priv fn store_target(mut code: Code, mut pool: Pool, names: Names, target: Expr) fails { Limit } {
+    let ty = target.ty
+    let width = slots(ty)
+    match target.kind {
+        .Index(_, _) => emit(mut code, 0x4f + array_family(ty), 2 + width, VOID)?
+        .Local(index) => {
+            let slot = physical_slot(code, index)
+            local_access(mut code, ty, slot, true)?
+            if code.has_blank {
+                code.locals[slot.to_u64()] = ty
+                if width == 2 { code.locals[slot.to_u64() + 1] = VOID }
+            }
+        }
+        .Field(_, field) => {
+            let instance = field.flags & STATIC == 0
+            let index = pool.put(names, .Field(field.owner, field.name, field.descriptor))?
+            emit(mut code, if instance { 0xb5 } else { 0xb3 }, if instance { width + 1 } else { width }, VOID)?
+            code.instructions.push_u16_be(index)
+        }
+        _ => fail .Code
+    }
+}
+
+priv fn emit_assignment(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, expr: Expr, needed: bool) fails { Limit, Abrupt } {
+    match expr.kind {
+        .Update(operand, delta, prefix) => {
+            let target = expression(trees, operand)
+            if expr.ty == INT && target.kind is .Local(index) {
+                let slot = physical_slot(code, index)
+                increment_local(mut code, mut pool, names, slot, delta, prefix, needed)?
+                return
+            }
+            let depth = address(mut code, mut pool, mut names, trees, target)?
+            load_target(mut code, mut pool, names, target)?
+            if needed && !prefix { keep_value(mut code, expr.ty, depth)? }
+            let ty = promote(INT, expr.ty)
+            load_constant(mut code, mut pool, names, convert_constant(.Integer(1), ty.base), ty)?
+            let op: u8 = if delta < 0 { 0x64 } else { 0x60 }
+            emit(mut code, op + family(ty), 2 * slots(ty), ty)?
+            coerce(mut code, ty, expr.ty)?
+            if needed && prefix { keep_value(mut code, expr.ty, depth)? }
+            store_target(mut code, mut pool, names, target)?
+        }
+        .Assign(_, left, right) => {
+            let target = expression(trees, left)
+            let depth = address(mut code, mut pool, mut names, trees, target)?
+            emit_expr(mut code, mut pool, mut names, trees, right)?
+            if needed { keep_value(mut code, expr.ty, depth)? }
+            store_target(mut code, mut pool, names, target)?
+        }
+        _ => fail .Code
+    }
+}

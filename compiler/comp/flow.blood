@@ -152,6 +152,10 @@ priv fn Flow.expr(mut f: Flow, mut log: Diagnostics, id: ExprId) {
                 f.join(skip)
             } else { f.expr(mut log, right) }
         }
+        .ReadTarget(left) => {
+            let target = expression(f.trees, left)
+            if f.variable(target) is .Some(i) { f.read(mut log, target.pos, i) }
+        }
         .Local(_) | .Field(_, _) => {
             if e.kind is .Field(.Some(target), _) { f.expr(mut log, target) }
             if f.variable(e) is .Some(i) { f.read(mut log, e.pos, i) }

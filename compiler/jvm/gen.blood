@@ -240,6 +240,7 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
         }
         .Super => emit(mut code, 0x2a, 0, code.locals[0])?
         .Null => emit(mut code, 0x01, 0, Type { base: .Null })?
+        .ReadTarget(left) => load_target(mut code, mut pool, names, expression(trees, left))?
         .Update(_, _, _) | .Assign(_, _, _) => emit_assignment(mut code, mut pool, mut names, trees, expr, true)?
         .CaptureParam(offset) => {
             let slot = code.capture_base + offset
@@ -497,85 +498,6 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
         .Empty | .LocalClass(_) => {}
     }
     abrupt
-}
-
-priv fn emit_assignment(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, expr: Expr, needed: bool) fails { Limit, Abrupt } {
-    match expr.kind {
-        .Update(operand, delta, prefix) => {
-            let .Local(index) = expression(trees, operand).kind else { fail .Code }
-            let slot = physical_slot(code, index)
-            if expr.ty != INT {
-                let ty = promote(INT, expr.ty)
-                local_access(mut code, expr.ty, slot, false)?
-                let dup: u8 = if slots(ty) == 2 { 0x5c } else { 0x59 }
-                if needed && !prefix { emit(mut code, dup, 0, expr.ty)? }
-                load_constant(mut code, mut pool, names, convert_constant(.Integer(1), ty.base), ty)?
-                let op: u8 = if delta < 0 { 0x64 } else { 0x60 }
-                emit(mut code, op + family(ty), 2 * slots(ty), ty)?
-                coerce(mut code, ty, expr.ty)?
-                if needed && prefix { emit(mut code, dup, 0, expr.ty)? }
-                local_access(mut code, expr.ty, slot, true)?
-                return
-            }
-            if needed && !prefix { local_access(mut code, INT, slot, false)? }
-            if delta < -32768 || delta > 32767 {
-                local_access(mut code, INT, slot, false)?
-                let magnitude = if delta < 0 { delta.wrapping_neg() } else { delta }
-                load_constant(mut code, mut pool, names, .Integer(magnitude.cast_unsigned()), INT)?
-                emit(mut code, if delta < 0 { 0x64 } else { 0x60 }, 2, INT)?
-                local_access(mut code, INT, slot, true)?
-            } else if slot > 255 || delta < -128 || delta > 127 {
-                emit(mut code, 0xc4, 0, VOID)?
-                emit(mut code, 0x84, 0, VOID)?
-                code.instructions.push_u16_be(slot)
-                code.instructions.push_u16_be((delta & 65535).to_u16())
-            } else {
-                emit(mut code, 0x84, 0, VOID)?
-                code.instructions.push_byte(slot.to_u8())
-                code.instructions.push_byte((delta & 255).to_u8())
-            }
-            if needed && prefix { local_access(mut code, INT, slot, false)? }
-        }
-        .Assign(_, left, right) => {
-            let target = expression(trees, left).kind
-            if target is .Index(array, index) {
-                emit_expr(mut code, mut pool, mut names, trees, array)?
-                emit_expr(mut code, mut pool, mut names, trees, index)?
-            } else if target is .Field(receiver, field) {
-                emit_receiver(mut code, mut pool, mut names, trees, receiver, field.flags & STATIC != 0)?
-            }
-            emit_expr(mut code, mut pool, mut names, trees, right)?
-            let width = slots(expr.ty)
-            let instance = if target is .Field(_, field) { field.flags & STATIC == 0 } else { false }
-            if needed {
-                let dup: u8 = if width == 2 { 0x5c } else { 0x59 }
-                // dup[_x1|_x2] leaves a value below the receiver or array pair.
-                let depth: u8 = if target is .Index(_, _) { 2 } else if instance { 1 } else { 0 }
-                emit(mut code, dup + depth, 0, expr.ty)?
-                let n = code.stack.len() - 2
-                for i in 0..depth.to_u64() { code.stack[n - i] = code.stack[n - i - 1] }
-                code.stack[n - depth.to_u64()] = expr.ty
-            }
-            match target {
-                .Index(_, _) => emit(mut code, 0x4f + array_family(expr.ty), 2 + width, VOID)?
-                .Local(index) => {
-                    let slot = physical_slot(code, index)
-                    local_access(mut code, expr.ty, slot, true)?
-                    if code.has_blank {
-                        code.locals[slot.to_u64()] = expr.ty
-                        if width == 2 { code.locals[slot.to_u64() + 1] = VOID }
-                    }
-                }
-                .Field(_, field) => {
-                    let index = pool.put(names, .Field(field.owner, field.name, field.descriptor))?
-                    emit(mut code, if instance { 0xb5 } else { 0xb3 }, if instance { width + 1 } else { width }, VOID)?
-                    code.instructions.push_u16_be(index)
-                }
-                _ => fail .Code
-            }
-        }
-        _ => fail .Code
-    }
 }
 
 priv fn generate(mut names: Names, trees: Trees, decl: ClassDecl, class: ClassSymbol, nests: Nests) -> Vec<u8> fails { Limit } {

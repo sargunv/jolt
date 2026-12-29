@@ -108,7 +108,7 @@ priv fn parse_assignment(mut p: Parser) -> Completed {
     }
 
     let assignment = lhs.first
-    if !is_assignment_target_syntax(lhs.kind) {
+    if !is_assignment_target_syntax(lhs.kind) || (lhs.kind == .ParenthesizedExpression && p.mode != .Compiler) {
         p.error_expected("expected assignment left-hand side")
         p.reduce(assignment, .Bogus)
     }

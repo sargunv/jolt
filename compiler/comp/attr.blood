@@ -80,7 +80,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         .Lambda(index) => {
             expr = attr_lambda(mut symbols, mut path, mut trees, mut log, mut env, index, expr.pos, expected)?
         }
-        .Closure(_, _) => return expr.ty
+        .Closure(_, _) | .ReadTarget(_) => return expr.ty
         .Switch(index) => {
             let _ = attr_switch(mut symbols, mut path, mut trees, mut log, mut env, index, true)?
             expr.ty = trees.switches[index.to_u64()].result
@@ -175,18 +175,20 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, left, if op == .Assign { .Store } else { .Value })?
             let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, right, .Value, ty)?
             let destination = expression(trees, left).kind
-            if !(destination is .Local(_)) && !(op == .Assign && destination is .Field(_, _) | .Index(_, _)) {
+            if ty == ERROR { return ERROR }
+            if !(destination is .Local(_) | .Field(_, _) | .Index(_, _)) {
                 log.report(Diagnostic { severity: .Unsupported, position: .Some(expr.pos), key: "jolt.unsupported", message: "unsupported assignment target" })
                 return ERROR
             }
             let operand = expression(trees, right)
-            if op is .PlusEq | .MinusEq && ty == INT && operand.ty == INT && operand.kind is .Literal(.Integer(bits)) {
+            if destination is .Local(_) && op is .PlusEq | .MinusEq && ty == INT && operand.ty == INT && operand.kind is .Literal(.Integer(bits)) {
                 let delta = if op == .PlusEq { bits } else { bits.wrapping_neg() }
                 trees.expressions[id.index.to_u64()] = Expr { pos: expr.pos, kind: .Update(left, delta.cast_signed(), true), ty }
                 return ty
             }
-            let value = right
-            if op != .Assign {
+            if op == .Assign {
+                assign(mut trees, mut log, mut symbols, mut path, right, ty)?
+            } else {
                 let operator: jolt.Kind = match op {
                     .PlusEq => .Plus
                     .MinusEq => .Minus
@@ -201,19 +203,21 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     .UnsignedRShiftEq => .UnsignedRShift
                     _ => .Unknown
                 }
-                let load = add_expr(mut trees, expression(trees, left))
+                let load = add_expr(mut trees, Expr { pos: expr.pos, ty, kind: .ReadTarget(left) })
                 let operation = Expr { pos: expr.pos, kind: .Binary(operator, load, right) }
                 binary(mut trees, mut log, mut symbols.names, mut operation, operator, load, right)
-                value = add_expr(mut trees, operation)
+                let value = add_expr(mut trees, operation)
+                if numeric(ty) && numeric(operation.ty) { convert(mut trees, value, ty) }
+                else { assign(mut trees, mut log, mut symbols, mut path, value, ty)? }
                 expr.kind = .Assign(.Assign, left, value)
             }
-            assign(mut trees, mut log, mut symbols, mut path, value, ty)?
             expr.ty = ty
         }
         .Update(operand, _, _) => {
             check_writable(mut log, symbols.names, env, expression(trees, operand))
             expr.ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand)?
-            if !numeric(expr.ty) || !(expression(trees, operand).kind is .Local(_)) {
+            if expr.ty == ERROR { return ERROR }
+            if !numeric(expr.ty) || !(expression(trees, operand).kind is .Local(_) | .Field(_, _) | .Index(_, _)) {
                 log.report(Diagnostic { severity: .Unsupported, position: .Some(expr.pos), key: "jolt.unsupported", message: "unsupported increment or decrement" })
             }
         }

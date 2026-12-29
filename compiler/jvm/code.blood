@@ -109,6 +109,15 @@ priv fn pop(mut code: Code, width: u16) fails { Limit } {
     if code.depth != target { fail .Stack }
 }
 
+priv fn push_type(mut code: Code, produced: Type) fails { Limit } {
+    if produced != VOID {
+        if slots(produced) > std.u16.MAX - code.depth { fail .Stack }
+        code.depth += slots(produced)
+        code.stack.push(produced)
+        code.max_stack = std.num.max(code.max_stack, code.depth)
+    }
+}
+
 priv fn emit(mut code: Code, opcode: u8, consumed: u16, produced: Type) fails { Limit } {
     let pc = code.instructions.len()
     if pc >= 65535 { fail .Code }
@@ -122,12 +131,7 @@ priv fn emit(mut code: Code, opcode: u8, consumed: u16, produced: Type) fails { 
         code.pending_frame = false
     }
     pop(mut code, consumed)?
-    if produced != VOID {
-        if slots(produced) > std.u16.MAX - code.depth { fail .Stack }
-        code.depth += slots(produced)
-        code.stack.push(produced)
-        code.max_stack = std.num.max(code.max_stack, code.depth)
-    }
+    push_type(mut code, produced)?
     code.instructions.push_byte(opcode)
     code.falls = !(opcode is 0xa7 | 0xaa | 0xab | 0xac | 0xad | 0xae | 0xaf | 0xb0 | 0xb1 | 0xbf)
 }

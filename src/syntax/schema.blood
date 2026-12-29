@@ -214,7 +214,7 @@ priv fn is_expression(kind: Kind) -> bool {
 }
 
 priv fn is_assignment_target_syntax(kind: Kind) -> bool {
-    kind is .NameExpression | .FieldAccessExpression | .ArrayAccessExpression | .Bogus
+    kind is .NameExpression | .FieldAccessExpression | .ArrayAccessExpression | .ParenthesizedExpression | .Bogus
 }
 
 priv fn is_method_invocation_form_syntax(kind: Kind) -> bool {
