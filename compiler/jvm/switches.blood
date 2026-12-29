@@ -28,14 +28,13 @@ namespace jolt_compiler
 
 // JVMS 6.5. Both formats align their default offset on a four-byte
 // boundary and use signed offsets relative to the dispatch opcode.
-priv fn switch_table(mut code: Code, trees: Trees, tree: Switch) -> (u64, u64, Vec<(u64, u64)>) fails { Limit } {
-    let keys: Vec<(i32, u64)> = []
-    for i in 0..tree.cases.len() {
-        for label in tree.cases[i].labels {
-            let .Literal(.Integer(n)) = expression(trees, label).kind else { fail .Code }
-            keys.push((n.cast_signed(), i))
-        }
-    }
+priv struct SwitchTable {
+    priv pc: u64
+    priv fallback: u64
+    priv patches: Vec<(u64, u64)>
+}
+
+priv fn switch_table(mut code: Code, move keys: Vec<(i32, u64)>, count: u64) -> SwitchTable fails { Limit } {
     keys.sort_by_key { key => key.0 }
     let n = keys.len()
     let span = if n == 0 { 0u64 } else { (keys[n - 1].0.to_i64() - keys[0].0.to_i64() + 1).to_u64() }
@@ -52,7 +51,7 @@ priv fn switch_table(mut code: Code, trees: Trees, tree: Switch) -> (u64, u64, V
         code.instructions.push_u32_be(keys[n - 1].0.cast_unsigned())
         let j = 0u64
         for k in 0..span {
-            let target = tree.cases.len()
+            let target = count
             if keys[j].0.to_i64() == keys[0].0.to_i64() + k.to_i64() {
                 target = keys[j].1
                 j += 1
@@ -68,7 +67,14 @@ priv fn switch_table(mut code: Code, trees: Trees, tree: Switch) -> (u64, u64, V
             code.instructions.push_u32_be(0)
         }
     }
-    (pc, at, move patches)
+    SwitchTable { pc, fallback: at, patches: move patches }
+}
+
+priv fn patch_table(mut code: Code, table: SwitchTable, offsets: [u32], fallback: u32) {
+    code.instructions.put_u32_be(table.fallback, fallback)
+    for (address, target) in table.patches {
+        code.instructions.put_u32_be(address, if target < offsets.len() { offsets[target] } else { fallback })
+    }
 }
 
 priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, index: u32, result: Type) -> bool fails { Limit, Abrupt } {
@@ -76,6 +82,41 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
     let value = tree.result != VOID
     let base = code.locals.len()
     let previous = if value { std.mem.replace(mut code.spill, Spill {}) } else { Spill {} }
+    // String and pattern dispatch evaluate the selector once before
+    // saving the stack for any protected switch arms.
+    mark_line(mut code, line_number(trees, tree.pos))
+    let ty = expression(trees, tree.selector).ty
+    let keys: Vec<(i32, u64)> = []
+    let labels: Vec<Constant> = []
+    for i in 0..tree.cases.len() {
+        for label in tree.cases[i].labels {
+            let expr = expression(trees, label)
+            if expr.kind is .Null { keys.push((-1, i)); continue }
+            let .Literal(key) = expr.kind else { fail .Code }
+            if tree.dispatch == .Integral {
+                let .Integer(n) = key else { fail .Code }
+                keys.push((n.cast_signed(), i))
+            } else {
+                keys.push((labels.len().to_i32(), i))
+                labels.push(key)
+            }
+        }
+    }
+    if tree.dispatch != .Integral {
+        emit_expr(mut code, mut pool, mut names, trees, tree.selector)?
+        if tree.cases.is_empty() {
+            emit(mut code, 0x59, 0, ty)?
+            require_non_null(mut code, mut pool, mut names, ty)?
+            drop_value(mut code, ty)?
+            drop_value(mut code, ty)?
+            return false
+        }
+        let input = store_temp(mut code, ty)?
+        let seed = if tree.dispatch == .String { std.u32.MAX } else { 0u32 }
+        load_constant(mut code, mut pool, names, .Integer(seed), INT)?
+        let state = store_temp(mut code, INT)?
+        if tree.dispatch == .String { string_index(mut code, mut pool, mut names, ty, input, state, labels)? }
+    }
     // Exception handlers start with just the exception on the operand
     // stack. Save enclosing operands once and reload them at every yield.
     if tree.spill {
@@ -89,13 +130,15 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
         reserve_local(mut code, tree.result, false)
         code.max_locals = std.num.max(code.max_locals, code.locals.len().to_u16())
     }
-    mark_line(mut code, line_number(trees, tree.pos))
-    emit_expr(mut code, mut pool, mut names, trees, tree.selector)?
-    if tree.cases.is_empty() {
-        drop_value(mut code, INT)?
-        return false
+    match tree.dispatch {
+        .Integral => {
+            emit_expr(mut code, mut pool, mut names, trees, tree.selector)?
+            if tree.cases.is_empty() { drop_value(mut code, INT)?; return false }
+        }
+        .String => local_access(mut code, INT, base.to_u16() + 1, false)?
+        .Dynamic => type_switch(mut code, mut pool, mut names, ty, base.to_u16(), move labels)?
     }
-    let (pc, at, patches) = switch_table(mut code, trees, tree)?
+    let table = switch_table(mut code, move keys, tree.cases.len())?
     let level = if value { code.yield_level } else { code.break_level }
     if value { code.yield_level = code.regions.len() } else { code.break_level = code.regions.len() }
     let outer = if value { std.mem.replace(mut code.yields, Branches {}) } else { std.mem.replace(mut code.breaks, Branches {}) }
@@ -108,7 +151,7 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
     for i in 0..tree.cases.len() {
         let arm = tree.cases[i]
         if arm.fallback { fallback = i }
-        offsets.push((code.instructions.len() - pc).to_u32())
+        offsets.push((code.instructions.len() - table.pc).to_u32())
         for j in 0..entry.len() { code.locals[j] = entry[j] }
         for j in scope..code.locals.len() { code.locals[j] = ERROR }
         code.pending_frame = true
@@ -128,7 +171,7 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
     code.locals.truncate(scope)
     if value {
         if live {
-            mark_line(mut code, line_number(trees, tree.end))
+            mark_line(mut code, line_number(trees, if tree.dispatch == .String { tree.pos } else { tree.end }))
             for i in 0..code.spill.stack.len() {
                 let ty = code.spill.stack[code.spill.stack.len() - 1 - i].0
                 code.stack.push(ty)
@@ -138,16 +181,13 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
             code.depth += slots(tree.result)
         }
         code.spill = move previous
-        code.locals.truncate(base)
     }
-    offsets.push((code.instructions.len() - pc).to_u32())
+    code.locals.truncate(base)
+    let default_offset = if fallback < offsets.len() { offsets[fallback] } else { (code.instructions.len() - table.pc).to_u32() }
     if fallback == tree.cases.len() {
         resolve_pending(mut code, code.instructions.len())?
         code.pending_frame = true
     }
-    code.instructions.put_u32_be(at, offsets[fallback])
-    for (address, target) in patches {
-        code.instructions.put_u32_be(address, if target == tree.cases.len() { offsets[fallback] } else { offsets[target] })
-    }
+    patch_table(mut code, table, offsets, default_offset)
     !live
 }

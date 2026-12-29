@@ -36,4 +36,20 @@ class Switches {
     }
     return total;
   }
+
+  static int hash(String word) {
+    return switch (word) {
+      case "Ea" -> 1;
+      case "FB" -> 2;
+      case "Aa", "🚀" -> 3;
+      default -> 0;
+    };
+  }
+
+  static int nullable(String word) {
+    return switch (word) {
+      case "yes" -> 1;
+      case null, default -> 0;
+    };
+  }
 }

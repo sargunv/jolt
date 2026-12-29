@@ -33,14 +33,24 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let i = index.to_u64()
     let selector = trees.switches[i].selector
     let pos = trees.switches[i].pos
-    let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, selector)?
-    let ty = unbox(mut trees, mut symbols.names, selector)
-    if !integral(ty) || ty == LONG {
-        if ty != ERROR {
-            log.report(Diagnostic { severity: .Unsupported, position: .Some(pos), key: "jolt.unsupported", message: "switch selector type" })
+    let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, selector)?
+    if source == ERROR { return false }
+    let nullable = false
+    for arm in trees.switches[i].cases {
+        for id in arm.labels {
+            if expression(trees, id).kind is .Null { nullable = true }
         }
-        return false
     }
+    let ty = unboxed(symbols.names, source)
+    let dispatch: Dispatch = if nullable && reference(source) { .Dynamic }
+        else if is_string(symbols.names, source) { .String }
+        else if integral(ty) && ty != LONG { .Integral }
+        else {
+            log.report(Diagnostic { severity: .Unsupported, position: .Some(pos), key: "jolt.unsupported", message: "switch selector type" })
+            return false
+        }
+    trees.switches[i].dispatch = dispatch
+    if dispatch == .Integral { let _ = unbox(mut trees, mut symbols.names, selector) }
     let saved = (env.breakable, env.continuable, env.has_break, env.yielding)
     env.breakable = !value
     env.has_break = false
@@ -55,7 +65,8 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     }
     let slot = env.slot
     let scope = env.locals.len()
-    let seen: Set<u32> = Set.new()
+    let seen: Set<Constant> = Set.new()
+    let seen_null = false
     let fallback = false
     let abrupt = false
     for j in 0..trees.switches[i].cases.len() {
@@ -66,10 +77,15 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         }
         for k in 0..trees.switches[i].cases[j].labels.len() {
             let label = trees.switches[i].cases[j].labels[k]
+            if expression(trees, label).kind is .Null && nullable && reference(source) {
+                if seen_null { log.error(expression(trees, label).pos, "duplicate.case.label", "duplicate case label") }
+                seen_null = true
+                continue
+            }
             attr_init(mut symbols, mut path, mut trees, mut log, mut env, label, ty)?
             let expr = expression(trees, label)
-            if expr.kind is .Literal(.Integer(n)) {
-                if !seen.insert(n) { log.error(expr.pos, "duplicate.case.label", "duplicate case label") }
+            if expr.kind is .Literal(key) && key is .Integer(_) | .String(_) | .StringUnits(_) {
+                if !seen.insert(key) { log.error(expr.pos, "duplicate.case.label", "duplicate case label") }
             } else if expr.ty != ERROR { log.error(expr.pos, "const.expr.req", "constant expression required") }
         }
         let body = trees.switches[i].cases[j].body

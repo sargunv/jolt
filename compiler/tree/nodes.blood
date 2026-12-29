@@ -235,7 +235,11 @@ priv struct Case {
     priv body: Block
 }
 
+@derive(Copy, Eq)
+priv enum Dispatch { Integral, String, Dynamic }
+
 priv struct Switch {
+    priv dispatch: Dispatch = .Integral
     priv yields: Vec<ExprId> = []
     priv spill: bool = false
     priv end: Position
