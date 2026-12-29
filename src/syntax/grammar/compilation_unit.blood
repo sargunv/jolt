@@ -22,37 +22,30 @@ pub fn Parser.parse_compilation_unit(mut p: Parser) {
             p.error_unexpected_top_level_token()
         }
     }
-    let _ = p.complete(items, .CompilationUnitItemList)
+    p.reduce(items, .CompilationUnitItemList)
 
     p.bump()
-    let _ = p.complete(unit, .CompilationUnit)
-
+    p.reduce(unit, .CompilationUnit)
 }
 
 priv fn Parser.parse_package_declaration(mut p: Parser) {
     let package = p.pending
     p.parse_annotations()
-    let _ = p.expect(.PackageKw, "expected `package`")
+    p.expect(.PackageKw, "expected `package`")
     let _ = p.consume_qualified_name_required()
-    let _ = p.expect(
-        .Semicolon,
-        "expected `;` after package declaration",
-    )
-    let _ = p.complete(package, .PackageDeclaration)
+    p.expect(.Semicolon, "expected `;` after package declaration")
+    p.reduce(package, .PackageDeclaration)
 }
 
 priv fn Parser.parse_import_declaration(mut p: Parser) {
     let import = p.pending
-    let _ = p.expect(.ImportKw, "expected `import`")
+    p.expect(.ImportKw, "expected `import`")
 
     if p.at_contextual("module") && p.nth(1) == .Identifier {
         p.bump()
         let _ = p.consume_qualified_name_required()
-        let _ = p.expect(
-            .Semicolon,
-            "expected `;` after module import",
-        )
-        let _ = p.complete(import, .ImportDeclaration)
+        p.expect(.Semicolon, "expected `;` after module import")
+        p.reduce(import, .ImportDeclaration)
         return
     }
 
@@ -73,13 +66,10 @@ priv fn Parser.parse_import_declaration(mut p: Parser) {
         {
             p.bump()
         }
-        let _ = p.complete(suffix, .Bogus)
+        p.reduce(suffix, .Bogus)
     }
-    let _ = p.expect(
-        .Semicolon,
-        "expected `;` after import declaration",
-    )
-    let _ = p.complete(import, .ImportDeclaration)
+    p.expect(.Semicolon, "expected `;` after import declaration")
+    p.reduce(import, .ImportDeclaration)
 }
 
 priv fn Parser.parse_module_declaration(mut p: Parser) {
@@ -108,13 +98,10 @@ priv fn Parser.parse_module_declaration(mut p: Parser) {
             p.parse_module_directive()
         }
     }
-    let _ = p.complete(directives, .ModuleDirectiveList)
-    let _ = p.expect(
-        .RBrace,
-        "expected `}` after module declaration",
-    )
+    p.reduce(directives, .ModuleDirectiveList)
+    p.expect(.RBrace, "expected `}` after module declaration")
 
-    let _ = p.complete(module, .ModuleDeclaration)
+    p.reduce(module, .ModuleDeclaration)
 }
 
 priv fn Parser.parse_module_directive(mut p: Parser) {
@@ -128,29 +115,20 @@ priv fn Parser.parse_module_directive(mut p: Parser) {
             p.bump()
             p.consume_qualified_name_required_until(token_set([.Semicolon, .RBrace]))
             p.parse_optional_module_target_clause()
-            let _ = p.expect(
-                .Semicolon,
-                "expected `;` after exports directive",
-            )
+            p.expect(.Semicolon, "expected `;` after exports directive")
             .ExportsDirective
         }
         "opens" => {
             p.bump()
             p.consume_qualified_name_required_until(token_set([.Semicolon, .RBrace]))
             p.parse_optional_module_target_clause()
-            let _ = p.expect(
-                .Semicolon,
-                "expected `;` after opens directive",
-            )
+            p.expect(.Semicolon, "expected `;` after opens directive")
             .OpensDirective
         }
         "uses" => {
             p.bump()
             p.consume_qualified_name_required_until(token_set([.Semicolon, .RBrace]))
-            let _ = p.expect(
-                .Semicolon,
-                "expected `;` after uses directive",
-            )
+            p.expect(.Semicolon, "expected `;` after uses directive")
             .UsesDirective
         }
         "provides" => {
@@ -163,7 +141,7 @@ priv fn Parser.parse_module_directive(mut p: Parser) {
             .Bogus
         }
     }
-    let _ = p.complete(directive, kind)
+    p.reduce(directive, kind)
 }
 
 priv fn Parser.parse_requires_directive_rest(mut p: Parser) {
@@ -175,22 +153,16 @@ priv fn Parser.parse_requires_directive_rest(mut p: Parser) {
     {
         p.bump()
     }
-    let _ = p.complete(modifiers, .RequiresModifierList)
+    p.reduce(modifiers, .RequiresModifierList)
     p.consume_qualified_name_required_until(token_set([.Semicolon, .RBrace]))
-    let _ = p.expect(
-        .Semicolon,
-        "expected `;` after requires directive",
-    )
+    p.expect(.Semicolon, "expected `;` after requires directive")
 }
 
 priv fn Parser.parse_provides_directive_rest(mut p: Parser) {
     p.bump()
     p.consume_qualified_name_required_until(token_set([.Semicolon, .RBrace]))
     p.parse_module_implementation_clause()
-    let _ = p.expect(
-        .Semicolon,
-        "expected `;` after provides directive",
-    )
+    p.expect(.Semicolon, "expected `;` after provides directive")
 }
 
 priv fn Parser.parse_module_implementation_clause(mut p: Parser) {
@@ -201,8 +173,8 @@ priv fn Parser.parse_module_implementation_clause(mut p: Parser) {
     while p.eat(.Comma) {
         p.parse_module_name_list_item()
     }
-    let _ = p.complete(implementations, .ModuleNameList)
-    let _ = p.complete(implementation, .ModuleImplementationClause)
+    p.reduce(implementations, .ModuleNameList)
+    p.reduce(implementation, .ModuleImplementationClause)
 }
 
 priv fn Parser.parse_module_name_list_item(mut p: Parser) {
@@ -210,7 +182,7 @@ priv fn Parser.parse_module_name_list_item(mut p: Parser) {
 }
 
 priv fn Parser.parse_optional_module_target_clause(mut p: Parser) {
-    if !p.at_contextual("to") && !p.lookahead().at_name_segment() {
+    if !p.at_contextual("to") && !p.at(.Identifier) {
         return
     }
 
@@ -221,6 +193,6 @@ priv fn Parser.parse_optional_module_target_clause(mut p: Parser) {
     while p.eat(.Comma) {
         p.parse_module_name_list_item()
     }
-    let _ = p.complete(modules, .ModuleNameList)
-    let _ = p.complete(clause, .ModuleTargetClause)
+    p.reduce(modules, .ModuleNameList)
+    p.reduce(clause, .ModuleTargetClause)
 }

@@ -12,7 +12,7 @@ priv struct Reduction {
 }
 
 @derive(Copy)
-pub struct Completed {
+priv struct Completed {
     priv first: u64
     priv kind: Kind
 }
@@ -100,10 +100,8 @@ pub fn Parser.eat(mut p: Parser, kind: Kind) -> bool {
     true
 }
 
-pub fn Parser.expect(mut p: Parser, kind: Kind, message: str) -> bool {
-    if p.eat(kind) { return true }
-    p.error_expected(message)
-    false
+pub fn Parser.expect(mut p: Parser, kind: Kind, message: str) {
+    if !p.eat(kind) { p.error_expected(message) }
 }
 
 pub fn Parser.at_contextual(p: Parser, text: str) -> bool {
@@ -141,10 +139,16 @@ pub fn Parser.error_unexpected(mut p: Parser, message: str) {
     p.error("unexpected_syntax", message)
 }
 
-pub fn Parser.complete(mut p: Parser, first: u64, kind: Kind) -> Completed {
+pub fn Parser.reduce(mut p: Parser, first: u64, kind: Kind) {
     let end = p.pos + p.prefixes.len()
     p.reductions.push(Reduction { first: first.to_u32(), kind, end: end.to_u32() })
     p.pending = first + 1
+}
+
+/// Expressions and types can become the left child of a larger node.
+/// Keep the child's start and kind for the enclosing rule.
+pub fn Parser.complete(mut p: Parser, first: u64, kind: Kind) -> Completed {
+    p.reduce(first, kind)
     Completed { first, kind }
 }
 
@@ -155,7 +159,7 @@ pub fn Parser.advance_loop(mut p: Parser, mut last: u64) -> bool {
         let bad = p.pending
         p.error_unexpected("unexpected token")
         p.bump()
-        let _ = p.complete(bad, .Bogus)
+        p.reduce(bad, .Bogus)
         if p.at_eof() { return false }
     }
     last = p.pos + p.prefixes.len()

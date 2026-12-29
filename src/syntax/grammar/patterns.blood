@@ -2,7 +2,7 @@ namespace jolt
 
 // Patterns: type patterns and record patterns.
 @derive(Copy, Eq)
-pub enum PatternStart {
+priv enum PatternStart {
     Type,
     Record,
 }
@@ -24,9 +24,9 @@ priv fn Parser.parse_pattern_type(mut p: Parser) {
         let bogus_type = p.pending
         p.error_expected("expected reference type")
         p.bump()
-        let _ = p.complete(bogus_type, .Bogus)
+        p.reduce(bogus_type, .Bogus)
     } else {
-        let _ = p.parse_reference_type()
+        p.parse_reference_type()
     }
 }
 
@@ -34,17 +34,16 @@ priv fn Parser.parse_pattern_type(mut p: Parser) {
 priv fn Parser.parse_type_pattern_until(mut p: Parser, stops: TokenSet, parse_type: (mut Parser) -> ()) {
     let pattern = p.pending
     p.parse_variable_modifiers()
-    let _ = parse_type(mut p)
+    parse_type(mut p)
     p.expect_variable_identifier("expected pattern variable name")
-    let _ = p.parse_array_dimensions()
-    let pattern = p.complete(pattern, .TypePattern)
+    p.parse_array_dimensions()
+    p.reduce(pattern, .TypePattern)
 
     if !p.at_eof()
         && !p.at_any(stops)
         && !p.at_contextual("when")
         && p.binary_operator().is_none()
     {
-        let bogus = pattern.first
         p.error_unexpected("invalid type pattern declaration")
         while !p.at_eof()
             && !p.at_any(stops)
@@ -53,27 +52,23 @@ priv fn Parser.parse_type_pattern_until(mut p: Parser, stops: TokenSet, parse_ty
         {
             p.bump()
         }
-        let _ = p.complete(bogus, .Bogus)
+        p.reduce(pattern, .Bogus)
     }
 }
 
 priv fn Parser.parse_record_pattern(mut p: Parser) {
     let pattern = p.pending
-    let _ = p.parse_class_type()
-    if !p.eat(.LParen) {
-        p.error_expected("expected `(` in record pattern")
-    }
+    p.parse_class_type()
+    p.expect(.LParen, "expected `(` in record pattern")
     let components = p.pending
     p.parse_comma_separated(
         "expected component pattern",
         { parser => parser.at(.RParen) },
         { mut parser => parser.parse_component_pattern(); .Parsed },
     )
-    let _ = p.complete(components, .ComponentPatternList)
-    if !p.eat(.RParen) {
-        p.error_expected("expected `)` after record pattern")
-    }
-    let _ = p.complete(pattern, .RecordPattern)
+    p.reduce(components, .ComponentPatternList)
+    p.expect(.RParen, "expected `)` after record pattern")
+    p.reduce(pattern, .RecordPattern)
 }
 
 priv fn Parser.parse_component_pattern(mut p: Parser) {
@@ -81,7 +76,7 @@ priv fn Parser.parse_component_pattern(mut p: Parser) {
     if p.at(.UnderscoreKw) {
         let match_all = p.pending
         p.bump()
-        let _ = p.complete(match_all, .MatchAllPattern)
+        p.reduce(match_all, .MatchAllPattern)
     } else if p.pattern_start() is .Some(.Record) {
         p.parse_pattern_until(.Record, token_set([.Comma, .RParen]))
     } else {
@@ -90,5 +85,5 @@ priv fn Parser.parse_component_pattern(mut p: Parser) {
             let _ = parser.parse_type()
         })
     }
-    let _ = p.complete(component, .ComponentPattern)
+    p.reduce(component, .ComponentPattern)
 }

@@ -9,9 +9,9 @@ pub fn Parser.pattern_start(p: Parser) -> Option<PatternStart> {
 
     let _ = lookahead.skip_type()
     if lookahead.at_variable_identifier() {
-        .Some(PatternStart.Type)
+        .Some(.Type)
     } else if lookahead.at(.LParen) {
-        .Some(PatternStart.Record)
+        .Some(.Record)
     } else {
         .None
     }

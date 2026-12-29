@@ -4,14 +4,14 @@ pub fn Parser.error_unexpected_top_level_token(mut p: Parser) {
     let error = p.pending
     p.error_unexpected("unexpected token at top level")
     p.recover_top_level()
-    let _ = p.complete(error, .Bogus)
+    p.reduce(error, .Bogus)
 }
 
 pub fn Parser.error_unexpected_module_token(mut p: Parser) {
     let error = p.pending
     p.error_unexpected("unexpected token in module declaration")
     p.recover_module_directive()
-    let _ = p.complete(error, .Bogus)
+    p.reduce(error, .Bogus)
 }
 
 pub fn Parser.recover_top_level(mut p: Parser) {

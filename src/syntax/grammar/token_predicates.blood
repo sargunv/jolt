@@ -9,7 +9,7 @@ pub fn Parser.bump_type_modifier(mut p: Parser) {
         for _ in 0..width {
             p.bump()
         }
-        let _ = p.complete(modifier, .NonSealedModifier)
+        p.reduce(modifier, .NonSealedModifier)
     } else {
         p.bump()
     }

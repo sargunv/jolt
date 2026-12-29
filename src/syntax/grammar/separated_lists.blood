@@ -1,7 +1,7 @@
 namespace jolt
 
 @derive(Copy)
-pub enum SeparatedElement {
+priv enum SeparatedElement {
     Parsed
     ConsumedSeparator
     Stop

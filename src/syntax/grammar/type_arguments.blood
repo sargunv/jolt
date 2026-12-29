@@ -1,7 +1,7 @@
 namespace jolt
 
 pub fn Parser.at_type_argument_close(p: Parser) -> bool {
-    p.lookahead().at_type_argument_close()
+    is_gt_family(p.current())
 }
 
 /// Consumes one `>`, splitting it off a longer `>`-family token.

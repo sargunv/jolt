@@ -9,7 +9,6 @@ priv fn is_assignment_operator(kind: Kind) -> bool {
 /// The precedence of a binary operator token, from 1 (`||`) to 10 (`*`).
 /// `instanceof` shares the relational level.
 priv fn binary_precedence(kind: Kind) -> Option<u8> {
-
     .Some(match kind {
         .OrOr => 1,
         .AndAnd => 2,

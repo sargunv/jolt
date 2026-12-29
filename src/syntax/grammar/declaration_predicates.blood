@@ -26,7 +26,6 @@ pub fn Parser.starts_constructor(p: Parser, type_name: Option<u64>) -> bool {
 }
 
 pub fn Parser.starts_compact_constructor(p: Parser, type_name: Option<u64>) -> bool {
-
     let lookahead = p.lookahead()
     lookahead.skip_type_modifiers()
     type_name is .Some(index) && lookahead.text() == p.text_at(index)
@@ -42,7 +41,8 @@ pub fn Parser.starts_method_declaration(p: Parser) -> bool {
     }
 
     if lookahead.at(.VoidKw) {
-        return (lookahead.at(.VoidKw) && (lookahead.nth(1) == .LParen || (lookahead.nth(1) == .Identifier && lookahead.nth(2) == .LParen)))
+        return lookahead.nth(1) == .LParen ||
+            (lookahead.nth(1) == .Identifier && lookahead.nth(2) == .LParen)
     }
 
     if !lookahead.at_type_start() {
