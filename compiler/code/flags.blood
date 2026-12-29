@@ -39,10 +39,12 @@ priv const NATIVE: u16 = 0x0100
 priv const INTERFACE: u16 = 0x0200
 priv const ABSTRACT: u16 = 0x0400
 priv const STRICTFP: u16 = 0x0800
+priv const DEFAULT: u16 = 0x8000 // Source modifier only.
 priv const ACCESS: u16 = PUBLIC | PRIVATE | PROTECTED
 
 priv fn modifier(kind: jolt.Kind) -> u16 {
     match kind {
+        .DefaultKw => DEFAULT
         .PublicKw => PUBLIC
         .PrivateKw => PRIVATE
         .ProtectedKw => PROTECTED

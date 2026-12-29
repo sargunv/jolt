@@ -80,23 +80,44 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
     let fields: Vec<FieldSymbol> = []
     let methods: Vec<MethodSymbol> = []
     let interface = decl.flags & INTERFACE != 0
-    for field in decl.fields {
-        let var = field.variable
-        let ty = resolve_type(mut symbols, mut path, mut log, decl.package, var.ty, var.pos)?
-        let flags = if interface { var.flags | PUBLIC | STATIC | FINAL } else { var.flags }
-        fields.push(FieldSymbol { name: var.name, flags, ty, descriptor: field_descriptor(mut symbols.names, ty) })
-    }
-    for method in decl.methods {
-        let params: Vec<Type> = []
-        for param in method.params {
-            params.push(resolve_type(mut symbols, mut path, mut log, decl.package, param.ty, param.pos)?)
+    check_flags(mut log, decl.pos, decl.flags, PUBLIC | FINAL | ABSTRACT | STRICTFP | INTERFACE)
+    let field_mask = if interface { PUBLIC | STATIC | FINAL } else { ACCESS | STATIC | FINAL | TRANSIENT | VOLATILE }
+    let variables: Set<Name> = Set.new()
+    let signatures: Set<(Name, Name)> = Set.new()
+    for def in decl.definitions {
+        match def {
+            .Field(i) => {
+                let var = decl.fields[i].variable
+                let ty = resolve_type(mut symbols, mut path, mut log, decl.package, var.ty, var.pos)?
+                check_flags(mut log, var.pos, var.flags, field_mask)
+                let flags = if interface { field_mask } else { var.flags & field_mask }
+                if !variables.insert(var.name) {
+                    let name = symbols.names.text(var.name).to_owned()
+                    duplicate_member(mut log, symbols.names, decl, var.pos, "variable", name)
+                }
+                fields.push(FieldSymbol { name: var.name, flags, ty, descriptor: field_descriptor(mut symbols.names, ty) })
+            }
+            .Method(i) => {
+                let method = decl.methods[i]
+                let params: Vec<Type> = []
+                for param in method.params {
+                    params.push(resolve_type(mut symbols, mut path, mut log, decl.package, param.ty, param.pos)?)
+                }
+                let result = resolve_type(mut symbols, mut path, mut log, decl.package, method.result, method.pos)?
+                let signature = method_descriptor(mut symbols.names, params, result)
+                let flags = method_flags(mut log, symbols.names, method, interface)
+                let key = method_descriptor(mut symbols.names, params, VOID)
+                let symbol = MethodSymbol { name: method.name, flags, descriptor: signature, params: move params, result }
+                if !signatures.insert((method.name, key)) {
+                    let ctor = symbols.names.text(method.name) == "<init>"
+                    let text = method_text(symbols.names, symbol)
+                    let name = if ctor { text.replace("<init>", symbols.names.text(decl.binary).to_owned().replace("/", ".")) } else { move text }
+                    duplicate_member(mut log, symbols.names, decl, method.pos, if ctor { "constructor" } else { "method" }, name)
+                }
+                methods.push(move symbol)
+            }
+            .Initializer(_, _) => {}
         }
-        let result = resolve_type(mut symbols, mut path, mut log, decl.package, method.result, method.pos)?
-        let signature = method_descriptor(mut symbols.names, params, result)
-        let flags = method.flags
-        if interface && flags & PRIVATE == 0 { flags |= PUBLIC }
-        if interface && method.body.is_none() { flags |= ABSTRACT }
-        methods.push(MethodSymbol { name: method.name, flags, descriptor: signature, params: move params, result })
     }
     let index = symbols.classes.index_of(decl.binary) catch {
         NotFound {} => fail classpath.Error { message: "missing source class at member entry" }
@@ -104,4 +125,10 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
     let entries = symbols.classes.values_view_mut()
     entries[index].fields = move fields
     entries[index].methods = move methods
+}
+
+priv fn duplicate_member(mut log: Diagnostics, names: Names, decl: ClassDecl, pos: Position, kind: str, name: str) {
+    let owner = names.text(decl.binary).to_owned().replace("/", ".")
+    let tag = if decl.flags & INTERFACE == 0 { "class" } else { "interface" }
+    log.error(pos, "already.defined", "$kind $name is already defined in $tag $owner", "kindname.$kind, $name, kindname.$tag, $owner")
 }

@@ -161,6 +161,7 @@ priv fn Parser.class_decl(p: Parser, mut ctx: Context, item: jolt.Element, packa
     if !interface && !p.has_entry(start, end, .ConstructorDeclaration) {
         let init = ctx.symbols.names.intern("<init>")
         let block = p.constructor_body(mut ctx, .Empty, pos)
+        decl.definitions.push(.Method(0))
         decl.methods.push(MethodDecl { pos, flags: flags & ACCESS, name: init, result: VOID, body: .Some(block) })
     }
     for i in start..end {
@@ -170,10 +171,22 @@ priv fn Parser.class_decl(p: Parser, mut ctx: Context, item: jolt.Element, packa
                 if p.identifier(t.child(member, .Name), mut ctx.symbols.names) != simple {
                     ctx.log.error(p.position(member), "invalid.meth.decl.ret.type.req", "invalid method declaration; return type required")
                 }
+                decl.definitions.push(.Method(decl.methods.len()))
                 decl.methods.push(p.method(mut ctx, member))
             }
-            .MethodDeclaration => decl.methods.push(p.method(mut ctx, member))
-            .FieldDeclaration => p.variables(mut ctx, member, mut decl.fields)
+            .MethodDeclaration => {
+                decl.definitions.push(.Method(decl.methods.len()))
+                decl.methods.push(p.method(mut ctx, member))
+            }
+            .FieldDeclaration => {
+                let first = decl.fields.len()
+                p.variables(mut ctx, member, mut decl.fields)
+                for j in first..decl.fields.len() { decl.definitions.push(.Field(j)) }
+            }
+            .StaticInitializer | .InstanceInitializer => {
+                let block = p.block(mut ctx, t.child(member, .Body))
+                decl.definitions.push(.Initializer(t.kind(member) == .StaticInitializer, block))
+            }
             .EmptyDeclaration => {}
             _ => p.unsupported(mut ctx.log, member)
         }
@@ -318,10 +331,10 @@ priv fn Parser.expr(p: Parser, mut ctx: Context, item: jolt.Element, negated: bo
     add_expr(mut ctx.trees, Expr { pos, kind })
 }
 
-priv fn finish_block(mut trees: Trees, move items: Vec<Statement>, end: Position) -> Block {
+priv fn finish_block(mut trees: Trees, move items: Vec<Statement>, open: Position, end: Position) -> Block {
     let start = trees.statements.len().to_u32()
     trees.statements.append_move(move items)
-    Block { start, limit: trees.statements.len().to_u32(), end }
+    Block { start, limit: trees.statements.len().to_u32(), open: open.offset, end }
 }
 
 priv fn Parser.block(p: Parser, mut ctx: Context, item: jolt.Element) -> Block {
@@ -333,7 +346,7 @@ priv fn Parser.block(p: Parser, mut ctx: Context, item: jolt.Element) -> Block {
         let (a, b) = t.bounds(t.child(item, .Statements))
         for i in a..b { p.statement(mut ctx, mut items, t.child(t.slots[i].child, .Item)) }
     } else if item != .Empty { p.statement(mut ctx, mut items, item) }
-    finish_block(mut ctx.trees, move items, end)
+    finish_block(mut ctx.trees, move items, p.position(item), end)
 }
 
 priv fn Parser.statement(p: Parser, mut ctx: Context, mut items: Vec<Statement>, node: jolt.Element) {
@@ -378,7 +391,7 @@ priv fn Parser.statement(p: Parser, mut ctx: Context, mut items: Vec<Statement>,
             let init = t.child(t.child(form, .Initializer), .Value)
             if init != .Empty { p.statement(mut ctx, mut scope, init) }
             p.statement(mut ctx, mut scope, form)
-            .Block(finish_block(mut ctx.trees, move scope, pos))
+            .Block(finish_block(mut ctx.trees, move scope, pos, pos))
         }
         .WhileStatement | .BasicForStatement => {
             let condition = t.child(node, .Condition)
@@ -447,7 +460,7 @@ priv fn Parser.variables(p: Parser, mut ctx: Context, item: jolt.Element, mut va
         }
         let value = t.child(t.child(var, .Initializer), .Value)
         let init: Option<ExprId> = if value == .Empty { .None } else { .Some(p.expr(mut ctx, value)) }
-        vars.push(VarDecl { variable, init })
+        vars.push(VarDecl { start: p.position(item), variable, init })
     }
 }
 
@@ -490,5 +503,5 @@ priv fn Parser.constructor_body(p: Parser, mut ctx: Context, item: jolt.Element,
         } else { p.statement(mut ctx, mut items, t.child(entry, .Item)) }
     }
     let close = if item == .Empty { pos } else { p.position(t.child(item, .CloseBrace)) }
-    finish_block(mut ctx.trees, move items, close)
+    finish_block(mut ctx.trees, move items, if item == .Empty { pos } else { p.position(item) }, close)
 }

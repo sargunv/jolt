@@ -88,9 +88,11 @@ pub fn compile(sources: [Source], mut path: classpath.ClassPath) -> Compilation 
         for decl in ctx.classes {
             member_enter(mut ctx.symbols, mut path, mut ctx.log, decl)?
         }
-        for decl in ctx.classes {
-            attribute(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, decl)?
+        for i in 0..ctx.classes.len() {
+            attribute(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, ctx.classes[i])?
             if ctx.log.errors != 0 { continue }
+            lower_initializers(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i])
+            let decl = ctx.classes[i]
             let .Some(class) = ctx.symbols.classes.get_view(decl.binary) else { continue }
             let bytes = generate(mut ctx.symbols.names, ctx.trees, decl, class, ctx.lines[decl.pos.file.to_u64()]) catch {
                 Limit.Pool => { ctx.log.error(decl.pos, "limit.pool", "too many constants"); break }

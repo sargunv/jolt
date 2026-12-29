@@ -32,6 +32,7 @@ priv struct FieldSymbol {
     priv name: Name
     priv descriptor: Name
     priv ty: Type
+    priv constant: Option<Constant> = .None
 }
 
 priv struct MethodSymbol {

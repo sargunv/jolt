@@ -350,11 +350,7 @@ priv fn generate(mut names: Names, trees: Trees, decl: ClassDecl, class: ClassSy
     if flags & INTERFACE == 0 { info.flags |= SUPER }
     for i in 0..class.fields.len() {
         let field = class.fields[i]
-        let item = FieldInfo { name: field.name, flags: field.flags, descriptor: field.descriptor }
-        if decl.fields[i].init is .Some(id) && expression(trees, id).kind is .Literal(value) {
-            item.value = .Some(value)
-        }
-        info.fields.push(item)
+        info.fields.push(FieldInfo { name: field.name, flags: field.flags, descriptor: field.descriptor, value: field.constant })
     }
     for i in 0..class.methods.len() {
         let method = class.methods[i]

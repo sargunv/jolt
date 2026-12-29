@@ -35,6 +35,14 @@ priv struct ClassDecl {
     priv source: Name
     priv methods: Vec<MethodDecl> = []
     priv fields: Vec<VarDecl> = []
+    priv definitions: Vec<Definition> = []
+}
+
+@derive(Copy)
+priv enum Definition {
+    Method(u64)
+    Field(u64)
+    Initializer(bool, Block)
 }
 
 @derive(Copy)
@@ -47,6 +55,7 @@ priv struct Parameter {
 
 @derive(Copy)
 priv struct VarDecl {
+    priv start: Position
     priv variable: Parameter
     priv init: Option<ExprId>
 }
@@ -65,7 +74,10 @@ priv struct Block {
     priv start: u32
     priv limit: u32
     priv end: Position
+    priv open: u32
 }
+
+priv fn opening(block: Block) -> Position { Position { file: block.end.file, offset: block.open } }
 
 @derive(Copy)
 priv struct Statement {

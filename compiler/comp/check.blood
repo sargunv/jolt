@@ -1,0 +1,148 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Check.java
+
+namespace jolt_compiler
+
+priv fn modifiers_text(flags: u16, first: bool = false) -> str {
+    let text = ""
+    for (bit, label) in [
+        (PUBLIC, "public"), (PRIVATE, "private"), (PROTECTED, "protected"),
+        (STATIC, "static"), (FINAL, "final"), (SYNCHRONIZED, "synchronized"),
+        (VOLATILE, "volatile"), (TRANSIENT, "transient"), (NATIVE, "native"),
+        (INTERFACE, "interface"), (ABSTRACT, "abstract"), (STRICTFP, "strictfp"),
+        (DEFAULT, "default")
+    ] {
+        if flags & bit == 0 { continue }
+        if !text.is_empty() { text.push(",") }
+        text.push(label)
+        if first { break }
+    }
+    text
+}
+
+// Check the written modifiers before adding any implicit ones. In each
+// conflicting pair javac reports the first modifier on either side.
+priv fn check_flags(mut log: Diagnostics, pos: Position, flags: u16, allowed: u16) {
+    let illegal = flags & ~allowed
+    if illegal != 0 {
+        let mods = modifiers_text(illegal)
+        log.error(pos, "mod.not.allowed.here", "modifier $mods not allowed here", move mods)
+        return
+    }
+    for (a, b) in [
+        (ABSTRACT, PRIVATE | STATIC | DEFAULT),
+        (STATIC | PRIVATE, DEFAULT),
+        (ABSTRACT | INTERFACE, FINAL | NATIVE | SYNCHRONIZED),
+        (PUBLIC, PRIVATE | PROTECTED),
+        (PRIVATE, PROTECTED),
+        (FINAL, VOLATILE),
+        (if allowed & INTERFACE != 0 { 0 } else { ABSTRACT | NATIVE }, STRICTFP)
+    ] {
+        if flags & a != 0 && flags & b != 0 {
+            let left = modifiers_text(flags & a, true)
+            let right = modifiers_text(flags & b, true)
+            log.error(pos, "illegal.combination.of.modifiers", "illegal combination of modifiers: $left and $right", "$left, $right")
+            return
+        }
+    }
+}
+
+priv fn method_flags(mut log: Diagnostics, names: Names, method: MethodDecl, interface: bool) -> u16 {
+    let flags = method.flags
+    let allowed = ACCESS | STATIC | FINAL | SYNCHRONIZED | NATIVE | ABSTRACT | STRICTFP
+    let implicit = 0u16
+    if names.text(method.name) == "<init>" {
+        allowed = ACCESS
+    } else if interface {
+        if flags & (DEFAULT | PRIVATE | STATIC) != 0 {
+            allowed = PUBLIC | PRIVATE | STATIC | ABSTRACT | DEFAULT | STRICTFP
+            if flags & PRIVATE == 0 { implicit = PUBLIC }
+        } else {
+            allowed = PUBLIC | ABSTRACT
+            implicit = PUBLIC | ABSTRACT
+        }
+    }
+    check_flags(mut log, method.pos, flags, allowed)
+    (flags & allowed | implicit) & ~(STRICTFP | DEFAULT)
+}
+
+priv fn warn_strictfp(mut log: Diagnostics, pos: Position, flags: u16) {
+    if flags & STRICTFP == 0 { return }
+    log.report(Diagnostic {
+        severity: .Warning
+        position: .Some(pos)
+        key: "compiler.warn.strictfp"
+        message: "all floating-point expressions are evaluated strictly and 'strictfp' is not required"
+    })
+}
+
+priv fn method_text(names: Names, method: MethodSymbol) -> str {
+    let signature = "${names.text(method.name)}("
+    for i in 0..method.params.len() {
+        if i != 0 { signature.push(",") }
+        signature.push(type_text(names, method.params[i]))
+    }
+    signature.push(")")
+    signature
+}
+
+priv fn check_bodies(mut log: Diagnostics, symbols: Symbols, decl: ClassDecl) {
+    let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
+    let interface = decl.flags & INTERFACE != 0
+    warn_strictfp(mut log, decl.pos, decl.flags)
+    for i in 0..decl.methods.len() {
+        let method = decl.methods[i]
+        let flags = class.methods[i].flags
+        warn_strictfp(mut log, method.pos, method.flags)
+        if flags & ABSTRACT != 0 && decl.flags & ABSTRACT == 0 {
+            let owner = symbols.names.text(decl.binary).to_owned().replace("/", ".")
+            let signature = method_text(symbols.names, class.methods[i])
+            log.error(decl.pos, "does.not.override.abstract", "$owner is not abstract and does not override abstract method $signature in $owner",
+                "$owner, $signature, $owner")
+        }
+        if method.body.is_none() {
+            if flags & (NATIVE | ABSTRACT) == 0 {
+                log.error(method.pos, "missing.meth.body.or.decl.abstract", "missing method body, or declare abstract")
+            }
+        } else if flags & ABSTRACT != 0 {
+            if interface {
+                if method.flags & (PRIVATE | STATIC | DEFAULT) == 0 && method.body is .Some(body) {
+                    log.error(opening(body), "intf.meth.cant.have.body", "interface abstract methods cannot have body")
+                }
+            }
+            else { log.error(method.pos, "abstract.meth.cant.have.body", "abstract methods cannot have a body") }
+        } else if flags & NATIVE != 0 {
+            log.error(method.pos, "native.meth.cant.have.body", "native methods cannot have a body")
+        }
+    }
+}
+
+priv fn check_writable(mut log: Diagnostics, names: Names, env: Env, dest: Expr) {
+    if dest.kind is .Ident(name) && env.locals.get_view(name) is .Some(local) && local.constant {
+        let text = names.text(name)
+        log.error(dest.pos, "cant.assign.val.to.var", "cannot assign a value to final variable $text", "final, $text")
+    }
+}

@@ -30,6 +30,7 @@ namespace jolt_compiler
 priv struct Local {
     priv ty: Type
     priv index: u16
+    priv constant: bool = false
 }
 
 priv struct Env {
@@ -64,6 +65,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             binary(mut trees, mut log, mut expr, op, left, right)
         }
         .Assign(op, left, right) => {
+            check_writable(mut log, symbols.names, env, expression(trees, left))
             let ty = attr_expr(mut symbols, mut path, mut trees, mut log, env, left)?
             let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, right)?
             let destination = expression(trees, left).kind
@@ -97,6 +99,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             expr.ty = ty
         }
         .Update(operand, _, _) => {
+            check_writable(mut log, symbols.names, env, expression(trees, operand))
             expr.ty = attr_expr(mut symbols, mut path, mut trees, mut log, env, operand)?
             if expr.ty != INT || !(expression(trees, operand).kind is .Local(_)) {
                 log.report(Diagnostic { severity: .Unsupported, position: .Some(expr.pos), key: "jolt.unsupported", message: "unsupported increment or decrement" })
@@ -197,16 +200,26 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
 
 priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, decl: ClassDecl)
     needs { std.sys.Fs } fails { classpath.Error } {
-    for i in 0..decl.fields.len() {
-        let .Some(id) = decl.fields[i].init else { continue }
-        let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
-        let field = class.fields[i]
-        let env = Env { owner: decl.binary, package: decl.package, result: field.ty, is_static: field.flags & STATIC != 0 }
-        let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, id)?
-        assign(mut trees, mut log, symbols.names, id, field.ty)
-        let expr = expression(trees, id)
-        if field.flags & (STATIC | FINAL) != (STATIC | FINAL) || !(expr.kind is .Literal(_)) {
-            log.report(Diagnostic { severity: .Unsupported, position: .Some(expr.pos), key: "jolt.unsupported", message: "unsupported field initializer" })
+    check_bodies(mut log, symbols, decl)
+    for def in decl.definitions {
+        match def {
+            .Field(i) => {
+                let .Some(id) = decl.fields[i].init else { continue }
+                let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { return }
+                let field = symbols.classes.values_view()[index].fields[i]
+                let env = Env { owner: decl.binary, package: decl.package, result: field.ty, is_static: field.flags & STATIC != 0 }
+                let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, id)?
+                assign(mut trees, mut log, symbols.names, id, field.ty)
+                if field.flags & FINAL != 0 && expression(trees, id).kind is .Literal(value) {
+                    let classes = symbols.classes.values_view_mut()
+                    classes[index].fields[i].constant = .Some(value)
+                }
+            }
+            .Initializer(is_static, body) => {
+                let env = Env { owner: decl.binary, package: decl.package, result: VOID, is_static }
+                let _ = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body)?
+            }
+            .Method(_) => {}
         }
     }
     for i in 0..decl.methods.len() {
@@ -224,12 +237,7 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             slot += slots(ty)
             if slot > 255 { log.error(method.pos, "limit.parameters", "too many parameters"); break }
         }
-        let .Some(body) = method.body else {
-            if signature.flags & (NATIVE | ABSTRACT) == 0 {
-                log.error(method.pos, "missing.meth.body.or.decl.abstract", "missing method body, or declare abstract")
-            }
-            continue
-        }
+        let .Some(body) = method.body else { continue }
         env.slot = slot
         let returns = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body)?
         if !returns && env.result != VOID { log.error(body.end, "missing.ret.stmt", "missing return statement") }
@@ -271,7 +279,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 } else {
                     log.report(Diagnostic { severity: .Unsupported, position: .Some(v.pos), key: "jolt.unsupported", message: "uninitialized local variable" })
                 }
-                env.locals.insert(v.name, Local { ty, index: env.slot })
+                env.locals.insert(v.name, Local { ty, index: env.slot, constant: v.flags & FINAL != 0 && var.init.is_some() })
                 let decl = var
                 decl.variable.ty = ty
                 trees.statements[i].kind = .Declare(decl, env.slot)
@@ -320,12 +328,7 @@ priv fn duplicate_variable(mut log: Diagnostics, symbols: Symbols, env: Env, var
     let .Some(class) = symbols.classes.get_view(env.owner) else { return }
     let method = class.methods[env.method]
     let name = symbols.names.text(variable.name)
-    let signature = "${symbols.names.text(method.name)}("
-    for i in 0..method.params.len() {
-        if i != 0 { signature.push(",") }
-        signature.push(type_text(symbols.names, method.params[i]))
-    }
-    signature.push(")")
+    let signature = method_text(symbols.names, method)
     log.error(variable.pos, "already.defined", "variable $name is already defined in method $signature",
         "kindname.variable, $name, kindname.method, $signature")
 }
