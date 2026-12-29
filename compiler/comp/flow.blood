@@ -39,12 +39,19 @@ priv struct Tracked {
     priv is_final: bool
     priv parameter: bool = false
     priv reported: bool = false
+    priv last_write: u64 = 0
 }
 
-priv struct Flow {
+priv struct Exits {
     priv breaks: Vec<Vec<Assignment>> = []
     priv continues: Vec<Vec<Assignment>> = []
     priv yields: Vec<Vec<Assignment>> = []
+    priv returns: Vec<(Position, Vec<Assignment>)> = []
+}
+
+priv struct Flow {
+    priv writes: u64 = 0
+    priv exits: Exits = Exits {}
     priv trees: view Trees
     priv names: view Names
     priv owner: Name
@@ -53,7 +60,6 @@ priv struct Flow {
     priv variables: Vec<Tracked> = []
     priv state: Vec<Assignment> = []
     priv loop_base: u64 = 0
-    priv returns: Vec<(Position, Name)> = []
 }
 
 priv fn Flow.track(mut f: Flow, v: Parameter, assigned: bool, parameter: bool = false) -> u64 {
@@ -106,6 +112,8 @@ priv fn Flow.write(mut f: Flow, mut log: Diagnostics, pos: Position, i: u64) {
         for (at, lambda) in uses { capture_error(mut log, f.names, at, v.name, lambda) }
         f.variables[i].reported = true
     }
+    f.writes += 1
+    f.variables[i].last_write = f.writes
     f.state[i] = .Assigned
 }
 
@@ -247,59 +255,38 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool 
                 else if !a { f.join(then_state) }
                 abrupt = a && b
             }
-            .Try(index) => {
-                let i = index.to_u64()
-                if f.trees.tries[i].monitor is .Some(monitor) { f.expr(mut log, monitor) }
-                let entry = f.state.clone()
-                let block = f.trees.tries[i].body
-                abrupt = f.block(mut log, block)
-                let exits: Vec<Vec<Assignment>> = []
-                if !abrupt { exits.push(f.state.clone()) }
-                for j in 0..f.trees.tries[i].catches.len() {
-                    let handler = f.trees.tries[i].catches[j].body
-                    let param = f.trees.tries[i].catches[j].parameter
-                    let slot = f.trees.tries[i].catches[j].slot
-                    f.state = entry.clone()
-                    let var = f.variables.len()
-                    f.bind_local(slot, param, true)
-                    let stops = f.block(mut log, handler)
-                    f.leave(var)
-                    if !stops { exits.push(f.state.clone()) }
-                }
-                abrupt = !join_exits(mut f.state, mut exits, 0, false)
-                if f.trees.tries[i].cleanup is .Some(cleanup) { abrupt = f.block(mut log, cleanup) || abrupt }
-            }
+            .Try(index) => abrupt = f.try_flow(mut log, index.to_u64())
             .Switch(index) => abrupt = f.switch_flow(mut log, index, false)
             .Throw(id) => { f.expr(mut log, id); abrupt = true }
-            .Break => { f.breaks.push(f.state.clone()); abrupt = true }
-            .Continue => { f.continues.push(f.state.clone()); abrupt = true }
+            .Break => { f.exits.breaks.push(f.state.clone()); abrupt = true }
+            .Continue => { f.exits.continues.push(f.state.clone()); abrupt = true }
             .Yield(id) => {
                 f.expr(mut log, id)
-                f.yields.push(f.state.clone())
+                f.exits.yields.push(f.state.clone())
                 abrupt = true
             }
             .Loop(cond, inner, update) => {
-                let exits = f.breaks.len()
-                let steps = f.continues.len()
+                let exits = f.exits.breaks.len()
+                let steps = f.exits.continues.len()
                 let outer = f.loop_base
                 f.loop_base = f.variables.len()
                 if cond is .Some(id) { f.expr(mut log, id) }
                 let entry = f.state.clone()
                 let falls = !f.block(mut log, inner)
-                if join_exits(mut f.state, mut f.continues, steps, falls) {
+                if join_exits(mut f.state, mut f.exits.continues, steps, falls) {
                     let _ = f.block(mut log, update)
                     f.join(entry)
                 } else { f.state = move entry }
                 f.loop_base = outer
                 let infinite = cond.is_none() || (cond is .Some(id) && expression(f.trees, id).kind is .Literal(.Integer(1)))
-                abrupt = !join_exits(mut f.state, mut f.breaks, exits, !infinite)
+                abrupt = !join_exits(mut f.state, mut f.exits.breaks, exits, !infinite)
             }
             .Exec(id) => f.expr(mut log, id)
             .Return(value) => {
                 if value is .Some(id) { f.expr(mut log, id) }
                 for j in 0..f.fields.len() {
                     if f.state[j] != .Assigned {
-                        f.returns.push((s.pos, f.variables[j].name))
+                        f.exits.returns.push((s.pos, f.state.slice(0, f.fields.len())))
                         break
                     }
                 }
@@ -352,9 +339,13 @@ priv fn flow(mut log: Diagnostics, symbols: Symbols, trees: Trees, decl: ClassDe
         if !f.block(mut log, body) {
             f.check_exit(mut log, if shared { .None } else { .Some(body.end) }, ctor && method.pos == decl.pos)
         }
-        for (pos, field) in f.returns {
-            let name = names.text(field)
-            log.error(pos, "var.might.not.have.been.initialized", "variable $name might not have been initialized", name.to_owned())
+        for (pos, state) in f.exits.returns {
+            for j in 0..state.len() {
+                if state[j] == .Assigned { continue }
+                let name = names.text(f.variables[j].name)
+                log.error(pos, "var.might.not.have.been.initialized", "variable $name might not have been initialized", name.to_owned())
+                break
+            }
         }
     }
 }
@@ -379,7 +370,7 @@ priv fn Flow.switch_flow(mut f: Flow, mut log: Diagnostics, index: u32, value: b
     let selector = f.trees.switches[i].selector
     f.expr(mut log, selector)
     let entry = f.state.clone()
-    let base = if value { f.yields.len() } else { f.breaks.len() }
+    let base = if value { f.exits.yields.len() } else { f.exits.breaks.len() }
     let falls = false
     let fallback = false
     for j in 0..f.trees.switches[i].cases.len() {
@@ -395,12 +386,72 @@ priv fn Flow.switch_flow(mut f: Flow, mut log: Diagnostics, index: u32, value: b
         let shared = !f.trees.switches[i].cases[j].rule
         falls = !f.block(mut log, body, shared)
         if falls && f.trees.switches[i].cases[j].rule {
-            f.breaks.push(f.state.clone())
+            f.exits.breaks.push(f.state.clone())
             falls = false
         }
     }
     f.leave(entry.len())
-    if value { return !join_exits(mut f.state, mut f.yields, base, false) }
-    if !fallback { f.breaks.push(move entry) }
-    !join_exits(mut f.state, mut f.breaks, base, falls)
+    if value { return !join_exits(mut f.state, mut f.exits.yields, base, false) }
+    if !fallback { f.exits.breaks.push(move entry) }
+    !join_exits(mut f.state, mut f.exits.breaks, base, falls)
+}
+
+// A catch or finally may run after any prefix of the protected block.
+// A write on even one path rules out definite unassignment (JLS 16.2.15).
+priv fn Flow.exception_entry(mut f: Flow, entry: [Assignment], before: u64) {
+    f.state.clear()
+    for i in 0..entry.len() {
+        let written = f.variables[i].last_write > before
+        f.state.push(if written && entry[i] == .Unassigned { .Maybe } else { entry[i] })
+    }
+}
+
+priv fn Flow.try_flow(mut f: Flow, mut log: Diagnostics, i: u64) -> bool {
+    if f.trees.tries[i].monitor is .Some(monitor) { f.expr(mut log, monitor) }
+    let cleanup = f.trees.tries[i].cleanup
+    let outer = if cleanup.is_some() { std.mem.replace(mut f.exits, Exits {}) } else { Exits {} }
+    let entry = f.state.clone()
+    let before = f.writes
+    let block = f.trees.tries[i].body
+    let exits: Vec<Vec<Assignment>> = []
+    if !f.block(mut log, block) { exits.push(f.state.clone()) }
+    let count = f.trees.tries[i].catches.len()
+    if count != 0 { f.exception_entry(entry, before) }
+    let catch_entry = if count > 1 { f.state.clone() } else { [] }
+    for j in 0..count {
+        let handler = f.trees.tries[i].catches[j].body
+        let param = f.trees.tries[i].catches[j].parameter
+        let slot = f.trees.tries[i].catches[j].slot
+        if j != 0 { f.state = catch_entry.clone() }
+        let var = f.variables.len()
+        f.bind_local(slot, param, true)
+        let stops = f.block(mut log, handler)
+        f.leave(var)
+        if !stops { exits.push(f.state.clone()) }
+    }
+    let falls = join_exits(mut f.state, mut exits, 0, false)
+    let .Some(last) = cleanup else { return !falls }
+    let pending = std.mem.replace(mut f.exits, move outer)
+    let normal = std.mem.take(mut f.state)
+    f.exception_entry(entry, before)
+    // A finally that cannot complete normally discards all pending
+    // transfers. Otherwise its assignments apply to each path separately.
+    if f.block(mut log, last) { return true }
+    for state in mut pending.breaks { after_cleanup(mut state, f.state) }
+    for state in mut pending.continues { after_cleanup(mut state, f.state) }
+    for state in mut pending.yields { after_cleanup(mut state, f.state) }
+    for exit in mut pending.returns { after_cleanup(mut exit.1, f.state) }
+    f.exits.breaks.append_move(move pending.breaks)
+    f.exits.continues.append_move(move pending.continues)
+    f.exits.yields.append_move(move pending.yields)
+    f.exits.returns.append_move(move pending.returns)
+    after_cleanup(mut normal, f.state)
+    f.state = move normal
+    !falls
+}
+
+priv fn after_cleanup(mut state: Vec<Assignment>, cleanup: [Assignment]) {
+    for i in 0..std.num.min(state.len(), cleanup.len()) {
+        if cleanup[i] == .Assigned || state[i] == .Unassigned { state[i] = cleanup[i] }
+    }
 }

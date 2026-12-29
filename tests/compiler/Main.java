@@ -25,6 +25,7 @@ public class Main {
     System.out.println(row.key() + row.count());
     System.out.println(new Range(4, 2).equals(new Range(4, 4)));
     System.out.println(new Checked(" sample ").name());
+    System.out.println(new Ticket(5).value());
     Echo<String> words = new Echoing();
     System.out.println(words.echo("bridge"));
     System.out.println(Cleanup.nested("lock", 1) + Cleanup.calls);

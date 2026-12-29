@@ -17,7 +17,7 @@ test "source compilation matches javac and passes JVM verification" {
         defer classpath.ClassPath.close(move path)
         let result = compile(sources, mut path)?
         assert result.diagnostics.errors == 0
-        assert result.files.len() == 60
+        assert result.files.len() == 61
         for file in result.files {
             let expected = std.sys.Fs.read(dir.join("${file.name}.class")?)?
             assert file.bytes == expected
@@ -32,7 +32,7 @@ test "invalid programs match javac diagnostics in order and location" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
-        for fixture in ["Assignment", "Inference", "Exceptions", "InitializerFailure", "Capture", "Ambiguous", "Erasure", "Wildcards", "Deferred", "Annotations", "Records"] {
+        for fixture in ["Assignment", "Inference", "Exceptions", "InitializerFailure", "Capture", "Ambiguous", "Erasure", "Wildcards", "Deferred", "Annotations", "Records", "Conditional"] {
             let file = "tests/compiler/errors/$fixture.java"
             let sources = [Source { path: file.clone(), text: std.sys.Fs.read_text(file)? }]
             let cmd = std.sys.command("javac")

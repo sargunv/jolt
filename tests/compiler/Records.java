@@ -25,3 +25,14 @@ record Checked(String name) {
     return name.toUpperCase();
   }
 }
+
+record Ticket(int value) {
+  Ticket(int value) {
+    try {
+      return;
+    } finally {
+      if (value < 0) throw new IllegalArgumentException();
+      this.value = value;
+    }
+  }
+}
