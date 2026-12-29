@@ -116,6 +116,17 @@ priv fn enter_annotations(mut ctx: Context, mut path: classpath.ClassPath) needs
     }
 }
 
+// Resolve class annotations in the header scope. Their element values
+// are attributed once all the referenced declarations have members.
+priv fn resolve_annotation(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, scope: Name, package: Name, mut ann: Annotation)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let .Some(offset) = ann.name_offset else { return }
+    let pos = Position { file: ann.pos.file, offset }
+    let ty = resolve_type(mut symbols, mut path, mut log, scope, package, Type { base: .Class(ann.name) }, pos)?
+    ann.name_offset = .None
+    if ty.base is .Class(name) { ann.name = name }
+}
+
 priv fn check_annotations(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
     mut env: Env, list: u32) needs { std.sys.Fs } fails { classpath.Error } {
     if list == 0 { return }
@@ -130,11 +141,9 @@ priv fn check_annotation(mut symbols: Symbols, mut path: classpath.ClassPath, mu
     mut env: Env, id: u32) needs { std.sys.Fs } fails { classpath.Error } {
     let index = id.to_u64()
     let pos = trees.annotations.entries[index].pos
-    let simple = trees.annotations.entries[index].name
-    let ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, Type { base: .Class(simple) }, pos)?
-    let .Class(name) = ty.base else { return }
+    resolve_annotation(mut symbols, mut path, mut log, env.owner, env.package, mut trees.annotations.entries[index])?
+    let name = trees.annotations.entries[index].name
     let .Some(owner) = symbols.classes.index_of_opt(name) else { return }
-    trees.annotations.entries[index].name = name
     trees.annotations.entries[index].deprecated = symbols.names.text(name) == "java/lang/Deprecated"
     let text = class_text(symbols, name)
     if symbols.classes.values_view()[owner].flags & ANNOTATION == 0 {
@@ -182,7 +191,7 @@ priv fn check_element(mut symbols: Symbols, mut path: classpath.ClassPath, mut t
         } else {
             let pos = match trees.annotations.values[index] {
                 .Expression(expr) => expression(trees, expr).pos
-                .Nested(id) => trees.annotations.entries[id.to_u64()].pos
+                .Nested(child) => trees.annotations.entries[child.to_u64()].pos
                 _ => return
             }
             check_element(mut symbols, mut path, mut trees, mut log, mut env, id, item)?

@@ -72,6 +72,7 @@ priv struct Parameters {
 priv struct TypeVariable {
     priv name: Name
     priv pos: Position
+    priv bound_offsets: Vec<u32> = []
     priv bounds: Vec<Type> = []
     priv erasure: Name
 }
@@ -104,12 +105,13 @@ priv fn type_variable(types: Types, ty: Type) -> Option<u32> {
 }
 
 priv fn resolve_parameters(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
-    decl: ClassDecl, params: Parameters) needs { std.sys.Fs } fails { classpath.Error } {
+    owner: Name, package: Name, params: Parameters) needs { std.sys.Fs } fails { classpath.Error } {
     for i in params.start.to_u64()..params.end.to_u64() {
         let pos = symbols.types.variables[i].pos
         for j in 0..symbols.types.variables[i].bounds.len() {
             let bound = symbols.types.variables[i].bounds[j]
-            let ty = resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, bound, pos)?
+            let offset = symbols.types.variables[i].bound_offsets[j]
+            let ty = resolve_type(mut symbols, mut path, mut log, owner, package, bound, Position { file: pos.file, offset })?
             symbols.types.variables[i].bounds[j] = ty
             if j == 0 && ty.base is .Class(name) { symbols.types.variables[i].erasure = name }
         }

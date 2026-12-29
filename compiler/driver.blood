@@ -90,7 +90,7 @@ pub fn compile(sources: [Source], mut path: classpath.ClassPath) -> Compilation 
         if !complete(mut ctx.symbols, mut path, object)? { fail classpath.Error { message: "missing java.lang.Object" } }
         enter_imports(mut ctx.symbols, mut path, mut ctx.log)?
         for i in 0..ctx.classes.len() {
-            enter_bases(mut ctx.symbols, mut path, mut ctx.log, ctx.classes[ctx.classes.len() - 1 - i])?
+            enter_bases(mut ctx.symbols, mut path, mut ctx.log, mut ctx.trees.annotations, ctx.classes[ctx.classes.len() - 1 - i])?
         }
         check_cycles(mut ctx.log, ctx.symbols, ctx.classes)
         for decl in mut ctx.classes {

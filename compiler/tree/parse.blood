@@ -197,6 +197,9 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
         for i in a..b {
             let component = t.slots[i].child
             if t.kind(component) != .RecordComponent { continue }
+            if t.has_deprecated_tag(component) {
+                ctx.log.error(p.position(component), "record.cant.declare.field.modifiers", "record components cannot have modifiers")
+            }
             let param = p.parameter(mut ctx, component, i + 1 == b)
             decl.component_varargs = t.child(component, .Ellipsis) != .Empty
             param.flags = PRIVATE | FINAL
@@ -976,16 +979,21 @@ priv fn Parser.type_parameters(p: Parser, mut ctx: Context, item: jolt.Element) 
     for i in 0..params.len() {
         let bound = t.child(t.child(params[i], .Bounds), .Bounds)
         if bound == .Empty { continue }
-        let bounds: Vec<Type> = []
+        let parts: Vec<jolt.Element> = []
         if t.kind(bound) == .IntersectionType {
-            bounds.push(p.ty(mut ctx, t.child(bound, .FirstType)))
+            parts.push(t.child(bound, .FirstType))
             let (first, last) = t.bounds(t.child(bound, .RemainingTypes))
             for j in first..last {
                 let next = t.slots[j].child
-                if next is .Node(_) { bounds.push(p.ty(mut ctx, next)) }
+                if next is .Node(_) { parts.push(next) }
             }
-        } else { bounds.push(p.ty(mut ctx, bound)) }
-        ctx.symbols.types.variables[start.to_u64() + i].bounds = move bounds
+        } else { parts.push(bound) }
+        let index = start.to_u64() + i
+        for part in parts {
+            let ty = p.ty(mut ctx, part)
+            ctx.symbols.types.variables[index].bounds.push(ty)
+            ctx.symbols.types.variables[index].bound_offsets.push(p.type_position(part).offset)
+        }
     }
     Parameters { start, end: ctx.symbols.types.variables.len().to_u32() }
 }
@@ -1023,7 +1031,7 @@ priv fn Parser.annotations(p: Parser, mut ctx: Context, item: jolt.Element) -> u
 priv fn Parser.annotation(p: Parser, mut ctx: Context, item: jolt.Element) -> u32 {
     let t = p.tree
     let name = p.qualified_name(t.child(item, .Name), mut ctx.symbols.names)
-    let entry = Annotation { pos: p.position(item), name }
+    let entry = Annotation { pos: p.position(item), name_offset: .Some(p.position(t.child(item, .Name)).offset), name }
     let (a, b) = t.bounds(t.child(t.child(item, .Arguments), .Elements))
     for i in a..b {
         let pair = t.slots[i].child
