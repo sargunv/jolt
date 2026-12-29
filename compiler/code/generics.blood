@@ -1,0 +1,188 @@
+// /*
+//  * Copyright (c) 1999, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2003, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: code/Type.java, code/Types.java
+
+namespace jolt_compiler
+
+// A type's base is the JVM erasure. The optional index describes its
+// source type without growing an argument tree at each occurrence.
+@derive(Copy, Eq, Hash)
+priv enum Variance { Any, Extends, Super }
+
+@derive(Eq, Hash)
+priv enum Generic {
+    Variable(u32)
+    Applied(Vec<Type>)
+    Wildcard(Variance, Type)
+}
+
+@derive(Copy)
+priv struct Parameters {
+    priv start: u32 = 0
+    priv end: u32 = 0
+}
+
+priv struct TypeVariable {
+    priv name: Name
+    priv pos: Position
+    priv bounds: Vec<Type> = []
+    priv erasure: Name
+}
+
+priv struct Types {
+    priv forms: Map<Generic, ()> = Map.new()
+    priv variables: Vec<TypeVariable> = []
+}
+
+priv fn intern_form(mut types: Types, move entry: Generic) -> u32 {
+    if types.forms.index_of_opt(entry) is .Some(i) { return i.to_u32() + 1 }
+    types.forms.insert(move entry, ())
+    types.forms.len().to_u32()
+}
+
+priv fn generic(types: Types, ty: Type) -> view Generic from { types } {
+    let forms = types.forms.keys_view()
+    let entry: view Generic = forms[ty.form.to_u64() - 1]
+    entry
+}
+
+priv fn variable_type(mut types: Types, index: u32) -> Type {
+    let name = types.variables[index.to_u64()].erasure
+    Type { base: .Class(name), form: intern_form(mut types, .Variable(index)) }
+}
+
+priv fn type_variable(types: Types, ty: Type) -> Option<u32> {
+    if ty.form != 0 && generic(types, ty) is .Variable(index) { return .Some(index) }
+    .None
+}
+
+priv fn resolve_parameters(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    decl: ClassDecl, params: Parameters) needs { std.sys.Fs } fails { classpath.Error } {
+    for i in params.start.to_u64()..params.end.to_u64() {
+        let pos = symbols.types.variables[i].pos
+        for j in 0..symbols.types.variables[i].bounds.len() {
+            let bound = symbols.types.variables[i].bounds[j]
+            let ty = resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, bound, pos)?
+            symbols.types.variables[i].bounds[j] = ty
+            if j == 0 && ty.base is .Class(name) { symbols.types.variables[i].erasure = name }
+        }
+    }
+    // The first bound can name a later variable. Follow only variable
+    // edges. An F-bound such as Comparable<T> ends at Comparable.
+    let start = params.start.to_u64()
+    let end = params.end.to_u64()
+    let state = Vec.filled<u8>(end - start, 0)
+    let chain: Vec<u64> = []
+    for i in start..end {
+        let current = i
+        while current >= start && current < end && state[current - start] == 0 {
+            chain.push(current)
+            state[current - start] = 1
+            let .Some(bound) = symbols.types.variables[current].bounds.get_view(0) else { break }
+            let .Some(next) = type_variable(symbols.types, bound) else { break }
+            current = next.to_u64()
+            if current >= start && current < end && state[current - start] == 1 {
+                let var = symbols.types.variables[current]
+                let name = symbols.names.text(var.name)
+                log.error(var.pos, "cyclic.inheritance", "cyclic inheritance involving $name", name.to_owned())
+                break
+            }
+        }
+        let name = symbols.types.variables[current].erasure
+        for index in chain {
+            symbols.types.variables[index].erasure = name
+            state[index - start] = 2
+        }
+        chain.clear()
+    }
+}
+
+// JLS 8.4.2. Compare type variables by position in the respective method.
+// Erased descriptors alone cannot distinguish f(X) from f(Y) or recognize
+// equivalent intersections with different first interface bounds.
+priv fn same_parameter(types: Types, a: Type, left: Parameters, b: Type, right: Parameters) -> bool {
+    if a == b { return true }
+    if a.rank != b.rank || a.form == 0 || b.form == 0 { return false }
+    match generic(types, a) {
+        .Variable(x) => {
+            let .Variable(y) = generic(types, b) else { return false }
+            x >= left.start && x < left.end && y >= right.start && y < right.end && x - left.start == y - right.start
+        }
+        .Applied(xs) => {
+            let .Applied(ys) = generic(types, b) else { return false }
+            if a.base != b.base || xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !same_parameter(types, xs[i], left, ys[i], right) { return false }
+            }
+            true
+        }
+        .Wildcard(v, x) => {
+            let .Wildcard(w, y) = generic(types, b) else { return false }
+            v == w && same_parameter(types, x, left, y, right)
+        }
+    }
+}
+
+priv fn same_signature(types: Types, a: MethodSymbol, b: MethodSymbol) -> bool {
+    let left = a.type_params
+    let right = b.type_params
+    if a.params.len() != b.params.len() || left.end - left.start != right.end - right.start { return false }
+    for i in 0..a.params.len() {
+        if !same_parameter(types, a.params[i], left, b.params[i], right) { return false }
+    }
+    for i in 0..left.end - left.start {
+        let xs = types.variables[(left.start + i).to_u64()].bounds
+        let ys = types.variables[(right.start + i).to_u64()].bounds
+        if xs.len() != ys.len() { return false }
+        for x in xs {
+            if !ys.any({ y => same_parameter(types, x, left, y, right) }) { return false }
+        }
+    }
+    true
+}

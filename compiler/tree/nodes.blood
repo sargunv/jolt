@@ -27,6 +27,7 @@
 namespace jolt_compiler
 
 priv struct ClassDecl {
+    priv type_params: Parameters = Parameters {}
     priv pos: Position
     priv simple: Name
     priv binary: Name
@@ -56,12 +57,12 @@ priv enum Definition {
 
 @derive(Copy)
 priv struct Parameter {
-    priv inferred: bool = false
     priv pos: Position
     priv type_offset: u32
     priv name: Name
     priv ty: Type
     priv flags: u16
+    priv inferred: bool = false
 }
 
 @derive(Copy)
@@ -80,6 +81,7 @@ priv struct Thrown {
 }
 
 priv struct MethodDecl {
+    priv type_params: Parameters = Parameters {}
     priv varargs: bool = false
     priv exceptions: Vec<Thrown> = []
     priv pos: Position
@@ -192,9 +194,9 @@ priv enum ExprKind {
 
 @derive(Copy)
 priv struct Expr {
+    priv kind: ExprKind
     priv start: u32 = std.u32.MAX
     priv pos: Position
-    priv kind: ExprKind
     priv ty: Type = ERROR
 }
 

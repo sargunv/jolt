@@ -28,6 +28,7 @@ namespace jolt_compiler
 
 @derive(Copy)
 priv struct FieldInfo {
+    priv signature: Option<Name> = .None
     priv flags: u16
     priv name: Name
     priv descriptor: Name
@@ -45,6 +46,7 @@ priv struct MethodInfo {
 }
 
 priv struct ClassInfo {
+    priv signature: Option<Name> = .None
     priv declared_types: Vec<Name> = []
     priv flags: u16
     priv name: Name
@@ -118,12 +120,15 @@ priv fn Writer.members(mut w: Writer, mut names: Names, info: ClassInfo) fails {
         w.body.push_u16_be(field.flags)
         w.constant(names, .Utf8(field.name))?
         w.constant(names, .Utf8(field.descriptor))?
-        w.body.push_u16_be(if field.value.is_some() { 1 } else { 0 })
+        let count: u16 = if field.value.is_some() { 1 } else { 0 }
+        if field.signature.is_some() { count += 1 }
+        w.body.push_u16_be(count)
         if field.value is .Some(value) {
             let at = w.attribute(mut names, "ConstantValue")?
             w.constant(names, value)?
             w.finish(at)
         }
+        w.signature(mut names, field.signature)?
     }
     w.count(info.methods.len())?
     for method in info.methods {
@@ -152,11 +157,15 @@ priv fn Writer.members(mut w: Writer, mut names: Names, info: ClassInfo) fails {
             }
             w.finish(at)
         }
-        if method.signature is .Some(signature) {
-            let at = w.attribute(mut names, "Signature")?
-            w.constant(names, .Utf8(signature))?
-            w.finish(at)
-        }
+        w.signature(mut names, method.signature)?
+    }
+}
+
+priv fn Writer.signature(mut w: Writer, mut names: Names, signature: Option<Name>) fails { Limit } {
+    if signature is .Some(name) {
+        let at = w.attribute(mut names, "Signature")?
+        w.constant(names, .Utf8(name))?
+        w.finish(at)
     }
 }
 
@@ -177,6 +186,8 @@ priv fn write_class(mut names: Names, move pool: Pool, info: ClassInfo, nests: N
     let count_at = w.body.len()
     w.body.push_u16_be(0)
     let count = 1u16
+    if info.signature.is_some() { count += 1 }
+    w.signature(mut names, info.signature)?
     let at = w.attribute(mut names, "SourceFile")?
     w.constant(names, .Utf8(info.source))?
     w.finish(at)

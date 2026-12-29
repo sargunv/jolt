@@ -164,12 +164,14 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
         let host = nest_host(nests, owner)
         register_inner(mut ctx.symbols.nests, binary, Inner { owner, host, simple, flags, local })
     }
-    for field in [jolt.Field.TypeParameters, .Permits] {
-        let clause = t.child(item, field)
-        if clause != .Empty { parser.unsupported(mut ctx.log, clause) }
-    }
+    let permits = t.child(item, .Permits)
+    if permits != .Empty { parser.unsupported(mut ctx.log, permits) }
+    let scope = ctx.variables.len()
+    let boundary = ctx.static_boundary
+    if flags & STATIC != 0 { ctx.static_boundary = scope }
+    let type_params = parser.type_parameters(mut ctx, item)
     let p = Parser { tree: t, file: parser.file, enclosing: .Some((binary, package, source)) }
-    let decl = ClassDecl { pos, simple, binary, package, flags, source }
+    let decl = ClassDecl { pos, simple, binary, package, flags, source, type_params }
     for field in [jolt.Field.Extends, .Implements] {
         let (a, b) = t.bounds(t.child(t.child(item, field), .Types))
         for i in a..b {
@@ -208,17 +210,22 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
             }
             .FieldDeclaration => {
                 let first = decl.fields.len()
-                p.variables(mut ctx, member, mut decl.fields)
+                p.variables(mut ctx, member, mut decl.fields, interface)
                 for j in first..decl.fields.len() { decl.definitions.push(.Field(j)) }
             }
             .StaticInitializer | .InstanceInitializer => {
+                let saved = ctx.static_boundary
+                if t.kind(member) == .StaticInitializer { ctx.static_boundary = ctx.variables.len() }
                 let block = p.block(mut ctx, t.child(member, .Body))
+                ctx.static_boundary = saved
                 decl.definitions.push(.Initializer(t.kind(member) == .StaticInitializer, block))
             }
             .EmptyDeclaration => {}
             _ => p.unsupported(mut ctx.log, member)
         }
     }
+    ctx.static_boundary = boundary
+    ctx.variables.truncate(scope)
     ctx.classes.push(move decl)
 }
 
@@ -271,7 +278,7 @@ priv fn Parser.dimensions(p: Parser, mut log: Diagnostics, ty: Type, item: jolt.
         log.error(p.position(item), "limit.dimensions", "array type has too many dimensions")
         return ERROR
     }
-    Type { base: ty.base, rank: rank.to_u8() }
+    Type { base: ty.base, rank: rank.to_u8(), form: ty.form }
 }
 
 priv fn Parser.ty(p: Parser, mut ctx: Context, item: jolt.Element) -> Type {
@@ -289,18 +296,49 @@ priv fn Parser.ty(p: Parser, mut ctx: Context, item: jolt.Element) -> Type {
             .FloatKw => .Float
             _ => .Error
         }
+        .WildcardType => {
+            let keyword = t.kind(t.child(item, .BoundKeyword))
+            let variance: Variance = if keyword == .ExtendsKw { .Extends } else if keyword == .SuperKw { .Super } else { .Any }
+            let object = ctx.symbols.names.intern("java/lang/Object")
+            let bound = if variance == .Any { Type { base: .Class(object) } } else { p.ty(mut ctx, t.child(item, .Bound)) }
+            let form = intern_form(mut ctx.symbols.types, .Wildcard(variance, bound))
+            return Type { base: .Class(object), form }
+        }
         .ClassType => {
             let text = ""
+            let form = 0u32
             let (start, end) = t.bounds(t.child(item, .Segments))
             for i in start..end {
                 let segment = t.slots[i].child
                 if t.kind(segment) != .ClassTypeSegmentNode { continue }
-                if t.child(segment, .TypeArguments) != .Empty { p.unsupported(mut ctx.log, segment) }
+                let list = t.child(segment, .TypeArguments)
+                if list != .Empty {
+                    let args: Vec<Type> = []
+                    let (a, b) = t.bounds(t.child(list, .Arguments))
+                    for j in a..b {
+                        let arg = t.slots[j].child
+                        if t.kind(arg) == .TypeArgument { args.push(p.ty(mut ctx, t.child(arg, .Type))) }
+                    }
+                    form = intern_form(mut ctx.symbols.types, .Applied(move args))
+                }
                 let name = p.qualified_name(t.child(segment, .Name), mut ctx.symbols.names)
                 if !text.is_empty() { text.push("/") }
                 text.push(ctx.symbols.names.text(name))
             }
-            .Class(ctx.symbols.names.intern(text))
+            let name = ctx.symbols.names.intern(text)
+            if form == 0 {
+                for i in 0..ctx.variables.len() {
+                    let index = ctx.variables[ctx.variables.len() - 1 - i]
+                    if ctx.symbols.types.variables[index.to_u64()].name == name {
+                        if ctx.variables.len() - 1 - i < ctx.static_boundary {
+                            ctx.log.error(p.position(item), "non-static.cant.be.ref",
+                                "non-static type variable $text referenced from a static context", "kindname.type.variable, $text")
+                        }
+                        return variable_type(mut ctx.symbols.types, index)
+                    }
+                }
+            }
+            return Type { base: .Class(name), form }
         }
         .ArrayType => {
             let element = p.ty(mut ctx, t.child(item, .ElementType))
@@ -572,13 +610,17 @@ priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> Method
     let constructor = t.kind(item) == .ConstructorDeclaration
     let name = if constructor { ctx.symbols.names.intern("<init>") } else { p.identifier(token, mut ctx.symbols.names) }
     let flags = p.modifiers(mut ctx.log, item)
-    let result = if constructor { VOID } else { p.ty(mut ctx, t.child(item, .ReturnType)) }
+    let scope = ctx.variables.len()
+    let boundary = ctx.static_boundary
+    if flags & STATIC != 0 { ctx.static_boundary = scope }
+    let type_params = p.type_parameters(mut ctx, item)
     let method = MethodDecl {
+        type_params
         pos: p.position(token)
         result_offset: p.position(t.child(item, .ReturnType)).offset
         name
         flags
-        result: p.dimensions(mut ctx.log, result, item)
+        result: VOID
     }
     let (start, end) = t.bounds(t.child(item, .Parameters))
     for i in start..end {
@@ -604,6 +646,10 @@ priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> Method
             ty: p.dimensions(mut ctx.log, ty, param)
         })
     }
+    if !constructor {
+        let result = p.ty(mut ctx, t.child(item, .ReturnType))
+        method.result = p.dimensions(mut ctx.log, result, item)
+    }
     let body = t.child(item, .Body)
     if constructor { method.body = .Some(p.constructor_body(mut ctx, body, method.pos)) }
     else if t.kind(body) == .Block { method.body = .Some(p.block(mut ctx, body)) }
@@ -614,13 +660,16 @@ priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> Method
             method.exceptions.push(Thrown { pos: p.position(exception), ty: p.ty(mut ctx, exception) })
         }
     }
-    if t.child(item, .TypeParameters) != .Empty { p.unsupported(mut ctx.log, item) }
+    ctx.static_boundary = boundary
+    ctx.variables.truncate(scope)
     method
 }
 
-priv fn Parser.variables(p: Parser, mut ctx: Context, item: jolt.Element, mut vars: Vec<VarDecl>) {
+priv fn Parser.variables(p: Parser, mut ctx: Context, item: jolt.Element, mut vars: Vec<VarDecl>, implicit_static: bool = false) {
     let t = p.tree
     let flags = p.modifiers(mut ctx.log, item)
+    let boundary = ctx.static_boundary
+    if implicit_static || flags & STATIC != 0 { ctx.static_boundary = ctx.variables.len() }
     let type_node = t.child(item, .Type)
     let inferred = t.kind(type_node) == .Identifier
     let ty = if inferred { ERROR } else { p.ty(mut ctx, type_node) }
@@ -644,6 +693,7 @@ priv fn Parser.variables(p: Parser, mut ctx: Context, item: jolt.Element, mut va
         let init: Option<ExprId> = if value == .Empty { .None } else { .Some(p.expr(mut ctx, value)) }
         vars.push(VarDecl { start: p.position(item), variable, init })
     }
+    ctx.static_boundary = boundary
 }
 
 priv fn Parser.args(p: Parser, mut ctx: Context, item: jolt.Element) -> Arguments {
@@ -834,4 +884,40 @@ priv fn Parser.try_tree(p: Parser, mut ctx: Context, item: jolt.Element) -> u32 
     let index = ctx.trees.tries.len().to_u32()
     ctx.trees.tries.push(move tree)
     index
+}
+
+// All parameters in the list are in scope in all their bounds, including
+// self-references such as Comparable<T>.
+priv fn Parser.type_parameters(p: Parser, mut ctx: Context, item: jolt.Element) -> Parameters {
+    let t = p.tree
+    let list = t.child(item, .TypeParameters)
+    if list == .Empty { return Parameters {} }
+    let (a, b) = t.bounds(t.child(list, .Parameters))
+    let start = ctx.symbols.types.variables.len().to_u32()
+    let object = ctx.symbols.names.intern("java/lang/Object")
+    let params: Vec<jolt.Element> = []
+    for i in a..b {
+        let param = t.slots[i].child
+        if t.kind(param) != .TypeParameter { continue }
+        let id = t.child(param, .Name)
+        let name = p.identifier(id, mut ctx.symbols.names)
+        ctx.variables.push(ctx.symbols.types.variables.len().to_u32())
+        ctx.symbols.types.variables.push(TypeVariable { name, pos: p.position(id), erasure: object })
+        params.push(param)
+    }
+    for i in 0..params.len() {
+        let bound = t.child(t.child(params[i], .Bounds), .Bounds)
+        if bound == .Empty { continue }
+        let bounds: Vec<Type> = []
+        if t.kind(bound) == .IntersectionType {
+            bounds.push(p.ty(mut ctx, t.child(bound, .FirstType)))
+            let (first, last) = t.bounds(t.child(bound, .RemainingTypes))
+            for j in first..last {
+                let next = t.slots[j].child
+                if next is .Node(_) { bounds.push(p.ty(mut ctx, next)) }
+            }
+        } else { bounds.push(p.ty(mut ctx, bound)) }
+        ctx.symbols.types.variables[start.to_u64() + i].bounds = move bounds
+    }
+    Parameters { start, end: ctx.symbols.types.variables.len().to_u32() }
 }

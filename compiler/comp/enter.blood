@@ -67,8 +67,31 @@ priv fn method_descriptor(mut names: Names, params: [Type], result: Type) -> Nam
 priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, package: Name, ty: Type, pos: Position) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     let .Class(name) = ty.base else { return ty }
+    let form = ty.form
+    if form != 0 {
+        match generic(symbols.types, ty) {
+            .Variable(index) => {
+                let erasure = symbols.types.variables[index.to_u64()].erasure
+                return Type { base: .Class(erasure), rank: ty.rank, form }
+            }
+            .Wildcard(variance, bound) => {
+                let resolved = resolve_type(mut symbols, mut path, mut log, owner, package, bound, pos)?
+                return Type { base: ty.base, form: intern_form(mut symbols.types, .Wildcard(variance, resolved)) }
+            }
+            .Applied(args) => {
+                let resolved: Vec<Type> = []
+                let count = args.len()
+                for i in 0..count {
+                    let .Applied(items) = generic(symbols.types, ty) else { return ERROR }
+                    let arg = items[i]
+                    resolved.push(resolve_type(mut symbols, mut path, mut log, owner, package, arg, pos)?)
+                }
+                form = intern_form(mut symbols.types, .Applied(move resolved))
+            }
+        }
+    }
     if find_class(mut symbols, mut path, mut log, owner, package, name, pos)? is .Some(binary) {
-        return Type { base: .Class(binary), rank: ty.rank }
+        return Type { base: .Class(binary), rank: ty.rank, form }
     }
     let simple = symbols.names.text(name)
     log.error(pos, "cant.resolve", "cannot find class $simple", "kindname.class, $simple, , ")
@@ -84,7 +107,8 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
     check_flags(mut log, decl.pos, decl.flags, access | FINAL | ABSTRACT | STRICTFP | INTERFACE)
     let field_mask = if interface { PUBLIC | STATIC | FINAL } else { ACCESS | STATIC | FINAL | TRANSIENT | VOLATILE }
     let variables: Set<Name> = Set.new()
-    let signatures: Set<(Name, Name)> = Set.new()
+    let signatures: Map<(Name, Name), u64> = Map.new()
+    let generic_methods: Map<Name, Vec<u64>> = Map.new()
     for def in decl.definitions {
         match def {
             .Field(i) => {
@@ -111,21 +135,37 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
             }
             .Method(i) => {
                 let method = decl.methods[i]
+                check_parameter_names(mut log, symbols, decl, method.type_params, .Some(method.name))
+                resolve_parameters(mut symbols, mut path, mut log, decl, method.type_params)?
                 let params: Vec<Type> = []
+                let names: Set<Name> = Set.new()
                 for param in method.params {
+                    if !names.insert(param.name) {
+                        duplicate_parameter(mut log, symbols, decl, method.name, param.pos, param.name, "variable")
+                    }
                     params.push(resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, param.ty, Position { file: decl.pos.file, offset: param.type_offset })?)
                 }
                 let result = resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, method.result, Position { file: decl.pos.file, offset: method.result_offset })?
                 let signature = method_descriptor(mut symbols.names, params, result)
                 let flags = method_flags(mut log, symbols.names, method, interface)
                 let key = method_descriptor(mut symbols.names, params, VOID)
-                let symbol = MethodSymbol { parameter_key: key, name: method.name, flags, descriptor: signature, params: move params, result }
-                if !signatures.insert((method.name, key)) {
-                    let ctor = symbols.names.text(method.name) == "<init>"
-                    let text = method_text(symbols, symbol)
-                    let name = if ctor { text.replace("<init>", symbols.names.text(decl.binary).to_owned().replace("/", ".")) } else { move text }
-                    duplicate_member(mut log, symbols.names, decl, method.pos, if ctor { "constructor" } else { "method" }, name)
+                let symbol = MethodSymbol { type_params: method.type_params, parameter_key: key, name: method.name, flags, descriptor: signature, params: move params, result }
+                let prior = signatures.lookup((method.name, key))
+                if method.type_params.start != method.type_params.end {
+                    if generic_methods.get_view(method.name) is .Some(indices) {
+                        for index in indices {
+                            if same_signature(symbols.types, methods[index], symbol) { prior = .Some(index); break }
+                        }
+                    }
+                    if generic_methods.index_of_opt(method.name) is .Some(index) {
+                        let lists = generic_methods.values_view_mut()
+                        lists[index].push(methods.len())
+                    } else { generic_methods.insert(method.name, [methods.len()]) }
                 }
+                if prior is .Some(index) {
+                    method_clash(mut log, symbols, decl, method.pos, methods[index], symbol)
+                } else { signatures.insert((method.name, key), methods.len()) }
+                let thrown: Vec<Type> = []
                 for exception in method.exceptions {
                     let ty = resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, exception.ty, exception.pos)?
                     if ty.base is .Class(name) {
@@ -135,8 +175,11 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
                                 "(compiler.misc.inconvertible.types: $text, java.lang.Throwable)")
                         }
                         symbol.exceptions.push(name)
+                        thrown.push(ty)
                     }
                 }
+                let sig = method_signature(symbols, symbol, thrown)
+                if !sig.is_empty() { symbol.signature = .Some(symbols.names.intern(sig)) }
                 methods.push(move symbol)
             }
             .Member(_) | .Initializer(_, _) => {}
@@ -158,7 +201,10 @@ priv fn duplicate_member(mut log: Diagnostics, names: Names, decl: ClassDecl, po
 
 priv fn enter_bases(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, decl: ClassDecl)
     needs { std.sys.Fs } fails { classpath.Error } {
-    if decl.bases.is_empty() { return }
+    if !(symbols.nests.inner.lookup(decl.binary) is .Some(inner) && inner.local) {
+        check_parameter_names(mut log, symbols, decl, decl.type_params)
+    }
+    resolve_parameters(mut symbols, mut path, mut log, decl, decl.type_params)?
     let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { return }
     let seen: Set<Name> = Set.new()
     for base in decl.bases {
@@ -179,7 +225,14 @@ priv fn enter_bases(mut symbols: Symbols, mut path: classpath.ClassPath, mut log
             continue
         }
         let entries = symbols.classes.values_view_mut()
+        entries[index].bases.push(ty)
         if base.interface { entries[index].interfaces.push(name) }
         else { entries[index].parent = .Some(name) }
+    }
+    let sig = class_signature(symbols, symbols.classes.values_view()[index])
+    if !sig.is_empty() {
+        let name = symbols.names.intern(sig)
+        let entries = symbols.classes.values_view_mut()
+        entries[index].signature = .Some(name)
     }
 }

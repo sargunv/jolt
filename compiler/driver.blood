@@ -38,6 +38,8 @@ pub struct Compilation {
 }
 
 priv struct Context {
+    priv static_boundary: u64 = 0
+    priv variables: Vec<u32> = []
     priv symbols: Symbols = Symbols {}
     priv trees: Trees = Trees {}
     priv log: Diagnostics = Diagnostics {}
@@ -62,6 +64,7 @@ priv fn enter(mut ctx: Context) {
         } else {
             let parent = ctx.symbols.names.intern("java/lang/Object")
             ctx.symbols.classes.insert(decl.binary, ClassSymbol {
+                type_params: decl.type_params
                 name: decl.binary
                 flags: decl.flags
                 parent: .Some(parent)
@@ -86,8 +89,8 @@ pub fn compile(sources: [Source], mut path: classpath.ClassPath) -> Compilation 
         let object = ctx.symbols.names.intern("java/lang/Object")
         if !complete(mut ctx.symbols, mut path, object)? { fail classpath.Error { message: "missing java.lang.Object" } }
         enter_imports(mut ctx.symbols, mut path, mut ctx.log)?
-        for decl in ctx.classes {
-            enter_bases(mut ctx.symbols, mut path, mut ctx.log, decl)?
+        for i in 0..ctx.classes.len() {
+            enter_bases(mut ctx.symbols, mut path, mut ctx.log, ctx.classes[ctx.classes.len() - 1 - i])?
         }
         check_cycles(mut ctx.log, ctx.symbols, ctx.classes)
         for decl in ctx.classes {
@@ -117,7 +120,7 @@ pub fn compile(sources: [Source], mut path: classpath.ClassPath) -> Compilation 
                 add_bridges(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.classes[i])?
                 let decl = ctx.classes[i]
                 let .Some(class) = ctx.symbols.classes.get_view(decl.binary) else { continue }
-                let bytes = generate(mut ctx.symbols.names, ctx.trees, decl, class, ctx.symbols.nests) catch {
+                let bytes = generate(mut ctx.symbols.names, ctx.symbols.types, ctx.trees, decl, class, ctx.symbols.nests) catch {
                     Limit.Pool => { ctx.log.error(decl.pos, "limit.pool", "too many constants"); break }
                     Limit.Utf8 => { ctx.log.error(decl.pos, "limit.string", "constant string too long"); break }
                     Limit.Members => { ctx.log.error(decl.pos, "limit.members", "too many members"); break }

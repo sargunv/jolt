@@ -500,13 +500,13 @@ priv fn emit_statement(mut code: Code, mut pool: Pool, mut names: Names, trees: 
     abrupt
 }
 
-priv fn generate(mut names: Names, trees: Trees, decl: ClassDecl, class: ClassSymbol, nests: Nests) -> Vec<u8> fails { Limit } {
+priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, class: ClassSymbol, nests: Nests) -> Vec<u8> fails { Limit } {
     let pool = Pool {}
     // Lowering substitutes unqualified constants from enclosing scopes
     // before generating any method, retaining each declaring type.
     for owner in class.constant_owners { let _ = pool.put(names, .Class(owner))? }
     let flags = decl.flags & (PUBLIC | FINAL | ABSTRACT | INTERFACE)
-    let info = ClassInfo { name: decl.binary, flags, source: decl.source, parent: class.parent }
+    let info = ClassInfo { signature: class.signature, name: decl.binary, flags, source: decl.source, parent: class.parent }
     if flags & INTERFACE == 0 { info.flags |= SUPER }
     if decl.flags & PROTECTED != 0 { info.flags |= PUBLIC }
     for interface in class.interfaces { info.interfaces.push(interface) }
@@ -516,7 +516,12 @@ priv fn generate(mut names: Names, trees: Trees, decl: ClassDecl, class: ClassSy
             constant_refs(mut pool, names, trees, id)?
         }
         if field.ty.base is .Class(name) { info.declared_types.push(name) }
-        info.fields.push(FieldInfo { name: field.name, flags: field.flags, descriptor: field.descriptor, value: field.constant })
+        let signature: Option<Name> = if field.ty.form != 0 {
+            let text = ""
+            type_signature(mut text, names, types, field.ty)
+            .Some(names.intern(text))
+        } else { .None }
+        info.fields.push(FieldInfo { signature, name: field.name, flags: field.flags, descriptor: field.descriptor, value: field.constant })
     }
     for capture in class.captures {
         let field = capture.field
@@ -531,13 +536,13 @@ priv fn generate(mut names: Names, trees: Trees, decl: ClassDecl, class: ClassSy
             if ty.base is .Class(name) { info.declared_types.push(name) }
         }
         if method.result.base is .Class(name) { info.declared_types.push(name) }
-        let item = MethodInfo { exceptions: method.exceptions.clone(), name: method.name, flags: method.flags, descriptor: method.descriptor }
+        let item = MethodInfo { signature: method.signature, exceptions: method.exceptions.clone(), name: method.name, flags: method.flags, descriptor: method.descriptor }
         let ctor = names.text(method.name) == "<init>"
         let outer: Option<Name> = if ctor { enclosing_type(nests, decl.binary) } else { .None }
         let captures: [Capture] = class.captures[0..if ctor { class.captures.len() } else { 0 }]
         if ctor {
             item.descriptor = constructor_descriptor(mut names, outer, captures, method.descriptor)
-            if !captures.is_empty() { item.signature = .Some(method.descriptor) }
+            if !captures.is_empty() && item.signature.is_none() { item.signature = .Some(method.descriptor) }
         }
         if outer.is_some() {
             let extra: u16 = if decl.flags & PRIVATE != 0 { SYNTHETIC } else { 0x8000 }
