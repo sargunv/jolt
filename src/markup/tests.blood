@@ -1,0 +1,25 @@
+namespace jolt
+
+priv fn reads_markdown(line: str) -> bool {
+    let span = Span { start: 0, end: line.len() }
+    let c = Comment { span, next: 0, kind: .Line, lines_before: 0, raw: false }
+    let .Some(frame) = markdown_frame(line, [c]) else { return false }
+    parse_comment(line, frame.lines, true).is_some()
+}
+
+test "unclosed Markdown backticks exhaust the doc reader budget" {
+    let end = "b ".repeat(3000)
+    let open = "`".repeat(3000)
+    let closed = "`b` ".repeat(1500)
+    assert !reads_markdown("/// a $open $end")
+    assert reads_markdown("/// a $closed $end")
+}
+
+test "the reader recognizes references, nested inline tags and block tags" {
+    let text = "/** {@link Map#put(Object, Object) add {@code x}}\n * @param <V> the value\n */"
+    let .Some(frame) = javadoc_frame(text, Span { start: 0, end: text.len() }) else { assert false; return }
+    let .Some(t) = parse_comment(text, frame.lines, false) else { assert false; return }
+    assert t.body.len() == 1 && t.rich.len() == 1
+    assert t.rich[0].content.len() == 2
+    assert t.tags.len() == 1 && t.tags[0].head.len() == 2
+}

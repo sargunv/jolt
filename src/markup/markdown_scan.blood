@@ -1,0 +1,257 @@
+namespace jolt
+
+// javac's Markdown scanner only identifies where doc tags are active.
+// The layout pass separately reads Markdown block and inline structure.
+@derive(Copy, Eq)
+priv enum Leaf { None, Paragraph, Fence, Indented }
+
+@derive(Copy)
+priv struct Container {
+    priv quote: bool
+    priv indent: u64
+}
+
+priv struct MarkdownState {
+    priv containers: Vec<Container> = []
+    priv leaf: Leaf = .None
+    priv block: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum LineKind { Blank, Heading, Fence, List, Quote, Other }
+
+/// Line offsets count scalars. Cache the last inspected position and the
+/// two suffix queries so that nested containers do not rescan the line.
+@derive(Copy)
+priv struct LineScan {
+    priv chars: u64 = 0
+    priv byte: u64 = 0
+    priv terminator: Option<u64> = .None
+    priv backtick: Option<u64> = .None
+    priv past_end: bool = false
+    priv cost: u64 = 0
+}
+
+priv fn LineScan.clear_suffix(mut s: LineScan, text: str, at: u64, backtick: bool) -> bool {
+    if backtick {
+        if s.backtick.is_none() {
+            s.cost += text.len()
+            let end = if (try text.rfind("`")).ok() is .Some(i) { i + 1 } else { 0 }
+            s.backtick = .Some(end)
+        }
+        return (s.backtick ?? 0) <= at
+    }
+    if s.terminator.is_none() {
+        s.cost += text.len()
+        let end = 0u64
+        let pos = 0u64
+        while pos < text.len() {
+            let ch = std.text.decode_char(text, pos)
+            if ch.c is 0x85 | 0x2028 | 0x2029 { end = pos + 1 }
+            pos += ch.len
+        }
+        s.terminator = .Some(end)
+    }
+    (s.terminator ?? 0) <= at
+}
+
+priv fn tab_space(b: u8) -> bool { b is ' ' | '\t' }
+
+priv fn LineScan.kind(mut s: LineScan, text: str, index: u64) -> LineKind {
+    if index < s.chars { s.chars = 0; s.byte = 0 }
+    s.cost = index - s.chars + 1
+    while s.chars < index {
+        if s.byte >= text.len() { s.past_end = true; return .Blank }
+        s.byte += std.text.decode_char(text, s.byte).len
+        s.chars += 1
+    }
+    let at = s.byte
+    let end = text.len()
+    let pos = at
+    while pos < end {
+        let ch = std.text.decode_char(text, pos)
+        if !java_whitespace(ch.c) { break }
+        pos += ch.len
+    }
+    s.cost += pos - at
+    if pos == end { return .Blank }
+    let first = text.byte(at)
+    if first == '#' {
+        let hashes = 0u64
+        while hashes < 7 && at + hashes < end && text.byte(at + hashes) == '#' { hashes += 1 }
+        s.cost += hashes
+        if hashes <= 6 && (at + hashes == end || (tab_space(text.byte(at + hashes)) &&
+            s.clear_suffix(text, at + hashes, false))) { return .Heading }
+    }
+    if first is '=' | '-' {
+        let marks = text.skip_bytes(at, { b => b == first })
+        let spaces = text.skip_bytes(marks, tab_space)
+        s.cost += spaces - at
+        if spaces == end { return .Heading }
+    }
+    if first is '*' | '-' | '_' {
+        let marks = 0u64
+        let i = at
+        while i < end {
+            if text.byte(i) == first { marks += 1 } else if !tab_space(text.byte(i)) { break }
+            i += 1
+        }
+        s.cost += i - at
+        if i == end && marks >= 3 { s.cost += i - at; return .Heading }
+    }
+    if first is '`' | '~' {
+        let fence = text.skip_bytes(at, { b => b == first })
+        s.cost += fence - at
+        if fence >= at + 3 && s.clear_suffix(text, if first == '`' { fence } else { at }, first == '`') {
+            return .Fence
+        }
+    }
+    if first is '-' | '+' | '*' && at + 1 < end && tab_space(text.byte(at + 1)) &&
+        s.clear_suffix(text, at, false) { return .List }
+    let digits = 0u64
+    while digits < 10 && at + digits < end && std.text.is_ascii_digit(text.byte(at + digits)) { digits += 1 }
+    s.cost += digits
+    if digits >= 1 && digits <= 9 && at + digits + 1 < end && text.byte(at + digits) is '.' | ')' &&
+        tab_space(text.byte(at + digits + 1)) && s.clear_suffix(text, at, false) { return .List }
+    if first == '>' && s.clear_suffix(text, at, false) { return .Quote }
+    .Other
+}
+
+priv fn DocReader.read_indent(mut p: DocReader, initial: u64) -> u64 {
+    let indent = initial
+    while !p.at_end() {
+        match p.cur.ch {
+            ' ' => indent += 1
+            '\t' => indent += 4 - indent % 4
+            _ => break
+        }
+        p.advance()
+    }
+    indent
+}
+
+priv fn DocReader.markdown_update(mut p: DocReader) {
+    let previous = p.md.leaf
+    let indent = p.read_indent(0)
+    let line = p.lines[p.cur.pos.line].text
+    let text = Span { start: line.start + p.cur.pos.off, end: line.end }
+    let scan = LineScan {}
+    let offset = 0u64
+    let index = 0u64
+    loop {
+        if p.charge(1) { return }
+        let count = p.md.containers.len()
+        if index == count {
+            if previous == .Fence { return }
+            let base = if count == 0 { 0 } else { p.md.containers[count - 1].indent }
+            if indent >= base + 4 && previous != .Paragraph {
+                p.md.leaf = .Indented
+                if previous != .Indented { p.md.block += 1 }
+                return
+            }
+        }
+        let kind = scan.kind(text.text(p.source), offset)
+        if p.charge(scan.cost) { return }
+        if scan.past_end { p.give_up(); return }
+        if index < count {
+            let block = p.md.containers[index]
+            if block.quote && kind == .Quote {
+                index += 1
+                offset += 1
+            } else if !block.quote && (indent >= block.indent || kind == .Blank) {
+                index += 1
+            } else if kind == .Other && previous == .Paragraph {
+                return
+            } else {
+                p.md.containers.truncate(index)
+                p.md.block += 1
+            }
+            continue
+        }
+        match kind {
+            .List => {
+                if line.start < line.end && horizontal(p.source.byte(line.end - 1)) { p.give_up(); return }
+                let column = indent
+                let row = p.cur.pos.line
+                while !(p.cur.ch is ' ' | '\t') {
+                    if p.at_end() || p.cur.pos.line != row { p.give_up(); return }
+                    column += 1
+                    p.advance()
+                }
+                if p.cur.pos.line != row { p.give_up(); return }
+                let item_indent = p.read_indent(column)
+                p.md.containers.push(Container { quote: false, indent: item_indent })
+                offset = item_indent - indent
+            }
+            .Quote => {
+                p.md.containers.push(Container { quote: true, indent: indent + 1 })
+                offset += 1
+            }
+            .Other => { p.md.leaf = .Paragraph; return }
+            .Blank | .Heading | .Fence => {
+                p.md.leaf = if kind == .Fence { .Fence } else { .None }
+                p.md.block += 1
+                return
+            }
+        }
+        index += 1
+        p.md.block += 1
+    }
+}
+
+pub fn DocReader.init_markdown_line(mut p: DocReader) {
+    if p.text_start.is_none() { p.text_start = .Some(p.cur.pos) }
+    p.markdown_update()
+    if p.md.leaf == .Indented {
+        while !p.at_end() && p.cur.ch != '\n' { p.advance() }
+        p.last_non_white = .Some(p.cur.pos)
+    }
+}
+
+priv fn DocReader.count_run(mut p: DocReader, term: u32) -> u64 {
+    let count = 1u64
+    p.advance()
+    while !p.at_end() && p.cur.ch == term { count += 1; p.advance() }
+    count
+}
+
+priv fn DocReader.skip_code(mut p: DocReader) -> Option<Pos> {
+    let term = p.cur.ch
+    let count = p.count_run(term)
+    let fenced = p.md.leaf == .Fence
+    let initial = p.md.block
+    while !p.at_end() {
+        if p.cur.ch == '\n' {
+            p.advance()
+            p.markdown_update()
+            if fenced {
+                if (p.md.leaf == .Fence && p.cur.ch == term && p.count_run(term) >= count) ||
+                    p.md.block != initial {
+                    p.md.leaf = .None
+                    return .Some(p.cur.pos)
+                }
+            } else if p.md.block != initial { return .None }
+        } else {
+            if !fenced && p.cur.ch == term && p.count_run(term) == count { return .Some(p.cur.pos) }
+            p.advance()
+        }
+    }
+    .None
+}
+
+pub fn DocReader.markdown_code(mut p: DocReader) {
+    p.newline = false
+    if p.text_start.is_none() { p.text_start = .Some(p.cur.pos) }
+    let opening = p.cur
+    p.last_non_white = .Some(p.after_cur())
+    let fence = p.md.leaf == .Fence
+    if p.cur.ch == '`' || (p.cur.ch == '~' && fence) {
+        if p.skip_code() is .Some(end) { p.last_non_white = .Some(end) }
+        else if fence { p.last_non_white = .Some(p.end) }
+        else {
+            p.cur = opening
+            p.newline = false
+            p.advance()
+        }
+    } else { p.advance() }
+}

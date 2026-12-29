@@ -1,0 +1,324 @@
+namespace jolt
+
+@derive(Copy, Eq)
+priv enum Tag {
+    Code, DocRoot, Index, InheritDoc, Link, Literal, Return, Snippet, Summary, SystemProperty, Value
+    Reference, Param, See, SerialField, Spec, Other
+}
+
+priv fn named_tag(name: str) -> Tag {
+    match name {
+        "code" => .Code
+        "docRoot" => .DocRoot
+        "index" => .Index
+        "inheritDoc" => .InheritDoc
+        "link" | "linkplain" => .Link
+        "literal" => .Literal
+        "return" => .Return
+        "snippet" => .Snippet
+        "summary" => .Summary
+        "systemProperty" => .SystemProperty
+        "value" => .Value
+        "exception" | "throws" | "provides" | "uses" => .Reference
+        "param" => .Param
+        "see" => .See
+        "serialField" => .SerialField
+        "spec" => .Spec
+        _ => .Other
+    }
+}
+
+priv fn inline_only(tag: Tag) -> bool {
+    tag is .Code | .DocRoot | .Index | .InheritDoc | .Link | .Literal | .Snippet | .Summary |
+        .SystemProperty | .Value
+}
+
+@derive(Copy)
+priv struct BadTag {}
+
+priv fn validate_signature(p: DocReader, span: MarkSpan, mode: MemberMode) fails { ReferenceError } {
+    if span.start.line == span.end.line {
+        check_reference(p.text(span), mode)?
+        return
+    }
+    let text = ""
+    for i in span.start.line..=span.end.line {
+        if i != span.start.line { text.push("\n") }
+        text.push(line_piece(p.lines, span, i).text(p.source))
+    }
+    check_reference(text, mode)?
+}
+
+priv fn DocReader.reference(mut p: DocReader, mode: MemberMode) -> Option<MarkSpan> fails { BadTag } {
+    let start = p.cur.pos
+    let depth = 0i64
+    while !p.at_end() {
+        match p.cur.ch {
+            c if doc_space(c) => { if depth == 0 { break } }
+            '(' | '<' => { p.newline = false; depth += 1 }
+            ')' | '>' => { p.newline = false; depth -= 1 }
+            '}' => {
+                if p.cur.pos == start { return .None }
+                p.newline = false
+                break
+            }
+            '@' => { if p.newline { break } }
+            _ => p.newline = false
+        }
+        p.advance()
+    }
+    if depth > 0 { fail BadTag {} }
+    let span = p.span(start)
+    validate_signature(p, span, mode) catch {
+        ReferenceError.Invalid => fail BadTag {}
+        ReferenceError.Unknown => { p.give_up(); fail BadTag {} }
+    }
+    .Some(span)
+}
+
+priv fn DocReader.quoted_string(mut p: DocReader) -> Option<MarkSpan> {
+    p.newline = false
+    let start = p.cur.pos
+    p.advance()
+    while !p.at_end() {
+        if p.cur.ch == '"' {
+            p.advance()
+            return .Some(p.span(start))
+        }
+        if p.cur.ch == '@' && p.newline { break }
+        p.advance()
+    }
+    .None
+}
+
+priv fn DocReader.inline_word(mut p: DocReader) -> Option<MarkSpan> {
+    let start = p.cur.pos
+    let depth = 0u64
+    while !p.at_end() {
+        match p.cur.ch {
+            c if doc_space(c) => return .Some(p.span(start))
+            '@' if p.newline => break
+            '{' => depth += 1
+            '}' => {
+                if depth == 0 { return .Some(p.span(start)) }
+                depth -= 1
+            }
+            _ => ()
+        }
+        p.newline = false
+        p.advance()
+    }
+    .None
+}
+
+priv fn DocReader.inline_text(mut p: DocReader) fails { BadTag } {
+    let depth = 1u64
+    while !p.at_end() {
+        if !doc_space(p.cur.ch) {
+            if p.cur.ch == '{' { depth += 1 }
+            if p.cur.ch == '}' {
+                depth -= 1
+                if depth == 0 { return }
+            }
+            p.newline = false
+            p.last_non_white = .Some(p.after_cur())
+        }
+        p.advance()
+    }
+    fail BadTag {}
+}
+
+priv fn DocReader.snippet(mut p: DocReader) fails { BadTag } {
+    p.skip_whitespace()
+    p.attributes(true)
+    if p.cur.ch == '}' { p.advance(); return }
+    if p.cur.ch != ':' { fail BadTag {} }
+    p.newline = false
+    p.advance()
+    while !p.at_end() && p.cur.ch is ' ' | '\t' { p.advance() }
+    if !p.newline {
+        if p.at_end() { p.give_up() }
+        fail BadTag {}
+    }
+    p.advance()
+    p.inline_text()?
+    p.advance()
+}
+
+/// The depth cap includes tags nested inside HTML attributes. On a syntax
+/// error javac emits one erroneous node through the last non-space scalar.
+pub fn DocReader.inline_tree(mut p: DocReader, brace: Pos) -> Mark {
+    if p.depth == 32 { p.give_up(); return p.erroneous(brace) }
+    p.depth += 1
+    let result = p.inline_body(brace) catch { BadTag {} => p.erroneous(brace) }
+    p.depth -= 1
+    result
+}
+
+priv fn DocReader.inline_body(mut p: DocReader, brace: Pos) -> Mark fails { BadTag } {
+    p.advance()
+    if !unicode_start(p.cur.ch) { fail BadTag {} }
+    let label = p.read_tag_name()
+    let tag = named_tag(p.text(label))
+    let name = MarkSpan { start: brace, end: label.end }
+    if !(tag is .Code | .Literal) { p.skip_whitespace() }
+    let rich: Option<u64> = .None
+    match tag {
+        .Code | .Literal => {
+            if p.cur.ch == ' ' { p.advance() }
+            p.inline_text()?
+            p.advance()
+        }
+        .DocRoot | .InheritDoc => {
+            if tag == .InheritDoc {
+                let _ = p.reference(.Disallowed)?
+                p.skip_whitespace()
+            }
+            if p.cur.ch != '}' {
+                p.inline_text()?
+                p.advance()
+                fail BadTag {}
+            }
+            p.advance()
+        }
+        .Index | .Link | .Return | .Summary => {
+            let head: Option<MarkSpan> = .None
+            if tag == .Index {
+                if p.cur.ch == '}' { fail BadTag {} }
+                head = if p.cur.ch == '"' { p.quoted_string() } else { p.inline_word() }
+                if head.is_none() { fail BadTag {} }
+            } else if tag == .Link {
+                head = p.reference(.Optional)?
+            }
+            p.skip_whitespace()
+            let (content, close) = if tag == .Index && p.cur.ch == '}' {
+                let start = p.cur.pos
+                p.advance()
+                (Vec.new<Mark>(), Option.Some(p.span(start)))
+            } else { p.content(true) }
+            rich = .Some(p.rich.len())
+            p.rich.push(RichTag { head, content: move content, close })
+        }
+        .Snippet => p.snippet()?
+        .SystemProperty | .Value => {
+            if tag == .Value {
+                if p.cur.ch == '%' { let _ = p.inline_word(); p.skip_whitespace() }
+                else if p.cur.ch == '"' { let _ = p.quoted_string(); p.skip_whitespace() }
+                let _ = p.reference(.Required)?
+            } else {
+                if p.cur.ch == '}' { fail BadTag {} }
+                p.advance()
+                while (!p.at_end() && unicode_part(p.cur.ch)) || p.cur.ch == '.' { p.advance() }
+            }
+            p.skip_whitespace()
+            let closed = p.cur.ch == '}'
+            p.advance()
+            if !closed { fail BadTag {} }
+        }
+        _ => {
+            p.inline_text()?
+            p.advance()
+        }
+    }
+    Mark { span: p.span(brace), kind: .Inline(name, rich) }
+}
+
+priv fn DocReader.identifier(mut p: DocReader) -> MarkSpan fails { BadTag } {
+    p.skip_whitespace()
+    if !java_start(p.cur.ch) { fail BadTag {} }
+    p.read_name(java_part)
+}
+
+priv fn DocReader.block_content(mut p: DocReader) -> Vec<Mark> {
+    while !p.at_end() && p.cur.ch is ' ' | '\t' { p.advance() }
+    let (nodes, _) = p.content(false)
+    move nodes
+}
+
+priv fn DocReader.bad_block(mut p: DocReader, start: Pos) -> BlockTag {
+    let span = p.erroneous(start).span
+    BlockTag { span, head: [span], body: .None }
+}
+
+pub fn DocReader.block_tag(mut p: DocReader) -> BlockTag {
+    p.newline = false
+    let start = p.cur.pos
+    p.advance()
+    if !unicode_start(p.cur.ch) {
+        let _ = p.block_content()
+        return p.bad_block(start)
+    }
+    let label = p.read_tag_name()
+    let tag = named_tag(p.text(label))
+    if inline_only(tag) { return p.bad_block(start) }
+    let head: Vec<MarkSpan> = [MarkSpan { start, end: label.end }]
+    let body = p.block_body(tag, mut head) catch {
+        BadTag {} => {
+            let _ = p.block_content()
+            return p.bad_block(start)
+        }
+    }
+    BlockTag { span: p.span(start), head: move head, body: .Some(move body) }
+}
+
+priv fn DocReader.blank(p: DocReader, span: MarkSpan) -> bool {
+    for i in span.start.line..=span.end.line {
+        if !blank_doc_line(line_piece(p.lines, span, i).text(p.source)) { return false }
+    }
+    true
+}
+
+priv fn DocReader.block_body(mut p: DocReader, tag: Tag, mut head: Vec<MarkSpan>) -> Vec<Mark> fails { BadTag } {
+    match tag {
+        .Reference | .SerialField => {
+            if tag == .SerialField { head.push(p.identifier()?) }
+            p.skip_whitespace()
+            if p.reference(.Disallowed)? is .Some(span) { head.push(span) }
+            if tag == .SerialField {
+                if !java_whitespace(p.cur.ch) { return [] }
+                p.skip_whitespace()
+            }
+        }
+        .Param => {
+            p.skip_whitespace()
+            let start = p.cur.pos
+            let generic = p.cur.ch == '<'
+            if generic { p.advance() }
+            let name = p.identifier()?
+            if generic {
+                if p.cur.ch != '>' { fail BadTag {} }
+                p.advance()
+                head.push(p.span(start))
+            } else { head.push(name) }
+            p.skip_whitespace()
+        }
+        .See => {
+            p.skip_whitespace()
+            if p.cur.ch == '"' {
+                let .Some(s) = p.quoted_string() else { fail BadTag {} }
+                p.skip_whitespace()
+                if p.cur.ch != '@' && !p.at_end() { fail BadTag {} }
+                head.push(s)
+                return []
+            }
+            if p.cur.ch != '<' {
+                if !java_start(p.cur.ch) && p.cur.ch != '#' { fail BadTag {} }
+                if p.reference(.Optional)? is .Some(span) { head.push(span) }
+            }
+        }
+        .Spec => {
+            p.skip_whitespace()
+            let .Some(url) = p.inline_word() else { fail BadTag {} }
+            if p.blank(url) { fail BadTag {} }
+            head.push(url)
+            p.skip_whitespace()
+            let title = p.block_content()
+            for node in title {
+                if !(node.kind is .Text) || !p.blank(node.span) { return move title }
+            }
+            fail BadTag {}
+        }
+        _ => ()
+    }
+    p.block_content()
+}

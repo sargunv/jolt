@@ -1,0 +1,286 @@
+namespace jolt
+
+priv fn DocReader.pending_text(mut p: DocReader, mut nodes: Vec<Mark>, end: Option<Pos>) {
+    if p.text_start is .Some(start) && end is .Some(stop) && start < stop {
+        nodes.push(Mark { span: MarkSpan { start, end: stop }, kind: .Text })
+    }
+    p.text_start = .None
+}
+
+priv fn DocReader.default_content(mut p: DocReader) {
+    p.newline = false
+    if p.text_start.is_none() { p.text_start = .Some(p.cur.pos) }
+    p.last_non_white = .Some(p.after_cur())
+    p.advance()
+}
+
+/// Skip a run of plain ASCII after consuming the first scalar. A run
+/// charges the same number of steps as individual cursor advances.
+priv fn DocReader.plain_run(mut p: DocReader) {
+    p.default_content()
+    let line = p.lines[p.cur.pos.line].text
+    let start = line.start + p.cur.pos.off
+    let end = start
+    while end < line.end {
+        let b = p.source.byte(end)
+        if b >= 128 || b is ' ' | '\t' | '&' | '<' | '{' | '}' | '@' | '\\' | '`' | '~' | '*' | 12 { break }
+        end += 1
+    }
+    if start == end || p.charge(end - start) { return }
+    p.cur.prev = p.source.byte(end - 1).to_u32()
+    p.cur.pos.off = end - line.start
+    p.last_non_white = .Some(p.cur.pos)
+    p.decode()
+    p.newline = p.cur.ch == '\n'
+}
+
+priv fn DocReader.trailing_space(p: DocReader) -> bool {
+    let text = p.lines[p.cur.pos.line].text.text(p.source)
+    p.cur.pos.off < text.len() && text.skip_bytes(p.cur.pos.off, horizontal) == text.len()
+}
+
+priv fn DocReader.markdown_escape(mut p: DocReader) -> bool {
+    p.default_content()
+    if p.trailing_space() { p.give_up(); return false }
+    let space = p.cur.ch is ' ' | '\t'
+    p.advance()
+    if (space && p.cur.ch is ' ' | '\t') || p.trailing_space() { p.give_up(); return false }
+    p.default_content()
+    true
+}
+
+priv fn DocReader.escape(mut p: DocReader, mut nodes: Vec<Mark>) {
+    let pos = p.cur.pos
+    p.pending_text(mut nodes, .Some(pos))
+    p.newline = false
+    p.advance()
+    p.advance()
+    nodes.push(Mark { span: p.span(pos), kind: .Atom })
+    p.text_start = .Some(p.cur.pos)
+}
+
+pub fn DocReader.content(mut p: DocReader, inline_body: bool) -> (Vec<Mark>, Option<MarkSpan>) {
+    let nodes: Vec<Mark> = []
+    p.text_start = .None
+    let depth = 1u64
+    let start = p.cur.pos
+    if p.markdown { p.init_markdown_line() }
+    while !p.at_end() {
+        match p.cur.ch {
+            '\n' | '\r' => {
+                p.advance()
+                if p.markdown { p.init_markdown_line() }
+            }
+            ' ' | '\t' => {
+                if p.markdown && p.text_start.is_none() { p.text_start = .Some(p.cur.pos) }
+                p.advance()
+            }
+            '&' | '<' if !p.markdown => p.html_node(mut nodes)
+            '{' => {
+                let tag = p.inline_tag(mut nodes)
+                if inline_body && !tag { depth += 1 }
+            }
+            '}' if inline_body => {
+                p.newline = false
+                depth -= 1
+                if depth == 0 {
+                    let close = p.cur.pos
+                    p.pending_text(mut nodes, .Some(close))
+                    p.advance()
+                    return (move nodes, .Some(p.span(close)))
+                }
+                p.advance()
+            }
+            '@' => {
+                if p.newline {
+                    if p.peek() is '@' | '*' {
+                        let pos = p.cur.pos
+                        let text = p.lines[pos.line].text.text(p.source)
+                        if leading_ws(text[0..pos.off]).len() != pos.off { p.give_up(); break }
+                        p.escape(mut nodes)
+                        continue
+                    }
+                    if !inline_body {
+                        p.pending_text(mut nodes, p.last_non_white)
+                        break
+                    }
+                } else if p.text_start.is_some() && p.cur.prev == '*' && p.peek() == '/' {
+                    p.escape(mut nodes)
+                    continue
+                }
+                p.default_content()
+            }
+            '\\' if p.markdown => { if !p.markdown_escape() { break } }
+            '`' | '~' if p.markdown => p.markdown_code()
+            _ => p.plain_run()
+        }
+    }
+    if p.last_non_white.is_some() { p.pending_text(mut nodes, p.last_non_white) }
+    if inline_body { return ([p.erroneous(start)], .None) }
+    (move nodes, .None)
+}
+
+priv fn DocReader.html_node(mut p: DocReader, mut nodes: Vec<Mark>) {
+    p.newline = false
+    p.pending_text(mut nodes, .Some(p.cur.pos))
+    nodes.push(if p.cur.ch == '&' { p.entity() } else { p.html() })
+    if p.text_start.is_none() {
+        p.text_start = .Some(p.cur.pos)
+        p.last_non_white = .None
+    }
+}
+
+priv fn DocReader.entity(mut p: DocReader) -> Mark {
+    let start = p.cur.pos
+    p.advance()
+    let named = false
+    if p.cur.ch == '#' {
+        p.advance()
+        let hex = p.cur.ch is 'x' | 'X'
+        if hex { p.advance() }
+        while !p.at_end() && p.cur.ch < 128 {
+            let b = p.cur.ch.to_u8()
+            if !std.text.is_ascii_digit(b) && !(hex && std.text.is_ascii_hexdigit(b)) { break }
+            named = true
+            p.advance()
+        }
+    } else if unicode_start(p.cur.ch) {
+        let _ = p.read_name(unicode_part)
+        named = true
+    }
+    if !named || p.cur.ch != ';' { return p.erroneous(start) }
+    p.advance()
+    Mark { kind: .Atom, span: p.span(start) }
+}
+
+priv fn DocReader.html(mut p: DocReader) -> Mark {
+    let start = p.cur.pos
+    p.advance()
+    let after_open = p.cur
+    let closing = p.cur.ch == '/'
+    if closing { p.advance() }
+    if unicode_start(p.cur.ch) {
+        let name = p.read_name(unicode_part)
+        if closing {
+            p.skip_whitespace()
+        } else {
+            p.attributes(false)
+            if p.cur.ch == '/' { p.advance() }
+        }
+        if p.cur.ch == '>' {
+            p.advance()
+            return Mark { kind: .Element(name, closing), span: p.span(start) }
+        }
+    } else if !closing && p.cur.ch == '!' {
+        p.advance()
+        if p.cur.ch == '-' {
+            p.advance()
+            if p.cur.ch == '-' {
+                p.advance()
+                while !p.at_end() {
+                    let dashes = 0u64
+                    while p.cur.ch == '-' { dashes += 1; p.advance() }
+                    if dashes >= 2 && p.cur.ch == '>' {
+                        p.advance()
+                        return Mark { span: p.span(start), kind: .Atom }
+                    }
+                    p.advance()
+                }
+            }
+        } else if unicode_start(p.cur.ch) && p.peek_doctype() {
+            let _ = p.read_name(unicode_part)
+            p.advance()
+            p.skip_whitespace()
+            while !p.at_end() {
+                let done = p.cur.ch == '>'
+                p.advance()
+                if done { return Mark { span: p.span(start), kind: .Atom } }
+            }
+        } else {
+            for expected in "[CDATA[".chars() {
+                if p.cur.ch != expected { return p.erroneous(start) }
+                p.advance()
+            }
+            while !p.at_end() {
+                let brackets = 0u64
+                while p.cur.ch == ']' { brackets += 1; p.advance() }
+                if brackets >= 2 && p.cur.ch == '>' {
+                    p.advance()
+                    return Mark { span: p.span(start), kind: .Atom }
+                }
+                if brackets == 0 { p.advance() }
+            }
+            return p.erroneous(start)
+        }
+    }
+    p.cur = after_open
+    p.erroneous(start)
+}
+
+priv fn DocReader.peek_doctype(mut p: DocReader) -> bool {
+    let saved = p.cur
+    let newline_before = p.newline
+    let name = p.read_name(unicode_part)
+    let found = p.text(name).eq_ignore_ascii_case("doctype")
+    p.cur = saved
+    p.newline = newline_before
+    found
+}
+
+/// Snippets share the HTML attribute grammar, except their values do
+/// not interpret entities or inline tags and may end before ':' or '}'.
+pub fn DocReader.attributes(mut p: DocReader, snippet: bool) {
+    let scratch: Vec<Mark> = []
+    p.skip_whitespace()
+    while !p.at_end() && unicode_start(p.cur.ch) {
+        let _ = p.read_name { c => unicode_part(c) || c == '-' }
+        p.skip_whitespace()
+        if p.cur.ch != '=' { continue }
+        p.advance()
+        p.skip_whitespace()
+        let quote = p.cur.ch
+        let quoted_value = quote is '\'' | '"'
+        if quoted_value { p.newline = false; p.advance() }
+        p.text_start = .Some(p.cur.pos)
+        while !p.at_end() {
+            let c = p.cur.ch
+            if quoted_value {
+                if c == quote { break }
+            } else if doc_space(c) || c is '"' | '\'' | '`' | '=' | '<' | '>' || (snippet && c is '}' | ':') {
+                break
+            }
+            if !snippet && c == '&' { p.html_node(mut scratch) }
+            else if !snippet && c == '{' { let _ = p.inline_tag(mut scratch) }
+            else { p.advance() }
+        }
+        p.pending_text(mut scratch, .Some(p.cur.pos))
+        if quoted_value { p.advance() }
+        p.skip_whitespace()
+        scratch.clear()
+    }
+}
+
+priv fn DocReader.inline_tag(mut p: DocReader, mut nodes: Vec<Mark>) -> bool {
+    p.newline = false
+    let brace = p.cur.pos
+    p.advance()
+    if p.cur.ch == '@' {
+        if p.peek() == '@' {
+            if p.text_start.is_none() { p.text_start = .Some(brace) }
+            p.escape(mut nodes)
+            p.text_start = .None
+            p.last_non_white = .Some(p.after_cur())
+        } else {
+            p.pending_text(mut nodes, .Some(brace))
+            nodes.push(p.inline_tree(brace))
+            p.text_start = .Some(p.cur.pos)
+            p.last_non_white = .None
+            return true
+        }
+    } else {
+        if p.at_end() && !p.markdown { p.give_up() }
+        if p.text_start.is_none() { p.text_start = .Some(brace) }
+        p.last_non_white = .Some(p.after_cur())
+    }
+    false
+}
