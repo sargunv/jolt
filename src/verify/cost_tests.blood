@@ -57,6 +57,15 @@ test "many doc comments on a long expression share ancestor lookups" {
     assert actual.count("/// text") == 40000
 }
 
+test "comments in one gap share the walk up a long receiver chain" {
+    let comments = "/* a */ /** b */ ".repeat(12000)
+    let chain = ".field".repeat(24000)
+    let actual = formatted("class C { Object o = ${comments}root$chain; }", FormatOptions {})
+    assert actual.count("/* a */") == 12000
+    assert actual.count("/** b */") == 12000
+    assert actual.contains(chain)
+}
+
 test "Javadoc reference nesting is bounded" {
     let comment = "/** @see ${"X<".repeat(100000)}X${">".repeat(100000)} */"
     assert with_comment(comment).contains("@see X<X<")

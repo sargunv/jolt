@@ -158,16 +158,36 @@ priv fn group_runs(source: str, mut list: Vec<Comment>) {
     }
 }
 
+/// In one gap only its first and last comments can see different
+/// separator rules. For the rest, each of the three kinds and four
+/// source layouts needs at most one walk up the syntax tree. Apply
+/// neighbor constraints afterwards, in source order.
+priv fn placement_in_gap(
+    t: Tree, missing: Unclosed, c: Comment, first: bool, last: bool,
+    mut choices: Vec<(CommentKind, CommentLayout, Placement)>
+) -> Placement {
+    if first { choices.clear() }
+    if !first && !last {
+        for (kind, layout, choice) in choices {
+            if kind == c.kind && layout == c.source_layout { return choice }
+        }
+    }
+    let p = java_placement(t, missing, c) ?? generic_placement(t, missing, c, c.source_layout, first, last)
+    if !first && !last { choices.push((c.kind, c.source_layout, p)) }
+    p
+}
+
 priv fn place_comments(t: Tree) -> Comments {
     let list = collect_comments(t)
     let attachments = Vec.with_capacity<Attachment>(list.len())
     let marked = std.BitSet.new()
     let missing = unclosed_openers(t)
+    let choices: Vec<(CommentKind, CommentLayout, Placement)> = []
     for i in 0..list.len() {
         let c = list[i]
         let first = i == 0 || list[i - 1].next != c.next
         let last = i + 1 == list.len() || list[i + 1].next != c.next
-        let p = java_placement(t, missing, c) ?? generic_placement(t, missing, c, c.source_layout, first, last)
+        let p = placement_in_gap(t, missing, c, first, last, mut choices)
         if i > 0 && p.side == .Trailing {
             let earlier = list[i - 1]
             let prev = earlier.placement

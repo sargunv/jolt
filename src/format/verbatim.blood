@@ -21,17 +21,18 @@ priv fn marker(text: str) -> Option<Marker> {
 priv fn ignore_regions(t: Tree, comments: Comments) -> Vec<Span> {
     let spans: Vec<Span> = []
     let open: Option<(u64, u32)> = .None
+    let gap = std.u32.MAX
+    let scope: Option<u32> = .None
     for c in comments.list {
-        match (marker(c.span.text(t.source)), open) {
-            (.Some(.Off), .None) => {
-                if ignore_scope(t, enclosing(t, c.next)) is .Some(id) {
-                    open = .Some((c.span.end, id))
-                }
-            }
-            (.Some(.On), .Some((start, owner))) => {
-                if ignore_scope(t, enclosing(t, c.next)) == .Some(owner) {
-                    spans.push(Span { start, end: c.span.start })
-                }
+        let .Some(mark) = marker(c.span.text(t.source)) else { continue }
+        if gap != c.next {
+            gap = c.next
+            scope = ignore_scope(t, enclosing(t, gap))
+        }
+        match (mark, open) {
+            (.Off, .None) => if scope is .Some(id) { open = .Some((c.span.end, id)) }
+            (.On, .Some((start, owner))) => {
+                if scope == .Some(owner) { spans.push(Span { start, end: c.span.start }) }
                 open = .None
             }
             _ => ()
@@ -76,7 +77,10 @@ priv fn Formatter.verbatim(mut f: Formatter, id: u32) -> Doc {
     f.settle(.Some(n.first))
     f.last_token = .Some(n.after - 1)
 
-    let prefix = line_indentation(f.t.source, span.start)
+    // Only multiline subtrees need the source margin. Scanning to the
+    // start of the line for each recovered token would be quadratic.
+    let multiline = has_line_break(span.text(f.t.source))
+    let prefix = if multiline { line_indentation(f.t.source, span.start) } else { Span { start: 0, end: 0 } }
     let apart: Vec<(Span, Reindent)> = []
     for i in n.first..n.after {
         let token = f.t.token(i).span
@@ -132,7 +136,7 @@ priv fn Formatter.verbatim(mut f: Formatter, id: u32) -> Doc {
         cursor = piece.end
     }
     let tail = Span { start: cursor, end: span.end }
-    parts.push(f.d.text_with(tail, .Strip(prefix), flags))
+    parts.push(if multiline { f.d.text_with(tail, .Strip(prefix), flags) } else { f.d.text(tail) })
     for i in after { parts.push(f.attached_comment(i)) }
     f.d.concat(parts)
 }
