@@ -116,9 +116,9 @@ priv fn string_index(mut code: Code, mut pool: Pool, mut names: Names, ty: Type,
     bind(mut code, done)
 }
 
-priv fn type_switch(mut code: Code, mut pool: Pool, mut names: Names, ty: Type, input: u16, move labels: Vec<Constant>) fails { Limit } {
+priv fn type_switch(mut code: Code, mut pool: Pool, mut names: Names, ty: Type, input: u16, move labels: Vec<Constant>, enumeration: bool) fails { Limit } {
     let factory = names.intern("java/lang/runtime/SwitchBootstraps")
-    let name = names.intern("typeSwitch")
+    let name = names.intern(if enumeration { "enumSwitch" } else { "typeSwitch" })
     let signature = names.intern("(Ljava/lang/invoke/MethodHandles\u{24}Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;")
     let entry = Bootstrap { handle: .Handle(factory, name, signature, 6, false), arguments: move labels }
     let descriptor = method_descriptor(mut names, [ty, INT], INT)
@@ -194,4 +194,33 @@ priv fn emit_case_test(mut code: Code, mut pool: Pool, mut names: Names, trees: 
     if !matched.is_empty() { code.locals = move matched }
     bind(mut code, success)
     true
+}
+
+// A qualified enum label for a general reference selector is an EnumDesc,
+// itself constructed with a ClassDesc. Both are CONSTANT_Dynamic (JVMS 4.4.10).
+priv fn descriptor_constant(mut pool: Pool, mut names: Names, descriptor: Name, move args: Vec<Constant>) -> Constant fails { Limit } {
+    let factory = names.intern("java/lang/invoke/ConstantBootstraps")
+    let name = names.intern("invoke")
+    let signature = names.intern("(Ljava/lang/invoke/MethodHandles\u{24}Lookup;Ljava/lang/String;Ljava/lang/Class;Ljava/lang/invoke/MethodHandle;[Ljava/lang/Object;)Ljava/lang/Object;")
+    let entry = Bootstrap { handle: .Handle(factory, name, signature, 6, false), arguments: move args }
+    let index = pool.dynamic.index_of_opt(entry) ?? pool.dynamic.len()
+    if index >= 65535 { fail .Pool }
+    if index == pool.dynamic.len() { pool.dynamic.insert(move entry, ()) }
+    .Dynamic(index.to_u16(), name, descriptor)
+}
+
+priv fn enum_descriptor_constant(mut pool: Pool, mut names: Names, owner: Name, label: Name) -> Constant fails { Limit } {
+    let of = names.intern("of")
+    let text = names.text(owner).to_owned().replace("/", ".")
+    let binary = names.intern(text)
+    let class_desc = names.intern("java/lang/constant/ClassDesc")
+    let class_type = names.intern("Ljava/lang/constant/ClassDesc;")
+    let signature = names.intern("(Ljava/lang/String;)Ljava/lang/constant/ClassDesc;")
+    let class = descriptor_constant(mut pool, mut names, class_type,
+        [.Handle(class_desc, of, signature, 6, true), .String(binary)])?
+    let enum_desc = names.intern("java/lang/Enum\u{24}EnumDesc")
+    let enum_type = names.intern("Ljava/lang/Enum\u{24}EnumDesc;")
+    let method = names.intern("(Ljava/lang/constant/ClassDesc;Ljava/lang/String;)Ljava/lang/Enum\u{24}EnumDesc;")
+    descriptor_constant(mut pool, mut names, enum_type,
+        [.Handle(enum_desc, of, method, 6, false), class, .String(label)])?
 }

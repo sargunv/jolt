@@ -891,6 +891,10 @@ priv fn Parser.case_label(p: Parser, mut ctx: Context, mut arm: Case, label: jol
     let (a, b) = t.bounds(t.child(label, .Items))
     for i in a..b {
         let item = t.slots[i].child
+        if i > a && ((t.kind(item) == .CaseConstant && !arm.patterns.is_empty()) ||
+            (t.kind(item) == .CasePattern && !arm.labels.is_empty())) {
+            ctx.log.error(p.position(item), "invalid.case.label.combination", "cannot combine constants and patterns in one label")
+        }
         match t.kind(item) {
             .CaseConstant => arm.labels.push(p.expr(mut ctx, t.child(item, .Expression)))
             .CasePattern => {
@@ -938,7 +942,14 @@ priv fn Parser.switch_tree(p: Parser, mut ctx: Context, item: jolt.Element, valu
             let (start, end) = t.bounds(t.child(entry, .Labels))
             for j in start..end {
                 let label = t.slots[j].child
-                if t.kind(label) == .SwitchLabel { p.case_label(mut ctx, mut arm, label) }
+                if t.kind(label) != .SwitchLabel { continue }
+                // Trailing labels have no shared statements. Each pattern
+                // introduces an independent scope, even with an empty body.
+                if j > start && body.start == body.limit {
+                    tree.cases.push(move arm)
+                    arm = Case { pos: p.position(label), rule, body }
+                }
+                p.case_label(mut ctx, mut arm, label)
             }
         }
         tree.cases.push(move arm)

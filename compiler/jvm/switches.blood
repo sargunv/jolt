@@ -86,6 +86,7 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
     // saving the stack for any protected switch arms.
     mark_line(mut code, line_number(trees, tree.pos))
     let ty = expression(trees, tree.selector).ty
+    if ty.base == .Null { ty = Type { base: .Class(names.intern("java/lang/Object")) } }
     let keys: Vec<(i32, u64)> = []
     let labels: Vec<Constant> = []
     for i in 0..tree.cases.len() {
@@ -99,7 +100,14 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
         for label in tree.cases[i].labels {
             let expr = expression(trees, label)
             if expr.kind is .Null { keys.push((-1, i)); continue }
-            let .Literal(key) = expr.kind else { fail .Code }
+            let key = match expr.kind {
+                .Literal(value) => value
+                .Field(_, field) if field.flags & ENUM != 0 => {
+                    if tree.enumeration { Constant.String(field.name) }
+                    else { enum_descriptor_constant(mut pool, mut names, field.owner, field.name)? }
+                }
+                _ => fail .Code
+            }
             if tree.dispatch == .Integral {
                 let .Integer(n) = key else { fail .Code }
                 keys.push((n.cast_signed(), i))
@@ -146,7 +154,7 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
             if tree.cases.is_empty() { drop_value(mut code, INT)?; return (false, Branches {}) }
         }
         .String => local_access(mut code, INT, base.to_u16() + 1, false)?
-        .Dynamic => type_switch(mut code, mut pool, mut names, ty, base.to_u16(), move labels)?
+        .Dynamic => type_switch(mut code, mut pool, mut names, ty, base.to_u16(), move labels, tree.enumeration)?
     }
     let table = switch_table(mut code, move keys, tree.cases.len())?
     let level = if value { code.yield_level } else { code.break_level }

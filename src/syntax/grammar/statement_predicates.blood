@@ -26,9 +26,17 @@ priv fn starts_labeled_statement(p: Parser) -> bool {
 
 priv fn starts_yield_statement(p: Parser) -> bool {
     let position = p.pos
-    p.at_contextual("yield")
-        && !is_assignment_operator(p.nth(1))
-        && !(p.nth(1) is .LBracket | .Dot | .PlusPlus | .MinusMinus | .Semicolon)
+    if !p.at_contextual("yield") { return false }
+    // In "yield ++n" the increment belongs to the operand. In "yield++;"
+    // the identifier itself is the operand of a postfix increment.
+    if p.nth(1) is .PlusPlus | .MinusMinus {
+        let next = p.lookahead()
+        next.bump()
+        next.bump()
+        return next.starts_expression()
+    }
+    !is_assignment_operator(p.nth(1))
+        && !(p.nth(1) is .LBracket | .Dot | .Semicolon)
         && (p.nth(1) != .LParen || !tokens_touch(p, position))
 }
 

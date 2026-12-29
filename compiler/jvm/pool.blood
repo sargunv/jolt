@@ -72,6 +72,7 @@ pub enum Constant {
     InterfaceLookup(Name, Name, Name, u32, bool)
     NameAndType(Name, Name)
     MethodType(Name)
+    Dynamic(u16, Name, Name)
     InvokeDynamic(u16, Name, Name)
     Module(Name)
     Package(Name)
@@ -87,6 +88,7 @@ priv struct Bootstrap {
 }
 
 pub struct Pool {
+    priv dynamic: Map<Bootstrap, ()> = Map.new()
     priv bootstraps: Map<Bootstrap, ()> = Map.new()
     priv indices: Map<Constant, u16> = Map.new()
     priv next: u32 = 1
@@ -170,9 +172,9 @@ priv fn Pool.write(mut pool: Pool, names: Names, key: Constant) fails { Limit } 
             pool.data.push_u16_be(index)
         }
         .MethodType(desc) => pool.reference(16, .Utf8(desc))?
-        .InvokeDynamic(bootstrap, name, desc) => {
+        .Dynamic(bootstrap, name, desc) | .InvokeDynamic(bootstrap, name, desc) => {
             let index = pool.reserve(.NameAndType(name, desc))?
-            pool.data.push_byte(18)
+            pool.data.push_byte(if key is .Dynamic(_, _, _) { 17 } else { 18 })
             pool.data.push_u16_be(bootstrap)
             pool.data.push_u16_be(index)
         }

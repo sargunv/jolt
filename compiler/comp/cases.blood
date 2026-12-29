@@ -91,6 +91,7 @@ priv fn attr_case(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         p.variable.ty = ty
         p.cast = !convertible(mut symbols, mut path, Type { base: source.base, rank: source.rank }, target)?
         if !p.cast { total = true }
+        if source.base == .Null { p.cast = true }
         if !p.unnamed {
             if env.slot == std.u16.MAX { log.error(pos, "limit.locals", "too many local variables"); return false }
             p.slot = env.slot
@@ -126,4 +127,40 @@ priv fn attr_case(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         let _ = covered.insert(Type { base: ty.base, rank: ty.rank })
     }
     total
+}
+
+// Unqualified constants of an enum selector resolve in the enum itself.
+// A qualified enum constant also works with a supertype selector, where
+// its owner is part of the label's identity (JLS 14.11.1).
+priv fn case_constant(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut env: Env, id: ExprId, ty: Type, enumeration: bool) -> Option<Constant>
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let label = expression(trees, id)
+    if enumeration && ty.base is .Class(owner) && label.kind is .Ident(name) {
+        if find_field(mut symbols, mut path, mut log, owner, name, label.pos)? is .Some(field) && field.flags & ENUM != 0 {
+            let member = Member { owner, name, flags: field.flags, descriptor: field.descriptor }
+            trees.expressions[id.index.to_u64()] = Expr { pos: label.pos, ty, kind: .Field(.None, member) }
+            return .Some(.Field(owner, name, field.descriptor))
+        }
+        log.error(label.pos, "enum.label.must.be.unqualified.enum", "enum constant required")
+        return .None
+    }
+    if reference(ty) && !is_string(symbols.names, ty) {
+        let actual = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id)?
+        if actual == ERROR { return .None }
+        if expression(trees, id).kind is .Field(_, member) && member.flags & ENUM != 0 {
+            if !convertible(mut symbols, mut path, actual, ty)? {
+                report_conversion(mut log, symbols, ConversionFailure { pos: label.pos, source: actual, target: ty })
+                return .None
+            }
+            return .Some(.Field(member.owner, member.name, member.descriptor))
+        }
+        log.error(label.pos, "pattern.or.enum.req", "pattern or enum constant required")
+        return .None
+    }
+    attr_init(mut symbols, mut path, mut trees, mut log, mut env, id, ty)?
+    let expr = expression(trees, id)
+    if expr.kind is .Literal(key) && key is .Integer(_) | .String(_) | .StringUnits(_) { return .Some(key) }
+    if expr.ty != ERROR { log.error(expr.pos, "const.expr.req", "constant expression required") }
+    .None
 }

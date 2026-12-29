@@ -339,15 +339,37 @@ priv fn Writer.stack_maps(mut w: Writer, mut names: Names, code: Code) fails { L
 priv fn Writer.bootstrap_methods(mut w: Writer, mut names: Names) fails { Limit } {
     let at = w.attribute(mut names, "BootstrapMethods")?
     let table = std.mem.replace(mut w.pool.bootstraps, Map.new())
-    // javac reserves every static argument before the bootstrap handles.
-    for entry in table.keys_view() {
-        for arg in entry.arguments { let _ = w.pool.put(names, arg)? }
-    }
-    w.count(table.len())?
-    for entry in table.keys_view() {
-        w.constant(names, entry.handle)?
+    // Resolve static arguments before bootstrap handles. A dynamic
+    // constant can introduce a bootstrap of its own. Append these in
+    // encounter order, after every invokedynamic site (JVMS 4.7.23).
+    let order: Map<u16, ()> = Map.new()
+    let nested = std.mem.replace(mut w.pool.dynamic, Map.new())
+    let count = w.body.len()
+    w.body.push_u16_be(0)
+    let handles: Vec<(u64, Constant)> = []
+    let i = 0u64
+    while i < table.len() + order.len() {
+        let entry = if i < table.len() { table.keys_view()[i] }
+            else { nested.keys_view()[order.keys_view()[i - table.len()].to_u64()] }
+        handles.push((w.body.len(), entry.handle))
+        w.body.push_u16_be(0)
         w.count(entry.arguments.len())?
-        for arg in entry.arguments { w.constant(names, arg)? }
+        for arg in entry.arguments {
+            let key = arg
+            if arg is .Dynamic(id, name, descriptor) {
+                let offset = order.index_of_opt(id) ?? order.len()
+                if offset == order.len() { order.insert(id, ()) }
+                if table.len() + offset >= 65535 { fail .Pool }
+                key = .Dynamic((table.len() + offset).to_u16(), name, descriptor)
+            }
+            w.constant(names, key)?
+        }
+        i += 1
+    }
+    w.body.put_u16_be(count, i.to_u16())
+    for (pos, handle) in handles {
+        let index = w.pool.put(names, handle)?
+        w.body.put_u16_be(pos, index)
     }
     w.finish(at)
 }

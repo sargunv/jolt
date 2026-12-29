@@ -246,6 +246,7 @@ priv struct Case {
 priv enum Dispatch { Integral, String, Dynamic }
 
 priv struct Switch {
+    priv enumeration: bool = false
     priv dispatch: Dispatch = .Integral
     priv nullable: bool = false
     priv exhaustive: bool = false

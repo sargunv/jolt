@@ -44,14 +44,18 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         }
     }
     let ty = unboxed(symbols.names, source)
+    let enumeration = source.rank == 0 && source.base is .Class(name) && complete(mut symbols, mut path, name)? &&
+        symbols.classes.get_view(name) is .Some(class) && class.flags & ENUM != 0
     let dispatch: Dispatch = if (nullable || patterns) && reference(source) { .Dynamic }
         else if is_string(symbols.names, source) { .String }
         else if integral(ty) && ty != LONG { .Integral }
+        else if reference(source) { .Dynamic }
         else {
             log.report(Diagnostic { severity: .Unsupported, position: .Some(pos), key: "jolt.unsupported", message: "switch selector type" })
             return false
         }
     trees.switches[i].dispatch = dispatch
+    trees.switches[i].enumeration = enumeration
     trees.switches[i].nullable = nullable
     if dispatch == .Integral { let _ = unbox(mut trees, mut symbols.names, selector) }
     let saved = (env.breakable, env.continuable, env.has_break, env.yielding)
@@ -69,6 +73,7 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     let slot = env.slot
     let scope = env.locals.len()
     let seen: Set<Constant> = Set.new()
+    let enum_labels: Set<Name> = Set.new()
     let seen_null = false
     let fallback = false
     let total = false
@@ -88,17 +93,24 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
                 seen_null = true
                 continue
             }
-            attr_init(mut symbols, mut path, mut trees, mut log, mut env, label, ty)?
-            let expr = expression(trees, label)
-            if expr.kind is .Literal(key) && key is .Integer(_) | .String(_) | .StringUnits(_) {
-                if !seen.insert(key) { log.error(expr.pos, "duplicate.case.label", "duplicate case label") }
-            } else if expr.ty != ERROR { log.error(expr.pos, "const.expr.req", "constant expression required") }
+            let key = case_constant(mut symbols, mut path, mut trees, mut log, mut env, label, ty, enumeration)?
+            let .Some(constant) = key else { continue }
+            let at = expression_start(expression(trees, label))
+            let tested = source
+            if constant is .Field(owner, _, _) {
+                let _ = enum_labels.insert(owner)
+                tested = Type { base: .Class(owner) }
+            }
+            if !seen.insert(constant) { log.error(at, "duplicate.case.label", "duplicate case label") }
+            else if dominated(mut symbols, mut path, covered, tested)? {
+                log.error(at, "pattern.dominated", "case label is dominated by a preceding case")
+            }
         }
         let body = trees.switches[i].cases[j].body
         let locals = env.locals.len()
         let patterned = !trees.switches[i].cases[j].patterns.is_empty()
         if patterned {
-            let falls = !abrupt && j > 0 && !trees.switches[i].cases[j - 1].rule
+            let falls = !abrupt && j > 0 && !trees.switches[i].cases[j - 1].rule && body.start != body.limit
             if attr_case(mut symbols, mut path, mut trees, mut log, mut env, i, j, source, mut covered, fallback, falls)? {
                 total = true
                 if j + 1 == trees.switches[i].cases.len() { trees.switches[i].cases[j].fallback = true }
@@ -112,10 +124,20 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             env.has_break = true
         }
     }
-    if patterns && !fallback && !total { total = sealed_coverage(mut symbols, mut path, source, covered)? }
+    let enhanced = dispatch == .Dynamic && (!enumeration || nullable || patterns)
+    if !fallback && !total && (value || enhanced) {
+        for name in enum_labels.items_view() {
+            let .Some(class) = symbols.classes.get_view(name) else { continue }
+            if class.fields.all({ field => field.flags & ENUM == 0 || seen.contains(.Field(name, field.name, field.descriptor)) }) {
+                let _ = covered.insert(Type { base: .Class(name) })
+                if source.base == .Class(name) { total = true }
+            }
+        }
+        if !total { total = sealed_coverage(mut symbols, mut path, source, covered)? }
+    }
     trees.switches[i].exhaustive = total
     fallback = fallback || total
-    if !value && patterns && !fallback { log.error(pos, "not.exhaustive.statement", "switch statement does not cover all possible input values") }
+    if !value && enhanced && !fallback { log.error(pos, "not.exhaustive.statement", "switch statement does not cover all possible input values") }
     if value {
         if !fallback { log.error(pos, "not.exhaustive", "switch expression does not cover all possible input values") }
         if base == env.yields.len() { log.error(pos, "switch.expression.no.result.expressions", "switch expression has no result expressions") }
