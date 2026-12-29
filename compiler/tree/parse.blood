@@ -332,7 +332,7 @@ priv fn Parser.dimensions(p: Parser, mut log: Diagnostics, ty: Type, item: jolt.
     Type { base: ty.base, rank: rank.to_u8(), form: ty.form }
 }
 
-priv fn Parser.ty(p: Parser, mut ctx: Context, item: jolt.Element) -> Type {
+priv fn Parser.ty(p: Parser, mut ctx: Context, item: jolt.Element, at: Option<Position> = .None) -> Type {
     let t = p.tree
     let base: Base = match t.kind(item) {
         .VoidType => .Void
@@ -364,7 +364,7 @@ priv fn Parser.ty(p: Parser, mut ctx: Context, item: jolt.Element) -> Type {
                 if t.kind(segment) != .ClassTypeSegmentNode { continue }
                 let list = t.child(segment, .TypeArguments)
                 if list != .Empty {
-                    let args = p.type_arguments(mut ctx, list)
+                    let args = p.type_arguments(mut ctx, list, .Some(at ?? p.type_position(item)))
                     form = intern_form(mut ctx.symbols.types, .Applied(move args))
                 }
                 let name = p.qualified_name(t.child(segment, .Name), mut ctx.symbols.names)
@@ -374,7 +374,7 @@ priv fn Parser.ty(p: Parser, mut ctx: Context, item: jolt.Element) -> Type {
             return p.named_type(mut ctx, item, text, form)
         }
         .ArrayType => {
-            let element = p.ty(mut ctx, t.child(item, .ElementType))
+            let element = p.ty(mut ctx, t.child(item, .ElementType), at)
             return p.dimensions(mut ctx.log, element, item)
         }
         _ => {
@@ -501,7 +501,7 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
             .Conditional(cond, a, b, false)
         }
         .CastExpression => {
-            let ty = p.ty(mut ctx, t.child(item, .Type))
+            let ty = p.ty(mut ctx, t.child(item, .Type), .Some(pos))
             .Cast(ty, p.expr(mut ctx, t.child(item, .Expression)))
         }
         .FieldAccessExpression => {
@@ -548,7 +548,7 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
             if t.child(item, .Body) != .Empty { p.unsupported(mut ctx.log, item) }
             let qualifier = t.child(item, .Qualifier)
             let outer: Option<ExprId> = if qualifier == .Empty { .None } else { .Some(p.expr(mut ctx, qualifier)) }
-            let ty = p.ty(mut ctx, t.child(item, .Type))
+            let ty = p.ty(mut ctx, t.child(item, .Type), .Some(p.position(t.child(item, .NewKeyword))))
             let create = ExprKind.Constructor(.New(ty, outer), p.args(mut ctx, item))
             let id = add_expr(mut ctx.trees, Expr { pos: p.position(t.child(item, .NewKeyword)), kind: create })
             p.witnesses(mut ctx, id, t.child(item, .ConstructorTypeArguments))
@@ -692,7 +692,7 @@ priv fn Parser.parameter(p: Parser, mut ctx: Context, param: jolt.Element, last:
     }
     Parameter {
         annotations: p.annotations(mut ctx, param)
-        type_offset: p.position(t.child(param, .Type)).offset
+        type_offset: p.type_position(t.child(param, .Type)).offset
         pos: p.position(id)
         name: p.identifier(id, mut ctx.symbols.names)
         flags: p.modifiers(mut ctx.log, param)
@@ -716,7 +716,7 @@ priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> Method
         annotations: p.annotations(mut ctx, item)
         type_params
         pos: p.position(token)
-        result_offset: p.position(result_node).offset
+        result_offset: p.type_position(result_node).offset
         name
         flags
         result: VOID
@@ -1026,14 +1026,19 @@ priv fn Parser.type_parameters(p: Parser, mut ctx: Context, item: jolt.Element) 
     Parameters { start, end: ctx.symbols.types.variables.len().to_u32() }
 }
 
-priv fn Parser.type_arguments(p: Parser, mut ctx: Context, list: jolt.Element) -> Vec<Type> {
+priv fn Parser.type_arguments(p: Parser, mut ctx: Context, list: jolt.Element, at: Option<Position> = .None) -> Vec<Type> {
     let t = p.tree
     let args: Vec<Type> = []
+    let site = ArgumentSite { open: p.position(list) }
     let (a, b) = t.bounds(t.child(list, .Arguments))
     for j in a..b {
         let arg = t.slots[j].child
-        if t.kind(arg) == .TypeArgument { args.push(p.ty(mut ctx, t.child(arg, .Type))) }
+        if t.kind(arg) != .TypeArgument { continue }
+        let child = t.child(arg, .Type)
+        if at.is_some() { site.offsets.push(p.type_position(child).offset) }
+        args.push(p.ty(mut ctx, child))
     }
+    if at is .Some(pos) && !args.is_empty() { ctx.symbols.types.sites.insert(pos, move site) }
     args
 }
 

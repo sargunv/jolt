@@ -233,6 +233,44 @@ priv fn infer_type(mut names: Names, types: Types, params: Parameters, formal: T
     infer_arguments(types, params, formal, ty, mut values)
 }
 
+// JLS 4.5. Substitute all arguments before testing any bound, so
+// dependent bounds such as B extends A see the chosen value of A.
+priv fn violated_bound(mut symbols: Symbols, mut path: classpath.ClassPath, bindings: Bindings, index: u32, value: Type) -> Option<Type>
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if value == ERROR { return .None }
+    for i in 0..symbols.types.variables[index.to_u64()].bounds.len() {
+        let bound = symbols.types.variables[index.to_u64()].bounds[i]
+        let limit = substitute(mut symbols.types, bindings, bound)
+        if limit == ERROR { continue }
+        let ty = value
+        if value.form != 0 && generic(symbols.types, value) is .Wildcard(variance, arg) {
+            if variance == .Any { continue }
+            ty = arg
+            if variance == .Extends && convertible(mut symbols, mut path, limit, ty)? { continue }
+        }
+        if !convertible(mut symbols, mut path, ty, limit)? { return .Some(limit) }
+    }
+    .None
+}
+
+priv fn check_type_bounds(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, ty: Type, site: ArgumentSite)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let .Class(owner) = ty.base else { return }
+    let params = applied_parameters(symbols, owner)
+    let .Some(args) = type_arguments(symbols.types, ty) else { return }
+    let bindings = Bindings {}
+    bind_arguments(mut bindings, params, args)
+    for index in params.start..params.end {
+        let .Some(value) = bindings.values.lookup(index) else { continue }
+        if violated_bound(mut symbols, mut path, bindings, index, value)?.is_none() { continue }
+        let offset = site.offsets[(index - params.start).to_u64()]
+        let name = symbols.names.text(symbols.types.variables[index.to_u64()].name)
+        let text = type_text(symbols, value)
+        log.error(Position { file: site.open.file, offset }, "not.within.bounds", "$text is not within bounds of $name", "$text, $name")
+        break
+    }
+}
+
 priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: MethodId, call: CallSite, actual: [Type]) -> Candidate
     needs { std.sys.Fs } fails { classpath.Error } {
     let owner = symbols.classes.keys_view()[id.class]
@@ -276,10 +314,9 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
         }
         for index in params.start..params.end {
             let .Some(value) = bindings.values.lookup(index) else { continue }
-            for i in 0..symbols.types.variables[index.to_u64()].bounds.len() {
-                let bound = symbols.types.variables[index.to_u64()].bounds[i]
-                let limit = substitute(mut symbols.types, bindings, bound)
-                if !convertible(mut symbols, mut path, value, limit)? { failure = .Bound(value, limit) }
+            if violated_bound(mut symbols, mut path, bindings, index, value)? is .Some(limit) {
+                failure = .Bound(value, limit)
+                break
             }
         }
     }
@@ -311,7 +348,7 @@ priv fn specialized_read(mut names: Names, mut trees: Trees, expr: Expr, ty: Typ
 
 // The variables of a diamond constructor participate in inference. The
 // expected type constrains its result after overload selection (15.9.3).
-priv fn diamond_type(mut symbols: Symbols, mut path: classpath.ClassPath, site: Type, expected: Type, id: MethodId, actual: [Type]) -> Type
+priv fn diamond_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, pos: Position, site: Type, expected: Type, id: MethodId, actual: [Type]) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     let .Some(args) = type_arguments(symbols.types, site) else { return site }
     if !args.is_empty() { return site }
@@ -329,8 +366,18 @@ priv fn diamond_type(mut symbols: Symbols, mut path: classpath.ClassPath, site: 
         infer_type(mut symbols.names, symbols.types, params, method.params[i], actual[i], mut bindings)
     }
     for index in params.start..params.end {
-        if !bindings.values.contains(index) {
+        let .Some(value) = bindings.values.lookup(index) else {
             bindings.values.insert(index, Type { base: .Class(symbols.types.variables[index.to_u64()].erasure) })
+            continue
+        }
+        if violated_bound(mut symbols, mut path, bindings, index, value)? is .Some(limit) {
+            let where = class_text(symbols, id.site)
+            let variable = symbols.names.text(symbols.types.variables[index.to_u64()].name)
+            let lower = type_text(symbols, value)
+            let upper = type_text(symbols, limit)
+            log.error(pos, "cant.apply.diamond.1", "cannot infer type arguments for $where<>",
+                "(compiler.misc.diamond: $where), (compiler.misc.incompatible.bounds: $variable, (compiler.misc.upper.bounds: $upper), (compiler.misc.lower.bounds: $lower))")
+            return ERROR
         }
     }
     substitute(mut symbols.types, bindings, declared)

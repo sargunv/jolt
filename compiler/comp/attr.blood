@@ -463,7 +463,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 }
                 expr.kind = .Construct(Member { owner, name, descriptor, flags: method.flags }, actual)
                 expr.ty = if target is .New(_, _) {
-                    diamond_type(mut symbols, mut path, site, expected, method.id, params)?
+                    diamond_type(mut symbols, mut path, mut log, pos, site, expected, method.id, params)?
                 } else { VOID }
             }
         }
@@ -530,6 +530,10 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     check_annotation_contracts(mut symbols, mut log, trees.annotations, decl)
     check_bodies(mut log, symbols, decl)
     let .Some(class_index) = symbols.classes.index_of_opt(decl.binary) else { return }
+    // Check bounds only after every source declaration has its supertypes.
+    let entries = symbols.classes.values_view_mut()
+    let checks = std.mem.take(mut entries[class_index].bound_checks)
+    for (ty, site) in checks { check_type_bounds(mut symbols, mut path, mut log, ty, site)? }
     let constructors: Vec<MethodId> = []
     let initializers: Vec<(bool, Vec<Thrown>)> = []
     let methods: Vec<(MethodId, Vec<Thrown>)> = []

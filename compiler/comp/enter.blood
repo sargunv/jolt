@@ -64,10 +64,11 @@ priv fn method_descriptor(mut names: Names, params: [Type], result: Type) -> Nam
     names.intern(text)
 }
 
-priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, package: Name, ty: Type, pos: Position) -> Type
+priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, owner: Name, package: Name, ty: Type, pos: Position, defer_to: Option<Name> = .None) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     let .Class(name) = ty.base else { return ty }
     let form = ty.form
+    let site: Option<ArgumentSite> = if form != 0 && generic(symbols.types, ty) is .Applied(_) { symbols.types.sites.remove(pos) } else { .None }
     if form != 0 {
         match generic(symbols.types, ty) {
             .Capture(_, _, _) => return ty
@@ -76,7 +77,7 @@ priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
                 return Type { base: .Class(erasure), rank: ty.rank, form }
             }
             .Wildcard(variance, bound) => {
-                let resolved = resolve_type(mut symbols, mut path, mut log, owner, package, bound, pos)?
+                let resolved = resolve_type(mut symbols, mut path, mut log, owner, package, bound, pos, defer_to)?
                 return Type { base: ty.base, form: intern_form(mut symbols.types, .Wildcard(variance, resolved)) }
             }
             .Applied(args) => {
@@ -85,17 +86,37 @@ priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
                 for i in 0..count {
                     let .Applied(items) = generic(symbols.types, ty) else { return ERROR }
                     let arg = items[i]
-                    resolved.push(resolve_type(mut symbols, mut path, mut log, owner, package, arg, pos)?)
+                    let at = if site is .Some(loc) && i < loc.offsets.len() { Position { file: pos.file, offset: loc.offsets[i] } } else { pos }
+                    resolved.push(resolve_type(mut symbols, mut path, mut log, owner, package, arg, at, defer_to)?)
                 }
                 form = intern_form(mut symbols.types, .Applied(move resolved))
             }
         }
     }
+    let before = log.errors
     if find_class(mut symbols, mut path, mut log, owner, package, name, pos)? is .Some(binary) {
-        return Type { base: .Class(binary), rank: ty.rank, form }
+        let result = Type { base: .Class(binary), rank: ty.rank, form }
+        if log.errors != before { return result }
+        if move site is .Some(loc) {
+            let params = applied_parameters(symbols, binary)
+            let count = params.end - params.start
+            if count == 0 {
+                let text = class_text(symbols, binary)
+                log.error(loc.open, "type.doesnt.take.params", "type $text does not take parameters", text)
+            } else if count.to_u64() != loc.offsets.len() {
+                log.error(loc.open, "wrong.number.type.args", "wrong number of type arguments, required $count", "$count")
+            } else if defer_to is .Some(class) && symbols.classes.index_of_opt(class) is .Some(index) {
+                let entries = symbols.classes.values_view_mut()
+                entries[index].bound_checks.push((result, move loc))
+            } else { check_type_bounds(mut symbols, mut path, mut log, result, loc)? }
+        }
+        return result
     }
     let simple = symbols.names.text(name)
-    log.error(pos, "cant.resolve", "cannot find class $simple", "kindname.class, $simple, , ")
+    if symbols.classes.contains(owner) {
+        let text = class_text(symbols, owner)
+        log.error(pos, "cant.resolve.location", "cannot find class $simple", "kindname.class, $simple, , , (compiler.misc.location: kindname.class, $text, null)")
+    } else { log.error(pos, "cant.resolve", "cannot find class $simple", "kindname.class, $simple, , ") }
     ERROR
 }
 
@@ -114,7 +135,7 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
         match def {
             .Field(i) => {
                 let var = decl.fields[i].variable
-                let ty = resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, var.ty, Position { file: decl.pos.file, offset: var.type_offset })?
+                let ty = resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, var.ty, Position { file: decl.pos.file, offset: var.type_offset }, .Some(decl.binary))?
                 if var.flags & STATIC != 0 && decl.type_params.start != decl.type_params.end &&
                     ty.base is .Class(binary) && enclosing_type(symbols.nests, binary).is_some() &&
                     var.ty.base is .Class(simple) && symbols.nests.inner.lookup(binary) is .Some(inner) && inner.simple == simple {
@@ -147,16 +168,16 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
             .Method(i) => {
                 let method = decl.methods[i]
                 check_parameter_names(mut log, symbols, decl, method.type_params, .Some(method.name))
-                resolve_parameters(mut symbols, mut path, mut log, decl.binary, decl.package, method.type_params)?
+                resolve_parameters(mut symbols, mut path, mut log, decl.binary, decl.package, method.type_params, decl.binary)?
                 let params: Vec<Type> = []
                 let names: Set<Name> = Set.new()
                 for param in method.params {
                     if !names.insert(param.name) {
                         duplicate_parameter(mut log, symbols, decl, method.name, param.pos, param.name, "variable")
                     }
-                    params.push(resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, param.ty, Position { file: decl.pos.file, offset: param.type_offset })?)
+                    params.push(resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, param.ty, Position { file: decl.pos.file, offset: param.type_offset }, .Some(decl.binary))?)
                 }
-                let result = resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, method.result, Position { file: decl.pos.file, offset: method.result_offset })?
+                let result = resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, method.result, Position { file: decl.pos.file, offset: method.result_offset }, .Some(decl.binary))?
                 let signature = method_descriptor(mut symbols.names, params, result)
                 let flags = method_flags(mut log, symbols.names, method, interface, decl.components.is_some())
                 if decl.flags & ENUM != 0 && symbols.names.text(method.name) == "<init>" {
@@ -186,7 +207,7 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
                 } else { signatures.insert((method.name, key), methods.len()) }
                 let thrown: Vec<Type> = []
                 for exception in method.exceptions {
-                    let ty = resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, exception.ty, exception.pos)?
+                    let ty = resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, exception.ty, exception.pos, .Some(decl.binary))?
                     if ty.base is .Class(name) {
                         if !subclass_of(mut symbols, mut path, ty, "java/lang/Throwable")? {
                             let text = type_text(symbols, ty)
@@ -236,7 +257,7 @@ priv fn enter_bases(mut symbols: Symbols, mut path: classpath.ClassPath, mut log
     let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { return }
     let seen: Set<Name> = Set.new()
     for base in decl.bases {
-        let ty = resolve_type(mut symbols, mut path, mut log, scope, decl.package, base.ty, base.pos)?
+        let ty = resolve_type(mut symbols, mut path, mut log, scope, decl.package, base.ty, base.pos, .Some(decl.binary))?
         let .Class(name) = ty.base else { continue }
         let .Some(symbol) = symbols.classes.get_view(name) else { continue }
         if base.interface != (symbol.flags & INTERFACE != 0) {
@@ -262,7 +283,7 @@ priv fn enter_bases(mut symbols: Symbols, mut path: classpath.ClassPath, mut log
             resolve_annotation(mut symbols, mut path, mut log, scope, decl.package, mut annotations.entries[id.to_u64()])?
         }
     }
-    resolve_parameters(mut symbols, mut path, mut log, scope, decl.package, decl.type_params)?
+    resolve_parameters(mut symbols, mut path, mut log, scope, decl.package, decl.type_params, decl.binary)?
     let sig = class_signature(symbols, symbols.classes.values_view()[index])
     if !sig.is_empty() {
         let name = symbols.names.intern(sig)

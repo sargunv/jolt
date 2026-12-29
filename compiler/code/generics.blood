@@ -77,7 +77,14 @@ priv struct TypeVariable {
     priv erasure: Name
 }
 
+// Keep use-site positions separate from the interned semantic types.
+priv struct ArgumentSite {
+    priv open: Position
+    priv offsets: Vec<u32> = []
+}
+
 priv struct Types {
+    priv sites: Map<Position, ArgumentSite> = Map.new()
     priv forms: Map<Generic, ()> = Map.new()
     priv variables: Vec<TypeVariable> = []
 }
@@ -105,13 +112,13 @@ priv fn type_variable(types: Types, ty: Type) -> Option<u32> {
 }
 
 priv fn resolve_parameters(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
-    owner: Name, package: Name, params: Parameters) needs { std.sys.Fs } fails { classpath.Error } {
+    owner: Name, package: Name, params: Parameters, declaration: Name) needs { std.sys.Fs } fails { classpath.Error } {
     for i in params.start.to_u64()..params.end.to_u64() {
         let pos = symbols.types.variables[i].pos
         for j in 0..symbols.types.variables[i].bounds.len() {
             let bound = symbols.types.variables[i].bounds[j]
             let offset = symbols.types.variables[i].bound_offsets[j]
-            let ty = resolve_type(mut symbols, mut path, mut log, owner, package, bound, Position { file: pos.file, offset })?
+            let ty = resolve_type(mut symbols, mut path, mut log, owner, package, bound, Position { file: pos.file, offset }, .Some(declaration))?
             symbols.types.variables[i].bounds[j] = ty
             if j == 0 && ty.base is .Class(name) { symbols.types.variables[i].erasure = name }
         }
