@@ -74,7 +74,7 @@ priv fn folded_references(mut trees: Trees, id: ExprId) {
             if trees.constant_refs.lookup(operand) is .Some(refs) { trees.constant_refs.insert(id, refs) }
         }
         .Binary(_, a, b) => merge_refs(mut trees, id, a, b)
-        .Conditional(cond, a, b, _) => {
+        .Conditional(cond, a, b, _, _) => {
             if trees.constant_refs.contains(cond) || trees.constant_refs.contains(a) || trees.constant_refs.contains(b) {
                 trees.constant_refs.insert(id, .Conditional(cond, a, b))
             }

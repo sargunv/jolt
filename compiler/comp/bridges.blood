@@ -39,7 +39,7 @@ priv fn bridge_body(mut trees: Trees, mut names: Names, pos: Position, owner: Na
     for i in 0..contract.params.len() {
         let ty = contract.params[i]
         let local = Expr { pos, ty, kind: .Local(slot) }
-        let arg = specialized_read(mut names, mut trees, local, implementation.params[i], false)
+        let arg = specialized_read(mut trees, local, implementation.params[i])
         let id = add_expr(mut trees, arg)
         trees.arguments.push(id)
         slot += slots(ty)

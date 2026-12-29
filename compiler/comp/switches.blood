@@ -91,7 +91,9 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
                 result = Type { base: .Class(symbols.names.intern("java/lang/Object")) }
             }
         }
-        if expected != ERROR { result = expected }
+        if expected != ERROR && !(reference(result) && reference(expected) && convertible(mut symbols, mut path, result, expected)?) {
+            result = expected
+        }
         for j in base..env.yields.len() {
             let id = env.yields[j]
             assign_result(mut trees, mut log, mut symbols, mut path, mut env, id, result, .Switch)?

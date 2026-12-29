@@ -197,6 +197,12 @@ priv fn binary(mut trees: Trees, mut log: Diagnostics, mut names: Names, mut exp
     if op == .Plus && (is_string(names, a) || is_string(names, b)) && a != VOID && b != VOID {
         expr.ty = if is_string(names, a) { a } else { b }
         expr.kind = .Concat(left, right)
+        for id in [left, right] {
+            let arg = expression(trees, id)
+            if arg.kind is .ErasedRead(inner) && !is_string(names, arg.ty) {
+                trees.expressions[id.index.to_u64()] = expression(trees, inner)
+            }
+        }
         if expression(trees, left).kind is .Literal(_) && expression(trees, right).kind is .Literal(_) {
             let units: Vec<u16> = []
             if append_constant(mut units, names, expression(trees, left)) && append_constant(mut units, names, expression(trees, right)) {

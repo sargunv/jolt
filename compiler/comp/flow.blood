@@ -153,7 +153,7 @@ priv fn Flow.expr(mut f: Flow, mut log: Diagnostics, id: ExprId) {
     let e = expression(f.trees, id)
     match e.kind {
         .Switch(index) => { let _ = f.switch_flow(mut log, index, true) }
-        .Conditional(cond, yes, no, _) => {
+        .Conditional(cond, yes, no, _, _) => {
             f.expr(mut log, cond)
             let entry = f.state.clone()
             f.expr(mut log, yes)
@@ -171,7 +171,7 @@ priv fn Flow.expr(mut f: Flow, mut log: Diagnostics, id: ExprId) {
             f.expr(mut log, array)
             f.expr(mut log, index)
         }
-        .QualifiedConstant(value, _, _) | .CheckCast(value, _) | .Length(value) | .Convert(value) | .Unary(_, value) => f.expr(mut log, value)
+        .QualifiedConstant(value, _, _) | .CheckCast(value, _) | .ErasedRead(value) | .Length(value) | .Convert(value) | .Unary(_, value) => f.expr(mut log, value)
         .Binary(op, left, right) => {
             f.expr(mut log, left)
             if op is .AndAnd | .OrOr {

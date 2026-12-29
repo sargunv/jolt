@@ -209,11 +209,11 @@ priv fn emit_try(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees,
         }
         handler_entry(mut code, entry, arm.parameter.ty)?
         mark_line(mut code, line_number(trees, arm.pos))
-        let mapping = code.mapping.len()
+        let mapping = code.mapping.changes.len()
         let slot = store_temp(mut code, arm.parameter.ty)?
         map_slot(mut code, arm.slot, slot)
         let stops = emit_block(mut code, mut pool, mut names, trees, result, arm.body)?
-        code.mapping.truncate(mapping)
+        restore_slots(mut code, mapping)
         code.locals.truncate(entry.len())
         if !stops {
             let branch = tree.cleanup.is_some() || i + 1 < tree.catches.len()

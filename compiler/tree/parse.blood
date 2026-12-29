@@ -499,8 +499,8 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
         .NameExpression => .Ident(p.identifier(t.child(item, .Identifier), mut ctx.symbols.names))
         .ParenthesizedExpression => {
             let id = p.expr(mut ctx, t.child(item, .Expression))
-            if expression(ctx.trees, id).kind is .Conditional(cond, a, b, _) {
-                ctx.trees.expressions[id.index.to_u64()].kind = .Conditional(cond, a, b, true)
+            if expression(ctx.trees, id).kind is .Conditional(cond, a, b, _, join) {
+                ctx.trees.expressions[id.index.to_u64()].kind = .Conditional(cond, a, b, true, join)
             }
             return id
         }
@@ -508,7 +508,7 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
             let cond = p.expr(mut ctx, t.child(item, .Condition))
             let a = p.expr(mut ctx, t.child(item, .ThenExpression))
             let b = p.expr(mut ctx, t.child(item, .ElseExpression))
-            .Conditional(cond, a, b, false)
+            .Conditional(cond, a, b, false, ERROR)
         }
         .CastExpression => {
             let ty = p.ty(mut ctx, t.child(item, .Type), .Some(pos))

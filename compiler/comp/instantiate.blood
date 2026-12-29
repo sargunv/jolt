@@ -336,13 +336,15 @@ priv fn call_site(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: 
     call
 }
 
-priv fn specialized_read(mut names: Names, mut trees: Trees, expr: Expr, ty: Type, write: bool) -> Expr {
+// Keep the erased call or field access until its use determines the
+// required checkcast. Widening a List<String>.get to CharSequence tests
+// CharSequence, even when the list contains a non-String at runtime.
+priv fn specialized_read(mut trees: Trees, expr: Expr, ty: Type) -> Expr {
     let value = expr
     value.ty = ty
-    if write || (ty.base == expr.ty.base && ty.rank == expr.ty.rank) { return value }
-    let name = if ty.rank != 0 { field_descriptor(mut names, ty) }
-        else if ty.base is .Class(name) { name } else { return value }
-    value.kind = .CheckCast(add_expr(mut trees, expr), name)
+    if reference(ty) && (ty.base != expr.ty.base || ty.rank != expr.ty.rank) {
+        value.kind = .ErasedRead(add_expr(mut trees, expr))
+    }
     value
 }
 

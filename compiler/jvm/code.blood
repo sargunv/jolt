@@ -53,6 +53,13 @@ priv struct Spill {
     priv result: Option<u16> = .None
 }
 
+// Inlined finally code can introduce a catch parameter at the same
+// lexical index as a still-live resource of the protected region.
+priv struct Slots {
+    priv physical: Vec<u16> = []
+    priv changes: Vec<(u16, u16)> = []
+}
+
 priv struct Code {
     priv regions: Vec<Region> = []
     priv break_level: u64 = 0
@@ -72,7 +79,7 @@ priv struct Code {
     priv stack: Vec<Type> = []
     priv depth: u16 = 0
     priv capture_base: u16 = 0
-    priv mapping: Vec<u16> = []
+    priv mapping: Slots = Slots {}
     priv spill: Spill = Spill {}
     priv has_blank: bool = false
     priv pending: Vec<u64> = []

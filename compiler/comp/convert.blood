@@ -136,7 +136,11 @@ priv fn convert_constant(value: Constant, to: Base) -> Constant {
 priv fn convert(mut trees: Trees, id: ExprId, to: Type, target_context: bool = false) {
     let expr = expression(trees, id)
     if expr.ty == to || expr.ty == ERROR { return }
-    if target_context && expr.kind is .Conditional(_, _, _, false) {
+    if reference(to) && expr.kind is .ErasedRead(_) {
+        trees.expressions[id.index.to_u64()].ty = to
+        return
+    }
+    if target_context && expr.kind is .Conditional(_, _, _, false, _) {
         trees.expressions[id.index.to_u64()].ty = to
         return
     }
@@ -271,4 +275,45 @@ priv fn conversion_step(mut symbols: Symbols, mut path: classpath.ClassPath, sou
         for item in class.interfaces { bases.push(item) }
     }
     false
+}
+
+// A widening reference conversion does not emit an instruction. The
+// verifier joins the operand types actually on the two stacks.
+priv fn operand_type(trees: Trees, id: ExprId) -> Type {
+    let expr = expression(trees, id)
+    while expr.kind is .Convert(inner) && reference(expression(trees, inner).ty) {
+        expr = expression(trees, inner)
+    }
+    if expr.kind is .Conditional(_, _, _, _, join) && join != ERROR { return join }
+    Type { base: expr.ty.base, rank: expr.ty.rank }
+}
+
+priv fn reference_join(mut symbols: Symbols, mut path: classpath.ClassPath, a: Type, b: Type) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if a == b || b.base == .Null { return a }
+    if a.base == .Null { return b }
+    if convertible(mut symbols, mut path, a, b)? { return b }
+    if convertible(mut symbols, mut path, b, a)? { return a }
+    let object = symbols.names.intern("java/lang/Object")
+    let rank = std.num.min(a.rank, b.rank)
+    if rank != 0 && (!(a.base is .Class(_)) && a.rank == rank || !(b.base is .Class(_)) && b.rank == rank) {
+        return Type { base: .Class(object), rank: rank - 1 }
+    }
+    if a.rank != b.rank { return Type { base: .Class(object), rank } }
+    let .Class(left) = a.base else { return ERROR }
+    let .Class(right) = b.base else { return ERROR }
+    let first = bridge_order(mut symbols, mut path, left)?
+    let second = bridge_order(mut symbols, mut path, right)?
+    let common: Set<u64> = Set.new()
+    for index in second { let _ = common.insert(index) }
+    let best = object
+    for index in first {
+        if !common.contains(index) { continue }
+        let class = symbols.classes.values_view()[index]
+        let name = class.name
+        if name == object { continue }
+        if class.flags & INTERFACE == 0 { return Type { base: .Class(name), rank } }
+        if best == object || symbols.names.text(name) < symbols.names.text(best) { best = name }
+    }
+    Type { base: .Class(best), rank }
 }

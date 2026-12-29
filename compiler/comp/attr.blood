@@ -71,7 +71,7 @@ priv fn missing_member(mut log: Diagnostics, names: Names, pos: Position, kind: 
 }
 
 @derive(Copy, Eq)
-priv enum Use { Value, Store, Receiver }
+priv enum Use { Value, Store, Receiver, Discard }
 
 priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, id: ExprId, usage: Use = .Value, expected: Type = ERROR) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
@@ -147,7 +147,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         }
         .Length(_) => return INT
         .Concat(_, _) => return expr.ty
-        .Literal(_) | .QualifiedConstant(_, _, _) | .CheckCast(_, _) | .RequireNonNull(_) | .Convert(_) | .Null | .Error | .Package(_) | .Type(_) | .Construct(_, _) | .Invoke(_, _, _) | .Field(_, _) | .Local(_) | .CaptureParam(_) => return expr.ty
+        .Literal(_) | .QualifiedConstant(_, _, _) | .CheckCast(_, _) | .ErasedRead(_) | .RequireNonNull(_) | .Convert(_) | .Null | .Error | .Package(_) | .Type(_) | .Construct(_, _) | .Invoke(_, _, _) | .Field(_, _) | .Local(_) | .CaptureParam(_) => return expr.ty
         .Cast(target, operand) => {
             let to = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, target, expr.pos)?
             let target_type = if deferred(expression(trees, operand).kind) { to } else { ERROR }
@@ -157,8 +157,13 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 let name = if to.rank > 0 { field_descriptor(mut symbols.names, to) }
                     else if to.base is .Class(name) { name } else { return ERROR }
                 expr.ty = to
-                expr.kind = if source.base != .Null && convertible(mut symbols, mut path, source, to)? { .Convert(operand) }
-                    else { .CheckCast(operand, name) }
+                let original = expression(trees, operand)
+                let erased = if original.kind is .ErasedRead(id) { id } else { operand }
+                let raw = expression(trees, erased).ty
+                let from_ty = Type { base: raw.base, rank: raw.rank }
+                let to_ty = Type { base: to.base, rank: to.rank }
+                expr.kind = if from_ty == to_ty || (to.rank == 0 && source.base != .Null && convertible(mut symbols, mut path, from_ty, to_ty)?) { .Convert(erased) }
+                    else { .CheckCast(erased, name) }
             } else if boxing_conversion(mut symbols, mut path, source, to)? {
                 adapt(mut trees, mut symbols.names, operand, to)
                 expr = expression(trees, operand)
@@ -179,7 +184,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     "(compiler.misc.inconvertible.types: $a, $b)")
             }
         }
-        .Conditional(cond, yes, no, _) => {
+        .Conditional(cond, yes, no, parens, _) => {
             attr_condition(mut symbols, mut path, mut trees, mut log, mut env, cond)?
             let a = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, yes)?
             let b = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, no)?
@@ -201,11 +206,21 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 else if numeric(a) && numeric(b) { conditional_type(expression(trees, yes), expression(trees, no)) }
                 else if convertible(mut symbols, mut path, a, b)? { b }
                 else if convertible(mut symbols, mut path, b, a)? { a }
-                else if reference(a) && reference(b) { Type { base: .Class(symbols.names.intern("java/lang/Object")) } }
+                else if reference(a) && reference(b) { reference_join(mut symbols, mut path, a, b)? }
                 else {
                     log.error(expr.pos, "prob.found.req", "incompatible conditional operands")
                     return ERROR
                 }
+            if reference(expr.ty) {
+                let left = operand_type(trees, yes)
+                let right = operand_type(trees, no)
+                let join = reference_join(mut symbols, mut path, left, right)?
+                expr.kind = .Conditional(cond, yes, no, parens, join)
+                let target = Type { base: expr.ty.base, rank: expr.ty.rank }
+                if target.base is .Class(name) && target.rank == 0 && !convertible(mut symbols, mut path, join, target)? {
+                    expr.kind = .CheckCast(add_expr(mut trees, expr), name)
+                }
+            }
             if expression(trees, cond).kind is .Literal(.Integer(flag)) && expression(trees, yes).kind is .Literal(x) &&
                 expression(trees, no).kind is .Literal(y) {
                 expr.kind = .Literal(convert_constant(if flag != 0 { x } else { y }, expr.ty.base))
@@ -267,6 +282,14 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 expr.kind = .Assign(.Assign, left, value)
             }
             expr.ty = ty
+            if op == .Assign && destination is .Field(_, _) {
+                let raw = expression(trees, left).ty
+                if raw.base != ty.base || raw.rank != ty.rank {
+                    convert(mut trees, right, raw)
+                    expr.ty = raw
+                    if usage != .Discard { expr = specialized_read(mut trees, expr, ty) }
+                }
+            }
         }
         .Update(operand, _, _) => {
             check_writable(mut log, symbols.names, env, expression(trees, operand))
@@ -372,7 +395,11 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 if field.ty.form != 0 {
                     let bindings = member_bindings(mut symbols, mut path, site, field.owner)?
                     let ty = substitute(mut symbols.types, bindings, field.ty)
-                    expr = specialized_read(mut symbols.names, mut trees, expr, ty, write)
+                    if write {
+                        trees.expressions[id.index.to_u64()] = expr
+                        return ty
+                    }
+                    expr = specialized_read(mut trees, expr, ty)
                 }
             } else {
                 missing_member(mut log, symbols.names, expr.pos, "variable", name, owner)
@@ -473,11 +500,24 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     return ERROR
                 }
                 if site == ERROR { return ERROR }
-                let .Class(binary) = site.base else {
+                if site.rank != 0 {
+                    owner = symbols.names.intern("java/lang/Object")
+                    if symbols.names.text(name) == "clone" && args.start == args.end {
+                        let array = field_descriptor(mut symbols.names, site)
+                        let descriptor = symbols.names.intern("()Ljava/lang/Object;")
+                        let clone = Member { owner: array, name, descriptor, flags: PUBLIC }
+                        expr.kind = .Invoke(target, clone, args)
+                        expr.ty = Type { base: .Class(owner) }
+                        expr.pos.offset = open
+                        if usage != .Discard { expr = specialized_read(mut trees, expr, site) }
+                        trees.expressions[id.index.to_u64()] = expr
+                        return site
+                    }
+                } else if site.base is .Class(binary) { owner = binary }
+                else {
                     log.error(expr.pos, "cant.deref", "cannot dereference primitive")
                     return ERROR
                 }
-                owner = binary
                 static_only = expression(trees, receiver).kind is .Type(_)
             }
             let params = attr_arguments(mut symbols, mut path, mut trees, mut log, mut env, args)?
@@ -503,7 +543,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 expr.pos.offset = open
                 expr.kind = .Invoke(receiver, Member { owner: method.owner, name, descriptor: method.descriptor, flags: method.flags, interface: method.interface }, method.args)
                 expr.ty = method_at(symbols.classes.values_view(), method.id).result
-                expr = specialized_read(mut symbols.names, mut trees, expr, method.result, false)
+                if usage != .Discard { expr = specialized_read(mut trees, expr, method.result) }
             }
         }
     }
@@ -739,7 +779,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 if attr_loop_body(mut symbols, mut path, mut trees, mut log, mut env, block, update)? { abrupt = false }
             }
             .Exec(id) => {
-                let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id)?
+                let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id, .Discard)?
                 if ty == VOID && expression(trees, id).kind is .Construct(_, _) { env.early = false }
             }
             .Return(value) => {
