@@ -40,7 +40,7 @@ priv fn Formatter.binary_operand(mut f: Formatter, right: Element, readability: 
     if readability && right is .Node(id) && f.t.node(id).kind == .BinaryExpression {
         if f.t.node(id).malformed { return f.d.readability(f.node(id)) }
         let leading = f.leading_comments(id)
-        let body = f.d.readability(f.binary(id))
+        let body = f.d.readability(format_binary(mut f, id))
         f.d.concat([leading, body, f.trailing_comments(id)])
     } else { f.fmt(right) }
 }
@@ -52,7 +52,7 @@ priv fn Docs.binary_run(mut d: Docs, first: Doc, rest: [Doc]) -> Doc {
 
 /// Walk the left spine once. A change in precedence or a non-flattening
 /// operator closes the current group before starting the next one.
-pub fn Formatter.binary(mut f: Formatter, outer: u32) -> Doc {
+priv fn format_binary(mut f: Formatter, outer: u32) -> Doc {
     let n = outer
     let head = left_operand(f.t, outer)
     let leading: Vec<Doc> = []

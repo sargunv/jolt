@@ -72,12 +72,12 @@ priv fn first_top_level_colon_or(p: Parser, start: u64, ends: TokenSet) -> Kind 
     loop {
         let kind = p.kind_at(index)
         match kind {
-            .Eof => return kind,
+            .Eof => return kind
             .LParen | .LBracket => {
                 index = p.table[index].bracket.to_u64()
                 continue
             }
-            _ if ends.contains(kind) => return kind,
+            _ if ends.contains(kind) => return kind
             // Recovery can consume the next label if its predecessor
             // lost a delimiter. Never scan through a second one.
             .DefaultKw if p.kind_at(index - 1) == .Comma => {} // case null, default
@@ -89,8 +89,8 @@ priv fn first_top_level_colon_or(p: Parser, start: u64, ends: TokenSet) -> Kind 
                 let next = p.kind_at(index + 1)
                 if !(next is .ExtendsKw | .SuperKw | .Comma) && !is_gt_family(next) { conditionals += 1 }
             }
-            .Colon if conditionals > 0 => conditionals -= 1,
-            .Colon => return kind,
+            .Colon if conditionals > 0 => conditionals -= 1
+            .Colon => return kind
             _ => {}
         }
         index += 1

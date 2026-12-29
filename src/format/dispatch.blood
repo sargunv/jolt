@@ -6,7 +6,7 @@ priv fn format_node(mut f: Formatter, n: u32) -> Doc {
     let node = f.t.node(n)
     match node.kind {
         .Name => f.field(n, .Identifier)
-        .QualifiedName => f.qualified_name(n)
+        .QualifiedName => format_qualified_name(mut f, n)
         .QualifiedNameSegmentNode => f.d.concat([f.field(n, .Annotations), f.field(n, .Identifier)])
         .PrimitiveType => f.d.concat([f.field(n, .Annotations), f.field(n, .Keyword)])
         .VoidType => f.field(n, .VoidKeyword)
@@ -16,7 +16,7 @@ priv fn format_node(mut f: Formatter, n: u32) -> Doc {
         ])
         .ArrayType => f.d.concat([f.field(n, .ElementType), f.field(n, .Dimensions)])
         .ArrayDimensions => f.joined(.Node(n), NIL)
-        .ArrayDimension => f.array_dimension(n)
+        .ArrayDimension => format_array_dimension(mut f, n)
         .Annotation => f.d.concat([f.field(n, .At), f.field(n, .Name), f.field(n, .Arguments)])
         .AnnotationArgumentList => f.paren_list(n, .Elements, .Plain)
         .AnnotationElementValue | .VariableInitializer => f.field(n, .Value)
@@ -27,7 +27,7 @@ priv fn format_node(mut f: Formatter, n: u32) -> Doc {
         }
         .AnnotationArrayInitializer => f.brace_list(n, .Values)
         .AnnotationList => f.each_with(.Node(n), SPACE)
-        .ModifierList | .ParameterModifierList => f.modifiers(n)
+        .ModifierList | .ParameterModifierList => format_modifiers(mut f, n)
         .NonSealedModifier => f.d.concat([
             f.field(n, .NonKeyword), f.field(n, .Minus), f.field(n, .SealedKeyword)
         ])
@@ -43,7 +43,7 @@ priv fn format_node(mut f: Formatter, n: u32) -> Doc {
         .WildcardType => f.d.concat([
             f.field(n, .Question), f.spaced(f.field(n, .BoundKeyword)), f.spaced_node(f.t.field(n, .Bound))
         ])
-        .IntersectionType | .UnionType => f.compound_type(n)
+        .IntersectionType | .UnionType => format_compound_type(mut f, n)
         .TypePattern => f.d.concat([
             f.each_with(f.t.field(n, .Modifiers), SPACE), f.field(n, .Type), SPACE,
             f.field(n, .Name), f.field(n, .Dimensions)
@@ -51,26 +51,26 @@ priv fn format_node(mut f: Formatter, n: u32) -> Doc {
         .RecordPattern => f.d.concat([f.field(n, .Type), f.paren_list(n, .Components, .Plain)])
         .ComponentPattern => f.field(n, .Pattern)
         .MatchAllPattern => f.field(n, .Underscore)
-        .FormalParameter | .RecordComponent => f.parameter(n)
+        .FormalParameter | .RecordComponent => format_parameter(mut f, n)
         .ReceiverParameter => f.d.concat([
             f.field(n, .Annotations), f.field(n, .Type), SPACE, f.field(n, .Qualifier),
             f.field(n, .Dot), f.field(n, .ThisKeyword)
         ])
-        .VariableDeclaratorList => f.declarators(n)
+        .VariableDeclaratorList => format_declarators(mut f, n)
         .VariableDeclarator => {
             let left = f.d.concat([f.field(n, .Name), f.field(n, .Dimensions)])
-            f.initialized(left, f.t.field(n, .Assign), f.t.field(n, .Initializer))
+            format_initialized(mut f, left, f.t.field(n, .Assign), f.t.field(n, .Initializer))
         }
         .ClassDeclaration | .InterfaceDeclaration | .RecordDeclaration | .EnumDeclaration |
-        .AnnotationInterfaceDeclaration => f.type_declaration(n)
+        .AnnotationInterfaceDeclaration => format_type_declaration(mut f, n)
         .ExtendsClause | .ImplementsClause | .PermitsClause | .ThrowsClause |
-        .ModuleTargetClause | .ModuleImplementationClause => f.clause(n)
+        .ModuleTargetClause | .ModuleImplementationClause => format_clause(mut f, n)
         .ClassBody | .InterfaceBody | .RecordBody | .AnnotationInterfaceBody => {
             let items = body_items(f.t, n, f.t.field(n, .Members))
             f.braced_body(n, items, member_separator)
         }
         .EmptyDeclaration | .EmptyStatement => f.field(n, .Semicolon)
-        .EnumBody => f.enum_body(n)
+        .EnumBody => format_enum_body(mut f, n)
         .EnumConstant => f.d.concat([
             f.each_with(f.t.field(n, .Annotations), HARD_LINE), f.field(n, .Name),
             f.field(n, .Arguments), f.spaced_node(f.t.field(n, .Body))
@@ -78,7 +78,7 @@ priv fn format_node(mut f: Formatter, n: u32) -> Doc {
         .FieldDeclaration => f.d.concat([
             f.field(n, .Modifiers), f.field(n, .Type), SPACE, f.field(n, .Declarators), f.field(n, .Semicolon)
         ])
-        .MethodDeclaration | .ConstructorDeclaration => f.method(n)
+        .MethodDeclaration | .ConstructorDeclaration => format_method(mut f, n)
         .CompactConstructorDeclaration => f.d.concat([
             f.field(n, .Modifiers), f.field(n, .Name), f.spaced_node(f.t.field(n, .Body))
         ])
@@ -92,9 +92,9 @@ priv fn format_node(mut f: Formatter, n: u32) -> Doc {
         ])
         .StaticInitializer => f.d.concat([f.field(n, .StaticKeyword), f.spaced_node(f.t.field(n, .Body))])
         .InstanceInitializer => f.field(n, .Body)
-        .AnnotationElementDeclaration => f.annotation_element(n)
+        .AnnotationElementDeclaration => format_annotation_element(mut f, n)
         .DefaultValue => f.d.concat([f.field(n, .DefaultKeyword), SPACE, f.field(n, .Value)])
-        .CompilationUnit => f.compilation_unit(n)
+        .CompilationUnit => format_compilation_unit(mut f, n)
         .PackageDeclaration => f.d.concat([
             f.each_with(f.t.field(n, .Annotations), HARD_LINE), f.field(n, .PackageKeyword),
             SPACE, f.field(n, .Name), f.field(n, .Semicolon)
@@ -104,8 +104,8 @@ priv fn format_node(mut f: Formatter, n: u32) -> Doc {
             SPACE, f.field(n, .Name), f.field(n, .OnDemandDot), f.field(n, .Star),
             f.spaced_node(f.t.field(n, .Suffix)), f.field(n, .Semicolon)
         ])
-        .ModuleDeclaration => f.module_declaration(n)
-        .RequiresDirective => f.requires_directive(n)
+        .ModuleDeclaration => format_module_declaration(mut f, n)
+        .RequiresDirective => format_requires_directive(mut f, n)
         .ExportsDirective | .OpensDirective => {
             let keyword = if node.kind == .ExportsDirective { Field.ExportsKeyword } else { Field.OpensKeyword }
             f.d.concat([
@@ -131,8 +131,8 @@ priv fn format_node(mut f: Formatter, n: u32) -> Doc {
         .LocalClassOrInterfaceDeclaration => f.field(n, .Declaration)
         .LabeledStatement => f.d.concat([f.field(n, .Label), f.field(n, .Colon), HARD_LINE, f.field(n, .Body)])
         .ExpressionStatement => f.d.concat([f.field(n, .Expression), f.field(n, .Semicolon)])
-        .IfStatement => f.if_statement(n)
-        .WhileStatement | .DoStatement | .BasicForStatement | .EnhancedForStatement => f.loop_statement(n)
+        .IfStatement => format_if_statement(mut f, n)
+        .WhileStatement | .DoStatement | .BasicForStatement | .EnhancedForStatement => format_loop_statement(mut f, n)
         .ForStatement => f.field(n, .Form)
         .ForInitializer => {
             let value = f.t.field(n, .Value)
@@ -146,62 +146,62 @@ priv fn format_node(mut f: Formatter, n: u32) -> Doc {
                 SPACE, f.field(n, .Name), f.field(n, .Dimensions)
             ])
             if node.kind == .ResourceVariableDeclaration {
-                f.initialized(left, f.t.field(n, .Assign), f.t.field(n, .Initializer))
+                format_initialized(mut f, left, f.t.field(n, .Assign), f.t.field(n, .Initializer))
             } else { left }
         }
         .ReturnStatement | .ThrowStatement | .BreakStatement | .ContinueStatement |
-        .YieldStatement | .AssertStatement => f.jump(n)
-        .TryStatement | .TryWithResourcesStatement => f.try_statement(n)
+        .YieldStatement | .AssertStatement => format_jump(mut f, n)
+        .TryStatement | .TryWithResourcesStatement => format_try_statement(mut f, n)
         .SynchronizedStatement | .CatchClause => {
             let sync = node.kind == .SynchronizedStatement
             let head = f.field(n, if sync { .SynchronizedKeyword } else { .CatchKeyword })
             let inner = f.field(n, if sync { .Expression } else { .Parameter })
-            f.d.concat([head, SPACE, f.parens(n, inner), SPACE, f.field(n, .Body)])
+            f.d.concat([head, SPACE, format_parens(mut f, n, inner), SPACE, f.field(n, .Body)])
         }
         .FinallyClause => f.d.concat([f.field(n, .FinallyKeyword), SPACE, f.field(n, .Body)])
         .CatchTypeList => f.field(n, .Types)
-        .ResourceSpecification => f.resources(n)
+        .ResourceSpecification => format_resources(mut f, n)
         .Resource => f.field(n, .Value)
         .VariableAccess => f.field(n, .Expression)
         .SwitchStatement | .SwitchExpression => f.d.concat([
-            f.field(n, .SwitchKeyword), SPACE, f.parens(n, f.field(n, .Selector)), SPACE, f.field(n, .Body)
+            f.field(n, .SwitchKeyword), SPACE, format_parens(mut f, n, f.field(n, .Selector)), SPACE, f.field(n, .Body)
         ])
         .SwitchBlock => {
             let entries = body_items(f.t, n, f.t.field(n, .Entries))
             f.braced_body(n, entries, { _, _ => HARD_LINE })
         }
-        .SwitchBlockStatementGroup => f.switch_group(n)
-        .SwitchRule => f.switch_rule(n)
-        .SwitchLabel => f.switch_label(n)
+        .SwitchBlockStatementGroup => format_switch_group(mut f, n)
+        .SwitchRule => format_switch_rule(mut f, n)
+        .SwitchLabel => format_switch_label(mut f, n)
         .CaseConstant => f.field(n, .Expression)
         .CasePattern => f.field(n, .Pattern)
-        .Guard => f.guard(n)
+        .Guard => format_guard(mut f, n)
         .ArgumentList => f.paren_list(n, .Arguments, .Arguments)
-        .QualifiedMethodInvocation => f.d.concat([f.field(n, .Receiver), f.invocation_segment(n)])
-        .UnqualifiedMethodInvocation => f.invocation_segment(n)
+        .QualifiedMethodInvocation => f.d.concat([f.field(n, .Receiver), format_invocation_segment(mut f, n)])
+        .UnqualifiedMethodInvocation => format_invocation_segment(mut f, n)
         .LiteralExpression => f.field(n, .Literal)
         .NameExpression => f.d.concat([f.field(n, .Annotations), f.field(n, .Identifier)])
-        .ParenthesizedExpression => f.parens(n, f.field(n, .Expression))
+        .ParenthesizedExpression => format_parens(mut f, n, f.field(n, .Expression))
         .ArrayCreationExpression => f.d.group(f.d.concat([
             f.field(n, .NewKeyword), SPACE, f.field(n, .Type), f.joined(f.t.field(n, .DimensionExpressions), NIL),
             f.field(n, .Dimensions), f.spaced_node(f.t.field(n, .Initializer))
         ]))
-        .DimExpression => f.d.concat([f.spaced(f.field(n, .Annotations)), f.brackets(n, .Expression)])
+        .DimExpression => f.d.concat([f.spaced(f.field(n, .Annotations)), format_brackets(mut f, n, .Expression)])
         .ArrayInitializer => f.brace_list(n, .Values)
         .AssignmentExpression => {
             let left = f.field(n, .Left)
             let right = f.t.field(n, .Right)
             f.assignment(left, f.t.field(n, .Operator), right, f.fmt(right))
         }
-        .ConditionalExpression => f.conditional(n)
+        .ConditionalExpression => format_conditional(mut f, n)
         .UnaryExpression => f.d.concat([f.field(n, .Operator), f.field(n, .Operand)])
-        .CastExpression => f.cast_expression(n)
-        .LambdaExpression => f.lambda_expression(n)
-        .LambdaParameter => f.lambda_parameter(n)
-        .BinaryExpression | .InstanceofExpression => f.binary(n)
+        .CastExpression => format_cast_expression(mut f, n)
+        .LambdaExpression => format_lambda_expression(mut f, n)
+        .LambdaParameter => format_lambda_parameter(mut f, n)
+        .BinaryExpression | .InstanceofExpression => format_binary(mut f, n)
         .MethodInvocationExpression | .FieldAccessExpression | .ArrayAccessExpression |
         .PostfixExpression | .MethodReferenceExpression | .ClassLiteralExpression |
-        .ObjectCreationExpression | .ThisExpression | .SuperExpression => f.spine(n)
+        .ObjectCreationExpression | .ThisExpression | .SuperExpression => format_spine(mut f, n)
         _ => { assert false; NIL }
     }
 }

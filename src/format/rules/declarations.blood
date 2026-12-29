@@ -1,6 +1,6 @@
 namespace jolt
 
-pub fn Formatter.type_declaration(mut f: Formatter, n: u32) -> Doc {
+priv fn format_type_declaration(mut f: Formatter, n: u32) -> Doc {
     let kind = f.t.node(n).kind
     let keyword: Field = match kind {
         .ClassDeclaration => .ClassKeyword
@@ -28,7 +28,7 @@ pub fn Formatter.type_declaration(mut f: Formatter, n: u32) -> Doc {
     f.d.concat([modifiers, header, body, f.field(n, .MissingBodySemicolon)])
 }
 
-pub fn Formatter.method(mut f: Formatter, n: u32) -> Doc {
+priv fn format_method(mut f: Formatter, n: u32) -> Doc {
     let modifiers = f.field(n, .Modifiers)
     let params = f.field(n, .TypeParameters)
     let throws = f.t.field(n, .Throws)
@@ -62,7 +62,7 @@ priv fn Formatter.header(mut f: Formatter, head: Doc, clauses: [Element], tail: 
             f.node(n)
         } else {
             let before = f.leading_comments(n)
-            let body = f.clause(n)
+            let body = format_clause(mut f, n)
             after = f.trailing_comments(n)
             f.d.concat([before, body])
         }
@@ -71,7 +71,7 @@ priv fn Formatter.header(mut f: Formatter, head: Doc, clauses: [Element], tail: 
     f.d.concat([f.d.group(head), f.d.group(f.d.concat(parts)), after])
 }
 
-pub fn Formatter.clause(mut f: Formatter, n: u32) -> Doc {
+priv fn format_clause(mut f: Formatter, n: u32) -> Doc {
     let fields: (Field, Field) = match f.t.node(n).kind {
         .ExtendsClause => (.ExtendsKeyword, .Types)
         .ImplementsClause => (.ImplementsKeyword, .Types)
@@ -86,7 +86,7 @@ pub fn Formatter.clause(mut f: Formatter, n: u32) -> Doc {
     f.d.concat([keyword, f.d.indent(f.d.group(f.d.concat([LINE, items])))])
 }
 
-pub fn Formatter.annotation_element(mut f: Formatter, n: u32) -> Doc {
+priv fn format_annotation_element(mut f: Formatter, n: u32) -> Doc {
     let declaration = f.d.concat([
         f.field(n, .Modifiers), f.field(n, .Type), SPACE, f.field(n, .Name),
         f.paren_list(n, .Parameters, .Plain), f.field(n, .Dimensions), f.spaced_node(f.t.field(n, .Default))
@@ -94,7 +94,7 @@ pub fn Formatter.annotation_element(mut f: Formatter, n: u32) -> Doc {
     f.d.concat([f.d.group(declaration), f.field(n, .Semicolon)])
 }
 
-pub fn Formatter.enum_body(mut f: Formatter, n: u32) -> Doc {
+priv fn format_enum_body(mut f: Formatter, n: u32) -> Doc {
     let open = f.field(n, .OpenBrace)
     let items = body_items(f.t, n, f.t.field(n, .Members))
     let constants = f.enum_constants(n, items.any({ item => !item.elide }))

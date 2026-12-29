@@ -44,11 +44,11 @@ priv fn parent_link(t: Tree, child: u32) -> Link {
 
 priv fn Formatter.segment(mut f: Formatter, part: Link) -> Doc {
     let n = part.node
-    if part.form is .Some(form) { return f.invocation_segment(form) }
+    if part.form is .Some(form) { return format_invocation_segment(mut f, form) }
     match f.t.node(n).kind {
         .MethodInvocationExpression => f.field(n, .Form)
         .FieldAccessExpression => f.d.concat([f.field(n, .Dot), f.field(n, .Name), f.field(n, .TypeArguments)])
-        .ArrayAccessExpression => f.brackets(n, .Index)
+        .ArrayAccessExpression => format_brackets(mut f, n, .Index)
         .PostfixExpression => f.field(n, .Operator)
         .MethodReferenceExpression => f.d.concat([
             f.field(n, .ReceiverTypeArguments), f.field(n, .DoubleColon),
@@ -106,7 +106,7 @@ priv fn Formatter.member_chain(mut f: Formatter, root: Doc, base: u64, join: boo
 /// Walk down to the head for leading comments, then follow parent links
 /// back to the outer expression. Nested arguments use their own suffix
 /// of the member stack.
-pub fn Formatter.spine(mut f: Formatter, outer: u32) -> Doc {
+priv fn format_spine(mut f: Formatter, outer: u32) -> Doc {
     let base = f.members.len()
     let part = Link { node: outer }
     let leading: Vec<Doc> = []

@@ -1,6 +1,6 @@
 namespace jolt
 
-pub fn Formatter.parens(mut f: Formatter, n: u32, inner: Doc) -> Doc {
+priv fn format_parens(mut f: Formatter, n: u32, inner: Doc) -> Doc {
     f.parenthesized(n, f.t.field(n, .OpenParen), inner, f.t.field(n, .CloseParen))
 }
 
@@ -20,13 +20,13 @@ priv fn Formatter.control_body(mut f: Formatter, owner: u32, branch: Element) ->
 
 /// Walk else-if chains iteratively. Interior leading comments precede
 /// each keyword and trailing comments unwind in reverse nesting order.
-pub fn Formatter.if_statement(mut f: Formatter, n: u32) -> Doc {
+priv fn format_if_statement(mut f: Formatter, n: u32) -> Doc {
     let parts: Vec<Doc> = []
     let current = n
     loop {
         parts.push(f.field(current, .IfKeyword))
         parts.push(SPACE)
-        parts.push(f.parens(current, f.field(current, .Condition)))
+        parts.push(format_parens(mut f, current, f.field(current, .Condition)))
         parts.push(f.control_body(current, f.t.field(current, .ThenBranch)))
         parts.push(f.spaced(f.field(current, .ElseKeyword)))
         let branch = f.t.field(current, .ElseBranch)
@@ -59,21 +59,21 @@ priv fn Formatter.for_header(mut f: Formatter, n: u32) -> Doc {
     ])
 }
 
-pub fn Formatter.loop_statement(mut f: Formatter, n: u32) -> Doc {
+priv fn format_loop_statement(mut f: Formatter, n: u32) -> Doc {
     let kind = f.t.node(n).kind
     let body = f.t.field(n, .Body)
     if kind == .DoStatement {
         return f.d.concat([
             f.field(n, .DoKeyword), f.control_body(n, body), SPACE,
-            f.field(n, .WhileKeyword), SPACE, f.parens(n, f.field(n, .Condition)), f.field(n, .Semicolon)
+            f.field(n, .WhileKeyword), SPACE, format_parens(mut f, n, f.field(n, .Condition)), f.field(n, .Semicolon)
         ])
     }
     let keyword = f.field(n, if kind == .WhileStatement { .WhileKeyword } else { .ForKeyword })
     let parts = if kind == .WhileStatement { f.field(n, .Condition) } else { f.for_header(n) }
-    f.d.concat([keyword, SPACE, f.parens(n, parts), f.control_body(n, body)])
+    f.d.concat([keyword, SPACE, format_parens(mut f, n, parts), f.control_body(n, body)])
 }
 
-pub fn Formatter.jump(mut f: Formatter, n: u32) -> Doc {
+priv fn format_jump(mut f: Formatter, n: u32) -> Doc {
     let fields: (Field, Field) = match f.t.node(n).kind {
         .ReturnStatement => (.ReturnKeyword, .Expression)
         .ThrowStatement => (.ThrowKeyword, .Expression)
@@ -96,7 +96,7 @@ pub fn Formatter.jump(mut f: Formatter, n: u32) -> Doc {
     f.after_token(f.t.field(n, fields.0), value, doc, f.field(n, .Semicolon))
 }
 
-pub fn Formatter.try_statement(mut f: Formatter, n: u32) -> Doc {
+priv fn format_try_statement(mut f: Formatter, n: u32) -> Doc {
     let parts: Vec<Doc> = [f.field(n, .TryKeyword), SPACE]
     if f.t.node(n).kind == .TryWithResourcesStatement {
         parts.push(f.field(n, .Resources))
@@ -112,7 +112,7 @@ pub fn Formatter.try_statement(mut f: Formatter, n: u32) -> Doc {
     f.d.concat(parts)
 }
 
-pub fn Formatter.resources(mut f: Formatter, n: u32) -> Doc {
+priv fn format_resources(mut f: Formatter, n: u32) -> Doc {
     let inner = f.joined(f.t.field(n, .Resources), LINE)
     let semi = f.t.field(n, .TrailingSemicolon)
     if semi != .Empty {
@@ -123,5 +123,5 @@ pub fn Formatter.resources(mut f: Formatter, n: u32) -> Doc {
             if comments != NIL { inner = f.d.concat([inner, HARD_LINE, comments]) }
         }
     }
-    f.parens(n, inner)
+    format_parens(mut f, n, inner)
 }

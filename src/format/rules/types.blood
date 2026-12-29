@@ -1,6 +1,6 @@
 namespace jolt
 
-pub fn Formatter.qualified_name(mut f: Formatter, n: u32) -> Doc {
+priv fn format_qualified_name(mut f: Formatter, n: u32) -> Doc {
     let first = f.field(n, .FirstSegment)
     let dot = f.field(n, .FirstDot)
     let segments: Vec<Doc> = []
@@ -27,7 +27,7 @@ pub fn Formatter.qualified_name(mut f: Formatter, n: u32) -> Doc {
     f.d.concat([first, f.d.indent(f.d.concat(rest))])
 }
 
-pub fn Formatter.array_dimension(mut f: Formatter, n: u32) -> Doc {
+priv fn format_array_dimension(mut f: Formatter, n: u32) -> Doc {
     let annotations = f.spaced(f.field(n, .Annotations))
     let open = f.field(n, .OpenBracket)
     let dangling = f.dangling(n)
@@ -38,7 +38,7 @@ pub fn Formatter.array_dimension(mut f: Formatter, n: u32) -> Doc {
     f.d.concat([annotations, brackets])
 }
 
-pub fn Formatter.compound_type(mut f: Formatter, n: u32) -> Doc {
+priv fn format_compound_type(mut f: Formatter, n: u32) -> Doc {
     let first = f.field(n, .FirstType)
     let union = f.t.node(n).kind == .UnionType
     let op = f.t.field(n, if union { .FirstBar } else { .FirstAmp })
@@ -74,7 +74,7 @@ pub fn Formatter.compound_type(mut f: Formatter, n: u32) -> Doc {
     if parent != NO_PARENT && f.t.node(parent).kind == .TypeBoundList { chain } else { f.d.group(chain) }
 }
 
-pub fn Formatter.parameter(mut f: Formatter, n: u32) -> Doc {
+priv fn format_parameter(mut f: Formatter, n: u32) -> Doc {
     let dimensions = f.field(n, .Dimensions)
     f.d.concat([
         f.each_with(f.t.field(n, .Modifiers), SPACE), f.field(n, .Type),
@@ -83,7 +83,7 @@ pub fn Formatter.parameter(mut f: Formatter, n: u32) -> Doc {
     ])
 }
 
-pub fn Formatter.declarators(mut f: Formatter, n: u32) -> Doc {
+priv fn format_declarators(mut f: Formatter, n: u32) -> Doc {
     let (start, end) = f.t.bounds(.Node(n))
     let parts: Vec<Doc> = []
     for i in start..end {
@@ -96,7 +96,7 @@ pub fn Formatter.declarators(mut f: Formatter, n: u32) -> Doc {
     if parts.len() < 2 { list } else { f.d.group(f.d.indent(list)) }
 }
 
-pub fn Formatter.initialized(mut f: Formatter, left: Doc, assign: Element, initializer: Element) -> Doc {
+priv fn format_initialized(mut f: Formatter, left: Doc, assign: Element, initializer: Element) -> Doc {
     if assign == .Empty && initializer == .Empty { return left }
     f.assignment(left, assign, f.t.child(initializer, .Value), f.fmt(initializer))
 }

@@ -10,7 +10,7 @@ pub fn Lookahead.skip_annotations(mut a: Lookahead) -> bool {
 }
 
 /// Whether an annotation starts here (`@interface` starts a declaration).
-pub fn Lookahead.at_annotation_start(a: Lookahead) -> bool {
+priv fn Lookahead.at_annotation_start(a: Lookahead) -> bool {
     starts_annotation(a.kind(), a.nth(1))
 }
 
@@ -180,12 +180,12 @@ priv fn Lookahead.skip_type_argument(mut a: Lookahead) -> bool {
     }
 }
 
-pub fn Lookahead.at_type_argument_close(a: Lookahead) -> bool {
+priv fn Lookahead.at_type_argument_close(a: Lookahead) -> bool {
     is_gt_family(a.kind())
 }
 
 /// Consumes one `>`, which may be the first character of a longer token.
-pub fn Lookahead.eat_type_argument_close(mut a: Lookahead) -> bool {
+priv fn Lookahead.eat_type_argument_close(mut a: Lookahead) -> bool {
     let kind = a.kind()
     if kind == .Gt {
         a.bump()

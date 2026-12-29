@@ -39,7 +39,7 @@ priv fn barrier(f: Formatter, element: Element) -> bool {
 /// N2. Sort only uninterrupted keyword runs. An annotation before the
 /// first keyword applies to the declaration. Later annotations can apply
 /// to the following type, except on declarations with no such type.
-pub fn Formatter.modifiers(mut f: Formatter, id: u32) -> Doc {
+priv fn format_modifiers(mut f: Formatter, id: u32) -> Doc {
     let n = f.t.node(id)
     let normalize = !n.recovery && n.kind == .ModifierList
     let hoist = normalize && n.parent != NO_PARENT && hoists_annotations(f.t.node(n.parent).kind)

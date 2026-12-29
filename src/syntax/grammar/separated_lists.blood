@@ -13,7 +13,7 @@ priv fn parse_comma_separated(
     mut p: Parser,
     expected: str,
     at_close: Parser -> bool,
-    element: (mut Parser) -> SeparatedElement,
+    element: (mut Parser) -> SeparatedElement
 ) {
     let guard = std.u64.MAX
     let trailing = false

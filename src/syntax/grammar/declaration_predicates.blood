@@ -141,20 +141,20 @@ priv fn starts_receiver_parameter(p: Parser) -> bool {
     for index in start..start + RECEIVER_SCAN_LIMIT {
         let kind = p.kind_at(index)
         match kind {
-            .ThisKw => return true,
+            .ThisKw => return true
             .Eof
             | .Semicolon
             | .LBrace
-            | .RBrace => return false,
+            | .RBrace => return false
             .Comma | .RParen if brackets == 0 && angles == 0 => {
                 return false
             }
-            .LParen | .LBracket => brackets += 1,
+            .LParen | .LBracket => brackets += 1
             .RParen | .RBracket => {
                 brackets = brackets.saturating_sub(1)
             }
             _ if brackets > 0 => {}
-            .Lt => angles += 1,
+            .Lt => angles += 1
             .Gt | .RShift | .UnsignedRShift => {
                 angles = angles.saturating_sub(gt_count(kind))
             }
@@ -169,7 +169,7 @@ priv fn at_module_directive_start(p: Parser) -> bool {
 }
 
 /// Whether `super(`, after optional type arguments, starts here.
-pub fn Lookahead.starts_constructor_super_suffix(mut a: Lookahead) -> bool {
+priv fn Lookahead.starts_constructor_super_suffix(mut a: Lookahead) -> bool {
     if a.at(.Lt) {
         let _ = a.skip_type_arguments()
     }

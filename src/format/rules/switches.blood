@@ -1,6 +1,6 @@
 namespace jolt
 
-pub fn Formatter.switch_group(mut f: Formatter, n: u32) -> Doc {
+priv fn format_switch_group(mut f: Formatter, n: u32) -> Doc {
     let parts: Vec<Doc> = []
     let count = 0u64
     let (start, end) = f.t.bounds(f.t.field(n, .Labels))
@@ -37,7 +37,7 @@ pub fn Formatter.switch_group(mut f: Formatter, n: u32) -> Doc {
     f.d.concat([labels, f.d.indent(f.d.concat([HARD_LINE, content])), removed])
 }
 
-pub fn Formatter.switch_rule(mut f: Formatter, n: u32) -> Doc {
+priv fn format_switch_rule(mut f: Formatter, n: u32) -> Doc {
     let label = f.field(n, .Label)
     let body = f.t.field(n, .Body)
     let value = f.fmt(body)
@@ -51,7 +51,7 @@ pub fn Formatter.switch_rule(mut f: Formatter, n: u32) -> Doc {
     f.d.concat([label, SPACE, tail])
 }
 
-pub fn Formatter.switch_label(mut f: Formatter, n: u32) -> Doc {
+priv fn format_switch_label(mut f: Formatter, n: u32) -> Doc {
     let keyword = f.field(n, .Keyword)
     let (start, end) = f.t.bounds(f.t.field(n, .Items))
     let parts: Vec<Doc> = []
@@ -71,7 +71,7 @@ pub fn Formatter.switch_label(mut f: Formatter, n: u32) -> Doc {
     f.d.concat([keyword, body, f.spaced_node(f.t.field(n, .Guard))])
 }
 
-pub fn Formatter.guard(mut f: Formatter, n: u32) -> Doc {
+priv fn format_guard(mut f: Formatter, n: u32) -> Doc {
     let keyword = f.field(n, .WhenKeyword)
     let condition = f.t.field(n, .Condition)
     let doc = f.fmt(condition)
@@ -80,6 +80,6 @@ pub fn Formatter.guard(mut f: Formatter, n: u32) -> Doc {
     let removable = open != .Empty && close != .Empty && !f.t.node(n).recovery &&
         !f.comments.has(open) && !f.comments.has(close) && !has_side(f.comments, .Node(n), .Dangling) &&
         !(condition is .Node(id) && f.has_comments_within(id))
-    let body = if removable || (open == .Empty && close == .Empty) { doc } else { f.parens(n, doc) }
+    let body = if removable || (open == .Empty && close == .Empty) { doc } else { format_parens(mut f, n, doc) }
     f.d.concat([keyword, SPACE, body])
 }

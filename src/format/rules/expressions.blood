@@ -1,6 +1,6 @@
 namespace jolt
 
-pub fn Formatter.conditional(mut f: Formatter, n: u32) -> Doc {
+priv fn format_conditional(mut f: Formatter, n: u32) -> Doc {
     let parent = f.t.node(n).parent
     let nested = parent != NO_PARENT && f.t.node(parent).kind == .ConditionalExpression
     let force = if nested { BREAK_PARENT } else { NIL }
@@ -14,7 +14,7 @@ pub fn Formatter.conditional(mut f: Formatter, n: u32) -> Doc {
     f.d.group(f.d.concat([force, condition, f.d.indent(f.d.concat(parts))]))
 }
 
-pub fn Formatter.cast_expression(mut f: Formatter, n: u32) -> Doc {
+priv fn format_cast_expression(mut f: Formatter, n: u32) -> Doc {
     let ty = f.field(n, .Type)
     let close = f.t.field(n, .CloseParen)
     let value = f.t.field(n, .Expression)
@@ -23,7 +23,7 @@ pub fn Formatter.cast_expression(mut f: Formatter, n: u32) -> Doc {
     f.d.concat([cast, operand])
 }
 
-pub fn Formatter.brackets(mut f: Formatter, n: u32, field: Field) -> Doc {
+priv fn format_brackets(mut f: Formatter, n: u32, field: Field) -> Doc {
     let inner = f.field(n, field)
     let open = f.t.field(n, .OpenBracket)
     let close = f.t.field(n, .CloseBracket)
@@ -44,7 +44,7 @@ priv fn single_parameter(f: Formatter, n: u32, list: Element, open: Element, clo
     .Some(id)
 }
 
-pub fn Formatter.lambda_expression(mut f: Formatter, n: u32) -> Doc {
+priv fn format_lambda_expression(mut f: Formatter, n: u32) -> Doc {
     let list = f.t.field(n, .Parameters)
     let open = f.t.field(n, .OpenParen)
     let close = f.t.field(n, .CloseParen)
@@ -60,7 +60,7 @@ pub fn Formatter.lambda_expression(mut f: Formatter, n: u32) -> Doc {
     f.d.concat([params, SPACE, value])
 }
 
-pub fn Formatter.lambda_parameter(mut f: Formatter, n: u32) -> Doc {
+priv fn format_lambda_parameter(mut f: Formatter, n: u32) -> Doc {
     let typed = f.t.field(n, .Type) != .Empty || f.t.field(n, .Ellipsis) != .Empty
     f.d.concat([
         f.each_with(f.t.field(n, .Modifiers), SPACE), f.field(n, .Type),
@@ -69,6 +69,6 @@ pub fn Formatter.lambda_parameter(mut f: Formatter, n: u32) -> Doc {
     ])
 }
 
-pub fn Formatter.invocation_segment(mut f: Formatter, n: u32) -> Doc {
+priv fn format_invocation_segment(mut f: Formatter, n: u32) -> Doc {
     f.d.concat([f.field(n, .Dot), f.field(n, .TypeArguments), f.field(n, .Name), f.field(n, .Arguments)])
 }

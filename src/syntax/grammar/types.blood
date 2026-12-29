@@ -143,8 +143,8 @@ priv fn parse_optional_type_argument_list(mut p: Parser) {
     let arguments = p.pending
     parse_comma_separated(mut p,
         "expected type argument",
-        { q => at_type_argument_close(q) },
-        { mut parser => parse_type_argument(mut parser); .Parsed },
+        { q => at_type_argument_close(q) }
+        { mut parser => parse_type_argument(mut parser); .Parsed }
     )
     p.reduce(arguments, .TypeArgumentSeparatedList)
     if !eat_type_argument_close(mut p) {
@@ -236,7 +236,7 @@ priv fn parse_annotation_element_values(mut p: Parser, stop: Kind) {
     let arguments = p.pending
     parse_comma_separated(mut p,
         "expected annotation argument",
-        { parser => at_expression_list_close(parser, stop) },
+        { parser => at_expression_list_close(parser, stop) }
         { mut parser =>
             if parser.at(.Comma) {
                 let bogus = parser.pending
@@ -246,7 +246,7 @@ priv fn parse_annotation_element_values(mut p: Parser, stop: Kind) {
                 parse_annotation_element_value_or_pair(mut parser, stop)
             }
             .Parsed
-        },
+        }
     )
     p.reduce(arguments, .AnnotationElementArgumentList)
 }
@@ -292,4 +292,34 @@ priv fn parse_annotation_element_value_contents(mut p: Parser, stop: Kind) {
     } else {
         parse_expression_until(mut p, token_set([.Comma]).with(stop))
     }
+}
+
+priv fn at_type_argument_close(p: Parser) -> bool {
+    is_gt_family(p.current())
+}
+
+/// Consumes one `>`, splitting it off a longer `>`-family token.
+priv fn eat_type_argument_close(mut p: Parser) -> bool {
+    if gt_rest(p.current()) is .Some(rest) {
+        p.bump_prefix(rest)
+        return true
+    }
+    p.eat(.Gt)
+}
+
+priv fn type_arguments_followed_by(p: Parser, kind: Kind) -> bool {
+    let scan = p.lookahead()
+    let _ = scan.skip_type_arguments()
+    scan.at(kind)
+}
+
+priv fn dot_is_followed_by_annotated_name(p: Parser) -> bool {
+    if !p.at(.Dot) {
+        return false
+    }
+
+    let lookahead = p.lookahead()
+    lookahead.bump()
+    let _ = lookahead.skip_annotations()
+    lookahead.at_name_segment()
 }

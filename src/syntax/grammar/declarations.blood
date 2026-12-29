@@ -4,8 +4,8 @@ namespace jolt
 /// Whether a variable may be the unnamed variable `_`.
 @derive(Copy, Eq)
 priv enum Unnamed {
-    Allowed,
-    Forbidden,
+    Allowed
+    Forbidden
 }
 
 priv fn parse_type_declaration(mut p: Parser) {
@@ -191,8 +191,8 @@ priv fn parse_optional_type_parameter_list(mut p: Parser) {
     let parameters = p.pending
     parse_comma_separated(mut p,
         "expected type parameter",
-        { q => at_type_argument_close(q) },
-        { mut parser => parse_type_parameter(mut parser); .Parsed },
+        { q => at_type_argument_close(q) }
+        { mut parser => parse_type_parameter(mut parser); .Parsed }
     )
     p.reduce(parameters, .TypeParameterSeparatedList)
     if !eat_type_argument_close(mut p) {
@@ -271,8 +271,8 @@ priv fn parse_type_list_until_clause_end(mut p: Parser) {
     let types = p.pending
     parse_comma_separated(mut p, "expected type", { q => at_header_clause_end(q) }, { mut parser =>
         parse_class_type(mut parser)
-                                                                                .Parsed
-                                                                            })
+        .Parsed
+    })
     p.reduce(types, .TypeList)
 }
 
@@ -284,8 +284,8 @@ priv fn parse_type_name_list_until_clause_end(mut p: Parser) {
     let names = p.pending
     parse_comma_separated(mut p, "expected name", { q => at_header_clause_end(q) }, { mut parser =>
         let _ = consume_qualified_name_required(mut parser)
-                                                                                .Parsed
-                                                                            })
+        .Parsed
+    })
     p.reduce(names, .NameList)
 }
 
@@ -299,8 +299,8 @@ priv fn parse_record_header(mut p: Parser) {
         let list = p.pending
         parse_comma_separated(mut p,
             "expected record component",
-            { parser => parser.at(.RParen) },
-            { mut parser => parse_record_component(mut parser); .Parsed },
+            { parser => parser.at(.RParen) }
+            { mut parser => parse_record_component(mut parser); .Parsed }
         )
         p.reduce(list, .RecordComponentList)
     }
@@ -417,8 +417,8 @@ priv fn parse_variable_declarator_until(mut p: Parser, stops: TokenSet, unnamed:
     let declarator = p.pending
     let lookahead = p.lookahead()
     let has_name = match unnamed {
-        .Allowed => lookahead.at_variable_identifier(),
-        .Forbidden => lookahead.at_name_segment(),
+        .Allowed => lookahead.at_variable_identifier()
+        .Forbidden => lookahead.at_name_segment()
     }
     let at_boundary = p.at_eof()
         || p.at(.Comma)
@@ -448,8 +448,8 @@ priv fn parse_variable_declarator_until(mut p: Parser, stops: TokenSet, unnamed:
 
 priv fn parse_variable_declarator_id(mut p: Parser, unnamed: Unnamed) {
     match unnamed {
-        .Allowed => expect_variable_identifier(mut p, "expected variable name"),
-        .Forbidden => p.expect(.Identifier, "expected variable name"),
+        .Allowed => expect_variable_identifier(mut p, "expected variable name")
+        .Forbidden => p.expect(.Identifier, "expected variable name")
     }
     parse_array_dimensions(mut p)
 }
@@ -565,7 +565,7 @@ priv fn parse_formal_parameter_section(mut p: Parser) {
                 }
                 allow_receiver = false
                 element
-            },
+            }
         )
         p.reduce(list, .FormalParameterList)
     }
@@ -666,7 +666,7 @@ priv fn parse_optional_throws_clause(mut p: Parser) {
         { mut parser =>
             parse_class_type(mut parser)
             .Parsed
-        },
+        }
     )
     p.reduce(types, .TypeList)
     p.reduce(clause, .ThrowsClause)
@@ -696,7 +696,7 @@ priv fn parse_constructor_block(mut p: Parser) {
             let error = p.pending
             p.error(
                 "misplaced_constructor_invocation",
-                "constructor body must have at most one explicit constructor invocation",
+                "constructor body must have at most one explicit constructor invocation"
             )
             parse_constructor_invocation(mut p)
             p.reduce(error, .Bogus)
@@ -781,7 +781,7 @@ priv fn parse_constructor_invocation_primary_qualifier(mut p: Parser) {
             .Dot if !dot_starts_constructor_super_suffix(p) => {
                 expression = parse_dot_suffix(mut p, expression, false)
             }
-            _ => break,
+            _ => break
         }
     }
 }
@@ -865,17 +865,17 @@ priv fn consume_body_member_fragment(mut p: Parser) {
 /// The kind of declaration a modifier list belongs to.
 @derive(Copy, Eq)
 priv enum ModifierContext {
-    Type,
-    Field,
-    Method,
-    Constructor,
-    AnnotationElement,
+    Type
+    Field
+    Method
+    Constructor
+    AnnotationElement
 }
 
 /// Whether a modifier of `kind` may modify a declaration of this kind.
 priv fn ModifierContext.allows(context: ModifierContext, kind: Kind) -> bool {
     match context {
-        .Type => !(kind is .NativeKw | .SynchronizedKw | .TransientKw | .VolatileKw | .DefaultKw),
+        .Type => !(kind is .NativeKw | .SynchronizedKw | .TransientKw | .VolatileKw | .DefaultKw)
         .Field => kind is .PublicKw | .ProtectedKw | .PrivateKw | .StaticKw | .FinalKw |
             .TransientKw | .VolatileKw
         .Method => kind is .PublicKw | .ProtectedKw | .PrivateKw | .AbstractKw | .StaticKw |
@@ -887,21 +887,21 @@ priv fn ModifierContext.allows(context: ModifierContext, kind: Kind) -> bool {
 
 priv fn ModifierContext.invalid_message(context: ModifierContext) -> str {
     match context {
-        .Type => "invalid type modifier",
-        .Field => "invalid field modifier",
-        .Method => "invalid method modifier",
-        .Constructor => "invalid constructor modifier",
-        .AnnotationElement => "invalid annotation element modifier",
+        .Type => "invalid type modifier"
+        .Field => "invalid field modifier"
+        .Method => "invalid method modifier"
+        .Constructor => "invalid constructor modifier"
+        .AnnotationElement => "invalid annotation element modifier"
     }
 }
 
 priv fn body_kind_for_type(kind: Kind) -> Kind {
     match kind {
-        .InterfaceDeclaration => .InterfaceBody,
-        .AnnotationInterfaceDeclaration => .AnnotationInterfaceBody,
-        .EnumDeclaration => .EnumBody,
-        .RecordDeclaration => .RecordBody,
-        _ => .ClassBody,
+        .InterfaceDeclaration => .InterfaceBody
+        .AnnotationInterfaceDeclaration => .AnnotationInterfaceBody
+        .EnumDeclaration => .EnumBody
+        .RecordDeclaration => .RecordBody
+        _ => .ClassBody
     }
 }
 
@@ -910,8 +910,8 @@ priv fn type_body_member_list_kind(kind: Kind) -> Kind {
         .AnnotationInterfaceBody => {
             .AnnotationInterfaceBodyMemberList
         }
-        .InterfaceBody => .InterfaceBodyMemberList,
-        .RecordBody => .RecordBodyMemberList,
-        _ => .ClassBodyMemberList,
+        .InterfaceBody => .InterfaceBodyMemberList
+        .RecordBody => .RecordBodyMemberList
+        _ => .ClassBodyMemberList
     }
 }

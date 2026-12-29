@@ -3,8 +3,8 @@ namespace jolt
 // Patterns: type patterns and record patterns.
 @derive(Copy, Eq)
 priv enum PatternStart {
-    Type,
-    Record,
+    Type
+    Record
 }
 
 priv fn parse_pattern_until(mut p: Parser, start: PatternStart, stops: TokenSet) {
@@ -14,7 +14,7 @@ priv fn parse_pattern_until(mut p: Parser, start: PatternStart, stops: TokenSet)
                 let _ = p.recover_too_deep(pattern_stops())
             }
         }
-        .Type => parse_type_pattern_until(mut p, stops, parse_pattern_type),
+        .Type => parse_type_pattern_until(mut p, stops, parse_pattern_type)
     }
 }
 
@@ -54,8 +54,8 @@ priv fn parse_record_pattern(mut p: Parser) {
     let components = p.pending
     parse_comma_separated(mut p,
         "expected component pattern",
-        { parser => parser.at(.RParen) },
-        { mut parser => parse_component_pattern(mut parser); .Parsed },
+        { parser => parser.at(.RParen) }
+        { mut parser => parse_component_pattern(mut parser); .Parsed }
     )
     p.reduce(components, .ComponentPatternList)
     p.expect(.RParen, "expected `)` after record pattern")
@@ -77,4 +77,21 @@ priv fn parse_component_pattern(mut p: Parser) {
         })
     }
     p.reduce(component, .ComponentPattern)
+}
+
+priv fn pattern_start(p: Parser) -> Option<PatternStart> {
+    let lookahead = p.lookahead()
+    lookahead.skip_variable_modifiers()
+    if !lookahead.at_non_void_type_start() {
+        return .None
+    }
+
+    let _ = lookahead.skip_type()
+    if lookahead.at_variable_identifier() {
+        .Some(.Type)
+    } else if lookahead.at(.LParen) {
+        .Some(.Record)
+    } else {
+        .None
+    }
 }

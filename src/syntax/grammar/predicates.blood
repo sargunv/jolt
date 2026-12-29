@@ -37,12 +37,12 @@ priv fn starts_annotation(kind: Kind, next: Kind) -> bool {
 /// The kind left after removing the first `>` of a `>`-family token.
 priv fn gt_rest(kind: Kind) -> Option<Kind> {
     .Some(match kind {
-        .RShift => .Gt,
-        .UnsignedRShift => .RShift,
-        .GtEq => .Assign,
-        .RShiftEq => .GtEq,
-        .UnsignedRShiftEq => .RShiftEq,
-        _ => return .None,
+        .RShift => .Gt
+        .UnsignedRShift => .RShift
+        .GtEq => .Assign
+        .RShiftEq => .GtEq
+        .UnsignedRShiftEq => .RShiftEq
+        _ => return .None
     })
 }
 
@@ -54,10 +54,10 @@ priv fn is_gt_family(kind: Kind) -> bool {
 /// The number of leading `>` characters of a token.
 priv fn gt_count(kind: Kind) -> u64 {
     match kind {
-        .Gt | .GtEq => 1,
-        .RShift | .RShiftEq => 2,
-        .UnsignedRShift | .UnsignedRShiftEq => 3,
-        _ => 0,
+        .Gt | .GtEq => 1
+        .RShift | .RShiftEq => 2
+        .UnsignedRShift | .UnsignedRShiftEq => 3
+        _ => 0
     }
 }
 
@@ -71,16 +71,43 @@ priv fn is_assignment_operator(kind: Kind) -> bool {
 /// `instanceof` shares the relational level.
 priv fn binary_precedence(kind: Kind) -> Option<u8> {
     .Some(match kind {
-        .OrOr => 1,
-        .AndAnd => 2,
-        .Bar => 3,
-        .Caret => 4,
-        .Amp => 5,
-        .EqEq | .BangEq => 6,
-        .Lt | .Gt | .LtEq | .GtEq | .InstanceofKw => 7,
-        .LShift | .RShift | .UnsignedRShift => 8,
-        .Plus | .Minus => 9,
-        .Star | .Slash | .Percent => 10,
-        _ => return .None,
+        .OrOr => 1
+        .AndAnd => 2
+        .Bar => 3
+        .Caret => 4
+        .Amp => 5
+        .EqEq | .BangEq => 6
+        .Lt | .Gt | .LtEq | .GtEq | .InstanceofKw => 7
+        .LShift | .RShift | .UnsignedRShift => 8
+        .Plus | .Minus => 9
+        .Star | .Slash | .Percent => 10
+        _ => return .None
     })
+}
+
+/// Consumes the type modifier at the current token, wrapping `non-sealed`
+/// in a node.
+priv fn bump_type_modifier(mut p: Parser) {
+    let width = p.table[p.pos].modifier_width
+    if width > 1 {
+        let modifier = p.pending
+        for _ in 0..width {
+            p.bump()
+        }
+        p.reduce(modifier, .NonSealedModifier)
+    } else {
+        p.bump()
+    }
+}
+
+priv fn starts_array_dimensions(p: Parser) -> bool {
+    let lookahead = p.lookahead()
+    let _ = lookahead.skip_annotations()
+    lookahead.at(.LBracket) && lookahead.nth(1) == .RBracket
+}
+
+priv fn starts_dim_expression(p: Parser) -> bool {
+    let lookahead = p.lookahead()
+    let _ = lookahead.skip_annotations()
+    lookahead.at(.LBracket) && lookahead.nth(1) != .RBracket
 }

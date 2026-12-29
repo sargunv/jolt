@@ -137,7 +137,7 @@ pub fn DocReader.decode(mut p: DocReader) {
     p.cur.width = width
 }
 
-pub fn DocReader.char_at(p: DocReader, pos: Pos) -> u32 { p.scalar(pos).0 }
+priv fn DocReader.char_at(p: DocReader, pos: Pos) -> u32 { p.scalar(pos).0 }
 
 priv fn DocReader.step(p: DocReader, pos: Pos, width: u64) -> Pos {
     if width > 0 { return Pos { line: pos.line, off: pos.off + width } }
@@ -146,7 +146,7 @@ priv fn DocReader.step(p: DocReader, pos: Pos, width: u64) -> Pos {
 
 pub fn DocReader.after_cur(p: DocReader) -> Pos { p.step(p.cur.pos, p.cur.width) }
 
-pub fn DocReader.before(p: DocReader, pos: Pos) -> Option<(Pos, u32)> {
+priv fn DocReader.before(p: DocReader, pos: Pos) -> Option<(Pos, u32)> {
     if pos.off > 0 {
         let text = p.lines[pos.line].text.text(p.source)
         let off = text.floor_char_boundary(pos.off - 1)

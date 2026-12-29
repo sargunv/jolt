@@ -118,7 +118,7 @@ pub fn Parser.expect_contextual(mut p: Parser, text: str, message: str) {
     if !p.eat_contextual(text) { p.error_expected(message) }
 }
 
-pub fn Parser.error_at(mut p: Parser, n: u64, code: str, message: str) {
+priv fn Parser.error_at(mut p: Parser, n: u64, code: str, message: str) {
     let span = p.range_at(p.pos + n)
     p.input.diagnostics.push(Diagnostic { span, code: "java.parse.$code", message: message.clone() })
 }

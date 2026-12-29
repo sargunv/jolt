@@ -41,7 +41,7 @@ priv fn directives(f: Formatter, list: Element) -> Vec<Directive> {
     move ordered
 }
 
-pub fn Formatter.module_declaration(mut f: Formatter, n: u32) -> Doc {
+priv fn format_module_declaration(mut f: Formatter, n: u32) -> Doc {
     let annotations = f.each_with(f.t.field(n, .Annotations), HARD_LINE)
     let open = f.field(n, .OpenKeyword)
     let keyword = f.field(n, .ModuleKeyword)
@@ -59,7 +59,7 @@ pub fn Formatter.module_declaration(mut f: Formatter, n: u32) -> Doc {
     f.d.concat([annotations, open, if open == NIL { NIL } else { SPACE }, keyword, SPACE, name, SPACE, body])
 }
 
-pub fn Formatter.requires_directive(mut f: Formatter, n: u32) -> Doc {
+priv fn format_requires_directive(mut f: Formatter, n: u32) -> Doc {
     let parts: Vec<Doc> = [f.field(n, .RequiresKeyword), SPACE]
     let (start, end) = f.t.bounds(f.t.field(n, .Modifiers))
     let modifiers: Vec<Element> = []

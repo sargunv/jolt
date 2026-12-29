@@ -133,7 +133,7 @@ priv fn top_separator(t: Tree, order: OrderedItems, s: Separator) -> Doc {
     if semicolon || s.next_index > order.last_content || fields { line_break(s.blank) } else { EMPTY_LINE }
 }
 
-pub fn Formatter.compilation_unit(mut f: Formatter, n: u32) -> Doc {
+priv fn format_compilation_unit(mut f: Formatter, n: u32) -> Doc {
     let order = order_items(f, f.t.field(n, .Items))
     let body = f.item_list(order.items, { t, sep => top_separator(t, order, sep) })
     let eof = f.t.field(n, .Eof)
