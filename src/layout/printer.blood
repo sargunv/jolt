@@ -45,7 +45,7 @@ priv struct Printer {
 }
 
 /// The sink can stop after the first chunk that differs in check mode.
-priv fn render(d: Docs, root: Doc, options: FormatOptions, final_newline: bool, write: str -> bool) -> bool {
+priv fn render(d: Docs, root: Doc, options: FormatOptions, final_newline: bool, write: view str -> bool) -> bool {
     let p = Printer { options }
     p.stack.push(Command { doc: root })
     while !p.stack.is_empty() || !p.suffixes.is_empty() {
@@ -225,14 +225,9 @@ priv fn Printer.flush_pending(mut p: Printer) {
             if p.line != .FileStart {
                 for _ in 0..count { p.out.push("\n") }
             }
-            p.line_ws.clear()
             p.line_indent = indent
             p.column = indent * p.options.indent_width
-            if p.options.use_tabs {
-                for _ in 0..indent { p.line_ws.push("\t") }
-            } else {
-                for _ in 0..p.column { p.line_ws.push(" ") }
-            }
+            p.line_ws = if p.options.use_tabs { "\t".repeat(indent.to_u64()) } else { " ".repeat(p.column.to_u64()) }
             p.out.push(p.line_ws)
             p.last = .None
         }

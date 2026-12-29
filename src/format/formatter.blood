@@ -25,16 +25,16 @@ pub struct Formatter {
     priv has_types: bool
 }
 
-priv fn special_trivia(t: Tree, token: u32, kind: TriviaKind) -> str {
+priv fn special_trivia(t: Tree, token: u32, kind: TriviaKind) -> view str from { t } {
     for piece in t.leading(token) {
-        if piece.kind == kind { return piece.span.text(t.source).to_owned() }
+        if piece.kind == kind { return piece.span.text(t.source) }
     }
     ""
 }
 
 /// Format all represented syntax, including recovered pieces. The sink
 /// returns false to stop printing as soon as a difference is found.
-pub fn format_parsed(t: Tree, options: FormatOptions, write: str -> bool) -> bool {
+pub fn format_parsed(t: Tree, options: FormatOptions, write: view str -> bool) -> bool {
     let comments = place_comments(t)
     let f = Formatter {
         t
