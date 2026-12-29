@@ -22,6 +22,8 @@ pub struct Formatter {
     priv last_token: Option<u32> = .None
     priv pending: Option<PendingRun> = .None
     priv members: Vec<Member> = []
+    // Each nested list borrows the tail and releases it after concatenation.
+    priv parts: Vec<Doc> = []
     priv has_types: bool
 }
 
@@ -158,7 +160,8 @@ pub struct Separator {
 /// The separator sees only items that actually printed. An ignored item
 /// keeps the source spacing after it, even when the usual separator differs.
 pub fn Formatter.item_list(mut f: Formatter, items: [ListItem], separator: (Tree, Separator) -> Doc) -> Doc {
-    let parts = Vec.with_capacity<Doc>(2 * items.len())
+    let base = f.parts.len()
+    defer f.parts.truncate(base)
     let previous: Option<u64> = .None
     let prev_ignored = false
     let blank_after = false
@@ -179,12 +182,19 @@ pub fn Formatter.item_list(mut f: Formatter, items: [ListItem], separator: (Tree
             let sep = Separator {
                 prev: items[j].node, next: node, prev_index: j, next_index: i, blank: gap
             }
-            parts.push(if prev_ignored { line_break(gap) } else { separator(f.t, sep) })
+            f.parts.push(if prev_ignored { line_break(gap) } else { separator(f.t, sep) })
         }
-        parts.push(doc)
+        f.parts.push(doc)
         previous = .Some(i)
         prev_ignored = ignored
         blank_after = blank
     }
-    f.d.concat(parts)
+    concat_parts(mut f, base)
+}
+
+priv fn concat_parts(mut f: Formatter, base: u64) -> Doc {
+    let parts = std.mem.take(mut f.parts)
+    let doc = f.d.concat(parts.view_of()[base..])
+    f.parts = move parts
+    doc
 }

@@ -43,7 +43,8 @@ priv fn format_modifiers(mut f: Formatter, id: u32) -> Doc {
     let n = f.t.node(id)
     let normalize = !n.recovery && n.kind == .ModifierList
     let hoist = normalize && n.parent != NO_PARENT && hoists_annotations(f.t.node(n.parent).kind)
-    let parts: Vec<Doc> = []
+    let base = f.parts.len()
+    defer f.parts.truncate(base)
     let keywords: Vec<Element> = []
     let type_use: Vec<Element> = []
     let saw_keyword = false
@@ -53,8 +54,8 @@ priv fn format_modifiers(mut f: Formatter, id: u32) -> Doc {
         let annotation = f.t.kind(child) == .Annotation
         let own = annotation && (!saw_keyword || hoist)
         if !normalize || own {
-            parts.push(f.fmt(child))
-            parts.push(if own { HARD_LINE } else { SPACE })
+            f.parts.push(f.fmt(child))
+            f.parts.push(if own { HARD_LINE } else { SPACE })
         } else if annotation {
             type_use.push(child)
         } else {
@@ -74,8 +75,8 @@ priv fn format_modifiers(mut f: Formatter, id: u32) -> Doc {
     }
     keywords.append_copy(type_use)
     for element in keywords {
-        parts.push(f.fmt(element))
-        parts.push(SPACE)
+        f.parts.push(f.fmt(element))
+        f.parts.push(SPACE)
     }
-    f.d.concat(parts)
+    concat_parts(mut f, base)
 }

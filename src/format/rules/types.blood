@@ -85,15 +85,16 @@ priv fn format_parameter(mut f: Formatter, n: u32) -> Doc {
 
 priv fn format_declarators(mut f: Formatter, n: u32) -> Doc {
     let (start, end) = f.t.bounds(.Node(n))
-    let parts: Vec<Doc> = []
+    let base = f.parts.len()
+    defer f.parts.truncate(base)
     for i in start..end {
         let element = f.t.slots[i].child
         if element == .Empty { continue }
-        parts.push(f.fmt(element))
-        if element is .Token(_) { parts.push(LINE) }
+        f.parts.push(f.fmt(element))
+        if element is .Token(_) { f.parts.push(LINE) }
     }
-    let list = f.d.concat(parts)
-    if parts.len() < 2 { list } else { f.d.group(f.d.indent(list)) }
+    let list = concat_parts(mut f, base)
+    if f.parts.len() - base < 2 { list } else { f.d.group(f.d.indent(list)) }
 }
 
 priv fn format_initialized(mut f: Formatter, left: Doc, assign: Element, initializer: Element) -> Doc {

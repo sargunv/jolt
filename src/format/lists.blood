@@ -25,7 +25,8 @@ pub fn Formatter.delimited(
     mut f: Formatter, owner: u32, open: Element, list: Element, close: Element, style: ListLayout
 ) -> Doc {
     let (start, end) = f.t.bounds(list)
-    let parts = Vec.with_capacity<Doc>(2 * (end - start))
+    let base = f.parts.len()
+    defer f.parts.truncate(base)
     let has_items = false
     let after_item = false
     let last_breaks = false
@@ -35,23 +36,23 @@ pub fn Formatter.delimited(
         let element = f.t.slots[i].child
         if element == .Empty { continue }
         let separator = element is .Token(_)
-        if !parts.is_empty() && !(after_item && separator) { parts.push(LINE) }
+        if f.parts.len() != base && !(after_item && separator) { f.parts.push(LINE) }
         let doc = f.fmt(element)
         if !separator && style == .Arguments {
             earlier_breaks = earlier_breaks || last_breaks
             last_breaks = f.d.breaks(doc)
             last_body = last_breaks && has_body(f.t, element)
         }
-        parts.push(doc)
+        f.parts.push(doc)
         after_item = !separator
         has_items = has_items || after_item
     }
     let normalize = !f.t.node(owner).recovery
     if has_items && style == .Initializer {
-        if !after_item { parts.push(BREAK_PARENT) }
-        else if normalize { parts.push(f.d.if_break(f.d.literal(",", STICKY), NIL)) }
+        if !after_item { f.parts.push(BREAK_PARENT) }
+        else if normalize { f.parts.push(f.d.if_break(f.d.literal(",", STICKY), NIL)) }
     }
-    let items = f.d.concat(parts)
+    let items = concat_parts(mut f, base)
     let hugs = style == .Arguments && last_body && !earlier_breaks && after_item && normalize &&
         !has_side(f.comments, .Node(owner), .Dangling)
     let inner = f.with_dangling(owner, items)
@@ -63,8 +64,10 @@ pub fn Formatter.delimited(
     let body = f.d.indent(f.d.concat([line, inner]))
     let broken = f.d.group(f.d.concat([left, body, before_close, right]))
     if !hugs { return broken }
-    for part in mut parts { if part == LINE { part = SPACE } }
-    let hugged = f.d.concat([left, f.d.concat(parts), right])
+    for i in base..f.parts.len() {
+        if f.parts[i] == LINE { f.parts[i] = SPACE }
+    }
+    let hugged = f.d.concat([left, concat_parts(mut f, base), right])
     f.d.hug(hugged, broken)
 }
 
@@ -89,16 +92,17 @@ pub fn Formatter.parenthesized(mut f: Formatter, owner: u32, open: Element, inne
 pub fn Formatter.joined(mut f: Formatter, list: Element, after: Doc) -> Doc {
     let (start, end) = f.t.bounds(list)
     if end == start + 1 { return f.fmt(f.t.slots[start].child) }
-    let parts = Vec.with_capacity<Doc>(end - start)
+    let base = f.parts.len()
+    defer f.parts.truncate(base)
     let pending = false
     for i in start..end {
         let element = f.t.slots[i].child
         if element == .Empty { continue }
-        if pending { parts.push(after) }
+        if pending { f.parts.push(after) }
         pending = element is .Token(_)
-        parts.push(f.fmt(element))
+        f.parts.push(f.fmt(element))
     }
-    f.d.concat(parts)
+    concat_parts(mut f, base)
 }
 
 pub fn Formatter.paren_list(mut f: Formatter, n: u32, field: Field, style: ListLayout) -> Doc {
@@ -113,13 +117,14 @@ pub fn Formatter.brace_list(mut f: Formatter, n: u32, field: Field) -> Doc {
 /// following declaration or type.
 pub fn Formatter.each_with(mut f: Formatter, list: Element, separator: Doc) -> Doc {
     let (start, end) = f.t.bounds(list)
-    let parts = Vec.with_capacity<Doc>(2 * (end - start))
+    let base = f.parts.len()
+    defer f.parts.truncate(base)
     for i in start..end {
         let child = f.t.slots[i].child
         if child != .Empty {
-            parts.push(f.fmt(child))
-            parts.push(separator)
+            f.parts.push(f.fmt(child))
+            f.parts.push(separator)
         }
     }
-    f.d.concat(parts)
+    concat_parts(mut f, base)
 }
