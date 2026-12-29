@@ -1,0 +1,52 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: jvm/Gen.java
+
+namespace jolt_compiler
+
+priv fn default_constructor(mut names: Names, mut pool: Pool, flags: u16, parent: Name, line: u64) -> MethodInfo fails { Limit } {
+    let name = names.intern("<init>")
+    let descriptor = names.intern("()V")
+    let super_init = pool.put(names, .Method(parent, name, descriptor))?
+    let code = Code { max_locals: 1 }
+    code.line(line)
+    code.emit(0x2a, 0, 1)? // aload_0
+    code.emit(0xb7, 1, 0)? // invokespecial
+    code.instructions.push_u16_be(super_init)
+    code.emit(0xb1, 0, 0)? // return
+    MethodInfo { flags: flags & ACCESS, name, descriptor, code: .Some(move code) }
+}
+
+priv fn generate(mut names: Names, decl: ClassDecl, lines: Lines) -> Vec<u8> fails { Limit } {
+    let pool = Pool {}
+    let parent = names.intern("java/lang/Object")
+    let flags = decl.flags & (PUBLIC | FINAL | ABSTRACT | INTERFACE)
+    let info = ClassInfo { name: decl.binary, flags, source: decl.source, parent: .Some(parent) }
+    if flags & INTERFACE == 0 {
+        info.flags |= SUPER
+        info.methods.push(default_constructor(mut names, mut pool, flags, parent, lines.number(decl.pos.offset))?)
+    }
+    write_class(mut names, move pool, info)?
+}

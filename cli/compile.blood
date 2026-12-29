@@ -1,0 +1,113 @@
+namespace jolt_cli
+
+@derive(cli.Command)
+pub struct CompileArgs {
+    /// Directory for generated classes (default .)
+    @cli.Command(short: "d")
+    pub output: Option<str>
+    /// Directories and JARs separated by the platform path separator (default .)
+    pub classpath: Option<str>
+    /// Modular archives, exploded modules or directories of modules
+    @cli.Command(short: "p")
+    pub module_path: Option<str>
+    /// JDK 25 installation (default JAVA_HOME)
+    pub java_home: Option<str>
+    /// Print javac diagnostic keys and counts
+    pub draw_diagnostics: bool
+    /// Java source files to compile together
+    @cli.Command(positional: true)
+    pub files: Vec<str>
+}
+
+priv fn append_snippet(mut out: str, text: str) {
+    for c in text.chars() {
+        if c == '\t' { out.push("    ") }
+        else if c < 32 || (c >= 127 && c <= 159) { out.push("�") }
+        else { std.text.push_scalar(mut out, c) }
+    }
+}
+
+// Show at most 48 characters on either side, even on generated lines.
+// javac columns are UTF-16 positions. The caret uses terminal cells.
+priv fn snippet(at: jolt_compiler.Location) -> str {
+    let start = at.byte_column
+    let end = start
+    for _ in 0..48 {
+        if start == 0 { break }
+        start = at.text.floor_char_boundary(start - 1)
+    }
+    for _ in 0..48 {
+        if end == at.text.len() { break }
+        end += std.text.decode_char(at.text, end).len
+    }
+    let line = if start == 0 { "" } else { "…" }
+    append_snippet(mut line, at.text[start..at.byte_column])
+    let spaces = std.text.str_width(line)
+    append_snippet(mut line, at.text[at.byte_column..end])
+    if end < at.text.len() { line.push("…") }
+    let out = "  | $line\n  | "
+    for _ in 0..spaces { out.push(" ") }
+    out.push("^")
+    out
+}
+
+priv fn print_diagnostics(result: jolt_compiler.Compilation, sources: [jolt_compiler.Source]) needs { std.sys.Stdio } {
+    for d in result.diagnostics.messages {
+        let label = match d.severity {
+            .Warning => "warning"
+            .Note => "note"
+            .Error => "error"
+            .Unsupported => "unsupported"
+        }
+        if d.position is .Some(pos) {
+            let index = pos.file.to_u64()
+            let source = sources[index]
+            let at = result.lines[index].location(source.text, pos.offset)
+            std.sys.Stdio.eprintln("${source.path}:${at.line}:${at.column}: $label: ${d.message}\n${snippet(at)}")
+        } else {
+            std.sys.Stdio.eprintln("$label: ${d.message}")
+        }
+    }
+    for d in result.diagnostics.notes { std.sys.Stdio.eprintln("note: ${d.message}") }
+}
+
+priv fn compile_sources(cwd: str, options: CompileArgs) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Problem, std.sys.IoError } {
+    if options.files.is_empty() { fail Problem { message: "expected at least one Java source file" } }
+    let home = options.java_home ?? (std.sys.Env.var("JAVA_HOME") ?? "")
+    if home.is_empty() { fail Problem { message: "set JAVA_HOME or pass --java-home pointing to JDK 25" } }
+    let entries = std.path.split_paths(options.classpath ?? ".")
+    let modules = if options.module_path is .Some(value) { std.path.split_paths(value) } else { [] }
+    for entry in mut entries { entry = absolute(cwd, entry) }
+    for entry in mut modules { entry = absolute(cwd, entry) }
+    let path = classpath.ClassPath.open(absolute(cwd, home), entries, modules) catch {
+        classpath.Error { message } => fail Problem { message: "class or module path: $message" }
+    }
+    defer classpath.ClassPath.close(move path)
+    let sources: Vec<jolt_compiler.Source> = []
+    for file in options.files {
+        let text = std.sys.Fs.read_text(absolute(cwd, file)) catch {
+            std.sys.IoError { kind, .. } => fail Problem { message: "$file: ${kind.message()}" }
+            Malformed { .. } => fail Problem { message: "$file: expected UTF-8 source" }
+        }
+        sources.push(jolt_compiler.Source { path: file.clone(), text: move text })
+    }
+    let result = jolt_compiler.compile(sources, mut path) catch {
+        classpath.Error { message } => fail Problem { message: move message }
+    }
+    let output = absolute(cwd, options.output ?? ".")
+    let created: Set<str> = Set.new()
+    for file in result.files {
+        if !classpath.valid_name(file.name) { fail Problem { message: "invalid binary name: ${file.name}" } }
+        let dest = join(output, "${file.name}.class")
+        if parent(dest) is .Some(dir) && created.insert_str_view(dir) { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Fs.write(dest, file.bytes)?
+    }
+    if options.draw_diagnostics {
+        let report = result.diagnostics.draw(sources, result.lines)
+        if !report.is_empty() { std.sys.Stdio.write_err_bytes(report)? }
+    } else {
+        print_diagnostics(result, sources)
+    }
+    if result.diagnostics.errors == 0 { 0 } else { 1 }
+}

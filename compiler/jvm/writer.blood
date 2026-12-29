@@ -26,6 +26,7 @@
 
 namespace jolt_compiler
 
+@derive(Copy)
 pub struct FieldInfo {
     pub flags: u16
     pub name: Name

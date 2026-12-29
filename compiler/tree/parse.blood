@@ -1,0 +1,178 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: parser/JavacParser.java
+
+namespace jolt_compiler
+
+@derive(Copy)
+priv struct Parser {
+    priv tree: view jolt.Tree
+    priv file: u32
+}
+
+priv fn Parser.position(p: Parser, item: jolt.Element) -> Position {
+    let start = if p.tree.first(item) is .Some(token) { p.tree.token(token).span.start } else { p.tree.source.len() }
+    Position { file: p.file, offset: start }
+}
+
+priv fn Parser.identifier(p: Parser, item: jolt.Element, mut names: Names) -> Name {
+    let .Some(token) = p.tree.first(item) else { return names.intern("") }
+    let raw = p.tree.token(token).span.text(p.tree.source)
+    if jolt.canonical_identifier(raw) is .Some(text) { return names.intern(text) }
+    names.intern(raw)
+}
+
+priv fn Parser.qualified_name(p: Parser, item: jolt.Element, mut names: Names) -> Name {
+    let t = p.tree
+    if t.kind(item) == .Name { return p.identifier(item, mut names) }
+    let first = t.child(item, .FirstSegment)
+    let id = p.identifier(t.child(first, .Identifier), mut names)
+    let text = names.text(id).to_owned()
+    let (start, end) = t.bounds(t.child(item, .RemainingSegments))
+    for i in start..end {
+        let segment = t.slots[i].child
+        if t.kind(segment) != .QualifiedNameSegmentNode { continue }
+        let part = p.identifier(t.child(segment, .Identifier), mut names)
+        text.push("/")
+        text.push(names.text(part))
+    }
+    names.intern(text)
+}
+
+priv fn Parser.unsupported(p: Parser, mut log: Diagnostics, item: jolt.Element) {
+    let kind = p.tree.kind(item)
+    log.report(Diagnostic {
+        severity: .Unsupported
+        position: .Some(p.position(item))
+        key: "jolt.unsupported"
+        arguments: "$kind"
+        message: "unsupported Java construct: $kind"
+    })
+}
+
+priv fn Parser.modifiers(p: Parser, mut log: Diagnostics, item: jolt.Element) -> u16 {
+    let flags = 0u16
+    let (start, end) = p.tree.bounds(p.tree.child(item, .Modifiers))
+    for i in start..end {
+        let token = p.tree.slots[i].child
+        let flag = modifier(p.tree.kind(token))
+        if flag == 0 {
+            p.unsupported(mut log, token)
+        } else if flags & flag != 0 {
+            log.error(p.position(token), "repeated.modifier", "repeated modifier")
+        }
+        flags |= flag
+    }
+    flags
+}
+
+priv fn Parser.syntax_error(p: Parser, mut log: Diagnostics, d: jolt.Diagnostic) {
+    let pos = Position { file: p.file, offset: d.span.start }
+    let message = d.message
+    if d.code == "java.parse.expected_syntax" || message == "unexpected token in expression" {
+        let prev = p.tree.tokens.view_of().partition_point { t => t.span.start < d.span.start }
+        let end = if prev == 0 { pos } else { Position { file: p.file, offset: p.tree.tokens[prev - 1].span.end } }
+        if message.starts_with("expected `") {
+            if (try message.find_from("`", 10)).ok() is .Some(close) {
+                let token = message[10..close]
+                log.error(end, "expected", "'$token' expected", "'$token'")
+                return
+            }
+        }
+        match message {
+            "unexpected token in expression" => log.error(end, "expected", "';' expected", "';'")
+            "expected expression" | "expected assignment left-hand side" => log.error(pos, "illegal.start.of.expr", "illegal start of expression")
+            "expected statement" => log.error(pos, "illegal.start.of.stmt", "illegal start of statement")
+            "expected type" | "expected reference type" | "expected class or interface type" |
+            "expected array element type" | "expected class type in object creation" =>
+                log.error(pos, "illegal.start.of.type", "illegal start of type")
+            "expected identifier" | "expected variable name" | "expected name" |
+            "expected type parameter name" | "expected lambda parameter name" =>
+                log.error(end, "expected", "<identifier> expected", "token.identifier")
+            "expected top-level type declaration" =>
+                log.error(pos, "expected4", "class, interface, enum, or record expected", "class, interface, enum, record")
+            _ => log.error(pos, "expected", message.clone())
+        }
+        return
+    }
+    let key = match d.code {
+        "java.parse.invalid_statement_expression" => "not.stmt"
+        "java.lex.unterminated_block_comment" => "unclosed.comment"
+        "java.lex.unterminated_character_literal" => "unclosed.char.lit"
+        "java.lex.unterminated_string_literal" => "unclosed.str.lit"
+        "java.lex.unterminated_text_block" => "unclosed.text.block"
+        "java.lex.invalid_escape_sequence" => "illegal.esc.char"
+        "java.lex.malformed_unicode_escape" => "illegal.unicode.esc"
+        "java.lex.unknown_character" => "illegal.char"
+        _ => "illegal.start.of.expr"
+    }
+    log.error(pos, key, message.clone())
+}
+
+priv fn Parser.class_decl(p: Parser, mut ctx: Context, item: jolt.Element, package: Name, source: Name) {
+    let t = p.tree
+    let simple = p.identifier(t.child(item, .Name), mut ctx.names)
+    let prefix = ctx.names.text(package)
+    let binary = if prefix.is_empty() { simple } else {
+        let spelling = "$prefix/${ctx.names.text(simple)}"
+        ctx.names.intern(spelling)
+    }
+    let interface = t.kind(item) == .InterfaceDeclaration
+    let keyword: jolt.Field = if interface { .InterfaceKeyword } else { .ClassKeyword }
+    let pos = p.position(t.child(item, keyword))
+    let flags = p.modifiers(mut ctx.log, item)
+    if interface { flags |= INTERFACE | ABSTRACT }
+    for field in [jolt.Field.TypeParameters, .Extends, .Implements, .Permits] {
+        let clause = t.child(item, field)
+        if clause != .Empty { p.unsupported(mut ctx.log, clause) }
+    }
+    let body = t.child(item, .Body)
+    let (start, end) = t.bounds(t.child(body, .Members))
+    for i in start..end {
+        let member = t.slots[i].child
+        if t.kind(member) != .EmptyDeclaration { p.unsupported(mut ctx.log, member) }
+    }
+    ctx.classes.push(ClassDecl { pos, simple, binary, flags, source })
+}
+
+priv fn parse_unit(mut ctx: Context, file: u32, source: Source) {
+    let tree = jolt.parse(source.text, .Compiler)
+    let p = Parser { tree, file }
+    for d in tree.diagnostics { p.syntax_error(mut ctx.log, d) }
+    if !tree.diagnostics.is_empty() { return }
+    let filename = std.path.file_name_in(std.path.host_flavor(), source.path) ?? source.path.clone()
+    let name = ctx.names.intern(filename)
+    let package = ctx.names.intern("")
+    let (start, end) = tree.bounds(tree.field(tree.root(), .Items))
+    for i in start..end {
+        let item = tree.slots[i].child
+        match tree.kind(item) {
+            .PackageDeclaration => package = p.qualified_name(tree.child(item, .Name), mut ctx.names)
+            .ClassDeclaration | .InterfaceDeclaration => p.class_decl(mut ctx, item, package, name)
+            .EmptyDeclaration => {}
+            _ => p.unsupported(mut ctx.log, item)
+        }
+    }
+}
