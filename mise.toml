@@ -54,7 +54,8 @@ usage = 'flag "--update" help="Regenerate snapshots for the fixtures and CLI"'
 run = '''
 set -eu
 if [ "${usage_update:-false}" = true ]; then export JOLT_UPDATE_SNAPSHOTS=1; fi
-blood test
+# Allow the 20,000-element chains and comment probes to run on small CI hosts.
+blood test --timeout 120
 # Explicit seed ranges select property tests only. The default run covers 0..7.
 blood test --seeds 8:568
 node scripts/test-plugin.mjs
