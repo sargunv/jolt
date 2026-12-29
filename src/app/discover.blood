@@ -1,0 +1,132 @@
+namespace jolt.app
+
+priv struct Root {
+    priv order: u64
+    priv path: str
+    priv location: str
+    priv directory: bool
+}
+
+priv struct Plan {
+    priv roots: Vec<Root> = []
+    priv locations: Map<str, u64> = Map.new()
+    priv seen: Set<str> = Set.new()
+    priv jobs: Vec<Job> = []
+    priv directories: bool = false
+}
+
+/// A named directory can also contain a named file. Compare the resolved
+/// roots once. Below a directory the walk never follows symlinks.
+priv fn Plan.add_roots(mut p: Plan, cwd: str, names: [str]) needs { std.sys.Fs } {
+    let paths = Set.new<str>()
+    let ids = Set.new<(u64, u64, u64)>()
+    for i in 0..std.num.max(names.len(), 1) {
+        let path = if names.len() == 0 { cwd.clone() } else { absolute(cwd, names[i]) }
+        if !paths.insert(path.clone()) { continue }
+        let info = metadata(path)
+        if info is .Some(stat) && stat.kind is .Dir | .File {
+            let dir = stat.kind == .Dir
+            if dir { p.directories = true }
+            if names.len() > 1 && stat.file_id() is .Some(id) && !ids.insert((id.dev, id.low, id.high)) {
+                continue
+            }
+            let location = if names.len() > 1 { std.sys.Fs.resolve(path) ?? path.clone() } else { path.clone() }
+            if p.locations.contains(location) { continue }
+            p.locations.insert(location.clone(), p.roots.len())
+            p.roots.push(Root { order: i, path: move path, location: move location, directory: dir })
+        } else {
+            let error = Status.Unreadable("${display(cwd, path)}: path does not exist\n")
+            p.jobs.push(Job { root: i, path: move path, error: .Some(move error) })
+        }
+    }
+}
+
+priv fn Plan.first(p: Plan, index: u64, location: str) -> u64 {
+    let first = index
+    let ancestor = location.clone()
+    loop {
+        if p.locations.lookup(ancestor) is .Some(i) && i < first { first = i }
+        if first == 0 { break }
+        let .Some(up) = parent(ancestor) else { break }
+        ancestor = move up
+    }
+    first
+}
+
+priv fn rebase(path: str, base: str, to: str) -> str {
+    if below(path, base) is .Some(rel) && !rel.is_empty() { return join(to, rel.to_owned()) }
+    to.clone()
+}
+
+priv fn Plan.visit(mut p: Plan, mut r: Resolver, cwd: str, index: u64, found: str, error: Option<str>)
+    needs { std.sys.Fs } {
+    let named = !p.roots[index].directory
+    if error.is_none() && !named && !jolt.supports(found) { return }
+    let overlap = p.directories && p.roots.len() > 1
+    let first = index
+    let path = found.clone()
+    let location = ""
+    if overlap {
+        location = rebase(found, p.roots[index].path, p.roots[index].location)
+        if p.seen.contains(location) { return }
+        first = p.first(index, location)
+        if first != index {
+            path = rebase(location, p.roots[first].location, p.roots[first].path)
+        }
+    }
+    let job = Job { root: p.roots[first].order, path: move path }
+    if error is .Some(reason) {
+        job.error = .Some(.Unreadable("${display(cwd, job.path)}: $reason\n"))
+    } else if !jolt.supports(job.path) {
+        job.error = .Some(.Failed("${display(cwd, job.path)}: unsupported file extension\n"))
+    } else {
+        let dir = parent(job.path) ?? cwd.clone()
+        let root = p.roots[first]
+        let target = if root.directory { root.path.clone() } else { dir.clone() }
+        match try resolve_settings(mut r, dir, target) {
+            .Err(problem) => job.error = .Some(.Failed("${problem.message}\n"))
+            .Ok(id) => {
+                if !selected(r, id, job.path, named) { return }
+                job.options = r.settings[id].format.resolve()
+            }
+        }
+    }
+    if overlap { let _ = p.seen.insert(move location) }
+    p.jobs.push(move job)
+}
+
+priv fn walk_error(path: str) -> str needs { std.sys.Fs } {
+    let _ = std.sys.Fs.list(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .Denied { return "${kind.message()} (os error ${std.os.EACCES})" }
+            return kind.message()
+        }
+    }
+    "could not walk path"
+}
+
+priv fn discover(cwd: str, names: [str], mut r: Resolver) -> Vec<Job> needs { std.sys.Fs, std.sys.Env } {
+    let p = Plan {}
+    p.add_roots(cwd, names)
+    let global: Option<str> = if p.directories { walk.resolve_global_ignore_env() } else { .None }
+    for i in 0..p.roots.len() {
+        let path = p.roots[i].path.clone()
+        if !p.roots[i].directory {
+            p.visit(mut r, cwd, i, path, .None)
+            continue
+        }
+        let options = walk.Options.new([move path])
+        options.gitignore = .Always
+        options.global_ignore = global.clone()
+        options.sorted = false
+        let files = walk.Walk.new(options)
+        while files.next() is .Some(entry) {
+            if entry.kind == .File { p.visit(mut r, cwd, i, entry.path, .None) }
+        }
+        for bad in files.all_errors() { p.visit(mut r, cwd, i, bad, .Some(walk_error(bad))) }
+    }
+    p.jobs.sort_by { a, b =>
+        if a.root == b.root { std.Ord.cmp(a.path, b.path) } else { std.Ord.cmp(a.root, b.root) }
+    }
+    std.mem.take(mut p.jobs)
+}

@@ -1,0 +1,11 @@
+namespace jolt.app
+
+test "format options distinguish an explicit false from an omitted flag" {
+    let args = cli.parse<Command>(["fmt", "--use-tabs=false", "--include", "lib/**", "-"])?
+    let .Format(f) = args else { assert false; return }
+    assert f.use_tabs == .Some(.False) && f.paths.len() == 1 && f.paths[0] == "-"
+    let .Format(t) = cli.parse<Command>(["format", "--use-tabs", "A.java"])? else { assert false; return }
+    assert t.use_tabs == .Some(.True) && t.paths.len() == 1
+    let .Format(defaults) = cli.parse<Command>(["fmt"])? else { assert false; return }
+    assert defaults.use_tabs.is_none() && defaults.paths.is_empty()
+}

@@ -1,0 +1,48 @@
+namespace jolt.app
+
+priv fn separator(b: u8) -> bool { std.path.is_sep_in(std.path.host_flavor(), b) }
+
+priv fn below(path: str, base: str) -> Option<view str> from { path } {
+    if !path.starts_with(base) { return .None }
+    let n = base.len()
+    if n == path.len() || (n > 0 && separator(base.byte(n - 1))) { return .Some(path[n..]) }
+    if separator(path.byte(n)) { .Some(path[n + 1..]) } else { .None }
+}
+
+priv fn join(base: str, child: str) -> str from {} { std.path.join_in(std.path.host_flavor(), base, child) }
+
+priv fn parent(path: str) -> Option<str> { (try std.path.parent_in(std.path.host_flavor(), path)).ok() }
+
+/// Keep parent components in the user's spelling. Folding them before
+/// following symlinks would change both discovery and diagnostic paths.
+priv fn absolute(cwd: str, name: str) -> str {
+    let path = join(cwd, name)
+    let windows = std.path.host_flavor() == .Windows
+    let sep = if windows { "\\" } else { "/" }
+    let out = if windows && path.starts_with("\\\\") { "\\" } else { "" }
+    let i = 0u64
+    while i < path.len() {
+        let start = path.skip_bytes(i, separator)
+        i = path.skip_bytes(start, { b => !separator(b) })
+        if i == start || (i == start + 1 && path.byte(start) == '.') { continue }
+        if start != 0 { out.push(sep) }
+        out.push(path[start..i])
+    }
+    if out.is_empty() || (windows && out.ends_with(":")) { out.push(sep) }
+    move out
+}
+
+priv fn metadata(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    metadata(path) is .Some(info) && info.kind == .File
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: kind.message() }
+        std.Malformed { .. } => fail Problem { message: "stream did not contain valid UTF-8" }
+    }
+}

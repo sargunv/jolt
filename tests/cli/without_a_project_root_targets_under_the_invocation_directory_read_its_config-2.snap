@@ -1,0 +1,13 @@
+$ jolt config resolve a/A.java
+status: 0
+--- stdout
+[format]
+line-width = 80
+indent-width = 4
+use-tabs = false
+
+[files]
+# Globs are relative to the directory of the config that sets them.
+include = ["**/*.java"] # default
+
+# target $TEMP/a/A.java is selected

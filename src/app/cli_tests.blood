@@ -1,0 +1,416 @@
+namespace jolt.app
+
+priv const NESTED: str = "class A { void f() { if (ready) { go(); } } }\n"
+priv const FORMATTED: str = "class A {\n  void f() {\n    go();\n  }\n}\n"
+
+priv struct Case {
+    priv root: str
+    priv name: str
+    priv step: u64 = 0
+    priv cwd: str = "."
+}
+
+priv fn Case.write(c: Case, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = join(c.root, name)
+    if parent(path) is .Some(dir) { std.sys.Fs.make_dir_all(dir)? }
+    std.sys.write_text(path, text)?
+}
+
+priv fn Case.contents(c: Case) -> Map<str, str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let files = Map.new<str, str>()
+    let dirs: Vec<str> = [""]
+    while (try dirs.pop()).ok() is .Some(dir) {
+        for entry in std.sys.Fs.list(join(c.root, dir))? {
+            let name = join(dir, entry.name)
+            if entry.kind == .Dir {
+                dirs.push(move name)
+            } else if entry.kind == .File {
+                let text = std.sys.Fs.read_text(join(c.root, name))?
+                files.insert(move name, move text)
+            }
+        }
+    }
+    move files
+}
+
+priv fn normalized(output: str, root: str) -> str {
+    let text = output.replace(root, r"$TEMP").replace(jolt.VERSION, r"$VERSION")
+    let out = ""
+    for line in text.lines() {
+        if (line.starts_with("Checked ") || line.starts_with("Reformatted ")) &&
+            (try line.rfind(" in ")).ok() is .Some(at) {
+            out.push(line[0..at + 4])
+            out.push(r"$TIME")
+        } else { out.push(line) }
+        out.push("\n")
+    }
+    out.trim_end()
+}
+
+priv fn Case.check(mut c: Case, args: Vec<str>, input: str, writes: bool)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, NotFound } {
+    let cwd = absolute(c.root, c.cwd)
+    let before = if writes { c.contents()? } else { Map.new<str, str>() }
+    let out = r"$ jolt "
+    out.push("${std.text.join(args, " ")}\n")
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(input)
+        let status = execute(cwd, args)
+        out.push("status: $status\n")
+        let stdout = std.sys.Stdio.Capture.stdout_text()?
+        let stderr = std.sys.Stdio.Capture.stderr_text()?
+        if !stdout.is_empty() { out.push("--- stdout\n$stdout") }
+        if !stderr.is_empty() { out.push("--- stderr\n$stderr") }
+    }
+    if writes {
+        let after = c.contents()?
+        let paths = after.keys()
+        paths.sort()
+        for path in paths {
+            let text = after.get(path)?
+            if before.get_view(path) is .Some(old) && old == text { continue }
+            out.push("--- wrote $path\n$text")
+        }
+    }
+    c.step += 1
+    let suffix = if c.step == 1 { "" } else { "-${c.step}" }
+    let name = "tests/cli/${c.name}$suffix.snap"
+    let expected = std.sys.Fs.read_text(name)?
+    let actual = normalized(out, c.root)
+    if expected.trim_end() != actual {
+        std.sys.Stdio.eprintln("$name\n$actual")
+        assert false
+    }
+}
+
+test "CLI write mode" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = Case { root: dir.path(), name: "write_mode" }
+        c.write("A.java", NESTED)?
+        c.write("src/B.java", FORMATTED)?
+        c.write("README.md", NESTED)?
+        c.check(["fmt"], "", true)?
+    }
+}
+
+test "CLI write mode rewrites files in place" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = Case { root: dir.path(), name: "write_mode_rewrites_files_in_place" }
+        c.write("A.java", NESTED)?
+        let path = dir.join("A.java")?
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer { let _ = try std.sys.Fs.close(move fd) }
+        std.sys.set_file_mode(fd, 0o754)?
+        let before = std.sys.Fs.stat(path)?
+        assert execute(c.root, ["fmt", "A.java"]) == 0
+        let after = std.sys.Fs.stat(path)?
+        assert before.mode == after.mode && before.file_id() == after.file_id()
+    }
+}
+
+test "CLI check mode" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = Case { root: dir.path(), name: "check_mode" }
+        c.write("src/B.java", NESTED)?
+        c.write("src/A.java", NESTED)?
+        c.write("src/C.java", FORMATTED)?
+        c.write("Bad.java", "class {\n")?
+        c.check(["fmt", "--check", "--threads", "2", "."], "", true)?
+    }
+}
+
+test "CLI check mode exits 1 for unformatted files and 2 for errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = Case { root: dir.path(), name: "check_mode_exits_1_for_unformatted_files_and_2_for_errors" }
+        c.write("A.java", NESTED)?
+        c.write("B.java", FORMATTED)?
+        c.check(["fmt", "--check", "B.java"], "", true)?
+        c.check(["fmt", "--check"], "", true)?
+        c.write("Bad.java", "class {\n")?
+        c.check(["fmt", "--check"], "", true)?
+    }
+}
+
+test "CLI syntax errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = Case { root: dir.path(), name: "syntax_errors" }
+        c.write("A.java", "class {\n")?
+        c.write("B.java", NESTED)?
+        c.check(["fmt", "--threads", "2", "."], "", true)?
+        c.check(["fmt", "--format-with-errors", "A.java"], "", true)?
+    }
+}
+
+test "CLI stdin" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = Case { root: dir.path(), name: "stdin" }
+        c.check(["format", "-"], NESTED, true)?
+        c.check(["fmt", "--check", "--stdin-filename", "src/Main.java", "-"], NESTED, true)?
+        c.check(["fmt", "--stdin-filename", "src/Main.java", "-"], "class {\n", true)?
+    }
+}
+
+test "CLI path errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = Case { root: dir.path(), name: "path_errors" }
+        c.write("README.md", NESTED)?
+        c.check(["fmt", "README.md"], "", true)?
+        c.check(["fmt", "Missing.java"], "", true)?
+        c.check(["fmt", "-", "README.md"], "", true)?
+    }
+}
+
+test "CLI errors fail only what they affect" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = Case { root: dir.path(), name: "errors_fail_only_what_they_affect" }
+        c.write("A.java", NESTED)?
+        c.write("broken/jolt.toml", "[format]\nline-wdith = 80\n")?
+        c.write("broken/B.java", NESTED)?
+        c.write("broken/nested/C.java", NESTED)?
+        c.write("ok/D.java", NESTED)?
+        c.write("README.md", NESTED)?
+        c.check(["fmt", "--check", "--threads", "4"], "", true)?
+        c.check(["fmt", "Missing.java", "README.md", "."], "", true)?
+    }
+}
+
+test "CLI unreadable directory" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = Case { root: dir.path(), name: "unreadable_directory" }
+        c.write("A.java", NESTED)?
+        c.write("sub/B.java", NESTED)?
+        c.write("sub/locked/C.java", NESTED)?
+        let fd = std.sys.Fs.open(dir.join("sub/locked")?, .Read)?
+        defer { let _ = try std.sys.Fs.close(move fd) }
+        std.sys.set_file_mode(fd, 0)?
+        defer { let _ = try std.sys.set_file_mode(fd, 0o755) }
+        c.check(["fmt", "--check"], "", false)?
+        c.check(["fmt", "--check", ".", "sub"], "", false)?
+        c.check(["fmt", "--check", ".", "sub/locked"], "", false)?
+    }
+}
+
+test "CLI overlapping paths" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = Case { root: dir.path(), name: "overlapping_paths" }
+        c.write("src/A.java", NESTED)?
+        c.write("src/b/B.java", NESTED)?
+        c.write("src/b/C.java", NESTED)?
+        c.write("other/D.java", NESTED)?
+        c.write("Z.java", NESTED)?
+        c.check(["fmt", "--check", "Z.java", "src/b", "other", "src", "src/b/B.java", "Z.java"], "", true)?
+    }
+}
+
+test "CLI paths with parent components" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = Case { root: dir.path(), name: "paths_with_parent_components" }
+        c.write("real/A.java", NESTED)?
+        c.write("B.java", NESTED)?
+        c.write("x/.keep", "")?
+        c.check(["fmt", "--check", "real", "real/../real"], "", true)?
+        c.check(["fmt", "--check", "real/../real", "real"], "", true)?
+        c.check(["fmt", "--check", "B.java", "./x/../B.java"], "", true)?
+        c.check(["fmt", "--check", "real/..", "real/A.java"], "", true)?
+        c.check(["fmt", "real", "real/../real/A.java"], "", true)?
+    }
+}
+
+test "CLI paths through symlinked directories" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = Case { root: dir.path(), name: "paths_through_symlinked_directories" }
+        c.write("real/A.java", NESTED)?
+        c.write("real/b/B.java", NESTED)?
+        std.sys.Fs.symlink("real", dir.join("link")?)?
+        c.check(["fmt", "--check", "link", "real"], "", true)?
+        c.check(["fmt", "--check", "real/b", "link"], "", true)?
+        c.check(["fmt", "--check", "real", "link/A.java"], "", true)?
+    }
+}
+
+test "CLI format flags override config" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = Case { root: dir.path(), name: "format_flags_override_config" }
+        c.write("jolt.toml", "[format]\nindent-width = 4\nuse-tabs = true\n")?
+        c.check(["fmt", "-"], NESTED, true)?
+        c.check(["fmt", "--use-tabs=false", "-"], NESTED, true)?
+        c.check(["fmt", "--line-width", "20", "--indent-width", "3", "--use-tabs=false", "-"], NESTED, true)?
+    }
+}
+
+test "CLI bare use tabs means true" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = Case { root: dir.path(), name: "bare_use_tabs_means_true" }
+        c.write("A.java", NESTED)?
+        c.check(["fmt", "--use-tabs", "A.java"], "", true)?
+    }
+}
+
+test "CLI nested configs layer up to the project root" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = Case { root: dir.path(), name: "nested_configs_layer_up_to_the_project_root" }
+        c.write("jolt.toml", "[format]\nuse-tabs = true\n")?
+        c.write("project/.git/HEAD", "")?
+        c.write("project/jolt.toml", "[format]\nindent-width = 4\n")?
+        c.write("project/Root.java", NESTED)?
+        c.write("project/module/.config/jolt.toml", "[format]\nindent-width = 3\n")?
+        c.write("project/module/Module.java", NESTED)?
+        c.write("project/module/lib/jolt.toml", "root = true\n")?
+        c.write("project/module/lib/Lib.java", NESTED)?
+        c.cwd = "project/module"
+        c.check(["fmt", "--threads", "2", ".."], "", true)?
+    }
+}
+
+test "CLI without a project root targets under the invocation directory read its config" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = Case { root: dir.path(), name: "without_a_project_root_targets_under_the_invocation_directory_read_its_config" }
+        c.write("jolt.toml", "[format]\nindent-width = 4\n")?
+        c.write("a/A.java", NESTED)?
+        c.check(["fmt", "-", "--stdin-filename", "a/C.java"], NESTED, true)?
+        c.check(["config", "resolve", "a/A.java"], "", true)?
+        c.check(["fmt", "a/A.java"], "", true)?
+    }
+}
+
+test "CLI config locations in one directory" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = Case { root: dir.path(), name: "config_locations_in_one_directory" }
+        c.write(".config/jolt/config.toml", "[format]\nindent-width = 4\nline-width = 20\n")?
+        c.write(".config/jolt.toml", "[format]\nindent-width = 3\n")?
+        c.check(["fmt", "-"], NESTED, true)?
+        c.write("jolt.toml", "[format]\nindent-width = 2\n")?
+        c.check(["fmt", "-"], NESTED, true)?
+    }
+}
+
+test "CLI explicit and disabled config" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = Case { root: dir.path(), name: "explicit_and_disabled_config" }
+        c.write("jolt.toml", "[format]\nindent-width = 4\n")?
+        c.write("conf/explicit.toml", "[format]\nindent-width = 3\n[files]\nexclude = [\"B.java\"]\n")?
+        c.write("conf/B.java", NESTED)?
+        c.write("A.java", NESTED)?
+        c.check(["fmt", "--no-config", "-"], NESTED, true)?
+        c.check(["fmt", "--config", "conf/explicit.toml", "."], "", true)?
+        c.check(["fmt", "--config", "missing.toml", "-"], NESTED, true)?
+        c.check(["fmt", "--config", "conf/explicit.toml", "--no-config", "-"], NESTED, true)?
+    }
+}
+
+test "CLI config errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = Case { root: dir.path(), name: "config_errors" }
+        c.write("jolt.toml", "[format]\nline-wdith = 80\n")?
+        c.check(["fmt", "-"], NESTED, true)?
+        c.write("jolt.toml", "[format]\nindent-width = 0\n")?
+        c.check(["fmt", "-"], NESTED, true)?
+        c.write("jolt.toml", "[files]\ninclude = [\"[\"]\n")?
+        c.check(["fmt", "-"], NESTED, true)?
+    }
+}
+
+test "CLI file selection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = Case { root: dir.path(), name: "file_selection" }
+        c.write("jolt.toml", "[files]\ninclude = [\"src/**/*.java\"]\nexclude = [\"src/gen/**\"]\n")?
+        c.write("src/A.java", NESTED)?
+        c.write("src/Internal.java", NESTED)?
+        c.write("src/gen/G.java", NESTED)?
+        c.write("src/ignored/I.java", NESTED)?
+        c.write("src/.ignore", "ignored/\n")?
+        c.write("other/O.java", NESTED)?
+        c.check(["fmt", "--exclude", "src/Internal.java"], "", true)?
+        c.check(["fmt", "--include", "other/*.java", "--check"], "", true)?
+    }
+}
+
+test "CLI explicit files respect excludes but not includes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = Case { root: dir.path(), name: "explicit_files_respect_excludes_but_not_includes" }
+        c.write("jolt.toml", "[files]\ninclude = [\"src/**/*.java\"]\nexclude = [\"src/gen/**\"]\n")?
+        c.write("src/A.java", NESTED)?
+        c.write("src/gen/G.java", NESTED)?
+        c.write("other/O.java", NESTED)?
+        c.check(["fmt", "--check", "src/A.java", "src/gen/G.java", "other/O.java"], "", true)?
+        c.check(["fmt", "--exclude", "other/**", "other/O.java"], "", true)?
+    }
+}
+
+test "CLI config init" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = Case { root: dir.path(), name: "config_init" }
+        c.check(["config", "init"], "", true)?
+        c.check(["config", "init"], "", true)?
+    }
+}
+
+test "CLI config list and resolve" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = Case { root: dir.path(), name: "config_list_and_resolve" }
+        c.write("jolt.toml", "root = true\n[format]\nline-width = 100\n[files]\nexclude = [\"generated/**\"]\n")?
+        c.write("src/.config/jolt.toml", "[format]\nuse-tabs = true\n")?
+        c.write("src/jolt.toml", "[files]\nexclude = [\"**/Internal.java\"]\n")?
+        c.check(["config", "list", "src/nested/A.java"], "", true)?
+        c.check(["config", "resolve", "src/nested/Internal.java"], "", true)?
+        c.cwd = "src"
+        c.check(["config", "resolve"], "", true)?
+    }
+}
+
+test "CLI config schemas" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = Case { root: dir.path(), name: "config_schemas" }
+        c.check(["config", "schema"], "", true)?
+        c.check(["config", "schema", "--dprint"], "", true)?
+    }
+}

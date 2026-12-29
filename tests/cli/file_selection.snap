@@ -1,0 +1,12 @@
+$ jolt fmt --exclude src/Internal.java
+status: 0
+--- stderr
+Reformatted 1 of 1 file in $TIME
+--- wrote src/A.java
+class A {
+  void f() {
+    if (ready) {
+      go();
+    }
+  }
+}

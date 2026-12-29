@@ -1,0 +1,86 @@
+namespace jolt
+
+/// A missing field inherits from the next layer. The CLI, project files
+/// and dprint share the same bounds and fallback rules.
+@derive(Copy)
+pub struct FormatConfig {
+    pub line_width: Option<u32> = .None
+    pub indent_width: Option<u32> = .None
+    pub use_tabs: Option<bool> = .None
+}
+
+pub fn FormatConfig.apply(mut c: FormatConfig, layer: FormatConfig) {
+    if layer.line_width.is_some() { c.line_width = layer.line_width }
+    if layer.indent_width.is_some() { c.indent_width = layer.indent_width }
+    if layer.use_tabs.is_some() { c.use_tabs = layer.use_tabs }
+}
+
+pub fn FormatConfig.resolve(c: FormatConfig) -> FormatOptions {
+    let options = FormatOptions {}
+    if c.line_width is .Some(value) { options.line_width = value }
+    if c.indent_width is .Some(value) { options.indent_width = value }
+    if c.use_tabs is .Some(value) { options.use_tabs = value }
+    options
+}
+
+@derive(Copy, Eq)
+pub enum Setting { IndentWidth, LineWidth, UseTabs }
+
+pub const SETTINGS: [Setting; 3] = [.IndentWidth, .LineWidth, .UseTabs]
+
+pub fn Setting.key(setting: Setting, dprint: bool) -> str {
+    match setting {
+        .LineWidth => if dprint { "lineWidth" } else { "line-width" }
+        .IndentWidth => if dprint { "indentWidth" } else { "indent-width" }
+        .UseTabs => if dprint { "useTabs" } else { "use-tabs" }
+    }
+}
+
+pub fn setting_named(key: str, dprint: bool) -> Option<Setting> {
+    for setting in SETTINGS {
+        if key == setting.key(dprint) { return .Some(setting) }
+    }
+    .None
+}
+
+pub fn Setting.description(setting: Setting) -> str {
+    match setting {
+        .LineWidth => "Preferred maximum line width."
+        .IndentWidth => "Spaces per indentation level when not using tabs."
+        .UseTabs => "Indent with tabs instead of spaces."
+    }
+}
+
+pub fn Setting.bits(setting: Setting) -> u64 {
+    match setting { .LineWidth => 16, .IndentWidth => 8, .UseTabs => 1 }
+}
+
+pub fn FormatConfig.set_width(mut c: FormatConfig, setting: Setting, value: u64) -> bool {
+    if value == 0 || value >= (1u64 << setting.bits()) { return false }
+    match setting {
+        .LineWidth => c.line_width = .Some(value.to_u32())
+        .IndentWidth => c.indent_width = .Some(value.to_u32())
+        .UseTabs => return false
+    }
+    true
+}
+
+pub fn supports(path: str) -> bool {
+    if std.path.extension_view(path) is .Some(ext) { return ext == "java" }
+    false
+}
+
+/// Syntax errors are reported in one-based lines and UTF-8 byte columns.
+pub fn syntax_errors(t: Tree, label: str) -> str {
+    let out = ""
+    let starts: Vec<u64> = [0]
+    for i in 0..t.source.len() {
+        if t.source.byte(i) == '\n' { starts.push(i + 1) }
+    }
+    for d in t.diagnostics {
+        let line = std.slice.partition_point(starts.view_of(), { n => n <= d.span.start })
+        let column = d.span.start - starts[line - 1] + 1
+        out.push("$label:$line:$column: ${d.code}: ${d.message}\n")
+    }
+    move out
+}

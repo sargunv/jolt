@@ -1,0 +1,4 @@
+$ jolt fmt - README.md
+status: 2
+--- stderr
+'-' cannot be combined with filesystem paths

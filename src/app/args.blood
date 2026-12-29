@@ -1,0 +1,83 @@
+namespace jolt.app
+
+/// Fast, opinionated Java formatter.
+@derive(cli.Command)
+@cli.Command(name: "jolt")
+pub enum Command {
+    /// Format source files
+    @cli.Command(alias: "fmt")
+    Format(FormatArgs)
+    /// Inspect Jolt configuration
+    Config(ConfigCommand)
+    /// Generate shell completions
+    Completions(CompletionArgs)
+}
+
+@derive(cli.Command)
+@cli.Command(after_help: "An error stops only the files it affects. Jolt formats every other file and reports every error.\n\nExit status is 0 on success, 1 when --check finds files that need formatting and 2 on errors.")
+pub struct FormatArgs {
+    /// Check whether files are formatted without writing changes
+    pub check: bool
+    /// Preferred maximum line width
+    pub line_width: Option<u64>
+    /// Spaces per indentation level when not using tabs
+    pub indent_width: Option<u64>
+    /// Indent with tabs instead of spaces
+    @cli.Command(default_missing: "true")
+    pub use_tabs: Option<Toggle>
+    /// Format files even when they contain syntax errors
+    pub format_with_errors: bool
+    /// Include source files matching this glob
+    pub include: Vec<str>
+    /// Exclude source files matching this glob
+    pub exclude: Vec<str>
+    /// Load only this config file
+    @cli.Command(conflicts: "no_config")
+    pub config: Option<str>
+    /// Disable discovered project configs
+    pub no_config: bool
+    /// Path-like name used for stdin language detection and diagnostics
+    pub stdin_filename: Option<str>
+    /// Number of formatter worker threads to use for filesystem paths
+    pub threads: Option<u64>
+    /// Files or directories to format. Use '-' to read stdin
+    @cli.Command(positional: true)
+    pub paths: Vec<str>
+}
+
+@derive(cli.Command)
+pub enum ConfigCommand {
+    /// Create a root Jolt config in the working directory
+    Init
+    /// List config files that apply to a path
+    List(Target)
+    /// Print the effective config for a path
+    Resolve(Target)
+    /// Print a JSON schema for configuration files
+    Schema(SchemaArgs)
+}
+
+@derive(cli.Command)
+pub struct Target {
+    @cli.Command(positional: true)
+    pub path: Option<str>
+}
+
+@derive(cli.Command, Copy)
+pub struct SchemaArgs {
+    /// Print the schema for the dprint plugin
+    pub dprint: bool
+}
+
+@derive(cli.Value, Copy)
+pub enum Shell { Bash, Elvish, Fish, Powershell, Zsh }
+
+@derive(cli.Command, Copy)
+pub struct CompletionArgs {
+    /// Shell to generate completions for
+    @cli.Command(positional: true)
+    pub shell: Shell
+}
+
+@derive(cli.Value, Copy, Eq, Show)
+pub enum Toggle { True, False }
