@@ -25,11 +25,6 @@ jobs:
         with:
           cache: true
           cache_key_prefix: mise-v1
-      # The mise action may restore Rust install metadata without the rustup
-      # toolchain, components, or cross targets from mise.toml. Reinstall rust
-      # from mise config before any task can invoke cargo through mise.
-      - name: Ensure Rust toolchain
-        run: MISE_NO_HOOKS=1 mise install --force rust
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
       # Builds the release plugin first (a dependency of the mise task).
       - name: Build docs

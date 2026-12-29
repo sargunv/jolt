@@ -4,7 +4,7 @@
 #
 #   tools/baseline.sh build [revision]
 #     Recreates tools/import/.imports/.baseline: builds the CLI at the revision
-#     in a temporary worktree into `jolt`, copies the corpora into `input/`,
+#     in a temporary directory into `jolt`, copies the corpora into `input/`,
 #     and formats them into `output/` (width 80) and `output-w100/` (Spring at
 #     width 100). `bench/spring-framework` is a copy of Spring for timing.
 #     Needs the corpora (`mise run` imports them).
@@ -30,14 +30,20 @@ build() {
     }
   done
   tree=$(mktemp -d)
-  trap 'git worktree remove --force "$tree"' EXIT
-  git worktree add --detach "$tree" "$revision"
-  # Builds into this checkout's target directory, which keeps the build
-  # incremental and out of the shared /tmp.
-  (cd "$tree" && CARGO_TARGET_DIR="$root/target/baseline" cargo build --release -p jolt_cli)
+  trap 'rm -rf "$tree"' EXIT
+  git archive "$revision" -o "$tree/sources.tar"
+  tar -xf "$tree/sources.tar" -C "$tree"
+  mkdir -p "$root/target/baseline"
+  if [ -f "$tree/workspace.blood" ]; then
+    (cd "$tree" && blood build jolt_cli.main --release -o "$root/target/baseline/jolt")
+  else
+    # Historical baselines can name a revision whose build requires Cargo.
+    (cd "$tree" && CARGO_TARGET_DIR="$root/target/baseline" cargo build --release -p jolt_cli)
+    cp "$root/target/baseline/release/jolt" "$root/target/baseline/jolt"
+  fi
   rm -rf "$base"
   mkdir -p "$base/bench"
-  cp target/baseline/release/jolt "$base/jolt"
+  cp target/baseline/jolt "$base/jolt"
   echo "$revision" >"$base/revision"
   for corpus in $corpora; do
     mkdir -p "$base/input/$corpus"

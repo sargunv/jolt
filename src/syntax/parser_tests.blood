@@ -1,0 +1,78 @@
+namespace jolt
+
+// Recovery can hide a wrong lookahead endpoint in a fixture snapshot.
+test "lookahead jumps past balanced groups and stops at the right delimiter" {
+    let p = parser("([a](b))(c")
+    assert p.table[0].bracket == 8
+    assert p.table[1].bracket == 4
+    assert p.table[4].bracket == 7
+    assert p.table[8].bracket == 10
+
+    let q = parser("this(;{)[}];{")
+    assert q.table[0].header == 8 && q.table[9].header == 9
+    assert q.table[0].statement == 8 && q.table[0].invocation
+    assert q.table[1].statement == 8 && !q.table[1].invocation
+}
+
+test "each suffix of an annotation or modifier run shares the same end" {
+    let source = "@a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) value"
+    let p = parser(source)
+    let end = 13u64 * 64
+    assert p.text_at(end) == "value"
+    for i in 0..=64 { assert p.table[13 * i].annotations == end }
+
+    let q = parser("public @A non-sealed static class @interface")
+    for i in [0u64, 1, 3, 6, 7] { assert q.table[i].modifiers == 7 }
+    assert q.table[8].modifiers == 8
+}
+
+test "lookahead can rewind a type and rule out nested lambda parameters" {
+    let p = parser("T @A value")
+    let a = p.lookahead()
+    assert a.skip_type() && a.at(.At)
+    assert a.skip_annotations() && a.text() == "value"
+
+    let source = "((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((value))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))"
+    let q = parser(source)
+    for _ in 0..128 {
+        assert !q.starts_parenthesized_lambda_expression()
+        q.bump()
+    }
+}
+
+test "a stalled grammar loop recovers one token per iteration" {
+    let p = parser("a b c")
+    let last = std.u64.MAX
+    let iterations = 0u64
+    while p.advance_loop(mut last) { iterations += 1 }
+    assert iterations == 3 && p.at_eof()
+    assert p.input.diagnostics.len() == 3
+    for r in p.reductions { assert r.kind == .Bogus }
+}
+
+test "invalid module directives stay in the directive list" {
+    let tree = parse("module m { requires a; + ; exports p; }")
+    let found = false
+    for n in tree.nodes {
+        if n.kind != .ModuleDirectiveList { continue }
+        for i in n.start.to_u64()..n.end.to_u64() {
+            if tree.slots[i].child is .Node(id) && tree.node(id).kind == .Bogus {
+                assert tree.node(id).malformed
+                found = true
+            }
+        }
+    }
+    assert found
+}
+
+test "schema mismatches inside parser errors or wider mismatches are suppressed" {
+    let errors: Vec<Diagnostic> = [Diagnostic { code: "parser", message: "bad token", span: Span { start: 1, end: 2 } }]
+    let mismatches: Vec<Diagnostic> = []
+    for (start, end) in [(1u64, 2u64), (4, 5), (3, 5), (6, 7)] {
+        mismatches.push(Diagnostic { code: "schema", message: "bad shape", span: Span { start, end } })
+    }
+    report_mismatches(mut errors, move mismatches)
+    assert errors.len() == 3 && errors[0].code == "parser"
+    assert errors[1].span.start == 3 && errors[1].span.end == 5
+    assert errors[2].span.start == 6
+}

@@ -1,0 +1,7 @@
+namespace jolt_cli.benchmark
+
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        jolt.benchmark(std.sys.Env.arg(0) ?? "tools/import/.imports/spring-framework")?
+    }
+}

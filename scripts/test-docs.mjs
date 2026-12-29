@@ -190,7 +190,7 @@ try {
   await waitForOutput();
   assert(!new URL(page.url()).pathname.includes("guides"));
   // Each guide example must work as a file or with the same method wrapper
-  // as the Rust style guide test. Reload to cover direct links as well.
+  // as the Blood style guide test. Reload to cover direct links as well.
   for (const link of examples) {
     await page.goto(link);
     await page.reload();

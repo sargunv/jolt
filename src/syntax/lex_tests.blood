@@ -44,7 +44,17 @@ test "the repository and imported Java fixtures parse losslessly" {
 }
 
 test "random token sequences always advance and preserve the source" (seed: u64, mut random: std.Tape) {
-    let vocabulary = "class|interface|enum|record|@|(|)|{|}|[|]|<|>|>>|>>>|>=|>>=|>>>=|,|;|.|...|::|->|=|?|:|+|-|!|~|&&|||||&|||^|case|default|switch|if|else|for|while|do|try|catch|finally|new|this|super|return|yield|var|sealed|non|permits|module|requires|exports|import|package|static|final|public|void|int|x|T|1|\"s\"|'c'|/* c */|// c\n|\n|instanceof|when|throws|extends|implements|_".split("|")
+    let vocabulary: Vec<str> = [
+        "class", "interface", "enum", "record", "@", "(", ")", "{", "}", "[", "]",
+        "<", ">", ">>", ">>>", ">=", ">>=", ">>>=", ",", ";", ".", "...", "::",
+        "->", "=", "?", ":", "+", "-", "!", "~", "&&", "||", "&", "|", "^",
+        "case", "default", "switch", "if", "else", "for", "while", "do", "try",
+        "catch", "finally", "new", "this", "super", "return", "yield", "var",
+        "sealed", "non", "permits", "module", "requires", "exports", "import",
+        "package", "static", "final", "public", "void", "int", "x", "T", "1",
+        "\"s\"", "'c'", "/* c */", "// c\n", "\n", "instanceof", "when", "throws",
+        "extends", "implements", "_",
+    ]
     let lengths: [u64; 9] = [1, 2, 3, 5, 8, 13, 40, 200, 2000]
     let source = ""
     for _ in 0..lengths[seed % 9] {

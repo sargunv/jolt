@@ -1,0 +1,99 @@
+namespace jolt
+
+priv enum Expected {
+    Same
+    Text(str)
+    Missing
+}
+
+priv struct Reference {
+    priv name: str
+    priv source: str
+    priv expected: Expected
+    priv options: FormatOptions
+}
+
+priv enum Comparison {
+    Matched
+    Skipped
+    Missing
+    Diff(u64, str)
+}
+
+priv fn snapshot_output(text: str) -> Option<str> {
+    let marker = "formatted:\n"
+    let start = if text.starts_with(marker) { marker.len() } else {
+        let .Some(i) = (try text.find("\n$marker")).ok() else { return .None }
+        i + marker.len() + 1
+    }
+    let .Some(end) = (try text.find_from("\ndiagnostics:\n", start)).ok() else { return .None }
+    let content = text[start..end]
+    if content == "<empty>\n" { .Some("") } else { .Some(content.clone()) }
+}
+
+priv fn compare_output(c: Reference) -> Comparison {
+    if c.expected is .Missing { return .Missing }
+    let expected: view str = if c.expected is .Text(text) { text } else { c.source }
+    let tree = parse(c.source)
+    if !tree.diagnostics.is_empty() { return .Skipped }
+    let actual = render_tree(tree, c.options)
+    if actual == expected { return .Matched }
+    let offset = 0u64
+    let line = 1u64
+    while offset < actual.len() && offset < expected.len() && actual.byte(offset) == expected.byte(offset) {
+        if actual.byte(offset) == '\n' { line += 1 }
+        offset += 1
+    }
+    .Diff(line, move actual)
+}
+
+pub fn compare_files(root: str, expected: Option<str>, out: str, options: FormatOptions) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let cases: Vec<Reference> = []
+    for path in java_files(root, expected.is_none())? {
+        let name = path[root.len() + 1..].clone()
+        let source = std.sys.Fs.read_text(path)?
+        let output: Expected = if expected is .Some(dir) {
+            let file = std.path.join(dir, name)
+            if std.sys.Fs.exists(file)? { .Text(std.sys.Fs.read_text(file)?) } else { .Missing }
+        } else {
+            if path.ends_with(".snap") {
+                let .Some(formatted) = snapshot_output(source) else { continue }
+                source = move formatted
+            }
+            .Same
+        }
+        cases.push(Reference { name: move name, source: move source, expected: move output, options })
+    }
+    assert !cases.is_empty()
+    std.sys.Fs.make_dir_all(out)?
+    let results = std.tasks.par_map_dynamic(cases.view_of(), 1, compare_output)
+    let matched = 0u64
+    let skipped = 0u64
+    let missing = 0u64
+    let mismatched = 0u64
+    let summary = ""
+    for i in 0..cases.len() {
+        let name = cases[i].name
+        match results[i] {
+            .Matched => matched += 1
+            .Skipped => skipped += 1
+            .Missing => {
+                missing += 1
+                summary.push("$name: no expected output\n")
+            }
+            .Diff(line, actual) => {
+                mismatched += 1
+                let path = std.path.join(out, std.path.with_extension(name, "actual.java")?)
+                std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+                std.sys.write_text(path, actual)?
+                summary.push("$name: first difference at line $line\n")
+            }
+        }
+    }
+    let totals = "files ${cases.len()}, matched $matched, mismatched $mismatched, missing expected $missing, skipped (syntax errors) $skipped"
+    let report = std.path.join(out, "summary.txt")
+    std.sys.write_text(report, "$summary\n$totals\n")?
+    std.sys.Stdio.write_out("$totals\nsummary: $report\n")?
+    if missing + mismatched == 0 { 0 } else { 1 }
+}

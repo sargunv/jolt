@@ -3,14 +3,14 @@ members = ["dist:dist/jolt"]
 
 # Config for 'dist'
 [dist]
-# The preferred dist version to use in CI (Cargo.toml SemVer syntax)
+# The preferred dist version to use in CI
 cargo-dist-version = "0.32.0"
 # CI backends to support
 ci = "github"
 packages = ["jolt_cli"]
 # The installers to generate for each app
 installers = ["shell", "powershell"]
-# Target platforms to build apps for (Rust target-triple syntax)
+# Target platforms to build apps for
 targets = [
   "aarch64-apple-darwin",
   "aarch64-unknown-linux-musl",
@@ -27,7 +27,8 @@ cargo-auditable = false
 precise-builds = true
 # Which actions to run on pull requests
 pr-run-mode = "upload"
-github-build-setup = "../build-setup.yml"
+# The global job needs the Wasm toolchain as well as dist.
+allow-dirty = ["ci"]
 # Generate and dist a source tarball
 source-tarball = false
 # Path that installers should place binaries in
@@ -38,15 +39,24 @@ install-updater = false
 [dist.dependencies.apt]
 musl-tools = { targets = ["aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"] }
 
-# cargo-dist defaults this target to cargo-xwin, whose container can lag our MSRV.
+# Cross-compile Windows ARM64 using the Visual Studio SDK.
 # cargo-dist documents using a Windows runner for this target:
 # https://github.com/axodotdev/cargo-dist/blob/v0.32.0/CHANGELOG.md#support-cross-compiling-from-windows-to-windows
 [dist.github-custom-runners.aarch64-pc-windows-msvc]
 runner = "windows-2025"
 
-# cargo-dist 0.32 defaults this target to macos-14, which GitHub no longer runs.
+# Blood runs on Apple Silicon and can target both Mac architectures.
+[dist.github-custom-runners.x86_64-apple-darwin]
+runner = "macos-15"
+
 [dist.github-custom-runners.aarch64-apple-darwin]
 runner = "macos-15"
+
+[dist.github-custom-runners.aarch64-unknown-linux-musl]
+runner = "ubuntu-24.04-arm"
+
+[dist.github-custom-runners.x86_64-unknown-linux-musl]
+runner = "ubuntu-24.04"
 
 [[dist.extra-artifacts]]
 artifacts = ["plugin.wasm", "dprint-schema.json", "jolt-schema.json"]
@@ -55,8 +65,9 @@ build = [
   "-c",
   """\
 set -eu
-tools/wasm.sh plugin.wasm
-cargo run --release --package jolt_cli -- config schema --dprint > dprint-schema.json
-cargo run --release --package jolt_cli -- config schema > jolt-schema.json
+tools/wasm.sh release plugin.wasm
+blood build jolt_cli.main --dev -o target/schema-cli
+target/schema-cli config schema --dprint > dprint-schema.json
+target/schema-cli config schema > jolt-schema.json
 """,
 ]

@@ -59,8 +59,8 @@ jolt config init       # write a jolt.toml with the defaults
 
 ## Development
 
-Run `mise install` to get the pinned toolchain. `mise run test` runs the
-workspace tests, `mise run check` runs lint, formatting, rustdoc, and the Wasm
-build, and `mise run docs:dev` starts the local docs site and playground. See
-[Development setup](https://sargunv.github.io/jolt/maintainers/development) and
-[AGENTS.md](./AGENTS.md) for the full workflow and benchmark commands.
+Run `mise install` to get the pinned Blood toolchain. `mise run test` runs the
+workspace tests and exercises the Wasm plugin. `mise run check` checks types,
+lint, and formatting. `mise run docs:dev` starts the docs site and playground.
+See [Development setup](https://sargunv.github.io/jolt/maintainers/development)
+and [AGENTS.md](./AGENTS.md) for the full workflow and benchmark commands.

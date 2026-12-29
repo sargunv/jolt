@@ -1,0 +1,33 @@
+namespace jolt_cli.jref
+
+/// Compare formatted Java with expected output, or check a tree for stability.
+@derive(cli.Command)
+@cli.Command(name: "jref")
+priv struct Args {
+    @cli.Command(positional: true)
+    priv directory: Option<str>
+    priv input: Option<str>
+    priv expected: Option<str>
+    priv line_width: Option<u64>
+    priv out: Option<str>
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, NotFound } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = cli.parse<Args>(std.os.args()) catch { u => return cli.report(move u) }
+        let root = match (args.directory, args.input, args.expected) {
+            (.Some(dir), .None, .None) => dir
+            (.None, .Some(dir), .Some(_)) => dir
+            _ => {
+                std.sys.Stdio.eprintln("give a directory, or both --input and --expected")
+                return 2
+            }
+        }
+        let config = jolt.FormatConfig {}
+        if args.line_width is .Some(n) && !config.set_width(.LineWidth, n) {
+            std.sys.Stdio.eprintln("--line-width must be between 1 and 65535")
+            return 2
+        }
+        jolt.compare_files(root, args.expected, args.out ?? "target/jref", config.resolve())?
+    }
+}

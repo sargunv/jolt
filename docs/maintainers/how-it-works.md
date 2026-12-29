@@ -1,25 +1,17 @@
 # How Jolt works
 
-This page walks through how Jolt turns Java source into formatted output. For
-exact signatures and per-item contracts, build rustdoc with
-`cargo doc --workspace --no-deps --document-private-items`.
+## Packages
 
-## Crates
+The native CLI (`jolt_cli`) and dprint WebAssembly plugin (`jolt_plugin`) use
+the same Blood package for parsing, configuration, and formatting.
 
-The native CLI (`jolt_cli`) and the dprint WebAssembly plugin
-(`jolt_fmt_dprint`) share the same configuration crate (`jolt_config`) and the
-same formatter (`jolt_formatter`):
+<Diagram name="packages" />
 
-<Diagram name="crates" />
-
-`jolt_syntax` provides the lossless arena tree, cursors, diagnostics, and parser
-primitives. `jolt_java_syntax` layers the Java lexer, grammar rules, error
-recovery, and schema-generated typed AST wrappers on top of it. `jolt_formatter`
-owns comment placement, `@formatter:off` handling, the document IR, the Java
-formatting rules, doc-comment reflow, and the printer.
-
-Syntax crates own tree shape and error recovery; the formatter never re-parses
-or walks raw token streams to infer grammar rules.
+The `jolt` package lives under `src/`. The syntax layer owns the tree shape,
+slot names, token ownership, and error recovery. Formatting rules use the tree's
+named fields and ordered lists. The front ends supply resolved options and a
+callback that receives each chunk of output. To inspect signatures, run
+`mise exec -- blood map --sig src/format/formatter.blood`.
 
 ## Pipeline
 
@@ -29,22 +21,28 @@ Formatting a file runs in five linear or explicitly bounded stages:
 
 ### 1. Lexing and lossless parsing
 
-The lexer scans borrowed slices of the input without cloning text, attaching
-whitespace and comments to every token as leading and trailing trivia.
+The lexer records token and trivia ranges. The parser reads Java Unicode escapes
+in their translated form. A map of replacements lets it return the ranges in the
+original source, so formatting can borrow the exact spelling. Input without
+escapes needs just the source buffer.
 
-The parser records completed nodes in postorder and packs them into one flat
-arena (`SyntaxTree`) where each node kind has a fixed slot layout generated from
-the Java schema. `SyntaxNode` and `SyntaxToken` are `Copy` handles carrying a
-tree pointer, source reference, and `u32` ID. Moving to a parent, sibling, or
-neighboring token is `O(1)`, and cursor equality compares IDs rather than text.
+The parser records completed nodes in postorder. The builder reduces these
+records into a flat `Tree` of nodes, slots, tokens, and trivia. A slot holds a
+node or token ID or marks a gap. The schema in `src/syntax/schema.blood` names
+the fields of each fixed shape and defines the items and separators a list
+accepts. Parent and child indices let rules navigate the tree without allocating
+a wrapper per node.
 
-Error recovery stays bounded and lossless. Speculative nesting is capped at
-`MAX_DEPTH` using a precomputed table of matching brackets so pathological input
-cannot overflow the stack or go quadratic. Any node whose children do not fit
-its schema is marked `MALFORMED` and keeps its raw children, while
-`HAS_RECOVERY` propagates up to its ancestors. Nothing is dropped or invented,
-so `--format-with-errors` can format every clean subtree normally and print
-malformed subtrees verbatim.
+A table built once per file gives the end of each bracketed group, annotation
+run, modifier run, header, and statement. Speculative scans consult this table.
+Recursive grammar rules stop at `MAX_DEPTH`. A stalled loop consumes a token
+into a bogus node so parsing can continue.
+
+A node whose children do not fit its schema keeps its original children and gets
+a `malformed` flag. The builder wraps unexpected list items in bogus nodes. A
+separate `recovery` flag propagates missing or malformed syntax to ancestors.
+With `--format-with-errors`, Jolt can print malformed subtrees verbatim and
+format the surrounding structure using the available children.
 
 ### 2. Comment placement and ignore ranges
 
@@ -55,7 +53,7 @@ or dangling (inside an empty body or list).
 
 Generic rules handle most cases, such as keeping comments inside delimiters and
 moving `,` or `;` before end-of-line comments. Five Java-specific hooks in
-`java::place_comment` (H1 through H5) handle the exceptions:
+`src/format/java.blood` (H1 through H5) handle the exceptions:
 
 - H1 moves a non-inline comment between a header and its body `{` (or promoted
   body) to the first line inside the body, except a `/**` comment before a type
@@ -77,23 +75,23 @@ between sibling items of a body or compilation unit.
 
 ### 3. Building the layout document
 
-Every rule emits syntax nodes through `Formatter::node` and source tokens
-through `Formatter::token`. Those chokepoints automatically attach each item's
-leading, dangling, and trailing comments and track emissions. Debug builds
-assert that every comment in the tree is emitted once.
+Every rule emits syntax nodes through `Formatter.node` and source tokens through
+`Formatter.token`. Those chokepoints automatically attach each item's leading,
+dangling, and trailing comments and track emissions. Debug builds assert that
+every comment in the tree is emitted once.
 
-Rules append compact 12-byte commands into a flat `Doc` arena with precomputed
-flat widths and forced-break flags: borrowed text slices, groups, indentation,
-soft and hard lines, `if_break`, line suffixes for end-of-line comments, `hang`,
+Rules append layout commands into a flat `Doc` arena with precomputed flat
+widths and forced-break flags: borrowed text slices, groups, indentation, soft
+and hard lines, `if_break`, line suffixes for end-of-line comments, `hang`,
 `hug`, and dual-form `DocComment` nodes.
 
 Two design constraints keep document building safe and predictable:
 
 Left-deep binary chains, `else if` chains, and postfix receiver chains
 (`a.b().c()...`) have unbounded depth in Java, so their rules walk the spine in
-an explicit loop instead of recursing through `Formatter::node`. That lets a
-20,000-element chain format inside a 256 KiB thread stack or a 1 MiB WebAssembly
-stack.
+an explicit loop instead of recursing through `Formatter.node`. That lets a
+20,000-element chain format with bounded stack use in both native and
+WebAssembly builds.
 
 Semantic-preserving rewrites apply only to recovery-free nodes and are limited
 to a closed list of ten normalizations (N1 through N10):
@@ -115,28 +113,27 @@ to a closed list of ten normalizations (N1 through N10):
 ### 4. Reflowing doc comments
 
 The `markup` module reads Javadoc (`/** ... */`) with a port of javac's own
-doc-comment reader and reads Markdown (`///`) doc comments with `pulldown-cmark`
-plus javac's block-tag and first-sentence rules.
+doc-comment reader and reads Markdown (`///`) doc comments with Blood’s `md`
+package plus javac's block-tag and first-sentence rules.
 
-Rather than serializing a parsed HTML or Markdown AST back to text, Jolt slices
-the original comment into fillable words and verbatim spans (`<pre>`, `<table>`,
-`{@code ...}`, fenced code blocks, aligned ASCII diagrams, and so on) and only
-reflows collapsible whitespace between fillable words. Anything whose javadoc
-reading depends on raw whitespace stays as written.
+Jolt slices the original comment into fillable words and verbatim spans
+(`<pre>`, `<table>`, `{@code ...}`, fenced code blocks, aligned ASCII diagrams,
+and so on) and only reflows collapsible whitespace between fillable words.
+Anything whose javadoc reading depends on raw whitespace stays as written.
 
 Whether a doc comment can be reflowed also depends on its final position: a
 comment sharing a line with code must stay as written. Instead of guessing
 before printing, the formatter stores both the reflowed and as-written forms in
-a `DocComment` command, and the printer looks ahead up to `LOOKAHEAD` commands
-when it reaches the comment to see whether it starts its output line and ends
-with a line break. Because the choice depends only on printed lines, running
-Jolt twice always picks the same form.
+a `DocComment` command, and the printer looks ahead up to 256 commands when it
+reaches the comment to see whether it starts its output line and ends with a
+line break. Because the choice depends only on printed lines, running Jolt twice
+always picks the same form.
 
 ### 5. Bounded printing
 
-The printer walks the `Doc` arena and writes borrowed slices to a `Sink`. In
-write mode the sink fills an output buffer; in `--check` mode it compares chunks
-against the original bytes and stops at the first mismatch.
+The printer walks the `Doc` arena and passes borrowed slices to a callback. In
+write mode the callback fills an output buffer. In `--check` mode it compares
+chunks against the original bytes and stops at the first mismatch.
 
 Every group fit check stops at the end of the line or after `FIT_BUDGET`
 commands, so layout cost stays linear. Besides ordinary flat-or-broken groups,
@@ -158,8 +155,8 @@ own line.
 ## Performance notes
 
 Jolt stays fast by keeping text borrowed from the input buffer, packing the
-syntax tree and `Doc` commands into flat arenas, skipping comment-table lookups
-whenever a token's comment bit is clear, halting `--check` on the first
-differing byte, and capping CLI worker threads to the number of input files.
-Release builds add profile-guided optimization for the native binary
-(`tools/pgo.py`) and `wasm-opt` for the WebAssembly plugin (`tools/wasm.sh`).
+syntax tree and `Doc` commands into flat arenas, checking for attached comments
+before looking up their positions, halting `--check` on the first differing
+byte, and limiting parallel work to the number of files. Release builds add
+profile-guided optimization for the native binary (`tools/pgo.py`) and
+`wasm-opt` for the WebAssembly plugin (`tools/wasm.sh`).

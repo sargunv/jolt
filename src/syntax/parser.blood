@@ -29,11 +29,15 @@ pub struct Parser {
     priv generic_depth: u64 = 0
 }
 
-priv fn parse_tokens(source: str) -> (Lexed, Vec<Reduction>) {
+priv fn parser(source: str) -> Parser from { source } {
     let input = lex(source)
     let table = lookahead_table(source, input.tokens)
     let reductions = Vec.with_capacity<Reduction>(input.tokens.len())
-    let p = Parser { source, input: move input, table: move table, reductions: move reductions }
+    Parser { source, input: move input, table: move table, reductions: move reductions }
+}
+
+priv fn parse_tokens(source: str) -> (Lexed, Vec<Reduction>) {
+    let p = parser(source)
     p.parse_compilation_unit()
     assert p.pos == p.input.tokens.len()
     assert p.generic_depth == 0

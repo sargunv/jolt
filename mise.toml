@@ -4,13 +4,7 @@ pin = true
 minimum_release_age = "3d"
 lockfile = true
 # Overrides any global setting so `mise install` keeps every platform we ship from.
-lockfile_platforms = [
-  "linux-x64",
-  "linux-arm64",
-  "macos-x64",
-  "macos-arm64",
-  "windows-x64",
-]
+lockfile_platforms = ["linux-x64", "linux-arm64", "macos-arm64", "windows-x64"]
 
 [env]
 BLOOD_CC = { value = "{{config_root}}/tools/clang", os = ["linux"] }
@@ -25,22 +19,19 @@ clang = "23.1.7"
 "aqua:jdx/hk" = "2.11.1"
 "core:java" = "zulu-25.34.17.0"
 "core:python" = "3.14.5"
-"core:rust" = { version = "1.96.0", profile = "minimal", components = "rustfmt,clippy,llvm-tools", targets = "wasm32-unknown-unknown" }
 "aqua:google/google-java-format" = "1.35.0"
 "aqua:pnpm/pnpm" = "11.9.0"
 "aqua:sharkdp/hyperfine" = "2.0.0"
 "core:node" = "24.18.0"
-"cargo:cargo-machete" = "0.9.2"
-"cargo:cargo-nextest" = "0.9.138"
-"cargo:cargo-dist" = "0.32.0"
+"aqua:axodotdev/cargo-dist" = "0.32.0"
 
 [deps.pnpm]
 auto = true
 
-[deps.cargo]
+[deps.blood]
 auto = true
-sources = ["Cargo.lock", "**/Cargo.toml"]
-run = "cargo fetch --locked"
+sources = ["workspace.blood", "*/package.blood", "package.lock"]
+run = "blood pkg fetch"
 
 [deps.imports]
 auto = true
@@ -58,23 +49,31 @@ run = "hk fix --all"
 
 [tasks.test]
 description = "Run all tests"
-usage = 'flag "--update" help="Update insta snapshots"'
-run = 'INSTA_UPDATE="$([ "${usage_update:-false}" = "true" ] && printf always || printf no)" cargo nextest run --workspace'
+depends = ["build:dprint-plugin"]
+usage = 'flag "--update" help="Regenerate snapshots for the fixtures and CLI"'
+run = '''
+set -eu
+if [ "${usage_update:-false}" = true ]; then export JOLT_UPDATE_SNAPSHOTS=1; fi
+blood test
+# Explicit seed ranges select property tests only. The default run covers 0..7.
+blood test --seeds 8:568
+node scripts/test-plugin.mjs
+'''
 
 [tasks.hunt]
 description = "Sweep the fixtures and imported Java corpora for formatter bugs (idempotence, conservation, reparse validity), with comment probes and token deletions"
 raw_args = true
-run = "cargo run --release -p jolt_formatter --example jhunt --"
+run = "blood run --release jolt_cli.hunt.main --"
 
 [tasks.jref]
 description = "Compare formatter output with the reference outputs"
 raw_args = true
-run = "cargo run --release -p jolt_formatter --example jref --"
+run = "blood run --release jolt_cli.jref.main --"
 
 [tasks.jolt]
 description = "Run the jolt CLI from local source"
 raw_args = true
-run = "cargo run -p jolt_cli --"
+run = "blood run --dev jolt_cli.main --"
 
 [tasks."dprint-with-jolt"]
 description = "Run dprint with the local debug plugin"
@@ -90,7 +89,7 @@ description = "Build the CLI; release mode is profile-guided (tools/pgo.py)"
 usage = 'flag "--mode <mode>" default="debug" { choices "debug" "release" }'
 run = '''
 case "${usage_mode?}" in
-  debug) cargo build --package jolt_cli ;;
+  debug) mkdir -p target/debug; blood build jolt_cli.main --dev -o target/debug/jolt ;;
   release) python tools/pgo.py ;;
 esac
 '''
@@ -102,10 +101,8 @@ run = 'tools/wasm.sh "${usage_mode?}"'
 
 [tasks."bench:engine"]
 description = "Measure in-memory formatting latency and heap traffic on Spring"
-run = """
-cargo run --release --example jbench
-cargo run --release --example jbench --features count-allocations
-"""
+raw_args = true
+run = "blood run --release jolt_cli.benchmark.main --"
 
 [tasks.bench]
 description = "Time formatting the Spring corpus (with --compare, against other formatters, writing docs/bench.json)"
@@ -136,13 +133,10 @@ run = "pnpm docs:preview"
 [tasks."release:build"]
 description = "Build the release archives for this host with cargo-dist"
 run = '''
-host=$(rustc -vV | sed -n 's/^host: //p')
-case "$host" in
-  aarch64-unknown-linux-gnu) target=aarch64-unknown-linux-musl ;;
-  x86_64-unknown-linux-gnu) target=x86_64-unknown-linux-musl ;;
-  aarch64-apple-darwin|x86_64-apple-darwin|aarch64-pc-windows-msvc|x86_64-pc-windows-msvc) target=$host ;;
-  *) echo "unsupported release host: $host" >&2; exit 1 ;;
-esac
+target=$(python -c 'import platform
+arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(platform.machine().lower(), platform.machine().lower())
+suffix = {"Linux": "unknown-linux-musl", "Darwin": "apple-darwin", "Windows": "pc-windows-msvc"}
+print(arch + "-" + suffix[platform.system()])')
 dist build --target "$target"
 '''
 
@@ -161,8 +155,7 @@ version="0.$today.$n"
 tag="$version"
 
 echo "About to cut $tag"
-echo "  - bump native, plugin, and dist package manifests to $version"
-echo "  - sync Cargo.lock"
+echo "  - set Jolt and dist versions to $version"
 echo "  - git commit -m \"chore: release jolt $version\""
 echo "  - git tag -m \"jolt $version\" $tag"
 echo "  - git push --atomic origin HEAD $tag"
@@ -173,12 +166,10 @@ case "$reply" in
   *) echo "Aborted"; exit 1 ;;
 esac
 
-for toml in crates/jolt_cli/Cargo.toml crates/jolt_fmt_dprint/Cargo.toml dist/jolt/dist.toml; do
-  awk -v v="$version" '/^version = / && !done { print "version = \"" v "\""; done=1; next } { print }' "$toml" > "$toml.tmp" && mv "$toml.tmp" "$toml"
-done
-cargo metadata --format-version=1 >/dev/null
-
-git add crates/jolt_cli/Cargo.toml crates/jolt_fmt_dprint/Cargo.toml dist/jolt/dist.toml Cargo.lock
+printf 'namespace jolt\n\npub const VERSION: str = "%s"\n' "$version" > src/version.blood
+toml=dist/jolt/dist.toml
+awk -v v="$version" '/^version = / { print "version = \"" v "\""; next } { print }' "$toml" > "$toml.tmp" && mv "$toml.tmp" "$toml"
+git add src/version.blood "$toml"
 git commit -m "chore: release jolt $version"
 git tag -m "jolt $version" "$tag"
 git push --atomic origin HEAD "$tag"
