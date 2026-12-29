@@ -121,6 +121,7 @@ priv fn add_bridges(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
                 parameter_key: method.parameter_key
                 descriptor: method.descriptor
                 params: method.params.clone()
+                exceptions: method.exceptions.clone()
                 result: method.result
             })
         }

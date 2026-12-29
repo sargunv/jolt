@@ -400,7 +400,8 @@ priv fn Parser.expr(p: Parser, mut ctx: Context, item: jolt.Element, negated: bo
             let name = p.identifier(t.child(form, .Name), mut ctx.symbols.names)
             let at = if receiver == .Empty { pos } else { p.position(t.child(form, .Dot)) }
             let args = p.args(mut ctx, form)
-            return add_expr(mut ctx.trees, Expr { pos: at, kind: .Call(target, name, args) })
+            let open = p.position(t.child(t.child(form, .Arguments), .OpenParen))
+            return add_expr(mut ctx.trees, Expr { pos: at, kind: .Call(target, name, args, open.offset) })
         }
         _ => {
             p.unsupported(mut ctx.log, item)
@@ -525,7 +526,14 @@ priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> Method
     let body = t.child(item, .Body)
     if constructor { method.body = .Some(p.constructor_body(mut ctx, body, method.pos)) }
     else if t.kind(body) == .Block { method.body = .Some(p.block(mut ctx, body)) }
-    if t.child(item, .Throws) != .Empty || t.child(item, .TypeParameters) != .Empty { p.unsupported(mut ctx.log, item) }
+    let (a, b) = t.bounds(t.child(t.child(item, .Throws), .Exceptions))
+    for i in a..b {
+        let exception = t.slots[i].child
+        if exception is .Node(_) {
+            method.exceptions.push(Thrown { pos: p.position(exception), ty: p.ty(mut ctx, exception) })
+        }
+    }
+    if t.child(item, .TypeParameters) != .Empty { p.unsupported(mut ctx.log, item) }
     method
 }
 

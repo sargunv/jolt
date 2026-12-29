@@ -36,6 +36,7 @@ priv struct Local {
 }
 
 priv struct Env {
+    priv thrown: Vec<Thrown> = []
     priv breakable: bool = false
     priv continuable: bool = false
     priv has_break: bool = false
@@ -299,11 +300,12 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let name = symbols.names.intern("<init>")
             let params = attr_arguments(mut symbols, mut path, mut trees, mut log, mut env, args)?
             if find_method(mut symbols, mut path, mut trees, mut log, env.owner, owner, name, args, expr.pos, params)? is .Some(method) {
+                record_throws(mut env, symbols, method.id, expr.pos)
                 expr.kind = .Construct(Member { owner, name, descriptor: method.descriptor, flags: method.flags }, args)
                 expr.ty = if target is .New(_) { Type { base: .Class(owner) } } else { VOID }
             }
         }
-        .Call(target, name, args) => {
+        .Call(target, name, args, open) => {
             let owner = env.owner
             let static_only = env.is_static
             if target is .Some(receiver) {
@@ -331,6 +333,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 if static_only && method.flags & STATIC == 0 {
                     log.error(expr.pos, "non-static.cant.be.ref", "non-static method referenced from a static context")
                 }
+                record_throws(mut env, symbols, method.id, Position { file: expr.pos.file, offset: open })
                 expr.kind = .Invoke(target, Member { owner: method.owner, name, descriptor: method.descriptor, flags: method.flags, interface: method.interface }, args)
                 expr.ty = method.result
             }
@@ -388,6 +391,8 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         let .Some(body) = method.body else { continue }
         env.slot = slot
         let returns = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body)?
+        let .Some(class_index) = symbols.classes.index_of_opt(decl.binary) else { return }
+        check_thrown(mut symbols, mut path, mut log, class_index, i, env.thrown, method.pos == decl.pos)?
         if !returns && env.result != VOID { log.error(body.end, "missing.ret.stmt", "missing return statement") }
     }
     check_constructors(mut log, symbols, trees, decl)
@@ -463,6 +468,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
             .Switch(index) => abrupt = attr_switch(mut symbols, mut path, mut trees, mut log, mut env, index, false)?
             .Throw(id) => {
                 let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id)?
+                if ty != ERROR && ty.base != .Null { env.thrown.push(Thrown { pos: stmt.pos, ty }) }
                 let throwable = Type { base: .Class(symbols.names.intern("java/lang/Throwable")) }
                 if ty != ERROR && !convertible(mut symbols, mut path, ty, throwable)? {
                     assign(mut trees, mut log, mut symbols, mut path, id, throwable)?

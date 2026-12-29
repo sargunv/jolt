@@ -121,6 +121,17 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
                     let name = if ctor { text.replace("<init>", symbols.names.text(decl.binary).to_owned().replace("/", ".")) } else { move text }
                     duplicate_member(mut log, symbols.names, decl, method.pos, if ctor { "constructor" } else { "method" }, name)
                 }
+                for exception in method.exceptions {
+                    let ty = resolve_type(mut symbols, mut path, mut log, decl.package, exception.ty, exception.pos)?
+                    if ty.base is .Class(name) {
+                        if !subclass_of(mut symbols, mut path, ty, "java/lang/Throwable")? {
+                            let text = type_text(symbols.names, ty)
+                            log.error(exception.pos, "prob.found.req", "$text cannot be converted to java.lang.Throwable",
+                                "(compiler.misc.inconvertible.types: $text, java.lang.Throwable)")
+                        }
+                        symbol.exceptions.push(name)
+                    }
+                }
                 methods.push(move symbol)
             }
             .Initializer(_, _) => {}

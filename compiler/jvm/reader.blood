@@ -112,8 +112,16 @@ priv fn read_binary(mut names: Names, expected: Name, bytes: [u8]) -> ClassSymbo
             remaining -= id.len() + text.len()
             let member = names.intern(id)
             if method {
-                symbol.methods.push(binary_method(mut names, access, member, text)?)
-                skip_attributes(mut input)?
+                let entry = binary_method(mut names, access, member, text)?
+                for _ in 0..input.u2()?.to_u64() {
+                    let (attr, data) = input.attribute()?
+                    if file.text(attr)? != "Exceptions" { continue }
+                    for _ in 0..data.u2()?.to_u64() {
+                        entry.exceptions.push(binary_name(mut names, file, data.u2()?)?)
+                    }
+                    data.end()?
+                }
+                symbol.methods.push(move entry)
             } else {
                 let field = binary_field(mut names, access, member, text)?
                 for _ in 0..input.u2()?.to_u64() {

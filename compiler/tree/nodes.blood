@@ -70,7 +70,14 @@ priv struct VarDecl {
     priv init: Option<ExprId>
 }
 
+@derive(Copy)
+priv struct Thrown {
+    priv pos: Position
+    priv ty: Type
+}
+
 priv struct MethodDecl {
+    priv exceptions: Vec<Thrown> = []
     priv pos: Position
     priv result_offset: u32 = 0
     priv flags: u16
@@ -161,7 +168,7 @@ priv enum ExprKind {
     Construct(Member, Arguments)
     Ident(Name)
     Select(ExprId, Name)
-    Call(Option<ExprId>, Name, Arguments)
+    Call(Option<ExprId>, Name, Arguments, u32)
     Package(Name)
     Type(Name)
     Local(u16)

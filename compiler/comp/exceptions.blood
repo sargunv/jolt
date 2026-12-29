@@ -1,0 +1,63 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Flow.java
+
+namespace jolt_compiler
+
+priv fn subclass_of(mut symbols: Symbols, mut path: classpath.ClassPath, ty: Type, binary: str) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let name = symbols.names.intern(binary)
+    convertible(mut symbols, mut path, ty, Type { base: .Class(name) })?
+}
+
+priv fn unchecked(mut symbols: Symbols, mut path: classpath.ClassPath, ty: Type) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    subclass_of(mut symbols, mut path, ty, "java/lang/RuntimeException")? ||
+        subclass_of(mut symbols, mut path, ty, "java/lang/Error")?
+}
+
+// Record each invocation separately, in evaluation order. The same exception
+// raised twice can require two diagnostics at different source positions.
+priv fn record_throws(mut env: Env, symbols: Symbols, id: MethodId, pos: Position) {
+    for name in method_at(symbols.classes.values_view(), id).exceptions {
+        env.thrown.push(Thrown { pos, ty: Type { base: .Class(name) } })
+    }
+}
+
+priv fn check_thrown(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics,
+    owner: u64, method: u64, thrown: [Thrown], implicit: bool) needs { std.sys.Fs } fails { classpath.Error } {
+    for site in thrown {
+        if unchecked(mut symbols, mut path, site.ty)? { continue }
+        let handled = false
+        for i in 0..symbols.classes.values_view()[owner].methods[method].exceptions.len() {
+            let name = symbols.classes.values_view()[owner].methods[method].exceptions[i]
+            if convertible(mut symbols, mut path, site.ty, Type { base: .Class(name) })? { handled = true; break }
+        }
+        if handled { continue }
+        let text = type_text(symbols.names, site.ty)
+        let key = if implicit { "unreported.exception.default.constructor" } else { "unreported.exception.need.to.catch.or.throw" }
+        log.error(site.pos, key, "unreported exception $text must be caught or declared to be thrown", move text)
+    }
+}

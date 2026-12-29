@@ -38,6 +38,7 @@ priv struct FieldSymbol {
 }
 
 priv struct MethodSymbol {
+    priv exceptions: Vec<Name> = []
     priv parameter_key: Name
     priv flags: u16
     priv name: Name

@@ -261,7 +261,7 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
                 code.instructions.push_byte(0)
             }
         }
-        .Error | .Cast(_, _) | .Package(_) | .This | .Constructor(_, _) | .Ident(_) | .Select(_, _) | .Call(_, _, _) | .Type(_) => fail .Code
+        .Error | .Cast(_, _) | .Package(_) | .This | .Constructor(_, _) | .Ident(_) | .Select(_, _) | .Call(_, _, _, _) | .Type(_) => fail .Code
     }
 }
 
@@ -504,7 +504,7 @@ priv fn generate(mut names: Names, trees: Trees, decl: ClassDecl, class: ClassSy
     }
     for i in 0..class.methods.len() {
         let method = class.methods[i]
-        let item = MethodInfo { name: method.name, flags: method.flags, descriptor: method.descriptor }
+        let item = MethodInfo { exceptions: method.exceptions.clone(), name: method.name, flags: method.flags, descriptor: method.descriptor }
         if method.flags & BRIDGE != 0 {
             for _ in method.params { item.parameter_flags.push(SYNTHETIC) }
         }

@@ -47,6 +47,7 @@ priv fn find_field(mut symbols: Symbols, mut path: classpath.ClassPath, owner: N
 
 @derive(Copy)
 priv struct Selected {
+    priv id: MethodId
     priv owner: Name
     priv interface: bool
     priv descriptor: Name
@@ -186,7 +187,7 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         convert(mut trees, arg, method.params[i], true)
     }
     let .Some(site) = symbols.classes.get_view(chosen.site) else { return .None }
-    .Some(Selected { owner: chosen.site, descriptor: method.descriptor, flags: method.flags, result: method.result, interface: site.flags & INTERFACE != 0 })
+    .Some(Selected { id: chosen, owner: chosen.site, descriptor: method.descriptor, flags: method.flags, result: method.result, interface: site.flags & INTERFACE != 0 })
 }
 
 priv fn type_list(names: Names, types: [Type]) -> str {
