@@ -16,17 +16,16 @@ priv fn transparent(tree: Tree, node: Node) -> bool {
         .IfStatement | .WhileStatement | .DoStatement | .BasicForStatement | .EnhancedForStatement
 }
 
-priv fn Shapes.intern(mut s: Shapes, key: Vec<u64>) -> u64 {
-    if s.shapes.index_of_slice_opt(key.view_of()) is .Some(id) { return id + 1 }
-    s.shapes.ensure(key.clone(), true) + 1
+priv fn Shapes.intern(mut s: Shapes, key: [u64]) -> u64 {
+    if s.shapes.index_of_slice_opt(key) is .Some(id) { return id + 1 }
+    s.shapes.ensure([value for value in key], true) + 1
 }
 
 priv fn Shapes.token(mut s: Shapes, t: Tree, id: u32) -> u64 {
     let token = t.token(id)
     if punctuation(token.kind) { return 0 }
     let text = s.texts.ensure_str(token.span.text(t.source), true)
-    let key: Vec<u64> = [token.kind.tag(), text]
-    s.intern(key)
+    s.intern([token.kind.tag(), text])
 }
 
 priv fn Shapes.root(mut s: Shapes, t: Tree) -> u64 {

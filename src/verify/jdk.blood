@@ -118,12 +118,12 @@ priv struct Origin {
 /// Intern full comments once. A comparison key is the two ordered
 /// multisets of comment IDs separated by a sentinel. Keep one reproducer
 /// for each pair, even when many edits leave the same comments.
-pub struct DocChecks {
+priv struct DocChecks {
     priv texts: Map<str, bool> = Map.new()
     priv pending: Map<Vec<u64>, Origin> = Map.new()
 }
 
-pub fn DocChecks.record(mut c: DocChecks, file: u64, label: str, v: Verification) {
+priv fn record_docs(mut c: DocChecks, file: u64, label: str, v: Verification) {
     if v.before_docs.is_empty() && v.after_docs.is_empty() { return }
     let ids = Vec.with_capacity<u64>(v.before_docs.len() + v.after_docs.len() + 1)
     for text in v.before_docs { ids.push(c.texts.ensure_str(text, true)) }
@@ -132,7 +132,7 @@ pub fn DocChecks.record(mut c: DocChecks, file: u64, label: str, v: Verification
     if !c.pending.contains(ids) { c.pending.insert(move ids, Origin { file, label: label.clone() }) }
 }
 
-pub fn DocChecks.merge(mut c: DocChecks, other: DocChecks) {
+priv fn merge_docs(mut c: DocChecks, other: DocChecks) {
     if other.pending.is_empty() { return }
     let remap = Vec.with_capacity<u64>(other.texts.len())
     for text in other.texts.keys_view() { remap.push(c.texts.ensure_str(text, true)) }
@@ -180,7 +180,7 @@ priv fn compare_readings(texts: [str], dumps: [str], ids: [u64]) -> Option<Failu
     .Some(Failure { check, detail: move detail })
 }
 
-pub fn DocChecks.resolve(c: DocChecks, record: (u64, str, Failure) -> ())
+priv fn resolve_docs(c: DocChecks, record: (u64, str, Failure) -> ())
     needs { std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
     let dumps = dump_all(c.texts.keys_view())?
     for i in 0..c.pending.len() {
