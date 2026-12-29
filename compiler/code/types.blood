@@ -113,13 +113,23 @@ priv fn read_type(mut names: Names, text: str, mut at: u64, allow_void: bool) ->
 }
 
 priv fn type_text(symbols: Symbols, ty: Type) -> str {
+    let captures: Map<u32, u64> = Map.new()
+    display_type(symbols, ty, mut captures)
+}
+
+priv fn display_type(symbols: Symbols, ty: Type, mut captures: Map<u32, u64>) -> str {
     let text = if ty.form == 0 { erased_text(symbols, ty.base) } else {
         match generic(symbols.types, ty) {
+            .Capture(id, wildcard, _) => {
+                let number = captures.lookup(id) ?? (captures.len() + 1)
+                captures.insert(id, number)
+                "compiler.misc.type.captureof: $number, ${display_type(symbols, wildcard, mut captures)}"
+            }
             .Variable(index) => symbols.names.text(symbols.types.variables[index.to_u64()].name).to_owned()
-            .Applied(args) => "${erased_text(symbols, ty.base)}<${type_list(symbols, args)}>"
+            .Applied(args) => "${erased_text(symbols, ty.base)}<${display_types(symbols, args, mut captures)}>"
             .Wildcard(.Any, _) => "?"
-            .Wildcard(.Super, bound) => "? super ${type_text(symbols, bound)}"
-            .Wildcard(.Extends, bound) => "? extends ${type_text(symbols, bound)}"
+            .Wildcard(.Super, bound) => "? super ${display_type(symbols, bound, mut captures)}"
+            .Wildcard(.Extends, bound) => "? extends ${display_type(symbols, bound, mut captures)}"
         }
     }
     for _ in 0..ty.rank { text.push("[]") }

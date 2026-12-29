@@ -100,6 +100,11 @@ priv fn warn_strictfp(mut log: Diagnostics, pos: Position, flags: u16) {
 }
 
 priv fn method_text(symbols: Symbols, method: MethodSymbol) -> str {
+    let captures: Map<u32, u64> = Map.new()
+    display_method(symbols, method, method.params, mut captures)
+}
+
+priv fn display_method(symbols: Symbols, method: MethodSymbol, arguments: [Type], mut captures: Map<u32, u64>) -> str {
     let signature = ""
     let params = method.type_params
     if params.start != params.end {
@@ -111,13 +116,13 @@ priv fn method_text(symbols: Symbols, method: MethodSymbol) -> str {
         signature.push(">")
     }
     signature.push("${symbols.names.text(method.name)}(")
-    for i in 0..method.params.len() {
+    for i in 0..arguments.len() {
         if i != 0 { signature.push(",") }
-        let ty = method.params[i]
-        if method.flags & VARARGS != 0 && i + 1 == method.params.len() && ty.rank != 0 {
-            signature.push(type_text(symbols, component_type(ty)))
+        let ty = arguments[i]
+        if method.flags & VARARGS != 0 && i + 1 == arguments.len() && ty.rank != 0 {
+            signature.push(display_type(symbols, component_type(ty), mut captures))
             signature.push("...")
-        } else { signature.push(type_text(symbols, ty)) }
+        } else { signature.push(display_type(symbols, ty, mut captures)) }
     }
     signature.push(")")
     signature

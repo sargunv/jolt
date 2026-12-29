@@ -173,6 +173,12 @@ priv fn assign(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbols, mut
 priv fn convertible(mut symbols: Symbols, mut path: classpath.ClassPath, source: Type, target: Type) -> bool
     needs { std.sys.Fs } fails { classpath.Error } {
     if widens(source, target) { return true }
+    if target.form != 0 && generic(symbols.types, target) is .Capture(_, wildcard, _) {
+        let .Wildcard(.Super, bound) = generic(symbols.types, wildcard) else { return false }
+        if target.rank > 255 - bound.rank { return false }
+        let lower = Type { base: bound.base, form: bound.form, rank: target.rank + bound.rank }
+        return convertible(mut symbols, mut path, source, lower)?
+    }
     if source.rank < target.rank { return false }
     let .Class(to) = target.base else { return false }
     if source.rank > target.rank {
@@ -180,6 +186,10 @@ priv fn convertible(mut symbols: Symbols, mut path: classpath.ClassPath, source:
     }
     let .Class(start) = source.base else { return false }
     if symbols.names.text(to) == "java/lang/Object" { return true }
+    if target.form != 0 && generic(symbols.types, target) is .Applied(_) {
+        let site = as_super(mut symbols, mut path, source, to)?
+        return site != ERROR && compatible_arguments(mut symbols, mut path, site, target)?
+    }
     let seen: Set<Name> = Set.new()
     let pending: Vec<Name> = [start]
     while (try pending.pop()).ok() is .Some(current) {

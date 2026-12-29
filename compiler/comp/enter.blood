@@ -70,6 +70,7 @@ priv fn resolve_type(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
     let form = ty.form
     if form != 0 {
         match generic(symbols.types, ty) {
+            .Capture(_, _, _) => return ty
             .Variable(index) => {
                 let erasure = symbols.types.variables[index.to_u64()].erasure
                 return Type { base: .Class(erasure), rank: ty.rank, form }

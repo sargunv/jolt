@@ -32,7 +32,7 @@ test "invalid programs match javac diagnostics in order and location" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
-        for fixture in ["Assignment", "Inference", "Exceptions", "InitializerFailure", "Capture", "Ambiguous", "Erasure"] {
+        for fixture in ["Assignment", "Inference", "Exceptions", "InitializerFailure", "Capture", "Ambiguous", "Erasure", "Wildcards"] {
             let file = "tests/compiler/errors/$fixture.java"
             let sources = [Source { path: file.clone(), text: std.sys.Fs.read_text(file)? }]
             let cmd = std.sys.command("javac")

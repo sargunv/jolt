@@ -368,8 +368,8 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let site = Type { base: .Class(env.owner) }
             let owner = match target {
                 .New(ty, .Some(receiver)) => {
-                    let site = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver)?
-                    let .Class(outer) = site.base else { return ERROR }
+                    let qualifier = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver)?
+                    let .Class(outer) = qualifier.base else { return ERROR }
                     let .Class(simple) = ty.base else { return ERROR }
                     let .Some(binary) = symbols.nests.members.lookup((outer, simple)) else {
                         missing_member(mut log, symbols.names, expr.pos, "class", simple, outer)
@@ -378,15 +378,13 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     if enclosing_type(symbols.nests, binary).is_none() {
                         log.error(expr.pos, "qualified.new.of.static.class", "qualified new of static class")
                     }
+                    site = Type { base: .Class(binary), form: ty.form }
                     binary
                 }
                 .New(ty, .None) => {
                     let resolved = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, ty, expr.pos)?
                     let .Class(name) = resolved.base else { return ERROR }
                     site = resolved
-                    if expected.base == resolved.base && type_arguments(symbols.types, resolved) is .Some(items) && items.is_empty() {
-                        site = expected
-                    }
                     name
                 }
                 .This => env.owner
@@ -416,7 +414,9 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     descriptor = constructor_descriptor(mut symbols.names, enclosing_type(symbols.nests, owner), captures, descriptor)
                 }
                 expr.kind = .Construct(Member { owner, name, descriptor, flags: method.flags }, actual)
-                expr.ty = if target is .New(_, _) { Type { base: .Class(owner), form: site.form } } else { VOID }
+                expr.ty = if target is .New(_, _) {
+                    diamond_type(mut symbols, mut path, site, expected, method.id, params)?
+                } else { VOID }
             }
         }
         .Call(target, name, args, open) => {
@@ -462,6 +462,9 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 expr = specialized_read(mut symbols.names, mut trees, expr, method.result, false)
             }
         }
+    }
+    if !write && expr.ty.form != 0 {
+        expr.ty = capture_type(mut symbols, expr.ty)
     }
     if expr.kind is .Literal(_) && !trees.constant_refs.is_empty() {
         folded_references(mut trees, id)
@@ -771,7 +774,7 @@ priv fn infer_local(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         return ERROR
     }
     let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, init)?
-    if ty != VOID && ty.base != .Null { return ty }
+    if ty != VOID && ty.base != .Null { return project_type(mut symbols, ty) }
     inference_error(mut log, symbols.names, v.pos, v.name, if ty == VOID { "cant.infer.void" } else { "cant.infer.null" })
     ERROR
 }

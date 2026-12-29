@@ -70,6 +70,7 @@ priv fn substitute(mut types: Types, bindings: Bindings, ty: Type) -> Type {
     if ty.form == 0 || bindings.values.is_empty() { return ty }
     let result = ty
     match generic(types, ty) {
+        .Capture(_, _, _) => return ty
         .Variable(index) => {
             let .Some(bound) = bindings.values.lookup(index) else { return ty }
             if ty.rank > 255 - bound.rank { return ERROR }
@@ -94,17 +95,30 @@ priv fn substitute(mut types: Types, bindings: Bindings, ty: Type) -> Type {
 
 priv fn member_bindings(mut symbols: Symbols, mut path: classpath.ClassPath, site: Type, owner: Name) -> Bindings
     needs { std.sys.Fs } fails { classpath.Error } {
-    let .Some(class) = symbols.classes.get_view(owner) else { return Bindings {} }
-    if class.type_params.start == class.type_params.end { return Bindings {} }
+    let bindings = Bindings {}
+    let .Some(class) = symbols.classes.get_view(owner) else { return move bindings }
+    let params = class.type_params
+    if params.start != params.end {
+        let ty = as_super(mut symbols, mut path, site, owner)?
+        if type_arguments(symbols.types, ty) is .Some(args) { bind_arguments(mut bindings, params, args) }
+    }
+    bindings
+}
+
+// Walk the declared supertypes with the substitutions from the previous
+// edge. A diamond visits each declaration at most once.
+priv fn as_super(mut symbols: Symbols, mut path: classpath.ClassPath, site: Type, owner: Name) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if site.base == .Class(owner) { return site }
     let seen: Set<Name> = Set.new()
     let pending: Vec<Type> = [site]
     while (try pending.pop()).ok() is .Some(ty) {
         let .Class(name) = ty.base else { continue }
         if !seen.insert(name) || !complete(mut symbols, mut path, name)? { continue }
         let .Some(entry) = symbols.classes.get_view(name) else { continue }
+        if name == owner { return ty }
         let bindings = Bindings {}
         if type_arguments(symbols.types, ty) is .Some(args) { bind_arguments(mut bindings, entry.type_params, args) }
-        if name == owner { return move bindings }
         if !entry.bases.is_empty() {
             for base in entry.bases { pending.push(substitute(mut symbols.types, bindings, base)) }
         } else {
@@ -112,7 +126,7 @@ priv fn member_bindings(mut symbols: Symbols, mut path: classpath.ClassPath, sit
             for parent in entry.interfaces { pending.push(Type { base: .Class(parent) }) }
         }
     }
-    Bindings {}
+    ERROR
 }
 
 priv struct MethodType {
@@ -155,6 +169,7 @@ priv struct Candidate {
 priv fn infer_arguments(types: Types, params: Parameters, formal: Type, actual: Type, mut values: Bindings) {
     if actual == ERROR || actual.base == .Null || formal.form == 0 || actual.rank < formal.rank { return }
     match generic(types, formal) {
+        .Capture(_, _, _) => {}
         .Variable(index) => {
             if index < params.start || index >= params.end || values.values.contains(index) { return }
             let item = actual
@@ -229,4 +244,31 @@ priv fn specialized_read(mut names: Names, mut trees: Trees, expr: Expr, ty: Typ
         else if ty.base is .Class(name) { name } else { return value }
     value.kind = .CheckCast(add_expr(mut trees, expr), name)
     value
+}
+
+// The variables of a diamond constructor participate in inference. The
+// expected type constrains its result after overload selection (15.9.3).
+priv fn diamond_type(mut symbols: Symbols, mut path: classpath.ClassPath, site: Type, expected: Type, id: MethodId, actual: [Type]) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let .Some(args) = type_arguments(symbols.types, site) else { return site }
+    if !args.is_empty() { return site }
+    let params = symbols.classes.values_view()[id.class].type_params
+    let variables: Vec<Type> = []
+    for index in params.start..params.end { variables.push(variable_type(mut symbols.types, index)) }
+    let declared = Type { base: site.base, form: intern_form(mut symbols.types, .Applied(move variables)) }
+    let bindings = Bindings {}
+    if expected.base is .Class(target) && expected.form != 0 {
+        let base = as_super(mut symbols, mut path, declared, target)?
+        infer_arguments(symbols.types, params, base, expected, mut bindings)
+    }
+    let method = method_at(symbols.classes.values_view(), id)
+    for i in 0..std.num.min(method.params.len(), actual.len()) {
+        infer_type(mut symbols.names, symbols.types, params, method.params[i], actual[i], mut bindings)
+    }
+    for index in params.start..params.end {
+        if !bindings.values.contains(index) {
+            bindings.values.insert(index, Type { base: .Class(symbols.types.variables[index.to_u64()].erasure) })
+        }
+    }
+    substitute(mut symbols.types, bindings, declared)
 }

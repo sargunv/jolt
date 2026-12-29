@@ -1,0 +1,110 @@
+// /*
+//  * Copyright (c) 2003, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: code/Types.java
+
+namespace jolt_compiler
+
+// JLS 5.1.10. Only the outermost argument list is captured. Two reads of
+// the same List<?> introduce different unknown element types.
+priv fn capture_type(mut symbols: Symbols, ty: Type) -> Type {
+    if ty.rank != 0 { return ty }
+    let .Class(name) = ty.base else { return ty }
+    let .Some(args) = type_arguments(symbols.types, ty) else { return ty }
+    if !args.any({ t => t.form != 0 && generic(symbols.types, t) is .Wildcard(_, _) }) { return ty }
+    let values = args.to_vec()
+    let params = if symbols.classes.get_view(name) is .Some(class) { class.type_params } else { Parameters {} }
+    for i in 0..values.len() {
+        let arg = values[i]
+        if arg.form == 0 { continue }
+        let .Wildcard(variance, bound) = generic(symbols.types, arg) else { continue }
+        let upper = if variance == .Extends { bound }
+            else if i < (params.end - params.start).to_u64() {
+                Type { base: .Class(symbols.types.variables[params.start.to_u64() + i].erasure) }
+            } else { Type { base: arg.base } }
+        if variance == .Super && upper == bound { values[i] = upper; continue }
+        let id = symbols.types.forms.len().to_u32()
+        let form = intern_form(mut symbols.types, .Capture(id, arg, upper))
+        values[i] = Type { base: upper.base, form, rank: upper.rank }
+    }
+    Type { base: ty.base, form: intern_form(mut symbols.types, .Applied(move values)) }
+}
+
+priv fn upper_bound(types: Types, ty: Type) -> Type {
+    if ty.form != 0 && generic(types, ty) is .Capture(_, _, upper) {
+        return Type { base: upper.base, form: upper.form, rank: ty.rank }
+    }
+    ty
+}
+
+// A local inferred with var cannot bind the fresh variable of a receiver
+// expression. Project it to a denotable type (JLS 4.10.5).
+priv fn project_type(mut symbols: Symbols, ty: Type) -> Type {
+    if ty.form == 0 { return ty }
+    let .Applied(args) = generic(symbols.types, ty) else { return upper_bound(symbols.types, ty) }
+    let values = args.clone()
+    for i in 0..values.len() {
+        let arg = values[i]
+        let upper = upper_bound(symbols.types, arg)
+        if upper == arg { continue }
+        let object = symbols.names.intern("java/lang/Object")
+        let variance: Variance = if upper.base == .Class(object) && upper.rank == 0 { .Any } else { .Extends }
+        let form = intern_form(mut symbols.types, .Wildcard(variance, upper))
+        values[i] = Type { base: .Class(object), form }
+    }
+    Type { base: ty.base, rank: ty.rank, form: intern_form(mut symbols.types, .Applied(move values)) }
+}
+
+priv fn contains_argument(mut symbols: Symbols, mut path: classpath.ClassPath, target: Type, source: Type) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    if target == source { return true }
+    if target.form == 0 { return false }
+    let .Wildcard(variance, bound) = generic(symbols.types, target) else { return false }
+    if variance == .Any { return true }
+    let arg = if source.form != 0 && generic(symbols.types, source) is .Capture(_, wildcard, _) { wildcard } else { source }
+    let value = arg
+    if arg.form != 0 && generic(symbols.types, arg) is .Wildcard(other, ty) {
+        if variance != other { return false }
+        value = ty
+    }
+    if variance == .Extends { return convertible(mut symbols, mut path, value, bound)? }
+    convertible(mut symbols, mut path, bound, value)?
+}
+
+priv fn compatible_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, source: Type, target: Type) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let .Some(args) = type_arguments(symbols.types, source) else { return true }
+    let .Some(params) = type_arguments(symbols.types, target) else { return true }
+    if args.is_empty() || params.is_empty() { return true }
+    if args.len() != params.len() { return false }
+    let count = args.len()
+    for i in 0..count {
+        let .Some(left) = type_arguments(symbols.types, source) else { return false }
+        let .Some(right) = type_arguments(symbols.types, target) else { return false }
+        let a = left[i]
+        let b = right[i]
+        if !contains_argument(mut symbols, mut path, b, a)? { return false }
+    }
+    true
+}
