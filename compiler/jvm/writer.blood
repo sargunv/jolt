@@ -406,7 +406,7 @@ priv fn push_children(nests: Nests, owner: Name, mut pending: Vec<Name>) {
     let .Some(children) = nests.children.get_view(owner) else { return }
     for local in [true, false] {
         for child in children {
-            if nests.inner.lookup(child) is .Some(inner) && inner.local == local { pending.push(child) }
+            if nests.inner.lookup(child) is .Some(inner) && (inner.local && inner.flags & SYNTHETIC == 0) == local { pending.push(child) }
         }
     }
 }
@@ -467,7 +467,8 @@ priv fn Writer.inner_classes(mut w: Writer, mut names: Names, nests: Nests, info
         let inner = entries.values_view()[i]
         w.constant(names, .Class(entries.keys_view()[i]))?
         if inner.local { w.body.push_u16_be(0) } else { w.constant(names, .Class(inner.owner))? }
-        w.constant(names, .Utf8(inner.simple))?
+        if names.text(inner.simple).is_empty() { w.body.push_u16_be(0) }
+        else { w.constant(names, .Utf8(inner.simple))? }
         w.body.push_u16_be(inner.flags & (ACCESS | STATIC | FINAL | INTERFACE | ABSTRACT | ANNOTATION | SYNTHETIC | ENUM))
     }
     w.finish(at)

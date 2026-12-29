@@ -326,6 +326,7 @@ priv struct PatternScope {
 priv enum CaptureSite { Lambda, Class, Guard }
 
 priv struct Trees {
+    priv enum_switches: Vec<u64> = []
     priv loop_labels: Map<Position, Name> = Map.new()
     priv patterns: Vec<TypePattern> = []
     priv pattern_scopes: Map<ExprId, PatternScope> = Map.new()

@@ -1,4 +1,11 @@
 interface Palette {
+  static int ordinal(Color color) {
+    return switch (color) {
+      case BLUE -> 0;
+      case RED -> 1;
+    };
+  }
+
   enum Color {
     RED(1),
     BLUE(2);
@@ -12,6 +19,13 @@ interface Palette {
 }
 
 record Paint(Color color) implements Palette {
+  static int mapped(Color color) {
+    return switch (color) {
+      case RED -> 10;
+      case BLUE -> 20;
+    };
+  }
+
   static int describe(Object value) {
     return switch (value) {
       case Color.RED, java.time.DayOfWeek.MONDAY -> 1;
@@ -33,7 +47,7 @@ record Paint(Color color) implements Palette {
     colors[0] = Color.BLUE;
     return Color.values()[0].code + Color.valueOf("BLUE").ordinal()
         + describe(Color.BLUE) + describe(java.time.DayOfWeek.MONDAY)
-        + code(Color.RED) + code(null);
+        + code(Color.RED) + code(null) + mapped(Color.RED) + Palette.ordinal(Color.BLUE);
   }
 }
 

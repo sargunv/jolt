@@ -74,6 +74,15 @@ priv fn enter(mut ctx: Context) {
     }
 }
 
+priv fn report_limit(mut log: Diagnostics, pos: Position, limit: Limit) {
+    match limit {
+        Limit.Pool => log.error(pos, "limit.pool", "too many constants")
+        Limit.Utf8 => log.error(pos, "limit.string", "constant string too long")
+        Limit.Members => log.error(pos, "limit.members", "too many members")
+        Limit.Code | Limit.Stack => log.error(pos, "limit.code", "code too large")
+    }
+}
+
 pub fn compile(sources: [Source], mut path: classpath.ClassPath) -> Compilation needs { std.sys.Fs } fails { classpath.Error } {
     path.unnamed()
     let ctx = Context {}
@@ -102,6 +111,7 @@ pub fn compile(sources: [Source], mut path: classpath.ClassPath) -> Compilation 
         // Parsing stores a nest in postorder. Attribute its members in
         // source order, then write the entire nest before the next root.
         for (start, root) in compilation_order(ctx.symbols, ctx.classes) {
+            ctx.trees.enum_switches.clear()
             attribute(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, ctx.classes, root)?
             let first = root + 1
             if ctx.log.errors != 0 { continue }
@@ -116,16 +126,21 @@ pub fn compile(sources: [Source], mut path: classpath.ClassPath) -> Compilation 
             // A flow error anywhere in a nest suppresses every class file
             // for that top-level declaration.
             if ctx.log.errors != 0 { continue }
+            let maps = lower_enum_switches(mut ctx.symbols, mut ctx.trees, ctx.classes[root].binary)
+            if maps.helper is .Some(name) {
+                let decl = ctx.classes[root]
+                let bytes = emit_enum_maps(mut ctx.symbols.names, ctx.trees, ctx.symbols.nests, maps, name, decl.source) catch {
+                    limit => { report_limit(mut ctx.log, decl.pos, limit); continue }
+                }
+                files.push(ClassFile { name: ctx.symbols.names.text(name).to_owned(), bytes: move bytes })
+            }
             for i in start..first {
                 lower_enclosing(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i])
                 add_bridges(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i])
                 let decl = ctx.classes[i]
                 let .Some(class) = ctx.symbols.classes.get_view(decl.binary) else { continue }
                 let bytes = generate(mut ctx.symbols.names, ctx.symbols.types, ctx.trees, decl, class, ctx.symbols.nests) catch {
-                    Limit.Pool => { ctx.log.error(decl.pos, "limit.pool", "too many constants"); break }
-                    Limit.Utf8 => { ctx.log.error(decl.pos, "limit.string", "constant string too long"); break }
-                    Limit.Members => { ctx.log.error(decl.pos, "limit.members", "too many members"); break }
-                    Limit.Code | Limit.Stack => { ctx.log.error(decl.pos, "limit.code", "code too large"); break }
+                    limit => { report_limit(mut ctx.log, decl.pos, limit); break }
                 }
                 files.push(ClassFile { name: ctx.symbols.names.text(decl.binary).to_owned(), bytes: move bytes })
             }

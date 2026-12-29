@@ -1,0 +1,93 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Lower.java, jvm/Gen.java
+
+namespace jolt_compiler
+
+// Each missing field is independent. Catching NoSuchFieldError around
+// one assignment at a time keeps the remaining cases usable when a
+// constant disappears between compilation and execution.
+priv fn enum_table(mut code: Code, mut pool: Pool, mut names: Names, owner: Name, table: EnumMap) fails { Limit } {
+    let ty = Type { base: .Class(owner) }
+    let array = Type { base: .Class(owner), rank: 1 }
+    let ints = Type { base: .Int, rank: 1 }
+    let values = Constant.Method(owner, names.intern("values"), method_descriptor(mut names, [], array))
+    let values_index = pool.put(names, values)?
+    emit(mut code, 0xb8, 0, array)?
+    code.instructions.push_u16_be(values_index)
+    emit(mut code, 0xbe, 1, INT)?
+    emit(mut code, 0xbc, 1, ints)?
+    code.instructions.push_byte(10)
+    let field = table.field
+    let mapping = pool.put(names, .Field(field.owner, field.name, field.descriptor))?
+    emit(mut code, 0xb3, 1, VOID)?
+    code.instructions.push_u16_be(mapping)
+    let descriptor = field_descriptor(mut names, ty)
+    let ordinal = Constant.Method(owner, names.intern("ordinal"), names.intern("()I"))
+    let missing = names.intern("java/lang/NoSuchFieldError")
+    for i in 0..table.values.len() {
+        let start = code.instructions.len()
+        emit(mut code, 0xb2, 0, ints)?
+        code.instructions.push_u16_be(mapping)
+        let constant = pool.put(names, .Field(owner, table.values.keys_view()[i], descriptor))?
+        emit(mut code, 0xb2, 0, ty)?
+        code.instructions.push_u16_be(constant)
+        let method = pool.put(names, ordinal)?
+        emit(mut code, 0xb6, 1, INT)?
+        code.instructions.push_u16_be(method)
+        load_constant(mut code, mut pool, names, .Integer(table.values.values_view()[i]), INT)?
+        emit(mut code, 0x4f, 3, VOID)?
+        let end = code.instructions.len()
+        let next = jump(mut code, 0xa7, 0)?
+        let exception = pool.put(names, .Class(missing))?
+        protect(mut code, start, end, code.instructions.len(), exception, 0)?
+        handler_entry(mut code, [], Type { base: .Class(missing) })?
+        local_access(mut code, Type { base: .Class(missing) }, 0, true)?
+        code.max_locals = 1
+        code.pending.push(next)
+    }
+}
+
+priv fn emit_enum_maps(mut names: Names, trees: Trees, nests: Nests, maps: EnumMaps, name: Name, source: Name) -> Vec<u8> fails { Limit } {
+    let pool = Pool {}
+    let parent = names.intern("java/lang/Object")
+    let info = ClassInfo { flags: SUPER | SYNTHETIC, name, parent: .Some(parent), source }
+    let code = Code { max_locals: 0 }
+    for table in maps.tables.values_view() {
+        let field = table.field
+        info.fields.push(FieldInfo { name: field.name, descriptor: field.descriptor, flags: field.flags })
+    }
+    // Lower prepends the initializer for each enum to the helper class.
+    for i in 0..maps.tables.len() {
+        let index = maps.tables.len() - 1 - i
+        let owner = maps.tables.keys_view()[index]
+        let table = maps.tables.values_view()[index]
+        mark_line(mut code, line_number(trees, table.pos))
+        enum_table(mut code, mut pool, mut names, owner, table)?
+    }
+    emit(mut code, 0xb1, 0, VOID)?
+    info.methods.push(MethodInfo { name: names.intern("<clinit>"), descriptor: names.intern("()V"), flags: STATIC, code: .Some(move code) })
+    write_class(mut names, move pool, info, nests, trees.annotations)?
+}
