@@ -1,0 +1,14 @@
+namespace classpath
+
+test "the default graph includes dependencies without exports and excludes incubators" {
+    provide { std.sys.Host } {
+        let platform = Platform.open(std.os.env("JAVA_HOME")?)?
+        defer Platform.close(move platform)
+        assert platform.owners("java/sql")?[0] == "java.sql"
+        assert platform.is_default("java.sql")?
+        assert !platform.is_default("jdk.incubator.vector")?
+        assert !platform.is_default("java.se")?
+        assert platform.is_default("jdk.internal.jvmstat")?
+        assert platform.classes("java.base", "java/lang")?.contains("String")
+    }
+}

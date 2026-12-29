@@ -152,3 +152,8 @@ pub fn Image.classes(image: Image, module: str, package: str) -> Vec<str> needs 
     // Directory records live under /modules, individual resources at the root.
     image.directory("/modules/$module/$package", true)?
 }
+
+// jlink can compress resources. Those images need the JMOD fallback.
+pub fn Image.uncompressed(image: Image) -> bool {
+    (image.find("/java.base/java/lang/Object.class") ?? .None) is .Some(row) && row.fields[6] == 0
+}

@@ -1,0 +1,95 @@
+namespace classpath
+
+pub struct Error {
+    pub message: str
+}
+
+priv fn io_error(path: str, kind: std.sys.IoKind) -> Error {
+    Error { message: "$path: ${kind.message()}" }
+}
+
+priv fn directory(path: str) -> Option<bool> needs { std.sys.Fs } fails { Error } {
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound | .NotDir { return .None }
+            fail io_error(path, kind)
+        }
+    }
+    .Some(stat.kind == .Dir)
+}
+
+priv fn children(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.list(path) catch {
+        std.sys.IoError { kind, .. } => fail io_error(path, kind)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Format { Directory, Jar, Jmod }
+
+priv struct Root {
+    priv path: str
+    priv format: Format
+    priv archive: Option<Archive> = .None
+}
+
+// An ordinary class path can contain thousands of unused archives. Open
+// a file once, on its first probe. Module discovery needs its descriptor.
+priv fn indexed(mut root: Root) -> view Archive from { root } needs { std.sys.Fs } fails { Error } {
+    if root.archive.is_none() {
+        let archive = Archive.open(root.path, root.format == .Jmod) catch {
+            std.sys.IoError { kind, .. } => fail io_error(root.path, kind)
+            Malformed { .. } => fail Error { message: "${root.path}: malformed archive" }
+            reason => fail Error { message: "${root.path}: $reason" }
+        }
+        root.archive = .Some(move archive)
+    }
+    let .Some(archive) = root.archive else { fail Error { message: "missing archive" } }
+    archive
+}
+
+priv fn root_read(mut root: Root, name: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    if root.format != .Directory {
+        let archive = indexed(mut root)?
+        return archive.load(name) catch {
+            reason => fail Error { message: "$name.class: $reason" }
+        }
+    }
+    let path = std.path.join(root.path, "$name.class")
+    let bytes = std.sys.Fs.read_regular_bounded(path, 64 << 20) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound | .NotDir { return .None }
+            fail io_error(path, kind)
+        }
+    }
+    .Some(std.bytes.Bytes.into_vec(move bytes))
+}
+
+priv fn root_list(mut root: Root, package: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    if root.format != .Directory { return indexed(mut root)?.list(package) }
+    let path = std.path.join(root.path, package)
+    if directory(path)? != .Some(true) { return [] }
+    let names: Vec<str> = []
+    for entry in children(path)? {
+        if entry.kind == .File && entry.name.ends_with(".class") {
+            let simple: view str = entry.name[0..entry.name.len() - 6]
+            names.push(simple.to_owned())
+        }
+    }
+    names
+}
+
+priv fn root_package(mut root: Root, package: str) -> bool needs { std.sys.Fs } fails { Error } {
+    if root.format != .Directory { return indexed(mut root)?.packages.contains(package) }
+    !root_list(mut root, package)?.is_empty()
+}
+
+priv fn class_roots(entries: [str]) -> Vec<Root> needs { std.sys.Fs } fails { Error } {
+    let roots: Vec<Root> = []
+    for entry in entries {
+        let path = if entry.is_empty() { "." } else { entry.clone() }
+        let .Some(dir) = directory(path)? else { continue }
+        roots.push(Root { path: move path, format: if dir { .Directory } else { .Jar } })
+    }
+    roots
+}

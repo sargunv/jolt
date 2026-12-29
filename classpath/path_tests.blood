@@ -1,0 +1,59 @@
+namespace classpath
+
+test "the class path can extend hidden JDK packages but cannot shadow exported ones" {
+    provide { std.sys.Host } {
+        let home = std.os.env("JAVA_HOME")?
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for package in ["java/lang", "jdk/internal/misc"] {
+            std.sys.Fs.make_dir_all(dir.join(package)?)?
+            std.sys.write_text(dir.join("$package/Extra.class")?, "user data")?
+        }
+        std.sys.write_text(dir.join("java/lang/Object.class")?, "shadow")?
+        let roots = [dir.path()]
+        let cp = ClassPath.open(home, roots, [])?
+        defer ClassPath.close(move cp)
+        assert cp.exported_package("java/lang")?
+        assert cp.load("java/lang/Extra")?.is_none()
+        let .Some(object) = cp.load("java/lang/Object")? else { fail NotFound {} }
+        assert ClassFile.read(object.bytes)?.major == 69
+        assert cp.visible_package("jdk/internal/misc")?
+        assert !cp.exported_package("jdk/internal/misc")?
+        assert cp.list("jdk/internal/misc")?.contains("Extra")
+        assert cp.load("jdk/internal/misc/Extra")?.is_some()
+        assert cp.load("jdk/internal/misc/Unsafe")?.is_some()
+        assert cp.is_package("jdk/incubator/vector")?
+        assert !cp.visible_package("jdk/incubator/vector")?
+        assert cp.load("sun/misc/Unsafe")? is .Some(binary) && binary.proprietary
+        assert (try cp.load("../outside")).is_err()
+    }
+}
+
+test "named resolution isolates module roots, class path entries and their cached misses" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let jar = zip.Archive.new()
+        jar.put("lib/Api.class", "module", .Stored)?
+        std.sys.Fs.write(dir.join("util-1.0.jar")?, jar.to_bytes())?
+        std.sys.Fs.make_dir_all(dir.join("ordinary")?)?
+        std.sys.write_text(dir.join("ordinary/Other.class")?, "class path")?
+        let roots = [dir.path()]
+        let cp = ClassPath.open(std.os.env("JAVA_HOME")?, roots, roots)?
+        defer ClassPath.close(move cp)
+        assert cp.automatic_modules()[0] == "util"
+        assert cp.module("util")? is .Some(module) && module.exports_to("lib", "client")
+        assert cp.default_module("util")?.is_none()
+        assert cp.load("lib/Api")?.is_none()
+        assert cp.load("ordinary/Other")?.is_some()
+        let owners: Map<str, str> = Map.new()
+        owners.insert("lib", "util")
+        cp.named(["java.base", "util"], move owners)?
+        assert cp.list("lib")?.contains("Api")
+        assert cp.load("lib/Api")?.is_some()
+        assert cp.load("ordinary/Other")?.is_none()
+        cp.unnamed()
+        assert cp.load("lib/Api")?.is_none()
+        assert cp.load("ordinary/Other")?.is_some()
+    }
+}

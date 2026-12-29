@@ -1,0 +1,120 @@
+namespace classpath
+
+// ModuleFinder.of derives the name from the JAR filename when the manifest
+// omits Automatic-Module-Name. A hyphen starts a version only if the digits
+// after it end the name or are followed by a dot.
+priv fn derived_name(path: str) -> str {
+    let filename = std.path.file_name_in(std.path.host_flavor(), path) ?? ""
+    if !filename.ends_with(".jar") { return "" }
+    let stem: view str = filename[0..filename.len() - 4]
+    let name = ""
+    let pos = 0u64
+    while pos < stem.len() {
+        let byte = stem.byte(pos)
+        if byte == '-' {
+            let end = stem.skip_bytes(pos + 1, std.text.is_ascii_digit)
+            if end > pos + 1 && (end == stem.len() || stem.byte(end) == '.') { break }
+        }
+        if !std.text.is_ascii_alnum(byte) {
+            pos += 1
+            continue
+        }
+        let end = stem.skip_bytes(pos, std.text.is_ascii_alnum)
+        if !name.is_empty() { name.push(".") }
+        name.push(stem[pos..end])
+        pos = end
+    }
+    name
+}
+
+priv fn qualified_name(name: str, separator: str) -> bool {
+    for part in name.split(separator) {
+        if !jolt.is_identifier(part) { return false }
+    }
+    true
+}
+
+priv fn automatic(path: str, archive: Archive) -> Descriptor fails { Error } {
+    let name = if archive.automatic_name is .Some(explicit) { explicit.clone() } else { derived_name(path) }
+    if !qualified_name(name, ".") { fail Error { message: "$path: invalid automatic module name '$name'" } }
+    let descriptor = Descriptor { name: move name, automatic: true }
+    descriptor.dependencies.push(Requirement { name: "java.base" })
+    let packages = [p.clone() for p in archive.packages.items_view() if qualified_name(p, "/")]
+    packages.sort()
+    for package in packages { descriptor.exports.insert(package.clone(), []) }
+    descriptor
+}
+
+priv fn read_module(mut root: Root) -> Descriptor needs { std.sys.Fs } fails { Error } {
+    if root_read(mut root, "module-info")? is .Some(bytes) {
+        return Descriptor.read(bytes) catch {
+            Malformed { .. } => fail Error { message: "${root.path}: malformed module-info.class" }
+        }
+    }
+    if root.format == .Jar && root.archive is .Some(archive) {
+        return automatic(root.path, archive)?
+    }
+    fail Error { message: "${root.path}: missing module-info.class" }
+}
+
+priv struct Module {
+    priv root: Root
+    priv descriptor: Descriptor
+}
+
+priv struct Modules {
+    priv entries: Map<str, Module> = Map.new()
+    priv automatic: Vec<str> = []
+}
+
+priv fn exploded(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    directory(std.path.join(path, "module-info.class"))? == .Some(false)
+}
+
+// An exploded module is a single root. A container directory contributes
+// its immediate children, in stable order, and no descendants.
+priv fn candidates(path: str) -> Vec<Root> needs { std.sys.Fs } fails { Error } {
+    let .Some(dir) = directory(path)? else { return [] }
+    if !dir {
+        if !path.ends_with(".jar") && !path.ends_with(".jmod") {
+            fail Error { message: "$path: expected a module directory, JAR or JMOD" }
+        }
+        return [Root { path: path.clone(), format: if path.ends_with(".jmod") { .Jmod } else { .Jar } }]
+    }
+    if exploded(path)? { return [Root { path: path.clone(), format: .Directory }] }
+    let roots: Vec<Root> = []
+    for entry in children(path)? {
+        let child = std.path.join(path, entry.name)
+        let .Some(folder) = directory(child)? else { continue }
+        let format: Format = if folder {
+            if !exploded(child)? { continue }
+            .Directory
+        } else if child.ends_with(".jar") { .Jar }
+        else if child.ends_with(".jmod") { .Jmod }
+        else { continue }
+        roots.push(Root { path: move child, format })
+    }
+    roots.sort_by { a, b => b.path.cmp(a.path) }
+    roots
+}
+
+priv fn discover(mut platform: Platform, paths: [str]) -> Modules needs { std.sys.Fs } fails { Error } {
+    let modules = Modules {}
+    for path in paths {
+        let siblings: Set<str> = Set.new()
+        let roots = candidates(path)?
+        while (try roots.pop()).ok() is .Some(root) {
+            let descriptor = read_module(mut root)?
+            let name = descriptor.name.clone()
+            if !siblings.insert(name.clone()) {
+                fail Error { message: "$path: duplicate module $name in module directory" }
+            }
+            // Platform modules precede the path. Across top-level entries
+            // the first module of a given name wins.
+            if modules.entries.contains(name) || platform.module(name)?.is_some() { continue }
+            if descriptor.automatic { modules.automatic.push(name.clone()) }
+            modules.entries.insert(move name, Module { root: move root, descriptor: move descriptor })
+        }
+    }
+    modules
+}
