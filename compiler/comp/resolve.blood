@@ -35,9 +35,7 @@ priv fn find_field(mut symbols: Symbols, mut path: classpath.ClassPath, owner: N
         for field in symbol.fields {
             if field.name != name { continue }
             if owner != current && field.flags & PRIVATE != 0 { continue }
-            let result = field
-            if owner != current { result.offset = .None }
-            return .Some(result)
+            return .Some(field)
         }
         let .Some(parent) = symbol.parent else { break }
         current = parent

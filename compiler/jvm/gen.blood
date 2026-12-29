@@ -130,6 +130,7 @@ priv fn coerce(mut code: Code, source: Type, target: Type) fails { Limit } {
 priv fn emit_as(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, id: ExprId, target: Type) fails { Limit } {
     let expr = expression(trees, id)
     if expr.kind is .Literal(value) {
+        constant_refs(mut pool, names, trees, id)?
         load_constant(mut code, mut pool, names, convert_constant(value, target.base), target)?
     } else {
         emit_expr(mut code, mut pool, mut names, trees, id)?
@@ -152,7 +153,10 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
             emit(mut code, 0x2e + array_family(expr.ty), 2, expr.ty)?
         }
         .Array(form, args, name) => emit_array(mut code, mut pool, mut names, trees, expr.ty, form, args, name)?
-        .Literal(value) => load_constant(mut code, mut pool, names, value, expr.ty)?
+        .Literal(value) => {
+            constant_refs(mut pool, names, trees, id)?
+            load_constant(mut code, mut pool, names, value, expr.ty)?
+        }
         .Unary(.Bang, _) => boolean_value(mut code, mut pool, mut names, trees, id)?
         .Unary(op, operand) => {
             emit_expr(mut code, mut pool, mut names, trees, operand)?
@@ -190,8 +194,24 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
             }
             emit(mut code, opcode + family(expr.ty), slots(expr.ty) + slots(rhs), expr.ty)?
         }
-        .Inlined(owner, value) => {
-            let _ = pool.put(names, .Class(owner))?
+        .CheckCast(operand, name) => {
+            emit_expr(mut code, mut pool, mut names, trees, operand)?
+            let index = pool.put(names, .Class(name))?
+            emit(mut code, 0xc0, 1, expr.ty)?
+            code.instructions.push_u16_be(index)
+        }
+        .QualifiedConstant(receiver, is_static, value) => {
+            emit_expr(mut code, mut pool, mut names, trees, receiver)?
+            let ty = expression(trees, receiver).ty
+            if !is_static {
+                let owner = names.intern("java/util/Objects")
+                let name = names.intern("requireNonNull")
+                let desc = names.intern("(Ljava/lang/Object;)Ljava/lang/Object;")
+                let index = pool.put(names, .Method(owner, name, desc))?
+                emit(mut code, 0xb8, 1, ty)?
+                code.instructions.push_u16_be(index)
+            }
+            drop_value(mut code, ty)?
             load_constant(mut code, mut pool, names, value, expr.ty)?
         }
         .Convert(operand) => {
@@ -525,6 +545,9 @@ priv fn generate(mut names: Names, trees: Trees, decl: ClassDecl, class: ClassSy
     for interface in class.interfaces { info.interfaces.push(interface) }
     for i in 0..class.fields.len() {
         let field = class.fields[i]
+        if field.flags & STATIC != 0 && field.constant.is_some() && decl.fields[i].init is .Some(id) {
+            constant_refs(mut pool, names, trees, id)?
+        }
         info.fields.push(FieldInfo { name: field.name, flags: field.flags, descriptor: field.descriptor, value: field.constant })
     }
     for i in 0..class.methods.len() {
@@ -601,6 +624,25 @@ priv fn branch_if(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
         _ => {
             emit_expr(mut code, mut pool, mut names, trees, id)?
             exits.push(jump(mut code, if on_true { 0x9a } else { 0x99 }, 1)?)
+        }
+    }
+}
+
+priv fn constant_refs(mut pool: Pool, names: Names, trees: Trees, id: ExprId) fails { Limit } {
+    let .Some(root) = trees.constant_refs.lookup(id) else { return }
+    if root is .Owner(name) {
+        let _ = pool.put(names, .Class(name))?
+        return
+    }
+    let pending: Vec<Reference> = [root]
+    while (try pending.pop()).ok() is .Some(refs) {
+        match refs {
+            .Owner(name) => { let _ = pool.put(names, .Class(name))? }
+            .Operands(a, b) | .Conditional(_, a, b) => {
+                if trees.constant_refs.lookup(b) is .Some(right) { pending.push(right) }
+                if trees.constant_refs.lookup(a) is .Some(left) { pending.push(left) }
+                if refs is .Conditional(cond, _, _) && trees.constant_refs.lookup(cond) is .Some(condition) { pending.push(condition) }
+            }
         }
     }
 }

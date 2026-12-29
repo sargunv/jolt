@@ -122,7 +122,7 @@ priv enum StatementKind {
     Empty
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, Hash)
 priv struct ExprId { priv index: u32 }
 
 @derive(Copy)
@@ -151,7 +151,8 @@ priv enum ArrayKind { Dimensions, Elements }
 priv enum ExprKind {
     Switch(u32)
     Literal(Constant)
-    Inlined(Name, Constant)
+    QualifiedConstant(ExprId, bool, Constant)
+    CheckCast(ExprId, Name)
     Cast(Type, ExprId)
     Conditional(ExprId, ExprId, ExprId, bool)
     Unary(jolt.Kind, ExprId)
@@ -218,7 +219,15 @@ priv struct TryTree {
     priv cleanup: Option<Block>
 }
 
+@derive(Copy)
+priv enum Reference {
+    Owner(Name)
+    Operands(ExprId, ExprId)
+    Conditional(ExprId, ExprId, ExprId)
+}
+
 priv struct Trees {
+    priv constant_refs: Map<ExprId, Reference> = Map.new()
     priv tries: Vec<TryTree> = []
     priv switches: Vec<Switch> = []
     priv lines: Vec<Lines> = []

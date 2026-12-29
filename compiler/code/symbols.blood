@@ -28,11 +28,12 @@ namespace jolt_compiler
 
 @derive(Copy)
 priv struct FieldSymbol {
+    priv owner: Name
     priv constant: Option<Constant> = .None
     priv name: Name
     priv descriptor: Name
     priv ty: Type
-    priv offset: Option<u32> = .None
+    priv offset: u32 = 0
     priv flags: u16
     priv initialized: bool = false
 }
@@ -71,7 +72,15 @@ priv struct Imports {
     priv statics: Vec<Import> = []
 }
 
+@derive(Copy)
+priv struct Initializer {
+    priv package: Name
+    priv index: u64
+    priv expr: ExprId
+}
+
 priv struct Symbols {
+    priv constants: Map<(Name, Name), Initializer> = Map.new()
     priv imports: Vec<Imports> = []
     priv packages: Set<Name> = Set.new()
     priv names: Names = Names {}

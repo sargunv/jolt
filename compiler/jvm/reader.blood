@@ -52,11 +52,11 @@ namespace jolt_compiler
 
 // Read declarations without loading classes mentioned in their signatures.
 // Resolving a referenced type here can recursively complete its own owner.
-priv fn binary_field(mut names: Names, flags: u16, name: Name, text: str) -> FieldSymbol fails { Malformed } {
+priv fn binary_field(mut names: Names, owner: Name, flags: u16, name: Name, text: str) -> FieldSymbol fails { Malformed } {
     let at = 0u64
     let ty = read_type(mut names, text, mut at, false)?
     if at != text.len() { fail Malformed { at } }
-    FieldSymbol { flags, name, ty, descriptor: names.intern(text) }
+    FieldSymbol { owner, flags, name, ty, descriptor: names.intern(text) }
 }
 
 priv fn binary_method(mut names: Names, flags: u16, name: Name, text: str) -> MethodSymbol fails { Malformed } {
@@ -123,7 +123,7 @@ priv fn read_binary(mut names: Names, expected: Name, bytes: [u8]) -> ClassSymbo
                 }
                 symbol.methods.push(move entry)
             } else {
-                let field = binary_field(mut names, access, member, text)?
+                let field = binary_field(mut names, name, access, member, text)?
                 for _ in 0..input.u2()?.to_u64() {
                     let (attr, data) = input.attribute()?
                     if file.text(attr)? != "ConstantValue" { continue }

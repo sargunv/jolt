@@ -95,12 +95,16 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
                     let name = symbols.names.text(var.name).to_owned()
                     duplicate_member(mut log, symbols.names, decl, var.pos, "variable", name)
                 }
+                if flags & FINAL != 0 && constant_type(symbols.names, ty) && decl.fields[i].init is .Some(expr) {
+                    symbols.constants.insert((decl.binary, var.name), Initializer { package: decl.package, index: i, expr })
+                }
                 fields.push(FieldSymbol {
+                    owner: decl.binary
                     name: var.name
                     flags
                     ty
                     descriptor: field_descriptor(mut symbols.names, ty)
-                    offset: .Some(var.pos.offset)
+                    offset: var.pos.offset
                     initialized: decl.fields[i].init.is_some()
                 })
             }
