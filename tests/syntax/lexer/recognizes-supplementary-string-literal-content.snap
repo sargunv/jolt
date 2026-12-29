@@ -1,0 +1,12 @@
+input:
+"\uD835\uDC82"
+
+syntax:
+CompilationUnit
+  CompilationUnitItemList
+    Bogus
+      StringLiteral "\"\\uD835\\uDC82\"" @ 0..14
+  Eof "" @ 14..14
+
+diagnostics:
+code=java.parse.unexpected_syntax range=0..14 message=unexpected token at top level

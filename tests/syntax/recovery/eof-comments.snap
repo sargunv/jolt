@@ -1,0 +1,11 @@
+input:
+// JOLT-TRIVIA:eof-leading
+/* JOLT-TRIVIA:eof-trailing */
+
+syntax:
+CompilationUnit
+  CompilationUnitItemList
+  Eof "" @ 58..58 leading=[LineComment "// JOLT-TRIVIA:eof-leading", Newline "\n", BlockComment "/* JOLT-TRIVIA:eof-trailing */", Newline "\n"]
+
+diagnostics:
+(none)

@@ -1,0 +1,22 @@
+input:
+package alpha;
+package beta;
+
+module first {}
+module second {}
+
+class AfterModules {}
+
+formatted:
+package alpha;
+
+package beta;
+
+module first {}
+
+module second {}
+
+class AfterModules {}
+
+diagnostics:
+(none)

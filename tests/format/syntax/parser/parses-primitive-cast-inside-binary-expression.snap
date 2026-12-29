@@ -1,0 +1,9 @@
+formatted:
+class PrimitiveCastBinaryExpression {
+  int method(Object x) {
+    return (int) x + 1;
+  }
+}
+
+diagnostics:
+(none)

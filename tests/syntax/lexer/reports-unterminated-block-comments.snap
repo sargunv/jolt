@@ -1,0 +1,10 @@
+input:
+/* c
+
+syntax:
+CompilationUnit
+  CompilationUnitItemList
+  Eof "" @ 4..4 leading=[UnterminatedBlockComment "/* c"]
+
+diagnostics:
+code=java.lex.unterminated_block_comment range=0..1 message=unterminated block comment

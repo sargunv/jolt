@@ -1,0 +1,9 @@
+formatted:
+class ReceiverOuter {
+  class ReceiverInner {
+    void method(ReceiverOuter ReceiverOuter.this) {}
+  }
+}
+
+diagnostics:
+(none)

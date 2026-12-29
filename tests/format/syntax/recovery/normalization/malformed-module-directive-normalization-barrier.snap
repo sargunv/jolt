@@ -1,0 +1,16 @@
+input:
+module m { uses z.Z; uses y.Y; requires +; uses c.C; uses a.A; }
+
+formatted:
+module m {
+  uses y.Y;
+  uses z.Z;
+
+  requires +;
+
+  uses a.A;
+  uses c.C;
+}
+
+diagnostics:
+code=java.parse.expected_syntax range=40..41 message=expected identifier

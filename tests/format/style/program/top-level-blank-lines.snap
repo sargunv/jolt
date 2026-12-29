@@ -1,0 +1,7 @@
+formatted:
+class First {}
+
+class Second {}
+
+diagnostics:
+(none)

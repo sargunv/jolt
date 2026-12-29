@@ -1,0 +1,19 @@
+input:
+a；b a＋b
+
+syntax:
+CompilationUnit
+  CompilationUnitItemList
+    Bogus
+      Identifier "a" @ 0..1
+      Unknown "；" @ 1..4
+      Identifier "b" @ 4..5 trailing=[Whitespace " "]
+      Identifier "a" @ 6..7
+      Unknown "＋" @ 7..10
+      Identifier "b" @ 10..11
+  Eof "" @ 11..11
+
+diagnostics:
+code=java.lex.unknown_character range=1..4 message=unknown character
+code=java.lex.unknown_character range=7..10 message=unknown character
+code=java.parse.unexpected_syntax range=0..1 message=unexpected token at top level

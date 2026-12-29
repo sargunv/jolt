@@ -1,0 +1,12 @@
+input:
+{
+  asd;
+}
+
+formatted:
+{
+  asd;
+}
+
+diagnostics:
+code=java.parse.unexpected_syntax range=0..1 message=unexpected token at top level

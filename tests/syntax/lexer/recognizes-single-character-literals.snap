@@ -1,0 +1,14 @@
+input:
+'a' '%' '™'
+
+syntax:
+CompilationUnit
+  CompilationUnitItemList
+    Bogus
+      CharacterLiteral "'a'" @ 0..3 trailing=[Whitespace " "]
+      CharacterLiteral "'%'" @ 4..7 trailing=[Whitespace " "]
+      CharacterLiteral "'™'" @ 8..13
+  Eof "" @ 13..13
+
+diagnostics:
+code=java.parse.unexpected_syntax range=0..3 message=unexpected token at top level

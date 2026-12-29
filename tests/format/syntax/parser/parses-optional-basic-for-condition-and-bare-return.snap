@@ -1,0 +1,11 @@
+formatted:
+class OptionalFlowExpressions {
+  void method() {
+    for (;;) {
+      return;
+    }
+  }
+}
+
+diagnostics:
+(none)

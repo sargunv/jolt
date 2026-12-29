@@ -1,0 +1,13 @@
+input:
+"b
+
+syntax:
+CompilationUnit
+  CompilationUnitItemList
+    Bogus
+      StringLiteral "\"b" @ 0..2
+  Eof "" @ 3..3 leading=[Newline "\n"]
+
+diagnostics:
+code=java.lex.unterminated_string_literal range=0..2 message=unterminated string literal
+code=java.parse.unexpected_syntax range=0..2 message=unexpected token at top level

@@ -1,0 +1,8 @@
+formatted:
+class Example {
+  boolean value =
+    xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx ? true : false;
+}
+
+diagnostics:
+(none)

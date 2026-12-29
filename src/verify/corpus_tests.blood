@@ -35,7 +35,6 @@ priv fn format_snapshot(tree: Tree, output: str, recovery: bool) -> str {
 
 test "Java layout and recovery match the formatter snapshots and pass the oracle" {
     provide { std.sys.Host } {
-        let root = "crates/jolt_formatter/tests/snapshots"
         let failed = false
         let cases = 0u64
         let recoveries = 0u64
@@ -55,15 +54,9 @@ test "Java layout and recovery match the formatter snapshots and pass the oracle
                 let v = verify(tree, FormatOptions { line_width: width })
                 if report_failures(path, width, v.failures) { failed = true }
                 if expected || width != 80 { continue }
-                let relative: view str = if recovery { name["syntax/recovery/".len()..name.len()] } else { name }
-                let key = relative.strip_suffix(".java")?.replace("/", "__").replace("-", "_")
-                let prefix = if recovery { "recovery_snapshots" } else { "corpus" }
-                let snapshot = std.sys.Fs.read_text("$root/${prefix}__$key.snap")?
-                let start = snapshot.find(if recovery { "input:\n" } else { "formatted:\n" })?
-                if snapshot[start..] != format_snapshot(tree, v.output, recovery) {
-                    std.sys.Stdio.eprintln("snapshot differs for $path")
-                    failed = true
-                }
+                let key = name.strip_suffix(".java")?
+                let actual = format_snapshot(tree, v.output, recovery)
+                if !snapshot("tests/format/$key.snap", actual)? { failed = true }
                 if recovery { recoveries += 1 } else { cases += 1 }
             }
         }

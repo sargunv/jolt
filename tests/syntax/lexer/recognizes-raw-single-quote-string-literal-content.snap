@@ -1,0 +1,13 @@
+input:
+"can't" "'"
+
+syntax:
+CompilationUnit
+  CompilationUnitItemList
+    Bogus
+      StringLiteral "\"can't\"" @ 0..7 trailing=[Whitespace " "]
+      StringLiteral "\"'\"" @ 8..11
+  Eof "" @ 11..11
+
+diagnostics:
+code=java.parse.unexpected_syntax range=0..7 message=unexpected token at top level

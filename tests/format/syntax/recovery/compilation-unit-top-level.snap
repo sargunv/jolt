@@ -1,0 +1,12 @@
+input:
+/* top */ + ; class C {}
+// JOLT-TRIVIA:file-tail
+
+formatted:
+/* top */ + ;
+
+class C {}
+// JOLT-TRIVIA:file-tail
+
+diagnostics:
+code=java.parse.unexpected_syntax range=10..11 message=unexpected token at top level

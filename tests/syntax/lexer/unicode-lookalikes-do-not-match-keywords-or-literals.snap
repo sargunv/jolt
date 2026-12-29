@@ -1,0 +1,23 @@
+input:
+ｉｆ ｔｒｕｅ ｎｕｌｌ
+
+syntax:
+CompilationUnit
+  CompilationUnitItemList
+    FieldDeclaration
+      ClassType
+        ClassTypeSegmentList
+          ClassTypeSegmentNode
+            AnnotationList
+            Name
+              Identifier "ｉｆ" @ 0..6 trailing=[Whitespace " "]
+      VariableDeclaratorList
+        VariableDeclarator
+          Identifier "ｔｒｕｅ" @ 7..19 trailing=[Whitespace " "]
+    Bogus
+      Identifier "ｎｕｌｌ" @ 20..32
+  Eof "" @ 32..32
+
+diagnostics:
+code=java.parse.expected_syntax range=20..32 message=expected `;` after field declaration
+code=java.parse.unexpected_syntax range=20..32 message=unexpected token at top level

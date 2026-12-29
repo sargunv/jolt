@@ -61,28 +61,14 @@ priv fn syntax_snapshot(tree: Tree) -> str {
 
 test "Java syntax trees, trivia and diagnostics match the fixture snapshots" {
     provide { std.sys.Host } {
-        let root = "crates/jolt_java_syntax/tests/snapshots"
-        let manifest = std.sys.Fs.read_text("$root/parser_fixtures__fixture_manifest.snap")?
-        let files = java_files("fixtures/java/syntax")?
-        let expected = [line.clone() for line in manifest.lines() if line.ends_with(".java")]
-        expected.sort()
-        let failures: Vec<str> = []
-        assert files.len() == expected.len()
-        for i in 0..files.len() {
-            let path = files[i].strip_prefix("fixtures/java/")?
-            assert path == expected[i]
-            let source = std.sys.Fs.read_text(files[i])?
-            let tree = parse(source)
-            let key = path.strip_suffix(".java")?.replace("/", "__").replace("-", "_")
-            let snapshot = std.sys.Fs.read_text("$root/parser_fixtures__$key.snap")?
-            let start = snapshot.find("input:\n")?
-            let actual = syntax_snapshot(tree).replace("\r\n", "\n")
-            if actual != snapshot[start..] {
-                failures.push(path.clone())
-            }
+        let failed = false
+        for file in java_files("fixtures/java/syntax")? {
+            let source = std.sys.Fs.read_text(file)?
+            let key = file.strip_prefix("fixtures/java/")?.strip_suffix(".java")?
+            let actual = syntax_snapshot(parse(source)).replace("\r\n", "\n")
+            if !snapshot("tests/$key.snap", actual)? { failed = true }
         }
-        if !failures.is_empty() { std.sys.Stdio.eprintln(std.text.join(failures, "\n")) }
-        assert failures.is_empty()
+        assert !failed
     }
 }
 

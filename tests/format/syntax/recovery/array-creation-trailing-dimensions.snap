@@ -1,0 +1,19 @@
+input:
+class ArrayCreationTrailingDimensions {
+    Object value = new String[1] @First [] @Second [];
+}
+
+@interface First {}
+@interface Second {}
+
+formatted:
+class ArrayCreationTrailingDimensions {
+  Object value = new String[1] @First [] @Second [];
+}
+
+@interface First {}
+
+@interface Second {}
+
+diagnostics:
+(none)

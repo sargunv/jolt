@@ -1,0 +1,8 @@
+formatted:
+class FloatingPointTypes {
+  float single;
+  double wide;
+}
+
+diagnostics:
+(none)

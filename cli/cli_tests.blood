@@ -76,8 +76,12 @@ priv fn Case.check(mut c: Case, args: Vec<str>, input: str, writes: bool)
     c.step += 1
     let suffix = if c.step == 1 { "" } else { "-${c.step}" }
     let name = "tests/cli/${c.name}$suffix.snap"
-    let expected = std.sys.Fs.read_text(name)?
     let actual = normalized(out, c.root)
+    if std.sys.Env.var("JOLT_UPDATE_SNAPSHOTS") == .Some("1") {
+        std.sys.write_text(name, "$actual\n")?
+        return
+    }
+    let expected = std.sys.Fs.read_text(name)?
     if expected.trim_end() != actual {
         std.sys.Stdio.eprintln("$name\n$actual")
         assert false

@@ -1,0 +1,12 @@
+input:
+module recovery.directive {
+  requires /* JOLT-TRIVIA:module-directive */ ;
+}
+
+formatted:
+module recovery.directive {
+  requires /* JOLT-TRIVIA:module-directive */ ;
+}
+
+diagnostics:
+code=java.parse.expected_syntax range=74..75 message=expected identifier

@@ -1,0 +1,9 @@
+formatted:
+class AnonymousCreation {
+  Runnable runnable = new Runnable() {
+    public void run() {}
+  };
+}
+
+diagnostics:
+(none)

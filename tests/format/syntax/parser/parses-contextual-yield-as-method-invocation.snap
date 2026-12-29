@@ -1,0 +1,11 @@
+formatted:
+class ContextualYield {
+  void method() {
+    this.yield();
+  }
+
+  void yield() {}
+}
+
+diagnostics:
+(none)

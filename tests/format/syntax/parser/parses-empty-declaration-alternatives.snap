@@ -1,0 +1,9 @@
+formatted:
+class EmptyDeclarations {}
+
+interface EmptyInterface {}
+
+@interface EmptyAnnotation {}
+
+diagnostics:
+(none)

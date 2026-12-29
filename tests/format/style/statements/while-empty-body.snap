@@ -1,0 +1,9 @@
+formatted:
+class Example {
+  void run() {
+    while (ready) {}
+  }
+}
+
+diagnostics:
+(none)

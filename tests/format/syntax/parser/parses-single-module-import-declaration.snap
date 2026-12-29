@@ -1,0 +1,7 @@
+formatted:
+import module java.base;
+
+class ModuleImport {}
+
+diagnostics:
+(none)

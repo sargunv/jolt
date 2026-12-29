@@ -1,0 +1,10 @@
+input:
+// JOLT-TRIVIA:eof-leading
+/* JOLT-TRIVIA:eof-trailing */
+
+formatted:
+// JOLT-TRIVIA:eof-leading
+/* JOLT-TRIVIA:eof-trailing */
+
+diagnostics:
+(none)

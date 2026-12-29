@@ -1,0 +1,10 @@
+formatted:
+class Example {
+  void method() {
+    boolean value =
+      xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx ? true : false;
+  }
+}
+
+diagnostics:
+(none)

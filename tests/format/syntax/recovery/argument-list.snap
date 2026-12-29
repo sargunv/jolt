@@ -1,0 +1,12 @@
+input:
+class C { void m() { call(first, /* orphan */ , second); } }
+
+formatted:
+class C {
+  void m() {
+    call(first, /* orphan */ , second);
+  }
+}
+
+diagnostics:
+code=java.parse.expected_syntax range=46..47 message=expected expression

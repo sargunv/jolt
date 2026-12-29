@@ -1,0 +1,23 @@
+input:
+$value value1 _value
+
+syntax:
+CompilationUnit
+  CompilationUnitItemList
+    FieldDeclaration
+      ClassType
+        ClassTypeSegmentList
+          ClassTypeSegmentNode
+            AnnotationList
+            Name
+              Identifier "$value" @ 0..6 trailing=[Whitespace " "]
+      VariableDeclaratorList
+        VariableDeclarator
+          Identifier "value1" @ 7..13 trailing=[Whitespace " "]
+    Bogus
+      Identifier "_value" @ 14..20
+  Eof "" @ 20..20
+
+diagnostics:
+code=java.parse.expected_syntax range=14..20 message=expected `;` after field declaration
+code=java.parse.unexpected_syntax range=14..20 message=unexpected token at top level
