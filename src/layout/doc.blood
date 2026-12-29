@@ -62,7 +62,7 @@ pub struct Docs {
     priv nodes: Vec<Layout>
     priv flags: Vec<u8>
     priv children: Vec<Doc>
-    priv texts: Vec<Span>
+    priv texts: Vec<(u32, u32)>
     priv reindented: Vec<(Span, Reindent)> = []
     priv literals: Vec<str> = []
 }
@@ -100,9 +100,11 @@ pub fn Docs.text_with(mut d: Docs, span: Span, indent: Reindent, flags: u8) -> D
     let width = if indent is .Comment(_) { comment_width(text) } else { columns }
     let bits = if multiline { flags | MULTILINE } else { flags }
     let summary = if multiline { BREAKS } else { 0 }
-    if indent is .None {
+    // Store ordinary source offsets at the same width as document IDs.
+    // The reindent table retains full offsets for unusually large files.
+    if indent is .None && span.end <= std.u32.MAX.to_u64() {
         let index = d.texts.len().to_u32()
-        d.texts.push(span)
+        d.texts.push((span.start.to_u32(), span.end.to_u32()))
         d.push(.Text(index, width, bits), summary)
     } else {
         let index = d.reindented.len().to_u32()
@@ -126,7 +128,8 @@ priv fn content(d: Docs, index: u32, flags: u8) -> (view str, Reindent) from { d
         let (span, indent) = d.reindented[i]
         return (span.text(d.source), indent)
     }
-    (d.texts[i].text(d.source), .None)
+    let (start, end) = d.texts[i]
+    (d.source[start.to_u64()..end.to_u64()], .None)
 }
 
 pub fn Docs.concat(mut d: Docs, docs: [Doc]) -> Doc {

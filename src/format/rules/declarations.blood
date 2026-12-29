@@ -31,24 +31,19 @@ pub fn Formatter.type_declaration(mut f: Formatter, n: u32) -> Doc {
 pub fn Formatter.method(mut f: Formatter, n: u32) -> Doc {
     let modifiers = f.field(n, .Modifiers)
     let params = f.field(n, .TypeParameters)
-    let head: Vec<Doc> = []
-    if params != NIL {
-        head.push(params)
-        head.push(SPACE)
-    }
-    if f.t.node(n).kind == .MethodDeclaration {
-        head.push(f.field(n, .ReturnAnnotations))
-        head.push(f.field(n, .ReturnType))
-        head.push(SPACE)
-    }
-    head.push(f.field(n, .Name))
     let throws = f.t.field(n, .Throws)
     let split = throws == .Empty && f.t.field(n, .Dimensions) == .Empty
     let close = f.t.field(n, .CloseParen)
     let inner = if split { Element.Empty } else { close }
-    head.push(f.delimited(n, f.t.field(n, .OpenParen), f.t.field(n, .Parameters), inner, .Plain))
-    head.push(f.field(n, .Dimensions))
-    let header = f.header(f.d.concat(head), [throws], if split { close } else { .Empty })
+    let head = f.d.concat([
+        params, if params != NIL { SPACE } else { NIL },
+        f.field(n, .ReturnAnnotations), f.field(n, .ReturnType),
+        if f.t.node(n).kind == .MethodDeclaration { SPACE } else { NIL },
+        f.field(n, .Name),
+        f.delimited(n, f.t.field(n, .OpenParen), f.t.field(n, .Parameters), inner, .Plain),
+        f.field(n, .Dimensions)
+    ])
+    let header = f.header(head, [throws], if split { close } else { .Empty })
     let body = f.t.field(n, .Body)
     let end = if body is .Token(token) { f.token(token) } else { f.spaced_node(body) }
     f.d.concat([modifiers, header, end])

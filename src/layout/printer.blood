@@ -40,13 +40,14 @@ priv struct Printer {
     priv starts_run: bool = false
     priv run_ended: bool = false
     priv suffixes: Vec<Command> = []
-    priv stack: Vec<Command>
+    priv stack: Vec<Command> = Vec.with_capacity(64)
     priv fit_stack: Vec<Fit> = Vec.with_capacity(32)
 }
 
 /// The sink can stop after the first chunk that differs in check mode.
 priv fn render(d: Docs, root: Doc, options: FormatOptions, final_newline: bool, write: str -> bool) -> bool {
-    let p = Printer { options, stack: [Command { doc: root }] }
+    let p = Printer { options }
+    p.stack.push(Command { doc: root })
     while !p.stack.is_empty() || !p.suffixes.is_empty() {
         let cmd = p.stack.pop() catch { NotFound {} => { p.flush_suffixes(); continue } }
         let indent = cmd.indent

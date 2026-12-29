@@ -193,8 +193,11 @@ priv fn HtmlTokens.tag(mut p: HtmlTokens, source: str, lines: [DocLine], tree: D
 }
 
 priv fn html_tokens(source: str, lines: [DocLine], tree: DocTree) -> HtmlTokens {
+    // Budget roughly one word per six bytes of prose. A long code sample
+    // or a table can be a single token, so cap the estimate per line.
+    let bytes = lines[lines.len() - 1].text.end - lines[0].text.start
     let p = HtmlTokens {
-        list: Vec.with_capacity(lines.len() * 8)
+        list: Vec.with_capacity(std.num.min(bytes / 6 + 1, lines.len() * 12))
         indents: Vec.with_capacity(lines.len())
     }
     for line in lines {

@@ -25,9 +25,9 @@ pub struct Formatter {
     priv has_types: bool
 }
 
-priv fn special_trivia(t: Tree, token: u32, kind: TriviaKind) -> view str from { t } {
+priv fn special_trivia(t: Tree, token: u32, kind: TriviaKind) -> str {
     for piece in t.leading(token) {
-        if piece.kind == kind { return piece.span.text(t.source) }
+        if piece.kind == kind { return piece.span.text(t.source).to_owned() }
     }
     ""
 }
@@ -47,12 +47,12 @@ pub fn format_parsed(t: Tree, options: FormatOptions, write: str -> bool) -> boo
     let root = f.node(t.root())
     f.settle(.None)
     for count in f.emitted { assert count == 1 }
-    let bom: str = special_trivia(t, 0, .ByteOrderMark).to_owned()
+    let bom = special_trivia(t, 0, .ByteOrderMark)
     if !bom.is_empty() && !write(bom) { return false }
     let eof = (t.tokens.len() - 1).to_u32()
     let open = eof > 0 && t.token(eof - 1).span.end == t.source.len() && is_open_literal(t, eof - 1)
     if !render(f.d, root, options, !open, write) { return false }
-    let sub: str = special_trivia(t, eof, .TrailingSubstitute).to_owned()
+    let sub = special_trivia(t, eof, .TrailingSubstitute)
     sub.is_empty() || write(sub)
 }
 

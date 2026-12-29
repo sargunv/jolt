@@ -53,14 +53,13 @@ priv fn Docs.binary_run(mut d: Docs, first: Doc, rest: [Doc]) -> Doc {
 /// Walk the left spine once. A change in precedence or a non-flattening
 /// operator closes the current group before starting the next one.
 pub fn Formatter.binary(mut f: Formatter, outer: u32) -> Doc {
-    let spine: Vec<u32> = [outer]
+    let n = outer
     let head = left_operand(f.t, outer)
     let leading: Vec<Doc> = []
     while head is .Node(left) {
-        let parent = spine[spine.len() - 1]
-        let .Some(next) = left_operation(f, parent, left) else { break }
-        spine.push(next)
-        leading.push(f.leading_comments(next))
+        let .Some(next) = left_operation(f, n, left) else { break }
+        n = next
+        if f.comments.has(.Node(n)) { leading.push(f.leading_comments(n)) }
         head = left_operand(f.t, next)
     }
     let first = f.d.concat([f.d.concat(leading), f.fmt(head)])
@@ -68,7 +67,7 @@ pub fn Formatter.binary(mut f: Formatter, outer: u32) -> Doc {
     let previous = Kind.Unknown
     let rest: Vec<Doc> = []
     let trailing = NIL
-    while (try spine.pop()).ok() is .Some(n) {
+    loop {
         if f.t.node(n).kind == .InstanceofExpression {
             first = f.d.binary_run(first, rest)
             rest.clear()
@@ -94,7 +93,11 @@ pub fn Formatter.binary(mut f: Formatter, outer: u32) -> Doc {
             previous = kind
             binary = true
         }
-        trailing = if spine.is_empty() { NIL } else { f.trailing_comments(n) }
+        if n == outer { break }
+        trailing = f.trailing_comments(n)
+        n = f.t.node(n).parent
+        // N6 may have skipped a pair of parentheses on the way down.
+        if f.t.node(n).kind == .ParenthesizedExpression { n = f.t.node(n).parent }
     }
     f.d.binary_run(first, rest)
 }

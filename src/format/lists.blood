@@ -88,6 +88,7 @@ pub fn Formatter.parenthesized(mut f: Formatter, owner: u32, open: Element, inne
 
 pub fn Formatter.joined(mut f: Formatter, list: Element, after: Doc) -> Doc {
     let (start, end) = f.t.bounds(list)
+    if end == start + 1 { return f.fmt(f.t.slots[start].child) }
     let parts = Vec.with_capacity<Doc>(end - start)
     let pending = false
     for i in start..end {

@@ -22,7 +22,6 @@ priv fn Formatter.control_body(mut f: Formatter, owner: u32, branch: Element) ->
 /// each keyword and trailing comments unwind in reverse nesting order.
 pub fn Formatter.if_statement(mut f: Formatter, n: u32) -> Doc {
     let parts: Vec<Doc> = []
-    let chain: Vec<u32> = []
     let current = n
     loop {
         parts.push(f.field(current, .IfKeyword))
@@ -34,14 +33,16 @@ pub fn Formatter.if_statement(mut f: Formatter, n: u32) -> Doc {
         if branch is .Node(next) && f.t.node(next).kind == .IfStatement && !f.t.node(next).malformed {
             parts.push(SPACE)
             parts.push(f.leading_comments(next))
-            chain.push(next)
             current = next
         } else {
             parts.push(f.control_body(current, branch))
             break
         }
     }
-    while (try chain.pop()).ok() is .Some(id) { parts.push(f.trailing_comments(id)) }
+    while current != n {
+        parts.push(f.trailing_comments(current))
+        current = f.t.node(current).parent
+    }
     f.d.concat(parts)
 }
 
