@@ -106,9 +106,7 @@ priv fn Parser.parse_modifier_list(mut p: Parser, context: ModifierContext) {
         }
     }
 
-    if p.pos == start {
-
-    } else {
+    if p.pos != start {
         let _ = p.complete(modifiers, .ModifierList)
     }
 }
@@ -129,9 +127,7 @@ priv fn Parser.parse_optional_annotations(mut p: Parser) {
     while p.lookahead().at_annotation_start() && p.advance_loop(mut guard) {
         p.parse_annotation()
     }
-    if p.pos == start {
-
-    } else {
+    if p.pos != start {
         let _ = p.complete(annotations, .AnnotationList)
     }
 }

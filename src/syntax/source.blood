@@ -43,6 +43,7 @@ pub struct Token {
     pub leading: u64
     pub trailing: u64
     pub after: u64
+    priv parent: u32 = std.u32.MAX
 }
 
 priv struct Lexed {
