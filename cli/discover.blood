@@ -1,5 +1,23 @@
 namespace jolt_cli
 
+/// The walk package also reads ripgrep's private ignore files. Jolt
+/// shares .ignore and Git's rules with other tools, but never .rgignore.
+priv layer Fs.ProjectIgnores: std.sys.Fs needs { std.sys.Fs } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        let entries = std.sys.Fs.list(dir)?
+        entries.retain { entry => entry.name != ".rgignore" }
+        move entries
+    }
+    // Ancestor ignore files are probed without listing their directories.
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path.ends_with("/.rgignore") || path.ends_with(r"\.rgignore") {
+            fail std.sys.IoError { path: path.clone(), kind: .NotFound }
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
 priv struct Root {
     priv order: u64
     priv path: str
@@ -19,7 +37,7 @@ priv struct Plan {
 /// roots once. Below a directory the walk never follows symlinks.
 priv fn Plan.add_roots(mut p: Plan, cwd: str, names: [str]) needs { std.sys.Fs } {
     let paths = Set.new<str>()
-    let ids = Set.new<(u64, u64, u64)>()
+    let roots: Vec<(Root, Option<std.sys.FileId>)> = []
     for i in 0..std.num.max(names.len(), 1) {
         let path = if names.len() == 0 { cwd.clone() } else { absolute(cwd, names[i]) }
         if !paths.insert(path.clone()) { continue }
@@ -27,28 +45,40 @@ priv fn Plan.add_roots(mut p: Plan, cwd: str, names: [str]) needs { std.sys.Fs }
         if info is .Some(stat) && stat.kind is .Dir | .File {
             let dir = stat.kind == .Dir
             if dir { p.directories = true }
-            if names.len() > 1 && stat.file_id() is .Some(id) && !ids.insert((id.dev, id.low, id.high)) {
-                continue
-            }
-            let location = if names.len() > 1 { std.sys.Fs.resolve(path) ?? path.clone() } else { path.clone() }
-            if p.locations.contains(location) { continue }
-            p.locations.insert(location.clone(), p.roots.len())
-            p.roots.push(Root { order: i, path: move path, location: move location, directory: dir })
+            let root = Root { order: i, path: move path, location: "", directory: dir }
+            roots.push((move root, stat.file_id()))
         } else {
             let error = Status.Unreadable("${display(cwd, path)}: path does not exist\n")
             p.jobs.push(Job { root: i, path: move path, error: .Some(move error) })
         }
     }
+    // For a list of individual files, deduplicate hard links by file ID.
+    // Directory walks instead distinguish each path under the directory.
+    let ids = Set.new<(u64, u64, u64)>()
+    let several = roots.len() > 1
+    for pair in move roots {
+        let (root, file_id) = move pair
+        if several {
+            if !p.directories && file_id is .Some(id) {
+                if !ids.insert((id.dev, id.low, id.high)) { continue }
+            } else {
+                root.location = std.sys.Fs.resolve(root.path) ?? root.path.clone()
+                if p.locations.contains(root.location) { continue }
+                p.locations.insert(root.location.clone(), p.roots.len())
+            }
+        }
+        p.roots.push(move root)
+    }
 }
 
 priv fn Plan.first(p: Plan, index: u64, location: str) -> u64 {
     let first = index
-    let ancestor = location.clone()
+    let ancestor: view str = location
     loop {
         if p.locations.lookup(ancestor) is .Some(i) && i < first { first = i }
         if first == 0 { break }
         let .Some(up) = parent(ancestor) else { break }
-        ancestor = move up
+        ancestor = up
     }
     first
 }
@@ -58,16 +88,16 @@ priv fn rebase(path: str, base: str, to: str) -> str {
     to.clone()
 }
 
-priv fn Plan.visit(mut p: Plan, mut r: Resolver, cwd: str, index: u64, found: str, error: Option<str>)
+priv fn Plan.visit(mut p: Plan, mut r: Resolver, cwd: str, index: u64, move path: str, error: Option<str>)
     needs { std.sys.Fs } {
     let named = !p.roots[index].directory
-    if error.is_none() && !named && !jolt.supports(found) { return }
+    let supported = jolt.supports(path)
+    if error.is_none() && !named && !supported { return }
     let overlap = p.directories && p.roots.len() > 1
     let first = index
-    let path = found.clone()
     let location = ""
     if overlap {
-        location = rebase(found, p.roots[index].path, p.roots[index].location)
+        location = rebase(path, p.roots[index].path, p.roots[index].location)
         if p.seen.contains(location) { return }
         first = p.first(index, location)
         if first != index {
@@ -77,12 +107,12 @@ priv fn Plan.visit(mut p: Plan, mut r: Resolver, cwd: str, index: u64, found: st
     let job = Job { root: p.roots[first].order, path: move path }
     if error is .Some(reason) {
         job.error = .Some(.Unreadable("${display(cwd, job.path)}: $reason\n"))
-    } else if !jolt.supports(job.path) {
+    } else if !supported {
         job.error = .Some(.Failed("${display(cwd, job.path)}: unsupported file extension\n"))
     } else {
-        let dir = parent(job.path) ?? cwd.clone()
+        let dir: view str = parent(job.path) ?? cwd
         let root = p.roots[first]
-        let target = if root.directory { root.path.clone() } else { dir.clone() }
+        let target: view str = if root.directory { root.path } else { dir }
         match try resolve_settings(mut r, dir, target) {
             .Err(problem) => job.error = .Some(.Failed("${problem.message}\n"))
             .Ok(id) => {
@@ -112,7 +142,7 @@ priv fn discover(cwd: str, names: [str], mut r: Resolver) -> Vec<Job> needs { st
     for i in 0..p.roots.len() {
         let path = p.roots[i].path.clone()
         if !p.roots[i].directory {
-            p.visit(mut r, cwd, i, path, .None)
+            p.visit(mut r, cwd, i, move path, .None)
             continue
         }
         let options = walk.Options.new([move path])
@@ -120,10 +150,10 @@ priv fn discover(cwd: str, names: [str], mut r: Resolver) -> Vec<Job> needs { st
         options.global_ignore = global.clone()
         options.sorted = false
         let files = walk.Walk.new(options)
-        while files.next() is .Some(entry) {
-            if entry.kind == .File { p.visit(mut r, cwd, i, entry.path, .None) }
+        while (provide { Fs.ProjectIgnores } { files.next() }) is .Some(entry) {
+            if entry.kind == .File { p.visit(mut r, cwd, i, move entry.path, .None) }
         }
-        for bad in files.all_errors() { p.visit(mut r, cwd, i, bad, .Some(walk_error(bad))) }
+        for bad in files.all_errors() { p.visit(mut r, cwd, i, bad.clone(), .Some(walk_error(bad))) }
     }
     p.jobs.sort_by { a, b =>
         if a.root == b.root { std.Ord.cmp(a.path, b.path) } else { std.Ord.cmp(a.root, b.root) }

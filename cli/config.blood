@@ -22,7 +22,7 @@ priv fn init(cwd: str) needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
 priv fn inspect(cwd: str, target: Target, list: bool) -> str needs { std.sys.Fs } fails { Problem } {
     let path = if target.path is .Some(name) { absolute(cwd, name) } else { cwd.clone() }
     let file = is_file(path) || jolt.supports(path)
-    let dir = if file { parent(path) ?? cwd.clone() } else { path.clone() }
+    let dir: view str = if file { parent(path) ?? cwd } else { path }
     let r = Resolver { projects: [Project { base: cwd.clone(), origin: "command line" }] }
     let index = resolve_settings(mut r, dir, dir)?
     let s = r.settings[index]

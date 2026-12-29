@@ -110,7 +110,8 @@ priv fn stdin(cwd: str, args: FormatArgs, mode: Mode, mut r: Resolver) -> u8
     let dir = cwd.clone()
     if args.stdin_filename is .Some(path) {
         if !jolt.supports(path) { fail Problem { message: "$path: unsupported stdin filename extension" } }
-        dir = parent(absolute(cwd, path)) ?? cwd.clone()
+        let name = absolute(cwd, path)
+        dir = (parent(name) ?? cwd).to_owned()
     }
     let index = resolve_settings(mut r, dir, dir)?
     let source = try { std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()? } catch {

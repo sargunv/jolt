@@ -21,7 +21,7 @@ priv fn Settings.apply(mut s: Settings, project: Project, index: u64) {
     if index != 0 { s.sources.push(index) }
 }
 
-priv fn load_project(base: str, path: str) -> Project needs { std.sys.Fs } fails { Problem } {
+priv fn load_project(base: view str, path: str) -> Project needs { std.sys.Fs } fails { Problem } {
     try {
         let text = read_text(path)?
         parse_project(base, path, text)?
@@ -67,7 +67,7 @@ priv fn resolver(cwd: str, args: FormatArgs) -> Resolver needs { std.sys.Fs } fa
         if args.config is .Some(name) {
             let path = absolute(cwd, name)
             if !is_file(path) { fail Problem { message: "$path: config file does not exist" } }
-            let base = parent(path) ?? cwd.clone()
+            let base: view str = parent(path) ?? cwd
             r.projects.push(load_project(base, path)?)
             s.apply(r.projects[1], 1)
         }
@@ -95,12 +95,12 @@ priv fn Resolver.load(mut r: Resolver, dir: str) -> Directory needs { std.sys.Fs
 }
 
 priv fn Resolver.discover(mut r: Resolver, dir: str, fallback: str) -> Settings needs { std.sys.Fs } fails { Problem } {
-    let path = dir.clone()
+    let path: view str = dir
     let stack: Vec<u64> = []
     let limit: Option<u64> = .None
     loop {
         let index = if r.dirs.index_of_str_opt(path) is .Some(i) { i } else {
-            let loaded = try r.load(path)
+            let loaded = try r.load(path.to_owned())
             r.dirs.ensure_str(path, move loaded)
         }
         stack.push(index)
@@ -111,7 +111,7 @@ priv fn Resolver.discover(mut r: Resolver, dir: str, fallback: str) -> Settings 
             _ => {}
         }
         let .Some(above) = parent(path) else { break }
-        path = move above
+        path = above
     }
     if limit is .Some(n) { stack.truncate(n) }
     let s = Settings {}
@@ -124,13 +124,13 @@ priv fn Resolver.discover(mut r: Resolver, dir: str, fallback: str) -> Settings 
     move s
 }
 
-priv fn resolve_settings(mut r: Resolver, dir: str, target: str) -> u64 needs { std.sys.Fs } fails { Problem } {
+priv fn resolve_settings(mut r: Resolver, dir: view str, target: view str) -> u64 needs { std.sys.Fs } fails { Problem } {
     if r.fixed { return 0 }
-    let fallback = if below(target, r.projects[0].base).is_some() { r.projects[0].base.clone() } else { target.clone() }
-    let key = (dir.clone(), fallback.clone())
+    let fallback = if below(target, r.projects[0].base).is_some() { r.projects[0].base.clone() } else { target.to_owned() }
+    let key = (dir.to_owned(), move fallback)
     let index = if r.resolved.index_of_opt(key) is .Some(i) { i } else {
         let result: Result<u64, Problem> = try {
-            let s = r.discover(dir, fallback)?
+            let s = r.discover(key.0, key.1)?
             r.settings.push(move s)
             r.settings.len() - 1
         }

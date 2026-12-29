@@ -364,6 +364,7 @@ test "CLI file selection" {
         c.write("src/gen/G.java", NESTED)?
         c.write("src/ignored/I.java", NESTED)?
         c.write("src/.ignore", "ignored/\n")?
+        c.write("src/.rgignore", "A.java\n")?
         c.write("other/O.java", NESTED)?
         c.check(["fmt", "--exclude", "src/Internal.java"], "", true)?
         c.check(["fmt", "--include", "other/*.java", "--check"], "", true)?

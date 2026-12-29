@@ -2,7 +2,7 @@ namespace jolt_cli
 
 priv fn separator(b: u8) -> bool { std.path.is_sep_in(std.path.host_flavor(), b) }
 
-priv fn below(path: str, base: str) -> Option<view str> from { path } {
+priv fn below(path: view str, base: str) -> Option<view str> from { path } {
     if !path.starts_with(base) { return .None }
     let n = base.len()
     if n == path.len() || (n > 0 && separator(base.byte(n - 1))) { return .Some(path[n..]) }
@@ -11,7 +11,7 @@ priv fn below(path: str, base: str) -> Option<view str> from { path } {
 
 priv fn join(base: str, child: str) -> str from {} { std.path.join_in(std.path.host_flavor(), base, child) }
 
-priv fn parent(path: str) -> Option<str> { (try std.path.parent_in(std.path.host_flavor(), path)).ok() }
+priv fn parent(path: str) -> Option<view str> { std.path.parent_view_in(std.path.host_flavor(), path) }
 
 /// Keep parent components in the user's spelling. Folding them before
 /// following symlinks would change both discovery and diagnostic paths.

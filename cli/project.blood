@@ -101,12 +101,12 @@ priv fn Project.files(mut p: Project, text: str, value: toml.Value) fails { Prob
     }
 }
 
-priv fn parse_project(base: str, path: str, text: str) -> Project fails { Problem } {
+priv fn parse_project(base: view str, path: str, text: str) -> Project fails { Problem } {
     let data = toml.parse(text) catch {
         toml.Error { offset, msg, .. } => fail toml_error(text, offset, 1, msg)
     }
     let .Table { entries } = data else { fail toml_error(text, 0, 1, "expected a table") }
-    let p = Project { base: base.clone(), origin: path.clone() }
+    let p = Project { base: base.to_owned(), origin: path.clone() }
     for entry in entries {
         match entry.key {
             "root" => {
