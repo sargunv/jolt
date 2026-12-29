@@ -48,6 +48,11 @@ priv struct Region {
     priv gaps: Vec<(u64, u64)> = []
 }
 
+priv struct Spill {
+    priv stack: Vec<(Type, u16)> = []
+    priv result: Option<u16> = .None
+}
+
 priv struct Code {
     priv regions: Vec<Region> = []
     priv break_level: u64 = 0
@@ -64,10 +69,12 @@ priv struct Code {
     priv locals: Vec<Type> = []
     priv stack: Vec<Type> = []
     priv depth: u16 = 0
-    priv local_offset: u16 = 0
+    priv mapping: Vec<u16> = []
+    priv spill: Spill = Spill {}
     priv has_blank: bool = false
     priv pending: Vec<u64> = []
     priv pending_frame: bool = false
+    priv falls: bool = true
     priv frames: Vec<Frame> = []
     priv initial_locals: Vec<Type> = []
 }
@@ -120,6 +127,7 @@ priv fn emit(mut code: Code, opcode: u8, consumed: u16, produced: Type) fails { 
         code.max_stack = std.num.max(code.max_stack, code.depth)
     }
     code.instructions.push_byte(opcode)
+    code.falls = !(opcode is 0xa7 | 0xaa | 0xab | 0xac | 0xad | 0xae | 0xaf | 0xb0 | 0xb1 | 0xbf)
 }
 
 priv fn jump(mut code: Code, opcode: u8, consumed: u16) -> u64 fails { Limit } {
@@ -181,6 +189,6 @@ priv fn merge_locals(mut code: Code, other: [Type]) {
 // All jumps to an unconditional forward branch share its destination.
 priv fn forward(mut code: Code) -> Vec<u64> fails { Limit } {
     let exits = std.mem.replace(mut code.pending, [])
-    exits.push(jump(mut code, 0xa7, 0)?)
+    if code.falls || code.pending_frame { exits.push(jump(mut code, 0xa7, 0)?) }
     exits
 }

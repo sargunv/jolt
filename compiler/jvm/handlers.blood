@@ -68,10 +68,17 @@ priv fn emit_transfer(mut code: Code, mut pool: Pool, mut names: Names, trees: T
     if stmt.kind is .Return(.Some(id)) | .Yield(id) {
         ty = expression(trees, id).ty
         emit_expr(mut code, mut pool, mut names, trees, id)?
-        for i in level..code.regions.len() {
-            if code.regions[i].cleanup is .Finally(_) {
-                saved = .Some(store_temp(mut code, ty)?)
-                break
+        if stmt.kind is .Yield(_) && code.spill.result is .Some(slot) {
+            local_access(mut code, ty, slot, true)?
+            code.locals[slot.to_u64()] = ty
+            if slots(ty) == 2 { code.locals[slot.to_u64() + 1] = VOID }
+            saved = .Some(slot)
+        } else {
+            for i in level..code.regions.len() {
+                if code.regions[i].cleanup is .Finally(_) {
+                    saved = .Some(store_temp(mut code, ty)?)
+                    break
+                }
             }
         }
     }
@@ -84,7 +91,12 @@ priv fn emit_transfer(mut code: Code, mut pool: Pool, mut names: Names, trees: T
         if abrupt { replaced = true; break }
     }
     if !replaced {
-        if !pending.is_empty() || stmt.kind is .Return(_) { mark_line(mut code, line_number(trees, stmt.pos)) }
+        if stmt.kind is .Yield(_) {
+            for i in 0..code.spill.stack.len() {
+                let (item, slot) = code.spill.stack[code.spill.stack.len() - 1 - i]
+                local_access(mut code, item, slot, false)?
+            }
+        } else if !pending.is_empty() || stmt.kind is .Return(_) { mark_line(mut code, line_number(trees, stmt.pos)) }
         if saved is .Some(slot) { local_access(mut code, ty, slot, false)? }
         if stmt.kind is .Return(_) {
             if ty == VOID { emit(mut code, 0xb1, 0, VOID)? }
@@ -94,6 +106,7 @@ priv fn emit_transfer(mut code: Code, mut pool: Pool, mut names: Names, trees: T
             if stmt.kind is .Yield(_) {
                 code.yields.append_move(move exits)
                 pop(mut code, slots(ty))?
+                for i in 0..code.spill.stack.len() { pop(mut code, slots(code.spill.stack[i].0))? }
             } else if stmt.kind is .Break { code.breaks.append_move(move exits) }
             else { code.continues.append_move(move exits) }
         }
@@ -148,6 +161,9 @@ priv fn normal_exit(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
 
 priv fn emit_try(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, index: u32, result: Type) -> bool fails { Limit } {
     let tree = trees.tries[index.to_u64()]
+    if tree.catches.is_empty() && tree.monitor.is_none() && tree.cleanup.is_none() {
+        return emit_block(mut code, mut pool, mut names, trees, result, tree.body)?
+    }
     let level = code.regions.len()
     let base = code.locals.len()
     let last = tree.body.end
@@ -186,8 +202,11 @@ priv fn emit_try(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees,
         }
         handler_entry(mut code, entry, arm.parameter.ty)?
         mark_line(mut code, line_number(trees, arm.pos))
-        let _ = store_temp(mut code, arm.parameter.ty)?
+        let mapping = code.mapping.len()
+        let slot = store_temp(mut code, arm.parameter.ty)?
+        map_slot(mut code, arm.slot, slot)
         let stops = emit_block(mut code, mut pool, mut names, trees, result, arm.body)?
+        code.mapping.truncate(mapping)
         code.locals.truncate(entry.len())
         if !stops {
             let branch = tree.cleanup.is_some() || i + 1 < tree.catches.len()

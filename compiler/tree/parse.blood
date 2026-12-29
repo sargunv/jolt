@@ -630,6 +630,7 @@ priv fn Parser.case_label(p: Parser, mut ctx: Context, mut arm: Case, label: jol
 
 priv fn Parser.switch_tree(p: Parser, mut ctx: Context, item: jolt.Element, value: bool) -> u32 {
     let t = p.tree
+    let before = ctx.trees.tries.len()
     let selector = p.expr(mut ctx, t.child(item, .Selector))
     let tree = Switch { pos: p.position(item), end: p.position(t.child(t.child(item, .Body), .CloseBrace)), selector }
     let (a, b) = t.bounds(t.child(t.child(item, .Body), .Entries))
@@ -663,6 +664,7 @@ priv fn Parser.switch_tree(p: Parser, mut ctx: Context, item: jolt.Element, valu
         }
         tree.cases.push(move arm)
     }
+    tree.spill = value && ctx.trees.tries.len() != before
     let index = ctx.trees.switches.len().to_u32()
     ctx.trees.switches.push(move tree)
     index
@@ -714,7 +716,10 @@ priv fn Parser.try_tree(p: Parser, mut ctx: Context, item: jolt.Element) -> u32 
         tree.catches.push(move arm)
     }
     let cleanup = t.child(item, .Finally)
-    if cleanup != .Empty { tree.cleanup = .Some(p.block(mut ctx, t.child(cleanup, .Body))) }
+    if cleanup != .Empty {
+        let block = p.block(mut ctx, t.child(cleanup, .Body))
+        if block.start != block.limit { tree.cleanup = .Some(block) }
+    }
     let index = ctx.trees.tries.len().to_u32()
     ctx.trees.tries.push(move tree)
     index

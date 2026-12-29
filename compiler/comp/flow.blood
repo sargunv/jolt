@@ -188,7 +188,7 @@ priv fn Flow.expr(mut f: Flow, mut log: Diagnostics, id: ExprId) {
     }
 }
 
-priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block) -> bool {
+priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block, shared: bool = false) -> bool {
     let base = f.variables.len()
     let abrupt = false
     for i in body.start.to_u64()..body.limit.to_u64() {
@@ -274,8 +274,10 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block) -> bool {
         }
         if abrupt { break }
     }
-    f.variables.truncate(base)
-    f.state.truncate(base)
+    if !shared {
+        f.variables.truncate(base)
+        f.state.truncate(base)
+    }
     abrupt
 }
 
@@ -350,13 +352,22 @@ priv fn Flow.switch_flow(mut f: Flow, mut log: Diagnostics, index: u32, value: b
     for j in 0..f.trees.switches[i].cases.len() {
         let body = f.trees.switches[i].cases[j].body
         fallback = fallback || f.trees.switches[i].cases[j].fallback
-        if falls { f.join(entry) } else { f.state = entry.clone() }
-        falls = !f.block(mut log, body)
+        if falls { f.join(entry) } else {
+            f.state = entry.clone()
+            while f.state.len() < f.variables.len() { f.state.push(.Unassigned) }
+        }
+        for k in entry.len()..f.state.len() {
+            if f.state[k] == .Assigned { f.state[k] = .Maybe }
+        }
+        let shared = !f.trees.switches[i].cases[j].rule
+        falls = !f.block(mut log, body, shared)
         if falls && f.trees.switches[i].cases[j].rule {
             f.breaks.push(f.state.clone())
             falls = false
         }
     }
+    f.variables.truncate(entry.len())
+    f.state.truncate(entry.len())
     if value { return !join_exits(mut f.state, mut f.yields, base, false) }
     if !fallback { f.breaks.push(move entry) }
     !join_exits(mut f.state, mut f.breaks, base, falls)

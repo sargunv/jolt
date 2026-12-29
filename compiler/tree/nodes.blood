@@ -195,6 +195,7 @@ priv struct Case {
 }
 
 priv struct Switch {
+    priv spill: bool = false
     priv end: Position
     priv selector: ExprId
     priv cases: Vec<Case> = []
@@ -203,6 +204,7 @@ priv struct Switch {
 }
 
 priv struct Catch {
+    priv slot: u16 = 0
     priv pos: Position
     priv parameter: Parameter
     priv alternatives: Vec<Thrown> = []

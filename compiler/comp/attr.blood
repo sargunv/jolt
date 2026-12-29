@@ -339,6 +339,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     log.error(expr.pos, "non-static.cant.be.ref", "non-static method referenced from a static context")
                 }
                 record_throws(mut env, symbols, method.id, Position { file: expr.pos.file, offset: open })
+                expr.pos.offset = open
                 expr.kind = .Invoke(target, Member { owner: method.owner, name, descriptor: method.descriptor, flags: method.flags, interface: method.interface }, args)
                 expr.ty = method.result
             }
@@ -411,7 +412,7 @@ priv fn attr_condition(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
 
 // A lexical block owns the tail of the local scope and its JVM slots.
 // Return true when control cannot fall through the end of the block.
-priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, body: Block) -> bool
+priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, body: Block, shared: bool = false) -> bool
     needs { std.sys.Fs } fails { classpath.Error } {
     let base = env.locals.len()
     let slot = env.slot
@@ -534,12 +535,16 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
             .Empty => {}
         }
     }
+    if !shared { end_scope(mut env, slot, base) }
+    abrupt
+}
+
+priv fn end_scope(mut env: Env, slot: u16, base: u64) {
     env.slot = slot
     while env.locals.len() > base {
         let last = env.locals.keys_view()[env.locals.len() - 1]
         let _ = env.locals.remove(last)
     }
-    abrupt
 }
 
 priv fn duplicate_variable(mut log: Diagnostics, symbols: Symbols, env: Env, variable: Parameter) {

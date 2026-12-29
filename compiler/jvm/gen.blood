@@ -37,12 +37,18 @@ priv fn family(ty: Type) -> u8 {
     }
 }
 
-// Instance initializers have their own scope after the constructor
-// parameters and any prologue locals. Slot zero is always the receiver.
-priv fn physical_slot(code: Code, index: u16) -> u16 fails { Limit } {
-    if index == 0 { return 0 }
-    if index >= std.u16.MAX - code.local_offset { fail .Code }
-    index + code.local_offset
+// Source locals use lexical slots. Temporaries for handlers, switches
+// and constructors exist only in the JVM frame. Bind a source slot when
+// its declaration is emitted, including each copy of a finally block.
+priv fn map_slot(mut code: Code, index: u16, slot: u16) {
+    let i = index.to_u64()
+    while code.mapping.len() < i { code.mapping.push(code.mapping.len().to_u16()) }
+    code.mapping.truncate(i)
+    code.mapping.push(slot)
+}
+
+priv fn physical_slot(code: Code, index: u16) -> u16 {
+    if index.to_u64() < code.mapping.len() { code.mapping[index.to_u64()] } else { index }
 }
 
 priv fn local_access(mut code: Code, ty: Type, slot: u16, store: bool) fails { Limit } {
@@ -213,7 +219,7 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
         .Null => emit(mut code, 0x01, 0, Type { base: .Null })?
         .Update(_, _, _) | .Assign(_, _, _) => emit_assignment(mut code, mut pool, mut names, trees, expr, true)?
         .Local(index) => {
-            let slot = physical_slot(code, index)?
+            let slot = physical_slot(code, index)
             local_access(mut code, expr.ty, slot, false)?
         }
         .Field(target, field) => {
@@ -254,6 +260,7 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
             let index = pool.put(names, reference)?
             let special = target is .Some(receiver) && expression(trees, receiver).kind is .Super
             let opcode: u8 = if is_static { 0xb8 } else if special { 0xb7 } else if method.interface { 0xb9 } else { 0xb6 }
+            mark_line(mut code, line_number(trees, expr.pos))
             emit(mut code, opcode, consumed, expr.ty)?
             code.instructions.push_u16_be(index)
             if opcode == 0xb9 {
@@ -297,7 +304,7 @@ priv fn method_code(mut pool: Pool, mut names: Names, trees: Trees, owner: Name,
     }
     for param in method.params { reserve_local(mut code, param, true) }
     code.initial_locals = frame_locals(code)
-    if !emit_block(mut code, mut pool, mut names, trees, method.result, body)? {
+    if !emit_block(mut code, mut pool, mut names, trees, method.result, body, true)? {
         mark_line(mut code, line_number(trees, body.end))
         emit(mut code, 0xb1, 0, VOID)?
     }
@@ -311,8 +318,9 @@ priv fn method_code(mut pool: Pool, mut names: Names, trees: Trees, owner: Name,
     code
 }
 
-priv fn emit_block(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, result: Type, body: Block) -> bool fails { Limit } {
+priv fn emit_block(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, result: Type, body: Block, keep_locals: bool = false) -> bool fails { Limit } {
     let base = code.locals.len()
+    let mapping = code.mapping.len()
     let abrupt = false
     for i in body.start.to_u64()..body.limit.to_u64() {
         if abrupt { break }
@@ -324,21 +332,23 @@ priv fn emit_block(mut code: Code, mut pool: Pool, mut names: Names, trees: Tree
         match stmt.kind {
             .Block(block) => abrupt = emit_block(mut code, mut pool, mut names, trees, result, block)?
             .Initializer(block) => {
-                let saved = code.local_offset
-                code.local_offset = (code.locals.len() - 1).to_u16()
+                let saved = std.mem.replace(mut code.mapping, [])
                 abrupt = emit_block(mut code, mut pool, mut names, trees, result, block)?
-                code.local_offset = saved
+                code.mapping = move saved
             }
             .Declare(var, index) => {
-                let slot = physical_slot(code, index)?
                 let ty = var.variable.ty
-                if slot > std.u16.MAX - slots(ty) { fail .Code }
+                if code.locals.len() + slots(ty).to_u64() > 65535 { fail .Code }
+                let slot = code.locals.len().to_u16()
                 code.max_locals = std.num.max(code.max_locals, slot + slots(ty))
+                for _ in 0..slots(ty) { code.locals.push(ERROR) }
                 if var.init is .Some(init) {
                     emit_expr(mut code, mut pool, mut names, trees, init)?
                     local_access(mut code, ty, slot, true)?
-                }
-                reserve_local(mut code, ty, var.init.is_some())
+                    code.locals[slot.to_u64()] = ty
+                    if slots(ty) == 2 { code.locals[slot.to_u64() + 1] = VOID }
+                } else { code.has_blank = true }
+                map_slot(mut code, index, slot)
             }
             .If(cond, yes, no) => {
                 if expression(trees, cond).kind is .Literal(.Integer(n)) {
@@ -415,6 +425,8 @@ priv fn emit_block(mut code: Code, mut pool: Pool, mut names: Names, trees: Tree
             .Empty => {}
         }
     }
+    if keep_locals { return abrupt }
+    if code.locals.len() != base && !abrupt { mark_line(mut code, line_number(trees, body.end)) }
     if code.locals.len() != base && !code.pending.is_empty() {
         let pc = code.instructions.len()
         resolve_pending(mut code, pc)?
@@ -422,6 +434,7 @@ priv fn emit_block(mut code: Code, mut pool: Pool, mut names: Names, trees: Tree
         mark_line(mut code, line_number(trees, body.end))
     }
     code.locals.truncate(base)
+    code.mapping.truncate(mapping)
     abrupt
 }
 
@@ -429,7 +442,7 @@ priv fn emit_assignment(mut code: Code, mut pool: Pool, mut names: Names, trees:
     match expr.kind {
         .Update(operand, delta, prefix) => {
             let .Local(index) = expression(trees, operand).kind else { fail .Code }
-            let slot = physical_slot(code, index)?
+            let slot = physical_slot(code, index)
             if expr.ty != INT {
                 let ty = promote(INT, expr.ty)
                 local_access(mut code, expr.ty, slot, false)?
@@ -485,7 +498,7 @@ priv fn emit_assignment(mut code: Code, mut pool: Pool, mut names: Names, trees:
             match target {
                 .Index(_, _) => emit(mut code, 0x4f + array_family(expr.ty), 2 + width, VOID)?
                 .Local(index) => {
-                    let slot = physical_slot(code, index)?
+                    let slot = physical_slot(code, index)
                     local_access(mut code, expr.ty, slot, true)?
                     if code.has_blank {
                         code.locals[slot.to_u64()] = expr.ty

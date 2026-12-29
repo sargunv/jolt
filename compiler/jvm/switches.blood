@@ -73,6 +73,22 @@ priv fn switch_table(mut code: Code, trees: Trees, tree: Switch) -> (u64, u64, V
 
 priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, index: u32, result: Type) -> bool fails { Limit } {
     let tree = trees.switches[index.to_u64()]
+    let value = tree.result != VOID
+    let base = code.locals.len()
+    let previous = if value { std.mem.replace(mut code.spill, Spill {}) } else { Spill {} }
+    // Exception handlers start with just the exception on the operand
+    // stack. Save enclosing operands once and reload them at every yield.
+    if tree.spill {
+        while !code.stack.is_empty() {
+            let ty = code.stack[code.stack.len() - 1]
+            let slot = store_temp(mut code, ty)?
+            code.spill.stack.push((ty, slot))
+        }
+        if code.locals.len() + slots(tree.result).to_u64() > 65535 { fail .Code }
+        code.spill.result = .Some(code.locals.len().to_u16())
+        reserve_local(mut code, tree.result, false)
+        code.max_locals = std.num.max(code.max_locals, code.locals.len().to_u16())
+    }
     mark_line(mut code, line_number(trees, tree.pos))
     emit_expr(mut code, mut pool, mut names, trees, tree.selector)?
     if tree.cases.is_empty() {
@@ -80,21 +96,23 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
         return false
     }
     let (pc, at, patches) = switch_table(mut code, trees, tree)?
-    let value = tree.result != VOID
     let level = if value { code.yield_level } else { code.break_level }
     if value { code.yield_level = code.regions.len() } else { code.break_level = code.regions.len() }
     let outer = if value { std.mem.replace(mut code.yields, []) } else { std.mem.replace(mut code.breaks, []) }
     let offsets: Vec<u32> = []
     let fallback = tree.cases.len()
     let entry = save_locals(code)
+    let scope = code.locals.len()
+    let mapping = code.mapping.len()
     let abrupt = true
     for i in 0..tree.cases.len() {
         let arm = tree.cases[i]
         if arm.fallback { fallback = i }
         offsets.push((code.instructions.len() - pc).to_u32())
-        if !entry.is_empty() { code.locals = entry.clone() }
+        for j in 0..entry.len() { code.locals[j] = entry[j] }
+        for j in scope..code.locals.len() { code.locals[j] = ERROR }
         code.pending_frame = true
-        abrupt = emit_block(mut code, mut pool, mut names, trees, result, arm.body)?
+        abrupt = emit_block(mut code, mut pool, mut names, trees, result, arm.body, !arm.rule)?
         if !abrupt && arm.rule && i + 1 < tree.cases.len() {
             let exits = forward(mut code)?
             code.breaks.append_move(move exits)
@@ -118,6 +136,7 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
                 code.pending_frame = true
             }
             code.instructions.truncate(branch)
+            code.falls = true
             if !code.lines.is_empty() && code.lines[code.lines.len() - 1].pc.to_u64() == branch { code.lines.truncate(code.lines.len() - 1) }
             if code.pending_frame { break }
         }
@@ -125,13 +144,25 @@ priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Tre
     for branch in exits {
         if branch < code.instructions.len() { code.pending.push(branch) }
     }
+    code.mapping.truncate(mapping)
+    code.locals.truncate(scope)
     if value {
         mark_line(mut code, line_number(trees, tree.end))
+        for i in 0..code.spill.stack.len() {
+            let ty = code.spill.stack[code.spill.stack.len() - 1 - i].0
+            code.stack.push(ty)
+            code.depth += slots(ty)
+        }
+        code.spill = move previous
+        code.locals.truncate(base)
         code.stack.push(tree.result)
         code.depth += slots(tree.result)
     }
     offsets.push((code.instructions.len() - pc).to_u32())
-    if fallback == tree.cases.len() { code.pending_frame = true }
+    if fallback == tree.cases.len() {
+        resolve_pending(mut code, code.instructions.len())?
+        code.pending_frame = true
+    }
     code.instructions.put_u32_be(at, offsets[fallback])
     for (address, target) in patches {
         code.instructions.put_u32_be(address, if target == tree.cases.len() { offsets[fallback] } else { offsets[target] })
