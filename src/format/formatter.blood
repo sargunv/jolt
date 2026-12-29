@@ -21,6 +21,7 @@ pub struct Formatter {
     priv by_verbatim: std.BitSet = std.BitSet.new()
     priv last_token: Option<u32> = .None
     priv pending: Option<PendingRun> = .None
+    priv members: Vec<Member> = []
     priv has_types: bool
 }
 

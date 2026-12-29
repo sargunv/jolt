@@ -30,6 +30,18 @@ priv fn link(t: Tree, id: u32) -> Option<Link> {
     .Some(Link { node: id, receiver: t.field(id, field) })
 }
 
+/// On the way back up, a qualified call wraps its receiver in a form node.
+/// Every other receiver is a direct child of the next link.
+priv fn parent_link(t: Tree, child: u32) -> Link {
+    let parent = t.node(child).parent
+    let receiver = Element.Node(child)
+    if t.node(parent).kind == .QualifiedMethodInvocation {
+        Link { node: t.node(parent).parent, form: .Some(parent), receiver }
+    } else {
+        Link { node: parent, receiver }
+    }
+}
+
 priv fn Formatter.segment(mut f: Formatter, part: Link) -> Doc {
     let n = part.node
     if part.form is .Some(form) { return f.invocation_segment(form) }
@@ -61,55 +73,61 @@ priv struct Member {
 
 /// Each call is a segment. Consecutive fields share a segment. One final
 /// call can hang from a quiet chain when its own arguments need to break.
-priv fn Docs.member_chain(mut d: Docs, root: Doc, mut chain: Vec<Member>, join: bool, quiet: bool) -> Doc {
-    if chain.is_empty() { return root }
+priv fn Formatter.member_chain(mut f: Formatter, root: Doc, base: u64, join: bool, quiet: bool) -> Doc {
+    if f.members.len() == base { return root }
+    defer f.members.truncate(base)
     let head = root
     let rest: Vec<Doc> = []
     let fields: Vec<Doc> = []
-    let start = 0u64
-    while start < chain.len() {
+    let start = base
+    while start < f.members.len() {
         let end = start + 1
-        if !chain[start].call {
-            while end < chain.len() && !chain[end].call { end += 1 }
+        if !f.members[start].call {
+            while end < f.members.len() && !f.members[end].call { end += 1 }
         }
-        let doc = chain[start].doc
+        let doc = f.members[start].doc
         if start + 1 < end {
             fields.clear()
-            for i in start..end { fields.push(chain[i].doc) }
-            doc = d.concat(fields)
+            for i in start..end { fields.push(f.members[i].doc) }
+            doc = f.d.concat(fields)
         }
-        if join && start == 0 { head = d.concat([head, doc]) }
+        if join && start == base { head = f.d.concat([head, doc]) }
         else { rest.append_copy([SOFT_LINE, doc]) }
         start = end
     }
-    let last_call = chain[chain.len() - 1].call
-    chain.clear()
-    if rest.is_empty() { return d.group(head) }
+    let last_call = f.members[f.members.len() - 1].call
+    if rest.is_empty() { return f.d.group(head) }
     if rest.len() == 2 && quiet && last_call {
-        return d.concat([head, d.hang(SOFT_LINE, rest[1])])
+        return f.d.concat([head, f.d.hang(SOFT_LINE, rest[1])])
     }
-    d.group(d.concat([head, d.indent(d.concat(rest))]))
+    f.d.group(f.d.concat([head, f.d.indent(f.d.concat(rest))]))
 }
 
+/// Walk down to the head for leading comments, then follow parent links
+/// back to the outer expression. Nested arguments use their own suffix
+/// of the member stack.
 pub fn Formatter.spine(mut f: Formatter, outer: u32) -> Doc {
-    let links: Vec<Link> = []
+    let base = f.members.len()
+    let part = Link { node: outer }
     let leading: Vec<Doc> = []
     let head = Element.Node(outer)
-    while head is .Node(n) && link(f.t, n) is .Some(part) {
+    while head is .Node(n) && link(f.t, n) is .Some(next) {
+        part = next
         if n != outer && f.comments.has(head) { leading.push(f.leading_comments(n)) }
         if part.form is .Some(form) && f.comments.has(.Node(form)) { leading.push(f.leading_comments(form)) }
-        links.push(part)
         head = part.receiver
     }
-    leading.push(f.fmt(head))
-    let formatted = f.d.concat(leading)
+    let formatted = f.fmt(head)
+    if !leading.is_empty() {
+        leading.push(formatted)
+        formatted = f.d.concat(leading)
+    }
     let simple = f.t.kind(head) == .NameExpression
     let root_quiet = head != .Empty && !has_side(f.comments, head, .Trailing)
-    let chain: Vec<Member> = []
     let join = false
     let quiet = false
     let member_quiet = true
-    while (try links.pop()).ok() is .Some(part) {
+    loop {
         let n = part.node
         let kind = f.t.node(n).kind
         let segment = f.segment(part)
@@ -125,18 +143,20 @@ pub fn Formatter.spine(mut f: Formatter, outer: u32) -> Doc {
         let node_quiet = !has_side(f.comments, .Node(n), .Trailing)
         if part.form.is_some() || kind == .FieldAccessExpression {
             let dot_quiet = !has_side(f.comments, dot, .Leading)
-            if chain.is_empty() {
+            if f.members.len() == base {
                 quiet = root_quiet && dot_quiet
                 join = simple && quiet
             } else { quiet = quiet && member_quiet && dot_quiet }
             member_quiet = node_quiet && !(part.form is .Some(form) && has_side(f.comments, .Node(form), .Trailing))
-            chain.push(Member { doc, call: part.form.is_some() })
-            continue
+            f.members.push(Member { doc, call: part.form.is_some() })
+        } else {
+            formatted = f.member_chain(formatted, base, join, quiet)
+            formatted = f.d.concat([formatted, doc])
+            simple = kind is .ThisExpression | .SuperExpression | .ClassLiteralExpression
+            root_quiet = node_quiet
         }
-        formatted = f.d.member_chain(formatted, mut chain, join, quiet)
-        formatted = f.d.concat([formatted, doc])
-        simple = kind is .ThisExpression | .SuperExpression | .ClassLiteralExpression
-        root_quiet = node_quiet
+        if n == outer { break }
+        part = parent_link(f.t, n)
     }
-    f.d.member_chain(formatted, mut chain, join, quiet)
+    f.member_chain(formatted, base, join, quiet)
 }
