@@ -1,0 +1,18 @@
+namespace jolt
+
+pub fn Parser.pattern_start(p: Parser) -> Option<PatternStart> {
+    let lookahead = p.lookahead()
+    lookahead.skip_variable_modifiers()
+    if !lookahead.at_non_void_type_start() {
+        return .None
+    }
+
+    let _ = lookahead.skip_type()
+    if lookahead.at_variable_identifier() {
+        .Some(PatternStart.Type)
+    } else if lookahead.at(.LParen) {
+        .Some(PatternStart.Record)
+    } else {
+        .None
+    }
+}

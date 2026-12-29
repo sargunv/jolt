@@ -1,0 +1,107 @@
+namespace jolt
+
+pub fn Parser.expect_type_identifier(mut p: Parser, message: str) {
+    if p.at_type_identifier() {
+        p.bump()
+    } else if p.lookahead().at_name_segment() {
+        p.error("restricted_type_identifier", message)
+        p.bump()
+    } else {
+        p.error_expected(message)
+    }
+}
+
+/// Eats an identifier, which cannot be `_`.
+pub fn Parser.expect_named_identifier(mut p: Parser, message: str) {
+    if p.lookahead().at_name_segment() {
+        p.bump()
+    } else {
+        p.error_expected(message)
+    }
+}
+
+/// Eats an identifier or the unnamed variable `_`.
+pub fn Parser.expect_variable_identifier(mut p: Parser, message: str) {
+    if p.lookahead().at_variable_identifier() {
+        p.bump()
+    } else {
+        p.error_expected(message)
+    }
+}
+
+/// A qualified name. Returns whether there was one; reports a diagnostic
+/// otherwise.
+pub fn Parser.consume_qualified_name_required(mut p: Parser) -> bool {
+    let consumed = p.consume_qualified_name_contents().is_some()
+    if !consumed {
+        p.error_expected("expected identifier")
+    }
+    consumed
+}
+
+/// A qualified name, then (when anything but a `stops` token or the next
+/// name follows) a `Bogus` up to one of those: a name ends where another
+/// name, such as a contextual keyword or the next directive, starts.
+pub fn Parser.consume_qualified_name_required_until(mut p: Parser, stops: TokenSet) {
+    let parsed_name = p.consume_qualified_name_contents()
+    let at_boundary = p.at_qualified_name_boundary(stops)
+
+    if parsed_name.is_some() && at_boundary {
+        return
+    }
+    if parsed_name.is_none() && at_boundary {
+        p.error_expected("expected identifier")
+        return
+    }
+
+    let name = match parsed_name {
+        .Some(name) => name.first,
+        .None => p.pending,
+    }
+    p.error_expected("expected identifier")
+    while !p.at_qualified_name_boundary(stops) {
+        p.bump()
+    }
+    let _ = p.complete(name, .Bogus)
+}
+
+priv fn Parser.at_qualified_name_boundary(p: Parser, stops: TokenSet) -> bool {
+    p.at_eof() || p.at_any(stops) || p.lookahead().at_name_segment()
+}
+
+priv fn Parser.consume_qualified_name_contents(mut p: Parser) -> Option<Completed> {
+    if !p.lookahead().at_name_segment() {
+        return .None
+    }
+
+    let name = p.pending
+    if p.nth(1) != .Dot || p.nth(2) != .Identifier {
+        p.bump()
+        return .Some(p.complete(name, .Name))
+    }
+
+    let first_segment = p.pending
+    p.parse_annotations()
+    p.bump()
+    let _ = p.complete(first_segment, .QualifiedNameSegmentNode)
+    p.bump()
+
+    let remaining_segments = p.pending
+    loop {
+        let segment = p.pending
+        p.parse_annotations()
+        p.bump()
+        let _ = p.complete(segment, .QualifiedNameSegmentNode)
+        if !p.at(.Dot) || p.nth(1) != .Identifier {
+            break
+        }
+        p.bump()
+    }
+    let _ = p.complete(remaining_segments, .NameSegmentDotList)
+    .Some(p.complete(name, .QualifiedName))
+}
+
+pub fn Parser.at_type_identifier(p: Parser) -> bool {
+    p.current() == .Identifier
+        && !(p.current_text() is "permits" | "record" | "sealed" | "var" | "yield")
+}

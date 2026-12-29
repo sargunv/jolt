@@ -1,0 +1,358 @@
+namespace jolt
+
+pub fn Parser.parse_type(mut p: Parser) -> Completed {
+    let ty = p.pending
+    let lookahead = p.lookahead()
+    let _ = lookahead.skip_annotations()
+    let starts_class_type = lookahead.at_name_segment()
+
+    let base_kind: Kind = if starts_class_type {
+        let segments = p.pending
+        let segment = p.pending
+        p.parse_annotations()
+        p.parse_class_type_tail_from(segments, segment)
+        .ClassType
+    } else {
+        p.parse_annotations()
+        if p.lookahead().at_primitive_type_start() {
+            p.bump()
+            .PrimitiveType
+        } else {
+            p.error_expected("expected type")
+            return p.complete(ty, .Bogus)
+        }
+    }
+
+    if p.starts_array_dimensions() {
+        let completed = p.complete(ty, base_kind)
+        let array = completed.first
+        let _ = p.parse_array_dimensions()
+        p.complete(array, .ArrayType)
+    } else {
+        p.complete(ty, base_kind)
+    }
+}
+
+pub fn Parser.parse_void_type(mut p: Parser) -> Completed {
+    let ty = p.pending
+    if !p.eat(.VoidKw) {
+        p.error_expected("expected `void`")
+    }
+    p.complete(ty, .VoidType)
+}
+
+pub fn Parser.parse_class_type(mut p: Parser) -> Completed {
+    let ty = p.pending
+    let lookahead = p.lookahead()
+    let _ = lookahead.skip_annotations()
+
+    if lookahead.at_name_segment() {
+        let segments = p.pending
+        let segment = p.pending
+        p.parse_annotations()
+        p.parse_class_type_tail_from(segments, segment)
+        let completed = p.complete(ty, .ClassType)
+        if p.starts_array_dimensions() {
+            let error = completed.first
+            p.error_expected("expected class or interface type")
+            let _ = p.parse_array_dimensions()
+            p.complete(error, .Bogus)
+        } else {
+            completed
+        }
+    } else {
+        p.parse_annotations()
+        p.error_expected("expected class or interface type")
+        if p.lookahead().at_primitive_type_start() || p.at(.VoidKw) {
+            p.bump()
+            let _ = p.parse_array_dimensions()
+        }
+        p.complete(ty, .Bogus)
+    }
+}
+
+pub fn Parser.parse_reference_type(mut p: Parser) -> Completed {
+    let ty = p.parse_type()
+    if ty.kind == .PrimitiveType {
+        let error = ty.first
+        p.error_expected("expected reference type")
+        p.complete(error, .Bogus)
+    } else {
+        ty
+    }
+}
+
+pub fn Parser.parse_intersection_type(mut p: Parser) -> Completed {
+    let ty = p.parse_type()
+    if !p.at(.Amp) {
+        return ty
+    }
+
+    let intersection = ty.first
+    p.bump()
+    let remaining = p.pending
+    let _ = p.parse_type()
+    while p.eat(.Amp) {
+        let _ = p.parse_type()
+    }
+    let _ = p.complete(remaining, .TypeAmpList)
+    p.complete(intersection, .IntersectionType)
+}
+
+pub fn Parser.parse_class_intersection_type(mut p: Parser) -> Completed {
+    let ty = p.parse_class_type()
+    if !p.at(.Amp) {
+        return ty
+    }
+
+    let intersection = ty.first
+    p.bump()
+    let remaining = p.pending
+    let _ = p.parse_class_type()
+    while p.eat(.Amp) {
+        let _ = p.parse_class_type()
+    }
+    let _ = p.complete(remaining, .TypeAmpList)
+    p.complete(intersection, .IntersectionType)
+}
+
+pub fn Parser.parse_class_union_type(mut p: Parser) -> Completed {
+    let ty = p.parse_class_type()
+    if !p.at(.Bar) {
+        return ty
+    }
+
+    let union = ty.first
+    p.bump()
+    let remaining = p.pending
+    let _ = p.parse_class_type()
+    while p.eat(.Bar) {
+        let _ = p.parse_class_type()
+    }
+    let _ = p.complete(remaining, .TypeBarList)
+    p.complete(union, .UnionType)
+}
+
+priv fn Parser.parse_class_type_tail_from(mut p: Parser, segments: u64, first: u64) {
+    let segment = first
+    p.parse_class_type_name_run()
+    let _ = p.parse_optional_type_argument_list()
+    let _ = p.complete(segment, .ClassTypeSegmentNode)
+    while p.dot_is_followed_by_annotated_name() {
+        p.bump()
+        segment = p.pending
+        p.parse_annotations()
+        p.parse_class_type_name_run()
+        let _ = p.parse_optional_type_argument_list()
+        let _ = p.complete(segment, .ClassTypeSegmentNode)
+    }
+    let _ = p.complete(segments, .ClassTypeSegmentList)
+}
+
+priv fn Parser.parse_class_type_name_run(mut p: Parser) {
+    let name = p.pending
+    let lookahead = p.lookahead()
+    lookahead.bump()
+    let qualified = if lookahead.at(.Dot) {
+        lookahead.bump()
+        let _ = lookahead.skip_annotations()
+        lookahead.at_name_segment()
+    } else {
+        false
+    }
+    if !qualified {
+        p.bump()
+        let _ = p.complete(name, .Name)
+        return
+    }
+
+    let first_segment = p.pending
+    p.parse_annotations()
+    p.bump()
+    let _ = p.complete(first_segment, .QualifiedNameSegmentNode)
+    p.bump()
+
+    let remaining_segments = p.pending
+    loop {
+        let segment = p.pending
+        p.parse_annotations()
+        p.bump()
+        let _ = p.complete(segment, .QualifiedNameSegmentNode)
+        if p.at(.Lt) || !p.dot_is_followed_by_annotated_name() {
+            break
+        }
+        p.bump()
+    }
+    let _ = p.complete(remaining_segments, .NameSegmentDotList)
+    let _ = p.complete(name, .QualifiedName)
+}
+
+pub fn Parser.parse_optional_type_argument_list(mut p: Parser) -> bool {
+    if !p.at(.Lt) {
+        return false
+    }
+
+    let list = p.pending
+    p.bump()
+    p.generic_depth += 1
+    let arguments = p.pending
+    p.parse_comma_separated(
+        "expected type argument",
+        { parser => parser.at_type_argument_close() },
+        { mut parser => parser.parse_type_argument(); .Parsed },
+    )
+    let _ = p.complete(arguments, .TypeArgumentSeparatedList)
+    if !p.eat_type_argument_close() {
+        p.error_expected("expected `>` after type arguments")
+    }
+    p.generic_depth -= 1
+    let _ = p.complete(list, .TypeArgumentList)
+    true
+}
+
+priv fn Parser.parse_type_argument(mut p: Parser) {
+    let argument = p.pending
+    p.parse_annotations()
+    if is_type_argument_value_start(p.current()) {
+        p.parse_type_argument_value()
+    } else {
+        p.parse_malformed_type_argument_value()
+    }
+    let _ = p.complete(argument, .TypeArgument)
+}
+
+/// A type argument's type: the recursive owner of nested type arguments.
+priv fn Parser.parse_type_argument_value(mut p: Parser) {
+    if p.nested({ mut parser => parser.parse_type_argument_value_inner() }).is_none() {
+        let _ = p.recover_too_deep(type_stops())
+    }
+}
+
+priv fn Parser.parse_type_argument_value_inner(mut p: Parser) {
+    if p.at(.Question) {
+        let wildcard = p.pending
+        p.bump()
+        if p.at(.ExtendsKw) || p.at(.SuperKw) {
+            p.bump()
+            let _ = p.parse_type()
+        }
+        let _ = p.complete(wildcard, .WildcardType)
+    } else {
+        let _ = p.parse_type()
+    }
+}
+
+priv fn Parser.parse_malformed_type_argument_value(mut p: Parser) {
+    let ty = p.pending
+    p.error_expected("expected type")
+    let guard = std.u64.MAX
+    loop {
+        if is_type_argument_recovery_boundary(p.current()) || !p.advance_loop(mut guard) {
+            break
+        }
+        if p.at(.At) {
+            let annotation_start = p.pos
+            p.parse_annotations()
+            if is_type_argument_value_start(p.current()) {
+                p.parse_type_argument_value()
+                break
+            }
+            if p.pos == annotation_start {
+                p.bump()
+            }
+            continue
+        }
+        if is_type_argument_value_start(p.current()) {
+            p.parse_type_argument_value()
+            break
+        }
+        p.bump()
+    }
+    let _ = p.complete(ty, .Bogus)
+}
+
+pub fn Parser.parse_array_dimensions(mut p: Parser) -> bool {
+    if !p.starts_array_dimensions() {
+        return false
+    }
+
+    let dimensions = p.pending
+    let guard = std.u64.MAX
+    while p.starts_array_dimensions() && p.advance_loop(mut guard) {
+        let dimension = p.pending
+        p.parse_annotations()
+        if !p.eat(.LBracket) {
+            p.error_expected("expected `[`")
+        }
+        if !p.eat(.RBracket) {
+            p.error_expected("expected `]`")
+        }
+        let _ = p.complete(dimension, .ArrayDimension)
+    }
+    let _ = p.complete(dimensions, .ArrayDimensions)
+    true
+}
+
+pub fn Parser.parse_annotation_element_values(mut p: Parser, stop: Kind) {
+    let arguments = p.pending
+    p.parse_comma_separated(
+        "expected annotation argument",
+        { parser => parser.at_expression_list_close(stop) },
+        { mut parser =>
+            if parser.at(.Comma) {
+                let bogus = parser.pending
+                parser.error_expected("expected annotation argument")
+                let _ = parser.complete(bogus, .Bogus)
+            } else {
+                parser.parse_annotation_element_value_or_pair(stop)
+            }
+            .Parsed
+        },
+    )
+    let _ = p.complete(arguments, .AnnotationElementArgumentList)
+}
+
+priv fn Parser.parse_annotation_element_value_or_pair(mut p: Parser, stop: Kind) {
+    if p.lookahead().at_name_segment() && p.nth(1) == .Assign {
+        let pair = p.pending
+        p.bump()
+        p.bump()
+        p.parse_annotation_element_value(stop)
+        let _ = p.complete(pair, .AnnotationElementValuePair)
+    } else {
+        p.parse_annotation_element_value(stop)
+    }
+}
+
+pub fn Parser.parse_annotation_element_value(mut p: Parser, stop: Kind) {
+    let value = p.pending
+    if p
+        .nested({ mut parser => parser.parse_annotation_element_value_contents(stop) })
+        .is_none()
+    {
+        let _ = p.recover_too_deep(expression_stops())
+    }
+    let _ = p.complete(value, .AnnotationElementValue)
+}
+
+priv fn Parser.parse_annotation_element_value_contents(mut p: Parser, stop: Kind) {
+    if p.at(.LBrace) {
+        let initializer = p.pending
+        p.bump()
+        let values = p.pending
+        let guard = std.u64.MAX
+        while !p.at_expression_list_close(.RBrace) && p.advance_loop(mut guard) {
+            p.parse_annotation_element_value(.RBrace)
+            let _ = p.eat(.Comma)
+        }
+        let _ = p.complete(values, .AnnotationElementValueList)
+        if !p.eat(.RBrace) {
+            p.error_expected("expected `}` after annotation array initializer")
+        }
+        let _ = p.complete(initializer, .AnnotationArrayInitializer)
+    } else if p.lookahead().at_annotation_start() {
+        p.parse_annotation()
+    } else {
+        p.parse_expression_until(token_set([.Comma]).with(stop))
+    }
+}

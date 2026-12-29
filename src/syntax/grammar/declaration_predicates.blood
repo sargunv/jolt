@@ -1,0 +1,183 @@
+namespace jolt
+
+priv const RECEIVER_SCAN_LIMIT: u64 = 512
+
+pub fn Parser.at_header_clause_end(p: Parser) -> bool {
+    (p.current() is .LBrace | .LParen | .Semicolon | .ImplementsKw | .ExtendsKw) || p.at_contextual("permits")
+}
+
+pub fn Parser.starts_constructor(p: Parser, type_name: Option<u64>) -> bool {
+    let member_header_ends_with_block = p.member_header_ends_with_block()
+
+    let lookahead = p.lookahead()
+    lookahead.skip_type_modifiers()
+    if lookahead.at(.Lt) {
+        let _ = lookahead.skip_type_parameters()
+    }
+
+    if lookahead.at(.LParen) && member_header_ends_with_block {
+        return true
+    }
+
+    let has_constructor_name = type_name is .Some(index) && lookahead.text() == p.text_at(index)
+    lookahead.nth(1) == .LParen
+        && (has_constructor_name
+            || (lookahead.at_name_segment() && member_header_ends_with_block))
+}
+
+pub fn Parser.starts_compact_constructor(p: Parser, type_name: Option<u64>) -> bool {
+
+    let lookahead = p.lookahead()
+    lookahead.skip_type_modifiers()
+    type_name is .Some(index) && lookahead.text() == p.text_at(index)
+        && lookahead.nth(1) == .LBrace
+}
+
+pub fn Parser.starts_method_declaration(p: Parser) -> bool {
+    let lookahead = p.lookahead()
+    lookahead.skip_type_modifiers()
+    if lookahead.at(.Lt) {
+        let _ = lookahead.skip_type_parameters()
+        let _ = lookahead.skip_annotations()
+    }
+
+    if lookahead.at(.VoidKw) {
+        return (lookahead.at(.VoidKw) && (lookahead.nth(1) == .LParen || (lookahead.nth(1) == .Identifier && lookahead.nth(2) == .LParen)))
+    }
+
+    if !lookahead.at_type_start() {
+        return false
+    }
+
+    let _ = lookahead.skip_type()
+    lookahead.at(.LParen)
+        || (lookahead.at_name_segment() && lookahead.nth(1) == .LParen)
+}
+
+pub fn Parser.starts_annotation_element(p: Parser) -> bool {
+    let lookahead = p.lookahead()
+    lookahead.skip_type_modifiers()
+    if !lookahead.at_non_void_type_start() {
+        return false
+    }
+
+    let _ = lookahead.skip_type()
+    (lookahead.at(.LParen) && lookahead.nth(1) == .RParen)
+        || (lookahead.at_name_segment()
+            && lookahead.nth(1) == .LParen
+            && lookahead.nth(2) == .RParen)
+}
+
+pub fn Parser.starts_expression_name_qualified_constructor_invocation(p: Parser) -> bool {
+    let lookahead = p.lookahead()
+    if !lookahead.at_name_segment() {
+        return false
+    }
+
+    lookahead.bump()
+    while lookahead.at(.Dot) && lookahead.nth(1) == .Identifier {
+        lookahead.bump()
+        lookahead.bump()
+    }
+
+    if !lookahead.at(.Dot) {
+        return false
+    }
+
+    lookahead.bump()
+    lookahead.starts_constructor_super_suffix()
+}
+
+pub fn Parser.dot_starts_constructor_super_suffix(p: Parser) -> bool {
+    if p.current() != .Dot {
+        return false
+    }
+
+    let lookahead = p.lookahead()
+    lookahead.bump()
+    lookahead.starts_constructor_super_suffix()
+}
+
+pub fn Parser.starts_package_declaration(p: Parser) -> bool {
+    let lookahead = p.lookahead()
+    let _ = lookahead.skip_annotations()
+    lookahead.at(.PackageKw)
+}
+
+pub fn Parser.starts_module_declaration(p: Parser) -> bool {
+    let lookahead = p.lookahead()
+    let _ = lookahead.skip_annotations()
+    if lookahead.at_contextual("open") {
+        lookahead.bump()
+    }
+
+    lookahead.at_contextual("module")
+}
+
+pub fn Parser.starts_type_declaration(p: Parser) -> bool {
+    let lookahead = p.lookahead()
+    lookahead.skip_type_modifiers()
+    (lookahead.kind() is .ClassKw | .InterfaceKw | .EnumKw) || (lookahead.at_contextual("record") && lookahead.nth(1) == .Identifier)
+        || (lookahead.at(.At) && lookahead.nth(1) == .InterfaceKw)
+}
+
+pub fn Parser.starts_field_declaration(p: Parser) -> bool {
+    let lookahead = p.lookahead()
+    lookahead.skip_type_modifiers()
+    lookahead.skip_type() && lookahead.at_variable_identifier()
+}
+
+/// Whether the member header at the current token reaches a `{` before a
+/// `;` (bracketed groups skipped).
+priv fn Parser.member_header_ends_with_block(p: Parser) -> bool {
+    p.kind_at(p.table[p.pos].header) == .LBrace
+}
+
+/// Whether `this` appears before the end of the current parameter: a
+/// `,` or `)` outside the brackets and type arguments the parameter
+/// opens. The scan stops after `RECEIVER_SCAN_LIMIT` tokens (a receiver's
+/// type is never that long), so a query is `O(1)` even when recovery asks
+/// again at every token of a malformed list.
+pub fn Parser.starts_receiver_parameter(p: Parser) -> bool {
+    // Brackets, and type arguments outside them (inside, `<` is an
+    // annotation argument's comparison).
+    let (brackets, angles) = (0u64, 0u64)
+    let start = p.pos
+    for index in start..start + RECEIVER_SCAN_LIMIT {
+        let kind = p.kind_at(index)
+        match kind {
+            .ThisKw => return true,
+            .Eof
+            | .Semicolon
+            | .LBrace
+            | .RBrace => return false,
+            .Comma | .RParen if brackets == 0 && angles == 0 => {
+                return false
+            }
+            .LParen | .LBracket => brackets += 1,
+            .RParen | .RBracket => {
+                brackets = brackets.saturating_sub(1)
+            }
+            _ if brackets > 0 => {}
+            .Lt => angles += 1,
+            .Gt | .RShift | .UnsignedRShift => {
+                angles = angles.saturating_sub(gt_count(kind))
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub fn Parser.at_module_directive_start(p: Parser) -> bool {
+    (p.current_text() is "requires" | "exports" | "opens" | "uses" | "provides")
+}
+
+/// Whether `super(`, after optional type arguments, starts here.
+pub fn Lookahead.starts_constructor_super_suffix(mut a: Lookahead) -> bool {
+    if a.at(.Lt) {
+        let _ = a.skip_type_arguments()
+    }
+
+    a.at(.SuperKw) && a.nth(1) == .LParen
+}

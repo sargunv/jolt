@@ -1,0 +1,64 @@
+namespace jolt
+
+/// A speculative cursor borrows the parser. Closing a nested type argument
+/// consumes one '>' virtually, leaving the input intact.
+@derive(Copy)
+pub struct Lookahead {
+    priv parser: view Parser
+    priv pos: u64
+    priv split: u8 = 0
+    priv generic_depth: u64
+}
+
+pub fn Parser.lookahead(p: Parser) -> Lookahead from { p } {
+    Lookahead { parser: p, pos: p.pos, generic_depth: p.generic_depth }
+}
+
+pub fn Lookahead.kind(a: Lookahead) -> Kind {
+    let kind = a.parser.kind_at(a.pos)
+    for _ in 0..a.split.to_u64() { kind = gt_rest(kind) ?? kind }
+    kind
+}
+
+pub fn Lookahead.nth(a: Lookahead, n: u64) -> Kind {
+    if n == 0 { a.kind() } else { a.parser.kind_at(a.pos + n) }
+}
+
+pub fn Lookahead.text(a: Lookahead) -> view str from { a } { a.parser.text_at(a.pos) }
+pub fn Lookahead.nth_text(a: Lookahead, n: u64) -> view str from { a } { a.parser.text_at(a.pos + n) }
+pub fn Lookahead.at(a: Lookahead, kind: Kind) -> bool { a.kind() == kind }
+pub fn Lookahead.at_contextual(a: Lookahead, text: str) -> bool { a.at(.Identifier) && a.text() == text }
+pub fn Lookahead.at_eof(a: Lookahead) -> bool { a.at(.Eof) }
+
+pub fn Lookahead.bump(mut a: Lookahead) {
+    a.split = 0
+    if a.pos + 1 < a.parser.input.tokens.len() { a.pos += 1 }
+}
+
+pub fn Lookahead.checkpoint(a: Lookahead) -> (u64, u8) { (a.pos, a.split) }
+
+pub fn Lookahead.rewind(mut a: Lookahead, saved: (u64, u8)) {
+    a.pos = saved.0
+    a.split = saved.1
+}
+
+pub fn Lookahead.seek_forward(mut a: Lookahead, pos: u64) {
+    a.split = 0
+    a.pos = pos
+}
+
+pub fn Lookahead.eat(mut a: Lookahead, kind: Kind) -> bool {
+    if !a.at(kind) { return false }
+    a.bump()
+    true
+}
+
+pub fn Lookahead.starts_primitive_or_void_class_literal(a: Lookahead) -> bool {
+    let kind = a.kind()
+    if !is_primitive_type_start(kind) && kind != .VoidKw { return false }
+    let n = 1u64
+    if kind != .VoidKw {
+        while a.nth(n) == .LBracket && a.nth(n + 1) == .RBracket { n += 2 }
+    }
+    a.nth(n) == .Dot && a.nth(n + 1) == .ClassKw
+}

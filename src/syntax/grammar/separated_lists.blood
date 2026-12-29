@@ -1,0 +1,29 @@
+namespace jolt
+
+@derive(Copy)
+pub enum SeparatedElement {
+    Parsed
+    ConsumedSeparator
+    Stop
+}
+
+// The element parser can consume a separator itself when it must decide
+// whether anything may follow, for example after a varargs parameter.
+pub fn Parser.parse_comma_separated(
+    mut p: Parser,
+    expected: str,
+    at_close: Parser -> bool,
+    element: (mut Parser) -> SeparatedElement,
+) {
+    let guard = std.u64.MAX
+    let trailing = false
+    while !at_close(p) && p.advance_loop(mut guard) {
+        match element(mut p) {
+            .Parsed => if !p.eat(.Comma) { return }
+            .ConsumedSeparator => {}
+            .Stop => return
+        }
+        trailing = true
+    }
+    if trailing { p.error_expected(expected) }
+}

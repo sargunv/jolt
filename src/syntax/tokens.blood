@@ -1,0 +1,56 @@
+namespace jolt
+
+// Token kinds occupy the first 111 tags of Kind.
+@derive(Copy)
+pub struct TokenSet {
+    priv low: u64 = 0
+    priv high: u64 = 0
+}
+
+@inline
+priv fn token_set(kinds: [Kind]) -> TokenSet {
+    let set = TokenSet {}
+    for kind in kinds { set = set.with(kind) }
+    set
+}
+
+pub fn TokenSet.with(set: TokenSet, kind: Kind) -> TokenSet {
+    let tag = kind.tag()
+    let bit = 1u64 << (tag & 63)
+    if tag < 64 {
+        TokenSet { low: set.low | bit, high: set.high }
+    } else {
+        TokenSet { low: set.low, high: set.high | bit }
+    }
+}
+
+pub fn TokenSet.union(a: TokenSet, b: TokenSet) -> TokenSet {
+    TokenSet { low: a.low | b.low, high: a.high | b.high }
+}
+
+pub fn TokenSet.contains(set: TokenSet, kind: Kind) -> bool {
+    let tag = kind.tag()
+    let bits = if tag < 64 { set.low } else { set.high }
+    bits & (1u64 << (tag & 63)) != 0
+}
+
+priv fn expression_stops() -> TokenSet {
+    token_set([.Semicolon, .Comma, .RParen, .RBracket, .RBrace])
+}
+
+priv fn pattern_stops() -> TokenSet {
+    expression_stops().union(token_set([.Arrow, .Colon, .AndAnd, .OrOr, .Question]))
+}
+
+priv fn body_stops() -> TokenSet { token_set([.RBrace]) }
+
+priv fn type_stops() -> TokenSet {
+    token_set([
+        .Gt, .RShift, .UnsignedRShift, .GtEq, .RShiftEq, .UnsignedRShiftEq,
+        .Comma, .RParen, .RBracket, .LBrace
+    ])
+}
+
+priv fn statement_ends() -> TokenSet { token_set([.Semicolon, .RBrace]) }
+priv fn statement_boundaries() -> TokenSet { token_set([.ElseKw, .CaseKw, .DefaultKw, .RBrace]) }
+priv fn do_body_boundaries() -> TokenSet { statement_boundaries().with(.WhileKw) }

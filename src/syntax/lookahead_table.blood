@@ -1,0 +1,74 @@
+namespace jolt
+
+// Precompute the endpoints of scans repeated at member, statement and
+// parameter boundaries. Splitting a shift token changes none of them.
+@derive(Copy)
+priv struct Ends {
+    priv bracket: u64
+    priv header: u64
+    priv statement: u64
+    priv invocation: bool = false
+    priv annotations: u64
+    priv modifiers: u64
+}
+
+priv fn lookahead_table(source: str, tokens: [Token]) -> Vec<Ends> {
+    let eof = tokens.len() - 1
+    let ends = Vec.filled(tokens.len(), Ends {
+        bracket: eof, header: eof, statement: eof, annotations: eof, modifiers: eof
+    })
+    let parens: Vec<u64> = []
+    let brackets: Vec<u64> = []
+    for i in 0..eof {
+        match tokens[i].kind {
+            .LParen => parens.push(i)
+            .LBracket => brackets.push(i)
+            .RParen => if (try parens.pop()).ok() is .Some(open) { ends[open].bracket = i + 1 }
+            .RBracket => if (try brackets.pop()).ok() is .Some(open) { ends[open].bracket = i + 1 }
+            _ => {}
+        }
+    }
+    // Every other entry depends only on later entries.
+    let i = eof
+    while i > 0 {
+        i -= 1
+        let kind = tokens[i].kind
+        let next = tokens[i + 1].kind
+        let after = if kind is .LParen | .LBracket { ends[i].bracket } else { i + 1 }
+        let e = ends[i]
+        e.header = if kind is .LBrace | .Semicolon { i } else { ends[after].header }
+        if kind is .Semicolon | .RBrace {
+            e.statement = i
+        } else {
+            e.statement = ends[after].statement
+            e.invocation = ends[after].invocation ||
+                ((kind is .ThisKw | .SuperKw) && next == .LParen)
+        }
+        e.annotations = i
+        e.modifiers = i
+        if starts_annotation(kind, next) {
+            let end = annotation_end(tokens, ends, i)
+            e.annotations = ends[end].annotations
+            e.modifiers = ends[e.annotations].modifiers
+        } else {
+            let following = tokens[std.num.min(i + 2, eof)].span.text(source)
+            if type_modifier(kind, tokens[i].span.text(source), next, following) is .Some(modifier) {
+                e.modifiers = ends[i + modifier.len()].modifiers
+            }
+        }
+        ends[i] = e
+    }
+    move ends
+}
+
+priv fn annotation_end(tokens: [Token], ends: [Ends], start: u64) -> u64 {
+    let end = start + 1
+    if tokens[end].kind == .Identifier {
+        end += 1
+        while tokens[end].kind == .Dot && tokens[end + 1].kind == .Identifier {
+            end += 2
+        }
+        if tokens[end].kind == .LParen { end = ends[end].bracket }
+    }
+    end
+}

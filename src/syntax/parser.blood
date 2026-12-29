@@ -1,0 +1,189 @@
+namespace jolt
+
+priv const MAX_DEPTH: u64 = 128
+
+// The reduction stream describes a postorder traversal. Shift tokens up
+// to end, then replace the children at first.. with the completed node.
+@derive(Copy)
+priv struct Reduction {
+    priv kind: Kind
+    priv first: u64
+    priv end: u64
+}
+
+@derive(Copy)
+pub struct Completed {
+    priv first: u64
+    priv kind: Kind
+}
+
+pub struct Parser {
+    priv source: view str
+    priv input: Lexed
+    priv table: Vec<Ends>
+    priv pos: u64 = 0
+    priv prefixes: Vec<(u64, Token)> = []
+    priv reductions: Vec<Reduction>
+    priv pending: u64 = 0
+    priv depth: u64 = 0
+    priv generic_depth: u64 = 0
+}
+
+priv fn parse_tokens(source: str) -> (Lexed, Vec<Reduction>) {
+    let input = lex(source)
+    let table = lookahead_table(source, input.tokens)
+    let reductions = Vec.with_capacity<Reduction>(input.tokens.len())
+    let p = Parser { source, input: move input, table: move table, reductions: move reductions }
+    p.parse_compilation_unit()
+    assert p.pos == p.input.tokens.len()
+    assert p.generic_depth == 0
+    if !p.prefixes.is_empty() {
+        let tokens = Vec.with_capacity<Token>(p.pos + p.prefixes.len())
+        let i = 0u64
+        for token in p.input.tokens {
+            while i < p.prefixes.len() && p.prefixes[i].0 == tokens.len() - i {
+                tokens.push(p.prefixes[i].1)
+                i += 1
+            }
+            tokens.push(token)
+        }
+        p.input.tokens = move tokens
+    }
+    (move p.input, move p.reductions)
+}
+
+pub fn Parser.kind_at(p: Parser, index: u64) -> Kind {
+    if index < p.input.tokens.len() { p.input.tokens[index].kind } else { .Eof }
+}
+
+pub fn Parser.range_at(p: Parser, index: u64) -> Span {
+    p.input.tokens[std.num.min(index, p.input.tokens.len() - 1)].span
+}
+
+pub fn Parser.text_at(p: Parser, index: u64) -> view str from { p } {
+    p.range_at(index).text(p.source)
+}
+
+pub fn Parser.current(p: Parser) -> Kind { p.kind_at(p.pos) }
+pub fn Parser.nth(p: Parser, n: u64) -> Kind { p.kind_at(p.pos + n) }
+pub fn Parser.current_text(p: Parser) -> view str from { p } { p.text_at(p.pos) }
+pub fn Parser.nth_text(p: Parser, n: u64) -> view str from { p } { p.text_at(p.pos + n) }
+pub fn Parser.at(p: Parser, kind: Kind) -> bool { p.current() == kind }
+pub fn Parser.at_eof(p: Parser) -> bool { p.at(.Eof) }
+pub fn Parser.at_any(p: Parser, set: TokenSet) -> bool { set.contains(p.current()) }
+
+pub fn Parser.bump(mut p: Parser) {
+    p.pos += 1
+    p.pending += 1
+}
+
+// Split off one '>' without invalidating any lookahead indices.
+pub fn Parser.bump_prefix(mut p: Parser, rest: Kind) {
+    let tail = p.input.tokens[p.pos]
+    let head = tail
+    head.kind = .Gt
+    head.span.end = head.span.start + 1
+    head.after = head.trailing
+    tail.kind = rest
+    tail.span.start += 1
+    tail.leading = tail.trailing
+    p.input.tokens[p.pos] = tail
+    p.prefixes.push((p.pos, head))
+    p.pending += 1
+}
+
+pub fn Parser.eat(mut p: Parser, kind: Kind) -> bool {
+    if !p.at(kind) { return false }
+    p.bump()
+    true
+}
+
+pub fn Parser.expect(mut p: Parser, kind: Kind, message: str) -> bool {
+    if p.eat(kind) { return true }
+    p.error_expected(message)
+    false
+}
+
+pub fn Parser.at_contextual(p: Parser, text: str) -> bool {
+    p.at(.Identifier) && p.current_text() == text
+}
+
+pub fn Parser.eat_contextual(mut p: Parser, text: str) -> bool {
+    if !p.at_contextual(text) { return false }
+    p.bump()
+    true
+}
+
+pub fn Parser.expect_contextual(mut p: Parser, text: str, message: str) {
+    if !p.eat_contextual(text) { p.error_expected(message) }
+}
+
+pub fn Parser.error_at(mut p: Parser, n: u64, code: str, message: str) {
+    let span = p.range_at(p.pos + n)
+    p.input.diagnostics.push(Diagnostic { span, code: "java.parse.$code", message: message.clone() })
+}
+
+pub fn Parser.error(mut p: Parser, code: str, message: str) {
+    p.error_at(0, code, message)
+}
+
+pub fn Parser.error_expected(mut p: Parser, message: str) {
+    p.error("expected_syntax", message)
+}
+
+pub fn Parser.error_expected_at(mut p: Parser, n: u64, message: str) {
+    p.error_at(n, "expected_syntax", message)
+}
+
+pub fn Parser.error_unexpected(mut p: Parser, message: str) {
+    p.error("unexpected_syntax", message)
+}
+
+pub fn Parser.complete(mut p: Parser, first: u64, kind: Kind) -> Completed {
+    let end = p.pos + p.prefixes.len()
+    p.reductions.push(Reduction { first, kind, end })
+    p.pending = first + 1
+    Completed { first, kind }
+}
+
+// No repeated iteration at the same position, even on broken input.
+pub fn Parser.advance_loop(mut p: Parser, mut last: u64) -> bool {
+    if p.at_eof() { return false }
+    if last == p.pos + p.prefixes.len() {
+        let bad = p.pending
+        p.error_unexpected("unexpected token")
+        p.bump()
+        let _ = p.complete(bad, .Bogus)
+        if p.at_eof() { return false }
+    }
+    last = p.pos + p.prefixes.len()
+    true
+}
+
+pub fn Parser.nested<T>(mut p: Parser, body: (mut Parser) -> T) -> Option<T> {
+    if p.depth >= MAX_DEPTH { return .None }
+    p.depth += 1
+    defer p.depth -= 1
+    .Some(body(mut p))
+}
+
+pub fn Parser.recover_too_deep(mut p: Parser, stops: TokenSet) -> Completed {
+    let start = p.pending
+    p.error("excessive_syntax_nesting", "syntax is too deeply nested to parse safely")
+    p.skip_balanced(stops.union(token_set([.RParen, .RBracket, .RBrace])))
+    p.complete(start, .Bogus)
+}
+
+pub fn Parser.skip_balanced(mut p: Parser, stops: TokenSet) {
+    let depth = 0u64
+    while !p.at_eof() {
+        let kind = p.current()
+        if depth == 0 && stops.contains(kind) { break }
+        if kind is .LParen | .LBracket | .LBrace {
+            depth += 1
+        } else if kind is .RParen | .RBracket | .RBrace {
+            depth = depth.saturating_sub(1)
+        }
+        p.bump()
+    }
+}

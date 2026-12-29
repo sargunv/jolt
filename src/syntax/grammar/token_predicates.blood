@@ -1,0 +1,27 @@
+namespace jolt
+
+/// Consumes the type modifier at the current token, wrapping `non-sealed`
+/// in a node.
+pub fn Parser.bump_type_modifier(mut p: Parser) {
+    if p.lookahead().type_modifier() is .Some(.NonSealed) {
+        let modifier = p.pending
+        for _ in 0..TypeModifier.NonSealed.len() {
+            p.bump()
+        }
+        let _ = p.complete(modifier, .NonSealedModifier)
+    } else {
+        p.bump()
+    }
+}
+
+pub fn Parser.starts_array_dimensions(p: Parser) -> bool {
+    let lookahead = p.lookahead()
+    let _ = lookahead.skip_annotations()
+    lookahead.at(.LBracket) && lookahead.nth(1) == .RBracket
+}
+
+pub fn Parser.starts_dim_expression(p: Parser) -> bool {
+    let lookahead = p.lookahead()
+    let _ = lookahead.skip_annotations()
+    lookahead.at(.LBracket) && lookahead.nth(1) != .RBracket
+}

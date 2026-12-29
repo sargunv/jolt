@@ -1,0 +1,82 @@
+namespace jolt
+
+// Lookahead, predicates, and shared helpers for the grammar.
+priv fn is_type_argument_value_start(kind: Kind) -> bool {
+    (kind is .Question | .Identifier)
+        || is_primitive_type_start(kind)
+}
+
+priv fn is_type_argument_recovery_boundary(kind: Kind) -> bool {
+    (kind is .Eof | .Gt | .Comma | .Semicolon | .Assign | .LBrace | .RBrace | .LParen | .RParen | .LBracket | .RBracket | .Colon | .Arrow)
+}
+
+priv fn is_primitive_type_start(kind: Kind) -> bool {
+    (kind is .BooleanKw | .ByteKw | .CharKw | .DoubleKw | .FloatKw | .IntKw | .LongKw | .ShortKw)
+}
+
+priv fn is_literal_expression_start(kind: Kind) -> bool {
+    (kind is .IntegerLiteral | .FloatingPointLiteral | .BooleanLiteral | .CharacterLiteral | .StringLiteral | .TextBlockLiteral | .NullLiteral)
+}
+
+/// Whether an annotation starts at a token of `kind` followed by one of
+/// `next` (`@interface` starts a declaration).
+priv fn starts_annotation(kind: Kind, next: Kind) -> bool {
+    kind == .At && next != .InterfaceKw
+}
+
+/// The kind left after removing the first `>` of a `>`-family token.
+priv fn gt_rest(kind: Kind) -> Option<Kind> {
+    .Some(match kind {
+        .RShift => .Gt,
+        .UnsignedRShift => .RShift,
+        .GtEq => .Assign,
+        .RShiftEq => .GtEq,
+        .UnsignedRShiftEq => .RShiftEq,
+        _ => return .None,
+    })
+}
+
+/// Whether `kind` starts with `>`, so it can close a type argument list.
+priv fn is_gt_family(kind: Kind) -> bool {
+    (kind is .Gt) || gt_rest(kind).is_some()
+}
+
+/// The number of leading `>` characters of a token.
+priv fn gt_count(kind: Kind) -> u64 {
+    match kind {
+        .Gt | .GtEq => 1,
+        .RShift | .RShiftEq => 2,
+        .UnsignedRShift | .UnsignedRShiftEq => 3,
+        _ => 0,
+    }
+}
+
+/// A modifier of a declaration's modifier list.
+@derive(Copy, Eq)
+pub enum TypeModifier {
+    /// A modifier keyword, or `sealed`: one token.
+    Keyword,
+    /// `non-sealed`: three tokens.
+    NonSealed,
+}
+
+/// The modifier that starts at a token of `kind` and `text`, followed by
+/// a token of `next_kind` and then one of `next_text`.
+priv fn type_modifier(kind: Kind, text: str, next_kind: Kind, next_text: str) -> Option<TypeModifier> {
+    if (kind is .PublicKw | .ProtectedKw | .PrivateKw | .AbstractKw | .StaticKw | .FinalKw | .TransientKw | .VolatileKw | .SynchronizedKw | .NativeKw | .StrictfpKw | .DefaultKw) || text == "sealed"
+    {
+        .Some(TypeModifier.Keyword)
+    } else if text == "non" && next_kind == .Minus && next_text == "sealed" {
+        .Some(TypeModifier.NonSealed)
+    } else {
+        .None
+    }
+}
+
+/// The number of tokens the modifier spans.
+pub fn TypeModifier.len(modifier: TypeModifier) -> u64 {
+    match modifier {
+        .Keyword => 1,
+        .NonSealed => 3,
+    }
+}

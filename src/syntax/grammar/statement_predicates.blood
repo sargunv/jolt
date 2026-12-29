@@ -1,0 +1,93 @@
+namespace jolt
+
+pub fn Parser.starts_local_variable_declaration(p: Parser) -> bool {
+    let lookahead = p.lookahead()
+    lookahead.skip_variable_modifiers()
+
+    if lookahead.at_contextual("yield") && lookahead.nth(1) != .Dot {
+        return false
+    }
+
+    if lookahead.at_contextual("var") && lookahead.nth(1) != .Dot {
+        return (lookahead.nth(1) is .Identifier | .UnderscoreKw) && !(lookahead.nth(2) is .LParen | .Dot)
+    }
+
+    if !lookahead.at_non_void_type_start() {
+        return false
+    }
+
+    let _ = lookahead.skip_type()
+    lookahead.at_variable_identifier() && !(lookahead.nth(1) is .LParen)
+}
+
+pub fn Parser.starts_labeled_statement(p: Parser) -> bool {
+    p.current() == .Identifier && p.nth(1) == .Colon
+}
+
+pub fn Parser.starts_yield_statement(p: Parser) -> bool {
+    let position = p.pos
+    p.at_contextual("yield")
+        && !is_assignment_operator(p.nth(1))
+        && !(p.nth(1) is .LBracket | .Dot | .PlusPlus | .MinusMinus | .Semicolon)
+        && (p.nth(1) != .LParen || !p.tokens_touch(position))
+}
+
+/// Whether the statement at the current token is an explicit constructor
+/// invocation: a `this(` or `super(` before its `;`.
+pub fn Parser.starts_constructor_invocation_statement(p: Parser) -> bool {
+    if (p.current() is .LBrace | .RParen | .RBracket) {
+        return false
+    }
+    let (end, saw_invocation) = (p.table[p.pos].statement, p.table[p.pos].invocation)
+    saw_invocation && p.kind_at(end) == .Semicolon
+}
+
+/// Whether the `for` header at the current token has a `:` outside its
+/// brackets, type arguments, and conditional expressions.
+pub fn Parser.for_header_has_top_level_colon(p: Parser) -> bool {
+    let index = p.pos
+    while !(p.kind_at(index) is .Eof | .LParen) {
+        index += 1
+    }
+    p.kind_at(index) == .LParen
+        && p.first_top_level_colon_or(index + 1, token_set([.Semicolon, .RParen, .RBracket]))
+            == .Colon
+}
+
+pub fn Parser.starts_switch_label(p: Parser) -> bool {
+    (p.current() is .CaseKw | .DefaultKw)
+}
+
+/// Whether the switch label at the current token ends with `->` rather
+/// than `:`.
+pub fn Parser.switch_label_is_rule(p: Parser) -> bool {
+    p.first_top_level_colon_or(p.pos, token_set([.Arrow, .RBrace, .RParen, .RBracket]))
+        == .Arrow
+}
+
+/// The first token from `index` on, outside brackets and type arguments,
+/// that is in `ends` or is a `:` that closes no conditional `?`; EOF if
+/// there is none. Bracketed groups are skipped through the lookahead
+/// table, so a scan is linear in the tokens outside them.
+priv fn Parser.first_top_level_colon_or(p: Parser, start: u64, ends: TokenSet) -> Kind {
+    let index = start
+    let (conditionals, angles) = (0u64, 0u64)
+    loop {
+        let kind = p.kind_at(index)
+        match kind {
+            .Eof => return kind,
+            .LParen | .LBracket => {
+                index = p.table[index].bracket
+                continue
+            }
+            _ if ends.contains(kind) => return kind,
+            .Lt => angles += 1,
+            _ if angles > 0 => angles = angles.saturating_sub(gt_count(kind)),
+            .Question => conditionals += 1,
+            .Colon if conditionals > 0 => conditionals -= 1,
+            .Colon => return kind,
+            _ => {}
+        }
+        index += 1
+    }
+}
