@@ -3,6 +3,7 @@ status: 1
 --- stdout
 src/A.java
 src/api/Test1.java
+src/api.java
 --- stderr
-Checked 2 files in $TIME
-2 files need formatting
+Checked 3 files in $TIME
+3 files need formatting

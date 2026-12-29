@@ -92,7 +92,7 @@ export function readLink(hash: string) {
   };
 }
 
-// Rust reports one-based UTF-8 byte columns. CodeMirror uses UTF-16 offsets.
+// Jolt reports one-based UTF-8 byte columns. CodeMirror uses UTF-16 offsets.
 // Visit each line once, even when it has many errors.
 export function diagnostics(source: string, message: string): Diagnostic[] {
   const errors = Array.from(

@@ -376,9 +376,10 @@ test "CLI brace globs match whole paths relative to their config" {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let c = Case { root: dir.path(), name: "brace_globs" }
-        c.write("src/jolt.toml", "[files]\ninclude = [\"{A,B,api/**/Test?}.java\"]\n")?
+        c.write("src/jolt.toml", "[files]\ninclude = [\"{A,B,api,api/**/Test?}.java\"]\n")?
         c.write("src/A.java", NESTED)?
         c.write("src/sub/B.java", NESTED)?
+        c.write("src/api.java", NESTED)?
         c.write("src/api/Test1.java", NESTED)?
         c.write("src/api/bar/Test2.java", NESTED)?
         c.write("src/api/bar/Test3.java", NESTED)?

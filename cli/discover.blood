@@ -135,6 +135,18 @@ priv fn walk_error(path: str) -> str needs { std.sys.Fs } {
     "could not walk path"
 }
 
+/// Compare components, so src/api/A.java precedes src/api.java.
+/// Paths from discovery have normalized separators.
+priv fn report_order(a: Job, b: Job) -> Ordering {
+    if a.root != b.root { return a.root.cmp(b.root) }
+    let i = std.bytes.common_prefix_len(a.path, b.path)
+    if i == a.path.len() || i == b.path.len() { return a.path.len().cmp(b.path.len()) }
+    let left = a.path.byte(i)
+    let right = b.path.byte(i)
+    if separator(left) || separator(right) { return separator(right).cmp(separator(left)) }
+    left.cmp(right)
+}
+
 priv fn discover(cwd: str, names: [str], mut r: Resolver) -> Vec<Job> needs { std.sys.Fs, std.sys.Env } {
     let p = Plan {}
     p.add_roots(cwd, names)
@@ -155,8 +167,6 @@ priv fn discover(cwd: str, names: [str], mut r: Resolver) -> Vec<Job> needs { st
         }
         for bad in files.all_errors() { p.visit(mut r, cwd, i, bad.clone(), .Some(walk_error(bad))) }
     }
-    p.jobs.sort_by { a, b =>
-        if a.root == b.root { std.Ord.cmp(a.path, b.path) } else { std.Ord.cmp(a.root, b.root) }
-    }
+    p.jobs.sort_by(report_order)
     std.mem.take(mut p.jobs)
 }
