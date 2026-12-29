@@ -2,11 +2,11 @@ namespace jolt
 
 priv const RECEIVER_SCAN_LIMIT: u64 = 512
 
-pub fn Parser.at_header_clause_end(p: Parser) -> bool {
+priv fn at_header_clause_end(p: Parser) -> bool {
     (p.current() is .LBrace | .LParen | .Semicolon | .ImplementsKw | .ExtendsKw) || p.at_contextual("permits")
 }
 
-pub fn Parser.starts_constructor(p: Parser, type_name: Option<u64>) -> bool {
+priv fn starts_constructor(p: Parser, type_name: Option<u64>) -> bool {
     let block = p.table[p.pos].block_header
 
     let lookahead = p.lookahead()
@@ -25,14 +25,14 @@ pub fn Parser.starts_constructor(p: Parser, type_name: Option<u64>) -> bool {
             || (lookahead.at_name_segment() && block))
 }
 
-pub fn Parser.starts_compact_constructor(p: Parser, type_name: Option<u64>) -> bool {
+priv fn starts_compact_constructor(p: Parser, type_name: Option<u64>) -> bool {
     let lookahead = p.lookahead()
     lookahead.skip_type_modifiers()
     type_name is .Some(index) && lookahead.text() == p.text_at(index)
         && lookahead.nth(1) == .LBrace
 }
 
-pub fn Parser.starts_method_declaration(p: Parser) -> bool {
+priv fn starts_method_declaration(p: Parser) -> bool {
     let lookahead = p.lookahead()
     lookahead.skip_type_modifiers()
     if lookahead.at(.Lt) {
@@ -54,7 +54,7 @@ pub fn Parser.starts_method_declaration(p: Parser) -> bool {
         || (lookahead.at_name_segment() && lookahead.nth(1) == .LParen)
 }
 
-pub fn Parser.starts_annotation_element(p: Parser) -> bool {
+priv fn starts_annotation_element(p: Parser) -> bool {
     let lookahead = p.lookahead()
     lookahead.skip_type_modifiers()
     if !lookahead.at_non_void_type_start() {
@@ -68,7 +68,7 @@ pub fn Parser.starts_annotation_element(p: Parser) -> bool {
             && lookahead.nth(2) == .RParen)
 }
 
-pub fn Parser.starts_expression_name_qualified_constructor_invocation(p: Parser) -> bool {
+priv fn starts_expression_name_qualified_constructor_invocation(p: Parser) -> bool {
     let lookahead = p.lookahead()
     if !lookahead.at_name_segment() {
         return false
@@ -88,7 +88,7 @@ pub fn Parser.starts_expression_name_qualified_constructor_invocation(p: Parser)
     lookahead.starts_constructor_super_suffix()
 }
 
-pub fn Parser.dot_starts_constructor_super_suffix(p: Parser) -> bool {
+priv fn dot_starts_constructor_super_suffix(p: Parser) -> bool {
     if p.current() != .Dot {
         return false
     }
@@ -98,13 +98,13 @@ pub fn Parser.dot_starts_constructor_super_suffix(p: Parser) -> bool {
     lookahead.starts_constructor_super_suffix()
 }
 
-pub fn Parser.starts_package_declaration(p: Parser) -> bool {
+priv fn starts_package_declaration(p: Parser) -> bool {
     let lookahead = p.lookahead()
     let _ = lookahead.skip_annotations()
     lookahead.at(.PackageKw)
 }
 
-pub fn Parser.starts_module_declaration(p: Parser) -> bool {
+priv fn starts_module_declaration(p: Parser) -> bool {
     let lookahead = p.lookahead()
     let _ = lookahead.skip_annotations()
     if lookahead.at_contextual("open") {
@@ -114,14 +114,15 @@ pub fn Parser.starts_module_declaration(p: Parser) -> bool {
     lookahead.at_contextual("module")
 }
 
-pub fn Parser.starts_type_declaration(p: Parser) -> bool {
+priv fn starts_type_declaration(p: Parser) -> bool {
     let lookahead = p.lookahead()
     lookahead.skip_type_modifiers()
-    (lookahead.kind() is .ClassKw | .InterfaceKw | .EnumKw) || (lookahead.at_contextual("record") && lookahead.nth(1) == .Identifier)
+    (lookahead.kind() is .ClassKw | .InterfaceKw | .EnumKw)
+        || (lookahead.at_contextual("record") && lookahead.nth(1) == .Identifier)
         || (lookahead.at(.At) && lookahead.nth(1) == .InterfaceKw)
 }
 
-pub fn Parser.starts_field_declaration(p: Parser) -> bool {
+priv fn starts_field_declaration(p: Parser) -> bool {
     let lookahead = p.lookahead()
     lookahead.skip_type_modifiers()
     lookahead.skip_type() && lookahead.at_variable_identifier()
@@ -132,7 +133,7 @@ pub fn Parser.starts_field_declaration(p: Parser) -> bool {
 /// opens. The scan stops after `RECEIVER_SCAN_LIMIT` tokens (a receiver's
 /// type is never that long), so a query is `O(1)` even when recovery asks
 /// again at every token of a malformed list.
-pub fn Parser.starts_receiver_parameter(p: Parser) -> bool {
+priv fn starts_receiver_parameter(p: Parser) -> bool {
     // Brackets, and type arguments outside them (inside, `<` is an
     // annotation argument's comparison).
     let (brackets, angles) = (0u64, 0u64)
@@ -163,7 +164,7 @@ pub fn Parser.starts_receiver_parameter(p: Parser) -> bool {
     false
 }
 
-pub fn Parser.at_module_directive_start(p: Parser) -> bool {
+priv fn at_module_directive_start(p: Parser) -> bool {
     (p.current_text() is "requires" | "exports" | "opens" | "uses" | "provides")
 }
 

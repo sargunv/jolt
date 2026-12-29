@@ -38,7 +38,7 @@ priv fn parser(source: str) -> Parser from { source } {
 
 priv fn parse_tokens(source: str) -> (Lexed, Vec<Reduction>) {
     let p = parser(source)
-    p.parse_compilation_unit()
+    parse_compilation_unit(mut p)
     assert p.pos == p.input.tokens.len()
     assert p.generic_depth == 0
     if !p.prefixes.is_empty() {

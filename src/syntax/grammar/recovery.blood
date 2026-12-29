@@ -1,38 +1,38 @@
 namespace jolt
 
-pub fn Parser.error_unexpected_top_level_token(mut p: Parser) {
+priv fn error_unexpected_top_level_token(mut p: Parser) {
     let error = p.pending
     p.error_unexpected("unexpected token at top level")
-    p.recover_top_level()
+    recover_top_level(mut p)
     p.reduce(error, .Bogus)
 }
 
-pub fn Parser.error_unexpected_module_token(mut p: Parser) {
+priv fn error_unexpected_module_token(mut p: Parser) {
     let error = p.pending
     p.error_unexpected("unexpected token in module declaration")
-    p.recover_module_directive()
+    recover_module_directive(mut p)
     p.reduce(error, .Bogus)
 }
 
-pub fn Parser.recover_top_level(mut p: Parser) {
+priv fn recover_top_level(mut p: Parser) {
     if p.at_eof() {
         return
     }
 
     p.bump()
-    while !p.at_eof() && !p.at_program_item_recovery_boundary() {
+    while !p.at_eof() && !at_program_item_recovery_boundary(p) {
         p.bump()
     }
 }
 
-pub fn Parser.at_program_item_recovery_boundary(p: Parser) -> bool {
-    p.starts_package_declaration()
+priv fn at_program_item_recovery_boundary(p: Parser) -> bool {
+    starts_package_declaration(p)
         || p.at(.ImportKw)
-        || p.starts_module_declaration()
-        || p.starts_type_declaration()
+        || starts_module_declaration(p)
+        || starts_type_declaration(p)
 }
 
-pub fn Parser.recover_module_directive(mut p: Parser) {
+priv fn recover_module_directive(mut p: Parser) {
     if p.at_eof() || p.at(.RBrace) {
         return
     }
@@ -50,7 +50,7 @@ pub fn Parser.recover_module_directive(mut p: Parser) {
 
 /// Consumes an `open` group up to its matching `close`, or to EOF. Other
 /// brackets inside are not matched.
-pub fn Parser.consume_balanced_delimited(mut p: Parser, open: Kind, close: Kind) {
+priv fn consume_balanced_delimited(mut p: Parser, open: Kind, close: Kind) {
     if !p.at(open) {
         return
     }

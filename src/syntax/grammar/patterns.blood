@@ -7,82 +7,73 @@ priv enum PatternStart {
     Record,
 }
 
-pub fn Parser.parse_pattern_until(mut p: Parser, start: PatternStart, stops: TokenSet) {
+priv fn parse_pattern_until(mut p: Parser, start: PatternStart, stops: TokenSet) {
     match start {
         .Record => {
-            if p.nested({ mut parser => parser.parse_record_pattern() }).is_none() {
+            if p.nested(parse_record_pattern).is_none() {
                 let _ = p.recover_too_deep(pattern_stops())
             }
         }
-        .Type => p.parse_type_pattern_until(stops, { mut parser => parser.parse_pattern_type() }),
+        .Type => parse_type_pattern_until(mut p, stops, parse_pattern_type),
     }
 }
 
 /// The type of a type pattern outside a record pattern: a reference type.
-priv fn Parser.parse_pattern_type(mut p: Parser) {
+priv fn parse_pattern_type(mut p: Parser) {
     if p.at_contextual("var") && p.nth(1) != .Dot {
         let bogus_type = p.pending
         p.error_expected("expected reference type")
         p.bump()
         p.reduce(bogus_type, .Bogus)
     } else {
-        p.parse_reference_type()
+        parse_reference_type(mut p)
     }
 }
 
 /// A type pattern whose type `parse_type` parses.
-priv fn Parser.parse_type_pattern_until(mut p: Parser, stops: TokenSet, parse_type: (mut Parser) -> ()) {
+priv fn parse_type_pattern_until(mut p: Parser, stops: TokenSet, parse_type: (mut Parser) -> ()) {
     let pattern = p.pending
-    p.parse_variable_modifiers()
+    parse_variable_modifiers(mut p)
     parse_type(mut p)
-    p.expect_variable_identifier("expected pattern variable name")
-    p.parse_array_dimensions()
+    expect_variable_identifier(mut p, "expected pattern variable name")
+    parse_array_dimensions(mut p)
     p.reduce(pattern, .TypePattern)
 
-    if !p.at_eof()
-        && !p.at_any(stops)
-        && !p.at_contextual("when")
-        && p.binary_operator().is_none()
-    {
-        p.error_unexpected("invalid type pattern declaration")
-        while !p.at_eof()
-            && !p.at_any(stops)
-            && !p.at_contextual("when")
-            && p.binary_operator().is_none()
-        {
-            p.bump()
-        }
-        p.reduce(pattern, .Bogus)
+    let first = p.pos
+    while !p.at_eof() && !p.at_any(stops) && !p.at_contextual("when") && binary_precedence(p.current()).is_none() {
+        if p.pos == first { p.error_unexpected("invalid type pattern declaration") }
+        p.bump()
     }
+    if p.pos != first { p.reduce(pattern, .Bogus) }
 }
 
-priv fn Parser.parse_record_pattern(mut p: Parser) {
+priv fn parse_record_pattern(mut p: Parser) {
     let pattern = p.pending
-    p.parse_class_type()
+    parse_class_type(mut p)
     p.expect(.LParen, "expected `(` in record pattern")
     let components = p.pending
-    p.parse_comma_separated(
+    parse_comma_separated(mut p,
         "expected component pattern",
         { parser => parser.at(.RParen) },
-        { mut parser => parser.parse_component_pattern(); .Parsed },
+        { mut parser => parse_component_pattern(mut parser); .Parsed },
     )
     p.reduce(components, .ComponentPatternList)
     p.expect(.RParen, "expected `)` after record pattern")
     p.reduce(pattern, .RecordPattern)
 }
 
-priv fn Parser.parse_component_pattern(mut p: Parser) {
+priv fn parse_component_pattern(mut p: Parser) {
     let component = p.pending
     if p.at(.UnderscoreKw) {
         let match_all = p.pending
         p.bump()
         p.reduce(match_all, .MatchAllPattern)
-    } else if p.pattern_start() is .Some(.Record) {
-        p.parse_pattern_until(.Record, token_set([.Comma, .RParen]))
+    } else if pattern_start(p) is .Some(.Record) {
+        parse_pattern_until(mut p, .Record, token_set([.Comma, .RParen]))
     } else {
         // A record component's type may be primitive.
-        p.parse_type_pattern_until(token_set([.Comma, .RParen]), { mut parser =>
-            let _ = parser.parse_type()
+        parse_type_pattern_until(mut p, token_set([.Comma, .RParen]), { mut parser =>
+            let _ = parse_type(mut parser)
         })
     }
     p.reduce(component, .ComponentPattern)

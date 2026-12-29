@@ -3,38 +3,38 @@ namespace jolt
 /// The body of a control or labeled statement. A block body takes no
 /// nesting level of its own (its statement already took one), so brace
 /// promotion never makes the formatted output nest deeper than the input.
-priv fn Parser.parse_required_statement(mut p: Parser, stops: TokenSet) {
+priv fn parse_required_statement(mut p: Parser, stops: TokenSet) {
     if p.at_eof() || p.at_any(stops) {
         p.error_expected("expected statement")
     } else {
-        p.parse_body_statement()
+        parse_body_statement(mut p)
     }
 }
 
-priv fn Parser.parse_body_statement(mut p: Parser) {
+priv fn parse_body_statement(mut p: Parser) {
     if p.at(.LBrace) {
-        p.parse_block()
+        parse_block(mut p)
     } else {
-        p.parse_statement()
+        parse_statement(mut p)
     }
 }
 
-priv fn Parser.parse_required_block(mut p: Parser, message: str) {
+priv fn parse_required_block(mut p: Parser, message: str) {
     if p.at(.LBrace) {
-        p.parse_block()
+        parse_block(mut p)
     } else {
         p.error_expected(message)
     }
 }
 
-pub fn Parser.parse_block(mut p: Parser) {
+priv fn parse_block(mut p: Parser) {
     let block = p.pending
     p.expect(.LBrace, "expected block")
 
     let statements = p.pending
     let guard = std.u64.MAX
     while !p.at(.RBrace) && p.advance_loop(mut guard) {
-        p.parse_block_statement()
+        parse_block_statement(mut p)
     }
     p.reduce(statements, .BlockStatementList)
 
@@ -42,102 +42,102 @@ pub fn Parser.parse_block(mut p: Parser) {
     p.reduce(block, .Block)
 }
 
-pub fn Parser.parse_block_statement(mut p: Parser) {
+priv fn parse_block_statement(mut p: Parser) {
     let block_statement = p.pending
 
-    if p.starts_type_declaration() {
-        p.parse_local_class_or_interface_declaration()
-    } else if p.starts_local_variable_declaration() {
-        p.parse_local_variable_declaration_statement()
+    if starts_type_declaration(p) {
+        parse_local_class_or_interface_declaration(mut p)
+    } else if starts_local_variable_declaration(p) {
+        parse_local_variable_declaration_statement(mut p)
     } else {
-        p.parse_statement()
+        parse_statement(mut p)
     }
 
     p.reduce(block_statement, .BlockStatement)
 }
 
-priv fn Parser.parse_local_class_or_interface_declaration(mut p: Parser) {
+priv fn parse_local_class_or_interface_declaration(mut p: Parser) {
     let declaration = p.pending
-    p.parse_type_declaration()
+    parse_type_declaration(mut p)
     p.reduce(
         declaration,
         .LocalClassOrInterfaceDeclaration,
     )
 }
 
-priv fn Parser.parse_local_variable_declaration_statement(mut p: Parser) {
-    p.parse_local_variable_declaration_until(token_set([.Semicolon]))
+priv fn parse_local_variable_declaration_statement(mut p: Parser) {
+    parse_local_variable_declaration_until(mut p, token_set([.Semicolon]))
     p.expect(.Semicolon, "expected `;` after local variable declaration")
 }
 
-priv fn Parser.parse_local_variable_declaration_until(mut p: Parser, stops: TokenSet) {
+priv fn parse_local_variable_declaration_until(mut p: Parser, stops: TokenSet) {
     let declaration = p.pending
-    p.parse_variable_modifiers()
-    p.parse_local_variable_type()
-    p.parse_variable_declarator_list_until(stops, .Allowed)
+    parse_variable_modifiers(mut p)
+    parse_local_variable_type(mut p)
+    parse_variable_declarator_list_until(mut p, stops, .Allowed)
     p.reduce(declaration, .LocalVariableDeclaration)
 }
 
-pub fn Parser.parse_local_variable_type(mut p: Parser) {
+priv fn parse_local_variable_type(mut p: Parser) {
     if p.at_contextual("var") && p.nth(1) != .Dot {
         p.bump()
     } else {
-        let _ = p.parse_type()
+        let _ = parse_type(mut p)
     }
 }
 
-priv fn Parser.parse_statement(mut p: Parser) {
-    if p.nested({ mut parser => parser.parse_statement_inner() }).is_none() {
+priv fn parse_statement(mut p: Parser) {
+    if p.nested(parse_statement_inner).is_none() {
         let _ = p.recover_too_deep(body_stops())
     }
 }
 
-priv fn Parser.parse_statement_inner(mut p: Parser) {
+priv fn parse_statement_inner(mut p: Parser) {
     match p.current() {
-        .LBrace => p.parse_block(),
-        .Semicolon => p.parse_empty_statement(),
-        .AssertKw => p.parse_assert_statement(),
-        .BreakKw => p.parse_break_statement(),
-        .ContinueKw => p.parse_continue_statement(),
-        .DoKw => p.parse_do_statement(),
-        .ForKw => p.parse_for_statement(),
-        .IfKw => p.parse_if_statement(),
-        .ReturnKw => p.parse_return_statement(),
-        .SwitchKw => p.parse_switch_statement(),
-        .SynchronizedKw => p.parse_synchronized_statement(),
-        .ThrowKw => p.parse_throw_statement(),
-        .TryKw => p.parse_try_statement(),
-        .WhileKw => p.parse_while_statement(),
-        _ if p.starts_yield_statement() => p.parse_yield_statement(),
-        _ if p.starts_labeled_statement() => p.parse_labeled_statement(),
-        _ => p.parse_expression_statement(),
+        .LBrace => parse_block(mut p),
+        .Semicolon => parse_empty_statement(mut p),
+        .AssertKw => parse_assert_statement(mut p),
+        .BreakKw => parse_break_statement(mut p),
+        .ContinueKw => parse_continue_statement(mut p),
+        .DoKw => parse_do_statement(mut p),
+        .ForKw => parse_for_statement(mut p),
+        .IfKw => parse_if_statement(mut p),
+        .ReturnKw => parse_return_statement(mut p),
+        .SwitchKw => { let _ = parse_switch(mut p, .SwitchStatement) },
+        .SynchronizedKw => parse_synchronized_statement(mut p),
+        .ThrowKw => parse_throw_statement(mut p),
+        .TryKw => parse_try_statement(mut p),
+        .WhileKw => parse_while_statement(mut p),
+        _ if starts_yield_statement(p) => parse_yield_statement(mut p),
+        _ if starts_labeled_statement(p) => parse_labeled_statement(mut p),
+        _ => parse_expression_statement(mut p),
     }
 }
 
-priv fn Parser.parse_empty_statement(mut p: Parser) {
+priv fn parse_empty_statement(mut p: Parser) {
     let statement = p.pending
     p.expect(.Semicolon, "expected `;`")
     p.reduce(statement, .EmptyStatement)
 }
 
-priv fn Parser.parse_labeled_statement(mut p: Parser) {
+priv fn parse_labeled_statement(mut p: Parser) {
     let statement = p.pending
-    p.expect_named_identifier("expected statement label")
+    p.expect(.Identifier, "expected statement label")
     p.expect(.Colon, "expected `:` after label")
-    p.parse_required_statement(statement_boundaries())
+    parse_required_statement(mut p, statement_boundaries())
     p.reduce(statement, .LabeledStatement)
 }
 
-priv fn Parser.parse_expression_statement(mut p: Parser) {
+priv fn parse_expression_statement(mut p: Parser) {
     let statement = p.pending
-    p.consume_statement_expression_until(token_set([.Semicolon]))
+    consume_statement_expression_until(mut p, token_set([.Semicolon]))
     p.expect(.Semicolon, "expected `;` after expression statement")
     p.reduce(statement, .ExpressionStatement)
 }
 
 /// An `else if` chain is parsed in a loop and takes one nesting level,
 /// however long it is (the formatter walks it iteratively too).
-priv fn Parser.parse_if_statement(mut p: Parser) {
+priv fn parse_if_statement(mut p: Parser) {
     // The outermost `if`, then the chained ones (allocated only for a
     // chain).
     let outer: Option<u64> = .None
@@ -150,11 +150,11 @@ priv fn Parser.parse_if_statement(mut p: Parser) {
             chain.push(statement)
         }
         p.expect(.IfKw, "expected `if`")
-        p.parse_parenthesized_expression(
+        parse_parenthesized_expression(mut p,
             "expected `(` before if condition",
             "expected `)` after if condition",
         )
-        p.parse_required_statement(statement_boundaries())
+        parse_required_statement(mut p, statement_boundaries())
         if !p.eat(.ElseKw) {
             break
         }
@@ -168,7 +168,7 @@ priv fn Parser.parse_if_statement(mut p: Parser) {
             p.error_expected("expected statement")
             p.reduce(missing, .Bogus)
         } else {
-            p.parse_body_statement()
+            parse_body_statement(mut p)
         }
         break
     }
@@ -178,34 +178,34 @@ priv fn Parser.parse_if_statement(mut p: Parser) {
     if outer is .Some(statement) { p.reduce(statement, .IfStatement) }
     }
 
-priv fn Parser.parse_assert_statement(mut p: Parser) {
+priv fn parse_assert_statement(mut p: Parser) {
     let statement = p.pending
     p.expect(.AssertKw, "expected `assert`")
-    p.parse_expression_until(token_set([.Colon, .Semicolon]))
+    parse_expression_until(mut p, token_set([.Colon, .Semicolon]))
     if p.eat(.Colon) {
-        p.parse_expression_until(token_set([.Semicolon]))
+        parse_expression_until(mut p, token_set([.Semicolon]))
     }
     p.expect(.Semicolon, "expected `;` after assert statement")
     p.reduce(statement, .AssertStatement)
 }
 
-priv fn Parser.parse_while_statement(mut p: Parser) {
+priv fn parse_while_statement(mut p: Parser) {
     let statement = p.pending
     p.expect(.WhileKw, "expected `while`")
-    p.parse_parenthesized_expression(
+    parse_parenthesized_expression(mut p,
         "expected `(` before while condition",
         "expected `)` after while condition",
     )
-    p.parse_required_statement(statement_boundaries())
+    parse_required_statement(mut p, statement_boundaries())
     p.reduce(statement, .WhileStatement)
 }
 
-priv fn Parser.parse_do_statement(mut p: Parser) {
+priv fn parse_do_statement(mut p: Parser) {
     let statement = p.pending
     p.expect(.DoKw, "expected `do`")
-    p.parse_required_statement(do_body_boundaries())
+    parse_required_statement(mut p, do_body_boundaries())
     p.expect(.WhileKw, "expected `while` after do body")
-    p.parse_parenthesized_expression(
+    parse_parenthesized_expression(mut p,
         "expected `(` before do condition",
         "expected `)` after do condition",
     )
@@ -213,17 +213,17 @@ priv fn Parser.parse_do_statement(mut p: Parser) {
     p.reduce(statement, .DoStatement)
 }
 
-priv fn Parser.parse_for_statement(mut p: Parser) {
+priv fn parse_for_statement(mut p: Parser) {
     let statement = p.pending
-    if p.for_header_has_top_level_colon() {
+    if for_header_has_top_level_colon(p) {
         let enhanced = p.pending
         p.expect(.ForKw, "expected `for`")
         p.expect(.LParen, "expected `(` after `for`")
-        p.parse_enhanced_for_variable_declaration_until(token_set([.Colon]))
+        parse_enhanced_for_variable_declaration_until(mut p, token_set([.Colon]))
         p.expect(.Colon, "expected `:` in enhanced for statement")
-        p.parse_expression_until(token_set([.RParen]))
+        parse_expression_until(mut p, token_set([.RParen]))
         p.expect(.RParen, "expected `)` after enhanced for header")
-        p.parse_required_statement(statement_boundaries())
+        parse_required_statement(mut p, statement_boundaries())
         p.reduce(enhanced, .EnhancedForStatement)
     } else {
         let basic = p.pending
@@ -231,40 +231,40 @@ priv fn Parser.parse_for_statement(mut p: Parser) {
         p.expect(.LParen, "expected `(` after `for`")
         if !p.at(.Semicolon) {
             let initializer = p.pending
-            if p.starts_local_variable_declaration() {
-                p.parse_local_variable_declaration_until(token_set([.Semicolon]))
+            if starts_local_variable_declaration(p) {
+                parse_local_variable_declaration_until(mut p, token_set([.Semicolon]))
             } else {
-                p.parse_statement_expression_list(.Semicolon)
+                parse_statement_expression_list(mut p, .Semicolon)
             }
             p.reduce(initializer, .ForInitializer)
         }
         p.expect(.Semicolon, "expected `;` in for header")
         if !p.at(.Semicolon) {
-            p.parse_expression_until(token_set([.Semicolon]))
+            parse_expression_until(mut p, token_set([.Semicolon]))
         }
         p.expect(.Semicolon, "expected `;` in for header")
         if !p.at(.RParen) {
             let update = p.pending
-            p.parse_statement_expression_list(.RParen)
+            parse_statement_expression_list(mut p, .RParen)
             p.reduce(update, .ForUpdate)
         }
         p.expect(.RParen, "expected `)` after for header")
-        p.parse_required_statement(statement_boundaries())
+        parse_required_statement(mut p, statement_boundaries())
         p.reduce(basic, .BasicForStatement)
     }
     p.reduce(statement, .ForStatement)
 }
 
-priv fn Parser.parse_enhanced_for_variable_declaration_until(mut p: Parser, stops: TokenSet) {
+priv fn parse_enhanced_for_variable_declaration_until(mut p: Parser, stops: TokenSet) {
     let variable = p.pending
-    p.parse_variable_modifiers()
-    p.parse_local_variable_type()
-    p.parse_variable_declarator_id(.Allowed)
+    parse_variable_modifiers(mut p)
+    parse_local_variable_type(mut p)
+    parse_variable_declarator_id(mut p, .Allowed)
     let valid = true
     if p.eat(.Assign) {
         p.error_expected("enhanced for variable must not have an initializer")
         valid = false
-        p.parse_variable_initializer_until(stops)
+        parse_variable_initializer_until(mut p, stops)
     }
 
     while p.at(.Comma) {
@@ -274,7 +274,7 @@ priv fn Parser.parse_enhanced_for_variable_declaration_until(mut p: Parser, stop
         if p.at_any(stops) {
             break
         }
-        p.parse_variable_declarator_until(stops, .Allowed)
+        parse_variable_declarator_until(mut p, stops, .Allowed)
     }
 
     if valid {
@@ -284,21 +284,21 @@ priv fn Parser.parse_enhanced_for_variable_declaration_until(mut p: Parser, stop
     }
 }
 
-priv fn Parser.parse_statement_expression_list(mut p: Parser, stop: Kind) {
+priv fn parse_statement_expression_list(mut p: Parser, stop: Kind) {
     let list = p.pending
-    p.parse_comma_separated(
+    parse_comma_separated(mut p,
         "expected statement expression",
         { parser => parser.at(stop) },
         { mut parser =>
-            parser.consume_statement_expression_until(token_set([.Comma]).with(stop))
+            consume_statement_expression_until(mut parser, token_set([.Comma]).with(stop))
             .Parsed
         },
     )
     p.reduce(list, .StatementExpressionList)
 }
 
-priv fn Parser.parse_break_statement(mut p: Parser) {
-    p.parse_jump_statement(
+priv fn parse_break_statement(mut p: Parser) {
+    parse_jump_statement(mut p,
         .BreakKw,
         .BreakStatement,
         "expected `break`",
@@ -306,8 +306,8 @@ priv fn Parser.parse_break_statement(mut p: Parser) {
     )
 }
 
-priv fn Parser.parse_continue_statement(mut p: Parser) {
-    p.parse_jump_statement(
+priv fn parse_continue_statement(mut p: Parser) {
+    parse_jump_statement(mut p,
         .ContinueKw,
         .ContinueStatement,
         "expected `continue`",
@@ -315,7 +315,7 @@ priv fn Parser.parse_continue_statement(mut p: Parser) {
     )
 }
 
-priv fn Parser.parse_jump_statement(mut p: Parser, keyword: Kind, kind: Kind, keyword_message: str, semicolon_message: str) {
+priv fn parse_jump_statement(mut p: Parser, keyword: Kind, kind: Kind, keyword_message: str, semicolon_message: str) {
     let statement = p.pending
     p.expect(keyword, keyword_message)
     if p.at(.Identifier) {
@@ -325,62 +325,62 @@ priv fn Parser.parse_jump_statement(mut p: Parser, keyword: Kind, kind: Kind, ke
     p.reduce(statement, kind)
 }
 
-priv fn Parser.parse_yield_statement(mut p: Parser) {
+priv fn parse_yield_statement(mut p: Parser) {
     let statement = p.pending
     p.expect_contextual("yield", "expected `yield`")
-    p.parse_expression_until(token_set([.Semicolon]))
+    parse_expression_until(mut p, token_set([.Semicolon]))
     p.expect(.Semicolon, "expected `;` after yield statement")
     p.reduce(statement, .YieldStatement)
 }
 
-priv fn Parser.parse_return_statement(mut p: Parser) {
+priv fn parse_return_statement(mut p: Parser) {
     let statement = p.pending
     p.expect(.ReturnKw, "expected `return`")
     if !p.at(.Semicolon) {
-        p.parse_expression_until(token_set([.Semicolon]))
+        parse_expression_until(mut p, token_set([.Semicolon]))
     }
     p.expect(.Semicolon, "expected `;` after return statement")
     p.reduce(statement, .ReturnStatement)
 }
 
-priv fn Parser.parse_throw_statement(mut p: Parser) {
+priv fn parse_throw_statement(mut p: Parser) {
     let statement = p.pending
     p.expect(.ThrowKw, "expected `throw`")
-    p.parse_expression_until(token_set([.Semicolon]))
+    parse_expression_until(mut p, token_set([.Semicolon]))
     p.expect(.Semicolon, "expected `;` after throw statement")
     p.reduce(statement, .ThrowStatement)
 }
 
-priv fn Parser.parse_synchronized_statement(mut p: Parser) {
+priv fn parse_synchronized_statement(mut p: Parser) {
     let statement = p.pending
     p.expect(.SynchronizedKw, "expected `synchronized`")
-    p.parse_parenthesized_expression(
+    parse_parenthesized_expression(mut p,
         "expected `(` before synchronized expression",
         "expected `)` after synchronized expression",
     )
-    p.parse_required_block("expected synchronized body")
+    parse_required_block(mut p, "expected synchronized body")
     p.reduce(statement, .SynchronizedStatement)
 }
 
-priv fn Parser.parse_try_statement(mut p: Parser) {
+priv fn parse_try_statement(mut p: Parser) {
     if p.nth(1) == .LParen {
-        p.parse_try_with_resources_statement()
+        parse_try_with_resources_statement(mut p)
         return
     }
 
     let statement = p.pending
     p.expect(.TryKw, "expected `try`")
-    p.parse_required_block("expected try body")
+    parse_required_block(mut p, "expected try body")
     let saw_handler = false
     let catches = p.pending
     let guard = std.u64.MAX
     while p.at(.CatchKw) && p.advance_loop(mut guard) {
-        p.parse_catch_clause()
+        parse_catch_clause(mut p)
         saw_handler = true
     }
     p.reduce(catches, .CatchClauseList)
     if p.at(.FinallyKw) {
-        p.parse_finally_clause()
+        parse_finally_clause(mut p)
         saw_handler = true
     }
     if saw_handler {
@@ -391,7 +391,7 @@ priv fn Parser.parse_try_statement(mut p: Parser) {
     }
 }
 
-priv fn Parser.parse_try_with_resources_statement(mut p: Parser) {
+priv fn parse_try_with_resources_statement(mut p: Parser) {
     let statement = p.pending
     p.expect(.TryKw, "expected `try`")
     let specification = p.pending
@@ -412,7 +412,7 @@ priv fn Parser.parse_try_with_resources_statement(mut p: Parser) {
         && !p.at(.Semicolon)
         && p.advance_loop(mut guard)
     {
-        p.parse_resource()
+        parse_resource(mut p)
         if !p.at(.Semicolon)
             || (p.nth(1) is .RParen | .Eof)
         {
@@ -424,37 +424,37 @@ priv fn Parser.parse_try_with_resources_statement(mut p: Parser) {
     let _ = p.eat(.Semicolon)
     p.expect(.RParen, "expected `)` after resources")
     p.reduce(specification, .ResourceSpecification)
-    p.parse_required_block("expected try body")
+    parse_required_block(mut p, "expected try body")
     let catches = p.pending
     let guard = std.u64.MAX
     while p.at(.CatchKw) && p.advance_loop(mut guard) {
-        p.parse_catch_clause()
+        parse_catch_clause(mut p)
     }
     p.reduce(catches, .CatchClauseList)
     if p.at(.FinallyKw) {
-        p.parse_finally_clause()
+        parse_finally_clause(mut p)
     }
     p.reduce(statement, .TryWithResourcesStatement)
 }
 
-priv fn Parser.parse_resource(mut p: Parser) {
+priv fn parse_resource(mut p: Parser) {
     let resource = p.pending
-    if p.starts_local_variable_declaration() {
-        p.parse_resource_variable_declaration_until(token_set([.Semicolon, .RParen]))
+    if starts_local_variable_declaration(p) {
+        parse_resource_variable_declaration_until(mut p, token_set([.Semicolon, .RParen]))
     } else {
-        p.parse_resource_variable_access_until(token_set([.Semicolon, .RParen]))
+        parse_resource_variable_access_until(mut p, token_set([.Semicolon, .RParen]))
     }
     p.reduce(resource, .Resource)
 }
 
-priv fn Parser.parse_resource_variable_declaration_until(mut p: Parser, stops: TokenSet) {
+priv fn parse_resource_variable_declaration_until(mut p: Parser, stops: TokenSet) {
     let declaration = p.pending
-    p.parse_variable_modifiers()
-    p.parse_local_variable_type()
-    p.parse_variable_declarator_id(.Allowed)
+    parse_variable_modifiers(mut p)
+    parse_local_variable_type(mut p)
+    parse_variable_declarator_id(mut p, .Allowed)
     let valid = true
     if p.eat(.Assign) {
-        p.parse_variable_initializer_until(stops)
+        parse_variable_initializer_until(mut p, stops)
     } else {
         p.error_expected("expected resource initializer")
         valid = false
@@ -467,7 +467,7 @@ priv fn Parser.parse_resource_variable_declaration_until(mut p: Parser, stops: T
         if p.at_any(stops) {
             break
         }
-        p.parse_variable_declarator_until(stops, .Allowed)
+        parse_variable_declarator_until(mut p, stops, .Allowed)
     }
 
     if valid {
@@ -477,7 +477,7 @@ priv fn Parser.parse_resource_variable_declaration_until(mut p: Parser, stops: T
     }
 }
 
-priv fn Parser.parse_resource_variable_access_until(mut p: Parser, stops: TokenSet) {
+priv fn parse_resource_variable_access_until(mut p: Parser, stops: TokenSet) {
     if p.at_eof() || p.at_any(stops) {
         let access = p.pending
         p.error(
@@ -488,7 +488,7 @@ priv fn Parser.parse_resource_variable_access_until(mut p: Parser, stops: TokenS
         return
     }
 
-    let expression = p.parse_expression()
+    let expression = parse_expression(mut p)
     let expression_kind = expression.kind
     let valid = (expression_kind is .NameExpression | .FieldAccessExpression)
 
@@ -512,76 +512,61 @@ priv fn Parser.parse_resource_variable_access_until(mut p: Parser, stops: TokenS
     }
 }
 
-priv fn Parser.parse_catch_clause(mut p: Parser) {
+priv fn parse_catch_clause(mut p: Parser) {
     let clause = p.pending
     p.expect(.CatchKw, "expected `catch`")
     p.expect(.LParen, "expected `(` after `catch`")
     let parameter = p.pending
-    p.parse_variable_modifiers()
+    parse_variable_modifiers(mut p)
     let types = p.pending
-    p.parse_compound_type(.Bar, true)
+    parse_compound_type(mut p, .Catch)
     p.reduce(types, .CatchTypeList)
-    p.expect_variable_identifier("expected catch parameter name")
-    p.parse_array_dimensions()
+    expect_variable_identifier(mut p, "expected catch parameter name")
+    parse_array_dimensions(mut p)
     p.reduce(parameter, .CatchParameter)
     p.expect(.RParen, "expected `)` after catch parameter")
-    p.parse_required_block("expected catch body")
+    parse_required_block(mut p, "expected catch body")
     p.reduce(clause, .CatchClause)
 }
 
-priv fn Parser.parse_finally_clause(mut p: Parser) {
+priv fn parse_finally_clause(mut p: Parser) {
     let clause = p.pending
     p.expect(.FinallyKw, "expected `finally`")
-    p.parse_required_block("expected finally body")
+    parse_required_block(mut p, "expected finally body")
     p.reduce(clause, .FinallyClause)
 }
 
-priv fn Parser.parse_switch_statement(mut p: Parser) {
-    let statement = p.pending
+priv fn parse_switch(mut p: Parser, kind: Kind) -> Completed {
+    let start = p.pending
     p.expect(.SwitchKw, "expected `switch`")
-    p.parse_parenthesized_expression(
+    parse_parenthesized_expression(mut p,
         "expected `(` before switch selector",
         "expected `)` after switch selector",
     )
     if p.at(.LBrace) {
-        p.parse_switch_block()
+        parse_switch_block(mut p)
     } else {
         p.error_expected("expected switch block")
     }
-    p.reduce(statement, .SwitchStatement)
+    p.complete(start, kind)
 }
 
-pub fn Parser.parse_switch_expression_fragment(mut p: Parser) -> Completed {
-    let expression = p.pending
-    p.expect(.SwitchKw, "expected `switch`")
-    p.parse_parenthesized_expression(
-        "expected `(` before switch selector",
-        "expected `)` after switch selector",
-    )
-    if p.at(.LBrace) {
-        p.parse_switch_block()
-    } else {
-        p.error_expected("expected switch block")
-    }
-    p.complete(expression, .SwitchExpression)
-}
-
-priv fn Parser.parse_switch_block(mut p: Parser) {
+priv fn parse_switch_block(mut p: Parser) {
     let block = p.pending
     p.expect(.LBrace, "expected switch block")
     let entries = p.pending
     let guard = std.u64.MAX
     while !p.at(.RBrace) && p.advance_loop(mut guard) {
-        if p.starts_switch_label() {
-            if p.switch_label_is_rule() {
-                p.parse_switch_rule()
+        if starts_switch_label(p) {
+            if switch_label_is_rule(p) {
+                parse_switch_rule(mut p)
             } else {
-                p.parse_switch_block_statement_group_or_label()
+                parse_switch_block_statement_group_or_label(mut p)
             }
         } else {
             let entry = p.pending
             p.error_unexpected("expected switch label")
-            p.parse_block_statement()
+            parse_block_statement(mut p)
             p.reduce(entry, .Bogus)
         }
     }
@@ -590,35 +575,35 @@ priv fn Parser.parse_switch_block(mut p: Parser) {
     p.reduce(block, .SwitchBlock)
 }
 
-priv fn Parser.parse_switch_rule(mut p: Parser) {
+priv fn parse_switch_rule(mut p: Parser) {
     let rule = p.pending
-    p.parse_switch_label()
+    parse_switch_label(mut p)
     p.expect(.Arrow, "expected `->` after switch label")
     if p.at(.LBrace) {
-        p.parse_block()
+        parse_block(mut p)
     } else if p.at(.ThrowKw) {
-        p.parse_throw_statement()
+        parse_throw_statement(mut p)
     } else {
-        p.parse_expression_until(token_set([.Semicolon]))
+        parse_expression_until(mut p, token_set([.Semicolon]))
         p.expect(.Semicolon, "expected `;` after switch rule")
     }
     p.reduce(rule, .SwitchRule)
 }
 
-priv fn Parser.parse_switch_block_statement_group_or_label(mut p: Parser) {
+priv fn parse_switch_block_statement_group_or_label(mut p: Parser) {
     let group = p.pending
     let labels = p.pending
     let guard = std.u64.MAX
     while p.advance_loop(mut guard) {
-        p.parse_switch_label()
+        parse_switch_label(mut p)
         p.expect(.Colon, "expected `:` after switch label")
-        if !p.starts_switch_label() || p.switch_label_is_rule() {
+        if !starts_switch_label(p) || switch_label_is_rule(p) {
             break
         }
     }
     p.reduce(labels, .SwitchLabelColonList)
 
-    if p.starts_switch_label() || p.at(.RBrace) {
+    if starts_switch_label(p) || p.at(.RBrace) {
         p.reduce(group, .SwitchBlockStatementGroup)
         return
     }
@@ -626,16 +611,16 @@ priv fn Parser.parse_switch_block_statement_group_or_label(mut p: Parser) {
     let statements = p.pending
     let guard = std.u64.MAX
     while !p.at(.RBrace)
-        && !p.starts_switch_label()
+        && !starts_switch_label(p)
         && p.advance_loop(mut guard)
     {
-        p.parse_block_statement()
+        parse_block_statement(mut p)
     }
     p.reduce(statements, .BlockStatementList)
     p.reduce(group, .SwitchBlockStatementGroup)
 }
 
-priv fn Parser.parse_switch_label(mut p: Parser) {
+priv fn parse_switch_label(mut p: Parser) {
     let label = p.pending
     if p.eat(.DefaultKw) {
         let items = p.pending
@@ -662,9 +647,9 @@ priv fn Parser.parse_switch_label(mut p: Parser) {
             previous_was_pattern = false
         } else if p.at_contextual("when") && saw_case_item {
             break
-        } else if p.pattern_start() is .Some(pattern_start) {
+        } else if pattern_start(p) is .Some(pattern_start) {
             let case_pattern = p.pending
-            p.parse_pattern_until(pattern_start, token_set([.Comma, .Colon, .Arrow]))
+            parse_pattern_until(mut p, pattern_start, token_set([.Comma, .Colon, .Arrow]))
             p.reduce(case_pattern, .CasePattern)
             saw_case_item = true
             previous_was_pattern = true
@@ -673,7 +658,7 @@ priv fn Parser.parse_switch_label(mut p: Parser) {
             saw_case_item = true
             previous_was_pattern = false
         } else {
-            p.parse_case_constant()
+            parse_case_constant(mut p)
             saw_case_item = true
             previous_was_pattern = false
         }
@@ -689,20 +674,20 @@ priv fn Parser.parse_switch_label(mut p: Parser) {
     p.reduce(items, .SwitchLabelItemList)
     if p.at_contextual("when") {
         if previous_was_pattern {
-            p.parse_guard()
+            parse_guard(mut p)
         } else {
             let guard = p.pending
             p.error("invalid_switch_guard", "switch guard requires a pattern")
-            p.parse_guard()
+            parse_guard(mut p)
             p.reduce(guard, .Bogus)
         }
     }
     p.reduce(label, .SwitchLabel)
 }
 
-priv fn Parser.parse_case_constant(mut p: Parser) {
+priv fn parse_case_constant(mut p: Parser) {
     let case_constant = p.pending
-    let _ = p.parse_conditional_expression()
+    let _ = parse_conditional_expression(mut p)
     let valid = true
     while !p.at_eof()
         && !(p.current() is .Comma | .Colon | .Arrow)
@@ -721,25 +706,25 @@ priv fn Parser.parse_case_constant(mut p: Parser) {
     }
 }
 
-priv fn Parser.parse_guard(mut p: Parser) {
+priv fn parse_guard(mut p: Parser) {
     let guard = p.pending
     p.expect_contextual("when", "expected `when`")
-    if p.starts_parenthesized_lambda_expression() {
-        p.parse_parenthesized_expression(
+    if starts_parenthesized_lambda_expression(p) {
+        parse_parenthesized_expression(mut p,
             "expected `(` before switch guard",
             "expected `)` after switch guard",
         )
     } else {
-        p.parse_until(
+        parse_until(mut p,
             token_set([.Colon, .Arrow]),
-            { mut parser => parser.parse_assignment_expression_without_leading_lambda() },
+            parse_assignment,
         )
     }
     p.reduce(guard, .Guard)
 }
 
-priv fn Parser.parse_parenthesized_expression(mut p: Parser, open_message: str, close_message: str) {
+priv fn parse_parenthesized_expression(mut p: Parser, open_message: str, close_message: str) {
     p.expect(.LParen, open_message)
-    p.parse_expression_until(token_set([.RParen]))
+    parse_expression_until(mut p, token_set([.RParen]))
     p.expect(.RParen, close_message)
 }

@@ -1,6 +1,6 @@
 namespace jolt
 
-pub fn Parser.pattern_start(p: Parser) -> Option<PatternStart> {
+priv fn pattern_start(p: Parser) -> Option<PatternStart> {
     let lookahead = p.lookahead()
     lookahead.skip_variable_modifiers()
     if !lookahead.at_non_void_type_start() {

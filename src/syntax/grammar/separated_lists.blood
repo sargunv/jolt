@@ -9,7 +9,7 @@ priv enum SeparatedElement {
 
 // The element parser can consume a separator itself when it must decide
 // whether anything may follow, for example after a varargs parameter.
-pub fn Parser.parse_comma_separated(
+priv fn parse_comma_separated(
     mut p: Parser,
     expected: str,
     at_close: Parser -> bool,

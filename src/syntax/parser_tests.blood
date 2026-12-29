@@ -15,7 +15,7 @@ test "lookahead jumps past balanced groups and stops at the right delimiter" {
 }
 
 test "each suffix of an annotation or modifier run shares the same end" {
-    let source = "@a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) @a.b.c(x = (y)) value"
+    let source = "${"@a.b.c(x = (y)) ".repeat(64)}value"
     let p = parser(source)
     let end = 13u64 * 64
     assert p.text_at(end) == "value"
@@ -32,10 +32,10 @@ test "lookahead can rewind a type and rule out nested lambda parameters" {
     assert a.skip_type() && a.at(.At)
     assert a.skip_annotations() && a.text() == "value"
 
-    let source = "((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((value))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))"
+    let source = "${"(".repeat(128)}value${")".repeat(128)}"
     let q = parser(source)
     for _ in 0..128 {
-        assert !q.starts_parenthesized_lambda_expression()
+        assert !starts_parenthesized_lambda_expression(q)
         q.bump()
     }
 }

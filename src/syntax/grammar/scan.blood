@@ -219,7 +219,8 @@ pub fn Lookahead.at_primitive_type_start(a: Lookahead) -> bool {
 
 pub fn Lookahead.starts_expression(a: Lookahead) -> bool {
     let kind = a.kind()
-    (kind is .Identifier | .UnderscoreKw | .ThisKw | .SuperKw | .SwitchKw | .NewKw | .LParen | .PlusPlus | .MinusMinus | .Plus | .Minus | .Bang | .Tilde) || is_literal_expression_start(kind)
+    (kind is .Identifier | .UnderscoreKw | .ThisKw | .SuperKw | .SwitchKw | .NewKw | .LParen)
+        || is_unary_operator(kind) || is_literal_expression_start(kind)
         || a.starts_primitive_or_void_class_literal()
 }
 

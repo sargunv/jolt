@@ -1,31 +1,22 @@
 namespace jolt
 
-pub fn Parser.starts_parenthesized_lambda_expression(p: Parser) -> bool {
+priv fn starts_parenthesized_lambda_expression(p: Parser) -> bool {
     p.at(.LParen)
         && p.kind_at(p.table[p.pos].bracket.to_u64()) == .Arrow
 }
 
-pub fn Parser.starts_lambda_expression(p: Parser) -> bool {
-    p.starts_parenthesized_lambda_expression()
+priv fn starts_lambda_expression(p: Parser) -> bool {
+    starts_parenthesized_lambda_expression(p)
         || (p.lookahead().at_variable_identifier() && p.nth(1) == .Arrow)
-}
-
-pub fn Parser.at_assignment_operator(p: Parser) -> bool {
-    is_assignment_operator(p.current())
-}
-
-/// The precedence of the binary operator at the current token.
-pub fn Parser.binary_operator(p: Parser) -> Option<u8> {
-    binary_precedence(p.current())
 }
 
 /// Whether the tokens at `index` and `index + 1` touch, with no trivia
 /// between them.
-pub fn Parser.tokens_touch(p: Parser, index: u64) -> bool {
+priv fn tokens_touch(p: Parser, index: u64) -> bool {
     p.range_at(index).end == p.range_at(index + 1).start
 }
 
-pub fn Parser.starts_cast_expression(p: Parser) -> bool {
+priv fn starts_cast_expression(p: Parser) -> bool {
     if p.current() != .LParen {
         return false
     }
@@ -33,8 +24,7 @@ pub fn Parser.starts_cast_expression(p: Parser) -> bool {
     let lookahead = p.lookahead()
     let _ = lookahead.eat(.LParen)
     let _ = lookahead.skip_annotations()
-    let is_primitive_cast =
-        lookahead.at_primitive_type_start() && lookahead.nth(1) == .RParen
+    let is_primitive_cast = lookahead.at_primitive_type_start() && lookahead.nth(1) == .RParen
     if !lookahead.skip_cast_type()
         || !lookahead.at(.RParen)
         || lookahead.nth(1) == .Arrow
@@ -50,7 +40,7 @@ pub fn Parser.starts_cast_expression(p: Parser) -> bool {
     }
 }
 
-pub fn Parser.starts_typed_lambda_parameter(p: Parser) -> bool {
+priv fn starts_typed_lambda_parameter(p: Parser) -> bool {
     let lookahead = p.lookahead()
     if lookahead.at_contextual("var") && lookahead.nth(1) != .Dot {
         lookahead.bump()
@@ -68,7 +58,7 @@ pub fn Parser.starts_typed_lambda_parameter(p: Parser) -> bool {
     lookahead.at_variable_identifier()
 }
 
-pub fn Parser.new_expression_is_array_creation(p: Parser) -> bool {
+priv fn new_expression_is_array_creation(p: Parser) -> bool {
     if p.current() != .NewKw {
         return false
     }

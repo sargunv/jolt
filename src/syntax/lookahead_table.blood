@@ -73,8 +73,7 @@ priv fn annotation_end(tokens: [Token], ends: [Ends], start: u64) -> u64 {
 
 priv fn modifier_width(tokens: [Token], source: str, i: u64) -> u8 {
     match tokens[i].kind {
-        .PublicKw | .ProtectedKw | .PrivateKw | .AbstractKw | .StaticKw | .FinalKw |
-        .TransientKw | .VolatileKw | .SynchronizedKw | .NativeKw | .StrictfpKw | .DefaultKw => 1
+        kind if is_modifier_keyword(kind) => 1
         .Identifier => match tokens[i].span.text(source) {
             "sealed" => 1
             "non" if tokens[i + 1].kind == .Minus && tokens[i + 2].span.text(source) == "sealed" => 3

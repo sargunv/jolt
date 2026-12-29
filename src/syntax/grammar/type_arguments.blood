@@ -1,11 +1,11 @@
 namespace jolt
 
-pub fn Parser.at_type_argument_close(p: Parser) -> bool {
+priv fn at_type_argument_close(p: Parser) -> bool {
     is_gt_family(p.current())
 }
 
 /// Consumes one `>`, splitting it off a longer `>`-family token.
-pub fn Parser.eat_type_argument_close(mut p: Parser) -> bool {
+priv fn eat_type_argument_close(mut p: Parser) -> bool {
     if gt_rest(p.current()) is .Some(rest) {
         p.bump_prefix(rest)
         return true
@@ -13,19 +13,13 @@ pub fn Parser.eat_type_argument_close(mut p: Parser) -> bool {
     p.eat(.Gt)
 }
 
-pub fn Parser.type_arguments_are_followed_by_double_colon(p: Parser) -> bool {
-    let lookahead = p.lookahead()
-    let _ = lookahead.skip_type_arguments()
-    lookahead.at(.DoubleColon)
+priv fn type_arguments_followed_by(p: Parser, kind: Kind) -> bool {
+    let scan = p.lookahead()
+    let _ = scan.skip_type_arguments()
+    scan.at(kind)
 }
 
-pub fn Parser.type_arguments_are_followed_by_dot(p: Parser) -> bool {
-    let lookahead = p.lookahead()
-    let _ = lookahead.skip_type_arguments()
-    lookahead.at(.Dot)
-}
-
-pub fn Parser.dot_is_followed_by_annotated_name(p: Parser) -> bool {
+priv fn dot_is_followed_by_annotated_name(p: Parser) -> bool {
     if !p.at(.Dot) {
         return false
     }
