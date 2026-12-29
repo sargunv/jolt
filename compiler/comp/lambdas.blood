@@ -57,7 +57,7 @@ priv fn function_method(mut symbols: Symbols, mut path: classpath.ClassPath, tar
     let .Class(site) = target.base else { return .None }
     if target.rank != 0 || !complete(mut symbols, mut path, site)? { return .None }
     let .Some(class) = symbols.classes.get_view(site) else { return .None }
-    if class.flags & INTERFACE == 0 { return .None }
+    if class.flags & INTERFACE == 0 || class.sealed { return .None }
     let order = hierarchy_order(mut symbols, mut path, site)?
     let classes = symbols.classes.values_view()
     let seen: Set<(Name, Name)> = Set.new()
@@ -84,7 +84,10 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
     mut enclosing: Env, index: u32, pos: Position, target: Type, mut problem: Option<LambdaFailure>, recovery: bool = false) -> Expr needs { std.sys.Fs } fails { classpath.Error } {
     let error = Expr { pos, kind: .Error }
     let .Some(sam) = function_method(mut symbols, mut path, target)? else {
-        log.error(pos, "unexpected.lambda", "lambda requires a functional interface")
+        if target.base is .Class(site) && symbols.classes.get_view(site) is .Some(class) && class.sealed {
+            let text = type_text(symbols, target)
+            log.error(pos, "prob.found.req", "$text is not a functional interface", "(compiler.misc.not.a.functional.intf: $text)")
+        } else { log.error(pos, "unexpected.lambda", "lambda requires a functional interface") }
         return error
     }
     let owner = enclosing.owner

@@ -80,6 +80,8 @@ priv fn Parser.modifiers(p: Parser, mut log: Diagnostics, item: jolt.Element) ->
         let token = p.tree.slots[i].child
         if p.tree.kind(item) == .LambdaParameter && p.tree.kind(token) == .Identifier { continue }
         if p.tree.kind(token) == .Annotation { continue }
+        if p.tree.kind(item) is .ClassDeclaration | .InterfaceDeclaration &&
+            p.tree.kind(token) is .Identifier | .NonSealedModifier { continue }
         let flag = modifier(p.tree.kind(token))
         if flag == 0 {
             p.unsupported(mut log, token)
@@ -180,14 +182,13 @@ priv fn Parser.class_decl(parser: Parser, mut ctx: Context, item: jolt.Element, 
         let host = nest_host(nests, owner)
         register_inner(mut ctx.symbols.nests, binary, Inner { owner, host, simple, flags, local })
     }
-    let permits = t.child(item, .Permits)
-    if permits != .Empty { parser.unsupported(mut ctx.log, permits) }
     let scope = ctx.variables.len()
     let boundary = ctx.static_boundary
     if flags & STATIC != 0 { ctx.static_boundary = scope }
     let type_params = parser.type_parameters(mut ctx, item)
     let p = Parser { tree: t, file: parser.file, enclosing: .Some((binary, package, source)) }
     let decl = ClassDecl { start: parser.position(item), pos, simple, binary, package, flags, source, type_params, annotations }
+    if t.kind(item) is .ClassDeclaration | .InterfaceDeclaration { p.sealing(mut ctx, mut decl, item) }
     if annotation {
         let base = ctx.symbols.names.intern("java/lang/annotation/Annotation")
         decl.bases.push(Supertype { pos, ty: Type { base: .Class(base) }, interface: true })
@@ -957,16 +958,55 @@ priv fn Parser.switch_tree(p: Parser, mut ctx: Context, item: jolt.Element, valu
     index
 }
 
+priv fn Parser.sealing(p: Parser, mut ctx: Context, mut decl: ClassDecl, item: jolt.Element) {
+    let t = p.tree
+    let (a, b) = t.bounds(t.child(item, .Modifiers))
+    for i in a..b {
+        let token = t.slots[i].child
+        let mode: Sealing = match t.kind(token) {
+            .Identifier => .Sealed
+            .NonSealedModifier => .NonSealed
+            _ => continue
+        }
+        if decl.sealing == mode {
+            let at = if mode == .NonSealed { t.child(token, .SealedKeyword) } else { token }
+            ctx.log.error(p.position(at), "repeated.modifier", "repeated modifier")
+        } else if decl.sealing != .Open || decl.flags & FINAL != 0 {
+            let pair = if decl.sealing != .Open { "sealed, non-sealed" }
+                else if mode == .Sealed { "final, sealed" } else { "final, non-sealed" }
+            ctx.log.error(decl.pos, "illegal.combination.of.modifiers", "illegal combination of modifiers: $pair", pair)
+        }
+        decl.sealing = mode
+    }
+    let permits = t.child(item, .Permits)
+    if permits == .Empty { return }
+    if decl.sealing != .Sealed {
+        let kind = if decl.flags & INTERFACE != 0 { "interface" } else { "class" }
+        ctx.log.error(p.position(permits), "invalid.permits.clause", "permits requires a sealed $kind", "(compiler.misc.class.is.not.sealed: $kind)")
+        return
+    }
+    let (start, end) = t.bounds(t.child(permits, .Names))
+    for i in start..end {
+        let name = t.slots[i].child
+        if name is .Node(_) {
+            decl.permits.push((p.qualified_name(name, mut ctx.symbols.names), p.name_position(name)))
+        }
+    }
+}
+
+priv fn Parser.name_position(p: Parser, name: jolt.Element) -> Position {
+    if p.tree.kind(name) != .QualifiedName { return p.position(name) }
+    let (start, end) = p.tree.bounds(p.tree.child(name, .RemainingSegments))
+    if end >= start + 3 { return p.position(p.tree.slots[end - 2].child) }
+    p.position(p.tree.child(name, .FirstDot))
+}
+
 priv fn Parser.type_position(p: Parser, item: jolt.Element) -> Position {
     let (a, b) = p.tree.bounds(p.tree.child(item, .Segments))
     if b >= a + 3 { return p.position(p.tree.slots[b - 2].child) }
     if b > a {
         let name = p.tree.child(p.tree.slots[a].child, .Name)
-        if p.tree.kind(name) == .QualifiedName {
-            let (start, end) = p.tree.bounds(p.tree.child(name, .RemainingSegments))
-            if end >= start + 3 { return p.position(p.tree.slots[end - 2].child) }
-            return p.position(p.tree.child(name, .FirstDot))
-        }
+        if p.tree.kind(name) == .QualifiedName { return p.name_position(name) }
     }
     p.position(item)
 }

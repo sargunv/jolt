@@ -112,6 +112,7 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
             env.has_break = true
         }
     }
+    if patterns && !fallback && !total { total = sealed_coverage(mut symbols, mut path, source, covered)? }
     trees.switches[i].exhaustive = total
     fallback = fallback || total
     if !value && patterns && !fallback { log.error(pos, "not.exhaustive.statement", "switch statement does not cover all possible input values") }

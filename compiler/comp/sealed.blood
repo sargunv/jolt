@@ -1,0 +1,164 @@
+// /*
+//  * Copyright (c) 2003, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/TypeEnter.java, comp/Check.java, comp/Flow.java
+
+namespace jolt_compiler
+
+// JLS 8.1.6 and 9.1.4. Resolve explicit permits in header scope, then
+// infer the missing lists from direct edges in the same compilation unit.
+// No child is checked until every source parent has its complete list.
+priv fn enter_permits(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, classes: [ClassDecl])
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let sealed: Map<Name, (u64, u64)> = Map.new()
+    for i in 0..classes.len() {
+        let decl = classes[i]
+        if decl.sealing != .Sealed { continue }
+        let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { continue }
+        sealed.insert(decl.binary, (i, index))
+        let allowed: Set<Name> = Set.new()
+        for (name, pos) in decl.permits {
+            let scope = header_scope(symbols.nests, decl)
+            let binary = find_class(mut symbols, mut path, mut log, scope, decl.package, name, pos)?
+            if binary.is_none() || symbols.nests.inner.contains(name) {
+                let text = symbols.names.text(name)
+                log.error(pos, "cant.resolve", "cannot find class $text", "kindname.class, $text, , ")
+                continue
+            }
+            let .Some(child) = binary else { continue }
+            let text = class_text(symbols, child)
+            if symbols.nests.inner.lookup(child) is .Some(inner) && !accessible(symbols, decl.binary, inner.owner, inner.flags) {
+                let owner = class_text(symbols, inner.owner)
+                let access = modifiers_text(inner.flags & ACCESS)
+                log.error(pos, "report.access", "$text has $access access in $owner", "$text, $access, $owner")
+                continue
+            }
+            if child == decl.binary {
+                log.error(pos, "invalid.permits.clause", "a class cannot permit itself", "(compiler.misc.must.not.be.same.class)")
+            } else if !allowed.insert(child) {
+                log.error(pos, "invalid.permits.clause", "$text is duplicated", "(compiler.misc.is.duplicated: $text)")
+            } else if symbols.classes.get_view(child) is .Some(sub) {
+                let full = symbols.names.text(child)
+                if full[0..full.rfind("/") ?? 0] != symbols.names.text(decl.package) {
+                    let base = class_text(symbols, decl.binary)
+                    log.error(pos, "class.in.unnamed.module.cant.extend.sealed.in.diff.package",
+                        "permitted subtype must be in the same package as $base", base)
+                } else if sub.parent != .Some(decl.binary) && !sub.interfaces.contains(decl.binary) {
+                    let why = if decl.flags & INTERFACE != 0 && sub.flags & INTERFACE == 0 {
+                        "doesnt.implement.sealed: kindname.class, $text"
+                    } else { "doesnt.extend.sealed: $text" }
+                    log.error(pos, "invalid.permits.clause", "$text is not a direct subtype", "(compiler.misc.$why)")
+                }
+            }
+        }
+        let entries = symbols.classes.values_view_mut()
+        entries[index].permitted = move allowed
+    }
+    if !sealed.is_empty() {
+        for decl in classes {
+            if symbols.nests.inner.lookup(decl.binary) is .Some(inner) && inner.local { continue }
+            let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { continue }
+            let entries = symbols.classes.values_view_mut()
+            for j in 0..entries[index].bases.len() {
+                let .Class(name) = entries[index].bases[j].base else { continue }
+                let .Some((i, owner)) = sealed.lookup(name) else { continue }
+                if classes[i].pos.file != decl.pos.file || !classes[i].permits.is_empty() { continue }
+                let _ = entries[owner].permitted.insert(decl.binary)
+            }
+        }
+    }
+}
+
+priv fn check_sealing(symbols: Symbols, mut log: Diagnostics, decl: ClassDecl) {
+    let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
+    if decl.sealing == .Sealed && decl.permits.is_empty() && class.permitted.is_empty() {
+        log.error(decl.pos, "sealed.class.must.have.subclasses", "sealed type must have subclasses")
+    }
+    let restricted = false
+    for base in class.bases {
+        let .Class(name) = base.base else { continue }
+        let .Some(parent) = symbols.classes.get_view(name) else { continue }
+        if !parent.sealed { continue }
+        restricted = true
+        if symbols.nests.inner.lookup(decl.binary) is .Some(inner) && inner.local {
+            let simple = symbols.names.text(decl.simple)
+            log.error(decl.pos, "local.classes.cant.extend.sealed", "local classes cannot extend sealed types", simple.to_owned())
+        } else if !parent.permitted.contains(decl.binary) {
+            let text = class_text(symbols, name)
+            log.error(decl.pos, "cant.inherit.from.sealed", "not permitted to inherit from $text", text)
+        }
+    }
+    if !restricted && decl.sealing == .NonSealed {
+        let text = class_text(symbols, decl.binary)
+        log.error(decl.pos, "non.sealed.with.no.sealed.supertype", "$text has no sealed supertype", text)
+    } else if restricted && decl.sealing == .Open && decl.flags & FINAL == 0 {
+        if decl.flags & INTERFACE != 0 {
+            log.error(decl.pos, "non.sealed.or.sealed.expected", "sealed or non-sealed modifier expected")
+        } else { log.error(decl.pos, "non.sealed.sealed.or.final.expected", "final, sealed or non-sealed modifier expected") }
+    }
+}
+
+// A covered abstract type stands for all its permitted descendants.
+// A concrete sealed class can itself have instances, so covering its
+// descendants alone is insufficient. Visit shared subtypes only once.
+priv fn sealed_coverage(mut symbols: Symbols, mut path: classpath.ClassPath, source: Type, covered: Set<Type>) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let .Class(root) = source.base else { return false }
+    if source.rank != 0 || covered.is_empty() { return false }
+    let pending: Vec<Name> = [root]
+    let seen: Set<Name> = Set.new()
+    while (try pending.pop()).ok() is .Some(name) {
+        if !seen.insert(name) { continue }
+        if name != root && dominated(mut symbols, mut path, covered, Type { base: .Class(name) })? { continue }
+        if !complete(mut symbols, mut path, name)? { return false }
+        let .Some(class) = symbols.classes.get_view(name) else { return false }
+        if class.flags & ABSTRACT == 0 || class.permitted.is_empty() { return false }
+        for child in class.permitted.items_view() { pending.push(child) }
+    }
+    true
+}

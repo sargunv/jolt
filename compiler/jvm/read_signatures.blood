@@ -142,7 +142,7 @@ priv fn SignatureReader.method(mut r: SignatureReader, mut names: Names, mut typ
 }
 
 priv fn read_signatures(mut names: Names, mut types: Types, file: classpath.ClassFile, mut input: classpath.Input,
-    mut symbol: ClassSymbol, signatures: [(bool, u64, u16)], budget: u64) fails { Malformed } {
+    mut symbol: ClassSymbol, mut nests: Nests, signatures: [(bool, u64, u16)], budget: u64) fails { Malformed } {
     let remaining = budget
     for _ in 0..input.u2()?.to_u64() {
         let (attr, data) = input.attribute()?
@@ -171,6 +171,18 @@ priv fn read_signatures(mut names: Names, mut types: Types, file: classpath.Clas
                         if ty.base is .Class(name) { symbol.container = .Some(name) }
                     } else { skip_element(mut data, 0)? }
                 }
+            }
+            data.end()?
+        }
+        if kind == "InnerClasses" {
+            read_members(mut names, mut nests, file, mut data, symbol.name)?
+        }
+        if kind == "PermittedSubclasses" {
+            if symbol.sealed || symbol.flags & FINAL != 0 { fail Malformed { at: 0 } }
+            symbol.sealed = true
+            for _ in 0..data.u2()?.to_u64() {
+                let child = binary_name(mut names, file, data.u2()?)?
+                if !symbol.permitted.insert(child) { fail Malformed { at: 0 } }
             }
             data.end()?
         }

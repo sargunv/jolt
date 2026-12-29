@@ -83,7 +83,7 @@ priv fn binary_name(mut names: Names, file: classpath.ClassFile, index: u16) -> 
     names.intern(text)
 }
 
-priv fn read_binary(mut names: Names, mut types: Types, expected: Name, bytes: [u8]) -> ClassSymbol fails { Malformed } {
+priv fn read_binary(mut names: Names, mut types: Types, mut nests: Nests, expected: Name, bytes: [u8]) -> ClassSymbol fails { Malformed } {
     let file = classpath.ClassFile.read(bytes)?
     let input = file.declarations()
     let flags = input.u2()?
@@ -154,7 +154,7 @@ priv fn read_binary(mut names: Names, mut types: Types, expected: Name, bytes: [
             }
         }
     }
-    read_signatures(mut names, mut types, file, mut input, mut symbol, signatures, remaining)?
+    read_signatures(mut names, mut types, file, mut input, mut symbol, mut nests, signatures, remaining)?
     input.end()?
     symbol
 }
@@ -164,9 +164,28 @@ priv fn complete(mut symbols: Symbols, mut path: classpath.ClassPath, name: Name
     if symbols.classes.contains(name) { return true }
     let binary = symbols.names.text(name).to_owned()
     let .Some(data) = path.load(binary)? else { return false }
-    let symbol = read_binary(mut symbols.names, mut symbols.types, name, data.bytes) catch {
+    let symbol = read_binary(mut symbols.names, mut symbols.types, mut symbols.nests, name, data.bytes) catch {
         Malformed { at } => fail classpath.Error { message: "bad class file $binary.class at byte $at" }
     }
     symbols.classes.insert(name, move symbol)
     true
+}
+
+// JVMS 4.7.6. Only the entries declared by this class enter its member
+// scope. Defer opening each member's own class file until lookup.
+priv fn read_members(mut names: Names, mut nests: Nests, file: classpath.ClassFile, mut data: classpath.Input, owner: Name) fails { Malformed } {
+    let host = nest_host(nests, owner)
+    for _ in 0..data.u2()?.to_u64() {
+        let member = data.u2()?
+        let outer = data.u2()?
+        let name = data.u2()?
+        let flags = data.u2()?
+        if outer == 0 || name == 0 || file.symbol(outer, 7)? != names.text(owner) { continue }
+        let binary = binary_name(mut names, file, member)?
+        let simple = names.intern(file.text(name)?)
+        if names.text(binary) != "${names.text(owner)}\u{24}${names.text(simple)}" { fail Malformed { at: 0 } }
+        if nests.inner.contains(binary) { continue }
+        register_inner(mut nests, binary, Inner { owner, host, simple, flags })
+    }
+    data.end()?
 }

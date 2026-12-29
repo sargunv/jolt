@@ -623,6 +623,7 @@ priv fn generate(mut names: Names, types: Types, trees: Trees, decl: ClassDecl, 
     if flags & INTERFACE == 0 { info.flags |= SUPER }
     if decl.flags & PROTECTED != 0 { info.flags |= PUBLIC }
     for interface in class.interfaces { info.interfaces.push(interface) }
+    for name in class.permitted.items_view() { info.permitted.push(name) }
     for i in 0..class.fields.len() {
         let field = class.fields[i]
         if field.flags & STATIC != 0 && field.constant.is_some() && decl.fields[i].init is .Some(id) {

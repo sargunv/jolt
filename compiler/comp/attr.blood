@@ -176,6 +176,10 @@ priv fn attr_tree(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand, .Value, target_type)?
             if source == ERROR || to == ERROR { return ERROR }
             if reference(source) && reference(to) && source != to {
+                if !possible_cast(mut symbols, mut path, source, to)? {
+                    report_conversion(mut log, symbols, ConversionFailure { pos: expression(trees, operand).pos, source, target: to })
+                    return ERROR
+                }
                 let name = if to.rank > 0 { field_descriptor(mut symbols.names, to) }
                     else if to.base is .Class(name) { name } else { return ERROR }
                 expr.ty = to
@@ -611,6 +615,7 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     if symbols.nests.inner.lookup(decl.binary) is .Some(inner) && inner.local {
         check_parameter_names(mut log, symbols, decl, decl.type_params)
     }
+    check_sealing(symbols, mut log, decl)
     check_annotation_contracts(mut symbols, mut log, trees.annotations, decl)
     check_bodies(mut log, symbols, decl)
     check_overrides(mut symbols, mut path, mut log, decl)?

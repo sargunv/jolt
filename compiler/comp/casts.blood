@@ -61,10 +61,29 @@ priv fn possible_cast(mut symbols: Symbols, mut path: classpath.ClassPath, from_
     if source.rank != target.rank { return false }
     let .Class(left) = source.base else { return false }
     let .Class(right) = target.base else { return false }
-    if !complete(mut symbols, mut path, left)? || !complete(mut symbols, mut path, right)? { return true }
-    let .Some(a) = symbols.classes.get_view(left) else { return false }
-    let .Some(b) = symbols.classes.get_view(right) else { return false }
-    (a.flags | b.flags) & (FINAL | INTERFACE) == INTERFACE
+    // JLS 5.1.6.1. For unrelated types a common subtype would have
+    // to descend from one permitted child of each sealed operand. A
+    // diamond can reach the same pair repeatedly; expand it only once.
+    let pending: Vec<(Name, Name)> = [(left, right)]
+    let seen: Set<(Name, Name)> = Set.new()
+    while (try pending.pop()).ok() is .Some((x, y)) {
+        if !seen.insert((x, y)) { continue }
+        if x != left || y != right {
+            let a = Type { base: .Class(x) }
+            let b = Type { base: .Class(y) }
+            if convertible(mut symbols, mut path, a, b)? || convertible(mut symbols, mut path, b, a)? { return true }
+        }
+        if !complete(mut symbols, mut path, x)? || !complete(mut symbols, mut path, y)? { return true }
+        let .Some(a) = symbols.classes.get_view(x) else { continue }
+        let .Some(b) = symbols.classes.get_view(y) else { continue }
+        if (a.flags | b.flags) & (FINAL | INTERFACE) != INTERFACE { continue }
+        if a.sealed {
+            for child in a.permitted.items_view() { pending.push((child, y)) }
+        } else if b.sealed {
+            for child in b.permitted.items_view() { pending.push((x, child)) }
+        } else { return true }
+    }
+    false
 }
 
 priv fn reifiable(symbols: Symbols, ty: Type) -> bool {

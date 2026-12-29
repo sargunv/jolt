@@ -51,6 +51,7 @@ priv struct MethodInfo {
 }
 
 priv struct ClassInfo {
+    priv permitted: Vec<Name> = []
     priv components: Option<u64> = .None
     priv annotations: u32 = 0
     priv signature: Option<Name> = .None
@@ -65,6 +66,7 @@ priv struct ClassInfo {
 }
 
 priv struct Writer {
+    priv annotation_types: Set<Name> = Set.new()
     priv pool: Pool
     priv body: std.bytes.Bytes = std.bytes.Bytes.new()
 }
@@ -249,6 +251,13 @@ priv fn write_class(mut names: Names, move pool: Pool, info: ClassInfo, nests: N
         w.finish(at)
         count += 1
     }
+    if !info.permitted.is_empty() {
+        let at = w.attribute(mut names, "PermittedSubclasses")?
+        w.count(info.permitted.len())?
+        for child in info.permitted { w.constant(names, .Class(child))? }
+        w.finish(at)
+        count += 1
+    }
     if bootstrap { w.bootstrap_methods(mut names)?; count += 1 }
     if w.inner_classes(mut names, nests, info, bootstrap, before_nest)? { count += 1 }
     w.body.put_u16_be(count_at, count)
@@ -412,6 +421,9 @@ priv fn Writer.inner_classes(mut w: Writer, mut names: Names, nests: Nests, info
         for key in keys[0..before_nest] {
             if key is .Class(name) { enter_inner(nests, mut entries, name) }
             if key is .NameAndType(_, descriptor) { enter_descriptor(names, nests, mut entries, descriptor) }
+            if key is .Utf8(descriptor) && w.annotation_types.contains(descriptor) {
+                enter_descriptor(names, nests, mut entries, descriptor)
+            }
         }
         let direct: Vec<Name> = []
         push_children(nests, info.name, mut direct)
@@ -503,9 +515,16 @@ priv fn Writer.annotation_list(mut w: Writer, mut names: Names, store: Annotatio
     w.body.put_u16_be(at, count)
 }
 
+// Annotation types, enum values and class literals use UTF8 descriptors
+// directly, with no Class or NameAndType entry in the constant pool.
+priv fn Writer.annotation_type(mut w: Writer, names: Names, descriptor: Name) fails { Limit } {
+    let _ = w.annotation_types.insert(descriptor)
+    w.constant(names, .Utf8(descriptor))?
+}
+
 priv fn Writer.annotation(mut w: Writer, mut names: Names, store: Annotations, entry: Annotation) fails { Limit } {
     let descriptor = field_descriptor(mut names, Type { base: .Class(entry.name) })
-    w.constant(names, .Utf8(descriptor))?
+    w.annotation_type(names, descriptor)?
     w.count(entry.pairs.len())?
     for pair in entry.pairs {
         w.constant(names, .Utf8(pair.name))?
@@ -522,12 +541,12 @@ priv fn Writer.element(mut w: Writer, mut names: Names, store: Annotations, id: 
         }
         .Enum(descriptor, name) => {
             w.body.push_byte('e')
-            w.constant(names, .Utf8(descriptor))?
+            w.annotation_type(names, descriptor)?
             w.constant(names, .Utf8(name))?
         }
         .Class(descriptor) => {
             w.body.push_byte('c')
-            w.constant(names, .Utf8(descriptor))?
+            w.annotation_type(names, descriptor)?
         }
         .Nested(index) => {
             w.body.push_byte('@')

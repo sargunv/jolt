@@ -262,6 +262,15 @@ priv fn check_element(mut symbols: Symbols, mut path: classpath.ClassPath, mut t
 // These checks run with attribution so an error does not suppress the
 // output of an earlier, independent root in the same source file.
 priv fn check_annotation_contracts(mut symbols: Symbols, mut log: Diagnostics, store: Annotations, decl: ClassDecl) {
+    if decl.sealing == .Sealed && decl.annotations != 0 {
+        for id in store.lists[decl.annotations.to_u64() - 1] {
+            let ann = store.entries[id.to_u64()]
+            if symbols.names.text(ann.name) == "java/lang/FunctionalInterface" {
+                let text = class_text(symbols, decl.binary)
+                log.error(ann.pos, "bad.functional.intf.anno.1", "$text is not a functional interface", "(compiler.misc.not.a.functional.intf: $text)")
+            }
+        }
+    }
     if decl.flags & ANNOTATION != 0 { check_annotation_cycle(mut symbols, mut log, decl) }
     let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
     for i in 0..decl.methods.len() {

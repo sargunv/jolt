@@ -64,6 +64,7 @@ priv fn enter(mut ctx: Context) {
         } else {
             let parent = ctx.symbols.names.intern("java/lang/Object")
             ctx.symbols.classes.insert(decl.binary, ClassSymbol {
+                sealed: decl.sealing == .Sealed
                 type_params: decl.type_params
                 name: decl.binary
                 flags: decl.flags
@@ -93,18 +94,16 @@ pub fn compile(sources: [Source], mut path: classpath.ClassPath) -> Compilation 
             enter_bases(mut ctx.symbols, mut path, mut ctx.log, mut ctx.trees.annotations, ctx.classes[ctx.classes.len() - 1 - i])?
         }
         check_cycles(mut ctx.log, ctx.symbols, ctx.classes)
+        enter_permits(mut ctx.symbols, mut path, mut ctx.log, ctx.classes)?
         for decl in mut ctx.classes {
             member_enter(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, mut decl)?
         }
         if !ctx.trees.annotations.entries.is_empty() || !ctx.trees.annotations.values.is_empty() { enter_annotations(mut ctx, mut path)? }
         // Parsing stores a nest in postorder. Attribute its members in
         // source order, then write the entire nest before the next root.
-        let first = 0u64
-        for root in 0..ctx.classes.len() {
-            if ctx.symbols.nests.inner.contains(ctx.classes[root].binary) { continue }
+        for (start, root) in compilation_order(ctx.symbols, ctx.classes) {
             attribute(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.log, ctx.classes, root)?
-            let start = first
-            first = root + 1
+            let first = root + 1
             if ctx.log.errors != 0 { continue }
             for i in start..first {
                 if ctx.classes[i].flags & ENUM != 0 { lower_enum(mut ctx.symbols, mut ctx.trees, mut ctx.classes[i]) }
@@ -133,4 +132,37 @@ pub fn compile(sources: [Source], mut path: classpath.ClassPath) -> Compilation 
         }
     }
     Compilation { files: move files, diagnostics: move ctx.log, lines: move ctx.trees.lines }
+}
+
+// javac queues top-level classes as it completes their headers. Resolving
+// a base or an explicit permit can queue a later declaration early. This
+// order controls which files are emitted before an attribution error.
+priv fn compilation_order(symbols: Symbols, classes: [ClassDecl]) -> Vec<(u64, u64)> {
+    let roots: Map<Name, (u64, u64)> = Map.new()
+    let start = 0u64
+    for i in 0..classes.len() {
+        if symbols.nests.inner.contains(classes[i].binary) { continue }
+        roots.insert(classes[i].binary, (start, i))
+        start = i + 1
+    }
+    let result: Vec<(u64, u64)> = []
+    let pending: Vec<Name> = []
+    let seen: Set<Name> = Set.new()
+    for root in roots.keys_view() {
+        pending.push(root)
+        while (try pending.pop()).ok() is .Some(name) {
+            if !seen.insert(name) { continue }
+            let .Some(range) = roots.lookup(name) else { continue }
+            result.push(range)
+            let .Some(class) = symbols.classes.get_view(name) else { continue }
+            if !classes[range.1].permits.is_empty() {
+                let children = class.permitted.items_view()
+                for i in 0..children.len() { pending.push(nest_host(symbols.nests, children[children.len() - 1 - i])) }
+            }
+            for i in 0..class.bases.len() {
+                if class.bases[class.bases.len() - 1 - i].base is .Class(base) { pending.push(nest_host(symbols.nests, base)) }
+            }
+        }
+    }
+    result
 }
