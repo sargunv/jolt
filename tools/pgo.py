@@ -42,7 +42,7 @@ def main() -> None:
     name = "jolt.exe" if os.name == "nt" else "jolt"
     out = ROOT / ("dist/jolt/out" if target else "target/release")
     out.mkdir(parents=True, exist_ok=True)
-    build = ["blood", "build", "jolt_cli.main", "--release"]
+    build = ["blood", "build", "jolt_cli.main", "--release", "--lto", "thin"]
     # The SDK, profiling runtime and profile reader must agree. On macOS
     # use the active Xcode toolchain for both native and cross builds.
     profdata = ["llvm-profdata"]
