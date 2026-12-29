@@ -35,7 +35,7 @@ priv fn starts_yield_statement(p: Parser) -> bool {
 /// Whether the statement at the current token is an explicit constructor
 /// invocation: a `this(` or `super(` before its `;`.
 priv fn starts_constructor_invocation_statement(p: Parser) -> bool {
-    if (p.current() is .LBrace | .RParen | .RBracket) {
+    if p.current() is .LBrace | .RParen | .RBracket {
         return false
     }
     p.table[p.pos].invocation
@@ -49,19 +49,17 @@ priv fn for_header_has_top_level_colon(p: Parser) -> bool {
         index += 1
     }
     p.kind_at(index) == .LParen
-        && first_top_level_colon_or(p, index + 1, token_set([.Semicolon, .RParen, .RBracket]))
-            == .Colon
+        && first_top_level_colon_or(p, index + 1, token_set([.Semicolon, .RParen, .RBracket])) == .Colon
 }
 
 priv fn starts_switch_label(p: Parser) -> bool {
-    (p.current() is .CaseKw | .DefaultKw)
+    p.current() is .CaseKw | .DefaultKw
 }
 
 /// Whether the switch label at the current token ends with `->` rather
 /// than `:`.
 priv fn switch_label_is_rule(p: Parser) -> bool {
-    first_top_level_colon_or(p, p.pos, token_set([.Arrow, .RBrace, .RParen, .RBracket]))
-        == .Arrow
+    first_top_level_colon_or(p, p.pos, token_set([.Arrow, .RBrace, .RParen, .RBracket])) == .Arrow
 }
 
 /// The first token from `index` on, outside brackets and type arguments,

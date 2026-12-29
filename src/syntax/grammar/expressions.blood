@@ -221,8 +221,7 @@ priv fn parse_cast_expression(mut p: Parser) -> Completed {
 
 priv fn parse_postfix_expression(mut p: Parser) -> Completed {
     let expression = parse_primary_expression(mut p)
-    let type_name_like =
-        expression.kind == .NameExpression
+    let type_name_like = expression.kind == .NameExpression
 
     let guard = std.u64.MAX
     while p.advance_loop(mut guard) {
@@ -249,16 +248,13 @@ priv fn parse_postfix_expression(mut p: Parser) -> Completed {
             }
             .Dot => {
                 expression = parse_dot_suffix(mut p, expression, type_name_like)
-                type_name_like = type_name_like
-                    && expression.kind
-                        == .FieldAccessExpression
+                type_name_like = type_name_like && expression.kind == .FieldAccessExpression
             }
             .DoubleColon => {
                 expression = method_reference_receiver(mut p, expression)
                 let reference = expression.first
                 parse_method_reference_suffix(mut p)
-                expression =
-                    p.complete(reference, .MethodReferenceExpression)
+                expression = p.complete(reference, .MethodReferenceExpression)
                 type_name_like = false
             }
             .PlusPlus | .MinusMinus => {

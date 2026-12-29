@@ -55,16 +55,20 @@ priv fn parse_reference_type(mut p: Parser) {
 @derive(Copy, Eq)
 priv enum TypeContext { Cast, Bound, Catch }
 
+priv fn parse_type_member(mut p: Parser, context: TypeContext) {
+    if context == .Cast { let _ = parse_type(mut p) } else { parse_class_type(mut p) }
+}
+
 /// The first type has its own slot. Each subsequent type belongs to the
 /// separated list. A cast permits primitive types, bounds and catches do not.
 priv fn parse_compound_type(mut p: Parser, context: TypeContext) {
     let separator: Kind = if context == .Catch { .Bar } else { .Amp }
     let start = p.pending
-    if context != .Cast { parse_class_type(mut p) } else { let _ = parse_type(mut p) }
+    parse_type_member(mut p, context)
     if !p.eat(separator) { return }
     let rest = p.pending
     loop {
-        if context != .Cast { parse_class_type(mut p) } else { let _ = parse_type(mut p) }
+        parse_type_member(mut p, context)
         if !p.eat(separator) { break }
     }
     if separator == .Amp {

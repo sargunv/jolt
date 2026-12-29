@@ -11,21 +11,19 @@ priv enum Trailing { Forbidden, Optional, Required }
 
 @derive(Copy)
 priv struct ListShape {
-    priv minimum: u64 = 0
+    priv nonempty: bool = false
     priv separator: Option<Kind> = .None
     priv trailing: Trailing = .Forbidden
 }
 
 /// The parser supplies children in source order. The schema places them in
-/// slots, leaving explicit gaps for missing syntax. Scratch slots are reused
-/// from one node to the next, including when a list needs a bogus wrapper.
+/// a contiguous run of slots, leaving explicit gaps for missing syntax.
 pub struct Builder {
     priv source: view str
     priv input: Lexed
     priv nodes: Vec<Node>
     priv slots: Vec<Slot>
     priv pending: Vec<Child>
-    priv scratch: Vec<Slot> = []
     priv cursor: u64 = 0
     priv recovery: bool = false
     priv unexpected: Vec<Diagnostic> = []
@@ -56,15 +54,16 @@ priv fn Builder.reduce(mut b: Builder, r: Reduction) {
     let base = r.first.to_u64()
     let end = r.end.to_u64()
     b.cursor = base
-    b.scratch.clear()
     b.recovery = false
     let first = if base == b.pending.len() { end } else {
         b.token_bounds(b.pending[base].element).0
     }
-    if list_shape(r.kind) is .Some(shape) {
+    let start = if list_shape(r.kind) is .Some(shape) {
         b.list(r.kind, shape)
     } else {
+        let at = b.slots.len()
         b.fixed(r.kind)
+        at
     }
     let malformed = r.kind == .Bogus || b.cursor < b.pending.len()
     if malformed {
@@ -72,13 +71,11 @@ priv fn Builder.reduce(mut b: Builder, r: Reduction) {
             b.mismatch(first, end, "unexpected syntax in ${kind_name(r.kind)}")
         }
         // Preserve off-schema syntax in its entirety.
-        b.scratch.clear()
+        b.slots.truncate(start)
         for i in base..b.pending.len() {
-            b.scratch.push(Slot { child: b.pending[i].element })
+            b.slots.push(Slot { child: b.pending[i].element })
         }
     }
-    let start = b.slots.len()
-    b.slots.append_copy(b.scratch)
     let id = b.finish(r.kind, start, first, end, malformed, b.recovery)
     b.pending.truncate(base)
     b.pending.push(Child { kind: r.kind, element: .Node(id) })
@@ -101,47 +98,52 @@ pub fn Builder.require(mut b: Builder, field: Field, fits: bool) {
 
 pub fn Builder.optional(mut b: Builder, field: Field, fits: bool) {
     if fits && b.cursor < b.pending.len() {
-        b.scratch.push(Slot { field, child: b.pending[b.cursor].element })
+        b.slots.push(Slot { field, child: b.pending[b.cursor].element })
         b.cursor += 1
     } else {
-        b.scratch.push(Slot { field })
+        b.slots.push(Slot { field })
     }
 }
 
 priv fn Builder.missing(mut b: Builder) {
-    b.scratch.push(Slot {})
+    b.slots.push(Slot {})
     b.recovery = true
 }
 
-priv fn Builder.list(mut b: Builder, kind: Kind, shape: ListShape) {
-    let count = 0u64
-    let item = true
+priv fn Builder.list(mut b: Builder, kind: Kind, shape: ListShape) -> u64 {
+    // Wrap off-schema items before starting the list's own slots. Each
+    // bogus node needs its own slot and must precede its parent.
+    let base = b.cursor
+    let has_item = false
     while b.cursor < b.pending.len() {
         let child = b.pending[b.cursor]
-        let separator = shape.separator is .Some(sep) && child.kind == sep
-        if item && !separator {
-            let value = if b.accepts_item(kind) { child.element } else { b.wrap(kind, child) }
-            b.scratch.push(Slot { child: value })
-            count += 1
-            b.cursor += 1
-        } else if !item && separator {
-            b.scratch.push(Slot { child: child.element })
-            b.cursor += 1
-        } else {
+        if !(shape.separator is .Some(sep) && child.kind == sep) {
+            has_item = true
+            if !b.accepts_item(kind) {
+                let wrapped = b.wrap(kind, child)
+                b.pending[b.cursor].element = wrapped
+            }
+        }
+        b.cursor += 1
+    }
+    let start = b.slots.len()
+    let expect_item = true
+    for i in base..b.cursor {
+        let child = b.pending[i]
+        if shape.separator is .Some(sep) {
+            let separator = child.kind == sep
+            if separator == expect_item { b.missing() }
+            expect_item = separator
+        }
+        b.slots.push(Slot { child: child.element })
+    }
+    if shape.separator.is_some() && b.cursor != base {
+        if (expect_item && shape.trailing is .Forbidden) || (!expect_item && shape.trailing is .Required) {
             b.missing()
         }
-        if shape.separator.is_some() { item = !item }
     }
-    if shape.separator.is_some() && !b.scratch.is_empty() {
-        if (item && shape.trailing is .Forbidden) || (!item && shape.trailing is .Required) {
-            b.missing()
-        }
-    }
-    while count < shape.minimum {
-        if count > 0 && shape.separator.is_some() { b.missing() }
-        b.missing()
-        count += 1
-    }
+    if shape.nonempty && !has_item { b.missing() }
+    start
 }
 
 priv fn Builder.token_bounds(b: Builder, child: Element) -> (u64, u64) {

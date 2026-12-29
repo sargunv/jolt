@@ -1071,12 +1071,12 @@ pub fn Builder.fixed(mut b: Builder, kind: Kind) {
 priv fn list_shape(kind: Kind) -> Option<ListShape> {
     match kind {
         .ModifierList | .ArrayDimensions =>
-            .Some(ListShape { minimum: 1 })
-        .EnumConstantList => .Some(ListShape { minimum: 1, separator: .Some(.Comma), trailing: .Optional })
+            .Some(ListShape { nonempty: true })
+        .EnumConstantList => .Some(ListShape { nonempty: true, separator: .Some(.Comma), trailing: .Optional })
         .RecordComponentList | .FormalParameterList | .VariableDeclaratorList |
         .StatementExpressionList | .ModuleNameList =>
-            .Some(ListShape { minimum: 1, separator: .Some(.Comma) })
-        .ResourceList => .Some(ListShape { minimum: 1, separator: .Some(.Semicolon) })
+            .Some(ListShape { nonempty: true, separator: .Some(.Comma) })
+        .ResourceList => .Some(ListShape { nonempty: true, separator: .Some(.Semicolon) })
         .LambdaParameterList | .NameList | .AnnotationElementArgumentList |
         .TypeParameterSeparatedList | .TypeList | .SwitchLabelItemList |
         .TypeArgumentSeparatedList | .ExpressionList | .ComponentPatternList =>
