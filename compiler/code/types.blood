@@ -108,3 +108,22 @@ priv fn read_type(mut names: Names, text: str, mut at: u64, allow_void: bool) ->
     }
     Type { base, rank }
 }
+
+priv fn type_text(names: Names, ty: Type) -> str {
+    let text = match ty.base {
+        .Byte => "byte"
+        .Char => "char"
+        .Short => "short"
+        .Int => "int"
+        .Long => "long"
+        .Float => "float"
+        .Double => "double"
+        .Boolean => "boolean"
+        .Void => "void"
+        .Null => "<nulltype>"
+        .Class(name) => names.text(name).to_owned().replace("/", ".")
+        .Error => "<any>"
+    }
+    for _ in 0..ty.rank { text.push("[]") }
+    text
+}

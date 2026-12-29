@@ -34,7 +34,7 @@ priv struct ClassDecl {
     priv flags: u16
     priv source: Name
     priv methods: Vec<MethodDecl> = []
-    priv fields: Vec<FieldDecl> = []
+    priv fields: Vec<VarDecl> = []
 }
 
 @derive(Copy)
@@ -46,7 +46,7 @@ priv struct Parameter {
 }
 
 @derive(Copy)
-priv struct FieldDecl {
+priv struct VarDecl {
     priv variable: Parameter
     priv init: Option<ExprId>
 }
@@ -60,8 +60,10 @@ priv struct MethodDecl {
     priv body: Option<Block> = .None
 }
 
+@derive(Copy)
 priv struct Block {
-    priv statements: Vec<Statement> = []
+    priv start: u32
+    priv limit: u32
     priv end: Position
 }
 
@@ -73,6 +75,10 @@ priv struct Statement {
 
 @derive(Copy)
 priv enum StatementKind {
+    Block(Block)
+    Declare(VarDecl, u16)
+    If(ExprId, Block, Block)
+    Loop(Option<ExprId>, Block, Block)
     Exec(ExprId)
     Return(Option<ExprId>)
     Empty
@@ -97,6 +103,8 @@ priv enum ExprKind {
     Literal(Constant)
     Unary(jolt.Kind, ExprId)
     Binary(jolt.Kind, ExprId, ExprId)
+    Assign(jolt.Kind, ExprId, ExprId)
+    Update(ExprId, bool, bool)
     Convert(ExprId)
     Null
     Ident(Name)
@@ -117,6 +125,7 @@ priv struct Expr {
 }
 
 priv struct Trees {
+    priv statements: Vec<Statement> = []
     priv expressions: Vec<Expr> = []
     priv arguments: Vec<ExprId> = []
 }

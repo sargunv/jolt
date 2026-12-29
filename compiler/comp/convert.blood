@@ -106,7 +106,7 @@ priv fn convert(mut trees: Trees, id: ExprId, to: Type) {
     trees.expressions[id.index.to_u64()] = Expr { pos: expr.pos, ty: to, kind }
 }
 
-priv fn assign(mut trees: Trees, mut log: Diagnostics, id: ExprId, to: Type) {
+priv fn assign(mut trees: Trees, mut log: Diagnostics, names: Names, id: ExprId, to: Type) {
     let expr = expression(trees, id)
     if expr.ty == ERROR || to == ERROR { return }
     if expr.kind is .Type(_) {
@@ -114,6 +114,10 @@ priv fn assign(mut trees: Trees, mut log: Diagnostics, id: ExprId, to: Type) {
     } else if widens(expr.ty, to) || fits(expr, to) {
         convert(mut trees, id, to)
     } else {
-        log.error(expr.pos, "prob.found.req", "incompatible types")
+        let source = type_text(names, expr.ty)
+        let target = type_text(names, to)
+        let key = if numeric(expr.ty) && numeric(to) { "possible.loss.of.precision" } else { "inconvertible.types" }
+        log.error(expr.pos, "prob.found.req", "incompatible types: $source cannot be converted to $target",
+            "(compiler.misc.$key: $source, $target)")
     }
 }

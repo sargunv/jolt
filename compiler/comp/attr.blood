@@ -36,6 +36,8 @@ priv struct Env {
     priv owner: Name
     priv package: Name
     priv locals: Map<Name, Local> = Map.new()
+    priv method: u64 = 0
+    priv slot: u16 = 0
     priv result: Type
     priv is_static: bool
 }
@@ -60,6 +62,44 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, left)?
             let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, right)?
             binary(mut trees, mut log, mut expr, op, left, right)
+        }
+        .Assign(op, left, right) => {
+            let ty = attr_expr(mut symbols, mut path, mut trees, mut log, env, left)?
+            let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, right)?
+            if !(expression(trees, left).kind is .Local(_)) {
+                log.report(Diagnostic { severity: .Unsupported, position: .Some(expr.pos), key: "jolt.unsupported", message: "unsupported assignment target" })
+                return ERROR
+            }
+            let value = right
+            if op != .Assign {
+                let operator: jolt.Kind = match op {
+                    .PlusEq => .Plus
+                    .MinusEq => .Minus
+                    .StarEq => .Star
+                    .SlashEq => .Slash
+                    .PercentEq => .Percent
+                    .AmpEq => .Amp
+                    .BarEq => .Bar
+                    .CaretEq => .Caret
+                    .LShiftEq => .LShift
+                    .RShiftEq => .RShift
+                    .UnsignedRShiftEq => .UnsignedRShift
+                    _ => .Unknown
+                }
+                let load = add_expr(mut trees, expression(trees, left))
+                let operation = Expr { pos: expr.pos, kind: .Binary(operator, load, right) }
+                binary(mut trees, mut log, mut operation, operator, load, right)
+                value = add_expr(mut trees, operation)
+                expr.kind = .Assign(.Assign, left, value)
+            }
+            assign(mut trees, mut log, symbols.names, value, ty)
+            expr.ty = ty
+        }
+        .Update(operand, _, _) => {
+            expr.ty = attr_expr(mut symbols, mut path, mut trees, mut log, env, operand)?
+            if expr.ty != INT || !(expression(trees, operand).kind is .Local(_)) {
+                log.report(Diagnostic { severity: .Unsupported, position: .Some(expr.pos), key: "jolt.unsupported", message: "unsupported increment or decrement" })
+            }
         }
         .Ident(name) => {
             if env.locals.get_view(name) is .Some(local) {
@@ -136,7 +176,7 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         let field = class.fields[i]
         let env = Env { owner: decl.binary, package: decl.package, result: field.ty, is_static: field.flags & STATIC != 0 }
         let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, id)?
-        assign(mut trees, mut log, id, field.ty)
+        assign(mut trees, mut log, symbols.names, id, field.ty)
         let expr = expression(trees, id)
         if field.flags & (STATIC | FINAL) != (STATIC | FINAL) || !(expr.kind is .Literal(_)) {
             log.report(Diagnostic { severity: .Unsupported, position: .Some(expr.pos), key: "jolt.unsupported", message: "unsupported field initializer" })
@@ -147,12 +187,12 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
         let signature = class.methods[i]
         let is_static = signature.flags & STATIC != 0
-        let env = Env { owner: decl.binary, package: decl.package, result: signature.result, is_static }
+        let env = Env { owner: decl.binary, package: decl.package, method: i, result: signature.result, is_static }
         let slot: u16 = if is_static { 0 } else { 1 }
         for j in 0..method.params.len() {
             let p = method.params[j]
             let ty = signature.params[j]
-            if env.locals.contains(p.name) { log.error(p.pos, "already.defined", "duplicate parameter") }
+            if env.locals.contains(p.name) { duplicate_variable(mut log, symbols, env, p) }
             env.locals.insert(p.name, Local { ty, index: slot })
             slot += slots(ty)
             if slot > 255 { log.error(method.pos, "limit.parameters", "too many parameters"); break }
@@ -163,25 +203,102 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             }
             continue
         }
-        let returns = false
-        for stmt in body.statements {
-            if returns { log.error(stmt.pos, "unreachable.stmt", "unreachable statement"); break }
-            match stmt.kind {
-                .Exec(id) => { let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, id)? }
-                .Return(value) => {
-                    if value is .Some(id) {
-                        let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, id)?
-                        if env.result == VOID {
-                            log.error(stmt.pos, "unexpected.ret.val", "unexpected return value")
-                        } else { assign(mut trees, mut log, id, env.result) }
-                    } else if env.result != VOID {
-                        log.error(stmt.pos, "missing.ret.val", "missing return value")
-                    }
-                    returns = true
-                }
-                .Empty => {}
-            }
-        }
+        env.slot = slot
+        let returns = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body)?
         if !returns && env.result != VOID { log.error(body.end, "missing.ret.stmt", "missing return statement") }
     }
+}
+
+priv fn attr_condition(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, env: Env, id: ExprId)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, id)?
+    assign(mut trees, mut log, symbols.names, id, BOOLEAN)
+}
+
+// A lexical block owns the tail of the local scope and its JVM slots.
+// Return true when control cannot fall through the end of the block.
+priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, body: Block) -> bool
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let base = env.locals.len()
+    let slot = env.slot
+    let abrupt = false
+    for i in body.start.to_u64()..body.limit.to_u64() {
+        let stmt = trees.statements[i]
+        if abrupt { log.error(stmt.pos, "unreachable.stmt", "unreachable statement"); break }
+        match stmt.kind {
+            .Block(block) => abrupt = attr_block(mut symbols, mut path, mut trees, mut log, mut env, block)?
+            .Declare(var, _) => {
+                let v = var.variable
+                if env.locals.contains(v.name) {
+                    duplicate_variable(mut log, symbols, env, v)
+                    continue
+                }
+                let ty = resolve_type(mut symbols, mut path, mut log, env.package, v.ty, v.pos)?
+                if env.slot > std.u16.MAX - slots(ty) {
+                    log.error(v.pos, "limit.locals", "too many local variables")
+                    break
+                }
+                if var.init is .Some(init) {
+                    let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, init)?
+                    assign(mut trees, mut log, symbols.names, init, ty)
+                } else {
+                    log.report(Diagnostic { severity: .Unsupported, position: .Some(v.pos), key: "jolt.unsupported", message: "uninitialized local variable" })
+                }
+                env.locals.insert(v.name, Local { ty, index: env.slot })
+                let decl = var
+                decl.variable.ty = ty
+                trees.statements[i].kind = .Declare(decl, env.slot)
+                env.slot += slots(ty)
+            }
+            .If(cond, yes, no) => {
+                attr_condition(mut symbols, mut path, mut trees, mut log, env, cond)?
+                let a = attr_block(mut symbols, mut path, mut trees, mut log, mut env, yes)?
+                let b = attr_block(mut symbols, mut path, mut trees, mut log, mut env, no)?
+                abrupt = a && b
+            }
+            .Loop(condition, block, update) => {
+                if condition is .Some(cond) {
+                    attr_condition(mut symbols, mut path, mut trees, mut log, env, cond)?
+                    if expression(trees, cond).kind is .Literal(.Integer(n)) {
+                        if n == 0 { log.error(stmt.pos, "unreachable.stmt", "unreachable statement") }
+                        abrupt = n != 0
+                    }
+                } else { abrupt = true }
+                let _ = attr_block(mut symbols, mut path, mut trees, mut log, mut env, block)?
+                let _ = attr_block(mut symbols, mut path, mut trees, mut log, mut env, update)?
+            }
+            .Exec(id) => { let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, id)? }
+            .Return(value) => {
+                if value is .Some(id) {
+                    let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, id)?
+                    if env.result == VOID { log.error(stmt.pos, "unexpected.ret.val", "unexpected return value") }
+                    else { assign(mut trees, mut log, symbols.names, id, env.result) }
+                } else if env.result != VOID {
+                    log.error(stmt.pos, "missing.ret.val", "missing return value")
+                }
+                abrupt = true
+            }
+            .Empty => {}
+        }
+    }
+    env.slot = slot
+    while env.locals.len() > base {
+        let last = env.locals.keys_view()[env.locals.len() - 1]
+        let _ = env.locals.remove(last)
+    }
+    abrupt
+}
+
+priv fn duplicate_variable(mut log: Diagnostics, symbols: Symbols, env: Env, variable: Parameter) {
+    let .Some(class) = symbols.classes.get_view(env.owner) else { return }
+    let method = class.methods[env.method]
+    let name = symbols.names.text(variable.name)
+    let signature = "${symbols.names.text(method.name)}("
+    for i in 0..method.params.len() {
+        if i != 0 { signature.push(",") }
+        signature.push(type_text(symbols.names, method.params[i]))
+    }
+    signature.push(")")
+    log.error(variable.pos, "already.defined", "variable $name is already defined in method $signature",
+        "kindname.variable, $name, kindname.method, $signature")
 }

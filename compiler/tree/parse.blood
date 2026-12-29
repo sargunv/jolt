@@ -155,7 +155,7 @@ priv fn Parser.class_decl(p: Parser, mut ctx: Context, item: jolt.Element, packa
         let member = t.slots[i].child
         match t.kind(member) {
             .MethodDeclaration => decl.methods.push(p.method(mut ctx, member))
-            .FieldDeclaration => p.fields(mut ctx, member, mut decl)
+            .FieldDeclaration => p.variables(mut ctx, member, mut decl.fields)
             .EmptyDeclaration => {}
             _ => p.unsupported(mut ctx.log, member)
         }
@@ -233,7 +233,7 @@ priv fn Parser.ty(p: Parser, mut ctx: Context, item: jolt.Element) -> Type {
     Type { base }
 }
 
-priv fn Parser.expr(p: Parser, mut ctx: Context, item: jolt.Element) -> ExprId {
+priv fn Parser.expr(p: Parser, mut ctx: Context, item: jolt.Element, negated: bool = false) -> ExprId {
     let t = p.tree
     let pos = p.position(item)
     let kind: ExprKind = match t.kind(item) {
@@ -241,7 +241,7 @@ priv fn Parser.expr(p: Parser, mut ctx: Context, item: jolt.Element) -> ExprId {
             let token = t.child(item, .Literal)
             let .Token(index) = token else { return add_expr(mut ctx.trees, Expr { pos, kind: .Error }) }
             let raw = t.token(index).span.text(t.source)
-            let expr = literal(mut ctx.symbols.names, t.kind(token), raw, pos) catch {
+            let expr = literal(mut ctx.symbols.names, t.kind(token), raw, pos, negated) catch {
                 Malformed { .. } => {
                     if t.kind(token) == .IntegerLiteral {
                         ctx.log.error(pos, "int.number.too.large", "integer number too large")
@@ -251,9 +251,17 @@ priv fn Parser.expr(p: Parser, mut ctx: Context, item: jolt.Element) -> ExprId {
             }
             return add_expr(mut ctx.trees, expr)
         }
-        .UnaryExpression => {
+        .UnaryExpression | .PostfixExpression => {
             let op = t.kind(t.child(item, .Operator))
-            .Unary(op, p.expr(mut ctx, t.child(item, .Operand)))
+            let operand = p.expr(mut ctx, t.child(item, .Operand), op == .Minus)
+            if op is .PlusPlus | .MinusMinus {
+                .Update(operand, op == .PlusPlus, t.kind(item) == .UnaryExpression)
+            } else { .Unary(op, operand) }
+        }
+        .AssignmentExpression => {
+            let left = p.expr(mut ctx, t.child(item, .Left))
+            let right = p.expr(mut ctx, t.child(item, .Right))
+            .Assign(t.kind(t.child(item, .Operator)), left, right)
         }
         .BinaryExpression => {
             let left = p.expr(mut ctx, t.child(item, .Left))
@@ -292,27 +300,79 @@ priv fn Parser.expr(p: Parser, mut ctx: Context, item: jolt.Element) -> ExprId {
     add_expr(mut ctx.trees, Expr { pos, kind })
 }
 
+priv fn finish_block(mut trees: Trees, move items: Vec<Statement>, end: Position) -> Block {
+    let start = trees.statements.len().to_u32()
+    trees.statements.append_move(move items)
+    Block { start, limit: trees.statements.len().to_u32(), end }
+}
+
 priv fn Parser.block(p: Parser, mut ctx: Context, item: jolt.Element) -> Block {
     let t = p.tree
-    let block = Block { end: p.position(t.child(item, .CloseBrace)) }
-    let (start, end) = t.bounds(t.child(item, .Statements))
-    for i in start..end {
-        let node = t.child(t.slots[i].child, .Item)
-        let kind: StatementKind = match t.kind(node) {
-            .ExpressionStatement => .Exec(p.expr(mut ctx, t.child(node, .Expression)))
-            .ReturnStatement => {
-                let value = t.child(node, .Expression)
-                .Return(if value == .Empty { .None } else { .Some(p.expr(mut ctx, value)) })
+    let items: Vec<Statement> = []
+    let end = p.position(item)
+    if t.kind(item) == .Block {
+        end = p.position(t.child(item, .CloseBrace))
+        let (a, b) = t.bounds(t.child(item, .Statements))
+        for i in a..b { p.statement(mut ctx, mut items, t.child(t.slots[i].child, .Item)) }
+    } else if item != .Empty { p.statement(mut ctx, mut items, item) }
+    finish_block(mut ctx.trees, move items, end)
+}
+
+priv fn Parser.statement(p: Parser, mut ctx: Context, mut items: Vec<Statement>, node: jolt.Element) {
+    let t = p.tree
+    let pos = p.position(node)
+    let kind: StatementKind = match t.kind(node) {
+        .Block => .Block(p.block(mut ctx, node))
+        .LocalVariableDeclaration => {
+            let vars: Vec<VarDecl> = []
+            p.variables(mut ctx, node, mut vars)
+            for var in vars {
+                items.push(Statement { pos: var.variable.pos, kind: .Declare(var, 0) })
             }
-            .EmptyStatement => .Empty
-            _ => {
-                p.unsupported(mut ctx.log, node)
-                continue
-            }
+            return
         }
-        block.statements.push(Statement { pos: p.position(node), kind })
+        .ExpressionStatement => .Exec(p.expr(mut ctx, t.child(node, .Expression)))
+        .StatementExpressionList => {
+            let (a, b) = t.bounds(node)
+            for i in a..b {
+                let e = t.slots[i].child
+                if e is .Node(_) {
+                    items.push(Statement { pos: p.position(e), kind: .Exec(p.expr(mut ctx, e)) })
+                }
+            }
+            return
+        }
+        .ReturnStatement => {
+            let value = t.child(node, .Expression)
+            .Return(if value == .Empty { .None } else { .Some(p.expr(mut ctx, value)) })
+        }
+        .IfStatement => {
+            let cond = p.expr(mut ctx, t.child(node, .Condition))
+            let yes = p.block(mut ctx, t.child(node, .ThenBranch))
+            let no = p.block(mut ctx, t.child(node, .ElseBranch))
+            .If(cond, yes, no)
+        }
+        .ForStatement => {
+            let form = t.child(node, .Form)
+            if t.kind(form) != .BasicForStatement { p.unsupported(mut ctx.log, form); return }
+            // The initializer's variables are in scope through the update.
+            let scope: Vec<Statement> = []
+            let init = t.child(t.child(form, .Initializer), .Value)
+            if init != .Empty { p.statement(mut ctx, mut scope, init) }
+            p.statement(mut ctx, mut scope, form)
+            .Block(finish_block(mut ctx.trees, move scope, pos))
+        }
+        .WhileStatement | .BasicForStatement => {
+            let condition = t.child(node, .Condition)
+            let cond: Option<ExprId> = if condition == .Empty { .None } else { .Some(p.expr(mut ctx, condition)) }
+            let body = p.block(mut ctx, t.child(node, .Body))
+            let update = p.block(mut ctx, t.child(t.child(node, .Update), .Expressions))
+            .Loop(cond, body, update)
+        }
+        .EmptyStatement => .Empty
+        _ => { p.unsupported(mut ctx.log, node); return }
     }
-    block
+    items.push(Statement { pos, kind })
 }
 
 priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> MethodDecl {
@@ -350,7 +410,7 @@ priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> Method
     method
 }
 
-priv fn Parser.fields(p: Parser, mut ctx: Context, item: jolt.Element, mut decl: ClassDecl) {
+priv fn Parser.variables(p: Parser, mut ctx: Context, item: jolt.Element, mut vars: Vec<VarDecl>) {
     let t = p.tree
     let flags = p.modifiers(mut ctx.log, item)
     let ty = p.ty(mut ctx, t.child(item, .Type))
@@ -367,6 +427,6 @@ priv fn Parser.fields(p: Parser, mut ctx: Context, item: jolt.Element, mut decl:
         }
         let value = t.child(t.child(var, .Initializer), .Value)
         let init: Option<ExprId> = if value == .Empty { .None } else { .Some(p.expr(mut ctx, value)) }
-        decl.fields.push(FieldDecl { variable, init })
+        vars.push(VarDecl { variable, init })
     }
 }
