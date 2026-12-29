@@ -11,6 +11,7 @@ priv struct Replacement {
 priv struct Translation {
     priv text: str = ""
     priv replacements: Vec<Replacement> = []
+    priv surrogates: Vec<(u64, u16)> = []
     priv diagnostics: Vec<Diagnostic> = []
 }
 
@@ -83,7 +84,11 @@ priv fn translate(source: str) -> Translation {
                 pos = second + 4
             }
         }
-        // push_scalar replaces isolated surrogates with U+FFFD.
+        // push_scalar replaces isolated surrogates with U+FFFD. Keep
+        // their original values for literal decoding.
+        if scalar >= 0xd800 && scalar <= 0xdfff {
+            result.surrogates.push((result.text.len(), scalar.to_u16()))
+        }
         std.text.push_scalar(mut result.text, scalar)
         let end = result.text.len()
         result.replacements.push(Replacement { end, delta: pos - end })
@@ -93,4 +98,19 @@ priv fn translate(source: str) -> Translation {
     }
     if literal > 0 { result.text.push(source[literal..]) }
     result
+}
+
+/// Literal spelling after Unicode translation, before Java string escapes.
+pub fn literal_units(raw: str) -> Vec<u16> {
+    let translated = translate(raw)
+    if translated.replacements.is_empty() { return std.utf16.utf8_to_utf16(raw) }
+    let units: Vec<u16> = []
+    let start = 0u64
+    for (at, unit) in translated.surrogates {
+        std.utf16.utf8_to_utf16_into(translated.text[start..at], mut units)
+        units.push(unit)
+        start = at + "�".len()
+    }
+    std.utf16.utf8_to_utf16_into(translated.text[start..], mut units)
+    units
 }

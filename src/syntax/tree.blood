@@ -54,14 +54,19 @@ pub fn Tree.field(tree: Tree, id: u32, field: Field) -> Element {
     .Empty
 }
 
+/// Compiler symbol entry checks modifiers against the owner and the
+/// declaration's implicit flags. Keep them in the tree until that pass.
+@derive(Copy, Eq)
+pub enum ParseMode { Syntax, Compiler }
+
 /// Parse against the translated spelling, then map all coordinates to the
 /// original source. Files without Unicode escapes need no second text buffer.
-pub fn parse(source: str) -> Tree from { source } {
+pub fn parse(source: str, mode: ParseMode = .Syntax) -> Tree from { source } {
     let translation = translate(source)
     let b = if translation.replacements.is_empty() {
-        build_tree(source)
+        build_tree(source, mode)
     } else {
-        build_tree(translation.text)
+        build_tree(translation.text, mode)
     }
     if !translation.replacements.is_empty() {
         for token in mut b.input.tokens {

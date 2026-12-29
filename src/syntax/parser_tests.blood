@@ -76,3 +76,17 @@ test "schema mismatches inside parser errors or wider mismatches are suppressed"
     assert errors[1].span.start == 3 && errors[1].span.end == 5
     assert errors[2].span.start == 6
 }
+
+test "compiler symbol entry receives disallowed declaration and parameter modifiers intact" {
+    let source = "class C { native int value; void f(public int x) {} }"
+    assert !parse(source).diagnostics.is_empty()
+    let tree = parse(source, .Compiler)
+    assert tree.diagnostics.is_empty()
+    assert !tree.node(tree.root()).recovery
+}
+
+test "identifier equality and string values observe different Unicode rules" {
+    assert canonical_identifier(r"\u0041\u200bB") == .Some("AB")
+    let expected: Vec<u16> = [0xd800, 0xfffd, 0xd834, 0xdd1e, 0x200b, 0xdc00]
+    assert literal_units(r"\ud800�\ud834\udd1e\u200b\udc00") == expected
+}

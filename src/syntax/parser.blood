@@ -18,6 +18,7 @@ priv struct Completed {
 }
 
 pub struct Parser {
+    priv mode: ParseMode = .Syntax
     priv source: view str
     priv input: Lexed
     priv table: Vec<Ends>
@@ -36,8 +37,9 @@ priv fn parser(source: str) -> Parser from { source } {
     Parser { source, input: move input, table: move table, reductions: move reductions }
 }
 
-priv fn parse_tokens(source: str) -> (Lexed, Vec<Reduction>) {
+priv fn parse_tokens(source: str, mode: ParseMode) -> (Lexed, Vec<Reduction>) {
     let p = parser(source)
+    p.mode = mode
     parse_compilation_unit(mut p)
     assert p.pos == p.input.tokens.len()
     assert p.generic_depth == 0

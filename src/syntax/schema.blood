@@ -574,10 +574,12 @@ pub fn Builder.fixed(mut b: Builder, kind: Kind) {
             b.require(.Body, b.current() == .ConstructorBody)
         }
         .StaticInitializer => {
-            b.require(.StaticKeyword, b.current() == .StaticKw)
+            if b.current() == .ModifierList { b.require(.Modifiers, true) }
+            else { b.require(.StaticKeyword, b.current() == .StaticKw) }
             b.require(.Body, b.current() == .Block)
         }
         .InstanceInitializer => {
+            if b.current() == .ModifierList { b.require(.Modifiers, true) }
             b.require(.Body, b.current() == .Block)
         }
         .FormalParameter => {
@@ -590,6 +592,7 @@ pub fn Builder.fixed(mut b: Builder, kind: Kind) {
         }
         .ReceiverParameter => {
             b.require(.Annotations, b.current() == .AnnotationList)
+            if b.current() == .ParameterModifierList { b.require(.Modifiers, true) }
             b.require(.Type, is_type(b.current()))
             b.optional(.Qualifier, b.current() == .Identifier)
             b.optional(.Dot, b.current() == .Dot)
@@ -1124,7 +1127,7 @@ pub fn Builder.accepts_item(b: Builder, list: Kind) -> bool {
         .TypeList | .TypeAmpList | .TypeBarList => is_type(kind)
         .ClassBodyMemberList | .RecordBodyMemberList => is_class_body_member(kind)
         .InterfaceBodyMemberList => is_interface_body_member(kind)
-        .ParameterModifierList => (kind is .Annotation | .FinalKw)
+        .ParameterModifierList => kind == .Annotation || is_modifier_keyword(kind)
         .ConstructorBodyEntryList => is_constructor_body_entry(kind)
         .BlockStatementList => kind == .BlockStatement
         .SwitchEntryList => is_switch_entry_syntax(kind)
