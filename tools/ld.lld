@@ -1,0 +1,4 @@
+#!/bin/sh
+# Blood prefers a linker beside tools/clang. Use mise's LLD for ThinLTO
+# even when the system provides an older versioned ld.lld.
+exec ld.lld "$@"
