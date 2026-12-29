@@ -1,0 +1,8 @@
+$ jolt fmt --check --exclude **/Test[23].java
+status: 1
+--- stdout
+src/A.java
+src/api/Test1.java
+--- stderr
+Checked 2 files in $TIME
+2 files need formatting

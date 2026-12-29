@@ -31,7 +31,7 @@ priv fn load_project(base: str, path: str) -> Project needs { std.sys.Fs } fails
 }
 
 /// Discovery is completed before sending file jobs to workers. Cache
-/// each directory, including errors, and share its compiled globs by ID.
+/// each directory, including errors, and share its settings by ID.
 /// Project zero contains the command-line overrides.
 priv struct Resolver {
     priv projects: Vec<Project>
@@ -41,9 +41,9 @@ priv struct Resolver {
     priv fixed: bool = false
 }
 
-priv fn command_globs(patterns: [str]) -> Option<Vec<walk.Glob>> fails { Problem } {
+priv fn command_globs(patterns: [str]) -> Option<Vec<Glob>> fails { Problem } {
     if patterns.len() == 0 { return .None }
-    let globs = Vec.with_capacity<walk.Glob>(patterns.len())
+    let globs = Vec.with_capacity<Glob>(patterns.len())
     for pattern in patterns { globs.push(project_glob(pattern)?) }
     .Some(move globs)
 }
@@ -60,7 +60,7 @@ priv fn resolver(cwd: str, args: FormatArgs) -> Resolver needs { std.sys.Fs } fa
     if args.indent_width is .Some(n) && !flags.format.set_width(.IndentWidth, n) {
         fail Problem { message: "--indent-width must be between 1 and 255" }
     }
-    if args.use_tabs is .Some(toggle) { flags.format.use_tabs = .Some(toggle == .True) }
+    if args.use_tabs is .Some(toggle) { flags.format.use_tabs = .Some(toggle.on) }
     let r = Resolver { projects: [move flags], fixed: args.no_config || args.config.is_some() }
     if r.fixed {
         let s = Settings {}

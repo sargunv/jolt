@@ -4,8 +4,16 @@ namespace jolt_cli
 @derive(cli.Command)
 @cli.Command(name: "jolt")
 pub enum Command {
-    /// Format source files
-    @cli.Command(alias: "fmt")
+    @cli.Command(
+        alias: "fmt",
+        help: """
+            Format source files
+
+            An error stops only the files it affects. Jolt formats every other file and reports every error.
+
+            Jolt exits with 0 on success, 1 when --check finds files that need formatting and 2 on errors.
+            """
+    )
     Format(FormatArgs)
     /// Inspect Jolt configuration
     Config(ConfigCommand)
@@ -14,7 +22,6 @@ pub enum Command {
 }
 
 @derive(cli.Command)
-@cli.Command(after_help: "An error stops only the files it affects. Jolt formats every other file and reports every error.\n\nExit status is 0 on success, 1 when --check finds files that need formatting and 2 on errors.")
 pub struct FormatArgs {
     /// Check whether files are formatted without writing changes
     pub check: bool
@@ -22,9 +29,8 @@ pub struct FormatArgs {
     pub line_width: Option<u64>
     /// Spaces per indentation level when not using tabs
     pub indent_width: Option<u64>
-    /// Indent with tabs instead of spaces
-    @cli.Command(default_missing: "true")
-    pub use_tabs: Option<Toggle>
+    /// Indent with tabs. Use --use-tabs=false for spaces.
+    pub use_tabs: Option<cli.Toggle>
     /// Format files even when they contain syntax errors
     pub format_with_errors: bool
     /// Include source files matching this glob
@@ -59,6 +65,7 @@ pub enum ConfigCommand {
 
 @derive(cli.Command)
 pub struct Target {
+    /// File or directory to inspect
     @cli.Command(positional: true)
     pub path: Option<str>
 }
@@ -78,6 +85,3 @@ pub struct CompletionArgs {
     @cli.Command(positional: true)
     pub shell: Shell
 }
-
-@derive(cli.Value, Copy, Eq, Show)
-pub enum Toggle { True, False }

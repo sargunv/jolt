@@ -11,64 +11,8 @@ priv struct Project {
     priv origin: str
     priv root: bool = false
     priv format: jolt.FormatConfig = jolt.FormatConfig {}
-    priv include: Option<Vec<walk.Glob>> = .None
-    priv exclude: Option<Vec<walk.Glob>> = .None
-}
-
-priv fn invalid_glob(pattern: str, reason: str) -> Problem {
-    Problem { message: "invalid glob pattern `$pattern`: error parsing glob '$pattern': $reason" }
-}
-
-/// Config globs match the whole path relative to their project, including
-/// single-component patterns. Leading ! is literal outside ignore files.
-priv fn project_glob(pattern: str) -> walk.Glob fails { Problem } {
-    let i = 0u64
-    let braces = 0u64
-    while i < pattern.len() {
-        let b = pattern.byte(i)
-        i += 1
-        match b {
-            '\\' => {
-                if i == pattern.len() { fail invalid_glob(pattern, "dangling '\\'") }
-                i += 1
-            }
-            '[' => {
-                if i < pattern.len() && pattern.byte(i) is '!' | '^' { i += 1 }
-                if i < pattern.len() && pattern.byte(i) == ']' { i += 1 }
-                while i < pattern.len() && pattern.byte(i) != ']' {
-                    if i + 2 < pattern.len() && pattern.byte(i + 1) == '-' && pattern.byte(i + 2) != ']' {
-                        if pattern.byte(i) > pattern.byte(i + 2) { fail invalid_glob(pattern, "invalid character range") }
-                        i += 3
-                    } else { i += 1 }
-                }
-                if i == pattern.len() { fail invalid_glob(pattern, "unclosed character class; missing ']'") }
-                i += 1
-            }
-            '{' => braces += 1
-            '}' => {
-                if braces == 0 { fail invalid_glob(pattern, "unopened alternate group; missing '{'") }
-                braces -= 1
-            }
-            _ => {}
-        }
-    }
-    if braces != 0 { fail invalid_glob(pattern, "unclosed alternate group; missing '}'") }
-    let g = walk.Glob.parse(pattern)
-    g.anchored = true
-    if g.negated || g.dir_only || pattern.starts_with("/") {
-        g.pattern = pattern.clone()
-        g.negated = false
-        g.dir_only = false
-    }
-    move g
-}
-
-priv fn matches(globs: [walk.Glob], path: str, base: str) -> bool {
-    let .Some(relative) = below(path, base) else { return false }
-    for glob in globs {
-        if glob.matches(relative, .File) { return true }
-    }
-    false
+    priv include: Option<Vec<Glob>> = .None
+    priv exclude: Option<Vec<Glob>> = .None
 }
 
 priv fn toml_error(text: str, at: u64, length: u64, message: str) -> Problem {
@@ -148,7 +92,7 @@ priv fn Project.files(mut p: Project, text: str, value: toml.Value) fails { Prob
         let .Array { items } = entry.value else {
             fail bad_field(text, "files", entry.key, true, "expected an array of globs")
         }
-        let globs: Vec<walk.Glob> = []
+        let globs: Vec<Glob> = []
         for item in items {
             let .Str { v } = item else { fail bad_field(text, "files", entry.key, true, "expected a glob string") }
             globs.push(project_glob(v)?)
