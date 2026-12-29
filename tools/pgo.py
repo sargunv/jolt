@@ -49,6 +49,16 @@ def main() -> None:
     if platform.system() == "Darwin":
         os.environ["BLOOD_CC"] = "/usr/bin/clang"
         profdata = ["xcrun", "llvm-profdata"]
+    elif os.name == "nt":
+        # mise's Conda launchers are .cmd scripts. Clang's expanded object
+        # list exceeds cmd.exe's limit when it invokes lld-link through one.
+        bins = []
+        for tool in ("clang", "conda:lld", "conda:llvm-tools"):
+            prefix = subprocess.check_output(
+                ["mise", "where", tool], cwd=ROOT, text=True
+            )
+            bins.append(str(Path(prefix.strip()) / "Library" / "bin"))
+        os.environ["PATH"] = os.pathsep.join([*bins, os.environ["PATH"]])
     native = build
     if target:
         build = [*build, "--target", target]
