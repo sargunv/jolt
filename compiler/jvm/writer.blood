@@ -35,6 +35,7 @@ priv struct FieldInfo {
 }
 
 priv struct MethodInfo {
+    priv parameter_flags: Vec<u16> = []
     priv flags: u16
     priv name: Name
     priv descriptor: Name
@@ -120,8 +121,20 @@ priv fn Writer.members(mut w: Writer, mut names: Names, info: ClassInfo) fails {
         w.body.push_u16_be(method.flags)
         w.constant(names, .Utf8(method.name))?
         w.constant(names, .Utf8(method.descriptor))?
-        w.body.push_u16_be(if method.code.is_some() { 1 } else { 0 })
+        let count: u16 = if method.code.is_some() { 1 } else { 0 }
+        if !method.parameter_flags.is_empty() { count += 1 }
+        w.body.push_u16_be(count)
         if method.code is .Some(code) { w.code(mut names, code)? }
+        if !method.parameter_flags.is_empty() {
+            if method.parameter_flags.len() > 255 { fail .Members }
+            let at = w.attribute(mut names, "MethodParameters")?
+            w.body.push_byte(method.parameter_flags.len().to_u8())
+            for flags in method.parameter_flags {
+                w.body.push_u16_be(0)
+                w.body.push_u16_be(flags)
+            }
+            w.finish(at)
+        }
     }
 }
 

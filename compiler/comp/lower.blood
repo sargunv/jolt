@@ -82,6 +82,6 @@ priv fn lower_initializers(mut symbols: Symbols, mut trees: Trees, mut decl: Cla
         let descriptor = symbols.names.intern("()V")
         decl.methods.push(MethodDecl { name, flags: STATIC, result: VOID, pos: decl.pos, body: .Some(body) })
         let classes = symbols.classes.values_view_mut()
-        classes[index].methods.push(MethodSymbol { name, flags: STATIC, descriptor, params: [], result: VOID })
+        classes[index].methods.push(MethodSymbol { parameter_key: descriptor, name, flags: STATIC, descriptor, params: [], result: VOID })
     }
 }

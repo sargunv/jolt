@@ -74,7 +74,7 @@ priv fn binary_method(mut names: Names, flags: u16, name: Name, text: str) -> Me
     at += 1
     let result = read_type(mut names, text, mut at, true)?
     if at != text.len() { fail Malformed { at } }
-    MethodSymbol { flags, name, descriptor: names.intern(text), params: move params, result }
+    MethodSymbol { parameter_key: method_descriptor(mut names, params, VOID), flags, name, descriptor: names.intern(text), params: move params, result }
 }
 
 priv fn binary_name(mut names: Names, file: classpath.ClassFile, index: u16) -> Name fails { Malformed } {

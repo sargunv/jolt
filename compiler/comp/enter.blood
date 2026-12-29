@@ -114,7 +114,7 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
                 let signature = method_descriptor(mut symbols.names, params, result)
                 let flags = method_flags(mut log, symbols.names, method, interface)
                 let key = method_descriptor(mut symbols.names, params, VOID)
-                let symbol = MethodSymbol { name: method.name, flags, descriptor: signature, params: move params, result }
+                let symbol = MethodSymbol { parameter_key: key, name: method.name, flags, descriptor: signature, params: move params, result }
                 if !signatures.insert((method.name, key)) {
                     let ctor = symbols.names.text(method.name) == "<init>"
                     let text = method_text(symbols.names, symbol)

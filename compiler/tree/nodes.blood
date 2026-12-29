@@ -171,6 +171,7 @@ priv struct Expr {
 }
 
 priv struct Trees {
+    priv lines: Vec<Lines> = []
     priv statements: Vec<Statement> = []
     priv expressions: Vec<Expr> = []
     priv arguments: Vec<ExprId> = []

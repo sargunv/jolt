@@ -42,7 +42,6 @@ priv struct Context {
     priv trees: Trees = Trees {}
     priv log: Diagnostics = Diagnostics {}
     priv classes: Vec<ClassDecl> = []
-    priv lines: Vec<Lines> = []
 }
 
 priv fn enter(mut ctx: Context) {
@@ -78,7 +77,7 @@ pub fn compile(sources: [Source], mut path: classpath.ClassPath) -> Compilation 
         if sources[i].text.len() > std.u32.MAX.to_u64() {
             fail classpath.Error { message: "source file too large: ${sources[i].path}" }
         }
-        ctx.lines.push(Lines.of(sources[i].text))
+        ctx.trees.lines.push(Lines.of(sources[i].text))
         parse_unit(mut ctx, i.to_u32(), sources[i])
     }
     if ctx.log.errors == 0 { enter(mut ctx) }
@@ -102,7 +101,10 @@ pub fn compile(sources: [Source], mut path: classpath.ClassPath) -> Compilation 
             let .Some(class) = ctx.symbols.classes.get_view(decl.binary) else { continue }
             flow(mut ctx.log, ctx.symbols, ctx.trees, decl, class)
             if ctx.log.errors != 0 { continue }
-            let bytes = generate(mut ctx.symbols.names, ctx.trees, decl, class, ctx.lines[decl.pos.file.to_u64()]) catch {
+            add_bridges(mut ctx.symbols, mut path, mut ctx.trees, mut ctx.classes[i])?
+            let decl = ctx.classes[i]
+            let .Some(class) = ctx.symbols.classes.get_view(decl.binary) else { continue }
+            let bytes = generate(mut ctx.symbols.names, ctx.trees, decl, class) catch {
                 Limit.Pool => { ctx.log.error(decl.pos, "limit.pool", "too many constants"); break }
                 Limit.Utf8 => { ctx.log.error(decl.pos, "limit.string", "constant string too long"); break }
                 Limit.Members => { ctx.log.error(decl.pos, "limit.members", "too many members"); break }
@@ -111,5 +113,5 @@ pub fn compile(sources: [Source], mut path: classpath.ClassPath) -> Compilation 
             files.push(ClassFile { name: ctx.symbols.names.text(decl.binary).to_owned(), bytes: move bytes })
         }
     }
-    Compilation { files: move files, diagnostics: move ctx.log, lines: move ctx.lines }
+    Compilation { files: move files, diagnostics: move ctx.log, lines: move ctx.trees.lines }
 }
