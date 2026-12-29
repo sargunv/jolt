@@ -281,7 +281,10 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             }
         }
         .Ident(name) => {
-            if env.locals.get_view(name) is .Some(local) {
+            if expr.ty != ERROR {
+                expr.ty = resolve_type(mut symbols, mut path, mut log, env.owner, env.package, expr.ty, expr.pos)?
+                if expr.ty.base is .Class(binary) { expr.kind = .Type(binary) }
+            } else if env.locals.get_view(name) is .Some(local) {
                 if local.inferring {
                     inference_error(mut log, symbols.names, local.pos, name, "self.ref")
                     return ERROR
@@ -395,10 +398,10 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             }
             env.uses_this = true
             expr.kind = .Local(0)
-            expr.ty = Type { base: .Class(env.owner) }
+            expr.ty = self_type(mut symbols, env.owner)
         }
         .Constructor(target, args) => {
-            let site = Type { base: .Class(env.owner) }
+            let site = ERROR
             let owner = match target {
                 .New(ty, .Some(receiver)) => {
                     let qualifier = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver)?
@@ -420,8 +423,12 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     site = resolved
                     name
                 }
-                .This => env.owner
+                .This => {
+                    site = self_type(mut symbols, env.owner)
+                    env.owner
+                }
                 .Super => {
+                    site = self_type(mut symbols, env.owner)
                     let .Some(class) = symbols.classes.get_view(env.owner) else { return ERROR }
                     let .Some(parent) = class.parent else { return ERROR }
                     parent
@@ -431,7 +438,8 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let params = attr_arguments(mut symbols, mut path, mut trees, mut log, mut env, args)?
             let call = call_site(mut symbols, mut path, mut log, mut trees, env, id, expr.pos, site, ERROR)?
             call.super_call = target is .Super
-            if find_method(mut symbols, mut path, mut trees, mut log, mut env, owner, name, args, expr.pos, params, call)? is .Some(method) {
+            let pos = if target is .New(_, _) { expr.pos } else { expression_start(expr) }
+            if find_method(mut symbols, mut path, mut trees, mut log, mut env, owner, name, args, pos, params, call)? is .Some(method) {
                 record_throws(mut env, symbols, method.id, expr.pos)
                 let actual = method.args
                 let descriptor = method.descriptor
@@ -471,7 +479,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 static_only = expression(trees, receiver).kind is .Type(_)
             }
             let params = attr_arguments(mut symbols, mut path, mut trees, mut log, mut env, args)?
-            let site = if target is .Some(receiver) { expression(trees, receiver).ty } else { Type { base: .Class(owner) } }
+            let site = if target is .Some(receiver) { expression(trees, receiver).ty } else { self_type(mut symbols, owner) }
             let call = call_site(mut symbols, mut path, mut log, mut trees, env, id, expr.pos, site, expected)?
             if find_method(mut symbols, mut path, mut trees, mut log, mut env, owner, name, args, expr.pos, params, call, target.is_none(), .Some(open))? is .Some(method) {
                 let receiver = target

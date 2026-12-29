@@ -411,7 +411,7 @@ priv fn Parser.expression_tree(p: Parser, mut ctx: Context, item: jolt.Element, 
             let receiver = if t.kind(qualifier) == .ClassType {
                 let ty = p.ty(mut ctx, qualifier)
                 let .Class(binary) = ty.base else { return add_expr(mut ctx.trees, Expr { pos, kind: .Error }) }
-                add_expr(mut ctx.trees, Expr { pos, kind: .Ident(binary) })
+                add_expr(mut ctx.trees, Expr { pos, kind: .Ident(binary), ty })
             } else { p.expr(mut ctx, qualifier) }
             let token = t.child(item, .Target)
             let name = if t.kind(token) == .NewKw { ctx.symbols.names.intern("<init>") }
@@ -805,7 +805,7 @@ priv fn Parser.constructor_body(p: Parser, mut ctx: Context, item: jolt.Element,
             invoked = true
             let target: ConstructorTarget = if t.kind(t.child(entry, .Target)) == .ThisKw { .This } else { .Super }
             let args = p.args(mut ctx, entry)
-            let call = add_expr(mut ctx.trees, Expr { pos: at, kind: .Constructor(target, args) })
+            let call = add_expr(mut ctx.trees, Expr { start: p.position(entry).offset, pos: at, kind: .Constructor(target, args) })
             p.witnesses(mut ctx, call, t.child(entry, .TypeArguments))
             items.push(Statement { pos: p.position(entry), kind: .Exec(call) })
         } else { p.statement(mut ctx, mut items, t.child(entry, .Item)) }

@@ -205,9 +205,14 @@ priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, caller: 
 // the declarations, substituting only the receiver type (JLS 15.12.2.5).
 priv fn comparison_type(symbols: Symbols, entry: Candidate, i: u64, expanded: bool) -> Type {
     let method = method_at(symbols.classes.values_view(), entry.id)
-    if method.type_params.start == method.type_params.end { return parameter_type(entry.ty, i, expanded) }
+    if !entry.diamond && method.type_params.start == method.type_params.end { return parameter_type(entry.ty, i, expanded) }
     let n = method.params.len()
-    if expanded && i + 1 >= n { component_type(method.params[n - 1]) } else { method.params[i] }
+    let declared = if expanded && i + 1 >= n { component_type(method.params[n - 1]) } else { method.params[i] }
+    if type_variable(symbols.types, declared) is .Some(index) &&
+        (entry.diamond || (index >= method.type_params.start && index < method.type_params.end)) {
+        return Type { base: declared.base, rank: declared.rank }
+    }
+    declared
 }
 
 priv fn more_specific(mut symbols: Symbols, mut path: classpath.ClassPath, a: Candidate, b: Candidate, expanded: bool = false) -> bool
@@ -327,8 +332,9 @@ priv fn report_no_method(mut log: Diagnostics, symbols: Symbols, pos: Position, 
     let names = symbols.names
     let ctor = names.text(name) == "<init>"
     let kind = if ctor { "kindname.constructor" } else { "kindname.method" }
-    let where = names.text(owner).to_owned().replace("/", ".")
-    let what = if ctor { where.clone() } else { names.text(name).to_owned() }
+    let where = class_text(symbols, owner)
+    let what = if ctor && symbols.nests.inner.lookup(owner) is .Some(inner) { names.text(inner.simple).to_owned() }
+        else if ctor { where.clone() } else { names.text(name).to_owned() }
     let captures: Map<u32, u64> = Map.new()
     let formal = ""
     if candidates.len() == 1 {

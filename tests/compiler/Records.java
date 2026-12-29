@@ -36,3 +36,9 @@ record Ticket(int value) {
     }
   }
 }
+
+record Weighted<T>(T key, int count) {
+  <U extends T, V extends U> Weighted(V key, long count) {
+    this(key, (int) count);
+  }
+}

@@ -34,7 +34,7 @@ priv fn capture_type(mut symbols: Symbols, ty: Type) -> Type {
     let .Some(args) = type_arguments(symbols.types, ty) else { return ty }
     if !args.any({ t => t.form != 0 && generic(symbols.types, t) is .Wildcard(_, _) }) { return ty }
     let values = args.to_vec()
-    let params = if symbols.classes.get_view(name) is .Some(class) { class.type_params } else { Parameters {} }
+    let params = applied_parameters(symbols, name)
     for i in 0..values.len() {
         let arg = values[i]
         if arg.form == 0 { continue }

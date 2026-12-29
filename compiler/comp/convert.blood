@@ -192,6 +192,21 @@ priv fn assignment(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbols,
     .None
 }
 
+// An erasure is a supertype, never evidence that two distinct type
+// variables are interchangeable. Only a variable bound can lead to
+// another variable. Guard against cycles in erroneous declarations.
+priv fn variable_subtype(types: Types, source: Type, target: u32) -> bool {
+    let .Some(first) = type_variable(types, upper_bound(types, source)) else { return false }
+    let current = first
+    for _ in 0..types.variables.len() {
+        if current == target { return true }
+        let .Some(bound) = types.variables[current.to_u64()].bounds.get_view(0) else { break }
+        let .Some(next) = type_variable(types, bound) else { break }
+        current = next
+    }
+    false
+}
+
 // JLS 4.10 and 5.1.5. Array covariance applies only to reference
 // components. A primitive array itself still implements both marker interfaces.
 priv fn convertible(mut symbols: Symbols, mut path: classpath.ClassPath, source: Type, target: Type) -> bool
@@ -202,6 +217,9 @@ priv fn convertible(mut symbols: Symbols, mut path: classpath.ClassPath, source:
         if target.rank > 255 - bound.rank { return false }
         let lower = Type { base: bound.base, form: bound.form, rank: target.rank + bound.rank }
         return convertible(mut symbols, mut path, source, lower)?
+    }
+    if type_variable(symbols.types, target) is .Some(variable) {
+        return source.rank == target.rank && variable_subtype(symbols.types, source, variable)
     }
     if source.rank < target.rank { return false }
     let .Class(to) = target.base else { return false }

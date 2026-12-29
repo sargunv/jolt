@@ -93,14 +93,44 @@ priv fn substitute(mut types: Types, bindings: Bindings, ty: Type) -> Type {
     result
 }
 
+// For a non-generic member of a parameterized enclosing type the
+// argument list belongs to the nearest generic enclosing declaration.
+priv fn applied_parameters(symbols: Symbols, owner: Name) -> Parameters {
+    let current = owner
+    while symbols.classes.get_view(current) is .Some(class) {
+        let params = class.type_params
+        if params.start != params.end { return params }
+        let .Some(outer) = enclosing_type(symbols.nests, current) else { break }
+        current = outer
+    }
+    Parameters {}
+}
+
+// A use of this in C<T> denotes C<T>, whereas a reference declared
+// simply as C is raw and exposes the erasures of instance members.
+priv fn self_type(mut symbols: Symbols, owner: Name) -> Type {
+    let params = applied_parameters(symbols, owner)
+    let ty = Type { base: .Class(owner) }
+    if params.start == params.end { return ty }
+    let args: Vec<Type> = []
+    for index in params.start..params.end { args.push(variable_type(mut symbols.types, index)) }
+    ty.form = intern_form(mut symbols.types, .Applied(move args))
+    ty
+}
+
 priv fn member_bindings(mut symbols: Symbols, mut path: classpath.ClassPath, site: Type, owner: Name) -> Bindings
     needs { std.sys.Fs } fails { classpath.Error } {
     let bindings = Bindings {}
-    let .Some(class) = symbols.classes.get_view(owner) else { return move bindings }
-    let params = class.type_params
+    let params = applied_parameters(symbols, owner)
     if params.start != params.end {
         let ty = as_super(mut symbols, mut path, site, owner)?
         if type_arguments(symbols.types, ty) is .Some(args) { bind_arguments(mut bindings, params, args) }
+        else if ty != ERROR {
+            for index in params.start..params.end {
+                let erasure = symbols.types.variables[index.to_u64()].erasure
+                bindings.values.insert(index, Type { base: .Class(erasure) })
+            }
+        }
     }
     bindings
 }
@@ -109,9 +139,15 @@ priv fn member_bindings(mut symbols: Symbols, mut path: classpath.ClassPath, sit
 // edge. A diamond visits each declaration at most once.
 priv fn as_super(mut symbols: Symbols, mut path: classpath.ClassPath, site: Type, owner: Name) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
-    if site.base == .Class(owner) { return site }
+    let receiver = upper_bound(symbols.types, site)
+    for _ in 0..symbols.types.variables.len() {
+        let .Some(index) = type_variable(symbols.types, receiver) else { break }
+        let .Some(bound) = symbols.types.variables[index.to_u64()].bounds.get_view(0) else { break }
+        receiver = bound.to_owned()
+    }
+    if receiver.base == .Class(owner) { return receiver }
     let seen: Set<Name> = Set.new()
-    let pending: Vec<Type> = [site]
+    let pending: Vec<Type> = [receiver]
     while (try pending.pop()).ok() is .Some(ty) {
         let .Class(name) = ty.base else { continue }
         if !seen.insert(name) || !complete(mut symbols, mut path, name)? { continue }
@@ -162,6 +198,7 @@ priv struct CallSite {
 }
 
 priv struct Candidate {
+    priv diamond: bool = false
     priv id: MethodId
     priv ty: MethodType
     priv failure: Applicability = .Applicable
@@ -202,6 +239,14 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
     let bindings = member_bindings(mut symbols, mut path, call.receiver, owner)?
     let method = method_at(symbols.classes.values_view(), id)
     let params = method.type_params
+    // Diamond leaves the class variables open to constructor arguments.
+    let diamond = type_arguments(symbols.types, call.receiver) is .Some(args) && args.is_empty()
+    if diamond {
+        let variables = symbols.classes.values_view()[id.class].type_params
+        for i in 0..std.num.min(actual.len(), method.params.len()) {
+            infer_type(mut symbols.names, symbols.types, variables, method.params[i], actual[i], mut bindings)
+        }
+    }
     let failure = Applicability.Applicable
     if params.start != params.end {
         if !call.explicit.is_empty() {
@@ -215,6 +260,20 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
                 infer_type(mut symbols.names, symbols.types, params, if expanded { component_type(formal) } else { formal }, actual[i], mut bindings)
             }
         }
+        // A lower bound on V also constrains U in <U, V extends U>.
+        // Follow only variable edges and enqueue each newly bound type once.
+        if call.explicit.is_empty() {
+            let next = 0u64
+            while next < bindings.values.len() {
+                let index = bindings.values.keys_view()[next]
+                let value = bindings.values.values_view()[next]
+                next += 1
+                if index < params.start || index >= params.end { continue }
+                let .Some(bound) = symbols.types.variables[index.to_u64()].bounds.get_view(0) else { continue }
+                if type_variable(symbols.types, bound) is .Some(parent) && parent >= params.start && parent < params.end &&
+                    !bindings.values.contains(parent) { bindings.values.insert(parent, value) }
+            }
+        }
         for index in params.start..params.end {
             let .Some(value) = bindings.values.lookup(index) else { continue }
             for i in 0..symbols.types.variables[index.to_u64()].bounds.len() {
@@ -225,7 +284,7 @@ priv fn candidate(mut symbols: Symbols, mut path: classpath.ClassPath, id: Metho
         }
     }
     let ty = instantiate(mut symbols.types, method_at(symbols.classes.values_view(), id), bindings)
-    Candidate { id, ty: move ty, failure }
+    Candidate { id, ty: move ty, failure, diamond }
 }
 
 priv fn call_site(mut symbols: Symbols, mut path: classpath.ClassPath, mut log: Diagnostics, mut trees: Trees,
