@@ -40,6 +40,7 @@ priv struct Code {
     priv locals: Vec<Type> = []
     priv stack: Vec<Type> = []
     priv depth: u16 = 0
+    priv local_offset: u16 = 0
     priv has_blank: bool = false
     priv pending_frame: bool = false
     priv frames: Vec<Frame> = []

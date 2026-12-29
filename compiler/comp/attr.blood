@@ -261,7 +261,7 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
         let stmt = trees.statements[i]
         if abrupt { log.error(stmt.pos, "unreachable.stmt", "unreachable statement"); break }
         match stmt.kind {
-            .Block(block) => abrupt = attr_block(mut symbols, mut path, mut trees, mut log, mut env, block)?
+            .Block(block) | .Initializer(block) => abrupt = attr_block(mut symbols, mut path, mut trees, mut log, mut env, block)?
             .Declare(var, _) => {
                 let v = var.variable
                 if env.locals.contains(v.name) {

@@ -37,6 +37,14 @@ priv fn family(ty: Type) -> u8 {
     }
 }
 
+// Instance initializers have their own scope after the constructor
+// parameters and any prologue locals. Slot zero is always the receiver.
+priv fn physical_slot(code: Code, index: u16) -> u16 fails { Limit } {
+    if index == 0 { return 0 }
+    if index >= std.u16.MAX - code.local_offset { fail .Code }
+    index + code.local_offset
+}
+
 priv fn local_access(mut code: Code, ty: Type, slot: u16, store: bool) fails { Limit } {
     let group = family(ty)
     let consumed: u16 = if store { slots(ty) } else { 0 }
@@ -149,7 +157,10 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, names: Names, trees: Trees, id
         }
         .Null => emit(mut code, 0x01, 0, Type { base: .Null })?
         .Update(_, _, _) | .Assign(_, _, _) => emit_assignment(mut code, mut pool, names, trees, expr, true)?
-        .Local(index) => local_access(mut code, expr.ty, index, false)?
+        .Local(index) => {
+            let slot = physical_slot(code, index)?
+            local_access(mut code, expr.ty, slot, false)?
+        }
         .Field(target, field) => {
             let is_static = field.flags & STATIC != 0
             emit_receiver(mut code, mut pool, names, trees, target, is_static)?
@@ -231,11 +242,19 @@ priv fn emit_block(mut code: Code, mut pool: Pool, names: Names, trees: Trees, l
     for i in body.start.to_u64()..body.limit.to_u64() {
         if abrupt { break }
         let stmt = trees.statements[i]
-        if !(stmt.kind is .Empty | .Block(_)) { mark_line(mut code, lines.number(stmt.pos.offset)) }
+        if !(stmt.kind is .Empty | .Block(_) | .Initializer(_)) { mark_line(mut code, lines.number(stmt.pos.offset)) }
         match stmt.kind {
             .Block(block) => abrupt = emit_block(mut code, mut pool, names, trees, lines, result, block)?
-            .Declare(var, slot) => {
+            .Initializer(block) => {
+                let saved = code.local_offset
+                code.local_offset = (code.locals.len() - 1).to_u16()
+                abrupt = emit_block(mut code, mut pool, names, trees, lines, result, block)?
+                code.local_offset = saved
+            }
+            .Declare(var, index) => {
+                let slot = physical_slot(code, index)?
                 let ty = var.variable.ty
+                if slot > std.u16.MAX - slots(ty) { fail .Code }
                 code.max_locals = std.num.max(code.max_locals, slot + slots(ty))
                 if var.init is .Some(init) {
                     emit_expr(mut code, mut pool, names, trees, init)?
@@ -309,7 +328,8 @@ priv fn emit_block(mut code: Code, mut pool: Pool, names: Names, trees: Trees, l
 priv fn emit_assignment(mut code: Code, mut pool: Pool, names: Names, trees: Trees, expr: Expr, needed: bool) fails { Limit } {
     match expr.kind {
         .Update(operand, increment, prefix) => {
-            let .Local(slot) = expression(trees, operand).kind else { fail .Code }
+            let .Local(index) = expression(trees, operand).kind else { fail .Code }
+            let slot = physical_slot(code, index)?
             if needed && !prefix { local_access(mut code, INT, slot, false)? }
             if slot > 255 { emit(mut code, 0xc4, 0, VOID)? }
             emit(mut code, 0x84, 0, VOID)?
@@ -340,7 +360,8 @@ priv fn emit_assignment(mut code: Code, mut pool: Pool, names: Names, trees: Tre
                 }
             }
             match target {
-                .Local(slot) => {
+                .Local(index) => {
+                    let slot = physical_slot(code, index)?
                     local_access(mut code, expr.ty, slot, true)?
                     if code.has_blank {
                         code.locals[slot.to_u64()] = expr.ty

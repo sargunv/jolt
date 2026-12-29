@@ -65,7 +65,7 @@ priv fn lower_initializers(mut symbols: Symbols, mut trees: Trees, mut decl: Cla
                 items.push(stmt)
                 if stmt.kind is .Exec(id) && expression(trees, id).kind is .Construct(ctor, _) &&
                     expression(trees, id).ty == VOID && ctor.owner != decl.binary {
-                    items.push(Statement { pos: opening(block), kind: .Block(block) })
+                    items.push(Statement { pos: opening(block), kind: .Initializer(block) })
                 }
             }
             // A synthesized constructor has no closing brace. javac uses

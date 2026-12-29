@@ -172,6 +172,11 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block) -> bool {
         let s = f.trees.statements[i]
         match s.kind {
             .Block(inner) => abrupt = f.block(mut log, inner)
+            .Initializer(inner) => {
+                let outer = std.mem.replace(mut f.locals, Map.new())
+                abrupt = f.block(mut log, inner)
+                f.locals = move outer
+            }
             .Declare(var, slot) => {
                 let index = f.track(var.variable, false)
                 f.locals.insert(slot, index)
