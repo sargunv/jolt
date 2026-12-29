@@ -36,6 +36,11 @@ priv struct Local {
 }
 
 priv struct Env {
+    priv breakable: bool = false
+    priv continuable: bool = false
+    priv has_break: bool = false
+    priv yielding: bool = false
+    priv yields: Vec<ExprId> = []
     priv owner: Name
     priv package: Name
     priv locals: Map<Name, Local> = Map.new()
@@ -57,11 +62,15 @@ priv fn missing_member(mut log: Diagnostics, names: Names, pos: Position, kind: 
 @derive(Copy, Eq)
 priv enum Use { Value, Store, Receiver }
 
-priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, env: Env, id: ExprId, usage: Use = .Value) -> Type
+priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, id: ExprId, usage: Use = .Value) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     let write = usage == .Store
     let expr = expression(trees, id)
     match expr.kind {
+        .Switch(index) => {
+            let _ = attr_switch(mut symbols, mut path, mut trees, mut log, mut env, index, true)?
+            expr.ty = trees.switches[index.to_u64()].result
+        }
         .Array(form, args, _) => {
             expr.ty = resolve_type(mut symbols, mut path, mut log, env.package, expr.ty, expr.pos)?
             if expr.ty.rank == 0 {
@@ -72,7 +81,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let target = if form == .Dimensions { INT } else { component }
             for i in args.start..args.end {
                 let arg = trees.arguments[i.to_u64()]
-                attr_init(mut symbols, mut path, mut trees, mut log, env, arg, target)?
+                attr_init(mut symbols, mut path, mut trees, mut log, mut env, arg, target)?
             }
             let class_name: Option<Name> = if form == .Dimensions && args.end - args.start > 1 {
                 .Some(field_descriptor(mut symbols.names, expr.ty))
@@ -82,8 +91,8 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             expr.kind = .Array(form, args, class_name)
         }
         .Index(array, index) => {
-            let ty = attr_expr(mut symbols, mut path, mut trees, mut log, env, array)?
-            attr_init(mut symbols, mut path, mut trees, mut log, env, index, INT)?
+            let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, array)?
+            attr_init(mut symbols, mut path, mut trees, mut log, mut env, index, INT)?
             if ty == ERROR { return ERROR }
             if ty.rank == 0 {
                 let text = type_text(symbols.names, ty)
@@ -97,7 +106,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         .Literal(_) | .Inlined(_, _) | .Convert(_) | .Null | .Error | .Package(_) | .Type(_) | .Construct(_, _) | .Invoke(_, _, _) | .Field(_, _) | .Local(_) => return expr.ty
         .Cast(target, operand) => {
             let to = resolve_type(mut symbols, mut path, mut log, env.package, target, expr.pos)?
-            let source = attr_expr(mut symbols, mut path, mut trees, mut log, env, operand)?
+            let source = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand)?
             if source == ERROR || to == ERROR { return ERROR }
             if source == to || (numeric(source) && numeric(to)) {
                 convert(mut trees, operand, to)
@@ -110,9 +119,9 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             }
         }
         .Conditional(cond, yes, no, _) => {
-            attr_condition(mut symbols, mut path, mut trees, mut log, env, cond)?
-            let a = attr_expr(mut symbols, mut path, mut trees, mut log, env, yes)?
-            let b = attr_expr(mut symbols, mut path, mut trees, mut log, env, no)?
+            attr_condition(mut symbols, mut path, mut trees, mut log, mut env, cond)?
+            let a = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, yes)?
+            let b = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, no)?
             if a == ERROR || b == ERROR { return ERROR }
             expr.ty = if a == b { a }
                 else if numeric(a) && numeric(b) { conditional_type(expression(trees, yes), expression(trees, no)) }
@@ -129,18 +138,18 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             }
         }
         .Unary(op, operand) => {
-            let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, operand)?
+            let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand)?
             unary(mut trees, mut log, mut expr, op, operand)
         }
         .Binary(op, left, right) => {
-            let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, left)?
-            let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, right)?
+            let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, left)?
+            let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, right)?
             binary(mut trees, mut log, mut symbols.names, mut expr, op, left, right)
         }
         .Assign(op, left, right) => {
             check_writable(mut log, symbols.names, env, expression(trees, left))
-            let ty = attr_expr(mut symbols, mut path, mut trees, mut log, env, left, if op == .Assign { .Store } else { .Value })?
-            let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, right)?
+            let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, left, if op == .Assign { .Store } else { .Value })?
+            let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, right)?
             let destination = expression(trees, left).kind
             if !(destination is .Local(_)) && !(op == .Assign && destination is .Field(_, _) | .Index(_, _)) {
                 log.report(Diagnostic { severity: .Unsupported, position: .Some(expr.pos), key: "jolt.unsupported", message: "unsupported assignment target" })
@@ -179,7 +188,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         }
         .Update(operand, _, _) => {
             check_writable(mut log, symbols.names, env, expression(trees, operand))
-            expr.ty = attr_expr(mut symbols, mut path, mut trees, mut log, env, operand)?
+            expr.ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, operand)?
             if expr.ty != INT || !(expression(trees, operand).kind is .Local(_)) {
                 log.report(Diagnostic { severity: .Unsupported, position: .Some(expr.pos), key: "jolt.unsupported", message: "unsupported increment or decrement" })
             }
@@ -210,7 +219,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         }
         .Select(receiver, name) => {
             let self_write = write && expression(trees, receiver).kind is .This
-            let site = attr_expr(mut symbols, mut path, mut trees, mut log, env, receiver, if self_write { .Store } else { .Receiver })?
+            let site = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, if self_write { .Store } else { .Receiver })?
             if expression(trees, receiver).kind is .Package(prefix) {
                 let full = qualified(mut symbols.names, prefix, name)
                 if complete(mut symbols, mut path, full)? {
@@ -288,7 +297,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 }
             }
             let name = symbols.names.intern("<init>")
-            let params = attr_arguments(mut symbols, mut path, mut trees, mut log, env, args)?
+            let params = attr_arguments(mut symbols, mut path, mut trees, mut log, mut env, args)?
             if find_method(mut symbols, mut path, mut trees, mut log, env.owner, owner, name, args, expr.pos, params)? is .Some(method) {
                 expr.kind = .Construct(Member { owner, name, descriptor: method.descriptor, flags: method.flags }, args)
                 expr.ty = if target is .New(_) { Type { base: .Class(owner) } } else { VOID }
@@ -298,7 +307,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let owner = env.owner
             let static_only = env.is_static
             if target is .Some(receiver) {
-                let site = attr_expr(mut symbols, mut path, mut trees, mut log, env, receiver, .Receiver)?
+                let site = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, .Receiver)?
                 if expression(trees, receiver).kind is .Package(prefix) {
                     missing_package(mut log, symbols.names, expr.pos, prefix)
                     return ERROR
@@ -311,7 +320,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 owner = binary
                 static_only = expression(trees, receiver).kind is .Type(_)
             }
-            let params = attr_arguments(mut symbols, mut path, mut trees, mut log, env, args)?
+            let params = attr_arguments(mut symbols, mut path, mut trees, mut log, mut env, args)?
             if find_method(mut symbols, mut path, mut trees, mut log, env.owner, owner, name, args, expr.pos, params, target.is_none())? is .Some(method) {
                 if target.is_none() && env.early && method.flags & STATIC == 0 {
                     let signature = "${symbols.names.text(name)}("
@@ -341,7 +350,7 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { return }
                 let field = symbols.classes.values_view()[index].fields[i]
                 let env = Env { owner: decl.binary, package: decl.package, initializing: field.offset, result: field.ty, is_static: field.flags & STATIC != 0 }
-                attr_init(mut symbols, mut path, mut trees, mut log, env, id, field.ty)?
+                attr_init(mut symbols, mut path, mut trees, mut log, mut env, id, field.ty)?
                 if constant_type(symbols.names, field.ty) && field.flags & FINAL != 0 && expression(trees, id).kind is .Literal(value) {
                     let classes = symbols.classes.values_view_mut()
                     classes[index].fields[i].constant = .Some(value)
@@ -384,9 +393,9 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     check_constructors(mut log, symbols, trees, decl)
 }
 
-priv fn attr_condition(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, env: Env, id: ExprId)
+priv fn attr_condition(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, id: ExprId)
     needs { std.sys.Fs } fails { classpath.Error } {
-    let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, id)?
+    let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id)?
     assign(mut trees, mut log, mut symbols, mut path, id, BOOLEAN)?
 }
 
@@ -408,22 +417,22 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                     duplicate_variable(mut log, symbols, env, v)
                     continue
                 }
-                let ty = if var.inferred { ERROR } else {
+                let ty = if v.inferred { ERROR } else {
                     resolve_type(mut symbols, mut path, mut log, env.package, v.ty, Position { file: v.pos.file, offset: v.type_offset })?
                 }
                 let local = Local {
                     ty
                     index: env.slot
                     readonly: v.flags & FINAL != 0 && var.init.is_some()
-                    inferring: if var.inferred { .Some(v.pos) } else { .None }
+                    inferring: if v.inferred { .Some(v.pos) } else { .None }
                 }
                 env.locals.insert(v.name, local)
-                if var.inferred {
-                    ty = infer_local(mut symbols, mut path, mut trees, mut log, env, var)?
+                if v.inferred {
+                    ty = infer_local(mut symbols, mut path, mut trees, mut log, mut env, var)?
                     local.inferring = .None
                     local.ty = ty
                 } else if var.init is .Some(init) {
-                    attr_init(mut symbols, mut path, mut trees, mut log, env, init, ty)?
+                    attr_init(mut symbols, mut path, mut trees, mut log, mut env, init, ty)?
                 }
                 if local.readonly && constant_type(symbols.names, ty) && var.init is .Some(init) &&
                     expression(trees, init).kind is .Literal(value) {
@@ -446,30 +455,63 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 env.slot += slots(ty)
             }
             .If(cond, yes, no) => {
-                attr_condition(mut symbols, mut path, mut trees, mut log, env, cond)?
+                attr_condition(mut symbols, mut path, mut trees, mut log, mut env, cond)?
                 let a = attr_block(mut symbols, mut path, mut trees, mut log, mut env, yes)?
                 let b = attr_block(mut symbols, mut path, mut trees, mut log, mut env, no)?
                 abrupt = a && b
             }
+            .Switch(index) => abrupt = attr_switch(mut symbols, mut path, mut trees, mut log, mut env, index, false)?
+            .Throw(id) => {
+                let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id)?
+                let throwable = Type { base: .Class(symbols.names.intern("java/lang/Throwable")) }
+                if ty != ERROR && !convertible(mut symbols, mut path, ty, throwable)? {
+                    assign(mut trees, mut log, mut symbols, mut path, id, throwable)?
+                }
+                abrupt = true
+            }
+            .Break => {
+                if !env.breakable { log.error(stmt.pos, "break.outside.switch.loop", "break outside switch or loop") }
+                env.has_break = true
+                abrupt = true
+            }
+            .Continue => {
+                if !env.continuable { log.error(stmt.pos, "cont.outside.loop", "continue outside loop") }
+                abrupt = true
+            }
+            .Yield(id) => {
+                if !env.yielding { log.error(stmt.pos, "no.switch.expression", "yield outside switch expression") }
+                let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id)?
+                env.yields.push(id)
+                abrupt = true
+            }
             .Loop(condition, block, update) => {
                 if condition is .Some(cond) {
-                    attr_condition(mut symbols, mut path, mut trees, mut log, env, cond)?
+                    attr_condition(mut symbols, mut path, mut trees, mut log, mut env, cond)?
                     if expression(trees, cond).kind is .Literal(.Integer(n)) {
                         if n == 0 { log.error(stmt.pos, "unreachable.stmt", "unreachable statement") }
                         abrupt = n != 0
                     }
                 } else { abrupt = true }
+                let saved = (env.breakable, env.continuable, env.has_break)
+                env.breakable = true
+                env.continuable = true
+                env.has_break = false
                 let _ = attr_block(mut symbols, mut path, mut trees, mut log, mut env, block)?
                 let _ = attr_block(mut symbols, mut path, mut trees, mut log, mut env, update)?
+                if env.has_break { abrupt = false }
+                env.breakable = saved.0
+                env.continuable = saved.1
+                env.has_break = saved.2
             }
             .Exec(id) => {
-                let ty = attr_expr(mut symbols, mut path, mut trees, mut log, env, id)?
+                let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id)?
                 if ty == VOID && expression(trees, id).kind is .Construct(_, _) { env.early = false }
             }
             .Return(value) => {
                 if value is .Some(id) {
-                    let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, id)?
-                    if env.result == VOID { log.error(stmt.pos, "unexpected.ret.val", "unexpected return value") }
+                    let result = env.result
+                    let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id)?
+                    if result == VOID { log.error(stmt.pos, "unexpected.ret.val", "unexpected return value") }
                     else { assign(mut trees, mut log, mut symbols, mut path, id, env.result)? }
                 } else if env.result != VOID {
                     log.error(stmt.pos, "missing.ret.val", "missing return value")
@@ -497,23 +539,23 @@ priv fn duplicate_variable(mut log: Diagnostics, symbols: Symbols, env: Env, var
 }
 
 
-priv fn attr_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, env: Env, args: Arguments) -> Vec<Type>
+priv fn attr_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, args: Arguments) -> Vec<Type>
     needs { std.sys.Fs } fails { classpath.Error } {
     let params: Vec<Type> = []
     for i in args.start..args.end {
         let arg = trees.arguments[i.to_u64()]
-        params.push(attr_expr(mut symbols, mut path, mut trees, mut log, env, arg)?)
+        params.push(attr_expr(mut symbols, mut path, mut trees, mut log, mut env, arg)?)
     }
     params
 }
 
-priv fn attr_init(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, env: Env, id: ExprId, ty: Type)
+priv fn attr_init(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, id: ExprId, ty: Type)
     needs { std.sys.Fs } fails { classpath.Error } {
     let expr = expression(trees, id)
     if expr.ty == ERROR && expr.kind is .Array(.Elements, _, _) {
         trees.expressions[id.index.to_u64()].ty = ty
     }
-    let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, id)?
+    let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id)?
     assign(mut trees, mut log, mut symbols, mut path, id, ty)?
 }
 
@@ -527,7 +569,7 @@ priv fn inference_error(mut log: Diagnostics, names: Names, pos: Position, name:
         "$text, (compiler.misc.local.$reason)")
 }
 
-priv fn infer_local(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, env: Env, var: VarDecl) -> Type
+priv fn infer_local(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, var: VarDecl) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     let v = var.variable
     let .Some(init) = var.init else {
@@ -539,7 +581,7 @@ priv fn infer_local(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         inference_error(mut log, symbols.names, v.pos, v.name, "array.missing.target")
         return ERROR
     }
-    let ty = attr_expr(mut symbols, mut path, mut trees, mut log, env, init)?
+    let ty = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, init)?
     if ty != VOID && ty.base != .Null { return ty }
     inference_error(mut log, symbols.names, v.pos, v.name, if ty == VOID { "cant.infer.void" } else { "cant.infer.null" })
     ERROR

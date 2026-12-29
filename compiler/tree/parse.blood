@@ -300,6 +300,7 @@ priv fn Parser.expr(p: Parser, mut ctx: Context, item: jolt.Element, negated: bo
     let t = p.tree
     let pos = p.position(item)
     let kind: ExprKind = match t.kind(item) {
+        .SwitchExpression => .Switch(p.switch_tree(mut ctx, item, true))
         .LiteralExpression => {
             let token = t.child(item, .Literal)
             let .Token(index) = token else { return add_expr(mut ctx.trees, Expr { pos, kind: .Error }) }
@@ -451,6 +452,11 @@ priv fn Parser.statement(p: Parser, mut ctx: Context, mut items: Vec<Statement>,
             }
             return
         }
+        .SwitchStatement => .Switch(p.switch_tree(mut ctx, node, false))
+        .ThrowStatement => .Throw(p.expr(mut ctx, t.child(node, .Expression)))
+        .YieldStatement => .Yield(p.expr(mut ctx, t.child(node, .Expression)))
+        .BreakStatement if t.child(node, .Label) == .Empty => .Break
+        .ContinueStatement if t.child(node, .Label) == .Empty => .Continue
         .ReturnStatement => {
             let value = t.child(node, .Expression)
             .Return(if value == .Empty { .None } else { .Some(p.expr(mut ctx, value)) })
@@ -538,6 +544,7 @@ priv fn Parser.variables(p: Parser, mut ctx: Context, item: jolt.Element, mut va
         if t.kind(var) != .VariableDeclarator { continue }
         let token = t.child(var, .Name)
         let variable = Parameter {
+            inferred
             type_offset: p.position(t.child(item, .Type)).offset
             pos: p.position(token)
             name: p.identifier(token, mut ctx.symbols.names)
@@ -546,7 +553,7 @@ priv fn Parser.variables(p: Parser, mut ctx: Context, item: jolt.Element, mut va
         }
         let value = t.child(t.child(var, .Initializer), .Value)
         let init: Option<ExprId> = if value == .Empty { .None } else { .Some(p.expr(mut ctx, value)) }
-        vars.push(VarDecl { inferred, start: p.position(item), variable, init })
+        vars.push(VarDecl { start: p.position(item), variable, init })
     }
 }
 
@@ -595,4 +602,59 @@ priv fn Parser.constructor_body(p: Parser, mut ctx: Context, item: jolt.Element,
     }
     let close = if item == .Empty { pos } else { p.position(t.child(item, .CloseBrace)) }
     finish_block(mut ctx.trees, move items, if item == .Empty { pos } else { p.position(item) }, close)
+}
+
+priv fn Parser.case_label(p: Parser, mut ctx: Context, mut arm: Case, label: jolt.Element) {
+    let t = p.tree
+    if t.kind(t.child(label, .Keyword)) == .DefaultKw { arm.fallback = true }
+    let (a, b) = t.bounds(t.child(label, .Items))
+    for i in a..b {
+        let item = t.slots[i].child
+        match t.kind(item) {
+            .CaseConstant => arm.labels.push(p.expr(mut ctx, t.child(item, .Expression)))
+            .DefaultKw => arm.fallback = true
+            .Comma => {}
+            _ => p.unsupported(mut ctx.log, item)
+        }
+    }
+}
+
+priv fn Parser.switch_tree(p: Parser, mut ctx: Context, item: jolt.Element, value: bool) -> u32 {
+    let t = p.tree
+    let selector = p.expr(mut ctx, t.child(item, .Selector))
+    let tree = Switch { pos: p.position(item), end: p.position(t.child(t.child(item, .Body), .CloseBrace)), selector }
+    let (a, b) = t.bounds(t.child(t.child(item, .Body), .Entries))
+    for i in a..b {
+        let entry = t.slots[i].child
+        let pos = p.position(entry)
+        let rule = t.kind(entry) == .SwitchRule
+        let statements: Vec<Statement> = []
+        let body = if rule {
+            let node = t.child(entry, .Body)
+            if t.kind(node) is .Block | .ThrowStatement { p.block(mut ctx, node) }
+            else {
+                let id = p.expr(mut ctx, node)
+                let kind: StatementKind = if value { .Yield(id) } else { .Exec(id) }
+                statements.push(Statement { pos: p.position(node), kind })
+                finish_block(mut ctx.trees, move statements, pos, pos)
+            }
+        } else {
+            let (start, end) = t.bounds(t.child(entry, .Statements))
+            for j in start..end { p.statement(mut ctx, mut statements, t.child(t.slots[j].child, .Item)) }
+            finish_block(mut ctx.trees, move statements, pos, pos)
+        }
+        let arm = Case { pos, rule, body }
+        if rule { p.case_label(mut ctx, mut arm, t.child(entry, .Label)) }
+        else {
+            let (start, end) = t.bounds(t.child(entry, .Labels))
+            for j in start..end {
+                let label = t.slots[j].child
+                if t.kind(label) == .SwitchLabel { p.case_label(mut ctx, mut arm, label) }
+            }
+        }
+        tree.cases.push(move arm)
+    }
+    let index = ctx.trees.switches.len().to_u32()
+    ctx.trees.switches.push(move tree)
+    index
 }

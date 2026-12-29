@@ -41,6 +41,9 @@ priv struct Tracked {
 }
 
 priv struct Flow {
+    priv breaks: Vec<Vec<Assignment>> = []
+    priv continues: Vec<Vec<Assignment>> = []
+    priv yields: Vec<Vec<Assignment>> = []
     priv trees: view Trees
     priv names: view Names
     priv owner: Name
@@ -116,6 +119,7 @@ priv fn Flow.variable(f: Flow, expr: Expr) -> Option<u64> {
 priv fn Flow.expr(mut f: Flow, mut log: Diagnostics, id: ExprId) {
     let e = expression(f.trees, id)
     match e.kind {
+        .Switch(index) => { let _ = f.switch_flow(mut log, index, true) }
         .Conditional(cond, yes, no, _) => {
             f.expr(mut log, cond)
             let entry = f.state.clone()
@@ -214,17 +218,30 @@ priv fn Flow.block(mut f: Flow, mut log: Diagnostics, body: Block) -> bool {
                 else if !a { f.join(then_state) }
                 abrupt = a && b
             }
+            .Switch(index) => abrupt = f.switch_flow(mut log, index, false)
+            .Throw(id) => { f.expr(mut log, id); abrupt = true }
+            .Break => { f.breaks.push(f.state.clone()); abrupt = true }
+            .Continue => { f.continues.push(f.state.clone()); abrupt = true }
+            .Yield(id) => {
+                f.expr(mut log, id)
+                f.yields.push(f.state.clone())
+                abrupt = true
+            }
             .Loop(cond, inner, update) => {
+                let exits = f.breaks.len()
+                let steps = f.continues.len()
                 let outer = f.loop_base
                 f.loop_base = f.variables.len()
                 if cond is .Some(id) { f.expr(mut log, id) }
                 let entry = f.state.clone()
-                if !f.block(mut log, inner) {
+                let falls = !f.block(mut log, inner)
+                if join_exits(mut f.state, mut f.continues, steps, falls) {
                     let _ = f.block(mut log, update)
                     f.join(entry)
                 } else { f.state = move entry }
                 f.loop_base = outer
-                abrupt = cond.is_none() || (cond is .Some(id) && expression(f.trees, id).kind is .Literal(.Integer(1)))
+                let infinite = cond.is_none() || (cond is .Some(id) && expression(f.trees, id).kind is .Literal(.Integer(1)))
+                abrupt = !join_exits(mut f.state, mut f.breaks, exits, !infinite)
             }
             .Exec(id) => f.expr(mut log, id)
             .Return(value) => {
@@ -289,4 +306,42 @@ priv fn flow(mut log: Diagnostics, symbols: Symbols, trees: Trees, decl: ClassDe
             log.error(pos, "var.might.not.have.been.initialized", "variable $name might not have been initialized", name.to_owned())
         }
     }
+}
+
+// Each exit carries the state at the actual jump. Ignore locals whose
+// scope ends before the destination and keep only facts true on all paths.
+priv fn join_exits(mut state: Vec<Assignment>, mut exits: Vec<Vec<Assignment>>, base: u64, falls: bool) -> bool {
+    let live = falls
+    for j in base..exits.len() {
+        for i in 0..state.len() {
+            if !live { state[i] = exits[j][i] }
+            else if state[i] != exits[j][i] { state[i] = .Maybe }
+        }
+        live = true
+    }
+    exits.truncate(base)
+    live
+}
+
+priv fn Flow.switch_flow(mut f: Flow, mut log: Diagnostics, index: u32, value: bool) -> bool {
+    let i = index.to_u64()
+    let selector = f.trees.switches[i].selector
+    f.expr(mut log, selector)
+    let entry = f.state.clone()
+    let base = if value { f.yields.len() } else { f.breaks.len() }
+    let falls = false
+    let fallback = false
+    for j in 0..f.trees.switches[i].cases.len() {
+        let body = f.trees.switches[i].cases[j].body
+        fallback = fallback || f.trees.switches[i].cases[j].fallback
+        if falls { f.join(entry) } else { f.state = entry.clone() }
+        falls = !f.block(mut log, body)
+        if falls && f.trees.switches[i].cases[j].rule {
+            f.breaks.push(f.state.clone())
+            falls = false
+        }
+    }
+    if value { return !join_exits(mut f.state, mut f.yields, base, false) }
+    if !fallback { f.breaks.push(move entry) }
+    !join_exits(mut f.state, mut f.breaks, base, falls)
 }

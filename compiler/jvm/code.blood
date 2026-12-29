@@ -33,6 +33,9 @@ priv struct Line {
 }
 
 priv struct Code {
+    priv breaks: Vec<u64> = []
+    priv continues: Vec<u64> = []
+    priv yields: Vec<u64> = []
     priv instructions: std.bytes.Bytes = std.bytes.Bytes.new()
     priv max_locals: u16
     priv max_stack: u16 = 0

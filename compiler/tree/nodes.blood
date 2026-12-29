@@ -55,6 +55,7 @@ priv enum Definition {
 
 @derive(Copy)
 priv struct Parameter {
+    priv inferred: bool = false
     priv pos: Position
     priv type_offset: u32
     priv name: Name
@@ -64,7 +65,6 @@ priv struct Parameter {
 
 @derive(Copy)
 priv struct VarDecl {
-    priv inferred: bool = false
     priv start: Position
     priv variable: Parameter
     priv init: Option<ExprId>
@@ -98,6 +98,11 @@ priv struct Statement {
 
 @derive(Copy)
 priv enum StatementKind {
+    Switch(u32)
+    Yield(ExprId)
+    Throw(ExprId)
+    Break
+    Continue
     Block(Block)
     Initializer(Block)
     Declare(VarDecl, u16)
@@ -135,6 +140,7 @@ priv enum ArrayKind { Dimensions, Elements }
 
 @derive(Copy)
 priv enum ExprKind {
+    Switch(u32)
     Literal(Constant)
     Inlined(Name, Constant)
     Cast(Type, ExprId)
@@ -171,7 +177,24 @@ priv struct Expr {
     priv ty: Type = ERROR
 }
 
+priv struct Case {
+    priv pos: Position
+    priv labels: Vec<ExprId> = []
+    priv fallback: bool = false
+    priv rule: bool
+    priv body: Block
+}
+
+priv struct Switch {
+    priv end: Position
+    priv selector: ExprId
+    priv cases: Vec<Case> = []
+    priv pos: Position
+    priv result: Type = VOID
+}
+
 priv struct Trees {
+    priv switches: Vec<Switch> = []
     priv lines: Vec<Lines> = []
     priv statements: Vec<Statement> = []
     priv expressions: Vec<Expr> = []

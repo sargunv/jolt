@@ -1,0 +1,137 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: jvm/Gen.java
+
+namespace jolt_compiler
+
+// JVMS 6.5. Both formats align their default offset on a four-byte
+// boundary and use signed offsets relative to the dispatch opcode.
+priv fn switch_table(mut code: Code, trees: Trees, tree: Switch) -> (u64, u64, Vec<(u64, u64)>) fails { Limit } {
+    let keys: Vec<(i32, u64)> = []
+    for i in 0..tree.cases.len() {
+        for label in tree.cases[i].labels {
+            let .Literal(.Integer(n)) = expression(trees, label).kind else { fail .Code }
+            keys.push((n.cast_signed(), i))
+        }
+    }
+    keys.sort_by_key { key => key.0 }
+    let n = keys.len()
+    let span = if n == 0 { 0u64 } else { (keys[n - 1].0.to_i64() - keys[0].0.to_i64() + 1).to_u64() }
+    // javac weighs time three times as heavily as space (in words).
+    let dense = n > 0 && 3 + span + 3 * 3 <= 2 + 2 * n + 3 * n
+    let pc = code.instructions.len()
+    emit(mut code, if dense { 0xaa } else { 0xab }, 1, VOID)?
+    while code.instructions.len() % 4 != 0 { code.instructions.push_byte(0) }
+    let at = code.instructions.len()
+    code.instructions.push_u32_be(0)
+    let patches: Vec<(u64, u64)> = []
+    if dense {
+        code.instructions.push_u32_be(keys[0].0.cast_unsigned())
+        code.instructions.push_u32_be(keys[n - 1].0.cast_unsigned())
+        let j = 0u64
+        for k in 0..span {
+            let target = tree.cases.len()
+            if keys[j].0.to_i64() == keys[0].0.to_i64() + k.to_i64() {
+                target = keys[j].1
+                j += 1
+            }
+            patches.push((code.instructions.len(), target))
+            code.instructions.push_u32_be(0)
+        }
+    } else {
+        code.instructions.push_u32_be(n.to_u32())
+        for (key, target) in keys {
+            code.instructions.push_u32_be(key.cast_unsigned())
+            patches.push((code.instructions.len(), target))
+            code.instructions.push_u32_be(0)
+        }
+    }
+    (pc, at, move patches)
+}
+
+priv fn emit_switch(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees, index: u32, result: Type) -> bool fails { Limit } {
+    let tree = trees.switches[index.to_u64()]
+    mark_line(mut code, line_number(trees, tree.pos))
+    emit_expr(mut code, mut pool, mut names, trees, tree.selector)?
+    if tree.cases.is_empty() {
+        drop_value(mut code, INT)?
+        return false
+    }
+    let (pc, at, patches) = switch_table(mut code, trees, tree)?
+    let value = tree.result != VOID
+    let outer = if value { std.mem.replace(mut code.yields, []) } else { std.mem.replace(mut code.breaks, []) }
+    let offsets: Vec<u32> = []
+    let fallback = tree.cases.len()
+    let entry = save_locals(code)
+    let abrupt = true
+    for i in 0..tree.cases.len() {
+        let arm = tree.cases[i]
+        if arm.fallback { fallback = i }
+        offsets.push((code.instructions.len() - pc).to_u32())
+        if !entry.is_empty() { code.locals = entry.clone() }
+        code.pending_frame = true
+        abrupt = emit_block(mut code, mut pool, mut names, trees, result, arm.body)?
+        if !abrupt && arm.rule && i + 1 < tree.cases.len() {
+            let exits = forward(mut code)?
+            code.breaks.append_move(move exits)
+        }
+    }
+    let exits = if value { std.mem.replace(mut code.yields, move outer) } else { std.mem.replace(mut code.breaks, move outer) }
+    let live = !abrupt || fallback == tree.cases.len() || !exits.is_empty()
+    // The last exit can fall through to the join unless another label
+    // already identifies the current position.
+    if !code.pending_frame && code.pending.is_empty() {
+        // Incoming conditional branches may be interleaved with the
+        // outgoing gotos. Only the latter are eligible for elimination.
+        let i = exits.len()
+        while i > 0 {
+            i -= 1
+            let branch = exits[i]
+            if branch + 3 != code.instructions.len() || code.instructions.byte(branch) != 0xa7 { continue }
+            if !code.frames.is_empty() && code.frames[code.frames.len() - 1].pc.to_u64() == branch {
+                code.frames.truncate(code.frames.len() - 1)
+                code.pending_frame = true
+            }
+            code.instructions.truncate(branch)
+            if !code.lines.is_empty() && code.lines[code.lines.len() - 1].pc.to_u64() == branch { code.lines.truncate(code.lines.len() - 1) }
+            if code.pending_frame { break }
+        }
+    }
+    for branch in exits {
+        if branch < code.instructions.len() { code.pending.push(branch) }
+    }
+    if value {
+        mark_line(mut code, line_number(trees, tree.end))
+        code.stack.push(tree.result)
+        code.depth += slots(tree.result)
+    }
+    offsets.push((code.instructions.len() - pc).to_u32())
+    if fallback == tree.cases.len() { code.pending_frame = true }
+    code.instructions.put_u32_be(at, offsets[fallback])
+    for (address, target) in patches {
+        code.instructions.put_u32_be(address, if target == tree.cases.len() { offsets[fallback] } else { offsets[target] })
+    }
+    !live
+}
