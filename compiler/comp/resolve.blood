@@ -28,6 +28,7 @@ namespace jolt_compiler
 
 priv fn class_text(symbols: Symbols, owner: Name) -> str {
     if symbols.nests.inner.lookup(owner) is .Some(inner) {
+        if inner.local { return symbols.names.text(inner.simple).to_owned() }
         return "${class_text(symbols, inner.owner)}.${symbols.names.text(inner.simple)}"
     }
     symbols.names.text(owner).to_owned().replace("/", ".")
@@ -141,11 +142,19 @@ priv enum Applicability {
     Hidden
 }
 
+priv fn deferred(kind: ExprKind) -> bool {
+    kind is .Lambda(_) | .MethodReference(_, _)
+}
+
 priv fn applicable(mut symbols: Symbols, mut path: classpath.ClassPath, caller: Name, id: MethodId, actual: [Type]) -> Applicability
     needs { std.sys.Fs } fails { classpath.Error } {
     if method_at(symbols.classes.values_view(), id).params.len() != actual.len() { return .Arity }
     for i in 0..actual.len() {
         let formal = method_at(symbols.classes.values_view(), id).params[i]
+        if actual[i] == ERROR {
+            if function_method(mut symbols, mut path, formal)?.is_none() { return .Mismatch(ERROR, formal) }
+            continue
+        }
         if !convertible(mut symbols, mut path, actual[i], formal)? { return .Mismatch(actual[i], formal) }
     }
     let owner = symbols.classes.keys_view()[id.class]
@@ -165,9 +174,12 @@ priv fn more_specific(mut symbols: Symbols, mut path: classpath.ClassPath, a: Me
 }
 
 priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
-    caller: Name, owner: Name, name: Name, args: Arguments, pos: Position, actual: [Type], unqualified: bool = false) -> Option<Selected>
+    mut env: Env, owner: Name, name: Name, args: Arguments, pos: Position, actual: [Type], unqualified: bool = false) -> Option<Selected>
     needs { std.sys.Fs } fails { classpath.Error } {
-    for arg in actual { if arg == ERROR { return .None } }
+    let caller = env.owner
+    for i in 0..actual.len() {
+        if actual[i] == ERROR && !deferred(expression(trees, trees.arguments[args.start.to_u64() + i]).kind) { return .None }
+    }
     let candidates = methods_named(mut symbols, mut path, owner, name)?
     let scope = owner
     while unqualified && candidates.is_empty() && symbols.nests.inner.lookup(scope) is .Some(inner) {
@@ -206,33 +218,38 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         if more_specific(mut symbols, mut path, chosen, other)? {
             if chosen.site == other.site || chosen.class == other.class || !more_specific(mut symbols, mut path, other, chosen)? { continue }
         }
-        let a = method_text(symbols.names, method_at(symbols.classes.values_view(), chosen))
-        let b = method_text(symbols.names, method_at(symbols.classes.values_view(), other))
-        let what = symbols.names.text(name)
-        let left = symbols.names.text(symbols.classes.keys_view()[chosen.class]).to_owned().replace("/", ".")
-        let right = symbols.names.text(symbols.classes.keys_view()[other.class]).to_owned().replace("/", ".")
-        log.error(pos, "ref.ambiguous", "reference to $what is ambiguous",
-            "$what, kindname.method, $a, $left, kindname.method, $b, $right")
+        let (left, right) = ambiguous_pair(mut symbols, mut path, candidates, failures, chosen, other)?
+        report_ambiguity(mut log, symbols, pos, name, left, right)
+        // Attribute the recovery candidate so errors in a lambda body
+        // remain visible even when the invocation is ambiguous.
+        for j in 0..actual.len() {
+            if actual[j] != ERROR { continue }
+            let arg = trees.arguments[args.start.to_u64() + j]
+            let formal = method_at(symbols.classes.values_view(), left).params[j]
+            attr_init(mut symbols, mut path, mut trees, mut log, mut env, arg, formal)?
+        }
         return .None
     }
-    let method = method_at(symbols.classes.values_view(), chosen)
     for i in 0..actual.len() {
         let arg = trees.arguments[args.start.to_u64() + i]
-        convert(mut trees, arg, method.params[i], true)
+        let formal = method_at(symbols.classes.values_view(), chosen).params[i]
+        if actual[i] == ERROR { attr_init(mut symbols, mut path, mut trees, mut log, mut env, arg, formal)? }
+        else { convert(mut trees, arg, formal, true) }
     }
+    let method = method_at(symbols.classes.values_view(), chosen)
     let .Some(site) = symbols.classes.get_view(chosen.site) else { return .None }
     if !accessible(symbols, caller, chosen.site, site.flags) {
-        check_site(mut log, symbols, caller, chosen.site, symbols.classes.keys_view()[chosen.class], pos, method_text(symbols.names, method))
+        check_site(mut log, symbols, caller, chosen.site, symbols.classes.keys_view()[chosen.class], pos, method_text(symbols, method))
     }
     .Some(Selected { id: chosen, owner: chosen.site, descriptor: method.descriptor, flags: method.flags, result: method.result, interface: site.flags & INTERFACE != 0 })
 }
 
-priv fn type_list(names: Names, types: [Type]) -> str {
+priv fn type_list(symbols: Symbols, types: [Type]) -> str {
     if types.is_empty() { return "compiler.misc.no.args" }
     let text = ""
     for ty in types {
         if !text.is_empty() { text.push(",") }
-        text.push(type_text(names, ty))
+        text.push(type_text(symbols, ty))
     }
     text
 }
@@ -244,7 +261,7 @@ priv fn report_no_method(mut log: Diagnostics, symbols: Symbols, pos: Position, 
     let kind = if ctor { "kindname.constructor" } else { "kindname.method" }
     let where = names.text(owner).to_owned().replace("/", ".")
     let what = if ctor { where.clone() } else { names.text(name).to_owned() }
-    let args = type_list(names, actual)
+    let args = type_list(symbols, actual)
     if candidates.is_empty() {
         let list = if actual.is_empty() { "" } else { args.clone() }
         log.error(pos, "cant.resolve.location.args", "cannot find method $what($list)",
@@ -254,13 +271,13 @@ priv fn report_no_method(mut log: Diagnostics, symbols: Symbols, pos: Position, 
     let reasons = ""
     for i in 0..candidates.len() {
         let method = method_at(symbols.classes.values_view(), candidates[i])
-        let signature = method_text(names, method).replace("<init>", where)
+        let signature = method_text(symbols, method).replace("<init>", where)
         let reason = match failures[i] {
             .Applicable => continue
             .Arity => "(compiler.misc.arg.length.mismatch)"
             .Mismatch(source, target) => {
-                let a = type_text(names, source)
-                let b = type_text(names, target)
+                let a = type_text(symbols, source)
+                let b = type_text(symbols, target)
                 let key = if numeric(source) && numeric(target) { "possible.loss.of.precision" } else { "inconvertible.types" }
                 "(compiler.misc.no.conforming.assignment.exists: (compiler.misc.$key: $a, $b))"
             }
@@ -274,7 +291,7 @@ priv fn report_no_method(mut log: Diagnostics, symbols: Symbols, pos: Position, 
             }
         }
         if candidates.len() == 1 {
-            let formal = type_list(names, method.params)
+            let formal = type_list(symbols, method.params)
             log.error(pos, "cant.apply.symbol", "cannot apply $signature to $args", "$kind, $what, $formal, $args, kindname.class, $where, $reason")
             return
         }
@@ -282,4 +299,44 @@ priv fn report_no_method(mut log: Diagnostics, symbols: Symbols, pos: Position, 
         reasons.push("(compiler.misc.inapplicable.method: $kind, $where, $signature, $reason)")
     }
     log.error(pos, "cant.apply.symbols", "no suitable method found for $what($args)", "$kind, $what, $args,{${reasons}}")
+}
+
+// javac searches each declaring scope in reverse declaration order.
+// Only an ambiguous overload set needs the full maximal-candidate scan.
+priv fn ambiguous_pair(mut symbols: Symbols, mut path: classpath.ClassPath, candidates: [MethodId],
+    failures: [Applicability], chosen: MethodId, other: MethodId) -> (MethodId, MethodId) needs { std.sys.Fs } fails { classpath.Error } {
+    let first: Option<MethodId> = .None
+    let start = 0u64
+    while start < candidates.len() {
+        let end = start + 1
+        while end < candidates.len() && candidates[end].class == candidates[start].class { end += 1 }
+        for j in 0..end - start {
+            let i = end - 1 - j
+            if !(failures[i] is .Applicable) { continue }
+            let id = candidates[i]
+            let dominated = for k in 0..candidates.len() {
+                if k == i || !(failures[k] is .Applicable) { continue }
+                if more_specific(mut symbols, mut path, candidates[k], id)? && !more_specific(mut symbols, mut path, id, candidates[k])? {
+                    break true
+                }
+            } else { false }
+            if dominated { continue }
+            if first is .Some(previous) { return (id, previous) }
+            first = .Some(id)
+        }
+        start = end
+    }
+    (chosen, other)
+}
+
+priv fn report_ambiguity(mut log: Diagnostics, symbols: Symbols, pos: Position, name: Name, a: MethodId, b: MethodId) {
+    let left = class_text(symbols, symbols.classes.keys_view()[a.class])
+    let right = class_text(symbols, symbols.classes.keys_view()[b.class])
+    let first = method_text(symbols, method_at(symbols.classes.values_view(), a)).replace("<init>", left)
+    let second = method_text(symbols, method_at(symbols.classes.values_view(), b)).replace("<init>", right)
+    let ctor = symbols.names.text(name) == "<init>"
+    let kind = if ctor { "kindname.constructor" } else { "kindname.method" }
+    let what: view str = if ctor { left[(if (try left.rfind(".")).ok() is .Some(at) { at + 1 } else { 0 })..left.len()] }
+        else { symbols.names.text(name) }
+    log.error(pos, "ref.ambiguous", "reference to $what is ambiguous", "$what, $kind, $first, $left, $kind, $second, $right")
 }

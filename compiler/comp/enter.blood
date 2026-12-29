@@ -122,7 +122,7 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
                 let symbol = MethodSymbol { parameter_key: key, name: method.name, flags, descriptor: signature, params: move params, result }
                 if !signatures.insert((method.name, key)) {
                     let ctor = symbols.names.text(method.name) == "<init>"
-                    let text = method_text(symbols.names, symbol)
+                    let text = method_text(symbols, symbol)
                     let name = if ctor { text.replace("<init>", symbols.names.text(decl.binary).to_owned().replace("/", ".")) } else { move text }
                     duplicate_member(mut log, symbols.names, decl, method.pos, if ctor { "constructor" } else { "method" }, name)
                 }
@@ -130,7 +130,7 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
                     let ty = resolve_type(mut symbols, mut path, mut log, decl.binary, decl.package, exception.ty, exception.pos)?
                     if ty.base is .Class(name) {
                         if !subclass_of(mut symbols, mut path, ty, "java/lang/Throwable")? {
-                            let text = type_text(symbols.names, ty)
+                            let text = type_text(symbols, ty)
                             log.error(exception.pos, "prob.found.req", "$text cannot be converted to java.lang.Throwable",
                                 "(compiler.misc.inconvertible.types: $text, java.lang.Throwable)")
                         }
@@ -171,7 +171,7 @@ priv fn enter_bases(mut symbols: Symbols, mut path: classpath.ClassPath, mut log
             continue
         }
         if symbol.flags & FINAL != 0 {
-            let text = type_text(symbols.names, ty)
+            let text = type_text(symbols, ty)
             log.error(base.pos, "cant.inherit.from.final", "cannot inherit from final $text", move text)
         }
         if !seen.insert(name) {

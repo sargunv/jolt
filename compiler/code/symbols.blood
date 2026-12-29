@@ -51,7 +51,7 @@ priv struct MethodSymbol {
 
 priv struct LambdaMethod {
     priv closure: u32
-    priv group: u32
+    priv end: u32
     priv declaration: MethodDecl
     priv symbol: MethodSymbol
 }

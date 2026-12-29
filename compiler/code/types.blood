@@ -111,7 +111,7 @@ priv fn read_type(mut names: Names, text: str, mut at: u64, allow_void: bool) ->
     Type { base, rank }
 }
 
-priv fn type_text(names: Names, ty: Type) -> str {
+priv fn type_text(symbols: Symbols, ty: Type) -> str {
     let text = match ty.base {
         .Byte => "byte"
         .Char => "char"
@@ -123,7 +123,7 @@ priv fn type_text(names: Names, ty: Type) -> str {
         .Boolean => "boolean"
         .Void => "void"
         .Null => "<nulltype>"
-        .Class(name) => names.text(name).to_owned().replace("/", ".")
+        .Class(name) => class_text(symbols, name)
         .Error | .Uninitialized(_) | .UninitializedThis(_) => "<any>"
     }
     for _ in 0..ty.rank { text.push("[]") }

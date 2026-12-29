@@ -17,6 +17,7 @@ public class Main {
     System.out.println(Closures.f(3) + Closures.test(4).getAsInt());
     new Closures().read().run();
     System.out.println(Updates.compute());
+    System.out.println(Refs.compute("method"));
     System.out.println(Cleanup.nested("lock", 1) + Cleanup.calls);
     System.out.println(Constants.read(new Values()) + Constants.select(null) + Constants.call());
     System.out.println(ProtectedYield.choose(2));

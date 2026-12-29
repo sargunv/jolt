@@ -38,7 +38,6 @@ priv struct Local {
 }
 
 priv struct Env {
-    priv group: u32 = 0
     priv lambda: bool = false
     priv uses_this: bool = false
     priv free: Map<Name, Local> = Map.new()
@@ -77,6 +76,9 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     let write = usage == .Store
     let expr = expression(trees, id)
     match expr.kind {
+        .MethodReference(receiver, name) => {
+            expr = attr_reference(mut symbols, mut path, mut trees, mut log, mut env, receiver, name, expr.pos, expected)?
+        }
         .Lambda(index) => {
             expr = attr_lambda(mut symbols, mut path, mut trees, mut log, mut env, index, expr.pos, expected)?
         }
@@ -109,7 +111,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             attr_init(mut symbols, mut path, mut trees, mut log, mut env, index, INT)?
             if ty == ERROR { return ERROR }
             if ty.rank == 0 {
-                let text = type_text(symbols.names, ty)
+                let text = type_text(symbols, ty)
                 log.error(expr.pos, "array.req.but.found", "array required, but $text found", move text)
                 return ERROR
             }
@@ -132,8 +134,8 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 convert(mut trees, operand, to)
                 expr = expression(trees, operand)
             } else {
-                let a = type_text(symbols.names, source)
-                let b = type_text(symbols.names, to)
+                let a = type_text(symbols, source)
+                let b = type_text(symbols, to)
                 log.error(expr.pos, "prob.found.req", "incompatible types: $a cannot be converted to $b",
                     "(compiler.misc.inconvertible.types: $a, $b)")
             }
@@ -307,7 +309,8 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                     log.error(expr.pos, "report.access", "$what has $access access in $where", "$what, $access, $where")
                 }
                 if field.flags & STATIC == 0 && expression(trees, receiver).kind is .Type(_) {
-                    log.error(expr.pos, "non-static.cant.be.ref", "non-static field referenced from a static context")
+                    let text = symbols.names.text(name)
+                    log.error(expr.pos, "non-static.cant.be.ref", "non-static field $text referenced from a static context", "kindname.variable, $text")
                 }
                 expr.kind = field_access(mut symbols, mut path, mut trees, mut log, id, owner, field, .Some(receiver), write)?
                 expr.ty = field.ty
@@ -362,7 +365,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             }
             let name = symbols.names.intern("<init>")
             let params = attr_arguments(mut symbols, mut path, mut trees, mut log, mut env, args)?
-            if find_method(mut symbols, mut path, mut trees, mut log, env.owner, owner, name, args, expr.pos, params)? is .Some(method) {
+            if find_method(mut symbols, mut path, mut trees, mut log, mut env, owner, name, args, expr.pos, params)? is .Some(method) {
                 record_throws(mut env, symbols, method.id, expr.pos)
                 let actual = args
                 let descriptor = method.descriptor
@@ -400,7 +403,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 static_only = expression(trees, receiver).kind is .Type(_)
             }
             let params = attr_arguments(mut symbols, mut path, mut trees, mut log, mut env, args)?
-            if find_method(mut symbols, mut path, mut trees, mut log, env.owner, owner, name, args, expr.pos, params, target.is_none())? is .Some(method) {
+            if find_method(mut symbols, mut path, mut trees, mut log, mut env, owner, name, args, expr.pos, params, target.is_none())? is .Some(method) {
                 let receiver = target
                 if target.is_none() && method.flags & STATIC == 0 { env.uses_this = true }
                 if target.is_none() && method.owner != env.owner && method.flags & STATIC == 0 {
@@ -408,12 +411,12 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 }
                 if receiver.is_none() && env.early && method.flags & STATIC == 0 {
                     let signature = "${symbols.names.text(name)}("
-                    if !params.is_empty() { signature.push(type_list(symbols.names, params)) }
+                    if !params.is_empty() { signature.push(type_list(symbols, params)) }
                     signature.push(")")
                     early_reference(mut log, expr.pos, signature)
                 }
                 if static_only && method.flags & STATIC == 0 {
-                    let signature = method_text(symbols.names, method_at(symbols.classes.values_view(), method.id))
+                    let signature = method_text(symbols, method_at(symbols.classes.values_view(), method.id))
                     log.error(expr.pos, "non-static.cant.be.ref", "non-static method $signature referenced from a static context", "kindname.method, $signature")
                 }
                 record_throws(mut env, symbols, method.id, Position { file: expr.pos.file, offset: open })
@@ -478,7 +481,6 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             owner: decl.binary
             package: decl.package
             method: i
-            group: method.pos.offset
             result: signature.result
             is_static
             early: symbols.names.text(method.name) == "<init>"
@@ -680,7 +682,7 @@ priv fn duplicate_variable(mut log: Diagnostics, symbols: Symbols, env: Env, var
     let .Some(class) = symbols.classes.get_view(env.owner) else { return }
     let method = class.methods[env.method]
     let name = symbols.names.text(variable.name)
-    let signature = method_text(symbols.names, method)
+    let signature = method_text(symbols, method)
     log.error(variable.pos, "already.defined", "variable $name is already defined in method $signature",
         "kindname.variable, $name, kindname.method, $signature")
 }
@@ -691,7 +693,8 @@ priv fn attr_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
     let params: Vec<Type> = []
     for i in args.start..args.end {
         let arg = trees.arguments[i.to_u64()]
-        params.push(attr_expr(mut symbols, mut path, mut trees, mut log, mut env, arg)?)
+        if deferred(expression(trees, arg).kind) { params.push(ERROR) }
+        else { params.push(attr_expr(mut symbols, mut path, mut trees, mut log, mut env, arg)?) }
     }
     params
 }

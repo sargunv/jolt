@@ -1,0 +1,132 @@
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 2010, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Resolve.java, comp/LambdaToMethod.java
+
+namespace jolt_compiler
+
+// A type-qualified reference may be a static call or an unbound
+// instance call. Only the latter consumes the first function parameter
+// as a receiver. A bound receiver is evaluated at the capture site.
+priv fn reference_method(mut symbols: Symbols, mut path: classpath.ClassPath, caller: Name, site: Type, name: Name, sam: MethodId, bound: bool)
+    -> Option<MethodId> needs { std.sys.Fs } fails { classpath.Error } {
+    let .Class(owner) = site.base else { return .None }
+    let constructor = symbols.names.text(name) == "<init>"
+    let params = method_at(symbols.classes.values_view(), sam).params.clone()
+    let candidates = methods_named(mut symbols, mut path, owner, name)?
+    let best: Option<MethodId> = .None
+    for id in candidates {
+        let method = method_at(symbols.classes.values_view(), id)
+        let shared = method.flags & STATIC != 0
+        if bound && shared { continue }
+        let unbound = !bound && !shared && !constructor
+        if unbound && (params.is_empty() || !convertible(mut symbols, mut path, params[0], site)?) { continue }
+        let start = if unbound { 1u64 } else { 0u64 }
+        if !(applicable(mut symbols, mut path, caller, id, params[start..params.len()])? is .Applicable) { continue }
+        if best is .Some(previous) {
+            if method_at(symbols.classes.values_view(), previous).params.len() != params.len() - start { return .None }
+            if more_specific(mut symbols, mut path, previous, id)? { continue }
+            if !more_specific(mut symbols, mut path, id, previous)? { return .None }
+        }
+        best = .Some(id)
+    }
+    best
+}
+
+priv fn attr_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env,
+    receiver: ExprId, name: Name, pos: Position, target: Type) -> Expr needs { std.sys.Fs } fails { classpath.Error } {
+    let error = Expr { pos, kind: .Error }
+    let .Some(sam) = function_method(mut symbols, mut path, target)? else {
+        log.error(pos, "unexpected.mref", "method reference requires a functional interface")
+        return error
+    }
+    let is_this = expression(trees, receiver).kind is .This
+    let site = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, receiver, .Receiver)?
+    let bound = !(expression(trees, receiver).kind is .Type(_))
+    let .Some(chosen) = reference_method(mut symbols, mut path, env.owner, site, name, sam, bound)? else {
+        log.error(pos, "invalid.mref", "invalid method reference")
+        return error
+    }
+    let constructor = symbols.names.text(name) == "<init>"
+    let result = if constructor { site } else { method_at(symbols.classes.values_view(), chosen).result }
+    let required = method_at(symbols.classes.values_view(), sam).result
+    if required != VOID && !convertible(mut symbols, mut path, result, required)? {
+        log.error(pos, "prob.found.req", "incompatible return type in method reference")
+        return error
+    }
+    for i in 0..method_at(symbols.classes.values_view(), chosen).exceptions.len() {
+        let exception = method_at(symbols.classes.values_view(), chosen).exceptions[i]
+        let ty = Type { base: .Class(exception) }
+        if unchecked(mut symbols, mut path, ty)? || declared_by_all(mut symbols, mut path, ty, [sam])? { continue }
+        let list = ""
+        for raised in method_at(symbols.classes.values_view(), chosen).exceptions {
+            if !list.is_empty() { list.push(",") }
+            list.push(class_text(symbols, raised))
+        }
+        log.error(pos, "incompatible.thrown.types.in.mref", "incompatible thrown types in method reference: $list", move list)
+        return error
+    }
+    let start = trees.arguments.len().to_u32()
+    let captured: Vec<Type> = []
+    if bound {
+        let arg = if is_this { receiver } else { add_expr(mut trees, Expr { pos, kind: .RequireNonNull(receiver), ty: site }) }
+        trees.arguments.push(arg)
+        captured.push(site)
+    }
+    let args = Arguments { start, end: trees.arguments.len().to_u32() }
+    let descriptor = method_descriptor(mut symbols.names, captured, target)
+    let owner = symbols.classes.values_view()[chosen.class]
+    let method = owner.methods[chosen.index]
+    let interface = owner.flags & INTERFACE != 0
+    let kind: u8 = if constructor { 8 } else if method.flags & STATIC != 0 { 6 } else if interface { 9 } else { 5 }
+    let implementation = Constant.Handle(owner.name, name, method.descriptor, kind, interface)
+    let function = method_at(symbols.classes.values_view(), sam)
+    let ordinal = trees.closures.len().to_u32()
+    trees.closures.push(Closure { name: function.name, descriptor, sam: function.descriptor, implementation })
+    Expr { pos, ty: target, kind: .Closure(ordinal, args) }
+}

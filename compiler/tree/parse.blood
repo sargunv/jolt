@@ -318,11 +318,24 @@ priv fn Parser.expr(p: Parser, mut ctx: Context, item: jolt.Element, negated: bo
     let t = p.tree
     let pos = p.position(item)
     let kind: ExprKind = match t.kind(item) {
+        .MethodReferenceExpression => {
+            let qualifier = t.child(item, .Receiver)
+            let receiver = if t.kind(qualifier) == .ClassType {
+                let ty = p.ty(mut ctx, qualifier)
+                let .Class(binary) = ty.base else { return add_expr(mut ctx.trees, Expr { pos, kind: .Error }) }
+                add_expr(mut ctx.trees, Expr { pos, kind: .Ident(binary) })
+            } else { p.expr(mut ctx, qualifier) }
+            let token = t.child(item, .Target)
+            let name = if t.kind(token) == .NewKw { ctx.symbols.names.intern("<init>") }
+                else { p.identifier(token, mut ctx.symbols.names) }
+            .MethodReference(receiver, name)
+        }
         .LambdaExpression => {
             let body = t.child(item, .Body)
             let value: LambdaBody = if t.kind(body) == .Block { .Block(p.block(mut ctx, body)) }
                 else { .Expression(p.expr(mut ctx, body), p.position(body)) }
-            let lambda = Lambda { body: value }
+            let end = if t.last(item) is .Some(token) { t.token(token).span.end.to_u32() } else { pos.offset }
+            let lambda = Lambda { body: value, end }
             let (start, end) = t.bounds(t.child(item, .Parameters))
             for i in start..end {
                 let param = t.slots[i].child
@@ -438,7 +451,8 @@ priv fn Parser.expr(p: Parser, mut ctx: Context, item: jolt.Element, negated: bo
             let qualifier = t.child(item, .Qualifier)
             let outer: Option<ExprId> = if qualifier == .Empty { .None } else { .Some(p.expr(mut ctx, qualifier)) }
             let ty = p.ty(mut ctx, t.child(item, .Type))
-            .Constructor(.New(ty, outer), p.args(mut ctx, item))
+            let create = ExprKind.Constructor(.New(ty, outer), p.args(mut ctx, item))
+            return add_expr(mut ctx.trees, Expr { pos: p.position(t.child(item, .NewKeyword)), kind: create })
         }
         .MethodInvocationExpression => {
             let form = t.child(item, .Form)

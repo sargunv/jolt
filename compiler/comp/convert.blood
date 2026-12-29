@@ -155,8 +155,8 @@ priv fn assign(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbols, mut
     } else if convertible(mut symbols, mut path, expr.ty, to)? || fits(expr, to) {
         convert(mut trees, id, to, true)
     } else {
-        let source = type_text(symbols.names, expr.ty)
-        let target = type_text(symbols.names, to)
+        let source = type_text(symbols, expr.ty)
+        let target = type_text(symbols, to)
         let key = if numeric(expr.ty) && numeric(to) { "possible.loss.of.precision" } else { "inconvertible.types" }
         log.error(expr.pos, "prob.found.req", "incompatible types: $source cannot be converted to $target",
             "(compiler.misc.$key: $source, $target)")

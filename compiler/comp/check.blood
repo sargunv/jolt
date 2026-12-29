@@ -99,11 +99,11 @@ priv fn warn_strictfp(mut log: Diagnostics, pos: Position, flags: u16) {
     })
 }
 
-priv fn method_text(names: Names, method: MethodSymbol) -> str {
-    let signature = "${names.text(method.name)}("
+priv fn method_text(symbols: Symbols, method: MethodSymbol) -> str {
+    let signature = "${symbols.names.text(method.name)}("
     for i in 0..method.params.len() {
         if i != 0 { signature.push(",") }
-        signature.push(type_text(names, method.params[i]))
+        signature.push(type_text(symbols, method.params[i]))
     }
     signature.push(")")
     signature
@@ -119,7 +119,7 @@ priv fn check_bodies(mut log: Diagnostics, symbols: Symbols, decl: ClassDecl) {
         warn_strictfp(mut log, method.pos, method.flags)
         if flags & ABSTRACT != 0 && decl.flags & ABSTRACT == 0 {
             let owner = symbols.names.text(decl.binary).to_owned().replace("/", ".")
-            let signature = method_text(symbols.names, class.methods[i])
+            let signature = method_text(symbols, class.methods[i])
             log.error(decl.pos, "does.not.override.abstract", "$owner is not abstract and does not override abstract method $signature in $owner",
                 "$owner, $signature, $owner")
         }

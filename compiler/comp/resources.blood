@@ -55,14 +55,14 @@ priv fn attr_resources(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         }
         if ty == ERROR { continue }
         if !subclass_of(mut symbols, mut path, ty, "java/lang/AutoCloseable")? {
-            let text = type_text(symbols.names, ty)
+            let text = type_text(symbols, ty)
             log.error(v.pos, "prob.found.req", "$text cannot be used as a resource",
                 "(compiler.misc.try.not.applicable.to.type: (compiler.misc.inconvertible.types: $text, java.lang.AutoCloseable))")
             continue
         }
         let .Class(owner) = ty.base else { continue }
         let empty = Arguments { start: 0, end: 0 }
-        let .Some(method) = find_method(mut symbols, mut path, mut trees, mut log, env.owner, owner, close, empty, v.pos, [])? else { continue }
+        let .Some(method) = find_method(mut symbols, mut path, mut trees, mut log, mut env, owner, close, empty, v.pos, [])? else { continue }
         if env.slot > std.u16.MAX - 3 { log.error(v.pos, "limit.locals", "too many local variables"); break }
         let slot = env.slot
         env.slot += 1

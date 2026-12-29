@@ -152,6 +152,7 @@ priv enum ArrayKind { Dimensions, Elements }
 
 @derive(Copy)
 priv enum ExprKind {
+    MethodReference(ExprId, Name)
     Lambda(u32)
     Closure(u32, Arguments)
     Switch(u32)
@@ -237,6 +238,7 @@ priv enum Reference {
 }
 
 priv struct Lambda {
+    priv end: u32
     priv params: Vec<Parameter> = []
     priv body: LambdaBody
 }

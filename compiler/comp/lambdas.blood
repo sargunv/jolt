@@ -109,7 +109,6 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         package: enclosing.package
         is_static: enclosing.is_static
         method: enclosing.method
-        group: enclosing.group
         initializing: enclosing.initializing
         early: enclosing.early
         lambda: true
@@ -191,11 +190,10 @@ priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         name
         result
     }
-    let group = if enclosing.initializing is .Some(offset) { offset }
-        else { enclosing.group }
+    let end = trees.lambdas[index.to_u64()].end
 
     let classes = symbols.classes.values_view_mut()
-    classes[class_index].lambdas.push(LambdaMethod { closure: ordinal, group, declaration: move declaration, symbol: move symbol })
+    classes[class_index].lambdas.push(LambdaMethod { closure: ordinal, end, declaration: move declaration, symbol: move symbol })
     Expr { pos, ty: target, kind: .Closure(ordinal, args) }
 }
 
@@ -222,7 +220,7 @@ priv fn lower_lambdas(mut symbols: Symbols, mut trees: Trees, mut decl: ClassDec
             trees.closures[j].implementation = .Handle(owner, name, desc, kind, interface)
         }
     }
-    pending.sort_by_key { method => (method.group, method.closure) }
+    pending.sort_by_key { method => (method.end, method.closure) }
     while (try pending.pop()).ok() is .Some(method) {
         decl.methods.push(move method.declaration)
         classes[index].methods.push(move method.symbol)

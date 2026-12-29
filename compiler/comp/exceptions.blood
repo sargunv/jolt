@@ -64,7 +64,7 @@ priv fn check_thrown(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
     methods: [MethodId], thrown: [Thrown], implicit: bool = false) needs { std.sys.Fs } fails { classpath.Error } {
     for site in thrown {
         if unchecked(mut symbols, mut path, site.ty)? || declared_by_all(mut symbols, mut path, site.ty, methods)? { continue }
-        let text = type_text(symbols.names, site.ty)
+        let text = type_text(symbols, site.ty)
         if site.resource is .Some(resource) {
             let name = symbols.names.text(resource)
             log.error(site.pos, "unreported.exception.implicit.close", "unreported exception $text from closing $name", "$text, $name")
@@ -102,7 +102,7 @@ priv fn check_catch(mut symbols: Symbols, mut path: classpath.ClassPath, mut log
     caught: Thrown, previous: [Type], raised: [Thrown], mut precise: Vec<Type>) needs { std.sys.Fs } fails { classpath.Error } {
     let ty = caught.ty
     if covered(mut symbols, mut path, ty, previous)? {
-        let name = type_text(symbols.names, ty)
+        let name = type_text(symbols, ty)
         log.error(clause, "except.already.caught", "exception $name has already been caught", move name)
         return
     }
@@ -124,7 +124,7 @@ priv fn check_catch(mut symbols: Symbols, mut path: classpath.ClassPath, mut log
     let error = Type { base: .Class(symbols.names.intern("java/lang/Error")) }
     if convertible(mut symbols, mut path, runtime, ty)? || convertible(mut symbols, mut path, error, ty)? { return }
     if matches.is_empty() {
-        let name = type_text(symbols.names, ty)
+        let name = type_text(symbols, ty)
         log.error(caught.pos, "except.never.thrown.in.try", "exception $name is never thrown in the try body", move name)
     } else {
         let key = if matches.len() == 1 { "compiler.warn.unreachable.catch" } else { "compiler.warn.unreachable.catch.1" }
@@ -132,7 +132,7 @@ priv fn check_catch(mut symbols: Symbols, mut path: classpath.ClassPath, mut log
             severity: .Warning
             position: .Some(clause)
             key
-            arguments: type_list(symbols.names, matches)
+            arguments: type_list(symbols, matches)
             message: "unreachable catch clause"
         })
     }
@@ -181,8 +181,8 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
             for previous in alternatives {
                 let below = convertible(mut symbols, mut path, ty, previous)?
                 if below || convertible(mut symbols, mut path, previous, ty)? {
-                    let a = type_text(symbols.names, if below { ty } else { previous })
-                    let b = type_text(symbols.names, if below { previous } else { ty })
+                    let a = type_text(symbols, if below { ty } else { previous })
+                    let b = type_text(symbols, if below { previous } else { ty })
                     log.error(item.pos, "multicatch.types.must.be.disjoint", "multi-catch alternatives must be disjoint", "$a, $b")
                 }
             }
