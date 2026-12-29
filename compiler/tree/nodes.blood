@@ -228,6 +228,7 @@ priv struct Case {
 }
 
 priv struct Switch {
+    priv yields: Vec<ExprId> = []
     priv spill: bool = false
     priv end: Position
     priv selector: ExprId

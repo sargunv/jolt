@@ -525,6 +525,9 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             let call = call_site(mut symbols, mut path, mut log, mut trees, env, id, expr.pos, site, expected)?
             if find_method(mut symbols, mut path, mut trees, mut log, mut env, owner, name, args, expr.pos, params, call, target.is_none(), .Some(open))? is .Some(method) {
                 let receiver = target
+                if target is .Some(value) && method.owner != owner && method.flags & STATIC == 0 {
+                    convert_reference(mut symbols, mut path, mut trees, value, Type { base: .Class(method.owner) })?
+                }
                 if target.is_none() && method.flags & STATIC == 0 { env.uses_this = true }
                 if target.is_none() && method.owner != env.owner && method.flags & STATIC == 0 {
                     receiver = .Some(enclosing_instance(mut symbols, mut trees, mut log, mut env, method.owner, expr.pos))
@@ -541,7 +544,11 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 }
                 record_throws(mut env, symbols, method.id, Position { file: expr.pos.file, offset: open })
                 expr.pos.offset = open
-                expr.kind = .Invoke(receiver, Member { owner: method.owner, name, descriptor: method.descriptor, flags: method.flags, interface: method.interface }, method.args)
+                let declaring = symbols.classes.values_view()[method.id.class]
+                let dispatch = if receiver is .Some(value) && expression(trees, value).kind is .Super && declaring.flags & INTERFACE == 0 {
+                    declaring.name
+                } else { method.owner }
+                expr.kind = .Invoke(receiver, Member { owner: dispatch, name, descriptor: method.descriptor, flags: method.flags, interface: method.interface }, method.args)
                 expr.ty = method_at(symbols.classes.values_view(), method.id).result
                 if usage != .Discard { expr = specialized_read(mut trees, expr, method.result) }
             }

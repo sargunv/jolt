@@ -42,19 +42,6 @@ priv fn loop_call(mut trees: Trees, mut names: Names, pos: Position, receiver: E
     add_expr(mut trees, Expr { pos, kind: .Invoke(.Some(receiver), method, args), ty })
 }
 
-priv fn iterable_view(mut symbols: Symbols, mut path: classpath.ClassPath, source: Type, iterable: Name) -> Type
-    needs { std.sys.Fs } fails { classpath.Error } {
-    if type_variable(symbols.types, source) is .Some(index) {
-        for i in 0..symbols.types.variables[index.to_u64()].bounds.len() {
-            let bound = symbols.types.variables[index.to_u64()].bounds[i]
-            let site = as_super(mut symbols, mut path, bound, iterable)?
-            if site != ERROR { return site }
-        }
-        return ERROR
-    }
-    as_super(mut symbols, mut path, source, iterable)?
-}
-
 priv fn attr_foreach(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, mut env: Env, loop_tree: ForEach) -> Block
     needs { std.sys.Fs } fails { classpath.Error } {
     let iterable = loop_tree.iterable
@@ -93,7 +80,7 @@ priv fn attr_foreach(mut symbols: Symbols, mut path: classpath.ClassPath, mut tr
         (condition, value)
     } else {
         let owner = symbols.names.intern("java/lang/Iterable")
-        let site = iterable_view(mut symbols, mut path, source, owner)?
+        let site = as_super(mut symbols, mut path, source, owner)?
         if site == ERROR {
             if source != ERROR {
                 let text = type_text(symbols, source)

@@ -241,6 +241,21 @@ priv fn find_method(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         }
     }
     let ids = methods_named(mut symbols, mut path, owner, name)?
+    if !unqualified && type_variable(symbols.types, call.receiver) is .Some(index) {
+        let n = symbols.types.variables[index.to_u64()].bounds.len()
+        for i in 1..n {
+            let bound = symbols.types.variables[index.to_u64()].bounds[i]
+            let .Class(base) = bound.base else { continue }
+            for id in methods_named(mut symbols, mut path, base, name)? {
+                let signature = method_at(symbols.classes.values_view(), id).parameter_key
+                if !ids.any({ prior => method_at(symbols.classes.values_view(), prior).parameter_key == signature }) {
+                    let selected = id
+                    selected.site = symbols.classes.keys_view()[id.class]
+                    ids.push(selected)
+                }
+            }
+        }
+    }
     let scope = owner
     while unqualified && ids.is_empty() && symbols.nests.inner.lookup(scope) is .Some(inner) {
         scope = inner.owner

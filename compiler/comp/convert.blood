@@ -150,6 +150,36 @@ priv fn convert(mut trees: Trees, id: ExprId, to: Type, target_context: bool = f
     trees.expressions[id.index.to_u64()] = Expr { pos: expr.pos, ty: to, kind }
 }
 
+// The verifier knows only the erasure of the first bound. A use at
+// another bound requires a checkcast on each path producing the value.
+priv fn convert_reference(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, id: ExprId, to: Type)
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let expr = expression(trees, id)
+    if reference(to) && expr.ty.base != to.base && type_variable(symbols.types, expr.ty).is_some() &&
+        !convertible(mut symbols, mut path, Type { base: expr.ty.base, rank: expr.ty.rank }, Type { base: to.base, rank: to.rank })? {
+        let value = expr
+        value.ty = to
+        match expr.kind {
+            .Conditional(cond, yes, no, parens, _) => {
+                convert_reference(mut symbols, mut path, mut trees, yes, to)?
+                convert_reference(mut symbols, mut path, mut trees, no, to)?
+                value.kind = .Conditional(cond, yes, no, parens, to)
+            }
+            .Switch(index) => {
+                let i = index.to_u64()
+                for j in 0..trees.switches[i].yields.len() {
+                    let result = trees.switches[i].yields[j]
+                    convert_reference(mut symbols, mut path, mut trees, result, to)?
+                }
+                trees.switches[i].result = to
+            }
+            .ErasedRead(_) => {}
+            _ => value.kind = .ErasedRead(add_expr(mut trees, expr))
+        }
+        trees.expressions[id.index.to_u64()] = value
+    } else { convert(mut trees, id, to, true) }
+}
+
 priv fn assign(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbols, mut path: classpath.ClassPath, id: ExprId, to: Type)
     needs { std.sys.Fs } fails { classpath.Error } {
     if assignment(mut trees, mut log, mut symbols, mut path, id, to)? is .Some(problem) {
@@ -184,7 +214,7 @@ priv fn assignment(mut trees: Trees, mut log: Diagnostics, mut symbols: Symbols,
     if expr.kind is .Type(_) {
         log.error(expr.pos, "cant.resolve.location", "expected a value")
     } else if convertible(mut symbols, mut path, expr.ty, to)? || fits(expr, to) {
-        convert(mut trees, id, to, true)
+        convert_reference(mut symbols, mut path, mut trees, id, to)?
     } else if boxing_conversion(mut symbols, mut path, expr.ty, to)? {
         adapt(mut trees, mut symbols.names, id, to)
     } else if reference(to) && fits(expr, unboxed(symbols.names, to)) {
@@ -261,7 +291,7 @@ priv fn conversion_step(mut symbols: Symbols, mut path: classpath.ClassPath, sou
     }
     let .Class(start) = source.base else { return false }
     if symbols.names.text(to) == "java/lang/Object" { return true }
-    if target.form != 0 && generic(symbols.types, target) is .Applied(_) {
+    if type_variable(symbols.types, source).is_some() || target.form != 0 && generic(symbols.types, target) is .Applied(_) {
         let site = as_super(mut symbols, mut path, source, to)?
         return site != ERROR && compatible_arguments(symbols.types, site, target, mut pending)
     }

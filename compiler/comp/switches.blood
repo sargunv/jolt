@@ -96,6 +96,7 @@ priv fn attr_switch(mut symbols: Symbols, mut path: classpath.ClassPath, mut tre
         }
         for j in base..env.yields.len() {
             let id = env.yields[j]
+            if type_variable(symbols.types, result).is_some() { trees.switches[i].yields.push(id) }
             assign_result(mut trees, mut log, mut symbols, mut path, mut env, id, result, .Switch)?
         }
         trees.switches[i].result = result

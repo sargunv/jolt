@@ -16,3 +16,15 @@ class Resources implements AutoCloseable {
     }
   }
 }
+
+class Bounded {
+  static <T extends CharSequence & java.io.Closeable> int length(T text) throws IOException {
+    try (text) {
+      return text.length();
+    }
+  }
+
+  static <T extends Object & AutoCloseable> AutoCloseable choose(boolean first, T a, T b) {
+    return first ? a : b;
+  }
+}

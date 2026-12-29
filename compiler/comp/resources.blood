@@ -75,7 +75,18 @@ priv fn attr_resources(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         }
         let decl = var
         decl.variable.ty = ty
-        let member = Member { name: close, owner, descriptor: method.descriptor, flags: method.flags, interface: method.interface }
+        // A resource access uses a hidden AutoCloseable local when the
+        // first bound is not closeable. An explicit declaration retains
+        // its declared type, so its close calls perform the cast instead.
+        let dispatch = owner
+        if method.owner != owner {
+            dispatch = symbols.names.intern("java/lang/AutoCloseable")
+            if !named {
+                decl.variable.ty = Type { base: .Class(dispatch) }
+                convert_reference(mut symbols, mut path, mut trees, init, decl.variable.ty)?
+            }
+        }
+        let member = Member { name: close, owner: dispatch, descriptor: method.descriptor, flags: method.flags, interface: method.interface }
         resources.push(Resource { declaration: decl, slot, close: member, nonnull })
     }
     env.thrown.append_move(move exceptions)
@@ -126,7 +137,10 @@ priv fn lower_resources(mut names: Names, mut trees: Trees, resources: [Resource
             .Some(add_expr(mut trees, Expr { pos, kind: .Binary(.BangEq, local, nil), ty: BOOLEAN }))
         }
         let empty = Arguments { start: 0, end: 0 }
-        let call = add_expr(mut trees, Expr { pos: end, ty: VOID, kind: .Invoke(.Some(local), resource.close, empty) })
+        let receiver = if ty.base == .Class(resource.close.owner) { local } else {
+            add_expr(mut trees, Expr { pos, ty: Type { base: .Class(resource.close.owner) }, kind: .ErasedRead(local) })
+        }
+        let call = add_expr(mut trees, Expr { pos: end, ty: VOID, kind: .Invoke(.Some(receiver), resource.close, empty) })
         let normal = guarded_close(mut trees, end, condition, Statement { pos: end, kind: .Exec(call) })
 
         let primary = add_expr(mut trees, Expr { pos, ty: exception, kind: .Local(slot + 1) })
@@ -137,7 +151,7 @@ priv fn lower_resources(mut names: Names, mut trees: Trees, resources: [Resource
         let add = add_expr(mut trees, Expr { pos, ty: VOID, kind: .Invoke(.Some(primary), suppress, args) })
         let handler = finish_block(mut trees, [Statement { pos, kind: .Exec(add) }], pos, pos)
         let failure = synthetic_catch(pos, names.intern("<suppressed>"), exception, slot + 2, handler)
-        let close = add_expr(mut trees, Expr { pos, ty: VOID, kind: .Invoke(.Some(local), resource.close, empty) })
+        let close = add_expr(mut trees, Expr { pos, ty: VOID, kind: .Invoke(.Some(receiver), resource.close, empty) })
         let attempt = finish_block(mut trees, [Statement { pos, kind: .Exec(close) }], pos, pos)
         let action = try_statement(mut trees, pos, TryTree { body: attempt, cleanup: .None, catches: [move failure] })
         let exceptional = guarded_close(mut trees, pos, condition, action)

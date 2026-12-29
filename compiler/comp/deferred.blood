@@ -247,7 +247,9 @@ priv fn check_arguments(mut symbols: Symbols, mut path: classpath.ClassPath, mut
         let arg = trees.arguments[args.start.to_u64() + i]
         let formal = parameter_type(candidate.ty, i, expanded)
         if actual[i] != ERROR {
-            if !recovery { adapt(mut trees, mut symbols.names, arg, formal) }
+            if recovery { continue }
+            if reference(actual[i]) && reference(formal) { convert_reference(mut symbols, mut path, mut trees, arg, formal)? }
+            else { adapt(mut trees, mut symbols.names, arg, formal) }
             continue
         }
         let expr = expression(trees, arg)

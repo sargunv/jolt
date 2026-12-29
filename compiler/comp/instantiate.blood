@@ -140,15 +140,19 @@ priv fn member_bindings(mut symbols: Symbols, mut path: classpath.ClassPath, sit
 priv fn as_super(mut symbols: Symbols, mut path: classpath.ClassPath, site: Type, owner: Name) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     let receiver = upper_bound(symbols.types, site)
-    for _ in 0..symbols.types.variables.len() {
-        let .Some(index) = type_variable(symbols.types, receiver) else { break }
-        let .Some(bound) = symbols.types.variables[index.to_u64()].bounds.get_view(0) else { break }
-        receiver = bound.to_owned()
-    }
-    if receiver.base == .Class(owner) { return receiver }
+    if receiver.base == .Class(owner) && type_variable(symbols.types, receiver).is_none() { return receiver }
     let seen: Set<Name> = Set.new()
+    let variables: Set<u32> = Set.new()
     let pending: Vec<Type> = [receiver]
     while (try pending.pop()).ok() is .Some(ty) {
+        if type_variable(symbols.types, ty) is .Some(index) {
+            if !variables.insert(index) { continue }
+            let bounds = symbols.types.variables[index.to_u64()].bounds
+            if !bounds.is_empty() {
+                for i in 0..bounds.len() { pending.push(bounds[bounds.len() - 1 - i]) }
+                continue
+            }
+        }
         let .Class(name) = ty.base else { continue }
         if !seen.insert(name) || !complete(mut symbols, mut path, name)? { continue }
         let .Some(entry) = symbols.classes.get_view(name) else { continue }
