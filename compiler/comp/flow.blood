@@ -81,6 +81,11 @@ priv fn Flow.write(mut f: Flow, mut log: Diagnostics, pos: Position, i: u64) {
             log.error(pos, "var.might.be.assigned.in.loop", "variable $name might be assigned in loop", name.to_owned())
         }
     }
+    if !v.is_final && !v.reported && (f.state[i] != .Unassigned || i < f.loop_base) &&
+        f.trees.captured.get_view(v.pos) is .Some(uses) {
+        for (at, lambda) in uses { capture_error(mut log, f.names, at, v.name, lambda) }
+        f.variables[i].reported = true
+    }
     f.state[i] = .Assigned
 }
 
@@ -128,7 +133,7 @@ priv fn Flow.expr(mut f: Flow, mut log: Diagnostics, id: ExprId) {
             f.expr(mut log, no)
             f.join(left)
         }
-        .Array(_, args, _) => {
+        .Array(_, args, _) | .Closure(_, args) => {
             for i in args.start..args.end {
                 let arg = f.trees.arguments[i.to_u64()]
                 f.expr(mut log, arg)
@@ -317,7 +322,7 @@ priv fn flow(mut log: Diagnostics, symbols: Symbols, trees: Trees, decl: ClassDe
                 f.fields.insert(v.name, index)
             }
         }
-        let slot: u16 = if method.flags & STATIC != 0 { 0 } else if ctor && enclosing_type(symbols.nests, decl.binary).is_some() { 2 } else { 1 }
+        let slot: u16 = if class.methods[i].lambda_captures.is_some() { 1 } else if method.flags & STATIC != 0 { 0 } else if ctor && enclosing_type(symbols.nests, decl.binary).is_some() { 2 } else { 1 }
         for p in method.params {
             let index = f.track(p, true, true)
             f.locals.insert(slot, index)

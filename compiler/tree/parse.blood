@@ -318,6 +318,30 @@ priv fn Parser.expr(p: Parser, mut ctx: Context, item: jolt.Element, negated: bo
     let t = p.tree
     let pos = p.position(item)
     let kind: ExprKind = match t.kind(item) {
+        .LambdaExpression => {
+            let body = t.child(item, .Body)
+            let value: LambdaBody = if t.kind(body) == .Block { .Block(p.block(mut ctx, body)) }
+                else { .Expression(p.expr(mut ctx, body), p.position(body)) }
+            let lambda = Lambda { body: value }
+            let (start, end) = t.bounds(t.child(item, .Parameters))
+            for i in start..end {
+                let param = t.slots[i].child
+                if t.kind(param) != .LambdaParameter { continue }
+                let id = t.child(param, .Name)
+                let ty = t.child(param, .Type)
+                lambda.params.push(Parameter {
+                    pos: p.position(id)
+                    type_offset: p.position(ty).offset
+                    name: p.identifier(id, mut ctx.symbols.names)
+                    flags: p.modifiers(mut ctx.log, param)
+                    inferred: ty == .Empty
+                    ty: if ty == .Empty { ERROR } else { p.ty(mut ctx, ty) }
+                })
+            }
+            let index = ctx.trees.lambdas.len().to_u32()
+            ctx.trees.lambdas.push(move lambda)
+            .Lambda(index)
+        }
         .SwitchExpression => .Switch(p.switch_tree(mut ctx, item, true))
         .LiteralExpression => {
             let token = t.child(item, .Literal)

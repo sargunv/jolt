@@ -55,7 +55,8 @@ priv fn outer_field(mut symbols: Symbols, mut path: classpath.ClassPath, mut log
     .None
 }
 
-priv fn enclosing_instance(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, env: Env, target: Name, pos: Position) -> ExprId {
+priv fn enclosing_instance(mut symbols: Symbols, mut trees: Trees, mut log: Diagnostics, mut env: Env, target: Name, pos: Position) -> ExprId {
+    env.uses_this = true
     let scope = env.owner
     if env.early && scope == target { early_reference(mut log, pos, "this") }
     let receiver = add_expr(mut trees, Expr { pos, kind: .Local(0), ty: Type { base: .Class(scope) } })

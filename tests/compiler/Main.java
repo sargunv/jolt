@@ -14,6 +14,8 @@ public class Main {
     System.out.println(Resources.count());
     System.out.println(Next.read());
     System.out.println(Locals.f(36) + Locals.g(1L));
+    System.out.println(Closures.f(3) + Closures.test(4).getAsInt());
+    new Closures().read().run();
     System.out.println(Constants.read(new Values()) + Constants.select(null) + Constants.call());
     System.out.println(ProtectedYield.choose(2));
     System.out.println(Cleanup.divide(args, 0) + Cleanup.divide(args, 7) + Cleanup.count(8L));

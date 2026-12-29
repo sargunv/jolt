@@ -295,7 +295,11 @@ priv fn emit_expr(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
                 code.instructions.push_byte(0)
             }
         }
-        .Error | .Cast(_, _) | .Package(_) | .This | .Constructor(_, _) | .Ident(_) | .Select(_, _) | .Call(_, _, _, _) | .Type(_) => fail .Code
+        .Closure(index, args) => {
+            let width = emit_arguments(mut code, mut pool, mut names, trees, args)?
+            emit_closure(mut code, mut pool, mut names, trees.closures[index.to_u64()], expr.ty, width)?
+        }
+        .Lambda(_) | .Error | .Cast(_, _) | .Package(_) | .This | .Constructor(_, _) | .Ident(_) | .Select(_, _) | .Call(_, _, _, _) | .Type(_) => fail .Code
     }
 }
 
@@ -333,7 +337,17 @@ priv fn method_code(mut pool: Pool, mut names: Names, trees: Trees, owner: Name,
         code.locals.push(Type { base })
     }
     if outer is .Some(name) { reserve_local(mut code, Type { base: .Class(name) }, true) }
-    for param in method.params { reserve_local(mut code, param, true) }
+    if method.lambda_captures.is_some() { code.capture_base = code.locals.len().to_u16() }
+    let logical = 1u16
+    for i in 0..method.params.len() {
+        let param = method.params[i]
+        if method.lambda_captures is .Some(n) && i >= n {
+            let slot = code.locals.len().to_u16()
+            map_slot(mut code, logical, slot)
+            logical += slots(param)
+        }
+        reserve_local(mut code, param, true)
+    }
     for capture in captures { reserve_local(mut code, capture.ty, true) }
     code.initial_locals = frame_locals(code)
     if !emit_block(mut code, mut pool, mut names, trees, method.result, body, true)? {

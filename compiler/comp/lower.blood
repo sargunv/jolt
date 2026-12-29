@@ -32,7 +32,7 @@ priv fn lower_initializers(mut symbols: Symbols, mut trees: Trees, mut decl: Cla
     let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { return }
     let instance: Vec<Statement> = []
     let shared: Vec<Statement> = []
-    let last_assignment = decl.pos
+    let last_assignment = Position { file: decl.pos.file, offset: 0 }
     for def in decl.definitions {
         let (is_static, stmt) = match def {
             .Initializer(is_static, block) => (is_static, Statement { pos: opening(block), kind: .Block(block) })

@@ -39,6 +39,7 @@ priv struct FieldSymbol {
 }
 
 priv struct MethodSymbol {
+    priv lambda_captures: Option<u64> = .None
     priv exceptions: Vec<Name> = []
     priv parameter_key: Name
     priv flags: u16
@@ -48,7 +49,15 @@ priv struct MethodSymbol {
     priv result: Type
 }
 
+priv struct LambdaMethod {
+    priv closure: u32
+    priv group: u32
+    priv declaration: MethodDecl
+    priv symbol: MethodSymbol
+}
+
 priv struct ClassSymbol {
+    priv lambdas: Vec<LambdaMethod> = []
     priv constant_owners: Vec<Name> = []
     priv captures: Vec<Capture> = []
     priv flags: u16

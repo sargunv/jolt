@@ -68,7 +68,7 @@ priv fn attr_resources(mut symbols: Symbols, mut path: classpath.ClassPath, mut 
         env.slot += 1
         if named {
             if env.locals.contains(v.name) { duplicate_variable(mut log, symbols, env, v); continue }
-            env.locals.insert(v.name, Local { ty, index: slot, readonly: true })
+            env.locals.insert(v.name, Local { pos: v.pos, ty, index: slot, readonly: true })
         }
         for exception in method_at(symbols.classes.values_view(), method.id).exceptions {
             exceptions.push(Thrown { ty: Type { base: .Class(exception) }, pos: v.pos, resource: if named { .Some(v.name) } else { .None } })

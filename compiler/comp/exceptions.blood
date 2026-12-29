@@ -198,7 +198,7 @@ priv fn attr_try(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees:
         }
         if env.slot == std.u16.MAX { log.error(pos, "limit.locals", "too many local variables"); break }
         trees.tries[i].catches[j].slot = env.slot
-        env.locals.insert(param.name, Local { ty: common, index: env.slot, readonly: param.flags & FINAL != 0 })
+        env.locals.insert(param.name, Local { pos: param.pos, ty: common, index: env.slot, readonly: param.flags & FINAL != 0 })
         env.slot += 1
         let handler = trees.tries[i].catches[j].body
         abrupt = attr_block(mut symbols, mut path, mut trees, mut log, mut env, handler)? && abrupt

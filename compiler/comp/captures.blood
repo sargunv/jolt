@@ -28,12 +28,20 @@ namespace jolt_compiler
 
 // Free variables are recorded in first-use order. A nested class that
 // allocates another local class may itself need to carry its captures.
-priv fn captured_local(mut symbols: Symbols, env: Env, name: Name, pos: Position) -> Option<Expr> {
+priv fn captured_local(mut symbols: Symbols, mut env: Env, name: Name, pos: Position) -> Option<Expr> {
     let scopes = symbols.nests.scopes
     for i in 0..scopes.len() {
         let .Some(local) = scopes[scopes.len() - 1 - i].lookup(name) else { continue }
         let ty = local.ty
         if local.value is .Some(value) { return .Some(Expr { pos, ty, kind: .Literal(value) }) }
+        if env.lambda {
+            if !env.free.contains(name) {
+                env.free.insert(name, Local { pos: local.pos, ty, index: env.free_width })
+                env.free_width += slots(ty)
+            }
+            let .Some(entry) = env.free.lookup(name) else { return .None }
+            return .Some(Expr { pos, ty, kind: .CaptureParam(entry.index) })
+        }
         let .Some(index) = symbols.classes.index_of_opt(env.owner) else { return .None }
         let entry = capture_field(mut symbols, index, env.owner, name, ty)
         let kind: ExprKind = if env.constructor { .CaptureParam(entry.offset) } else { .Field(.None, entry.field) }
@@ -56,7 +64,7 @@ priv fn capture_field(mut symbols: Symbols, index: u64, owner: Name, name: Name,
     entry
 }
 
-priv fn capture_arguments(mut symbols: Symbols, mut trees: Trees, env: Env, owner: Name, pos: Position, args: Arguments) -> Arguments {
+priv fn capture_arguments(mut symbols: Symbols, mut trees: Trees, mut env: Env, owner: Name, pos: Position, args: Arguments) -> Arguments {
     let .Some(index) = symbols.classes.index_of_opt(owner) else { return args }
     let n = symbols.classes.values_view()[index].captures.len()
     if n == 0 { return args }
@@ -66,7 +74,7 @@ priv fn capture_arguments(mut symbols: Symbols, mut trees: Trees, env: Env, owne
         let entry = symbols.classes.values_view()[index].captures[i]
         let arg = if env.locals.lookup(entry.name) is .Some(local) {
             Expr { pos, kind: .Local(local.index), ty: local.ty }
-        } else if captured_local(mut symbols, env, entry.name, pos) is .Some(expr) { expr }
+        } else if captured_local(mut symbols, mut env, entry.name, pos) is .Some(expr) { expr }
         else { continue }
         let id = add_expr(mut trees, arg)
         trees.arguments.push(id)
@@ -83,4 +91,23 @@ priv fn forward_captures(mut trees: Trees, pos: Position, captures: [Capture], a
         trees.arguments.push(arg)
     }
     Arguments { start, end: trees.arguments.len().to_u32() }
+}
+
+// Flow can find an assignment after the capture, or on another branch.
+// Retain the source use, excluding synthesized arguments that relay it.
+priv fn record_capture(mut trees: Trees, nests: Nests, name: Name, pos: Position, lambda: bool) {
+    for i in 0..nests.scopes.len() {
+        let .Some(local) = nests.scopes[nests.scopes.len() - 1 - i].lookup(name) else { continue }
+        if trees.captured.index_of_opt(local.pos) is .Some(index) {
+            let uses = trees.captured.values_view_mut()
+            uses[index].push((pos, lambda))
+        } else { trees.captured.insert(local.pos, [(pos, lambda)]) }
+        return
+    }
+}
+
+priv fn capture_error(mut log: Diagnostics, names: Names, pos: Position, name: Name, lambda: bool) {
+    let text = names.text(name)
+    let kind = if lambda { "lambda" } else { "inner.cls" }
+    log.error(pos, "cant.ref.non.effectively.final.var", "captured variable $text must be final or effectively final", "$text, (compiler.misc.$kind)")
 }

@@ -152,6 +152,8 @@ priv enum ArrayKind { Dimensions, Elements }
 
 @derive(Copy)
 priv enum ExprKind {
+    Lambda(u32)
+    Closure(u32, Arguments)
     Switch(u32)
     Literal(Constant)
     QualifiedConstant(ExprId, bool, Constant)
@@ -233,7 +235,26 @@ priv enum Reference {
     Conditional(ExprId, ExprId, ExprId)
 }
 
+priv struct Lambda {
+    priv params: Vec<Parameter> = []
+    priv body: LambdaBody
+}
+
+@derive(Copy)
+priv enum LambdaBody { Block(Block), Expression(ExprId, Position) }
+
+@derive(Copy)
+priv struct Closure {
+    priv name: Name
+    priv descriptor: Name
+    priv sam: Name
+    priv implementation: Constant
+}
+
 priv struct Trees {
+    priv captured: Map<Position, Vec<(Position, bool)>> = Map.new()
+    priv lambdas: Vec<Lambda> = []
+    priv closures: Vec<Closure> = []
     priv initializer_throws: Map<ExprId, Vec<Thrown>> = Map.new()
     priv constant_refs: Map<ExprId, Reference> = Map.new()
     priv tries: Vec<TryTree> = []

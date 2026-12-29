@@ -1,0 +1,230 @@
+// /*
+//  * Copyright (c) 2010, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/LambdaToMethod.java, comp/Attr.java
+
+namespace jolt_compiler
+
+// JLS 9.8. Override-equivalent inherited declarations describe a single
+// function. An abstract redeclaration of an Object method doesn't count.
+priv fn function_method(mut symbols: Symbols, mut path: classpath.ClassPath, target: Type) -> Option<MethodId>
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let .Class(site) = target.base else { return .None }
+    if target.rank != 0 || !complete(mut symbols, mut path, site)? { return .None }
+    let .Some(class) = symbols.classes.get_view(site) else { return .None }
+    if class.flags & INTERFACE == 0 { return .None }
+    let order = bridge_order(mut symbols, mut path, site)?
+    let classes = symbols.classes.values_view()
+    let seen: Set<(Name, Name)> = Set.new()
+    let found: Option<MethodId> = .None
+    for index in order {
+        let owner = classes[index]
+        if owner.flags & INTERFACE == 0 { continue }
+        for j in 0..owner.methods.len() {
+            let method = owner.methods[j]
+            if method.flags & (STATIC | PRIVATE | BRIDGE) != 0 { continue }
+            if !seen.insert((method.name, method.parameter_key)) || method.flags & ABSTRACT == 0 { continue }
+            let name = symbols.names.text(method.name)
+            let key = symbols.names.text(method.parameter_key)
+            if (name == "equals" && key == "(Ljava/lang/Object;)V") ||
+                ((name == "hashCode" || name == "toString") && key == "()V") { continue }
+            if found.is_some() { return .None }
+            found = .Some(MethodId { site, class: index, index: j })
+        }
+    }
+    found
+}
+
+priv fn attr_lambda(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics,
+    mut enclosing: Env, index: u32, pos: Position, target: Type) -> Expr needs { std.sys.Fs } fails { classpath.Error } {
+    let error = Expr { pos, kind: .Error }
+    let .Some(sam) = function_method(mut symbols, mut path, target)? else {
+        log.error(pos, "unexpected.lambda", "lambda requires a functional interface")
+        return error
+    }
+    let owner = enclosing.owner
+    let .Some(class_index) = symbols.classes.index_of_opt(owner) else { return error }
+    let method = method_at(symbols.classes.values_view(), sam)
+    let result = method.result
+    let lambda = trees.lambdas[index.to_u64()]
+    if lambda.params.len() != method.params.len() {
+        log.error(pos, "prob.found.req", "incompatible parameter types in lambda expression", "(compiler.misc.incompatible.arg.types.in.lambda)")
+        return error
+    }
+    let name = if enclosing.initializing.is_some() {
+        symbols.names.intern(if enclosing.is_static { "static" } else { "new" })
+    } else {
+        let method = symbols.classes.values_view()[class_index].methods[enclosing.method].name
+        if symbols.names.text(method) == "<init>" { symbols.names.intern("new") } else { method }
+    }
+    symbols.nests.scopes.push(std.mem.replace(mut enclosing.locals, Map.new()))
+    let env = Env {
+        declarations: enclosing.declarations
+        owner
+        package: enclosing.package
+        is_static: enclosing.is_static
+        method: enclosing.method
+        group: enclosing.group
+        initializing: enclosing.initializing
+        early: enclosing.early
+        lambda: true
+        slot: 1
+        result
+    }
+    let params: Vec<Parameter> = []
+    for i in 0..lambda.params.len() {
+        let param = lambda.params[i]
+        let ty = method_at(symbols.classes.values_view(), sam).params[i]
+        if !param.inferred && resolve_type(mut symbols, mut path, mut log, owner, env.package, param.ty, param.pos)? != ty {
+            log.error(pos, "prob.found.req", "incompatible parameter types in lambda expression", "(compiler.misc.incompatible.arg.types.in.lambda)")
+        }
+        param.ty = ty
+        params.push(param)
+        env.locals.insert(param.name, Local { pos: param.pos, ty, index: env.slot })
+        env.slot += slots(ty)
+    }
+    let form = lambda.body
+    let body = match form {
+        .Block(block) => {
+            let returns = attr_block(mut symbols, mut path, mut trees, mut log, mut env, block)?
+            if result != VOID && !returns { log.error(pos, "missing.ret.stmt", "missing return statement") }
+            block
+        }
+        .Expression(id, at) => {
+            let kind: StatementKind = if result == VOID {
+                let _ = attr_expr(mut symbols, mut path, mut trees, mut log, mut env, id)?
+                .Exec(id)
+            } else {
+                attr_init(mut symbols, mut path, mut trees, mut log, mut env, id, result)?
+                .Return(.Some(id))
+            }
+            finish_block(mut trees, [Statement { pos: at, kind }], pos, at)
+        }
+    }
+    check_thrown(mut symbols, mut path, mut log, [sam], env.thrown)?
+    let instance = env.uses_this
+    let free_vars = move env.free
+    enclosing.locals = (try symbols.nests.scopes.pop()).ok() ?? Map.new()
+    let start = trees.arguments.len().to_u32()
+    let types: Vec<Type> = []
+    let captured: Vec<Type> = []
+    if instance {
+        enclosing.uses_this = true
+        let ty = Type { base: .Class(owner) }
+        let id = add_expr(mut trees, Expr { pos, ty, kind: .Local(0) })
+        trees.arguments.push(id)
+        captured.push(ty)
+    }
+    for free in free_vars.keys_view() {
+        let value = if enclosing.locals.lookup(free) is .Some(local) {
+            Expr { pos, ty: local.ty, kind: .Local(local.index) }
+        } else if captured_local(mut symbols, mut enclosing, free, pos) is .Some(value) { value }
+        else { return error }
+        let id = add_expr(mut trees, value)
+        trees.arguments.push(id)
+        types.push(value.ty)
+        captured.push(value.ty)
+    }
+    let args = Arguments { start, end: trees.arguments.len().to_u32() }
+    for param in params { types.push(param.ty) }
+    let descriptor = method_descriptor(mut symbols.names, types, result)
+    let factory = method_descriptor(mut symbols.names, captured, target)
+    let flags = PRIVATE | SYNTHETIC | if instance { 0 } else { STATIC }
+    let interface = symbols.classes.values_view()[class_index].flags & INTERFACE != 0
+    let implementation = Constant.Handle(owner, name, descriptor, if !instance { 6 } else if interface { 9 } else { 5 }, interface)
+    let method = method_at(symbols.classes.values_view(), sam)
+    let closure = Closure { name: method.name, descriptor: factory, sam: method.descriptor, implementation }
+    let ordinal = trees.closures.len().to_u32()
+    trees.closures.push(closure)
+    let declaration = MethodDecl { pos, flags, name, result, params: move params, body: .Some(body) }
+    let symbol = MethodSymbol {
+        lambda_captures: .Some(free_vars.len())
+        parameter_key: method_descriptor(mut symbols.names, types, VOID)
+        descriptor
+        params: move types
+        flags
+        name
+        result
+    }
+    let group = if enclosing.initializing is .Some(offset) { offset }
+        else { enclosing.group }
+
+    let classes = symbols.classes.values_view_mut()
+    classes[class_index].lambdas.push(LambdaMethod { closure: ordinal, group, declaration: move declaration, symbol: move symbol })
+    Expr { pos, ty: target, kind: .Closure(ordinal, args) }
+}
+
+// Number lambdas by first appearance under their source method name.
+// The implementation list has a different order. It is built by
+// prepending each completed lambda, so outer bodies precede nested ones.
+priv fn lower_lambdas(mut symbols: Symbols, mut trees: Trees, mut decl: ClassDecl) {
+    let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { return }
+    if symbols.classes.values_view()[index].lambdas.is_empty() { return }
+    let classes = symbols.classes.values_view_mut()
+    let pending = std.mem.replace(mut classes[index].lambdas, [])
+    let numbers: Map<Name, u64> = Map.new()
+    pending.sort_by_key { method => method.declaration.pos.offset }
+    for i in 0..pending.len() {
+        let base = pending[i].symbol.name
+        let number = numbers.lookup(base) ?? 0
+        numbers.insert(base, number + 1)
+        let text = "lambda\u{24}${symbols.names.text(base)}\u{24}$number"
+        let name = symbols.names.intern(text)
+        pending[i].declaration.name = name
+        pending[i].symbol.name = name
+        let j = pending[i].closure.to_u64()
+        if trees.closures[j].implementation is .Handle(owner, _, desc, kind, interface) {
+            trees.closures[j].implementation = .Handle(owner, name, desc, kind, interface)
+        }
+    }
+    pending.sort_by_key { method => (method.group, method.closure) }
+    while (try pending.pop()).ok() is .Some(method) {
+        decl.methods.push(move method.declaration)
+        classes[index].methods.push(move method.symbol)
+    }
+}
