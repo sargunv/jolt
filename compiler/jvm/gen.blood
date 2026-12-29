@@ -527,11 +527,15 @@ priv fn branch_if(mut code: Code, mut pool: Pool, mut names: Names, trees: Trees
             if !on_true { predicate ^= 1 }
             emit_expr(mut code, mut pool, mut names, trees, left)?
             let ty = expression(trees, left).ty
-            if family(ty) == 0 && expression(trees, right).kind is .Literal(.Integer(0)) {
+            if reference(ty) && expression(trees, right).kind is .Null {
+                exits.push(jump(mut code, 0xc6 + predicate, 1)?)
+            } else if family(ty) == 0 && expression(trees, right).kind is .Literal(.Integer(0)) {
                 exits.push(jump(mut code, 0x99 + predicate, 1)?)
             } else {
                 emit_expr(mut code, mut pool, mut names, trees, right)?
-                if family(ty) == 0 {
+                if reference(ty) {
+                    exits.push(jump(mut code, 0xa5 + predicate, 2)?)
+                } else if family(ty) == 0 {
                     exits.push(jump(mut code, 0x9f + predicate, 2)?)
                 } else {
                     let cmp: u8 = if ty == LONG { 0x94 } else {

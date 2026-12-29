@@ -141,7 +141,7 @@ priv fn check_bodies(mut log: Diagnostics, symbols: Symbols, decl: ClassDecl) {
 }
 
 priv fn check_writable(mut log: Diagnostics, names: Names, env: Env, dest: Expr) {
-    if dest.kind is .Ident(name) && env.locals.get_view(name) is .Some(local) && local.constant {
+    if dest.kind is .Ident(name) && env.locals.get_view(name) is .Some(local) && local.readonly {
         let text = names.text(name)
         log.error(dest.pos, "cant.assign.val.to.var", "cannot assign a value to final variable $text", "final, $text")
     }
@@ -226,4 +226,21 @@ priv fn check_cycles(mut log: Diagnostics, symbols: Symbols, classes: [ClassDecl
             for interface in class.interfaces { stack.push((interface, false)) }
         }
     }
+}
+
+// Even a constant that needs no pool entry is subject to javac's
+// UTF-16 length limit. The writer checks the encoded byte length separately.
+priv fn check_string_limit(mut log: Diagnostics, names: Names, pos: Position, value: Constant) {
+    let length = match value {
+        .String(name) => {
+            let text = names.text(name)
+            if text.len() < 65535 { return }
+            let n = 0u64
+            for c in text.chars() { n += if c > 0xffff { 2 } else { 1 } }
+            n
+        }
+        .StringUnits(i) => names.isolated.keys_view()[i.to_u64()].len()
+        _ => return
+    }
+    if length >= 65535 { log.error(pos, "limit.string", "constant string too long") }
 }

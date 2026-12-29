@@ -526,8 +526,13 @@ priv fn Parser.method(p: Parser, mut ctx: Context, item: jolt.Element) -> Method
 priv fn Parser.variables(p: Parser, mut ctx: Context, item: jolt.Element, mut vars: Vec<VarDecl>) {
     let t = p.tree
     let flags = p.modifiers(mut ctx.log, item)
-    let ty = p.ty(mut ctx, t.child(item, .Type))
+    let type_node = t.child(item, .Type)
+    let inferred = t.kind(type_node) == .Identifier
+    let ty = if inferred { ERROR } else { p.ty(mut ctx, type_node) }
     let (start, end) = t.bounds(t.child(item, .Declarators))
+    if inferred && end > start + 1 {
+        ctx.log.error(p.position(type_node), "restricted.type.not.allowed.compound", "var is not allowed in a compound declaration", "var")
+    }
     for i in start..end {
         let var = t.slots[i].child
         if t.kind(var) != .VariableDeclarator { continue }
@@ -541,7 +546,7 @@ priv fn Parser.variables(p: Parser, mut ctx: Context, item: jolt.Element, mut va
         }
         let value = t.child(t.child(var, .Initializer), .Value)
         let init: Option<ExprId> = if value == .Empty { .None } else { .Some(p.expr(mut ctx, value)) }
-        vars.push(VarDecl { start: p.position(item), variable, init })
+        vars.push(VarDecl { inferred, start: p.position(item), variable, init })
     }
 }
 

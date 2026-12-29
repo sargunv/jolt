@@ -160,6 +160,14 @@ priv fn binary(mut trees: Trees, mut log: Diagnostics, mut names: Names, mut exp
         }
         return
     }
+    if reference(a) && reference(b) && op is .EqEq | .BangEq {
+        expr.ty = BOOLEAN
+        if is_string(names, a) && is_string(names, b) &&
+            expression(trees, left).kind is .Literal(x) && expression(trees, right).kind is .Literal(y) {
+            expr.kind = .Literal(bool_constant((x == y) == (op == .EqEq)))
+        }
+        return
+    }
     if a == BOOLEAN && b == BOOLEAN && op is .Amp | .Bar | .Caret | .AndAnd | .OrOr | .EqEq | .BangEq {
         expr.ty = BOOLEAN
     } else if integral(a) && integral(b) && op is .LShift | .RShift | .UnsignedRShift {

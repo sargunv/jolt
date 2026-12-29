@@ -30,7 +30,9 @@ namespace jolt_compiler
 priv struct Local {
     priv ty: Type
     priv index: u16
-    priv constant: bool = false
+    priv readonly: bool = false
+    priv value: Option<Constant> = .None
+    priv inferring: Option<Position> = .None
 }
 
 priv struct Env {
@@ -184,7 +186,11 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         }
         .Ident(name) => {
             if env.locals.get_view(name) is .Some(local) {
-                expr.kind = .Local(local.index)
+                if local.inferring is .Some(pos) {
+                    inference_error(mut log, symbols.names, pos, name, "self.ref")
+                    return ERROR
+                }
+                expr.kind = if !write && local.value is .Some(value) { .Literal(value) } else { .Local(local.index) }
                 expr.ty = local.ty
             } else if find_field(mut symbols, mut path, env.owner, name)? is .Some(field) {
                 check_field_access(mut log, symbols.names, env, field, expr.pos, write)
@@ -336,9 +342,7 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 let field = symbols.classes.values_view()[index].fields[i]
                 let env = Env { owner: decl.binary, package: decl.package, initializing: field.offset, result: field.ty, is_static: field.flags & STATIC != 0 }
                 attr_init(mut symbols, mut path, mut trees, mut log, env, id, field.ty)?
-                let constant_type = numeric(field.ty) || field.ty == BOOLEAN ||
-                    (field.ty.rank == 0 && field.ty.base is .Class(name) && symbols.names.text(name) == "java/lang/String")
-                if constant_type && field.flags & FINAL != 0 && expression(trees, id).kind is .Literal(value) {
+                if constant_type(symbols.names, field.ty) && field.flags & FINAL != 0 && expression(trees, id).kind is .Literal(value) {
                     let classes = symbols.classes.values_view_mut()
                     classes[index].fields[i].constant = .Some(value)
                 }
@@ -404,14 +408,37 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                     duplicate_variable(mut log, symbols, env, v)
                     continue
                 }
-                let ty = resolve_type(mut symbols, mut path, mut log, env.package, v.ty, Position { file: v.pos.file, offset: v.type_offset })?
+                let ty = if var.inferred { ERROR } else {
+                    resolve_type(mut symbols, mut path, mut log, env.package, v.ty, Position { file: v.pos.file, offset: v.type_offset })?
+                }
+                let local = Local {
+                    ty
+                    index: env.slot
+                    readonly: v.flags & FINAL != 0 && var.init.is_some()
+                    inferring: if var.inferred { .Some(v.pos) } else { .None }
+                }
+                env.locals.insert(v.name, local)
+                if var.inferred {
+                    ty = infer_local(mut symbols, mut path, mut trees, mut log, env, var)?
+                    local.inferring = .None
+                    local.ty = ty
+                } else if var.init is .Some(init) {
+                    attr_init(mut symbols, mut path, mut trees, mut log, env, init, ty)?
+                }
+                if local.readonly && constant_type(symbols.names, ty) && var.init is .Some(init) &&
+                    expression(trees, init).kind is .Literal(value) {
+                    check_string_limit(mut log, symbols.names, expression(trees, init).pos, value)
+                    local.value = .Some(value)
+                }
+                env.locals.insert(v.name, local)
+                if local.value.is_some() {
+                    // All reads are substituted, so this declaration has no JVM slot.
+                    trees.statements[i].kind = .Empty
+                    continue
+                }
                 if env.slot > std.u16.MAX - slots(ty) {
                     log.error(v.pos, "limit.locals", "too many local variables")
                     break
-                }
-                env.locals.insert(v.name, Local { ty, index: env.slot, constant: v.flags & FINAL != 0 && var.init.is_some() })
-                if var.init is .Some(init) {
-                    attr_init(mut symbols, mut path, mut trees, mut log, env, init, ty)?
                 }
                 let decl = var
                 decl.variable.ty = ty
@@ -488,4 +515,32 @@ priv fn attr_init(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     }
     let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, id)?
     assign(mut trees, mut log, mut symbols, mut path, id, ty)?
+}
+
+priv fn constant_type(names: Names, ty: Type) -> bool {
+    numeric(ty) || ty == BOOLEAN || is_string(names, ty)
+}
+
+priv fn inference_error(mut log: Diagnostics, names: Names, pos: Position, name: Name, reason: str) {
+    let text = names.text(name)
+    log.error(pos, "cant.infer.local.var.type", "cannot infer type for local variable $text",
+        "$text, (compiler.misc.local.$reason)")
+}
+
+priv fn infer_local(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, env: Env, var: VarDecl) -> Type
+    needs { std.sys.Fs } fails { classpath.Error } {
+    let v = var.variable
+    let .Some(init) = var.init else {
+        inference_error(mut log, symbols.names, v.pos, v.name, "missing.init")
+        return ERROR
+    }
+    let expr = expression(trees, init)
+    if expr.kind is .Array(.Elements, _, _) && expr.ty.rank == 0 {
+        inference_error(mut log, symbols.names, v.pos, v.name, "array.missing.target")
+        return ERROR
+    }
+    let ty = attr_expr(mut symbols, mut path, mut trees, mut log, env, init)?
+    if ty != VOID && ty.base != .Null { return ty }
+    inference_error(mut log, symbols.names, v.pos, v.name, if ty == VOID { "cant.infer.void" } else { "cant.infer.null" })
+    ERROR
 }
