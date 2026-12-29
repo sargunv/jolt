@@ -7,7 +7,7 @@ lockfile = true
 lockfile_platforms = ["linux-x64", "linux-arm64", "macos-arm64", "windows-x64"]
 
 [env]
-BLOOD_CC = { value = "{{config_root}}/tools/clang", os = ["linux"] }
+BLOOD_CC = "{% if os() == 'linux' %}{{config_root}}/tools/{% endif %}clang"
 
 [tools]
 blood = "0.0.25"

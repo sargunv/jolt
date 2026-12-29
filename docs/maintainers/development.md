@@ -8,12 +8,12 @@ google-java-format. Installing also sets up the hk Git hooks. The first
 `mise run` fetches the packages in `package.lock`, the site dependencies and the
 test corpora. Run `mise deps` to fetch them ahead of time.
 
-Use `mise exec -- blood` for direct compiler commands. On Linux, mise selects
-`tools/clang` so Clang uses the system C library and headers. Blood finds
-`tools/ld.lld` beside it, keeping the linker and compiler on the same LLVM
-version for ThinLTO. A native build needs the host C development tools. Install
-`musl-tools` on Ubuntu to build the static release archive with
-`mise run release:build`.
+Use `mise exec -- blood` for direct compiler commands. A native build needs the
+host C development tools. On Linux, install GCC and the C library headers. The
+`tools/clang` wrapper asks GCC where to find its runtime and startup objects.
+Blood finds `tools/ld.lld` beside it, keeping the linker and compiler on the
+same LLVM version for ThinLTO. Install `musl-tools` on Ubuntu to build the
+static release archive with `mise run release:build`.
 
 To run the Playwright site tests locally, install Chromium once:
 
