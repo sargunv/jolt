@@ -52,6 +52,15 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
     let expr = expression(trees, id)
     match expr.kind {
         .Literal(_) | .Convert(_) | .Null | .Error | .Type(_) | .Invoke(_, _, _) | .Field(_, _) | .Local(_) => return expr.ty
+        .Unary(op, operand) => {
+            let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, operand)?
+            unary(mut trees, mut log, mut expr, op, operand)
+        }
+        .Binary(op, left, right) => {
+            let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, left)?
+            let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, right)?
+            binary(mut trees, mut log, mut expr, op, left, right)
+        }
         .Ident(name) => {
             if env.locals.get_view(name) is .Some(local) {
                 expr.kind = .Local(local.index)

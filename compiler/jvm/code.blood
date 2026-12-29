@@ -27,22 +27,27 @@
 namespace jolt_compiler
 
 @derive(Copy)
-pub struct Line {
-    pub pc: u16
-    pub number: u16
+priv struct Line {
+    priv pc: u16
+    priv number: u16
 }
 
-pub struct Code {
-    pub instructions: std.bytes.Bytes = std.bytes.Bytes.new()
-    pub max_locals: u16
-    pub max_stack: u16 = 0
-    pub lines: Vec<Line> = []
-    priv stack: u16 = 0
+priv struct Code {
+    priv instructions: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv max_locals: u16
+    priv max_stack: u16 = 0
+    priv lines: Vec<Line> = []
+    priv locals: Vec<Type> = []
+    priv stack: Vec<Type> = []
+    priv depth: u16 = 0
+    priv pending_frame: bool = false
+    priv frames: Vec<Frame> = []
+    priv initial_locals: u64 = 0
 }
 
 /// Keep the last line assigned to a given instruction, suppressing
 /// consecutive entries that point to the same source line.
-pub fn Code.line(mut code: Code, number: u64) {
+priv fn mark_line(mut code: Code, number: u64) {
     let pc = code.instructions.len()
     if pc > 65535 || number == 0 || number > 65535 { return }
     let n = code.lines.len()
@@ -52,12 +57,56 @@ pub fn Code.line(mut code: Code, number: u64) {
     code.lines.push(Line { pc: pc.to_u16(), number: number.to_u16() })
 }
 
-pub fn Code.emit(mut code: Code, opcode: u8, consumed: u16, produced: u16) fails { Limit } {
-    if code.instructions.len() >= 65535 { fail .Code }
-    assert code.stack >= consumed
-    code.stack -= consumed
-    if produced > std.u16.MAX - code.stack { fail .Stack }
-    code.stack += produced
-    code.max_stack = std.num.max(code.max_stack, code.stack)
+priv struct Frame {
+    priv pc: u16
+    priv locals: Vec<Type>
+    priv stack: Vec<Type>
+}
+
+priv fn pop(mut code: Code, width: u16) fails { Limit } {
+    if code.depth < width { fail .Stack }
+    let target = code.depth - width
+    while code.depth > target {
+        let t = code.stack.pop() catch { NotFound {} => fail .Stack }
+        code.depth -= slots(t)
+    }
+    if code.depth != target { fail .Stack }
+}
+
+priv fn emit(mut code: Code, opcode: u8, consumed: u16, produced: Type) fails { Limit } {
+    let pc = code.instructions.len()
+    if pc >= 65535 { fail .Code }
+    // Consecutive labels share the state at the next actual instruction.
+    if code.pending_frame {
+        code.frames.push(Frame { pc: pc.to_u16(), locals: code.locals.clone(), stack: code.stack.clone() })
+        code.pending_frame = false
+    }
+    pop(mut code, consumed)?
+    if produced != VOID {
+        if slots(produced) > std.u16.MAX - code.depth { fail .Stack }
+        code.depth += slots(produced)
+        code.stack.push(produced)
+        code.max_stack = std.num.max(code.max_stack, code.depth)
+    }
     code.instructions.push_byte(opcode)
+}
+
+priv fn jump(mut code: Code, opcode: u8, consumed: u16) -> u64 fails { Limit } {
+    let pc = code.instructions.len()
+    emit(mut code, opcode, consumed, VOID)?
+    code.instructions.push_u16_be(0)
+    pc
+}
+
+priv fn patch(mut code: Code, pc: u64, target: u64) fails { Limit } {
+    let delta = target.to_i64() - pc.to_i64()
+    if delta < -32768 || delta > 32767 { fail .Code }
+    code.instructions.put_u16_be(pc + 1, (delta & 65535).to_u16())
+}
+
+priv fn bind(mut code: Code, exits: [u64]) fails { Limit } {
+    if exits.is_empty() { return }
+    let target = code.instructions.len()
+    for pc in exits { patch(mut code, pc, target)? }
+    code.pending_frame = true
 }

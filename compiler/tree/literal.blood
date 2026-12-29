@@ -84,6 +84,14 @@ priv fn integer_value(text: str) -> Option<Constant> {
 }
 
 priv fn literal(mut names: Names, kind: jolt.Kind, raw: str, pos: Position) -> Expr fails { Malformed } {
+    if raw.contains("\\") && kind is .IntegerLiteral | .FloatingPointLiteral | .BooleanLiteral {
+        let text = std.utf16.utf16_to_utf8_strict(jolt.literal_units(raw))?
+        return decoded_literal(mut names, kind, text, pos)?
+    }
+    decoded_literal(mut names, kind, raw, pos)?
+}
+
+priv fn decoded_literal(mut names: Names, kind: jolt.Kind, raw: str, pos: Position) -> Expr fails { Malformed } {
     let expr = Expr { pos, kind: .Error }
     match kind {
         .StringLiteral | .CharacterLiteral => {
@@ -103,11 +111,23 @@ priv fn literal(mut names: Names, kind: jolt.Kind, raw: str, pos: Position) -> E
         .IntegerLiteral => {
             let .Some(value) = integer_value(raw) else { fail Malformed { at: 0 } }
             expr.kind = .Literal(value)
-            expr.ty = if value is .Long(_) { Type { base: .Long } } else { INT }
+            expr.ty = if value is .Long(_) { LONG } else { INT }
+        }
+        .FloatingPointLiteral => {
+            let text = raw.replace("_", "")
+            let suffix = text.byte(text.len() - 1)
+            let end = if suffix is 'f' | 'F' | 'd' | 'D' { text.len() - 1 } else { text.len() }
+            if suffix is 'f' | 'F' {
+                expr.kind = .Literal(.Float(std.num.parse_f32(text[0..end])?.to_bits()))
+                expr.ty = FLOAT
+            } else {
+                expr.kind = .Literal(.Double(std.num.parse_f64(text[0..end])?.to_bits()))
+                expr.ty = DOUBLE
+            }
         }
         .BooleanLiteral => {
             expr.kind = .Literal(.Integer(if raw == "true" { 1 } else { 0 }))
-            expr.ty = Type { base: .Boolean }
+            expr.ty = BOOLEAN
         }
         .NullLiteral => {
             expr.kind = .Null

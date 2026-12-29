@@ -27,28 +27,28 @@
 namespace jolt_compiler
 
 @derive(Copy)
-pub struct FieldInfo {
-    pub flags: u16
-    pub name: Name
-    pub descriptor: Name
-    pub value: Option<Constant> = .None
+priv struct FieldInfo {
+    priv flags: u16
+    priv name: Name
+    priv descriptor: Name
+    priv value: Option<Constant> = .None
 }
 
-pub struct MethodInfo {
-    pub flags: u16
-    pub name: Name
-    pub descriptor: Name
-    pub code: Option<Code> = .None
+priv struct MethodInfo {
+    priv flags: u16
+    priv name: Name
+    priv descriptor: Name
+    priv code: Option<Code> = .None
 }
 
-pub struct ClassInfo {
-    pub flags: u16
-    pub name: Name
-    pub parent: Option<Name>
-    pub interfaces: Vec<Name> = []
-    pub fields: Vec<FieldInfo> = []
-    pub methods: Vec<MethodInfo> = []
-    pub source: Name
+priv struct ClassInfo {
+    priv flags: u16
+    priv name: Name
+    priv parent: Option<Name>
+    priv interfaces: Vec<Name> = []
+    priv fields: Vec<FieldInfo> = []
+    priv methods: Vec<MethodInfo> = []
+    priv source: Name
 }
 
 priv struct Writer {
@@ -86,7 +86,9 @@ priv fn Writer.code(mut w: Writer, mut names: Names, code: Code) fails { Limit }
     w.body.push_u32_be(code.instructions.len().to_u32())
     w.body.push_bytes(code.instructions)
     w.body.push_u16_be(0) // exception_table_length
-    w.body.push_u16_be(if code.lines.is_empty() { 0 } else { 1 })
+    let attributes: u16 = if code.lines.is_empty() { 0 } else { 1 }
+    if !code.frames.is_empty() { attributes += 1 }
+    w.body.push_u16_be(attributes)
     if !code.lines.is_empty() {
         let at = w.attribute(mut names, "LineNumberTable")?
         w.count(code.lines.len())?
@@ -96,6 +98,7 @@ priv fn Writer.code(mut w: Writer, mut names: Names, code: Code) fails { Limit }
         }
         w.finish(at)
     }
+    if !code.frames.is_empty() { w.stack_maps(mut names, code)? }
     w.finish(start)
 }
 
@@ -147,4 +150,65 @@ priv fn write_class(mut names: Names, move pool: Pool, info: ClassInfo) -> Vec<u
     w.pool.emit(mut out)
     out.push_bytes(w.body)
     std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn Writer.verification_type(mut w: Writer, mut names: Names, ty: Type) fails { Limit } {
+    if ty.rank != 0 {
+        let desc = field_descriptor(mut names, ty)
+        w.body.push_byte(7)
+        w.constant(names, .Class(desc))?
+        return
+    }
+    match ty.base {
+        .Error => w.body.push_byte(0)
+        .Float => w.body.push_byte(2)
+        .Double => w.body.push_byte(3)
+        .Long => w.body.push_byte(4)
+        .Null => w.body.push_byte(5)
+        .Class(name) => {
+            w.body.push_byte(7)
+            w.constant(names, .Class(name))?
+        }
+        _ => w.body.push_byte(1)
+    }
+}
+
+// JVMS 4.7.4. The implicit first frame describes the method parameters.
+// A long or double occupies two slots but only one verification entry.
+priv fn Writer.stack_maps(mut w: Writer, mut names: Names, code: Code) fails { Limit } {
+    let at = w.attribute(mut names, "StackMapTable")?
+    w.count(code.frames.len())?
+    let next = 0u16
+    for i in 0..code.frames.len() {
+        let frame = code.frames[i]
+        let delta = frame.pc - next
+        next = frame.pc + 1
+        let before = if i == 0 { code.locals.view_of()[0..code.initial_locals] } else { code.frames[i - 1].locals.view_of() }
+        let after = frame.locals.view_of()
+        let n = std.num.min(before.len(), after.len())
+        let shared = before[0..n] == after[0..n]
+        let change = after.len().to_i64() - before.len().to_i64()
+        if shared && change == 0 && frame.stack.len() <= 1 {
+            let single = !frame.stack.is_empty()
+            if delta < 64 {
+                w.body.push_byte(delta.to_u8() + if single { 64 } else { 0 })
+            } else {
+                w.body.push_byte(if single { 247 } else { 251 })
+                w.body.push_u16_be(delta)
+            }
+            if single { w.verification_type(mut names, frame.stack[0])? }
+        } else if shared && change >= -3 && change <= 3 && frame.stack.is_empty() {
+            w.body.push_byte((251 + change).to_u8())
+            w.body.push_u16_be(delta)
+            for ty in after[n..after.len()] { w.verification_type(mut names, ty)? }
+        } else {
+            w.body.push_byte(255)
+            w.body.push_u16_be(delta)
+            w.count(after.len())?
+            for ty in after { w.verification_type(mut names, ty)? }
+            w.count(frame.stack.len())?
+            for ty in frame.stack { w.verification_type(mut names, ty)? }
+        }
+    }
+    w.finish(at)
 }

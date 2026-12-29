@@ -251,6 +251,16 @@ priv fn Parser.expr(p: Parser, mut ctx: Context, item: jolt.Element) -> ExprId {
             }
             return add_expr(mut ctx.trees, expr)
         }
+        .UnaryExpression => {
+            let op = t.kind(t.child(item, .Operator))
+            .Unary(op, p.expr(mut ctx, t.child(item, .Operand)))
+        }
+        .BinaryExpression => {
+            let left = p.expr(mut ctx, t.child(item, .Left))
+            let right = p.expr(mut ctx, t.child(item, .Right))
+            let operator = t.child(item, .Operator)
+            return add_expr(mut ctx.trees, Expr { pos: p.position(operator), kind: .Binary(t.kind(operator), left, right) })
+        }
         .NameExpression => .Ident(p.identifier(t.child(item, .Identifier), mut ctx.symbols.names))
         .ParenthesizedExpression => return p.expr(mut ctx, t.child(item, .Expression))
         .FieldAccessExpression => {

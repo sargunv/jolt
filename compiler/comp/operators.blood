@@ -1,0 +1,172 @@
+// /*
+//  * Copyright (c) 2015, 2024, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// /*
+//  * Copyright (c) 1999, 2021, Oracle and/or its affiliates. All rights reserved.
+//  * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+//  *
+//  * This code is free software; you can redistribute it and/or modify it
+//  * under the terms of the GNU General Public License version 2 only, as
+//  * published by the Free Software Foundation.  Oracle designates this
+//  * particular file as subject to the "Classpath" exception as provided
+//  * by Oracle in the LICENSE file that accompanied this code.
+//  *
+//  * This code is distributed in the hope that it will be useful, but WITHOUT
+//  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+//  * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+//  * version 2 for more details (a copy is included in the LICENSE file that
+//  * accompanied this code).
+//  *
+//  * You should have received a copy of the GNU General Public License version
+//  * 2 along with this work; if not, write to the Free Software Foundation,
+//  * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+//  *
+//  * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+//  * or visit www.oracle.com if you need additional information or have any
+//  * questions.
+//  */
+// OpenJDK 25.0.3: comp/Operators.java, comp/ConstFold.java
+
+namespace jolt_compiler
+
+priv const BOOLEAN: Type = Type { base: .Boolean }
+priv const LONG: Type = Type { base: .Long }
+priv const FLOAT: Type = Type { base: .Float }
+priv const DOUBLE: Type = Type { base: .Double }
+
+priv fn integral(t: Type) -> bool {
+    t.rank == 0 && t.base is .Byte | .Char | .Short | .Int | .Long
+}
+
+priv fn numeric(t: Type) -> bool { integral(t) || t == FLOAT || t == DOUBLE }
+
+priv fn promote(a: Type, b: Type) -> Type {
+    if a == DOUBLE || b == DOUBLE { return DOUBLE }
+    if a == FLOAT || b == FLOAT { return FLOAT }
+    if a == LONG || b == LONG { return LONG }
+    INT
+}
+
+priv fn comparison(op: jolt.Kind) -> bool { op is .EqEq | .BangEq | .Lt | .Gt | .LtEq | .GtEq }
+
+priv fn bool_constant(b: bool) -> Constant { .Integer(if b { 1 } else { 0 }) }
+
+priv fn integer_operand(value: Constant) -> i64 {
+    match value {
+        .Integer(n) => n.cast_signed().to_i64()
+        .Long(n) => n.cast_signed()
+        _ => 0
+    }
+}
+
+// JLS 15.17-15.22. Both integer widths wrap. The low bits of a 64-bit
+// operation give the int result except for logical right shift.
+priv fn fold_integer(op: jolt.Kind, left: Constant, right: Constant) -> Option<Constant> {
+    let wide = left is .Long(_)
+    let a = integer_operand(left)
+    let b = integer_operand(right)
+    let shift = b & if wide { 63 } else { 31 }
+    let result = match op {
+        .Plus => a.wrapping_add(b)
+        .Minus => a.wrapping_sub(b)
+        .Star => a.wrapping_mul(b)
+        .Slash | .Percent if b == 0 => return .None
+        .Slash => a.checked_div(b) ?? a
+        .Percent => a.checked_rem(b) ?? 0
+        .Amp | .AndAnd => a & b
+        .Bar | .OrOr => a | b
+        .Caret => a ^ b
+        .LShift => a << shift
+        .RShift => a >> shift
+        .UnsignedRShift => {
+            let bits = if wide { a.cast_unsigned() } else { a.cast_unsigned() & 0xffffffff }
+            (bits >> shift.to_u64()).cast_signed()
+        }
+        .EqEq => return .Some(bool_constant(a == b))
+        .BangEq => return .Some(bool_constant(a != b))
+        .Lt => return .Some(bool_constant(a < b))
+        .Gt => return .Some(bool_constant(a > b))
+        .LtEq => return .Some(bool_constant(a <= b))
+        .GtEq => return .Some(bool_constant(a >= b))
+        _ => return .None
+    }
+    if wide { .Some(.Long(result.cast_unsigned())) }
+    else { .Some(.Integer((result.cast_unsigned() & 0xffffffff).to_u32())) }
+}
+
+priv fn unary(mut trees: Trees, mut log: Diagnostics, mut expr: Expr, op: jolt.Kind, operand: ExprId) {
+    let ty = expression(trees, operand).ty
+    if ty == ERROR { return }
+    expr.ty = match op {
+        .Bang if ty == BOOLEAN => BOOLEAN
+        .Tilde if integral(ty) => promote(ty, INT)
+        .Plus | .Minus if numeric(ty) => promote(ty, INT)
+        _ => {
+            log.error(expr.pos, "operator.cant.be.applied", "invalid operand for unary operator")
+            return
+        }
+    }
+    convert(mut trees, operand, expr.ty)
+    let .Literal(value) = expression(trees, operand).kind else { return }
+    let folded: Constant = match value {
+        .Integer(bits) => match op {
+            .Bang => bool_constant(bits == 0)
+            .Tilde => .Integer(~bits)
+            .Minus => .Integer(bits.wrapping_neg())
+            _ => value
+        }
+        .Long(bits) if op == .Tilde => .Long(~bits)
+        .Long(bits) if op == .Minus => .Long(bits.wrapping_neg())
+        .Float(bits) if op == .Minus => .Float(bits ^ 0x80000000)
+        .Double(bits) if op == .Minus => .Double(bits ^ 0x8000000000000000)
+        _ => value
+    }
+    expr.kind = .Literal(folded)
+}
+
+priv fn binary(mut trees: Trees, mut log: Diagnostics, mut expr: Expr, op: jolt.Kind, left: ExprId, right: ExprId) {
+    let a = expression(trees, left).ty
+    let b = expression(trees, right).ty
+    if a == ERROR || b == ERROR { return }
+    if a == BOOLEAN && b == BOOLEAN && op is .Amp | .Bar | .Caret | .AndAnd | .OrOr | .EqEq | .BangEq {
+        expr.ty = BOOLEAN
+    } else if integral(a) && integral(b) && op is .LShift | .RShift | .UnsignedRShift {
+        expr.ty = promote(a, INT)
+        convert(mut trees, left, expr.ty)
+        convert(mut trees, right, promote(b, INT))
+    } else if numeric(a) && numeric(b) &&
+        (comparison(op) || op is .Plus | .Minus | .Star | .Slash | .Percent ||
+            (integral(a) && integral(b) && op is .Amp | .Bar | .Caret)) {
+        let ty = promote(a, b)
+        convert(mut trees, left, ty)
+        convert(mut trees, right, ty)
+        expr.ty = if comparison(op) { BOOLEAN } else { ty }
+    } else {
+        log.error(expr.pos, "operator.cant.be.applied.1", "invalid operands for binary operator")
+        return
+    }
+    let .Literal(x) = expression(trees, left).kind else { return }
+    let .Literal(y) = expression(trees, right).kind else { return }
+    if x is .Integer(_) | .Long(_) && fold_integer(op, x, y) is .Some(value) { expr.kind = .Literal(value) }
+}

@@ -95,6 +95,8 @@ priv struct Member {
 @derive(Copy)
 priv enum ExprKind {
     Literal(Constant)
+    Unary(jolt.Kind, ExprId)
+    Binary(jolt.Kind, ExprId, ExprId)
     Convert(ExprId)
     Null
     Ident(Name)
