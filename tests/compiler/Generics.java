@@ -27,3 +27,22 @@ class Integers extends Generics<Integer> {
     return 42;
   }
 }
+
+class Inferred {
+  @SafeVarargs
+  static <E extends Number> E[] first(E[]... rows) {
+    System.out.println(rows.getClass().getName());
+    return rows[0];
+  }
+
+  static <T, E extends Iterable<T>> T head(E items) {
+    return items.iterator().next();
+  }
+
+  static int run() {
+    Integer[] ints = {7};
+    Number[] one = first(ints);
+    Number[] both = first(ints, new Number[]{2});
+    return one[0].intValue() + both[0].intValue() + head(List.of("yes")).length();
+  }
+}
