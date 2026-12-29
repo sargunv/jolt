@@ -32,6 +32,8 @@ priv struct FieldSymbol {
     priv name: Name
     priv descriptor: Name
     priv ty: Type
+    priv position: Option<Position> = .None
+    priv initialized: bool = false
     priv constant: Option<Constant> = .None
 }
 

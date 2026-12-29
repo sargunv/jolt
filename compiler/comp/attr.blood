@@ -37,6 +37,8 @@ priv struct Env {
     priv owner: Name
     priv package: Name
     priv locals: Map<Name, Local> = Map.new()
+    priv initializing: Option<Position> = .None
+    priv early: bool = false
     priv method: u64 = 0
     priv slot: u16 = 0
     priv result: Type
@@ -50,7 +52,7 @@ priv fn missing_member(mut log: Diagnostics, names: Names, pos: Position, kind: 
         "kindname.$kind, $what, , , (compiler.misc.location: kindname.class, $where, null)")
 }
 
-priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, env: Env, id: ExprId) -> Type
+priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, env: Env, id: ExprId, write: bool = false) -> Type
     needs { std.sys.Fs } fails { classpath.Error } {
     let expr = expression(trees, id)
     match expr.kind {
@@ -66,7 +68,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         }
         .Assign(op, left, right) => {
             check_writable(mut log, symbols.names, env, expression(trees, left))
-            let ty = attr_expr(mut symbols, mut path, mut trees, mut log, env, left)?
+            let ty = attr_expr(mut symbols, mut path, mut trees, mut log, env, left, op == .Assign)?
             let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, right)?
             let destination = expression(trees, left).kind
             if !(destination is .Local(_)) && !(op == .Assign && destination is .Field(_, _)) {
@@ -110,9 +112,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 expr.kind = .Local(local.index)
                 expr.ty = local.ty
             } else if find_field(mut symbols, mut path, env.owner, name)? is .Some(field) {
-                if env.is_static && field.flags & STATIC == 0 {
-                    log.error(expr.pos, "non-static.cant.be.ref", "non-static field referenced from a static context")
-                }
+                check_field_access(mut log, symbols.names, env, field, expr.pos, write)
                 expr.kind = .Field(.None, Member { owner: env.owner, name, descriptor: field.descriptor, flags: field.flags })
                 expr.ty = field.ty
             } else if find_class(mut symbols, mut path, env.package, name)? is .Some(binary) {
@@ -123,13 +123,15 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             }
         }
         .Select(receiver, name) => {
-            let site = attr_expr(mut symbols, mut path, mut trees, mut log, env, receiver)?
+            let self_write = write && expression(trees, receiver).kind is .This
+            let site = attr_expr(mut symbols, mut path, mut trees, mut log, env, receiver, self_write)?
             if site == ERROR { return ERROR }
             let .Class(owner) = site.base else {
                 log.error(expr.pos, "cant.deref", "cannot dereference primitive")
                 return ERROR
             }
             if find_field(mut symbols, mut path, owner, name)? is .Some(field) {
+                if self_write && env.early { check_field_access(mut log, symbols.names, env, field, expr.pos, true) }
                 if !accessible(symbols.names, env.owner, owner, field.flags) {
                     let what = symbols.names.text(name)
                     let access = modifiers_text(field.flags & ACCESS)
@@ -146,6 +148,7 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             }
         }
         .This => {
+            if env.early && !write { early_reference(mut log, expr.pos, "this") }
             if env.is_static {
                 log.error(expr.pos, "non-static.cant.be.ref", "this cannot be referenced from a static context", "kindname.variable, this")
             }
@@ -188,6 +191,12 @@ priv fn attr_expr(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
             }
             let params = attr_arguments(mut symbols, mut path, mut trees, mut log, env, args)?
             if find_method(mut symbols, mut path, mut trees, mut log, env.owner, owner, name, args, expr.pos, params)? is .Some(method) {
+                if target.is_none() && env.early && method.flags & STATIC == 0 {
+                    let signature = "${symbols.names.text(name)}("
+                    if !params.is_empty() { signature.push(type_list(symbols.names, params)) }
+                    signature.push(")")
+                    early_reference(mut log, expr.pos, signature)
+                }
                 if static_only && method.flags & STATIC == 0 {
                     log.error(expr.pos, "non-static.cant.be.ref", "non-static method referenced from a static context")
                 }
@@ -209,7 +218,7 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 let .Some(id) = decl.fields[i].init else { continue }
                 let .Some(index) = symbols.classes.index_of_opt(decl.binary) else { return }
                 let field = symbols.classes.values_view()[index].fields[i]
-                let env = Env { owner: decl.binary, package: decl.package, result: field.ty, is_static: field.flags & STATIC != 0 }
+                let env = Env { owner: decl.binary, package: decl.package, initializing: field.position, result: field.ty, is_static: field.flags & STATIC != 0 }
                 let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, id)?
                 assign(mut trees, mut log, mut symbols, mut path, id, field.ty)?
                 let constant_type = numeric(field.ty) || field.ty == BOOLEAN ||
@@ -220,7 +229,7 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
                 }
             }
             .Initializer(is_static, body) => {
-                let env = Env { owner: decl.binary, package: decl.package, result: VOID, is_static, slot: if is_static { 0 } else { 1 } }
+                let env = Env { owner: decl.binary, package: decl.package, initializing: .Some(opening(body)), result: VOID, is_static, slot: if is_static { 0 } else { 1 } }
                 let _ = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body)?
             }
             .Method(_) => {}
@@ -231,7 +240,14 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
         let signature = class.methods[i]
         let is_static = signature.flags & STATIC != 0
-        let env = Env { owner: decl.binary, package: decl.package, method: i, result: signature.result, is_static }
+        let env = Env {
+            owner: decl.binary
+            package: decl.package
+            method: i
+            result: signature.result
+            is_static
+            early: symbols.names.text(method.name) == "<init>"
+        }
         let slot: u16 = if is_static { 0 } else { 1 }
         for j in 0..method.params.len() {
             let p = method.params[j]
@@ -246,6 +262,7 @@ priv fn attribute(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees
         let returns = attr_block(mut symbols, mut path, mut trees, mut log, mut env, body)?
         if !returns && env.result != VOID { log.error(body.end, "missing.ret.stmt", "missing return statement") }
     }
+    check_constructors(mut log, symbols, trees, decl)
 }
 
 priv fn attr_condition(mut symbols: Symbols, mut path: classpath.ClassPath, mut trees: Trees, mut log: Diagnostics, env: Env, id: ExprId)
@@ -304,7 +321,10 @@ priv fn attr_block(mut symbols: Symbols, mut path: classpath.ClassPath, mut tree
                 let _ = attr_block(mut symbols, mut path, mut trees, mut log, mut env, block)?
                 let _ = attr_block(mut symbols, mut path, mut trees, mut log, mut env, update)?
             }
-            .Exec(id) => { let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, id)? }
+            .Exec(id) => {
+                let ty = attr_expr(mut symbols, mut path, mut trees, mut log, env, id)?
+                if ty == VOID && expression(trees, id).kind is .Construct(_, _) { env.early = false }
+            }
             .Return(value) => {
                 if value is .Some(id) {
                     let _ = attr_expr(mut symbols, mut path, mut trees, mut log, env, id)?

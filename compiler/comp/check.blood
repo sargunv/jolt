@@ -146,3 +146,57 @@ priv fn check_writable(mut log: Diagnostics, names: Names, env: Env, dest: Expr)
         log.error(dest.pos, "cant.assign.val.to.var", "cannot assign a value to final variable $text", "final, $text")
     }
 }
+
+priv fn early_reference(mut log: Diagnostics, pos: Position, name: str) {
+    log.error(pos, "cant.ref.before.ctor.called", "cannot reference $name before supertype constructor has been called", name.clone())
+}
+
+priv fn check_field_access(mut log: Diagnostics, names: Names, env: Env, field: FieldSymbol, pos: Position, write: bool) {
+    let is_static = field.flags & STATIC != 0
+    let name = names.text(field.name)
+    if !is_static && env.is_static {
+        log.error(pos, "non-static.cant.be.ref", "non-static variable $name cannot be referenced from a static context", "kindname.variable, $name")
+    } else if !is_static && env.early {
+        if !write || field.position.is_none() { early_reference(mut log, pos, name) }
+        else if field.initialized {
+            log.error(pos, "cant.assign.initialized.before.ctor.called", "cannot assign initialized field $name before supertype constructor has been called", name.to_owned())
+        }
+    } else if !write && is_static == env.is_static && env.initializing is .Some(here) && field.position is .Some(decl) && here.file == decl.file {
+        if here == decl { log.error(pos, "illegal.self.ref", "self-reference in initializer") }
+        else if here.offset < decl.offset { log.error(pos, "illegal.forward.ref", "illegal forward reference") }
+    }
+}
+
+// Each constructor can delegate to at most one other constructor. Walk
+// each edge once and report the first call leading into each cycle.
+priv fn check_constructors(mut log: Diagnostics, symbols: Symbols, trees: Trees, decl: ClassDecl) {
+    let .Some(class) = symbols.classes.get_view(decl.binary) else { return }
+    let edges: Map<Name, (Name, Position)> = Map.new()
+    for i in 0..decl.methods.len() {
+        let method = decl.methods[i]
+        if symbols.names.text(method.name) != "<init>" { continue }
+        let .Some(body) = method.body else { continue }
+        for j in body.start.to_u64()..body.limit.to_u64() {
+            let stmt = trees.statements[j]
+            let .Exec(id) = stmt.kind else { continue }
+            let expr = expression(trees, id)
+            if expr.ty == VOID && expr.kind is .Construct(ctor, _) && ctor.owner == decl.binary {
+                edges.insert(class.methods[i].descriptor, (ctor.descriptor, stmt.pos))
+            }
+        }
+    }
+    let visited: Map<Name, Name> = Map.new()
+    for root in edges.keys_view() {
+        let current = root
+        while edges.lookup(current) is .Some(next) {
+            if visited.lookup(current) is .Some(start) {
+                if start == root && edges.lookup(root) is .Some(first) {
+                    log.error(first.1, "recursive.ctor.invocation", "recursive constructor invocation")
+                }
+                break
+            }
+            visited.insert(current, root)
+            current = next.0
+        }
+    }
+}

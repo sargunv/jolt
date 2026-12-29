@@ -95,7 +95,14 @@ priv fn member_enter(mut symbols: Symbols, mut path: classpath.ClassPath, mut lo
                     let name = symbols.names.text(var.name).to_owned()
                     duplicate_member(mut log, symbols.names, decl, var.pos, "variable", name)
                 }
-                fields.push(FieldSymbol { name: var.name, flags, ty, descriptor: field_descriptor(mut symbols.names, ty) })
+                fields.push(FieldSymbol {
+                    name: var.name
+                    flags
+                    ty
+                    descriptor: field_descriptor(mut symbols.names, ty)
+                    position: .Some(var.pos)
+                    initialized: decl.fields[i].init.is_some()
+                })
             }
             .Method(i) => {
                 let method = decl.methods[i]

@@ -501,7 +501,7 @@ priv fn Parser.constructor_body(p: Parser, mut ctx: Context, item: jolt.Element,
             let target: ConstructorTarget = if t.kind(t.child(entry, .Target)) == .ThisKw { .This } else { .Super }
             let args = p.args(mut ctx, entry)
             let call = add_expr(mut ctx.trees, Expr { pos: at, kind: .Constructor(target, args) })
-            items.push(Statement { pos: at, kind: .Exec(call) })
+            items.push(Statement { pos: p.position(entry), kind: .Exec(call) })
         } else { p.statement(mut ctx, mut items, t.child(entry, .Item)) }
     }
     let close = if item == .Empty { pos } else { p.position(t.child(item, .CloseBrace)) }
